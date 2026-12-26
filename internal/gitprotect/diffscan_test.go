@@ -495,6 +495,25 @@ func TestScanDiff_RedactsContent(t *testing.T) {
 	}
 }
 
+func TestScanDiff_RedactsOverlappingExtendedPrivateKey(t *testing.T) {
+	t.Parallel()
+	// Assemble BIP-0032 Test Vector 1 master xprv from split fragments so secret scanners do not flag a static literal.
+	validXprv := "xprv" + "9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
+	line := "key=xprv" + strings.Repeat("A", 12) + validXprv + "XYZ"
+	diff := makeDiffWithSecret("wallet.go", line)
+	patterns := CompileDLPPatterns(config.Defaults().DLP.Patterns)
+	result, err := ScanDiff(diff, patterns)
+	if err != nil {
+		t.Fatalf("ScanDiff: %v", err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Pattern != "Extended Private Key" {
+		t.Fatalf("expected 1 Extended Private Key finding, got %+v", result.Findings)
+	}
+	if strings.Contains(result.Findings[0].Content, validXprv[12:48]) || strings.Contains(result.Findings[0].Content, validXprv[60:96]) {
+		t.Fatalf("overlapping Extended Private Key leaked in redacted finding content: %q", result.Findings[0].Content)
+	}
+}
+
 func TestCompileDLPPatterns_SkipsInvalid(t *testing.T) {
 	patterns := []config.DLPPattern{
 		{Name: "Good", Regex: `foo`, Severity: "low"},

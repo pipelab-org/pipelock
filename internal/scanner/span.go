@@ -611,6 +611,28 @@ func firstXprvCandidate(text string, accept func(start, end int) bool) (int, int
 	return run(runStart, len(text))
 }
 
+// VisitValidatedXprvSpans calls fn for every validated 111-character extended
+// private key span inside maximal Base58 runs so offline redactors can mask
+// overlapping valid keys that non-overlapping regex scans would miss.
+func VisitValidatedXprvSpans(text string, fn func(start, end int)) {
+	run := func(runStart, runEnd int) {
+		for start := runStart; runEnd-start >= xprvLen; start++ {
+			if isXprvPrefix(text[start:]) && validateXprv(text[start:start+xprvLen]) {
+				fn(start, start+xprvLen)
+			}
+		}
+	}
+	runStart := 0
+	for i := range len(text) {
+		if isBase58Byte(text[i]) {
+			continue
+		}
+		run(runStart, i)
+		runStart = i + 1
+	}
+	run(runStart, len(text))
+}
+
 // firstWIFCandidate visits each canonical WIF start once in one pass over
 // maximal base58 runs. A canonical candidate's width is fixed by its first
 // byte (Bitcoin's mainnet WIF format: '5' then 50 base58 characters, or 'K'/'L'

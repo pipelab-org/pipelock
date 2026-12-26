@@ -104,6 +104,22 @@ func TestValidateXprv(t *testing.T) {
 	}
 	wrongMarker := syntheticBIP32ExtendedKey(0x0488ADE4, 0x02, 0x11)
 	publicXpub := syntheticBIP32ExtendedKey(0x0488B21E, 0x02, 0x11)
+	unsupportedXprvVersion := syntheticBIP32ExtendedKey(0x0488ADE5, 0x00, 0x11)
+	alteredBody := ""
+	for i := 4; i < len(validXprv); i++ {
+		c := validXprv[i]
+		if c >= 'A' && c <= 'Z' {
+			alteredBody = validXprv[:i] + string(c+('a'-'A')) + validXprv[i+1:]
+			break
+		}
+		if c >= 'a' && c <= 'z' {
+			alteredBody = validXprv[:i] + string(c-('a'-'A')) + validXprv[i+1:]
+			break
+		}
+	}
+	if alteredBody == "" || alteredBody == validXprv {
+		t.Fatalf("failed to flip an ASCII letter in valid xprv body: %q", validXprv)
+	}
 
 	tests := []struct {
 		name  string
@@ -117,11 +133,21 @@ func TestValidateXprv(t *testing.T) {
 		{"valid tprv", validTprv, true},
 		{"valid Yprv SLIP-132", validYprvSLIP, true},
 		{"valid Zprv SLIP-132", validZprvSLIP, true},
+		{"case-altered XPRV prefix", "XPRV" + validXprv[4:], true},
+		{"case-altered Xprv prefix", "Xprv" + validXprv[4:], true},
+		{"case-altered xPrv prefix", "xPrv" + validXprv[4:], true},
+		{"case-altered YPRV prefix for yprv", "YPRV" + validYprv[4:], true},
+		{"case-altered yPrv prefix for Yprv", "yPrv" + validYprvSLIP[4:], true},
+		{"case-altered ZPRV prefix for zprv", "ZPRV" + validZprv[4:], true},
+		{"case-altered zPrv prefix for Zprv", "zPrv" + validZprvSLIP[4:], true},
+		{"case-altered TPRV prefix", "TPRV" + validTprv[4:], true},
+		{"case-altered body character fails checksum", alteredBody, false},
 		{"bad checksum", badChecksum, false},
 		{"non-zero key marker", wrongMarker, false},
+		{"unsupported version retaining xprv prefix", unsupportedXprvVersion, false},
 		{"public xpub version", publicXpub, false},
 		{"dummy repeated A", "xprv" + strings.Repeat("A", 107), false},
-		{"case-altered prefix", "XPRV" + validXprv[4:], false},
+		{"dummy XPRV repeated A", "XPRV" + strings.Repeat("A", 107), false},
 		{"too short", validXprv[:110], false},
 		{"too long", validXprv + "A", false},
 		{"empty", "", false},
@@ -158,6 +184,8 @@ func TestExtendedPrivateKeyDetectionAndOverlapParity(t *testing.T) {
 		{"plain xprv", "wallet key: " + validXprv},
 		{"plain zprv", "wallet key: " + validZprv},
 		{"plain SLIP-132 Yprv", "wallet key: " + validYprvSLIP},
+		{"case-altered prefix XPRV", "wallet key: XPRV" + validXprv[4:]},
+		{"case-altered prefix xPrv glued", "prefix" + "xPrv" + validXprv[4:] + "TrailingBase58Chars"},
 		{"glued trailing base58", "prefix" + validXprv + "TrailingBase58Chars"},
 		{"decoy prefix smuggling", "xprv" + strings.Repeat("A", 12) + validXprv},
 		{"base64 encoded xprv", "payload=" + base64.StdEncoding.EncodeToString([]byte(validXprv))},
@@ -189,18 +217,66 @@ func TestExtendedPrivateKeyDetectionAndOverlapParity(t *testing.T) {
 	}
 
 	// Random base64 blobs (including explicit mixed-case lookalikes) must not false-positive.
-	raw := make([]byte, 3*1024*1024)
-	var counter [8]byte
-	var block uint64
-	for off := 0; off < len(raw); off += sha256.Size {
-		block++
-		binary.LittleEndian.PutUint64(counter[:], block)
-		sum := sha256.Sum256(counter[:])
-		copy(raw[off:], sum[:])
+	// Keep the full ScanTextForDLP input bounded so -race stays fast, and also
+	// run the regex+validator+overlap path directly across a 4 MB base64 blob.
+	makeRandomBase64 := func(rawLen int) string {
+		raw := make([]byte, rawLen)
+		var counter [8]byte
+		var block uint64
+		for off := 0; off < len(raw); off += sha256.Size {
+			block++
+			binary.LittleEndian.PutUint64(counter[:], block)
+			sum := sha256.Sum256(counter[:])
+			copy(raw[off:], sum[:])
+		}
+		return base64.StdEncoding.EncodeToString(raw)
 	}
-	blob := base64.StdEncoding.EncodeToString(raw) + " XPRV" + strings.Repeat("B", 107) + " xprv" + strings.Repeat("C", 107)
+	blob := makeRandomBase64(64*1024) + " XPRV" + strings.Repeat("B", 107) + " xprv" + strings.Repeat("C", 107)
 	res := s.ScanTextForDLP(context.Background(), blob)
 	if slices.ContainsFunc(res.Findings(), func(m TextDLPMatch) bool { return m.PatternName == "Extended Private Key" }) {
 		t.Fatalf("unexpected Extended Private Key false positive on random base64 blob: %+v", res.Findings())
+	}
+	largeBlob := makeRandomBase64(3*1024*1024) + " XPRV" + strings.Repeat("B", 107) + " xprv" + strings.Repeat("C", 107)
+	if ContextualPatternMatches(largeBlob, re, DLPValidators[config.ValidatorXprv], false, false, nil) {
+		t.Fatal("unexpected Extended Private Key false positive on 4 MB random base64 blob")
+	}
+
+	// Explicit (?i) prefix on a custom or overridden canonical pattern must still enable overlap retry.
+	customCfg := config.Defaults()
+	customCfg.Internal = nil
+	customCfg.DLP.Patterns = []config.DLPPattern{
+		{
+			Name:      "Extended Private Key",
+			Regex:     "(?i)" + config.ExtendedPrivateKeyRegex,
+			Severity:  config.SeverityCritical,
+			Validator: config.ValidatorXprv,
+		},
+	}
+	customScanner := MustNew(customCfg)
+	defer customScanner.Close()
+	customRes := customScanner.ScanTextForDLP(context.Background(), "prefix"+validXprv+"A")
+	if customRes.Clean || !slices.ContainsFunc(customRes.Matches, func(m TextDLPMatch) bool { return m.PatternName == "Extended Private Key" }) {
+		t.Fatalf("explicit (?i) canonical xprv pattern missed glued key: clean=%v matches=%+v", customRes.Clean, customRes.Matches)
+	}
+
+	// Repeated checksum-failing xprv runs must finish cleanly without stalling.
+	repeated := strings.Repeat("xprv", 2048)
+	repRes := s.ScanTextForDLP(context.Background(), repeated)
+	if slices.ContainsFunc(repRes.Findings(), func(m TextDLPMatch) bool { return m.PatternName == "Extended Private Key" }) {
+		t.Fatalf("unexpected Extended Private Key match on repeated xprv run: %+v", repRes.Findings())
+	}
+	if ContextualPatternMatches(strings.Repeat("xprv", 32768), re, DLPValidators[config.ValidatorXprv], false, false, nil) {
+		t.Fatal("unexpected Extended Private Key match on 128 KiB repeated xprv run")
+	}
+}
+
+func BenchmarkValidateXprv(b *testing.B) {
+	invalid := strings.Repeat("xprv", 28)[:xprvLen]
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if validateXprv(invalid) {
+			b.Fatal("unexpected match")
+		}
 	}
 }
