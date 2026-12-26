@@ -3240,7 +3240,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		reason = "request body contains secret patterns"
 	}
 
-	receiptPattern := bodyReceiptPattern(result, reason)
+	receiptPattern := reason
 	// DLP always follows the connection's opening config; promptInjectionHardBlock
 	// records when a live reload turned on prompt-injection blocking.
 	reason = result.refusalTextWithPromptBlock(reason, r.hostname, r.cfg, promptInjectionHardBlock)
