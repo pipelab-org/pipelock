@@ -211,7 +211,9 @@ func (c *Config) EffectiveKillSwitchAPITokenConfigured() bool {
 // not explicitly configure them. A section counts as unconfigured when
 // Enabled is false AND Action is empty. YAML and programmatic
 // configs use the same convention: false plus
-// a nonempty action disables, while the zero value permits defaults.
+// a nonempty action disables, while the zero value permits defaults. The
+// loader has already turned on sections whose YAML names an action but omits
+// `enabled` (applyMCPOmittedEnabled).
 // Tool policy also requires len(Rules)==0. Each auto-enable branch
 // records its decision on info so callers can print operator-facing
 // log messages without replicating the predicate.
@@ -222,9 +224,13 @@ func applyMCPAutoEnable(c *Config, defaultToolPolicyRules func() []ToolPolicyRul
 		info.MCPInputScanningAutoEnabled = true
 	}
 	applyToolScanningAutoEnable(c, info)
-	if !c.MCPToolPolicy.Enabled && c.MCPToolPolicy.Action == "" && len(c.MCPToolPolicy.Rules) == 0 {
+	unconfigured := c.MCPToolPolicy.Action == "" || c.MCPToolPolicy.BuiltInRules
+	if !c.MCPToolPolicy.Enabled && unconfigured && len(c.MCPToolPolicy.Rules) == 0 {
 		c.MCPToolPolicy.Enabled = true
-		c.MCPToolPolicy.Action = ActionWarn
+		c.MCPToolPolicy.BuiltInRules = false
+		if c.MCPToolPolicy.Action == "" {
+			c.MCPToolPolicy.Action = ActionWarn
+		}
 		if defaultToolPolicyRules != nil {
 			c.MCPToolPolicy.Rules = defaultToolPolicyRules()
 		}

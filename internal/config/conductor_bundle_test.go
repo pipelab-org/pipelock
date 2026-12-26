@@ -1073,19 +1073,25 @@ func TestPreserveConductorBundleLocalRuntimeStateAcceptsDormantValidToolPolicyAc
 		"          tool_inventory_baseline: true",
 		"",
 	}, "\n")
-	newCfg, err := LoadBytes([]byte(rawBundleYAML))
-	if err != nil {
-		t.Fatalf("LoadBytes() error = %v", err)
-	}
-
-	if err := PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, rawBundleYAML); err != nil {
-		t.Fatalf("PreserveConductorBundleLocalRuntimeState() error = %v", err)
-	}
-	if newCfg.MCPToolPolicy.Enabled {
-		t.Fatal("bundle action validation should not enable local dormant tool policy")
-	}
-	if got := toolPolicyRuleNames(newCfg.MCPToolPolicy.Rules); !reflect.DeepEqual(got, []string{"local-tool", "dormant-redirect", "dormant-defer", "dormant-baseline-defer"}) {
-		t.Fatalf("tool policy rule names = %v", got)
+	for _, tc := range []struct{ name, body string }{
+		{"explicit disable", rawBundleYAML},
+		{"omitted enabled", strings.Replace(rawBundleYAML, "  enabled: false\n", "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newCfg, err := LoadPolicyBundleBytes([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("LoadPolicyBundleBytes() error = %v", err)
+			}
+			if err := PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, tc.body); err != nil {
+				t.Fatalf("PreserveConductorBundleLocalRuntimeState() error = %v", err)
+			}
+			if newCfg.MCPToolPolicy.Enabled {
+				t.Fatal("bundle action validation should not enable local dormant tool policy")
+			}
+			if got := toolPolicyRuleNames(newCfg.MCPToolPolicy.Rules); !reflect.DeepEqual(got, []string{"local-tool", "dormant-redirect", "dormant-defer", "dormant-baseline-defer"}) {
+				t.Fatalf("tool policy rule names = %v", got)
+			}
+		})
 	}
 }
 
@@ -1246,5 +1252,26 @@ func TestPreserveConductorBundleLocalRuntimeStateCopiesLicenseDisabledRecord(t *
 	}
 	if !reflect.DeepEqual(newCfg.LicenseDisabledAgents, oldCfg.LicenseDisabledAgents) || newCfg.LicenseDisabledReason != oldCfg.LicenseDisabledReason {
 		t.Fatalf("record = %v %q, want %v %q", newCfg.LicenseDisabledAgents, newCfg.LicenseDisabledReason, oldCfg.LicenseDisabledAgents, oldCfg.LicenseDisabledReason)
+	}
+}
+
+// A follower keeps its own scanning switches, so a bundle section that leaves
+// out enabled must not be validated as if the bundle turned it on.
+func TestLoadPolicyBundleIgnoresOmittedMCPEnabled(t *testing.T) {
+	for _, body := range []string{
+		"mcp_input_scanning:\n  action: ask\n",
+		"mcp_tool_scanning:\n  action: ask\n",
+		"mcp_tool_policy:\n  action: redirect\n",
+	} {
+		cfg, err := LoadPolicyBundleBytes([]byte(body))
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if cfg.MCPInputScanning.Enabled || cfg.MCPToolScanning.Enabled || cfg.MCPToolPolicy.Enabled || cfg.MCPToolPolicy.BuiltInRules {
+			t.Fatalf("%q turned a section on", body)
+		}
+		if _, err := LoadBytes([]byte(body)); err == nil {
+			t.Fatalf("%q: a local config must refuse the action", body)
+		}
 	}
 }

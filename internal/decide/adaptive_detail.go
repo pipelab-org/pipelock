@@ -33,16 +33,18 @@ func AdaptiveBlockDetail(category string, score float64, level int, cfg *config.
 }
 
 // AdaptiveBlockMessage explains a refusal without exposing enforcement state.
+// Caller wording stays uniform across transports and does not recommend an
+// admin reset that may be unavailable for the caller's session kind.
 func AdaptiveBlockMessage(category string) string {
-	return fmt.Sprintf("blocked by adaptive enforcement (category=%q); recovery: ask the operator to inspect or reset the session", category)
+	return fmt.Sprintf("blocked by adaptive enforcement (category=%q); recovery: wait for auto-recovery or ask the operator to inspect the session", category)
 }
 
 // AirlockRecoveryDetail reports the separate quarantine timers. Zero disables a
 // tier timer; adaptive score decay cannot release that tier by itself.
 func AirlockRecoveryDetail(tier string, cfg *config.Airlock) string {
 	if cfg == nil {
-		return "airlock recovery unavailable; operator session reset required"
+		return "airlock recovery timers unavailable"
 	}
-	return fmt.Sprintf("airlock tier=%q recovery timers: soft_minutes=%d hard_minutes=%d drain_minutes=%d drain_timeout_seconds=%d; zero disables that timer; wait for tier recovery or operator session reset", tier,
+	return fmt.Sprintf("airlock tier=%q recovery timers: soft_minutes=%d hard_minutes=%d drain_minutes=%d drain_timeout_seconds=%d; zero disables that timer", tier,
 		cfg.Timers.SoftMinutes, cfg.Timers.HardMinutes, cfg.Timers.DrainMinutes, cfg.Timers.DrainTimeoutSeconds)
 }
