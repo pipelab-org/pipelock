@@ -3591,6 +3591,18 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 // (including CONNECT and /fetch inbound headers) cannot earn method-bound grants.
 type headerDLPMethodKey struct{}
 
+// headerDLPUpgradeForwardedKey marks the reverse proxy, where
+// httputil.ReverseProxy sends the client's Upgrade value on an upgrade request.
+type headerDLPUpgradeForwardedKey struct{}
+
+// isUpgradeRequest matches the condition httputil.ReverseProxy uses to keep
+// Upgrade: Connection names it and it has a value.
+func isUpgradeRequest(headers http.Header) bool {
+	return headers.Get("Upgrade") != "" && slices.ContainsFunc(connectionNominations(headers), func(name string) bool {
+		return strings.EqualFold(name, "Upgrade")
+	})
+}
+
 // rewrittenRequestHeaders identifies bytes not forwarded from the client.
 // The hop-by-hop set and Connection nominations follow RFC 7230 section 6.1,
 // matching removeHopByHopHeaders and net/http/httputil (same ASCII-only trim);
@@ -3650,9 +3662,14 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	}()
 	// Sensitive mode also scans headers the proxy strips before sending.
 	rewritten := rewrittenRequestHeaders(headers)
+	upgradeSent, _ := ctx.Value(headerDLPUpgradeForwardedKey{}).(bool)
+	upgradeSent = upgradeSent && isUpgradeRequest(headers)
 	unsent := func(name string) bool {
-		_, stripped := rewritten[http.CanonicalHeaderKey(name)]
-		return stripped
+		canonical := http.CanonicalHeaderKey(name)
+		_, stripped := rewritten[canonical]
+		// Upgrade is always scanned, so it isn't in the rewritten set, but only
+		// a reverse-proxy upgrade request sends it on.
+		return stripped || canonical == "Upgrade" && !upgradeSent
 	}
 	requestMethod, _ := ctx.Value(headerDLPMethodKey{}).(string)
 	matchedHeaders := map[string]struct{}{}
