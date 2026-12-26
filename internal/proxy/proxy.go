@@ -1303,7 +1303,9 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 						blockedErr.receiptPattern = "redirect blocked: redirect headers are not allowed at destination"
 						// A scan that stopped with no finding refuses the hop
 						// but is not evidence of a credential in the headers.
-						if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+						// Configured warnings are retained separately from enforcing matches.
+						if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) &&
+							!slices.ContainsFunc(headerObservation.informational, scanner.TextDLPMatch.IsAuditFinding) {
 							blockedErr.auditClass = audit.BlockClassInfrastructureError
 							redirectReason = "request header scan did not finish: " + headerResult.ScanError
 							blockedErr.detail = "redirect blocked: " + redirectReason
