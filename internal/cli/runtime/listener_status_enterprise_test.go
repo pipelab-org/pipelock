@@ -9,6 +9,8 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +43,43 @@ func installListenerEdition(t *testing.T) {
 func TestMCPProfileUnavailableByLicense(t *testing.T) {
 	installListenerEdition(t)
 	checkUnavailableMCPProfile(t, config.LicenseDisabledProfileRefusal)
+}
+
+func TestListenerStatusDefaultProfile(t *testing.T) {
+	installListenerEdition(t)
+	s, _ := startListenerTest(t, "enforce: true\nagents:\n  _default:\n    mode: audit\n    enforce: false\n")
+	check := func(mode string, enforce, configured bool) {
+		t.Helper()
+		// Compare with the request resolver independently of the report.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health?identity=1", nil)
+		resolved, id := s.proxy.Edition().ResolveAgent(req.Context(), req)
+		if id.SelectionMethod != edition.SelectionFallback || resolved.Config.Mode != mode || resolved.Config.EnforceEnabled() != enforce {
+			t.Fatalf("unexpected shared fallback: %s %s %t", id.SelectionMethod, resolved.Config.Mode, resolved.Config.EnforceEnabled())
+		}
+		r := runtimeReport(t, s)
+		if r.Mode != "balanced" || !r.Enforce || len(r.Listeners) != 1 || r.Listeners[0].Profile != "" || len(r.UnavailableProfiles) != 0 {
+			t.Fatalf("fallback changed the base or invented a listener: %+v", r)
+		}
+		p := r.DefaultProfile
+		if (p != nil) != configured || p != nil && (p.Mode != mode || p.Enforce == nil || *p.Enforce != enforce) {
+			t.Fatalf("reported fallback %+v, want configured=%t mode=%s enforce=%t", p, configured, mode, enforce)
+		}
+	}
+	reload := func(body string) {
+		t.Helper()
+		cfg, err := config.Load(writeServerTestConfig(t, "mode: balanced\nenforce: true\n"+body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Reload(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("audit", false, true)
+	reload("agents:\n  _default:\n    mode: balanced\n")
+	check("balanced", true, true)
+	reload("")
+	check("balanced", true, false)
 }
 
 func TestListenerStatusOmittedByLicense(t *testing.T) {

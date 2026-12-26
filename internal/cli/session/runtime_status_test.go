@@ -23,6 +23,7 @@ func TestReloadStatusListenerReport(t *testing.T) {
 	const window = `"activity":{"since":"2026-11-30T23:00:00Z","through":"2026-12-01T00:00:00Z","requests":{"allowed":0,"blocked":1,"unknown":0,"pending":0},"tunnels":{"allowed":0,"blocked":0,"unknown":0,"pending":0},"websockets":{"allowed":0,"blocked":0,"unknown":0,"pending":0},"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}}`
 	active := strings.Replace(current, `"state":"accepting"`, `"state":"accepting",`+window, 1)
 	named := strings.Replace(current, `"state":"omitted","reason":"license_unavailable"`, `"state":"accepting","bound_address":"[::1]:8001","mode":"strict","enforce":false`, 1)
+	fallback := strings.Replace(current, `"listeners":`, `"default_profile":{"mode":"audit","enforce":false},"listeners":`, 1)
 	noDecision := strings.Replace(active, `,"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}`, "", 1)
 	idle := strings.Replace(noDecision, `"blocked":1,"unknown":0,"pending":0`, `"blocked":0,"unknown":1,"pending":2`, 1)
 	tunnel := strings.NewReplacer(`"tunnels":{"allowed":0`, `"tunnels":{"allowed":1`, `"fetch"`, `"connect"`, `"block"`, `"allow"`).Replace(active)
@@ -34,6 +35,12 @@ func TestReloadStatusListenerReport(t *testing.T) {
 	}{
 		{"current", current, []string{"mode=balanced", "enforce=true", "forwarding=false", "127.0.0.1:8000", "accepting", "reader", "omitted", "license_unavailable", "source", "build_unsupported"}, false},
 		{"effective profile", named, []string{"profile reader", "bound_address=[::1]:8001", "mode=strict  enforce=false"}, false},
+		{"shared fallback", fallback, []string{"base mode=balanced  enforce=true", "fallback _default  mode=audit  enforce=false", "shared  127.0.0.1:8000  accepting"}, false},
+		{"missing fallback enforce", strings.Replace(fallback, `,"enforce":false`, "", 1), nil, true},
+		{"null fallback enforce", strings.Replace(fallback, `"enforce":false`, `"enforce":null`, 1), nil, true},
+		{"unknown fallback mode", strings.Replace(fallback, `"audit"`, `"unknown"`, 1), nil, true},
+		{"unavailable fallback", strings.Replace(fallback, `"source"`, `"_default"`, 1), nil, true},
+		{"shared socket has no single policy", strings.Replace(current, `"state":"accepting"`, `"state":"accepting","mode":"strict","enforce":true`, 1), nil, true},
 		{"decision", active, []string{"HTTP requests", "blocked=1", "last decision", "fetch", "block"}, false},
 		{"open tunnel", tunnel, []string{"CONNECT  allowed=1", "connect  allow"}, false},
 		{"websocket", ws, []string{"WebSocket opens  allowed=0  blocked=1", "websocket  block"}, false},

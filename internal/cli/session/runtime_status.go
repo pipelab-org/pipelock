@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/termsafe"
 )
@@ -26,6 +27,9 @@ func reportedMode(mode string) bool {
 func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 	invalid := errors.New("incomplete or contradictory runtime status")
 	if r.ObservedAt.IsZero() || !reportedMode(r.Mode) || len(r.Listeners) == 0 {
+		return invalid
+	}
+	if r.DefaultProfile != nil && !reportedMode(r.DefaultProfile.Mode) {
 		return invalid
 	}
 	shared := 0
@@ -61,7 +65,7 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 		return invalid
 	}
 	for _, p := range r.UnavailableProfiles {
-		if p.Profile == "" || p.Reason == "" {
+		if p.Profile == "" || p.Reason == "" || (p.Profile == edition.ProfileDefault && r.DefaultProfile != nil) {
 			return invalid
 		}
 	}
@@ -106,8 +110,11 @@ func printRuntimeStatus(out io.Writer, r *proxy.RuntimeStatus) error {
 		return err
 	}
 	var b strings.Builder
-	_, _ = fmt.Fprintf(&b, "runtime %s  mode=%s  enforce=%t  forwarding=%t  websocket=%t  interception=%t  kill_switch=%t\n",
+	_, _ = fmt.Fprintf(&b, "runtime %s  base mode=%s  enforce=%t  forwarding=%t  websocket=%t  interception=%t  kill_switch=%t\n",
 		r.ObservedAt.Format(time.RFC3339), termsafe.Escape(r.Mode), r.Enforce, r.ForwardProxyEnabled, r.WebSocketProxyEnabled, r.TLSInterceptionEnabled, r.KillSwitchActive)
+	if p := r.DefaultProfile; p != nil {
+		_, _ = fmt.Fprintf(&b, "  fallback %s  mode=%s  enforce=%t\n", edition.ProfileDefault, termsafe.Escape(p.Mode), p.Enforce)
+	}
 	for _, l := range r.Listeners {
 		label := "shared"
 		if l.Profile != "" {

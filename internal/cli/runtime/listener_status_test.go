@@ -20,10 +20,14 @@ import (
 
 // Exercise the operator contract separately from the in-process wire types.
 type routeReport struct {
-	Mode       string
-	Enforce    bool
-	ObservedAt time.Time `json:"observed_at"`
-	Listeners  []struct {
+	Mode           string
+	Enforce        bool
+	ObservedAt     time.Time `json:"observed_at"`
+	DefaultProfile *struct {
+		Mode    string
+		Enforce *bool
+	} `json:"default_profile"`
+	Listeners []struct {
 		Profile, Listen, State, Reason string
 		BoundAddress                   string `json:"bound_address"`
 		Activity                       *struct {
@@ -117,6 +121,15 @@ func TestListenerStatusOmittedInput(t *testing.T) {
 	out := fmt.Sprint(r)
 	if len(r.Listeners) != 2 || r.Listeners[1].State != "omitted" || strings.Contains(out, "bad/") || strings.Contains(out, "userinfo") || buf.contains("userinfo") || buf.contains("bad/") {
 		t.Fatalf("raw invalid declarations in report: %s", out)
+	}
+}
+
+func TestListenerStatusUnsupportedDefaultProfile(t *testing.T) {
+	s, _ := startListenerTest(t, "agents:\n  _default:\n    mode: audit\n    enforce: false\n")
+	r := runtimeReport(t, s)
+	if r.Mode != "balanced" || !r.Enforce || r.DefaultProfile != nil || len(r.UnavailableProfiles) != 1 ||
+		r.UnavailableProfiles[0].Profile != "_default" || r.UnavailableProfiles[0].Reason != profileBuildUnsupported {
+		t.Fatalf("unsupported declaration reported as active: %+v", r)
 	}
 }
 

@@ -34,15 +34,23 @@ type ReloadOutcome struct {
 // endpoint only. The enclosing instance and generation identify the runtime.
 // A reload transaction or an older daemon may have no such observation.
 type RuntimeStatus struct {
-	ObservedAt             time.Time            `json:"observed_at"`
-	Mode                   string               `json:"mode"`
-	Enforce                bool                 `json:"enforce"`
-	ForwardProxyEnabled    bool                 `json:"forward_proxy_enabled"`
-	WebSocketProxyEnabled  bool                 `json:"websocket_proxy_enabled"`
-	TLSInterceptionEnabled bool                 `json:"tls_interception_enabled"`
-	KillSwitchActive       bool                 `json:"kill_switch_active"`
-	Listeners              []ListenerStatus     `json:"listeners"`
-	UnavailableProfiles    []UnavailableProfile `json:"unavailable_profiles,omitempty"`
+	ObservedAt             time.Time             `json:"observed_at"`
+	Mode                   string                `json:"mode"`
+	Enforce                bool                  `json:"enforce"`
+	ForwardProxyEnabled    bool                  `json:"forward_proxy_enabled"`
+	WebSocketProxyEnabled  bool                  `json:"websocket_proxy_enabled"`
+	TLSInterceptionEnabled bool                  `json:"tls_interception_enabled"`
+	KillSwitchActive       bool                  `json:"kill_switch_active"`
+	DefaultProfile         *DefaultProfileStatus `json:"default_profile,omitempty"`
+	Listeners              []ListenerStatus      `json:"listeners"`
+	UnavailableProfiles    []UnavailableProfile  `json:"unavailable_profiles,omitempty"`
+}
+
+// DefaultProfileStatus reports the loaded _default policy after inheritance.
+// The shared listener can select other policies on a per-request basis.
+type DefaultProfileStatus struct {
+	Mode    string `json:"mode"`
+	Enforce bool   `json:"enforce"`
 }
 
 // OmitInconsistentActivity drops only the observations whose wall-clock

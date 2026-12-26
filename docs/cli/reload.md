@@ -60,11 +60,20 @@ A mismatch fails the second command and prints no snapshot. The comparison
 happens locally. It detects a different reported run and cannot authenticate
 the endpoint. Send the admin token only to your configured admin service.
 
-The optional `runtime` section reports the loaded mode, enforcement setting,
+The optional `runtime` section reports the base mode and enforcement setting,
 forward and WebSocket proxy settings, TLS interception, kill switch state
 and observation time. Older daemons can omit this section. The reload
 verdict and its exit status still describe the configuration transaction.
 A successful reload can leave an expected port closed.
+
+When the daemon loads an `agents._default` profile, `runtime.default_profile`
+shows its mode and enforcement setting after inheritance, even without a
+dedicated port. For example, the base can have `enforce=true` while the
+fallback has `enforce=false`. The shared port can serve several policies.
+A source address or configured identity can select a different profile.
+Use the [identity check](../identity-diagnostics.md) from the client's
+environment to see how the proxy selected a policy for that request.
+Older daemons can omit `default_profile`.
 
 The command accepts responses up to 1 MiB (1,048,576 bytes). If a complete
 status report is larger, for example because the file declares thousands of

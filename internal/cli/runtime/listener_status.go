@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 )
 
@@ -151,8 +152,15 @@ func (s *Server) runtimeStatus() *proxy.RuntimeStatus {
 	for _, name := range slices.Sorted(maps.Keys(declared)) {
 		reason := disabledProfileReason(cfg, name, known)
 		if reason == "" {
-			if _, ok := ed.LookupProfile(name); !ok || !known[name] {
+			resolved, ok := ed.LookupProfile(name)
+			if !ok || !known[name] || resolved == nil || resolved.Config == nil {
 				reason = profileUnavailable
+			} else if name == edition.ProfileDefault {
+				// A fallback applies even without a dedicated socket. Lookup
+				// alone also succeeds for the base when no profile was loaded.
+				report.DefaultProfile = &proxy.DefaultProfileStatus{
+					Mode: resolved.Config.Mode, Enforce: resolved.Config.EnforceEnabled(),
+				}
 			}
 		}
 		if reason != "" {
