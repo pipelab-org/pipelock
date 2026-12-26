@@ -724,7 +724,7 @@ func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 		return detail
 	}
 	result.DLPMatches = nil
-	if !bodyResultHasFinding(result) {
+	if !result.memoryStopHadEntropy && !bodyResultHasFinding(result) {
 		detail.Class = audit.BlockClassInfrastructureError
 	}
 	return detail
@@ -877,6 +877,8 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
 	observed httpEgressObservation
+	// Preserve audit attribution without changing the memory refusal or its signed pattern.
+	memoryStopHadEntropy bool
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.

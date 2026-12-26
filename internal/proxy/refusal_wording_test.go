@@ -706,17 +706,21 @@ func TestBodyBlockDetailUnread(t *testing.T) {
 
 func TestWebSocketCrossMessageLimitWarning(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		suppress, limit bool
+		name                      string
+		suppress, audience, limit bool
 	}{
-		{"mixed", false, true},
-		{"suppressed", true, true},
-		{"warning only", false, false},
+		{"mixed", false, false, true},
+		{"suppressed", true, false, true},
+		{"allowed destination", false, true, true},
+		{"warning only", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := refusalConfig()
 			cfg.RequestBodyScanning.Enabled = false
 			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: wsSuppressedPattern, Regex: "1e10001", Severity: config.SeverityLow, Action: config.ActionWarn})
+			if tc.audience {
+				cfg.DLP.Patterns[len(cfg.DLP.Patterns)-1].CredentialAudienceHosts = []string{"socket.vendor.example"}
+			}
 			if tc.suppress {
 				cfg.Suppress = []config.SuppressEntry{{Rule: wsSuppressedPattern, Path: wsAllowedTarget}}
 			}
@@ -729,8 +733,9 @@ func TestWebSocketCrossMessageLimitWarning(t *testing.T) {
 			if got := relay.scanClientCrossMessageText(t.Context(), log, tail, msg); got != tc.limit {
 				t.Fatalf("blocked = %v, want %v", got, tc.limit)
 			}
-			if tc.limit && (strings.Contains(buf.String(), "T1048") == tc.suppress ||
-				strings.Contains(buf.String(), audit.BlockClassInfrastructureError) != tc.suppress) {
+			noFinding := tc.suppress || tc.audience
+			if tc.limit && (strings.Contains(buf.String(), "T1048") == noFinding ||
+				strings.Contains(buf.String(), audit.BlockClassInfrastructureError) != noFinding) {
 				t.Errorf("unexpected cross-message classification: %s", buf.String())
 			}
 		})
@@ -747,6 +752,7 @@ func TestBodyBlockDetailMemoryStop(t *testing.T) {
 		t.Errorf("memory stop class = %q", got)
 	}
 	for name, partial := range map[string]BodyScanResult{
+		"entropy": {EntropyFinding: &ContentEntropyFinding{}},
 		"warning": {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote, Warn: true}}},
 		"secret":  {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote}}},
 		"address": {AddressFindings: []addressprotect.Finding{{Explanation: "lookalike"}}},
