@@ -111,7 +111,8 @@ func requestMemoryGuidance() RemediationGuidance {
 // IsUnreadBodyReason reports a body Pipelock withheld because it could not read
 // it, not because a finding matched. Both share the parse_error block reason.
 func IsUnreadBodyReason(reason string) bool {
-	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || reason == RequestMemoryReason
+	base, _ := CutRefusalNotes(reason)
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || base == RequestMemoryReason
 }
 
 // isBodySizeLimitReason recognizes the size refusals emitted by request-body inspection.
@@ -175,9 +176,7 @@ func findingBeforeUnread(reason string) (findingAndUnread, bool) {
 	}
 	switch {
 	case strings.HasPrefix(reason, secretAndUnreadPrefix):
-		// The pattern names end where the unread-upload clause begins. A
-		// fixed JSON inspection limit is not lifted by suppression.
-		names, _, _ := strings.Cut(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "), "; ")
+		names := bodyRefusalNames(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
 		if finding, ok := inspectionLimitUnreadFinding(names); ok {
 			return finding, true
 		}
@@ -680,7 +679,7 @@ func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
 					Immutable:    true,
 				}, true
 			}
-			if !strings.HasPrefix(clause, "compressed content (") || !strings.HasSuffix(clause, ") cannot be inspected") {
+			if !strings.HasPrefix(clause, compressionKindReasonPrefix) || !strings.HasSuffix(clause, ") cannot be inspected") {
 				continue
 			}
 			if _, combined := findingBeforeUnread(reason); combined {
@@ -729,6 +728,38 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 	return inspectionLimitReasonNames(label, reason, jsonInspectionLimitInNames)
 }
 
+// Notes a request-body refusal can carry after its pattern names.
+const (
+	RefusalWarningNote    = "warning only: "
+	RefusalScanFailedNote = "request body scan failed: "
+)
+
+// CutRefusalNotes splits a refusal's pattern names from the notes after them.
+// It cuts only at a generated note, because a configured pattern name can
+// contain "; " itself.
+func CutRefusalNotes(names string) (patterns, notes string) {
+	end := len(names)
+	for _, note := range []string{RefusalWarningNote, RefusalScanFailedNote} {
+		if i := strings.Index(names, "; "+note); i >= 0 {
+			end = min(end, i)
+		}
+	}
+	return names[:end], strings.TrimPrefix(names[end:], "; ")
+}
+
+// bodyRefusalNames reads the ", "-joined pattern names at the start of a body
+// refusal, for finding a fixed inspection limit among them. Clauses follow the
+// names after "; ", so each entry is read only up to it. A limit written after
+// "; " inside a configured pattern name is therefore not taken for the limit.
+func bodyRefusalNames(rest string) string {
+	names, _ := CutRefusalNotes(rest)
+	entries := strings.Split(names, ", ")
+	for i := range entries {
+		entries[i], _, _ = strings.Cut(entries[i], "; ")
+	}
+	return strings.Join(entries, ", ")
+}
+
 // inspectionLimitReasonNames reports whether a generated reason of one of the
 // known formats lists a pattern accepted by inNames.
 func inspectionLimitReasonNames(label, reason string, inNames func(string) bool) bool {
@@ -757,13 +788,17 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			return inNames(names)
+			return inNames(bodyRefusalNames(names))
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
 			if names, ok := strings.CutPrefix(reason, prefix); ok {
-				// URL DLP emits severity; WebSocket DLP emits names only,
-				// optionally followed by its adaptive-enforcement annotation.
+				// URL DLP ("DLP match: " / "core DLP match: ") emits severity
+				// without body refusal notes; WebSocket/reverse body DLP
+				// ("DLP: ") can carry trailing refusal notes after the names.
+				if prefix == "DLP: " {
+					names = bodyRefusalNames(names)
+				}
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
 				return inNames(names)
@@ -845,7 +880,7 @@ func isCompressionReasonEnvelope(reason string) bool {
 		"response scan incomplete: ",
 		injectionInspectionPrefix,
 		compressionLimitReason,
-		"compressed content (",
+		compressionKindReasonPrefix,
 	} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
@@ -976,6 +1011,11 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	if strings.HasSuffix(reason, UnscannedEncodingSuffix) {
 		return unscannedEncodingGuidance(), true
 	}
+	// A warning-only match found before the stop keeps its own scanner label, so
+	// this routes on the reason and not on the label.
+	if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
+		return requestMemoryGuidance(), true
+	}
 	if label == AuditContract && reason == "MCP contract evaluation failed" {
 		return RemediationGuidance{
 			OperatorKnob: "The live-lock contract could not be evaluated. Restore the active contract loader or correct the invalid contract state and retry; changing a rule's allow/block action does not repair an evaluation failure.",
@@ -1062,9 +1102,6 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "Reduce the request body size, or raise `request_body_scanning.max_body_bytes` only to the largest verified body this route needs. Bodies over this ceiling block regardless of `request_body_scanning.action`.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
-		}
-		if reason == RequestMemoryReason {
-			return requestMemoryGuidance(), true
 		}
 		return GuidanceFor(label)
 	case ScannerSubdomainEntropy:
