@@ -241,6 +241,45 @@ func readEgressTestConnect(t *testing.T, conn net.Conn, target string) {
 	}
 }
 
+func TestListenerActivityInterceptAdmission(t *testing.T) {
+	const host = "origin.vendor.example"
+	var receipts *receiptProxyHelper
+	var activity ListenerActivity
+	activity.Start()
+	done := make(chan struct{})
+	addr, roots, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+		airlockDrainProxyConfig(cfg)
+		cfg.FlightRecorder.RequireReceipts = true
+		cfg.DNS.HostOverrides = map[string][]string{host: {"192.0.2.1"}}
+	}, nil, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			next.ServeHTTP(w, r.WithContext(activity.WithContext(r.Context())))
+		})
+	}, func(p *Proxy) {
+		receipts = newReceiptProxyHelperWithMetrics(t, p.metrics)
+		p.receiptEmitterPtr.Store(receipts.emitter)
+		setupForcedScopedDrain(t, p, agentAnonymous, airlockSessionKeyClientIP, host)
+	})
+	t.Cleanup(cleanup)
+	conn := dialProxy(t, addr)
+	t.Cleanup(func() { _ = conn.Close() })
+	readEgressTestConnect(t, conn, host+":443")
+	// The scoped drain takes effect at registration, after the CONNECT 200
+	// but before interception can start. The handshake must not succeed.
+	client := tls.Client(conn, &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := client.HandshakeContext(t.Context()); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected immediate refusal, got %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("CONNECT handler did not finish")
+	}
+	requireTunnelDecision(t, &activity, DecisionCounts{Blocked: 1}, config.ActionBlock)
+	requireEgressConnectOutcome(t, receipts.findReceipts(t), "airlock")
+}
+
 // TestEgressProxyKillSwitchFailedHandshakeStatus covers the watcher closing
 // the client before the CONNECT 200 is written: the outcome keeps the
 // kill-switch reason and must not claim a 200 that never reached the client.
@@ -251,10 +290,14 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 		name    string
 		effects bool
 		kill    bool
+		verify  bool
 	}{
-		{"legacy", false, true},
-		{"effects", true, true},
-		{"write failure without kill switch", true, false},
+		{"legacy", false, true, false},
+		{"effects", true, true, false},
+		{"legacy write failure without SNI", false, false, false},
+		{"effects write failure without SNI", true, false, false},
+		{"legacy write failure before SNI", false, false, true},
+		{"effects write failure before SNI", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -265,8 +308,7 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			cfg.Internal = nil
 			cfg.EgressProxy.URL = parent.URL
 			cfg.ForwardProxy.Enabled = true
-			verify := false
-			cfg.ForwardProxy.SNIVerification = &verify
+			cfg.ForwardProxy.SNIVerification = &tc.verify
 			cfg.FlightRecorder.RequireReceipts = true
 			ks := killswitch.New(cfg)
 			logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
@@ -325,9 +367,10 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			if tc.kill {
 				requireTunnelDecision(t, &activity, DecisionCounts{Blocked: 1}, config.ActionBlock)
 			} else if got := activity.Snapshot(); got.Tunnels != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
-				t.Fatalf("write failure without a decision: %+v last=%+v", got.Tunnels, got.LastDecision)
+				t.Errorf("write failure without a decision: %+v last=%+v", got.Tunnels, got.LastDecision)
 			}
 			if tc.effects {
+				closeTestReceiptRecorder(t, rph.rec)
 				// v3 mode writes no legacy outcome; the signed stream must not
 				// claim the CONNECT 200 reached the client.
 				var delivery string
@@ -344,6 +387,12 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			for _, got := range rph.findReceipts(t) {
 				if got.ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
 					continue
+				}
+				if !tc.kill {
+					if got.ActionRecord.Pattern != "status=unknown bytes=unknown reason=incomplete" {
+						t.Fatalf("failed write outcome = %q, want unknown status and bytes", got.ActionRecord.Pattern)
+					}
+					return
 				}
 				if !strings.Contains(got.ActionRecord.Pattern, "reason="+killSwitchActiveReason) || strings.Contains(got.ActionRecord.Pattern, "status=200") {
 					t.Fatalf("CONNECT outcome = %q, want kill-switch reason without status=200", got.ActionRecord.Pattern)

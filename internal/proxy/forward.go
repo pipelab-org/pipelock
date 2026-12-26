@@ -1015,26 +1015,22 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	} else if !evidence.awaitsRelease() {
 		evidence.closeIdleTunnel()
 	}
-	if p.receiptEffects.enabled && handshakeErr != nil {
+	// A failed write cannot confirm delivery of the CONNECT response.
+	// A later read error would look like a server-name refusal.
+	if handshakeErr != nil {
 		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
 			activity.finish(config.ActionBlock)
+			outcomeBytes = 0
+			outcomeReason = killSwitchActiveReason
 		}
 		p.logger.LogError(targetCtx, handshakeErr)
 		return
 	}
-	p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
+	p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, true)
 	// A 200 only lets the client start the handshake. The tunnel can still
 	// be refused by the server name or session checks below.
 	if shouldIntercept {
-		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
-	}
-	if handshakeErr != nil && errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
-		// The watcher closed the client before the 200 reached it, so the
-		// status stays unknown; only the kill-switch reason is established.
-		activity.finish(config.ActionBlock)
-		outcomeBytes = 0
-		outcomeReason = killSwitchActiveReason
-		return
+		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, true)
 	}
 
 	// SNI verification: read ClientHello via Peek, check SNI matches CONNECT
@@ -1128,9 +1124,22 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
-		if handshakeErr == nil {
-			activity.finish(config.ActionAllow)
+		// Registration can synchronously cancel a quarantined tunnel.
+		// A later cancellation cannot undo an earlier admission.
+		if cause := context.Cause(interceptCtx); cause != nil {
+			outcomeStatus = strconv.Itoa(http.StatusOK)
+			outcomeBytes = 0
+			switch {
+			case errors.Is(cause, errAirlockTerminated):
+				activity.finish(config.ActionBlock)
+				outcomeReason = "airlock"
+			case errors.Is(cause, errConnectKillSwitch):
+				activity.finish(config.ActionBlock)
+				outcomeReason = killSwitchActiveReason
+			}
+			return
 		}
+		activity.finish(config.ActionAllow)
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
@@ -1209,9 +1218,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = killSwitchActiveReason
 		return
 	}
-	if handshakeErr == nil {
-		activity.finish(config.ActionAllow)
-	}
+	activity.finish(config.ActionAllow)
 	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())
