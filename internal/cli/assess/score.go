@@ -33,6 +33,8 @@ const (
 	verifyStatusInactive = "inactive"
 	verifyStatusNA       = "not_applicable"
 
+	verifyCheckInjection = "scanning_injection"
+
 	verifyCatScanning    = "scanning"
 	verifyCatContainment = "containment"
 
@@ -327,10 +329,11 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 	}
 }
 
-// optionalCheckOff reports whether a check didn't run because the config leaves
-// an optional control off. It is reported but doesn't count against the score.
+// optionalCheckOff reports whether the injection check didn't run because the
+// config leaves the optional built-in wording rules off. It is reported but
+// doesn't count against the score. No other check is optional.
 func optionalCheckOff(c diag.VerifyReportCheck) bool {
-	return c.Status == verifyStatusInactive && c.Evidence[diag.VerifyEvidenceOptional] == "true"
+	return c.Name == verifyCheckInjection && c.Status == verifyStatusInactive && c.Evidence[diag.VerifyEvidenceOptional] == "true"
 }
 
 // scoreMCPProtection produces the MCP protection section from discover output.

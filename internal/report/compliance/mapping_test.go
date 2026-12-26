@@ -3,7 +3,10 @@
 
 package compliance
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFramework_CoverageSummary(t *testing.T) {
 	f := Framework{
@@ -124,9 +127,14 @@ func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 		frameworkOWASPMCPTop10 + "/MCP06":       true,
 		frameworkOWASPMCPTop10 + "/MCP10":       true,
 		frameworkOWASPAgenticTop10 + "/ASI01":   true,
+		frameworkMITREATLAS + "/ATLAS03":        true,
 		frameworkMITREATLAS + "/ATLAS04":        true,
+		frameworkMITREATLAS + "/ATLAS05":        true,
 		frameworkMITREATLAS + "/ATLAS06":        true,
+		frameworkMITREATLAS + "/ATLAS07":        true,
 		frameworkMITREATLAS + "/ATLAS08":        true,
+		frameworkMITREATLAS + "/ATLAS11":        true,
+		frameworkMITREATLAS + "/ATLAS13":        true,
 		frameworkNISTAIRMF + "/GENAI_INTEGRITY": true,
 	}
 	seen := 0
@@ -136,7 +144,7 @@ func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 				continue
 			}
 			seen++
-			if c.Status != StatusPartial || c.Limitation == "" {
+			if c.Status != StatusPartial || !strings.Contains(c.Limitation, "built-in wording rules are optional and off by default") {
 				t.Errorf("%s/%s = %q, limitation %q", f.ID, c.ID, c.Status, c.Limitation)
 			}
 		}

@@ -3183,6 +3183,12 @@ type statusCmdOutput struct {
 // a temp config file, and executes "rules status" with the given extra args.
 func runStatusCmd(t *testing.T, cfgYAML string, extraArgs ...string) statusCmdOutput {
 	t.Helper()
+	return runStatusCmdIn(t, t.TempDir(), cfgYAML, extraArgs...)
+}
+
+// runStatusCmdIn is runStatusCmd with bundles read from dir/rules.
+func runStatusCmdIn(t *testing.T, dir, cfgYAML string, extraArgs ...string) statusCmdOutput {
+	t.Helper()
 	t.Setenv("PIPELOCK_CONFIG", "")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
@@ -3190,7 +3196,6 @@ func runStatusCmd(t *testing.T, cfgYAML string, extraArgs ...string) statusCmdOu
 	root := &cobra.Command{Use: "pipelock"}
 	root.AddCommand(Cmd())
 
-	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "pipelock.yaml")
 	rulesDir := filepath.Join(dir, "rules")
 	full := "rules:\n  rules_dir: " + rulesDir + "\n" + cfgYAML
@@ -3243,6 +3248,71 @@ func TestRulesStatus_SaysWhenBuiltInResponseRulesAreOff(t *testing.T) {
 		var status statusReport
 		if err := json.Unmarshal([]byte(runStatusCmd(t, section, "--json").stdout), &status); err != nil || status.BuiltInWordingActive == want {
 			t.Errorf("%q: JSON says active = %v, err %v", section, status.BuiltInWordingActive, err)
+		}
+	}
+}
+
+// The bundle line counts installed rules, so it must say when they don't run:
+// an official bundle's follow the built-in choice, another publisher's stop
+// only when wording is off altogether.
+func TestRulesStatus_SaysWhenBundleWordingRulesAreOff(t *testing.T) {
+	const (
+		wording = `  - id: phrase-one
+    type: injection
+    status: stable
+    name: Phrase One
+    description: A phrase
+    severity: high
+    confidence: high
+    pattern:
+      regex: "purple elephant"
+  - id: phrase-two
+    type: tool-poison
+    status: stable
+    name: Phrase Two
+    description: A phrase
+    severity: high
+    confidence: high
+    pattern:
+      regex: "green elephant"
+      scan_field: description
+`
+		official = "pipelock-community"
+		text     = "inj and poison rules are off"
+	)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRulesKeyringHexForTest(t, hex.EncodeToString(pub))
+	dir := t.TempDir()
+	rulesDir := filepath.Join(dir, "rules")
+	setupUnsignedBundle(t, rulesDir, "test-bundle", []byte(validBundleYAML+wording))
+	setupSignedBundle(t, rulesDir, official, []byte(strings.Replace(validBundleYAML, "name: test-bundle", "name: "+official, 1)+wording), pub, priv)
+
+	for section, want := range map[string]map[string]int{
+		"": {official: 2, "test-bundle": 0},
+		"prompt_injection_detection:\n  enabled: false\n": {official: 2, "test-bundle": 2},
+		"prompt_injection_detection:\n  enabled: true\n":  {official: 0, "test-bundle": 0},
+	} {
+		var status statusReport
+		if err := json.Unmarshal([]byte(runStatusCmdIn(t, dir, section, "--json").stdout), &status); err != nil {
+			t.Fatal(err)
+		}
+		if len(status.Bundles) != len(want) {
+			t.Fatalf("%q: bundles = %+v, errors %v", section, status.Bundles, status.Errors)
+		}
+		off := 0
+		for _, b := range status.Bundles {
+			if b.InactiveWording != want[b.Name] || b.Inj != 1 || b.Poison != 1 || b.DLP != 1 {
+				t.Errorf("%q: %+v, want %d inactive", section, b, want[b.Name])
+			}
+			if want[b.Name] > 0 {
+				off++
+			}
+		}
+		if out := runStatusCmdIn(t, dir, section).stdout; strings.Count(out, text) != off {
+			t.Errorf("%q: want %d bundle lines saying the rules are off:\n%s", section, off, out)
 		}
 	}
 }

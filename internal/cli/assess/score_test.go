@@ -1032,7 +1032,8 @@ func TestVerifyInstallInactiveStillScoredAndReported(t *testing.T) {
 	report := &diag.VerifyReport{
 		Checks: []diag.VerifyReportCheck{
 			{Name: "config_valid", Category: verifyCatScanning, Status: verifyStatusPass},
-			{Name: "browser_shield", Category: verifyCatScanning, Status: verifyStatusInactive, Detail: "off by config: browser_shield is disabled"},
+			// Only the injection check can be optional, whatever a row claims.
+			{Name: "browser_shield", Category: verifyCatScanning, Status: verifyStatusInactive, Detail: "off by config: browser_shield is disabled", Evidence: map[string]string{diag.VerifyEvidenceOptional: "true"}},
 			{Name: "no_direct_http", Category: verifyCatContainment, Status: verifyStatusNA},
 		},
 	}

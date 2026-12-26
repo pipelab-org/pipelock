@@ -285,6 +285,8 @@ Uses the same config resolution as runtime for accurate reporting.`,
 					Inj:     lb.Injection,
 					Poison:  lb.ToolPoison,
 					Signed:  !lb.Unsigned,
+
+					InactiveWording: inactiveBundleWording(cfg, lb),
 				})
 			}
 
@@ -328,8 +330,12 @@ Uses the same config resolution as runtime for accurate reporting.`,
 			}
 
 			for _, b := range status.Bundles {
-				_, _ = fmt.Fprintf(out, "Bundle:   %-25s v%-12s %s (%d DLP, %d inj, %d poison)\n",
-					b.Name, b.Version, b.Tier, b.DLP, b.Inj, b.Poison)
+				inactive := ""
+				if b.InactiveWording > 0 {
+					inactive = "; inj and poison rules are off"
+				}
+				_, _ = fmt.Fprintf(out, "Bundle:   %-25s v%-12s %s (%d DLP, %d inj, %d poison%s)\n",
+					b.Name, b.Version, b.Tier, b.DLP, b.Inj, b.Poison, inactive)
 			}
 
 			if len(status.Errors) > 0 {
@@ -395,6 +401,20 @@ type bundleStatus struct {
 	Inj     int    `json:"injection"`
 	Poison  int    `json:"tool_poison"`
 	Signed  bool   `json:"signed"`
+	// InactiveWording counts the injection and tool_poison rules above that the
+	// wording settings keep from running.
+	InactiveWording int `json:"inactive_wording,omitempty"`
+}
+
+// inactiveBundleWording counts a bundle's wording rules that don't run. All of
+// them stop when wording is off altogether, and those of official bundles also
+// stop when the config doesn't ask for the built-in rules.
+func inactiveBundleWording(cfg *config.Config, lb domrules.LoadedBundle) int {
+	if cfg.OperatorLanguageMode() == config.ActionAllow ||
+		cfg.BuiltInLanguageMode() == config.ActionAllow && domrules.IsOfficialBundle(lb.Name) {
+		return lb.Injection + lb.ToolPoison
+	}
+	return 0
 }
 
 // acquireRulesLock is defined in rules_lock_unix.go and rules_lock_windows.go.
