@@ -343,6 +343,7 @@ as one event, even if the entry or span contains no action receipts.
 
 A queued batch carries a signed count of action receipts the producer
 recorded as lost before enqueue across all sessions on the follower.
+The count resets with each queued batch. It isn't a running total.
 When a terminal refusal or exhausted retries send a batch to the
 dead-letter directory, the follower records a `drop` event. That loss
 doesn't enter the signed count on later batches.
@@ -350,6 +351,10 @@ doesn't enter the signed count on later batches.
 A queued record that fails its corruption check moves to the dead-letter
 directory without a `drop` event or a change to the signed count. Check
 `pipelock_conductor_audit_queue_dead` and the `dead/` directory.
+
+An encrypted record that still parses but fails decryption stays in
+`pending/` or `inflight/`. It adds no `drop` event, and the follower
+refuses to start while the record is there.
 
 When a storage sync fails or a reload retires a damaged run, the recorder
 tells the producer which session lost its open span. The next batch that
