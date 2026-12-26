@@ -57,6 +57,25 @@ func TestCheckCmdAllowsNamedAgentsWithoutCompatibilityRequirement(t *testing.T) 
 	if !strings.Contains(buf.String(), "Config validation: OK") {
 		t.Fatalf("ordinary config validation did not report success:\n%s", buf.String())
 	}
+	if !strings.Contains(buf.String(), "this build cannot apply named agent profiles") {
+		t.Fatalf("missing build advisory:\n%s", buf.String())
+	}
+}
+
+func TestCheckAgentListenerAdvisory(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Agents = map[string]config.AgentProfile{"worker": {Listeners: []string{"127.0.0.1:8889"}}}
+	cfg.Containment.AgentListener = cfg.Agents["worker"].Listeners[0]
+	const want = "cannot open containment.agent_listener"
+	if got := strings.Join(checkConfigAdvisories(cfg), "\n"); !strings.Contains(got, want) {
+		t.Fatalf("no notice of missing containment route: %s", got)
+	}
+	original := config.ValidateAgentsFunc
+	config.ValidateAgentsFunc = func(*config.Config) error { return nil }
+	t.Cleanup(func() { config.ValidateAgentsFunc = original })
+	if got := strings.Join(checkConfigAdvisories(cfg), "\n"); strings.Contains(got, want) {
+		t.Fatalf("reported unsupported route on profile-capable build: %s", got)
+	}
 }
 
 func TestCheckBuildConfigCompatibilityAllowsDefaultProfileAndEnterprise(t *testing.T) {
