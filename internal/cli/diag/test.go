@@ -95,14 +95,14 @@ that all expected attacks are blocked and no false positives are triggered.
 Each vector exercises a specific scanner layer (DLP, blocklist, entropy,
 scheme enforcement, response scanning, MCP scanning). Vectors that target
 disabled scanners are skipped, and reported as configuration gaps. Vectors
-that need the built-in wording rules are skipped while those are off,
+that need the optional built-in wording rules are skipped while those are off,
 and are not gaps unless you name that category with --category.
 
 Use --fail-on-gap in CI to ensure skipped security categories fail the
 gate. Without it, a config that disables most scanners can still exit 0.
 
 Exit codes:
-  0  All vectors passed (no gaps when --fail-on-gap is set)
+  0  Every vector that ran passed (and no gaps when --fail-on-gap is set)
   1  One or more vectors failed, or gaps detected with --fail-on-gap
   2  Config load error
 
@@ -226,11 +226,11 @@ func buildSkipSet(cfg *config.Config) map[string]string {
 	return skip
 }
 
-// optionalWordingSkip skips vectors that have nothing to test while wording
-// rules are off. These are not gaps.
+// optionalWordingSkip skips vectors an off optional rule leaves nothing to
+// test. These are not gaps.
 func optionalWordingSkip(cfg *config.Config, v testVector) string {
-	if v.BuiltInPhrase && cfg.PromptInjectionMode() == config.ActionAllow {
-		return "built-in prompt-injection wording rules are off"
+	if v.BuiltInPhrase && cfg.BuiltInLanguageMode() == config.ActionAllow {
+		return "built-in prompt-injection wording rules are optional and off"
 	}
 	if v.NeedsWording && cfg.PromptInjectionMode() == config.ActionAllow {
 		return "no wording rule is on to check this content"

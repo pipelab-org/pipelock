@@ -18,7 +18,7 @@ func TestCanonicalStats(t *testing.T) {
 	cfg := Defaults()
 
 	dlpCount := len(cfg.DLP.Patterns)
-	responseCount := len(cfg.ResponseScanning.Patterns)
+	responseCount := len(BuiltInLanguageRules()) // opt-in
 	// Chain patterns are built-in to the matcher, not in config.
 	// Count from the chains package source as a cross-check.
 	chainCount := 10 // builtInPatterns in internal/mcp/chains/matcher.go

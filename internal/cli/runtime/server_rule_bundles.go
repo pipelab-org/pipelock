@@ -6,6 +6,7 @@ package runtime
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -150,16 +151,49 @@ func (d bundleCoverageDrop) Reason() string {
 	return "clean bundle removal dropped live patterns: " + strings.Join(parts, ", ")
 }
 
+// filterInertWordingWarning drops the phrase-setting downgrade when no phrase
+// rule was running: with nothing to weaken, strict mode must not refuse it.
+func filterInertWordingWarning(oldCfg, newCfg *config.Config, oldToolPoison []*tools.ExtraPoisonPattern, warnings []config.ReloadWarning) []config.ReloadWarning {
+	if oldCfg.BuiltInLanguageMode() != config.ActionAllow || (oldCfg.ResponseScanning.Enabled && len(oldCfg.ResponseScanning.Patterns) > 0) || len(oldToolPoison) > 0 ||
+		newCfg.OperatorLanguageMode() == oldCfg.OperatorLanguageMode() {
+		return warnings
+	}
+	return slices.DeleteFunc(slices.Clone(warnings), func(w config.ReloadWarning) bool { return w.Field == "prompt_injection_detection" })
+}
+
+// runningBundleToolRules returns the bundle tool rules in use. Only the MCP
+// listener scans tool definitions here, and only while tool scanning is on.
+func (s *Server) runningBundleToolRules(cfg *config.Config) []*tools.ExtraPoisonPattern {
+	if !s.hasMCPListen || !cfg.MCPToolScanning.Enabled {
+		return nil
+	}
+	return s.currentMCPToolExtraPoison()
+}
+
+// bundlePhraseRulesToKeep returns the phrase rules a reload must not lose to a
+// missing or broken bundle. When the new config turns the built-in phrase rules
+// off, those in official bundles stop too. The setting did that, not the
+// bundle, and config.ValidateReload reports it.
+func bundlePhraseRulesToKeep(oldCfg, newCfg *config.Config, oldToolPoison []*tools.ExtraPoisonPattern) ([]config.ResponseScanPattern, []*tools.ExtraPoisonPattern) {
+	response := oldCfg.ResponseScanning.Patterns
+	if newCfg.BuiltInLanguageMode() != config.ActionAllow {
+		return response, oldToolPoison
+	}
+	return slices.DeleteFunc(slices.Clone(response), func(p config.ResponseScanPattern) bool { return rules.IsOfficialBundle(p.Bundle) }),
+		slices.DeleteFunc(slices.Clone(oldToolPoison), func(p *tools.ExtraPoisonPattern) bool { return p != nil && rules.IsOfficialBundle(p.Bundle) })
+}
+
 func cleanBundleCoverageDrops(oldCfg, newCfg *config.Config, oldToolPoison []*tools.ExtraPoisonPattern, newToolPoison []rules.CompiledToolPoisonRule) []bundleCoverageDrop {
 	if oldCfg == nil || newCfg == nil {
 		return nil
 	}
+	oldResponse, oldToolPoison := bundlePhraseRulesToKeep(oldCfg, newCfg, oldToolPoison)
 	dropsByBundle := make(map[string]*bundleCoverageDrop)
 	for _, dropped := range removedBundleDLPPatternDrops(oldCfg.DLP.Patterns, newCfg.DLP.Patterns) {
 		drop := coverageDropForBundle(dropsByBundle, dropped.Bundle)
 		drop.DLP++
 	}
-	for _, dropped := range removedBundleResponsePatternDrops(oldCfg.ResponseScanning.Patterns, newCfg.ResponseScanning.Patterns) {
+	for _, dropped := range removedBundleResponsePatternDrops(oldResponse, newCfg.ResponseScanning.Patterns) {
 		drop := coverageDropForBundle(dropsByBundle, dropped.Bundle)
 		drop.Response++
 	}

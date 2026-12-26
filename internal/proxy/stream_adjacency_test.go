@@ -202,7 +202,7 @@ func TestStreamInjectionAdjacency(t *testing.T) {
 }
 
 func BenchmarkWSUpstreamCrossMessageCleanRepeatedContent(b *testing.B) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 	relay := &wsRelay{cfg: cfg, scanner: sc, proxy: &Proxy{metrics: metrics.New(), logger: audit.NewNop()}, scanText: true, targetURL: "https://api.vendor.example"}

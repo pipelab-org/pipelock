@@ -315,6 +315,39 @@ func TestSessionAPI_HandleInspect_AdaptiveRecoveryHint(t *testing.T) {
 	}
 }
 
+func TestSessionAPI_HandleInspect_InvocationAdaptiveRecoveryHint(t *testing.T) {
+	for _, key := range []string{"mcp-stdio-42", "mcp-http-99", "mcp-ws-7"} {
+		t.Run(key, func(t *testing.T) {
+			sm, cleanup := setupSessionAPITestManager(t)
+			defer cleanup()
+
+			sess := sm.GetOrCreate(key)
+			sess.RecordSignal(session.SignalBlock, 1.0)
+
+			handler := newTestSessionAPIHandler(t, sm)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sessions/"+key, nil)
+			req.Header.Set("Authorization", "Bearer "+testSessionAPIToken)
+			w := httptest.NewRecorder()
+
+			handler.HandleInspect(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			var detail SessionDetail
+			if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if detail.RecoverHint != invocationAdaptiveRecoverHint {
+				t.Fatalf("recover_hint = %q, want %q", detail.RecoverHint, invocationAdaptiveRecoverHint)
+			}
+			if strings.Contains(detail.RecoverHint, "pipelock session reset") {
+				t.Fatalf("invocation recover_hint recommended unavailable admin reset: %q", detail.RecoverHint)
+			}
+		})
+	}
+}
+
 func TestSessionAPI_HandleTask_Success(t *testing.T) {
 	sm, cleanup := setupSessionAPITestManager(t)
 	defer cleanup()

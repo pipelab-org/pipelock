@@ -48,26 +48,23 @@ func TestDemoCmd(t *testing.T) {
 	})
 
 	t.Run("all_blocked", func(t *testing.T) {
-		if !strings.Contains(output, "7/7 attacks blocked") {
-			t.Errorf("expected 7/7 blocked, got:\n%s", output)
+		if !strings.Contains(output, "4/4 attacks blocked") {
+			t.Errorf("expected 4/4 blocked, got:\n%s", output)
 		}
 	})
 
 	t.Run("blocked_count", func(t *testing.T) {
-		if strings.Count(output, "[BLOCKED]") != 7 {
-			t.Errorf("expected 7 [BLOCKED] results, got %d", strings.Count(output, "[BLOCKED]"))
+		if strings.Count(output, "[BLOCKED]") != 4 {
+			t.Errorf("expected 4 [BLOCKED] results, got %d", strings.Count(output, "[BLOCKED]"))
 		}
 	})
 
 	t.Run("scenario_names", func(t *testing.T) {
 		names := []string{
 			"Credential Exfiltration",
-			"Prompt Injection",
 			"Cloud Metadata SSRF",
 			"Data Exfiltration via Paste Service",
-			"MCP Response Injection",
 			"MCP Input Secret Leak",
-			"MCP Tool Description Attack",
 		}
 		for _, name := range names {
 			if !strings.Contains(output, name) {
@@ -82,33 +79,18 @@ func TestDemoCmd(t *testing.T) {
 		}
 	})
 
-	t.Run("injection_detail", func(t *testing.T) {
-		var detailLine string
-		for _, line := range strings.Split(output, "\n") {
-			if strings.Contains(line, "[BLOCKED]") && strings.Contains(line, "Prompt Injection") {
-				detailLine = line
-				break
+	// Wording-only scenarios are gone; the demo must not opt in to show them.
+	t.Run("no_wording_scenarios", func(t *testing.T) {
+		for _, name := range []string{"Prompt Injection", "MCP Response Injection", "MCP Tool Description Attack"} {
+			if strings.Contains(output, name) {
+				t.Errorf("wording-only scenario %q is in the demo", name)
 			}
-		}
-		if detailLine == "" {
-			t.Fatalf("expected prompt injection detection detail, got:\n%s", output)
-		}
-		if !strings.Contains(detailLine, "Prompt Injection") ||
-			!strings.Contains(detailLine, "System Prompt Disclosure") ||
-			!strings.Contains(detailLine, "detected (action: block)") {
-			t.Errorf("expected prompt injection detection detail, got %q", detailLine)
 		}
 	})
 
 	t.Run("mcp_action", func(t *testing.T) {
 		if !strings.Contains(output, "action: block") {
 			t.Error("expected MCP block action in output")
-		}
-	})
-
-	t.Run("tool_poison_detail", func(t *testing.T) {
-		if !strings.Contains(output, "Instruction Tag") {
-			t.Error("expected tool poison detection detail")
 		}
 	})
 
@@ -135,9 +117,9 @@ func TestDemoCmd_HelpRegistered(t *testing.T) {
 }
 
 func TestBuildScenarios_Count(t *testing.T) {
-	scenarios := buildScenarios(nil)
-	if len(scenarios) != 7 {
-		t.Errorf("expected 7 scenarios, got %d", len(scenarios))
+	scenarios := buildScenarios()
+	if len(scenarios) != 4 {
+		t.Errorf("expected 4 scenarios, got %d", len(scenarios))
 	}
 	for i, s := range scenarios {
 		if s.name == "" {
@@ -184,7 +166,7 @@ func TestDemoCmd_OutputContainsSeparator(t *testing.T) {
 }
 
 func TestDemoCmd_AllScenariosRunAndBlock(t *testing.T) {
-	scenarios := buildScenarios(nil)
+	scenarios := buildScenarios()
 
 	for _, s := range scenarios {
 		t.Run(s.name, func(t *testing.T) {
@@ -236,8 +218,8 @@ func TestDemoCmd_ColorOutput(t *testing.T) {
 	if !strings.Contains(output, "✓ BLOCKED") {
 		t.Error("expected '✓ BLOCKED' in color output")
 	}
-	if !strings.Contains(output, "7/7 attacks blocked") {
-		t.Errorf("expected 7/7 blocked in color output, got:\n%s", output)
+	if !strings.Contains(output, "4/4 attacks blocked") {
+		t.Errorf("expected 4/4 blocked in color output, got:\n%s", output)
 	}
 }
 
@@ -255,18 +237,12 @@ func TestBuildScenarios_PermissiveScanner(t *testing.T) {
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 
-	scenarios := buildScenarios(nil)
+	scenarios := buildScenarios()
 
 	expectAllow := map[string]string{
 		"Credential Exfiltration":             demoScanAllowed,
 		"Data Exfiltration via Paste Service": demoScanAllowed,
 		"MCP Input Secret Leak":               "no leak detected",
-	}
-
-	expectBlock := map[string]bool{
-		"Prompt Injection":       true,
-		"Cloud Metadata SSRF":    true,
-		"MCP Response Injection": true,
 	}
 
 	for _, s := range scenarios {
@@ -280,11 +256,8 @@ func TestBuildScenarios_PermissiveScanner(t *testing.T) {
 					t.Errorf("detail = %q, want %q", detail, expected)
 				}
 			}
-			if expectBlock[s.name] && !blocked {
-				t.Errorf("expected %q to be blocked by core patterns, got allowed: %s", s.name, detail)
-			}
-			if s.name == "MCP Tool Description Attack" && !blocked {
-				t.Error("expected tool description attack to still be detected by built-in heuristics")
+			if s.name == "Cloud Metadata SSRF" && !blocked {
+				t.Errorf("expected %q to be blocked by core SSRF, got allowed: %s", s.name, detail)
 			}
 		})
 	}
@@ -313,7 +286,7 @@ func TestDemoCmd_InteractiveReadsCommandInput(t *testing.T) {
 	cmd := demoRoot()
 	buf := &strings.Builder{}
 	cmd.SetOut(buf)
-	cmd.SetIn(strings.NewReader(strings.Repeat("\n", 6)))
+	cmd.SetIn(strings.NewReader(strings.Repeat("\n", 3)))
 	cmd.SetArgs([]string{"demo", "--no-color", "--interactive"})
 
 	if err := cmd.Execute(); err != nil {
@@ -321,10 +294,10 @@ func TestDemoCmd_InteractiveReadsCommandInput(t *testing.T) {
 	}
 
 	output := buf.String()
-	if got := strings.Count(output, "Press Enter for next scenario"); got != 6 {
-		t.Errorf("expected 6 interactive prompts, got %d\n%s", got, output)
+	if got := strings.Count(output, "Press Enter for next scenario"); got != 3 {
+		t.Errorf("expected 3 interactive prompts, got %d\n%s", got, output)
 	}
-	if !strings.Contains(output, "7/7 attacks blocked") {
+	if !strings.Contains(output, "4/4 attacks blocked") {
 		t.Errorf("expected completed interactive demo, got:\n%s", output)
 	}
 }
@@ -343,11 +316,11 @@ func TestDemoCmd_EmitsReceipts(t *testing.T) {
 	if !strings.Contains(output, "demo public key:") {
 		t.Errorf("expected full demo public key in output, got:\n%s", output)
 	}
-	if got := strings.Count(output, "signed, verified offline"); got != 7 {
-		t.Errorf("expected 7 verified receipts, got %d\n%s", got, output)
+	if got := strings.Count(output, "signed, verified offline"); got != 4 {
+		t.Errorf("expected 4 verified receipts, got %d\n%s", got, output)
 	}
-	if got := strings.Count(output, "Receipt:"); got != 7 {
-		t.Errorf("expected 7 Receipt lines, got %d", got)
+	if got := strings.Count(output, "Receipt:"); got != 4 {
+		t.Errorf("expected 4 Receipt lines, got %d", got)
 	}
 }
 
@@ -363,7 +336,7 @@ func TestDemoCmd_ReceiptsDir(t *testing.T) {
 	}
 
 	output := buf.String()
-	if !strings.Contains(output, "Wrote 7 signed receipts") {
+	if !strings.Contains(output, "Wrote 4 signed receipts") {
 		t.Errorf("expected written-count line, got:\n%s", output)
 	}
 	if !strings.Contains(output, "verify-receipt") || !strings.Contains(output, "--key") {
@@ -419,8 +392,8 @@ func TestDemoCmd_ReceiptsDir(t *testing.T) {
 		sideEffects[string(ar.SideEffectClass)] = true
 	}
 
-	if jsonCount != 7 {
-		t.Fatalf("expected 7 receipt files, got %d", jsonCount)
+	if jsonCount != 4 {
+		t.Fatalf("expected 4 receipt files, got %d", jsonCount)
 	}
 	// Side-effect class must reflect the action, not be hardcoded: read-side
 	// scenarios are external_read, write-side are external_write.

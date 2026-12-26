@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const disabledMCPSections = "mcp_input_scanning: {enabled: false, action: warn}\nmcp_tool_scanning: {enabled: false, action: warn}\nmcp_tool_policy: {enabled: false, action: warn}\n"
@@ -54,7 +56,6 @@ func TestResolveRuntimeMCPYAMLIntent(t *testing.T) {
 		{name: "false null action", section: "{enabled: false, action: null}", unset: true},
 		{name: "false warn", section: "{enabled: false, action: warn}"},
 		{name: "false block", section: "{enabled: false, action: block}"},
-		{name: "action only", section: "{action: warn}"},
 		{name: "true", section: "{enabled: true}", enabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -391,5 +392,251 @@ func TestMCPCompatibilityRemedyOnGeneratedYAML(t *testing.T) {
 	resolved, _ := fixed.ResolveRuntime(RuntimeResolveOpts{Mode: RuntimeMCPProxy})
 	if resolved.MCPInputScanning.Enabled || resolved.MCPToolScanning.Enabled || resolved.MCPToolPolicy.Enabled {
 		t.Fatal("replacing the action line did not disable the sections")
+	}
+}
+
+// TestMCPActionWithoutEnabledKeepsSectionOn covers a section that names an
+// action (or rules) and leaves `enabled` out or blank. Only an explicit
+// `enabled: false` may turn it off.
+func TestMCPActionWithoutEnabledKeepsSectionOn(t *testing.T) {
+	builtIn := func() []ToolPolicyRule {
+		return []ToolPolicyRule{{Name: "built-in", ToolPattern: "^denied$"}}
+	}
+	for _, enabled := range []string{"", "enabled: null, ", "enabled: , ", "enabled: false, ", "enabled: true, "} {
+		for _, action := range []string{ActionWarn, ActionBlock} {
+			t.Run(enabled+action, func(t *testing.T) {
+				rules := ""
+				if strings.Contains(enabled, "true") { // explicit true needs its own rules
+					rules = ", rules: [{name: own, tool_pattern: '^denied$'}]"
+				}
+				section := "{" + enabled + "action: " + action
+				cfg, err := LoadBytes([]byte("mcp_input_scanning: " + section + "}\nmcp_tool_scanning: " + section + "}\nmcp_tool_policy: " + section + rules + "}\n"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := !strings.Contains(enabled, "false")
+				for _, mode := range []RuntimeMode{RuntimeMCPProxy, RuntimeForwardWithMCPListener} {
+					got, _ := cfg.ResolveRuntime(RuntimeResolveOpts{Mode: mode, DefaultToolPolicyRules: builtIn})
+					if got.MCPInputScanning.Enabled != want || got.MCPToolScanning.Enabled != want || got.MCPToolPolicy.Enabled != want {
+						t.Fatalf("mode %v: input/tool/policy = %t/%t/%t, want all %t", mode, got.MCPInputScanning.Enabled, got.MCPToolScanning.Enabled, got.MCPToolPolicy.Enabled, want)
+					}
+					if got.MCPInputScanning.Action != action || got.MCPToolScanning.Action != action || got.MCPToolPolicy.Action != action {
+						t.Fatalf("mode %v lost the configured action %q", mode, action)
+					}
+					if want && len(got.MCPToolPolicy.Rules) != 1 {
+						t.Fatalf("mode %v: policy is on with %d rules", mode, len(got.MCPToolPolicy.Rules))
+					}
+					again, _ := got.ResolveRuntime(RuntimeResolveOpts{Mode: mode, DefaultToolPolicyRules: builtIn})
+					if again.CanonicalPolicyHash() != got.CanonicalPolicyHash() {
+						t.Fatal("resolution is not idempotent")
+					}
+				}
+				scan, _ := cfg.ResolveRuntime(RuntimeResolveOpts{Mode: RuntimeMCPScan})
+				if scan.MCPToolScanning.Enabled != want {
+					t.Fatalf("scan mode tool scanning = %t, want %t", scan.MCPToolScanning.Enabled, want)
+				}
+			})
+		}
+	}
+}
+
+func TestMCPActionWithoutEnabledDriftDetection(t *testing.T) {
+	for _, tc := range []struct {
+		section string
+		want    bool
+	}{
+		{"{action: warn}", true}, // same as leaving the section out
+		{"{action: warn, detect_drift: null}", true},
+		{"{action: warn, detect_drift: false}", false},
+		{"{action: warn, detect_drift: true}", true},
+		{"{enabled: true, action: warn}", false}, // documented field default
+	} {
+		cfg, err := LoadBytes([]byte("mcp_tool_scanning: " + tc.section + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := cfg.ResolveRuntime(RuntimeResolveOpts{Mode: RuntimeMCPProxy})
+		if !got.MCPToolScanning.Enabled || got.MCPToolScanning.DetectDrift != tc.want {
+			t.Errorf("%s: enabled=%t drift=%t, want true/%t", tc.section, got.MCPToolScanning.Enabled, got.MCPToolScanning.DetectDrift, tc.want)
+		}
+	}
+}
+
+func TestMCPToolPolicyRulesWithoutEnabled(t *testing.T) {
+	const rules = "rules: [{name: deny, tool_pattern: '^denied$', action: block}]"
+	for section, want := range map[string]bool{
+		"{" + rules + "}":                 true,
+		"{enabled: null, " + rules + "}":  true,
+		"{action: block, " + rules + "}":  true,
+		"{enabled: false, " + rules + "}": false,
+	} {
+		cfg, err := LoadBytes([]byte("mcp_tool_policy: " + section + "\nagents: {worker: {mcp_tool_policy: " + section + "}}\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.MCPToolPolicy.Enabled != want {
+			t.Errorf("%s: enabled = %t, want %t", section, cfg.MCPToolPolicy.Enabled, want)
+		}
+		if profile, ok := cfg.Agents["worker"]; ok && profile.MCPToolPolicy.Enabled != want {
+			t.Errorf("%s: agent profile enabled = %t, want %t", section, profile.MCPToolPolicy.Enabled, want)
+		}
+	}
+	// Rules that now apply are validated, so a broken one cannot pass unseen.
+	if _, err := LoadBytes([]byte("mcp_tool_policy: {rules: [{name: deny, tool_pattern: '('}]}\n")); err == nil {
+		t.Error("an invalid rule loaded without an error")
+	}
+}
+
+func TestMCPToolPolicyActionOnlyIdentity(t *testing.T) {
+	load := func(section string) *Config {
+		t.Helper()
+		cfg, err := LoadBytes([]byte("mcp_tool_policy: " + section + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	on, off := load("{action: block}"), load("{enabled: false, action: block}")
+	if on.CanonicalPolicyHash() == off.CanonicalPolicyHash() {
+		t.Error("an omitted enabled and an explicit false share a policy hash")
+	}
+	data, err := yaml.Marshal(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := LoadBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.MCPToolPolicy.BuiltInRules {
+		t.Error("writing the config back out turned the policy off")
+	}
+	for _, section := range []string{"{action: redirect}", "{action: defer}", "{action: nope}", "{action: warn, on_incomplete_check: nope}"} {
+		if _, err := LoadBytes([]byte("mcp_tool_policy: " + section + "\n")); err == nil {
+			t.Errorf("%s loaded without an error", section)
+		}
+	}
+}
+
+func TestMCPActionWithoutEnabledFileReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reload.yaml")
+	r := NewReloader(path)
+	defer r.Close()
+	const on = "mcp_input_scanning: {action: warn}\nmcp_tool_scanning: {action: warn}\nmcp_tool_policy: {action: warn}\n"
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{{on, true}, {on, true}, {on + "logging: {format: json}\n", true}, {disabledMCPSections, false}, {on, true}} {
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r.tryReload(ReloadTriggerFile)
+		event := <-r.Reloads()
+		if event.Err != nil {
+			t.Fatal(event.Err)
+		}
+		<-r.Changes()
+		got, _ := event.Config.ResolveRuntime(RuntimeResolveOpts{Mode: RuntimeMCPProxy})
+		if got.MCPInputScanning.Enabled != tc.want || got.MCPToolScanning.Enabled != tc.want || got.MCPToolPolicy.Enabled != tc.want {
+			t.Fatalf("after loading %q: input/tool/policy = %t/%t/%t, want all %t", tc.body, got.MCPInputScanning.Enabled, got.MCPToolScanning.Enabled, got.MCPToolPolicy.Enabled, tc.want)
+		}
+	}
+}
+
+func TestMCPProfileActionOnlyPolicyValidated(t *testing.T) {
+	_, err := LoadBytes([]byte("agents: {worker: {mcp_tool_policy: {action: redirect}}}"))
+	if err == nil || !strings.Contains(err.Error(), "agents.worker") {
+		t.Fatalf("err = %v, want the agent's unsupported action refused", err)
+	}
+}
+
+func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte(`agents:
+  123:
+    mcp_tool_policy: &rules
+      rules: [{name: example, tool_pattern: '^example$', action: block}]
+  true:
+    mcp_tool_policy: *rules
+  worker:
+    mcp_tool_policy: *rules
+  disabled:
+    mcp_tool_policy:
+      <<: *rules
+      enabled: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadForAuditLookup(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"123": true, "true": true, "worker": true, "disabled": false} {
+		profile, ok := cfg.Agents[name]
+		if !ok || profile.MCPToolPolicy == nil || profile.MCPToolPolicy.Enabled != want {
+			t.Errorf("agent %q: missing policy or enabled does not match %t", name, want)
+		}
+	}
+}
+
+func TestMCPProfileOmittedEnabledValidatesActiveRules(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  string
+		wantErr string
+	}{
+		{"valid", "rules: [{name: example, tool_pattern: '^example$'}]", ""},
+		{"tool pattern", "rules: [{name: example, tool_pattern: '('}]", "invalid tool_pattern"},
+		{"argument pattern", "rules: [{name: example, tool_pattern: '^example$', arg_pattern: '('}]", "invalid arg_pattern"},
+		{"argument key", "rules: [{name: example, tool_pattern: '^example$', arg_pattern: '.', arg_key: '('}]", "invalid arg_key"},
+		{"incomplete action", "on_incomplete_check: invalid, rules: [{name: example, tool_pattern: '^example$'}]", "invalid mcp_tool_policy on_incomplete_check"},
+		{"explicitly disabled", "enabled: false, rules: [{name: example, tool_pattern: '('}]", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := "agents: {worker: {mcp_tool_policy: {" + tc.policy + "}}}"
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadForAuditLookup(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "valid" && cfg.Agents["worker"].MCPToolPolicy.Action != ActionWarn {
+					t.Fatal("newly enabled profile policy did not get the default warn action")
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "agents.worker") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want agent policy error mentioning %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEnabledAgentToolPolicyActionDefaultsToWarn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte(`mode: balanced
+agents:
+  reviewer:
+    mcp_tool_policy:
+      enabled: true
+      rules:
+        - name: shell
+          tool_pattern: "^bash$"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadForAuditLookup(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Agents["reviewer"].MCPToolPolicy.Action; got != ActionWarn {
+		t.Fatalf("action = %q, want %q", got, ActionWarn)
+	}
+}
+
+func TestLoadPolicyBundleAcceptsEnabledEmptyAgentToolPolicy(t *testing.T) {
+	if _, err := LoadPolicyBundleBytes([]byte("agents: {worker: {mcp_tool_policy: {enabled: true}}}")); err != nil {
+		t.Fatalf("LoadPolicyBundleBytes rejected agent profile policy that main accepts: %v", err)
 	}
 }

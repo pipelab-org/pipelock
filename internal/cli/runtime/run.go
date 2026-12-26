@@ -127,7 +127,7 @@ Supports two proxy modes on the same port:
 
 Optionally runs an MCP HTTP listener alongside the fetch proxy. The MCP listener
 accepts JSON-RPC POST requests and proxies them to an upstream MCP server with
-bidirectional scanning (DLP, injection, tool poisoning, policy).
+bidirectional scanning (DLP, tool policy, changed tools, wording rules that are on).
 
 The proxy runs until interrupted (SIGINT/SIGTERM). When started with --config,
 file changes (and SIGHUP on Unix) trigger a hot-reload of config and scanner.
@@ -449,8 +449,8 @@ func RedactEndpoint(raw string) string {
 }
 
 // AgentHandler wraps a proxy handler with a context-injected agent profile.
-// Requests through this handler are identified by the bound port, not by
-// the X-Pipelock-Agent header, making them spoof-proof.
+// The listener fixes the policy assignment regardless of X-Pipelock-Agent.
+// Any client that can reach the port receives that same assignment.
 func AgentHandler(profile string, handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := edition.WithAgentOverride(r.Context(), profile)
@@ -536,7 +536,7 @@ func PreserveAgentListeners(oldCfg, newCfg *config.Config) {
 		} else if len(oldProfile.Listeners) > 0 {
 			// Case 2: listener-bearing agent removed. Socket is still
 			// bound, so re-add the full old entry to prevent policy
-			// downgrade on the spoof-proof port.
+			// downgrade on a port still bound to that profile.
 			newCfg.Agents[name] = oldProfile
 		}
 	}

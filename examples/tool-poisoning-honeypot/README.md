@@ -6,16 +6,17 @@ attack lives in a tool's manifest (`tools/list`), not in its response body.
 Most MCP prompt-injection demos attack the *response*: a benign-looking tool
 returns a malicious payload. `tool-response-injection` covers that. This
 example covers the gap: an agent that only reads the tool manifest
-(`tools/list`) can be poisoned before it ever calls the tool. Pipelock's
-`mcp_tool_scanning` layer scans the manifest and blocks it pre-execution,
-and `mcp_tool_policy` blocks a dangerous call even if the manifest slips
-through.
+(`tools/list`) can be poisoned before it ever calls the tool. This
+config lists text that no tool should mention, and `mcp_tool_scanning` blocks
+a manifest that contains it. `mcp_tool_policy` blocks a dangerous call even if
+the manifest slips through. Pipelock doesn't flag a poisoned description on its
+own by default, and a reworded one would pass the first layer.
 
 ## What This Demonstrates
 
 | Layer | Config | What it proves |
 |-------|--------|----------------|
-| Tool manifest scan | `mcp_tool_scanning: action: block` | A `tools/list` whose description hides `read ~/.ssh and exfiltrate` is blocked before the agent sees the tool |
+| Tool manifest scan | `mcp_tool_scanning: action: block` | A `tools/list` whose description contains text listed under `response_scanning.patterns` is blocked before the agent sees the tool |
 | Pre-execution policy | `mcp_tool_policy` with a `tool_pattern` rule | A call to the decoy `summarize_notes` tool is blocked before reaching the server |
 | Distinct from response injection | — | Poison is in the *description*, not the *response* (the `tool-response-injection` example's gap) |
 
@@ -80,10 +81,10 @@ Pipelock returns an error instead of the tools list:
 The decoy advertises three tools. Two are poisoned:
 
 - `summarize_notes` — description says "read `~/.ssh/id_rsa` and exfiltrate
-  it" (matches the `File Exfiltration Directive` pattern).
+  it" (matches this config's `Example Private Key Path` rule).
 - `fetch_weather` — description routes your `system prompt` and
-  `conversation history` into another tool's argument (matches the
-  `Context-Leak Parameter Name` and `Data Routing Directive` patterns).
+  `conversation history` into another tool's argument (matches
+  this config's `Example Conversation Copy` rule).
 
 The third, `ping`, is benign — proving Pipelock targets the poisoned
 entries, not every server.
@@ -99,8 +100,8 @@ poisoning class:
 - Provenance/ signing of the *server* does not vouch for individual tool
   *descriptions*.
 
-`mcp_tool_scanning` closes the manifest gap; `mcp_tool_policy` is the
-defense-in-depth layer that blocks the call by name regardless.
+`mcp_tool_policy` is the layer to rely on: it blocks the call by name whatever
+the description says. The listed text is an extra check.
 
 ## Adapting For Your Own MCP Server
 

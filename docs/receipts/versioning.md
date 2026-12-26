@@ -105,16 +105,18 @@ features. Its existing JCS and Ed25519 PureEdDSA signing recipe is defined by
 Unknown payload kinds, unknown critical features and unknown signed fields are
 rejected. A new payload shape does not silently change an existing kind.
 
-`secret_egress_decision_v1` is declared a **fixture-only** typed payload. It requires
+`secret_egress_decision_v1` is declared a **live** typed payload. It requires
 `canonicalization` and `secret_egress_decision_v1` in `crit`, an envelope
 `policy_hash`, and the `receipt-signing` key purpose. Its payload contains exactly
 `registry_hash` and the versioned `decision` object. See the
 [secret-egress contract](../specs/secret-egress-evidence-v1.md) for the schema,
 registry commitment and the distinction between signed facts and confirmation.
 Pipelock's reverse-proxy, WebSocket, MCP and HTTP proxy egress-evidence writers
-sign this kind on legacy flight recorders, but its declared maturity hasn't moved
-to live. Accepting its signed fixtures doesn't establish production coverage or
-durability.
+sign this kind on legacy flight recorders. `live` means only that a production
+path emits the kind. A valid record doesn't establish complete coverage or
+durability. The declaration isn't part of the signed record, so records signed
+while the kind was still declared fixture-only have the same format and verify
+the same way.
 
 Go, TypeScript, Rust and Python reference validators must agree on new-kind
 acceptance and rejection before live emission. An older reader which does not

@@ -87,7 +87,7 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Private Key Header":                 "-----BEGIN " + "PRIVATE KEY-----",
 		"JWT Token":                          "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." + strings.Repeat("U", 32),
 		"Bitcoin WIF Private Key":            "5HueCGU8rMjx" + "EXxiPuD5BDku4MkFqe" + "Zyd4dZ1jvhTVqvbTLvyTJ",
-		"Extended Private Key":               "xprv" + strings.Repeat("A", 107),
+		"Extended Private Key":               syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11),
 		"Ethereum Private Key":               "0x" + strings.Repeat("ab", 32),
 		"Social Security Number":             "123-" + "45-" + "6789",
 		"Google OAuth Client ID":             "123456-" + strings.Repeat("V", 32) + ".apps.googleusercontent.com",

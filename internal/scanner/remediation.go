@@ -111,7 +111,8 @@ func requestMemoryGuidance() RemediationGuidance {
 // IsUnreadBodyReason reports a body Pipelock withheld because it could not read
 // it, not because a finding matched. Both share the parse_error block reason.
 func IsUnreadBodyReason(reason string) bool {
-	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || reason == RequestMemoryReason
+	base, _ := CutRefusalNotes(reason)
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || base == RequestMemoryReason
 }
 
 // isBodySizeLimitReason recognizes the size refusals emitted by request-body inspection.
@@ -175,9 +176,7 @@ func findingBeforeUnread(reason string) (findingAndUnread, bool) {
 	}
 	switch {
 	case strings.HasPrefix(reason, secretAndUnreadPrefix):
-		// The pattern names end where the unread-upload clause begins. A
-		// fixed JSON inspection limit is not lifted by suppression.
-		names, _, _ := strings.Cut(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "), "; ")
+		names := bodyRefusalNames(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
 		if finding, ok := inspectionLimitUnreadFinding(names); ok {
 			return finding, true
 		}
@@ -217,7 +216,7 @@ const (
 	denialOfWalletToolCallsOperatorKnob    = "Raise `agents._default.budget.max_tool_calls_per_session` (or the matched `agents.<name>.budget.max_tool_calls_per_session`) if the DoW subject's per-window tool-call budget is intentionally higher."
 	denialOfWalletWallClockOperatorKnob    = "Raise `agents._default.budget.max_wall_clock_minutes` (or the matched `agents.<name>.budget.max_wall_clock_minutes`) if the DoW subject's per-window active time is intentionally longer-lived."
 	denialOfWalletRetriesOperatorKnob      = "Raise `agents._default.budget.max_retries_per_tool` (or the matched `agents.<name>.budget.max_retries_per_tool`) if repeated identical calls are expected."
-	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
+	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. For HTTP and WebSocket proxy traffic, `response_scanning.exempt_domains` is broader: phrase matches no longer refuse that host's responses, except A2A messages, and some other response checks can be skipped too, as the configuration reference lists."
 	headerDLPOperatorKnob                  = "For a non-core false-positive header finding, add a top-level `suppress:` entry with `rule:` set to the matched DLP pattern and `path:` scoped to the exact request path. Core DLP matches cannot be suppressed; fix the core pattern's precision. A built-in provider-key pattern additionally checks the destination: the credential is allowed at its declared audience and reported everywhere else. Prefer sending it only to that audience. If a different destination is intentional, such as an internal relay you operate, a path-scoped `suppress:` entry does apply here; it warns at config load and every match stays audited."
 	bodyPromptInjectionOperatorKnob        = "Correct the outbound request body. Prompt-injection wording in a request body follows `request_body_scanning.action`: `warn` logs and forwards, `block` refuses. Set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing on every path. Secret findings keep their own enforcement."
 	addressProtectionOperatorKnob          = "After independently verifying the intended destination, add the exact address to `address_protection.allowed_addresses` (or the matched `agents.<name>.allowed_addresses`). Do not weaken similarity thresholds to approve one address."
@@ -244,7 +243,7 @@ const (
 	mcpRedirectOutputInjectionOperatorKnob = "Remove the instruction from the redirect handler output. Inspect the configured `mcp_tool_policy.redirect_profiles` handler and the matched response pattern."
 	mcpDeferOperatorKnob                   = "Use defer only on MCP stdio or its stdio-to-HTTP bridge with top-level `defer.enabled: true`. Inspect the held action status, expiry, resolver decision, and matched `mcp_tool_policy.rules` action before retrying."
 	mcpToolScanningOperatorKnob            = "Inspect the flagged tools/list definition and correct it at the upstream server. Review `mcp_tool_scanning` settings only after confirming the definition is intended."
-	sniMismatchOperatorKnob                = "Correct the CONNECT hostname or TLS client so the SNI name matches the requested authority. `forward_proxy.sni_verification: false` disables domain-fronting protection for every tunnel and is not a narrow remediation."
+	sniMismatchOperatorKnob                = "Correct the CONNECT hostname or TLS client so the SNI name matches the requested authority. When the client asked for an IP address (category `address_mismatch`), the named host must resolve, through Pipelock's resolver, to that address. `forward_proxy.sni_verification: false` disables domain-fronting protection for every tunnel and is not a narrow remediation."
 	killSwitchOperatorKnob                 = "Inspect and clear every active kill-switch source. Config, API, remote kill, stale bundle, unresolved policy application, SIGUSR1, and sentinel-file sources are OR-composed, so every active source must clear. HTTP and intercepted-request gates consult `kill_switch.allowlist_ips` except during unresolved Conductor policy application, which requires successful policy recovery. Pipelock health, metrics, and main-listener API endpoints have their own exemption flags. Raw/MCP kill-switch gates do not consult those HTTP exemptions."
 	airlockOperatorKnob                    = "Inspect the affected session and wait for its configured `airlock.timers` recovery, or use the authenticated session operator command to lower/reset only that session after confirming the traffic is legitimate. Weakening global triggers or tiers is broader."
 	crossRequestEntropyOperatorKnob        = "For a verified high-entropy destination, add only that host to `cross_request_detection.entropy_budget.exempt_domains`, or raise `bits_per_window` if the session-wide volume is expected. Changing `action` to `warn` affects every entropy-budget finding."
@@ -680,7 +679,7 @@ func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
 					Immutable:    true,
 				}, true
 			}
-			if !strings.HasPrefix(clause, "compressed content (") || !strings.HasSuffix(clause, ") cannot be inspected") {
+			if !strings.HasPrefix(clause, compressionKindReasonPrefix) || !strings.HasSuffix(clause, ") cannot be inspected") {
 				continue
 			}
 			if _, combined := findingBeforeUnread(reason); combined {
@@ -729,6 +728,38 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 	return inspectionLimitReasonNames(label, reason, jsonInspectionLimitInNames)
 }
 
+// Notes a request-body refusal can carry after its pattern names.
+const (
+	RefusalWarningNote    = "warning only: "
+	RefusalScanFailedNote = "request body scan failed: "
+)
+
+// CutRefusalNotes splits a refusal's pattern names from the notes after them.
+// It cuts only at a generated note, because a configured pattern name can
+// contain "; " itself.
+func CutRefusalNotes(names string) (patterns, notes string) {
+	end := len(names)
+	for _, note := range []string{RefusalWarningNote, RefusalScanFailedNote} {
+		if i := strings.Index(names, "; "+note); i >= 0 {
+			end = min(end, i)
+		}
+	}
+	return names[:end], strings.TrimPrefix(names[end:], "; ")
+}
+
+// bodyRefusalNames reads the ", "-joined pattern names at the start of a body
+// refusal, for finding a fixed inspection limit among them. Clauses follow the
+// names after "; ", so each entry is read only up to it. A limit written after
+// "; " inside a configured pattern name is therefore not taken for the limit.
+func bodyRefusalNames(rest string) string {
+	names, _ := CutRefusalNotes(rest)
+	entries := strings.Split(names, ", ")
+	for i := range entries {
+		entries[i], _, _ = strings.Cut(entries[i], "; ")
+	}
+	return strings.Join(entries, ", ")
+}
+
 // inspectionLimitReasonNames reports whether a generated reason of one of the
 // known formats lists a pattern accepted by inNames.
 func inspectionLimitReasonNames(label, reason string, inNames func(string) bool) bool {
@@ -757,13 +788,17 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			return inNames(names)
+			return inNames(bodyRefusalNames(names))
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
 			if names, ok := strings.CutPrefix(reason, prefix); ok {
-				// URL DLP emits severity; WebSocket DLP emits names only,
-				// optionally followed by its adaptive-enforcement annotation.
+				// URL DLP ("DLP match: " / "core DLP match: ") emits severity
+				// without body refusal notes; WebSocket/reverse body DLP
+				// ("DLP: ") can carry trailing refusal notes after the names.
+				if prefix == "DLP: " {
+					names = bodyRefusalNames(names)
+				}
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
 				return inNames(names)
@@ -845,7 +880,7 @@ func isCompressionReasonEnvelope(reason string) bool {
 		"response scan incomplete: ",
 		injectionInspectionPrefix,
 		compressionLimitReason,
-		"compressed content (",
+		compressionKindReasonPrefix,
 	} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
@@ -976,6 +1011,11 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	if strings.HasSuffix(reason, UnscannedEncodingSuffix) {
 		return unscannedEncodingGuidance(), true
 	}
+	// A warning-only match found before the stop keeps its own scanner label, so
+	// this routes on the reason and not on the label.
+	if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
+		return requestMemoryGuidance(), true
+	}
 	if label == AuditContract && reason == "MCP contract evaluation failed" {
 		return RemediationGuidance{
 			OperatorKnob: "The live-lock contract could not be evaluated. Restore the active contract loader or correct the invalid contract state and retry; changing a rule's allow/block action does not repair an evaluation failure.",
@@ -1062,9 +1102,6 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "Reduce the request body size, or raise `request_body_scanning.max_body_bytes` only to the largest verified body this route needs. Bodies over this ceiling block regardless of `request_body_scanning.action`.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
-		}
-		if reason == RequestMemoryReason {
-			return requestMemoryGuidance(), true
 		}
 		return GuidanceFor(label)
 	case ScannerSubdomainEntropy:

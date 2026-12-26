@@ -18,6 +18,7 @@ func TestIdentifierValidatorYAML(t *testing.T) {
 		{"null", "validator: null", "", false},
 		{"blank", "validator:", "", false},
 		{"empty", `validator: ""`, "", false},
+		{"xprv", "validator: xprv", ValidatorXprv, false},
 		{"dea", "validator: dea", ValidatorDEA, false},
 		{"npi", "validator: npi", ValidatorNPI, false},
 		{"unknown", "validator: deaa", "", true},
@@ -47,6 +48,7 @@ func TestIdentifierValidatorReload(t *testing.T) {
 		wantWarning         bool
 	}{
 		{"unchanged shape", "", "", false},
+		{"enable xprv", "", ValidatorXprv, true},
 		{"enable DEA", "", ValidatorDEA, true},
 		{"enable NPI", "", ValidatorNPI, true},
 		{"enable existing validator", "", ValidatorABA, true},

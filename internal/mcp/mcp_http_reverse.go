@@ -200,7 +200,8 @@ func RunHTTPListenerProxy(
 	// startup race. A launcher can still exit before this first syscall; closing
 	// that earlier window needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	defer safeLogW.flushReceiptFailures()
 	ctx, stopSession, _ := newSessionBoundContext(ctx, startupParentWatch, nil, safeLogW, opts.sessionExitForTest)
 	defer stopSession()
 	if opts.ListenerDoor != nil {
@@ -398,6 +399,9 @@ func RunHTTPListenerProxy(
 	mux.HandleFunc("/", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
 		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
+		if r.Method == http.MethodPost {
+			defer w.explainInputRefusal(safeLogW)
+		}
 		// MCP responses are never storable by an intermediary. Protocol revision
 		// 2026-07-28 lets a server mark list and read results cacheScope "public",
 		// and a retained tools/list is the tool-poisoning surface: a poisoned or
@@ -2152,6 +2156,7 @@ func RunHTTPListenerProxy(
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
+		w.inputActions = decision.actions
 		refusalIntent := func() TrackedRequestOutcome { return decision.Outcome }
 		terminalStatus, terminalReason := "incomplete", "listener_request_ended"
 		terminalSize := int64(-1)
@@ -2179,6 +2184,7 @@ func RunHTTPListenerProxy(
 		}
 
 		if blocked := decision.Blocked; blocked != nil {
+			w.inputRefusal = blocked.terminal
 			if scanOpts.receiptEffects.enabled && !blocked.v3RefusalSigned && scanOpts.receiptEffects.gate.RequiresReceipts() {
 				refuseReceipt(errMCPV3ReplyAdmission)
 				return

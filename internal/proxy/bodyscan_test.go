@@ -124,11 +124,11 @@ func TestBodyDLPViewsPanicRemainsOnCaller(t *testing.T) {
 }
 
 func TestBodyDLPViewScansJoinAndPanic(t *testing.T) {
-	for _, source := range []string{"ordered", "raw", "sorted", "none"} {
+	for _, source := range []string{"ordered", "cards", "raw", "sorted", "none"} {
 		t.Run(source, func(t *testing.T) {
 			release := make(chan struct{})
-			orderedStarted, rawStarted := make(chan struct{}), make(chan struct{})
-			orderedDone, rawDone := make(chan struct{}), make(chan struct{})
+			orderedStarted, rawStarted, cardsStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			orderedDone, rawDone, cardsDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			worker := func(name string, started, done chan struct{}) func() {
 				return func() {
 					defer close(done)
@@ -142,14 +142,20 @@ func TestBodyDLPViewScansJoinAndPanic(t *testing.T) {
 			var got any
 			func() {
 				defer func() { got = recover() }()
-				runBodyDLPViewScans(worker("ordered", orderedStarted, orderedDone), worker("raw", rawStarted, rawDone), func() {
-					<-orderedStarted
-					<-rawStarted
-					close(release)
-					if source == "sorted" {
-						panic(source)
-					}
-				})
+				runBodyDLPViewScans(
+					worker("ordered", orderedStarted, orderedDone),
+					worker("raw", rawStarted, rawDone),
+					worker("cards", cardsStarted, cardsDone),
+					func() {
+						<-orderedStarted
+						<-rawStarted
+						<-cardsStarted
+						close(release)
+						if source == "sorted" {
+							panic(source)
+						}
+					},
+				)
 			}()
 			if source == "none" {
 				if got != nil {
@@ -158,7 +164,7 @@ func TestBodyDLPViewScansJoinAndPanic(t *testing.T) {
 			} else if got != source {
 				t.Fatalf("panic = %v, want %s", got, source)
 			}
-			for _, done := range []chan struct{}{orderedDone, rawDone} {
+			for _, done := range []chan struct{}{orderedDone, rawDone, cardsDone} {
 				select {
 				case <-done:
 				default:
@@ -169,7 +175,7 @@ func TestBodyDLPViewScansJoinAndPanic(t *testing.T) {
 	}
 	t.Run("no_workers", func(t *testing.T) {
 		called := false
-		runBodyDLPViewScans(nil, nil, func() { called = true })
+		runBodyDLPViewScans(nil, nil, nil, func() { called = true })
 		if !called {
 			t.Fatal("sorted view was not called")
 		}

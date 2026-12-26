@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestResponseSimpleFoldBenignTextParity(t *testing.T) {
@@ -31,7 +31,7 @@ func TestResponseSimpleFoldBenignTextParity(t *testing.T) {
 }
 
 func TestRollingResponseBenignParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)

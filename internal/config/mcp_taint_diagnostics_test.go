@@ -220,8 +220,9 @@ func TestMCPTaintDiagnostics_PromptHitNoteFollowsWordingMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want, notWant string
 	}{
-		{"default", "", "wording alone does not make the session hostile", "raise no hostile taint"},
+		{"default", "", "no phrase rule in this config file reads responses, though an installed bundle may add one; wording alone doesn't raise hostile taint, whichever rule matches", "can still raise hostile taint"},
 		{"explicit_block", "prompt_injection_detection: {enabled: true, action: block}\n", "wording alone does not make the session hostile", "raise no hostile taint"},
+		{"operator rule only", "response_scanning: {enabled: true, patterns: [{name: Own Rule, regex: purple elephant}]}\n", "response delivery follows the configured scan action", "no phrase rule in this config file"},
 		{"off", "prompt_injection_detection: {enabled: false}\n", "prompt_injection_detection is off, so wording matches raise no hostile taint", "can still raise hostile taint"},
 		{"warn", "prompt_injection_detection: {action: warn}\n", "prompt_injection_detection is warn-only, so wording matches are logged but raise no hostile taint", "can still raise hostile taint"},
 	} {

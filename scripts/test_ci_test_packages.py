@@ -8,10 +8,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import json
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from fnmatch import fnmatchcase
 from pathlib import Path
 from unittest.mock import patch
@@ -163,6 +164,117 @@ def _defines_unittest_testcase(path: Path) -> bool:
             if isinstance(base, ast.Name) and base.id in testcase_names:
                 return True
     return False
+
+
+class ChangedRaceDeadlineTests(unittest.TestCase):
+    def test_paused_tests_only_reported_when_all_paused(self):
+        for all_paused in (True, False):
+            with self.subTest(all_paused=all_paused), redirect_stdout(io.StringIO()) as out:
+                events = [("TestWaiting", "run"), ("TestWaiting", "pause"), ("TestOther", "run")]
+                if all_paused:
+                    events.append(("TestOther", "pause"))
+                status = ci_test_packages._check_race_test_ceilings(
+                    [json.dumps(dict(Package="p", Test=name, Action=action)) for name, action in events],
+                    max_test_seconds=300, warn_test_seconds=180, interrupted_elapsed=310,
+                )
+                self.assertEqual(status, 3)
+                self.assertIn("TestOther", out.getvalue())
+                self.assertEqual("TestWaiting" in out.getvalue(), all_paused)
+                self.assertIn("individual test duration was not recorded", out.getvalue())
+
+    def test_reserve_reclamation(self):
+        for case in ("retry", "exhausted", "paired", "killed", "over", "failure",
+                     "retry_fail", "paired_fail", "discovery_fail"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self._check_reserve(case, Path(directory))
+
+    def _check_reserve(self, case, root):
+        ci = ci_test_packages
+        pkg = "example.test/internal/proxy"
+        direct = [dict(package="./internal/proxy", file="a_test.go", name="TestEdited", new=False)]
+        impacted = [dict(package="./internal/proxy", file="b_test.go", name="TestImpact", reason="impl_impact")]
+        now = 0
+        calls = []
+        deadline = ci.IMPACTED_RESERVE_SECONDS + (350 if case in ("killed", "over", "failure") else 10)
+        summary = root / "summary.md"
+        output = root / "changed.json"
+
+        def run(command, stream, cwd, remaining):
+            nonlocal now
+            name = "TestImpact" if any("TestImpact" in arg for arg in command) else "TestEdited"
+            calls.append((name, cwd))
+            def emit(action, **extra):
+                stream.write(json.dumps(dict(Package=pkg, Action=action, **extra)) + "\n")
+            emit("run", Test=name)
+            if name == "TestEdited" and len(calls) == 1:
+                if case == "failure":
+                    emit("fail", Test=name)
+                now += remaining
+                raise ci.MeasurementDeadline("reserved", elapsed=310 if case == "over" else 100)
+            if case == "retry_fail" and name == "TestEdited" and cwd == ci.ROOT:
+                emit("fail", Test=name, Elapsed=5)
+                emit("fail", Elapsed=5)
+                return 1
+            if case == "paired_fail" and name == "TestEdited" and cwd == Path("base"):
+                emit("fail", Test=name, Elapsed=5)
+                emit("fail", Elapsed=5)
+                return 1
+            elapsed = 320 if case == "retry" and name == "TestEdited" else 5
+            now += remaining if case == "exhausted" else elapsed
+            emit("pass", Test=name, Elapsed=elapsed)
+            emit("pass", Elapsed=elapsed)
+            return 0
+
+        if case == "paired":
+            discovery = [ValueError("timeout: package discovery"), [pkg]]
+        elif case == "discovery_fail":
+            discovery = [ValueError("timeout: package discovery"), ValueError("base discovery failed")]
+        else:
+            discovery = [[pkg]]
+        with (
+            patch.object(ci, "measurement_base", return_value=nullcontext(Path("base"))),
+            patch.object(ci, "runnable_changed_tests", side_effect=[{pkg: ["TestEdited"]}, {pkg: ["TestImpact"]}]),
+            patch.object(ci, "prediction_plan", return_value={"trees": {}, "packages": {}}),
+            patch.object(ci, "list_packages", side_effect=discovery) as listing,
+            patch.object(ci, "run_measurement", side_effect=run),
+            patch.object(ci, "base_pair_needed", return_value=case in ("paired", "killed", "paired_fail", "discovery_fail")),
+            patch.object(ci, "check_budget", return_value=0) as budget,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            def measure():
+                return ci.measure_changed_tests(direct, "", output, "base", deadline_seconds=deadline,
+                                                clock=lambda: now, impacted=impacted, summary_path=summary,
+                                                max_test_seconds=300)
+            if case == "failure":
+                with self.assertRaisesRegex(ValueError, "changed-test race run failed"):
+                    measure()
+                self.assertEqual(len(calls), 1)
+                return
+            if case in ("retry_fail", "paired_fail", "discovery_fail"):
+                with self.assertRaises(ValueError):
+                    measure()
+                text = summary.read_text()
+                self.assertEqual(text.count("| Direct changed tests |"), 1)
+                self.assertIn("| Direct changed tests | 1 | 1 | failed |", text)
+                self.assertIn("| Intra-package impacted race | 1 | 1 | passed |", text)
+                return
+            status = measure()
+        self.assertEqual(status, 3 if case in ("retry", "over") else 0)
+        self.assertEqual(summary.read_text().count("| Direct changed tests |"), 1)
+        if case in ("exhausted", "over"):
+            self.assertIn("Changed test not re-measured", out.getvalue())
+            self.assertEqual(calls[-1], ("TestImpact", ci.ROOT))
+            return
+        self.assertNotIn("not re-measured", out.getvalue())
+        self.assertIn("TestEdited", output.read_text())
+        self.assertEqual(budget.call_args.args[2]["trees"]["proxy"]["TestEdited"], 320 if case == "retry" else 5)
+        if case == "paired":
+            self.assertGreater(listing.call_args_list[1].kwargs["timeout"], 500)
+        if case in ("paired", "killed"):
+            self.assertEqual(calls[-1], ("TestEdited", Path("base")))
+            self.assertEqual(budget.call_args.args[3]["trees"]["proxy"]["TestEdited"], 5)
+            calls.pop()
+        self.assertEqual(calls[-2:], [("TestImpact", ci.ROOT), ("TestEdited", ci.ROOT)])
 
 
 class TestPackageSharding(unittest.TestCase):
@@ -1025,8 +1137,11 @@ class TestTestNameSplit(unittest.TestCase):
         # TestAExtra. Every generated selector must stay one piece.
         for shard in (f"{tree}-{index}" for tree in TEST_SPLITS for index in range(TEST_SPLITS[tree])):
             with self.subTest(shard=shard):
-                pattern = shard_selector(shard).partition("=")[2]
-                self.assertEqual(_go_split_regexp(pattern), [[pattern]])
+                args = ci_test_packages.selector_args(shard_selector(shard))
+                self.assertTrue(args)
+                for arg in args:
+                    pattern = arg.partition("=")[2]
+                    self.assertEqual(_go_split_regexp(pattern), [[pattern]])
         self.assertEqual(len(_go_split_regexp("^(?:TestA)|^(?:TestB)$")), 2)
         self.assertEqual(_go_split_regexp("^(?:TestA)$/sub"), [["^(?:TestA)$", "sub"]])
 
@@ -1068,23 +1183,40 @@ class TestTestNameSplit(unittest.TestCase):
                             legacy = selector_for(shard)
                         # A single anchored component has identical Python and
                         # Go search semantics; subtests inherit its top-level match.
-                        pattern = selector.partition("=")[2]
-                        self.assertEqual(_go_split_regexp(pattern), [[pattern]])
+                        for arg in ci_test_packages.selector_args(selector):
+                            pattern = arg.partition("=")[2]
+                            self.assertEqual(_go_split_regexp(pattern), [[pattern]])
                         selected = {name for name in names if selector_selects(selector, name)}
                         self.assertEqual(selected, {name for name in names if selector_selects(legacy, name)})
                         self.assertTrue(selected)
                         selections.append(selected)
                         unseen = "TestNotInTheInventoryForSelectorEquivalence"
-                        for name in (unseen, names[0] + "Extra", "X" + names[-1]):
+                        for name in (unseen, "TestAlphaUnseen", "TestHotelUnseen", names[0] + "Extra", "X" + names[-1]):
                             self.assertEqual(selector_selects(selector, name), selector_selects(legacy, name))
                 self.assertEqual(set().union(*selections), set(names), (lane, tree))
                 self.assertEqual(sum(map(len, selections)), len(names), (lane, tree))
-                # The final sub-shard skips every earlier bucket, so a durations
-                # refresh can grow it toward skipping the whole tree. Bound that
-                # worst case by the real limit rather than today's weights.
-                worst = len(("-skip=" + exact_names_regex(names)).encode("utf-8"))
-                self.assertLess(worst, ci_test_packages.MAX_SELECTOR_BYTES,
-                                f"{tree}: skipping every test needs {worst} bytes; split the tree's packages")
+                # Each band's catch-all skips earlier buckets in its own band,
+                # so a durations refresh can grow it toward skipping the whole
+                # band (plus short earlier band prefixes on the final band).
+                # Bound every band's worst case by the real limit.
+                prefixes = ci_test_packages.TREE_PREFIX_BANDS.get(tree, ())
+                groups = (
+                    ci_test_packages._band_groups(tree, names, prefixes)
+                    if prefixes and count >= len(prefixes) + 1
+                    else [names]
+                )
+                for band_idx, group in enumerate(groups):
+                    if band_idx == len(groups) - 1 and prefixes and len(groups) > 1:
+                        inner = ci_test_packages._unanchor_exact_names_regex(exact_names_regex(group))
+                        worst_sel = "-skip=^(?:" + "|".join([*(f"{p}[\\s\\S]*" for p in prefixes), inner]) + ")$"
+                    else:
+                        worst_sel = "-skip=" + exact_names_regex(group)
+                    worst = len(worst_sel.encode("utf-8"))
+                    self.assertLess(
+                        worst,
+                        ci_test_packages.MAX_SELECTOR_BYTES,
+                        f"{tree} band {band_idx}: skipping every test needs {worst} bytes; add TREE_PREFIX_BANDS or split packages",
+                    )
             for shard in set(shard_names) - heavy_shards:
                 self.assertEqual(selector_for(shard), "")
 
@@ -1154,8 +1286,85 @@ class TestTestNameSplit(unittest.TestCase):
                     for index in range(TEST_SPLITS[tree])
                 }
                 self.assertEqual(partition_errors(self.NAMES, selectors), [])
-                for unseen in ("TestAddedLater", "FuzzNew"):
-                    self.assertEqual(_selected_by(selectors, unseen), [f"{tree}-{TEST_SPLITS[tree] - 1}"])
+                for unseen in ("TestAddedLater", "TestHotelLater", "TestZebraLater", "FuzzNew", "ExampleNew"):
+                    picked = _selected_by(selectors, unseen)
+                    self.assertEqual(len(picked), 1, (tree, unseen, picked))
+                    if tree not in ci_test_packages.TREE_PREFIX_BANDS:
+                        self.assertEqual(picked, [f"{tree}-{TEST_SPLITS[tree] - 1}"])
+
+    def test_prefix_bands_keep_real_selectors_warning_free(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ci_test_packages.check_selectors(), 0)
+        self.assertNotIn("::warning", out.getvalue())
+
+    def test_prefix_bands_cover_all_unseen_names_and_reject_bad_bands(self) -> None:
+        names = [
+            *(f"TestAlpha{i}" for i in range(6)),
+            *(f"TestFoxtrot{i}" for i in range(6)),
+            *(f"TestZulu{i}" for i in range(8)),
+        ]
+        selectors = {
+            f"proxy-{i}": shard_selector(f"proxy-{i}", names)
+            for i in range(TEST_SPLITS["proxy"])
+        }
+        self.assertEqual(partition_errors(names, selectors), [])
+        for unseen in (
+            "TestAddedLater",
+            "TestAlpha\nMultiline",
+            "TestGolfLater",
+            "TestZuluLater",
+            "FuzzNew",
+            "ExampleNew",
+            "OtherPrefix",
+        ):
+            with self.subTest(unseen=unseen):
+                self.assertEqual(len(_selected_by(selectors, unseen)), 1)
+        # Dual-flag catch-all selector appears on non-final multi-shard bands.
+        self.assertTrue(
+            any(len(ci_test_packages.selector_args(sel)) == 2 for sel in selectors.values()),
+            selectors,
+        )
+        # Overlapping or malformed prefix bands fail closed.
+        with patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": ("Test[A-G]", "Test[F-L]")}):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                shard_selector("proxy-0", names)
+        # Neither the inventory nor the requested bucket witnesses the overlap.
+        for bands in (("Test[A-C]", "Test[C-F]"), ("Test[A-E]", "TestDelta")):
+            with self.subTest(bands=bands), patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": bands}):
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    shard_selector("proxy-0", names)
+        self.assertFalse(selector_selects("-run=^(?:TestA)$", "TestA\n"))
+        for bad in ("", "Test/A", "^TestA", "TestA$", "TestA|TestB", "Test[", "Test[Z-A]", "Test(?=A)", "TestA\n"):
+            with self.subTest(bad=bad), patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": (bad,)}):
+                with self.assertRaises(ValueError):
+                    shard_selector("proxy-0", names)
+
+    def test_prefix_bands_charge_uninventoried_overrides_to_matching_band(self) -> None:
+        names = [
+            *(f"TestAlpha{i}" for i in range(4)),
+            *(f"TestFoxtrot{i}" for i in range(4)),
+            *(f"TestZulu{i}" for i in range(6)),
+        ]
+        plan = {
+            "trees": {"proxy": {n: 1.0 for n in names}},
+            "packages": {},
+            "names": {t: (names if t == "proxy" else [f"TestS{i}" for i in range(TEST_SPLITS[t])]) for t in HEAVY_TREES},
+            "inventory": [],
+        }
+        selectors = {
+            f"proxy-{i}": shard_selector(f"proxy-{i}", names, plan["trees"]["proxy"])
+            for i in range(TEST_SPLITS["proxy"])
+        }
+        base = predicted_loads("", None, plan)
+        for extra in ("TestAlphaHidden", "TestGolfHidden", "TestZuluHidden", "FuzzHidden"):
+            with self.subTest(extra=extra):
+                expected_shard = _selected_by(selectors, extra)
+                self.assertEqual(len(expected_shard), 1)
+                head = predicted_loads("", {"trees": {"proxy": {extra: 50.0}}}, plan)
+                changed = [s for s in selectors if head[s] != base[s]]
+                self.assertEqual(changed, expected_shard)
+                self.assertAlmostEqual(head[expected_shard[0]] - base[expected_shard[0]], 50.0)
 
     def test_durations_file_is_valid_and_names_only_split_trees(self) -> None:
         durations = load_durations()

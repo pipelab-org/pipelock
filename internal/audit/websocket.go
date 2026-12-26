@@ -15,7 +15,7 @@ func (l *Logger) LogWSOpen(target, clientIP, requestID, agent string) {
 	if !l.includeAllowed {
 		return
 	}
-	e := newLogEntry(l.zl.Info(), EventWSOpen).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventWSOpen).
 		str("target", dropURLContentSegments(target, false)).
 		str("client_ip", clientIP).
 		str("request_id", requestID).
@@ -49,7 +49,7 @@ func (l *Logger) LogWSClose(ev WSCloseEvent) {
 	if !l.includeAllowed {
 		return
 	}
-	e := newLogEntry(l.zl.Info(), EventWSClose).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventWSClose).
 		str("target", dropURLContentSegments(ev.Target, false)).
 		str("client_ip", ev.ClientIP).
 		str("request_id", ev.RequestID).
@@ -86,6 +86,7 @@ type WSBlockedEvent struct {
 	AgentAuth string
 	// BodyBytes is the size of a refused client message. Zero omits the field.
 	BodyBytes int
+	Class     string
 }
 
 // LogWSBlocked logs a blocked WebSocket frame or connection.
@@ -93,8 +94,11 @@ func (l *Logger) LogWSBlocked(ev WSBlockedEvent) {
 	target, direction, scannerName := ev.Target, ev.Direction, ev.Scanner
 	reason, clientIP, requestID := ev.Reason, ev.ClientIP, ev.RequestID
 	technique := TechniqueForScanner(scannerName)
+	if ev.Class == BlockClassInfrastructureError {
+		technique = ""
+	}
 
-	e := newLogEntry(l.zl.Warn(), EventWSBlocked).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventWSBlocked).
 		str("target", dropURLContentSegments(target, false)).
 		str("direction", direction).
 		str("scanner", scannerName).
@@ -104,6 +108,7 @@ func (l *Logger) LogWSBlocked(ev WSBlockedEvent) {
 		agentField(ev.Agent, ev.AgentAuth).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerName, reason)).
 		optStr("mitre_technique", technique).
+		optStr("block_class", ev.Class).
 		bodyBytes(ev.BodyBytes)
 
 	// includeBlocked gates local audit log only - external emission always fires.
@@ -148,7 +153,7 @@ func (l *Logger) LogWSScan(ev WSScanEvent) {
 	ctx := LogContext{target: ev.Target}
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
-	e := newLogEntry(l.zl.Warn(), EventWSScan).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventWSScan).
 		optStr("url", loggedURL).
 		optStr("target", loggedTarget).
 		optStr("resource", loggedResource).

@@ -10,6 +10,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -164,10 +165,10 @@ func TestScan_BlocksDLPPatterns(t *testing.T) {
 		// Uncompressed (5-prefix, 51 chars) and compressed (K-prefix, 52 chars).
 		{"https://example.com/api?key=" + "5HueCGU8rMjx" + "EXxiPuD5BDku4MkFqe" + "Zyd4dZ1jvhTVqvbTLvyTJ", "Bitcoin WIF Private Key"},
 		{"https://example.com/api?key=" + "KwdMAjGmer" + "Yanjeui5SHS7Jkmp" + "ZvVipYvB2LJGU1ZxJwYvP98617", "Bitcoin WIF Private Key"},
-		{"https://example.com/api?key=xprv" + strings.Repeat("A", 107), "Extended Private Key"},
-		{"https://example.com/api?key=yprv" + strings.Repeat("B", 107), "Extended Private Key"},
-		{"https://example.com/api?key=zprv" + strings.Repeat("C", 107), "Extended Private Key"},
-		{"https://example.com/api?key=tprv" + strings.Repeat("D", 107), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x049D7878, 0x00, 0x22), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04B2430C, 0x00, 0x33), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04358394, 0x00, 0x44), "Extended Private Key"},
 		{"https://example.com/api?key=0x" + strings.Repeat("ab", 32), "Ethereum Private Key"},
 	}
 
@@ -3854,6 +3855,7 @@ func TestBaseDomain_Simple(t *testing.T) {
 		{"a.b.c.example.com", "example.com"},
 		{"localhost", "localhost"},
 		{"127.0.0.1", "127.0.0.1"},
+		{"::ffff:127.0.0.1", "127.0.0.1"},
 		{"::1", "::1"},
 		{"evil.com", "evil.com"},
 		{"deeply.nested.sub.evil.com", "evil.com"},
@@ -6558,6 +6560,18 @@ func TestScan_DLPExemptDomains(t *testing.T) {
 					t.Errorf("expected allowed, got blocked: %s (scanner: %s)", result.Reason, result.Scanner)
 				} else {
 					t.Errorf("expected blocked, got allowed")
+				}
+			}
+			if tt.shouldAllow {
+				if len(result.Exemptions) != 1 || result.Exemptions[0].PatternName != "Telegram Bot Token" || result.Exemptions[0].Kind != "exempt_domains" || result.Exemptions[0].BuiltIn {
+					t.Fatalf("exempt match metadata = %+v", result.Exemptions)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(encoded), "exemptions") || strings.Contains(string(encoded), "Telegram Bot Token") {
+					t.Fatalf("internal exemption metadata leaked to JSON: %s", encoded)
 				}
 			}
 		})

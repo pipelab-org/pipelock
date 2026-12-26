@@ -71,7 +71,7 @@ func testDLPRule(id, confidence, status string) Rule {
 }
 
 func TestLoadBundles_PropagatesDLPValidator(t *testing.T) {
-	for _, validator := range []string{config.ValidatorABA, config.ValidatorDEA, config.ValidatorNPI} {
+	for _, validator := range []string{config.ValidatorABA, config.ValidatorXprv, config.ValidatorDEA, config.ValidatorNPI} {
 		t.Run(validator, func(t *testing.T) {
 			testLoadBundleValidator(t, validator)
 		})

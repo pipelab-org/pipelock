@@ -186,7 +186,7 @@ func (tr *tunnelRelay) watchdog(done <-chan struct{}) {
 			return
 		case <-ticker.C:
 			if tr.ks != nil && tr.ks.IsActive() {
-				tr.closeBoth()
+				tr.closeBothWithError(errConnectKillSwitch)
 				return
 			}
 			if !tr.deadline.IsZero() && time.Now().After(tr.deadline) {
@@ -214,14 +214,14 @@ func (tr *tunnelRelay) copyDir(dst, src net.Conn) int64 {
 	var total int64
 	for {
 		if tr.ks != nil && tr.ks.IsActive() {
-			tr.closeBoth()
+			tr.closeBothWithError(errConnectKillSwitch)
 			return total
 		}
 		n, err := src.Read(buf)
 		if n > 0 {
 			tr.touch()
 			if tr.ks != nil && tr.ks.IsActive() {
-				tr.closeBoth()
+				tr.closeBothWithError(errConnectKillSwitch)
 				return total
 			}
 			written, wErr := dst.Write(buf[:n])

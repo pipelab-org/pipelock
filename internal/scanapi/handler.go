@@ -371,7 +371,7 @@ func (h *Handler) allowRequestFor(token string, cfg *config.Config) bool {
 }
 
 const noWordingRulesMessage = "No prompt-injection wording rules are on, so this text can't be checked. " +
-	"Set prompt_injection_detection.enabled: true to turn them on."
+	"Set prompt_injection_detection.enabled: true to use the built-in rules. To use your own, remove prompt_injection_detection and add them under response_scanning.patterns with response_scanning.enabled: true."
 
 func (h *Handler) kindEnabled(kind string) bool {
 	return h.kindEnabledFor(kind, h.currentConfig())

@@ -167,8 +167,19 @@ type Result struct {
 	// using only public built-in audience hosts, not operator declarations.
 	// Parse failures intentionally leave this explanatory metadata empty and block.
 	CredentialAudienceMismatches []CredentialAudienceMismatch `json:"credential_audience_mismatches,omitempty"`
-	spans                        []MatchSpan
-	structuralExemption          bool
+	// Exemptions reports configured URL DLP matches skipped by policy. It is
+	// internal evidence metadata: it does not change the verdict or JSON shape.
+	Exemptions          []DLPExemption `json:"-"`
+	spans               []MatchSpan
+	structuralExemption bool
+}
+
+// DLPExemption names a configured DLP pattern skipped by an explicit policy
+// exemption. It never contains the matched value or exemption reason.
+type DLPExemption struct {
+	PatternName string
+	Kind        string
+	BuiltIn     bool
 }
 
 // Spans returns retained scanner match coordinates for this result.
@@ -403,6 +414,8 @@ type Scanner struct {
 	responseVowelFoldPreFilter *responsePreFilter // keyword candidate gate for vowel-fold pass
 	responseVerdicts           responseVerdictCache
 	injectionMode              string
+	builtInLanguageMode        string // policy for the wording rules compiled into Pipelock
+	operatorLanguageMode       string // policy for wording rules the operator supplied
 	injectionWarnHook          atomic.Pointer[InjectionWarnHook]
 	responseAction             string
 	responseEnabled            bool
@@ -536,12 +549,15 @@ type compiledPattern struct {
 	// shipped Credit Card Number rule so operator-configured rules with
 	// identical fields never receive numeric card-join relief.
 	builtInCreditCard bool
+	compiled          bool
 	// publicIdentifier marks a shipped rule whose match is a complete value its
 	// issuer documents as not secret. Receiving one is informational; sending
 	// one still enforces.
 	publicIdentifier bool
 	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
 	wifOverlapRetry bool
+	// xprvOverlapRetry is restricted to the canonical 111-char Base58Check xprv grammar.
+	xprvOverlapRetry bool
 	// validateAt judges a candidate in the view it was found in, with the view
 	// around it. It is set only in scanners built for tool-command text.
 	validateAt func(view string, start, end int) bool
@@ -758,6 +774,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			severity:      p.Severity,
 			exemptDomains: p.ExemptDomains,
 			core:          config.IsCoreDLPPatternName(p.Name),
+			compiled:      p.Compiled,
 			bundle:        p.Bundle,
 			bundleVersion: p.BundleVersion,
 			// Gate on the pattern's OWN compiled audience, not its name. A
@@ -836,6 +853,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			cp.cardPrefixRetry = RetriesCardPrefixes(p)
 			cp.builtInCreditCard = p.BuiltInCreditCard && cp.cardPrefixRetry
 			cp.wifOverlapRetry = RetriesWIFOverlaps(p)
+			cp.xprvOverlapRetry = RetriesXprvOverlaps(p)
 		}
 		if cp.validate == nil {
 			cp.validate = builtinDLPValidatorForRegex(p.Regex)
@@ -877,7 +895,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	var windowLiterals []string
 	for _, group := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
 		for _, p := range group {
-			if p.regexpWindows != nil && p.withoutLeftBoundary == nil && !p.wifOverlapRetry {
+			if p.regexpWindows != nil && p.withoutLeftBoundary == nil && !p.wifOverlapRetry && !p.xprvOverlapRetry {
 				windowLiterals = append(windowLiterals, p.regexpWindows.anchors...)
 			}
 		}
@@ -976,6 +994,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	s.dlpDelta = newDLPDeltaPlan(s.core, s.dlpPatterns, s.dlpPreFilter, s.envSecrets, s.fileSecrets, s.knownSecretEncodings)
 
 	s.injectionMode = cfg.PromptInjectionMode()
+	s.builtInLanguageMode = cfg.BuiltInLanguageMode()
+	s.operatorLanguageMode = cfg.OperatorLanguageMode()
 
 	// Declared core-floor observe exceptions are read OUTSIDE the
 	// response_scanning.enabled branch on purpose: the core response floor runs
@@ -1463,6 +1483,17 @@ func (s *Scanner) RecordRequest(hostname string, dataBytes int) {
 	}
 }
 
+// CheckDataBudget reports whether hostname still has data budget left. Scan
+// already checks the URL's own host; this is for a tunnel that is charged to a
+// second destination as well. It spends nothing.
+func (s *Scanner) CheckDataBudget(hostname string) Result {
+	result := s.checkDataBudget(hostname)
+	if !result.Allowed {
+		result.Hint = HintForBlock(&result)
+	}
+	return result
+}
+
 // HintForScanner returns the terse, agent-facing block reason for a scanner
 // label (the AgentReason from the central remediation table). It deliberately
 // carries NO config knob or containment-mechanism name: this value reaches the
@@ -1771,6 +1802,7 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		return dlpResult
 	}
 	credentialAudienceAllows := dlpResult.CredentialAudienceAllows
+	dlpExemptions := dlpResult.Exemptions
 	actionsResultsGrant := false
 	for _, allow := range credentialAudienceAllows {
 		if allow.PatternName == "Azure SAS Token" && destination.MatchesDomainList(allow.Destination, githubActionsResultsHosts) {
@@ -1784,6 +1816,7 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 	// also attaches a long-expiry warning for audit visibility.
 	defer func() {
 		result.CredentialAudienceAllows = append([]CredentialAudienceAllow(nil), credentialAudienceAllows...)
+		result.Exemptions = deduplicateDLPExemptions(append(result.Exemptions, dlpExemptions...))
 		if sigV4.Valid || actionsResultsGrant {
 			result.structuralExemption = true
 		}
@@ -2377,6 +2410,9 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text st
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}
+	// The other checks trim the name themselves. The blocklist must see it the
+	// same way, or a no-break space around a blocked name hides it.
+	nestedHost = strings.TrimSpace(nestedHost)
 	// Canonicalize alternative IPv4 forms the same way scan does for the outer host.
 	if altIP := destination.ParseIPLiteral(nestedHost); altIP != nil && altIP.To4() != nil && net.ParseIP(nestedHost) == nil {
 		nestedHost = altIP.String()
@@ -4553,15 +4589,18 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// DLP patterns don't cover. Both are evaluated - DLP wins if it matches.
 
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
 		// A known-value helper can return a later deny before ordinary URL
 		// finalization. Preserve warnings from the prefix views it inspected.
 		prefix, warnings := s.knownPrefixPatternResult(parsed, decodes)
 		credentialAudienceAllows = append(credentialAudienceAllows, prefix.CredentialAudienceAllows...)
+		dlpExemptions = append(dlpExemptions, prefix.Exemptions...)
 		if len(warnings) > 0 {
 			warnMatches = deduplicateWarnMatches(append(warnMatches, warnings...))
 		}
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
 
 	targets := urlDLPTargets(parsed, decodes)
@@ -4627,6 +4666,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 				// matching the body and response filters, so a custom pattern
 				// cannot exempt a core credential class by reusing its name.
 				if p.exemptsHost(parsed.Hostname()) {
+					dlpExemptions = append(dlpExemptions, DLPExemption{PatternName: p.name, Kind: "exempt_domains", BuiltIn: p.compiled})
 					continue
 				}
 				span := newMatchSpan(start, end, target.viewLabel, p.name, p.bundle, p.bundleVersion)
@@ -4661,6 +4701,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 		subResult, subWarns := s.querySubsequenceDLP(parsed.RawQuery, parsed.Hostname(), parsed.String(), &queryLessMemo, decodes)
 		warnMatches = append(warnMatches, subWarns...)
 		credentialAudienceAllows = append(credentialAudienceAllows, subResult.CredentialAudienceAllows...)
+		dlpExemptions = append(dlpExemptions, subResult.Exemptions...)
 		if !subResult.Allowed {
 			return subResult, warnMatches
 		}
@@ -4833,14 +4874,17 @@ func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *q
 		return Result{Allowed: true}, nil
 	}
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
 	for _, pass := range passes {
 		for size := 2; size <= pass.maxSize && size <= pass.values; size++ {
 			result, warns := s.checkDLPCombinations(values[:pass.values], pass.values, size, hostname, target, memo, decodes)
 			warnMatches = append(warnMatches, warns...)
 			credentialAudienceAllows = append(credentialAudienceAllows, result.CredentialAudienceAllows...)
+			dlpExemptions = append(dlpExemptions, result.Exemptions...)
 			if !result.Allowed {
 				return result, warnMatches
 			}
@@ -4989,8 +5033,10 @@ func joinQuerySubsequence(values []string, indices []int, separate bool) string 
 // from the values slice and checks each concatenation against DLP patterns.
 func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, target string, memo *queryLessDLPMemo, decodes *decodingMemo) (result Result, warnMatches []WarnMatch) {
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
 	indices := make([]int, size)
 	for i := range indices {
@@ -5055,6 +5101,7 @@ func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, t
 					}
 					mismatch, audienceMismatch := s.credentialAudienceMismatch(p, target, "url")
 					if p.exemptsHost(hostname) {
+						dlpExemptions = append(dlpExemptions, DLPExemption{PatternName: p.name, Kind: "exempt_domains", BuiltIn: p.compiled})
 						continue
 					}
 					span := newMatchSpan(start, end, candidate.viewLabel, p.name, p.bundle, p.bundleVersion)
@@ -5115,7 +5162,7 @@ func (s *Scanner) emitDLPWarns(ctx context.Context, matches []WarnMatch) {
 		return
 	}
 	if wc := DLPWarnContextFromCtx(ctx); wc.PromptInjectionMode == "" {
-		wc.PromptInjectionMode = s.PromptInjectionMode()
+		wc.PromptInjectionMode = s.OperatorLanguageMode()
 		ctx = WithDLPWarnContext(ctx, wc)
 	}
 	for _, m := range matches {
@@ -5138,6 +5185,79 @@ func deduplicateWarnMatches(matches []WarnMatch) []WarnMatch {
 			seen[m.PatternName] = struct{}{}
 			out = append(out, m)
 		}
+	}
+	return out
+}
+
+// URLDLPEvidence reports the DLP matches in rawURL that policy lets through:
+// exemptions, credential audience allows and warnings. It uses the same content
+// views as Scan. It is for evidence only: it makes no DNS lookup, uses no rate
+// limit or data budget, and emits no warnings. ok is false if the URL is too long, the inspection didn't finish or
+// the content would be blocked, because the list can then be missing entries.
+func (s *Scanner) URLDLPEvidence(ctx context.Context, rawURL string) (result Result, ok bool) {
+	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+		return Result{}, false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return Result{}, false
+	}
+	if sigV4 := detectValidSigV4(parsed); sigV4.Valid {
+		parsed = scrubSigV4Credential(parsed, sigV4.KeyID)
+	}
+	decodes := decodingMemo{urlAccounting: true, scanCtx: ctx}
+	if !s.checkCoreDLPWithDecodes(parsed, &decodes).Allowed {
+		return Result{}, false
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordRawURL = rawURL
+	}
+	result, warns := s.checkDLPWithDecodes(parsed, &decodes)
+	if !result.Allowed || decodes.inspectionIncomplete() || ctx.Err() != nil {
+		return Result{}, false
+	}
+	result.WarnMatches = deduplicateWarnMatches(warns)
+	return result, true
+}
+
+// TextRuleMatchesPast reports whether a DLP rule matches seen+added at a span
+// that ends inside added. It reads the normalized text as one view, so it finds
+// a repeat that a scan naming one value per rule can't show. It doesn't look
+// inside encoded text, and it is for evidence only.
+func (s *Scanner) TextRuleMatchesPast(match TextDLPMatch, seen, added string) bool {
+	var decodes decodingMemo
+	before, view := decodes.normalize(seen), decodes.normalize(seen+added)
+	if !strings.HasPrefix(view, before) {
+		return false
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordMode = true
+		decodes.keywordUnit = config.DLPKeywordContext(seen + added)
+	}
+	earlier := func(_, end int) bool { return end <= len(before) }
+	for _, p := range s.dlpPatterns {
+		if p.name != match.PatternName || p.bundle != match.Bundle || p.bundleVersion != match.BundleVersion {
+			continue
+		}
+		if _, _, ok := p.matchSpanWithDecodesFiltered(view, view, &decodes, earlier); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func deduplicateDLPExemptions(exemptions []DLPExemption) []DLPExemption {
+	if len(exemptions) <= 1 {
+		return exemptions
+	}
+	seen := make(map[DLPExemption]struct{}, len(exemptions))
+	out := make([]DLPExemption, 0, len(exemptions))
+	for _, exemption := range exemptions {
+		if _, ok := seen[exemption]; ok {
+			continue
+		}
+		seen[exemption] = struct{}{}
+		out = append(out, exemption)
 	}
 	return out
 }
@@ -5262,13 +5382,16 @@ func (s *Scanner) knownPrefixPatternResult(parsed *url.URL, decodes *decodingMem
 	var warnings []WarnMatch
 	for _, match := range decodes.knownPrefixFindings {
 		exempt := false
+		builtIn := false
 		for _, pattern := range s.dlpPatterns {
 			if pattern.name == match.PatternName && pattern.bundle == match.Bundle && pattern.bundleVersion == match.BundleVersion && pattern.exemptsHost(parsed.Hostname()) {
 				exempt = true
+				builtIn = pattern.compiled
 				break
 			}
 		}
 		if exempt {
+			result.Exemptions = append(result.Exemptions, DLPExemption{PatternName: match.PatternName, Kind: "exempt_domains", BuiltIn: builtIn})
 			continue
 		}
 		kept, allows := s.FilterTextDLPMatchesForDestination([]TextDLPMatch{match}, parsed.String(), "url")
@@ -7712,6 +7835,9 @@ func domainCeilingReason(ceiling, hostname string) string {
 	if base == hostname {
 		return fmt.Sprintf("%s exceeded for %s", ceiling, hostname)
 	}
+	if net.ParseIP(base) != nil { // the same address written another way
+		return fmt.Sprintf("%s exceeded for %s (request to %s)", ceiling, base, hostname)
+	}
 	return fmt.Sprintf("%s exceeded for %s (shared by %s and all its subdomains; request to %s)", ceiling, base, base, hostname)
 }
 
@@ -8008,10 +8134,10 @@ func publicSuffixLookupBlock() Result {
 // stripping subdomains to prevent bypass via subdomain rotation.
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
-// IP addresses and single-label hosts are returned as-is.
+// IP addresses are returned in canonical form, and single-label hosts as-is.
 func baseDomain(hostname string) string {
-	if net.ParseIP(hostname) != nil {
-		return hostname
+	if ip := net.ParseIP(hostname); ip != nil {
+		return ip.String()
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(hostname)
 	if err != nil {

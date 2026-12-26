@@ -124,6 +124,13 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 	if serverType == vsTypeStdio {
 		originalCmd, _ := server[mcpFieldCommand].(string)
 		if originalCmd == "" {
+			if url, _ := server[mcpFieldURL].(string); url != "" && typeOmitted {
+				// The entry could rely on the client's own sign-in, which
+				// wrapping would end, and nothing in it says so either way.
+				headers, _ := server[mcpFieldHeaders].(map[string]interface{})
+				return nil, nil, errors.New("it has a url but no type or command, so it is left as is and Pipelock doesn't check its traffic. " +
+					"If this client doesn't sign in to the server itself, replace the entry with one that runs: " + manualRemoteMCPHint(configFile, len(headers) > 0))
+			}
 			return nil, nil, fmt.Errorf("stdio server missing command")
 		}
 		originalArgs := interfaceSliceToStrings(server[mcpFieldArgs])
@@ -161,12 +168,10 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 
 		meta.OriginalURL = originalURL
 		if headers, ok := server[mcpFieldHeaders].(map[string]interface{}); ok && len(headers) > 0 {
-			// mcp proxy --upstream does not yet support header passthrough.
-			// Reject rather than silently generating a broken wrapper.
 			return nil, nil, fmt.Errorf(
-				"%s server has headers that cannot be passed through pipelock's MCP proxy; "+
-					"use env var passthrough (--env) with a server that reads auth from environment instead",
-				serverType)
+				"%s server has headers that the installer cannot forward, so it is left as is. "+
+					"To wrap it manually, replace the entry with one that runs: %s",
+				serverType, manualRemoteMCPHint(configFile, true))
 		}
 
 		args := []string{"mcp", "proxy"}
@@ -184,6 +189,18 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 	}
 
 	return result, meta, nil
+}
+
+func manualRemoteMCPHint(configFile string, hasHeaders bool) string {
+	hint := "pipelock mcp proxy --upstream URL"
+	if hasHeaders {
+		hint += " --header-file PATH"
+	}
+	// mcp proxy uses built-in defaults unless an explicit config is supplied.
+	if configFile != "" {
+		hint += ` --config "` + configFile + `"`
+	}
+	return hint
 }
 
 // unwrapMCPServer restores a server from its pipelock metadata.

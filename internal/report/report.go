@@ -181,11 +181,11 @@ const DefaultTitle = "Pipelock Agent Egress Report"
 
 // Generate reads JSONL events, applies time filters, aggregates, and produces a Report.
 func Generate(r io.Reader, popts ParseOptions, opts Options) (*Report, error) {
-	result, err := ParseEvents(r, popts)
+	events, skipped, err := parseEvents(r, popts)
 	if err != nil {
 		return nil, err
 	}
-	rpt := Aggregate(result.Events, opts)
-	rpt.Summary.SkippedLines = result.SkippedLines
+	rpt := aggregate(events, opts)
+	rpt.Summary.SkippedLines = skipped
 	return rpt, nil
 }

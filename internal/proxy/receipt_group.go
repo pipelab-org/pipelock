@@ -134,16 +134,16 @@ func (rp *ReverseProxyHandler) resolveNativeAdmission(cfg *config.Config, admiss
 	})
 }
 
-func logNativeAdmissionError(logger *audit.Logger, metrics receipt.MetricsSink, limiter *v2EmitFailureLog, err error) {
+func logNativeAdmissionError(logger *audit.Logger, metrics receipt.MetricsSink, limiter *receipt.FailureLog, err error) {
 	if errors.Is(err, ael.ErrUnavailable) {
 		if metrics != nil {
 			metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
 		}
-		switch verdict, count := limiter.observe("native_ael_admission"); verdict {
-		case v2EmitFailureSuppress:
+		switch verdict, count := limiter.Observe("native_ael_admission"); verdict {
+		case receipt.SuppressFailure:
 			return
-		case v2EmitFailureLogSummary:
-			err = fmt.Errorf("native receipt admission failed %d times in %s: %w", count, limiter.summaryInterval(), err)
+		case receipt.LogFailureSummary:
+			err = fmt.Errorf("native receipt admission failed %d times in %s: %w", count, receipt.FailureSummaryInterval, err)
 		}
 	}
 	if logger != nil {
@@ -159,15 +159,17 @@ func (p *Proxy) receiptWarningContext(ctx context.Context, admission receipt.Emi
 	return receipt.WithDLPWarningBudget(ctx, e, admission)
 }
 
-func refuseReceiptAdmission(w http.ResponseWriter, err error) {
+func refuseReceiptAdmission(w http.ResponseWriter, err error, activity *handlerDecision) {
+	// This local refusal uses a plain 503 without a policy reason header.
+	activity.finish(config.ActionBlock)
 	writeHTTPError(w, receipt.NativeAdmissionRefusalText(err), http.StatusServiceUnavailable)
 }
 
-func refuseReceiptCapacity(w http.ResponseWriter, err error) bool {
+func refuseReceiptCapacity(w http.ResponseWriter, err error, activity *handlerDecision) bool {
 	if !isNativeCapacityStop(err) {
 		return false
 	}
-	refuseReceiptAdmission(w, ael.ErrCapacity)
+	refuseReceiptAdmission(w, ael.ErrCapacity, activity)
 	return true
 }
 

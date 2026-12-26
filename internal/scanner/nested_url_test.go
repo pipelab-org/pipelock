@@ -599,6 +599,34 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 	}
 }
 
+// A no-break space around a name must not hide it from the blocklist, or let it
+// stand in for the same name later in the request.
+func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
+	t.Parallel()
+	for _, dns := range []bool{true, false} {
+		cfg := nestedURLSSRFConfig()
+		if !dns {
+			cfg.Internal = nil
+		}
+		cfg.FetchProxy.Monitoring.Blocklist = []string{"intranet"}
+		for _, query := range []string{
+			"u=//intranet%C2%A0/",
+			"u=//%C2%A0intranet/",
+			"u=https://intranet%C2%A0/",
+			"u=" + hex.EncodeToString([]byte("//intranet\u00a0/")),
+			"u=//intranet%C2%A0/&v=//intranet/",
+		} {
+			result := scanNestedWith(t, cfg, nestedURLOuterHost+"?"+query, &countingResolver{hosts: map[string][]string{
+				"mirror.vendor.example": {"93.184.216.34"},
+				"intranet":              {"93.184.216.34"},
+			}})
+			if result.Allowed || result.Scanner != ScannerBlocklist {
+				t.Errorf("dns %v, %s: allowed = %v, scanner %q (reason %q)", dns, query, result.Allowed, result.Scanner, result.Reason)
+			}
+		}
+	}
+}
+
 // Round 2 finding 4: the query key is attacker-chosen and must not steer operator
 // guidance. A parameter named "metadata" must not turn a private-IP block into the
 // immutable cloud-metadata explanation that says there is no allow knob.

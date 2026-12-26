@@ -133,6 +133,10 @@ type MetricsSink interface {
 	RecordFsyncError(gated bool, n int)
 }
 
+// ErrBufferedRemainder means a prior record still occupies the write buffer.
+// The recorder refuses another append to preserve those bytes.
+var ErrBufferedRemainder = errors.New("recorder: evidence writer buffer is not empty before record")
+
 // ErrDurability means a durable recorder write reached the userspace flush
 // stage but could not be confirmed with File.Sync.
 var ErrDurability = errors.New("recorder durability confirmation failed")
@@ -1861,7 +1865,7 @@ func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
 		return fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
 	}
 	if r.writer.Buffered() != 0 {
-		return errors.New("recorder: evidence writer buffer is not empty before record")
+		return ErrBufferedRemainder
 	}
 
 	// Emit the record and its terminating newline as ONE write. Concurrent

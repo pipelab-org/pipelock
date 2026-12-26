@@ -79,7 +79,7 @@ traffic metrics for forward-proxy deployments.
 | `pipelock_tunnel_duration_seconds` | histogram | (none) | Tunnel lifetime. Buckets: 1s to 300s. |
 | `pipelock_tunnel_bytes_total` | counter | (none) | Total bytes transferred through all tunnels. |
 | `pipelock_active_tunnels` | gauge | (none) | Currently open CONNECT tunnels. |
-| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
+| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `address` (the client asked for an IP address and named a host, so the host is checked next), `address_mismatch` (that host doesn't resolve to the address), `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
 
 ## TLS Interception Metrics
 
@@ -131,7 +131,7 @@ form data, multipart uploads, and HTTP headers on forward-proxy traffic.
 | `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body prompt-injection detections. `action` is `warn` or `block`. |
 | `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Counts each distinct redacted value once per class within a request body. |
 | `pipelock_dlp_warn_matches_total` | counter | `pattern`, `transport` | Warn-mode DLP matches by pattern name and transport. Only incremented when the configured DLP action is `warn`; blocked matches are reflected in `pipelock_body_dlp_hits_total` instead. |
-| `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header`; matches dropped inside WebSocket frames are not counted. |
+| `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header` and WebSocket frames as `body`. |
 | `pipelock_dlp_credential_audience_allows_total` | counter | `pattern`, `surface` | Compiled credential DLP matches allowed at their declared audience (see [Provider-Key DLP Coverage](security/provider-key-dlp-coverage.md)). |
 | `pipelock_issuer_id_blocks_total` | counter | `scope` | New destination learning freezes (`destination`), caller-wide unknown-destination freezes (`session`), and permanent closure of new-bucket admission (`capacity`). Known exact IDs remain usable after history freezes. No identity, address, host or ID labels. Only a restart discards history, and it also discards known IDs. Disabling evidence discards known IDs but keeps history; enabled reloads preserve both. |
 | `pipelock_header_dlp_hits_total` | counter | `action`, `agent` | Request header DLP observations, including incomplete inspections. `action` is `warn` or `block`. |

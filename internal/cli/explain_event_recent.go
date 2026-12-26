@@ -223,9 +223,16 @@ func recentEventLabel(ev recentEvent) string {
 
 var explainEventDLPReasonRe = regexp.MustCompile(`(?i)DLP match: (.+?)(?: \((?:critical|high|medium|low)\))?$`)
 
+// explainEventUnfinishedSummary is the plain answer for a refusal that stopped
+// before inspection completed.
+const explainEventUnfinishedSummary = "the data being sent could not be fully inspected"
+
 // explainEventSecretName names the credential pattern behind a DLP refusal, or
 // returns "" when this event is not one.
 func explainEventSecretName(report explainEventReport) string {
+	if report.unfinished {
+		return ""
+	}
 	switch report.Scanner {
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerBodyDLP:
 	default:
@@ -234,13 +241,38 @@ func explainEventSecretName(report explainEventReport) string {
 	if report.PatternName != "" {
 		return report.PatternName
 	}
-	if names, ok := strings.CutPrefix(report.Reason, explainEventBodySecretPrefix); ok {
-		return names
+	if report.secretNames != "" {
+		return report.secretNames
+	}
+	if report.Scanner == scanner.ScannerBodyDLP && explainEventBodyNonSecretReason(report.Reason) {
+		return ""
 	}
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
 		return m[1]
 	}
 	return "secret or credential"
+}
+
+// explainEventBodyNonSecretReason reports a body_dlp refusal reason whose
+// cause is not an enforcing secret (for example an unread upload, warning-only
+// note, scan failure, prompt injection, address finding, or high entropy).
+func explainEventBodyNonSecretReason(reason string) bool {
+	if scanner.IsUnreadBodyReason(reason) {
+		return true
+	}
+	for _, prefix := range []string{
+		scanner.RefusalWarningNote,
+		scanner.RefusalScanFailedNote,
+		"request body contains prompt injection: ",
+		"address poisoning detected: ",
+		"high entropy request body content",
+		"opaque ",
+	} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // explainEventSecretLocation says which part of the request held the secret,
@@ -293,6 +325,9 @@ func explainEventShortReason(report explainEventReport) string {
 	}
 	if name := explainEventSecretName(report); name != "" {
 		return "looks like it contains a secret: " + name
+	}
+	if report.unfinished {
+		return explainEventUnfinishedSummary
 	}
 	switch report.Scanner {
 	case scanner.ScannerSSRFMetadata:

@@ -22,20 +22,24 @@ func resetCmd(flags *rootFlags) *cobra.Command {
 		Use:   resetUse,
 		Short: resetShort,
 		Long: `Clear this identity session's adaptive threat score, escalation
-level, destination-scoped airlock, and block_all flags. In-flight
-connections are left running. Taint and task-boundary state are left
-alone; use terminate when those must go too.
+level, destination-scoped airlock, session-wide airlock, and block_all
+flags. In-flight connections are left running. When the key includes a
+client IP, reset may also clear shared per-IP state and enabled
+cross-request entropy/fragment tracking for that IP.
 
-This is the operator command for "the session is at critical because
-a blocked destination keeps retrying", not for changing airlock tier.
-Release sets the session-wide airlock and every destination-scoped
-airlock to the tier it names, but leaves the adaptive score and
-escalation level in place. If inspect shows the session at critical
-from a destination that keeps retrying, reset is the command that
-clears the blocker.
+Reset keeps the current task and exposure/taint state. Terminate keeps
+task and exposure state too; start a new task only at a real context
+change (pending delivery can keep exposure active).
+
+Release changes airlock tiers only and leaves adaptive scores and
+block_all in place. If inspect shows an elevated adaptive score or
+blocked destination scope on an identity session, reset is the command
+that clears adaptive state.
 
 Invocation sessions (mcp-stdio-/mcp-http-/mcp-ws-) cannot be reset
-via the admin API — they are rejected with a 400 error.
+via the admin API — they are rejected with a 400 error. A signed
+--adaptive-reset-file control applies only to local subprocess MCP
+servers.
 
 Examples:
   pipelock session reset "agent|10.0.0.1"

@@ -274,6 +274,223 @@ func TestAuthorizeHTTPProxyEgressDecision(t *testing.T) {
 	}
 }
 
+func TestAuthorizeHTTPProxyConfiguredExemptions(t *testing.T) {
+	const pattern = "BenignMarker"
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		site  httpEgressSite
+		setup func(*config.Config)
+	}{
+		{name: "domain", kind: "exempt_domains", site: httpTarget, setup: func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: pattern, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium, ExemptDomains: []string{httpTestHost}})
+		}},
+		{name: "suppress", kind: "suppress", site: httpBodyOriginal, setup: func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: pattern, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+			cfg.Suppress = []config.SuppressEntry{{Rule: pattern, Path: "https://" + httpTestHost + "/upload"}}
+		}},
+		{name: "suppress_header", kind: "suppress", site: httpHeaders, setup: func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: pattern, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+			cfg.Suppress = []config.SuppressEntry{{Rule: pattern, Path: "https://" + httpTestHost + "/upload"}}
+		}},
+		{name: "disabled", kind: "disabled", site: httpBodyOriginal, setup: func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: pattern, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+			cfg.RequestBodyScanning.DisablePatterns = []string{pattern}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.DLP.ScanEnv = false
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.ScanHeaders = true
+			tc.setup(cfg)
+			for i := range cfg.DLP.Patterns {
+				if cfg.DLP.Patterns[i].Name == "AWS Access ID" {
+					cfg.DLP.Patterns[i].Compiled = false
+					switch tc.kind {
+					case "exempt_domains":
+						cfg.DLP.Patterns[i].ExemptDomains = []string{httpTestHost}
+					case "disabled":
+						cfg.RequestBodyScanning.DisablePatterns = append(cfg.RequestBodyScanning.DisablePatterns, "AWS Access ID")
+					case "suppress":
+						cfg.Suppress = append(cfg.Suppress, config.SuppressEntry{Rule: "AWS Access ID", Path: "https://" + httpTestHost + "/upload"})
+					}
+				}
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			reg, err := HTTPProxyEgressRegistry()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := httpTestDecision(tc.site.site(egressevidence.TransportForward))
+			d.PatternClass = egressevidence.PatternConfigured
+			d.RuleID = egressRuleID(pattern)
+			d.FindingDisposition = egressevidence.FindingExempt
+			d.PlannedByteForm = egressevidence.ByteFormOriginal
+			d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginOperator, Ref: httpExemptionRef(tc.kind, pattern)}
+			if !AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)(d) {
+				t.Fatal("authorizer rejected configured exemption")
+			}
+			forged := d
+			forged.Authorization.Ref = httpExemptionRef(tc.kind, "other")
+			if AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)(forged) {
+				t.Fatal("authorizer accepted unconfigured exemption reference")
+			}
+			core := d
+			core.PatternClass = egressevidence.PatternCoreFloor
+			core.RuleID = egressRuleID("AWS Access ID")
+			core.Authorization.Ref = httpExemptionRef(tc.kind, "AWS Access ID")
+			core.Authorization.Origin = egressevidence.PolicyOriginOperator
+			if AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)(core) {
+				t.Fatal("authorizer accepted operator exemption for core pattern")
+			}
+		})
+	}
+}
+
+func TestHTTPProxyEgressEvidenceConfiguredExemption(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		location   egressevidence.Location
+		blocked    bool
+	}{
+		{name: "domain_url", kind: "exempt_domains", location: egressevidence.LocationURL},
+		{name: "suppress_body", kind: "suppress", location: egressevidence.LocationBody},
+		{name: "suppress_header", kind: "suppress", location: egressevidence.LocationHeader},
+		{name: "disabled_body", kind: "disabled", location: egressevidence.LocationBody},
+		{name: "blocked_by_other_finding", kind: "suppress", location: egressevidence.LocationBody, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := httpBodyOriginal
+			switch tc.location {
+			case egressevidence.LocationURL:
+				site = httpTarget
+			case egressevidence.LocationHeader:
+				site = httpHeaders
+			}
+			var hits atomic.Int32
+			var received string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				received = r.URL.String() + " " + string(body) + " " + r.Header.Get("x-note")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+				for i := range cfg.DLP.Patterns {
+					if cfg.DLP.Patterns[i].Name == "BenignMarker" && tc.kind == "exempt_domains" {
+						target, err := url.Parse(srv.URL)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cfg.DLP.Patterns[i].ExemptDomains = []string{target.Hostname()}
+					}
+				}
+				if tc.kind == "suppress" {
+					cfg.Suppress = []config.SuppressEntry{{Rule: "BenignMarker", Path: srv.URL + "/"}}
+				}
+				if tc.kind == "disabled" {
+					cfg.RequestBodyScanning.DisablePatterns = []string{"BenignMarker"}
+				}
+				if tc.blocked {
+					cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "SecondMarker", Regex: "SECOND[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+				}
+			})
+			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			body := httpMarker
+			if tc.blocked {
+				body += " SECOND_EGRESS_MARKER"
+			}
+			if tc.location == egressevidence.LocationHeader {
+				body = ""
+			}
+			url := srv.URL + "/"
+			method := http.MethodPost
+			if tc.kind == "exempt_domains" {
+				url += "?note=" + body
+				method = http.MethodGet
+				body = ""
+			}
+			req := httptest.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
+			if tc.location == egressevidence.LocationHeader {
+				req.Header.Set("X-Note", httpMarker)
+			}
+			if body != "" {
+				req.Header.Set("Content-Type", "text/plain")
+			}
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			if tc.blocked {
+				if hits.Load() != 0 || w.Code != http.StatusForbidden {
+					t.Fatalf("blocked request released: hits=%d status=%d body=%s", hits.Load(), w.Code, w.Body)
+				}
+			} else if hits.Load() != 1 || w.Code != http.StatusOK || !strings.Contains(received, httpMarker) {
+				t.Fatalf("exempt request mismatch: hits=%d status=%d received=%q", hits.Load(), w.Code, received)
+			}
+			want := 1
+			if tc.blocked {
+				want = 2
+			}
+			decisions := httpDecisions(t, run, dir, want)
+			var exempt, foundBlock bool
+			for _, decision := range decisions {
+				if decision.RuleID == egressRuleID("BenignMarker") {
+					exempt = decision.SiteID == site.site(egressevidence.TransportForward).ID &&
+						decision.FindingDisposition == egressevidence.FindingExempt &&
+						decision.Authorization.Kind == egressevidence.AuthorizationExemption &&
+						decision.Authorization.Origin == egressevidence.PolicyOriginOperator &&
+						decision.Authorization.Ref == httpExemptionRef(tc.kind, "BenignMarker") &&
+						decision.PlannedByteForm == egressevidence.ByteFormOriginal
+					if tc.blocked {
+						exempt = exempt && decision.Outcome != nil && decision.Outcome.Release == egressevidence.ReleaseNone
+					}
+				}
+				if decision.RuleID == egressRuleID("SecondMarker") {
+					foundBlock = decision.FindingDisposition == egressevidence.FindingBlock && decision.Outcome != nil && decision.Outcome.Release == egressevidence.ReleaseNone
+				}
+			}
+			if !exempt || tc.blocked && !foundBlock {
+				t.Fatalf("unexpected exemption/block decisions: %+v", decisions)
+			}
+			start, end := run.Seal()
+			for _, site := range run.Registry().All() {
+				if err := run.Observe(run.Scope(), egressevidence.CoverageSegment{SiteID: site.ID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+					t.Fatalf("observe %s: %v", site.ID, err)
+				}
+			}
+			if run.Report().Status != "findings" {
+				t.Fatalf("report status = %q, want findings", run.Report().Status)
+			}
+		})
+	}
+}
+
+func TestHTTPProxyRequireReceiptsBlocksUnrecordedExemption(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, true, func(cfg *config.Config) {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "SecondMarker", Regex: "SECOND[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+	})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	cfg.Suppress = []config.SuppressEntry{
+		{Rule: "BenignMarker", Path: srv.URL + "/"},
+		{Rule: "SecondMarker", Path: srv.URL + "/"},
+	}
+	_, _ = attachHTTPTestRun(t, p, cfg, sc, 1, false)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/", strings.NewReader(httpMarker+" SECOND_EGRESS_MARKER"))
+	req.Header.Set("Content-Type", "text/plain")
+	w := httptest.NewRecorder()
+	p.handleForwardHTTP(w, req)
+	if hits.Load() != 0 || w.Code != http.StatusForbidden {
+		t.Fatalf("failed exemption recording was released: hits=%d status=%d body=%s", hits.Load(), w.Code, w.Body)
+	}
+}
+
 func httpDecisions(t *testing.T, run *egresswriter.Run, dir string, n int) []egressevidence.Decision {
 	t.Helper()
 	rawPub, ok := httpTestRunPubKeys.Load(run)
@@ -2032,10 +2249,10 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		got := ds[0]
 		if got.FindingDisposition != egressevidence.FindingExempt ||
 			got.PatternClass != egressevidence.PatternCoreFloor ||
-			got.RuleID != egressRuleID(sigV4ExemptionRef) ||
+			got.RuleID != egressRuleID("exemption.sigv4") ||
 			got.Authorization.Kind != egressevidence.AuthorizationExemption ||
 			got.Authorization.Origin != egressevidence.PolicyOriginBuiltin ||
-			got.Authorization.Ref != sigV4ExemptionRef ||
+			got.Authorization.Ref != "exemption.sigv4" ||
 			got.PlannedByteForm != egressevidence.ByteFormOriginal ||
 			got.Outcome == nil || got.Outcome.Release != egressevidence.ReleaseComplete {
 			t.Fatalf("unexpected SigV4 exemption decision: %+v", got)

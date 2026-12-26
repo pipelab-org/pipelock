@@ -1769,10 +1769,10 @@ func (p DLPPattern) Validate() error {
 		}
 	}
 	if p.Validator != "" {
-		valid := p.Validator == ValidatorLuhn || p.Validator == ValidatorMod97 || p.Validator == ValidatorABA || p.Validator == ValidatorWIF || p.Validator == ValidatorDEA || p.Validator == ValidatorNPI
+		valid := p.Validator == ValidatorLuhn || p.Validator == ValidatorMod97 || p.Validator == ValidatorABA || p.Validator == ValidatorWIF || p.Validator == ValidatorXprv || p.Validator == ValidatorDEA || p.Validator == ValidatorNPI
 		if !valid {
-			return fmt.Errorf("DLP pattern %q has unknown validator %q (valid: %s, %s, %s, %s, %s, %s)",
-				p.Name, p.Validator, ValidatorLuhn, ValidatorMod97, ValidatorABA, ValidatorWIF, ValidatorDEA, ValidatorNPI)
+			return fmt.Errorf("DLP pattern %q has unknown validator %q (valid: %s, %s, %s, %s, %s, %s, %s)",
+				p.Name, p.Validator, ValidatorLuhn, ValidatorMod97, ValidatorABA, ValidatorWIF, ValidatorXprv, ValidatorDEA, ValidatorNPI)
 		}
 	}
 	if err := ValidateTrustedDomains(p.ExemptDomains, fmt.Sprintf("DLP pattern %q exempt_domains", p.Name)); err != nil {
@@ -2773,31 +2773,70 @@ func (c *Config) validateMCPDataClassLabels() error {
 	return nil
 }
 
+// validateBuiltInRules checks a section that names an action but no rules. The
+// built-in rules carry no redirect or resolver profile, so they can only warn
+// or block.
+func (p MCPToolPolicy) validateBuiltInRules() error {
+	switch p.Action {
+	case ActionWarn, ActionBlock:
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy action %q without rules: the built-in rules support warn or block; add rules, or set enabled: false to turn the policy off", p.Action)
+	}
+	switch p.OnIncompleteCheck {
+	case "", ActionWarn, ActionBlock:
+		return nil
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", p.OnIncompleteCheck)
+	}
+}
+
+func (c *Config) validateAgentMCPToolPolicies() error {
+	for name, profile := range c.Agents {
+		if profile.MCPToolPolicy == nil {
+			continue
+		}
+		if err := profile.MCPToolPolicy.Validate(c.Defer.Enabled); err != nil {
+			return fmt.Errorf("agents.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateMCPToolPolicy() error {
-	// Validate MCP tool policy config
-	if !c.MCPToolPolicy.Enabled {
+	return c.MCPToolPolicy.Validate(c.Defer.Enabled)
+}
+
+// Validate checks the tool policy against the active defer setting.
+func (p MCPToolPolicy) Validate(deferEnabled bool) error {
+	if p.BuiltInRules {
+		return p.validateBuiltInRules()
+	}
+	if !p.Enabled {
 		return nil
 	}
-	if len(c.MCPToolPolicy.Rules) == 0 {
+	if len(p.Rules) == 0 {
 		return fmt.Errorf("mcp_tool_policy is enabled but has no rules; add rules or set enabled: false")
 	}
-	switch c.MCPToolPolicy.Action {
+	if p.Action == "" {
+		p.Action = ActionWarn
+	}
+	switch p.Action {
 	case ActionWarn, ActionBlock, ActionRedirect, ActionDefer:
 		// valid
 	default:
-		return fmt.Errorf("invalid mcp_tool_policy action %q: must be warn, block, redirect, or defer", c.MCPToolPolicy.Action)
+		return fmt.Errorf("invalid mcp_tool_policy action %q: must be warn, block, redirect, or defer", p.Action)
 	}
-	if c.MCPToolPolicy.Action == ActionDefer && !c.Defer.Enabled {
-		return fmt.Errorf("invalid mcp_tool_policy action %q: defer.enabled must be true", c.MCPToolPolicy.Action)
+	if p.Action == ActionDefer && !deferEnabled {
+		return fmt.Errorf("invalid mcp_tool_policy action %q: defer.enabled must be true", p.Action)
 	}
-	switch c.MCPToolPolicy.OnIncompleteCheck {
+	switch p.OnIncompleteCheck {
 	case "", ActionWarn, ActionBlock:
 		// valid; empty means warn
 	default:
-		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", c.MCPToolPolicy.OnIncompleteCheck)
+		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", p.OnIncompleteCheck)
 	}
 	// Validate redirect profiles.
-	for name, profile := range c.MCPToolPolicy.RedirectProfiles {
+	for name, profile := range p.RedirectProfiles {
 		if len(profile.Exec) == 0 || profile.Exec[0] == "" {
 			return fmt.Errorf("mcp_tool_policy redirect_profile %q has empty exec", name)
 		}
@@ -2805,7 +2844,7 @@ func (c *Config) validateMCPToolPolicy() error {
 			return fmt.Errorf("mcp_tool_policy redirect_profile %q: match_abs_path is true but exec[0] %q is not absolute", name, profile.Exec[0])
 		}
 	}
-	for name, profile := range c.MCPToolPolicy.DeferResolverProfiles {
+	for name, profile := range p.DeferResolverProfiles {
 		if len(profile.Exec) == 0 || profile.Exec[0] == "" {
 			return fmt.Errorf("mcp_tool_policy defer_resolver_profile %q has empty exec", name)
 		}
@@ -2813,7 +2852,7 @@ func (c *Config) validateMCPToolPolicy() error {
 			return fmt.Errorf("mcp_tool_policy defer_resolver_profile %q: match_abs_path is true but exec[0] %q is not absolute", name, profile.Exec[0])
 		}
 	}
-	for i, r := range c.MCPToolPolicy.Rules {
+	for i, r := range p.Rules {
 		if r.Name == "" {
 			return fmt.Errorf("mcp_tool_policy rule %d missing name", i)
 		}
@@ -2852,20 +2891,20 @@ func (c *Config) validateMCPToolPolicy() error {
 			default:
 				return fmt.Errorf("mcp_tool_policy rule %q has invalid action %q: must be warn, block, redirect, or defer", r.Name, r.Action)
 			}
-			if r.Action == ActionDefer && !c.Defer.Enabled {
+			if r.Action == ActionDefer && !deferEnabled {
 				return fmt.Errorf("mcp_tool_policy rule %q has action=defer but defer.enabled is false", r.Name)
 			}
 		}
 		// Redirect rules must reference an existing redirect profile.
 		effectiveAction := r.Action
 		if effectiveAction == "" {
-			effectiveAction = c.MCPToolPolicy.Action
+			effectiveAction = p.Action
 		}
 		if effectiveAction == ActionRedirect {
 			if r.RedirectProfile == "" {
 				return fmt.Errorf("mcp_tool_policy rule %q has action=redirect but no redirect_profile", r.Name)
 			}
-			if _, ok := c.MCPToolPolicy.RedirectProfiles[r.RedirectProfile]; !ok {
+			if _, ok := p.RedirectProfiles[r.RedirectProfile]; !ok {
 				return fmt.Errorf("mcp_tool_policy rule %q references unknown redirect_profile %q", r.Name, r.RedirectProfile)
 			}
 		}
@@ -2878,7 +2917,7 @@ func (c *Config) validateMCPToolPolicy() error {
 				if r.ResolutionPolicy.ResolverProfile == "" {
 					return fmt.Errorf("mcp_tool_policy rule %q uses approval resolution but has no resolution_policy.resolver_profile", r.Name)
 				}
-				if _, ok := c.MCPToolPolicy.DeferResolverProfiles[r.ResolutionPolicy.ResolverProfile]; !ok {
+				if _, ok := p.DeferResolverProfiles[r.ResolutionPolicy.ResolverProfile]; !ok {
 					return fmt.Errorf("mcp_tool_policy rule %q references unknown defer resolver profile %q", r.Name, r.ResolutionPolicy.ResolverProfile)
 				}
 			}

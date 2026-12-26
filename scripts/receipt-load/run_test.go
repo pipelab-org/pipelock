@@ -173,6 +173,17 @@ func TestPerformanceFailureHasItsOwnExitCode(t *testing.T) {
 	}
 }
 
+func TestRunNonceIsDigits(t *testing.T) {
+	seen := map[string]bool{}
+	for range 64 {
+		nonce := newRunNonce()
+		if len(nonce) != 39 || strings.Trim(nonce, "0123456789") != "" || seen[nonce] {
+			t.Fatalf("nonce %q is not a fresh 39-digit ID", nonce)
+		}
+		seen[nonce] = true
+	}
+}
+
 func TestInterruptedRunFailsClosed(t *testing.T) {
 	opt := smallOptions(t, newFakePipelock(t, "ok"))
 	ctx, cancel := context.WithCancel(context.Background())

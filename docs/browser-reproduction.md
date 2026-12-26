@@ -153,7 +153,7 @@ The runner requires each of these observations.
 |---|---|
 | `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
 | `installed_again` | The same with a new CA, replacing the first one. Every probe still passes, and install restarted the proxy to load the new CA |
-| `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, downloads a file, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
+| `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, downloads a file, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. Headed runs on the bare `Xvnc` display pass `--window-position=0,0`, `--disable-gpu`, `--disable-backgrounding-occluded-windows`, `--disable-renderer-backgrounding`, and `--disable-background-timer-throttling` (recorded in `browser.json`), which `pipelock contain` doesn't inject into agent browsers. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
 | `browser_https` | The same browser uses the installed Pipelock CA for inspected HTTPS over HTTP/2. Declared resources load. Altered, secret-bearing or undeclared requests are refused |
 | `operator_view_only` | `pipelock contain view` shows the page. The fixture records no click or key from the view-only connection during the observation window |
 | `operator_control` | With `--control`, both reach the page, and a second controller is refused |
@@ -169,7 +169,9 @@ The fixture counts the input events and requests that reach it. The browser driv
 The [Browser acceptance](../.github/workflows/browser-acceptance.yaml) workflow
 runs this check, and the proxy-only runs above, on a new hosted machine.
 
-It doesn't cover public sites, a real login, a real VNC program, `agent-browser`, or
+It doesn't cover public sites, a real login, a real VNC program, `agent-browser`,
+default-flag headed Chromium rendering on a GPU-less `Xvnc` display (the headed
+harness explicitly passes software-compositing and anti-throttling flags), or
 distributions other than the one it runs on.
 
 ## What the runner observes

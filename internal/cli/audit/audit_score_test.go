@@ -402,7 +402,7 @@ func TestScoreMCPToolScanning_Actions(t *testing.T) {
 			}
 			hasWarning := false
 			for _, f := range findings {
-				if f.Severity == scoreSevWarning && strings.Contains(f.Message, "poisoned tool descriptions") {
+				if f.Severity == scoreSevWarning && strings.Contains(f.Message, "Tool scanning action is") {
 					hasWarning = true
 				}
 			}
@@ -554,6 +554,17 @@ func TestScoreEnforcementObservationScope(t *testing.T) {
 	for _, f := range findings {
 		if !strings.Contains(f.Message, "ordinary URL") || !strings.Contains(f.Message, "still block") {
 			t.Errorf("finding overstates observation scope: %q", f.Message)
+		}
+	}
+}
+
+func TestScoreActionOnlyToolPolicyIsNotCalledDisabled(t *testing.T) {
+	for _, actionOnly := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
+		category, findings := scoreMCPToolPolicy(cfg)
+		if category.Score != 0 || len(findings) != 1 || strings.Contains(findings[0].Message, "is disabled") == actionOnly {
+			t.Fatalf("action only %v: %+v %+v", actionOnly, category, findings)
 		}
 	}
 }

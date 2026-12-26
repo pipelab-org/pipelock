@@ -19,11 +19,12 @@ import (
 const shieldHiddenTrapFinding = "Browser Shield Hidden Trap"
 
 // shieldEngineForWording applies the one prompt-injection wording switch to the
-// phrase-driven hidden-trap pass: off skips it, warn observes without
-// rewriting, and the default strips. Structural Browser Shield passes are not
+// phrase-driven hidden-trap pass. It uses built-in words, so it runs only when
+// the config asks for the built-in rules: off skips it, warn observes without
+// rewriting, and block strips. Structural Browser Shield passes are not
 // affected.
 func shieldEngineForWording(engine *shield.Engine, cfg *config.Config) *shield.Engine {
-	return engine.WithTrapMode(shield.TrapModeForWording(cfg.PromptInjectionMode()))
+	return engine.WithTrapMode(shield.TrapModeForWording(cfg.BuiltInLanguageMode()))
 }
 
 // reportShieldTrapObserved reports one warn-only wording finding when the

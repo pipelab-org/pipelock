@@ -230,6 +230,7 @@ Uses the same config resolution as runtime for accurate reporting.`,
 					DLP:      scanner.CoreDLPCount(),
 					Response: scanner.CoreResponseCount(),
 				},
+				BuiltInWordingActive:   cfg.BuiltInLanguageMode() != config.ActionAllow,
 				StandardDLPSource:      string(result.StandardDLP),
 				StandardResponseSource: string(result.StandardResponse),
 			}
@@ -284,6 +285,8 @@ Uses the same config resolution as runtime for accurate reporting.`,
 					Inj:     lb.Injection,
 					Poison:  lb.ToolPoison,
 					Signed:  !lb.Unsigned,
+
+					InactiveWording: inactiveBundleWording(cfg, lb),
 				})
 			}
 
@@ -308,6 +311,9 @@ Uses the same config resolution as runtime for accurate reporting.`,
 
 			_, _ = fmt.Fprintf(out, "Core:     %d DLP + %d response (compiled, immutable)\n",
 				status.Core.DLP, status.Core.Response)
+			if !status.BuiltInWordingActive {
+				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. "+builtInResponseRulesRemedy)
+			}
 			if d := status.StandardDLP; d != nil {
 				_, _ = fmt.Fprintf(out, "Std DLP:  %d patterns (%s", d.Count, d.Source)
 				if d.Version != "" {
@@ -324,8 +330,12 @@ Uses the same config resolution as runtime for accurate reporting.`,
 			}
 
 			for _, b := range status.Bundles {
-				_, _ = fmt.Fprintf(out, "Bundle:   %-25s v%-12s %s (%d DLP, %d inj, %d poison)\n",
-					b.Name, b.Version, b.Tier, b.DLP, b.Inj, b.Poison)
+				inactive := ""
+				if b.InactiveWording > 0 {
+					inactive = "; inj and poison rules are off"
+				}
+				_, _ = fmt.Fprintf(out, "Bundle:   %-25s v%-12s %s (%d DLP, %d inj, %d poison%s)\n",
+					b.Name, b.Version, b.Tier, b.DLP, b.Inj, b.Poison, inactive)
 			}
 
 			if len(status.Errors) > 0 {
@@ -356,9 +366,12 @@ Uses the same config resolution as runtime for accurate reporting.`,
 }
 
 type statusReport struct {
-	Healthy                bool           `json:"healthy"`
-	Degraded               bool           `json:"degraded"`
-	Core                   tierStatus     `json:"core"`
+	Healthy  bool       `json:"healthy"`
+	Degraded bool       `json:"degraded"`
+	Core     tierStatus `json:"core"`
+	// BuiltInWordingActive says whether the config asks for the built-in
+	// wording rules. Core counts what the binary holds, whether it runs or not.
+	BuiltInWordingActive   bool           `json:"built_in_wording_active"`
 	StandardDLP            *tierDetail    `json:"standard_dlp"`
 	StandardResponse       *tierDetail    `json:"standard_response"`
 	StandardDLPSource      string         `json:"standard_dlp_source"`
@@ -388,6 +401,20 @@ type bundleStatus struct {
 	Inj     int    `json:"injection"`
 	Poison  int    `json:"tool_poison"`
 	Signed  bool   `json:"signed"`
+	// InactiveWording counts the injection and tool_poison rules above that the
+	// wording settings keep from running.
+	InactiveWording int `json:"inactive_wording,omitempty"`
+}
+
+// inactiveBundleWording counts a bundle's wording rules that don't run. All of
+// them stop when wording is off altogether, and those of official bundles also
+// stop when the config doesn't ask for the built-in rules.
+func inactiveBundleWording(cfg *config.Config, lb domrules.LoadedBundle) int {
+	if cfg.OperatorLanguageMode() == config.ActionAllow ||
+		cfg.BuiltInLanguageMode() == config.ActionAllow && domrules.IsOfficialBundle(lb.Name) {
+		return lb.Injection + lb.ToolPoison
+	}
+	return 0
 }
 
 // acquireRulesLock is defined in rules_lock_unix.go and rules_lock_windows.go.
@@ -1936,3 +1963,8 @@ func rulesRemoveCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rulesDir, "rules-dir", "", "override rules directory")
 	return cmd
 }
+
+// builtInResponseRulesRemedy names every setting that decides which built-in
+// response rules run, without predicting the result for this config.
+const builtInResponseRulesRemedy = "To ask for them, set prompt_injection_detection.enabled: true. " +
+	"Which ones then run also depends on response_scanning.enabled, response_scanning.include_defaults and the installed bundles."

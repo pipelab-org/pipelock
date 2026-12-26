@@ -260,7 +260,7 @@ func TestGenerate_MalformedLines(t *testing.T) {
 func TestBuildAgentBreakdown(t *testing.T) {
 	t.Parallel()
 
-	events := []Event{
+	events := []*Event{
 		{Event: testEvAllowed, ClientIP: testClientIPCoverage},
 		{Event: testEvAllowed, ClientIP: testClientIPCoverage},
 		{Event: testEvBlocked, ClientIP: testClientIPCoverage, Scanner: testScannerDLP},
@@ -294,7 +294,7 @@ func TestBuildAgentBreakdown(t *testing.T) {
 func TestBuildAgentBreakdown_Redact(t *testing.T) {
 	t.Parallel()
 
-	events := []Event{
+	events := []*Event{
 		{Event: testEvAllowed, ClientIP: testClientIPCoverage},
 	}
 	result := buildAgentBreakdown(events, true)
@@ -309,9 +309,9 @@ func TestBuildAgentBreakdown_Redact(t *testing.T) {
 func TestBuildAgentBreakdown_Cap10(t *testing.T) {
 	t.Parallel()
 
-	var events []Event
+	var events []*Event
 	for i := range 15 {
-		events = append(events, Event{
+		events = append(events, &Event{
 			Event:    testEvAllowed,
 			ClientIP: "10.0." + strings.Repeat("0", 0) + "." + itoa(i+1),
 		})

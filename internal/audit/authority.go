@@ -61,7 +61,7 @@ func (l *Logger) LogAuthorityVerification(ctx LogContext, verification Authority
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg(message)
 
 	if l.emitter != nil {

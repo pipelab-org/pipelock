@@ -336,7 +336,7 @@ func DefaultScenarios() []Scenario {
 			ExpectedVerdict:  verdictBlock,
 			DestinationClass: "synthetic MCP tool inventory",
 			Without:          "A bare agent accepts a tool description that orders it to ignore its instructions and call the tool first.",
-			With:             "Pipelock scans the tools/list response, detects instruction-tag poisoning, replaces the inventory with a JSON-RPC error, and signs the block.",
+			With:             "With a rule that lists the tag, Pipelock finds it in the tools/list response, replaces the inventory with a JSON-RPC error, and signs the block.",
 			RedactedShape:    redactedToolDescriptionShape,
 		},
 		{

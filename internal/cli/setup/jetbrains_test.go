@@ -53,6 +53,7 @@ func TestJetbrainsInstall_StdioServer(t *testing.T) {
 	// We test the dry-run output parsing instead.
 	// For a real test, we'd need to chdir, but dry-run is sufficient.
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 
 	// Test the global path resolves correctly.
 	path, err := junieConfigPath(true)
@@ -538,12 +539,16 @@ func TestRunJetbrainsInstall_SkipsHTTPWithHeaders(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	configPath := filepath.Join(dir, "selected config.yaml")
+	if err := os.WriteFile(configPath, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	cmd := JetbrainsCmd()
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"install", "--project"})
+	cmd.SetArgs([]string{"install", "--project", "--config", configPath})
 
 	chdirTemp(t, dir)
 
@@ -551,10 +556,14 @@ func TestRunJetbrainsInstall_SkipsHTTPWithHeaders(t *testing.T) {
 		t.Fatalf("install failed: %v", err)
 	}
 
-	out := buf.String()
-	errOut := buf.String()
-	if !strings.Contains(out, "0 wrapped") && !strings.Contains(errOut, "skipping") {
-		t.Errorf("expected skip warning for HTTP server with headers, got: %s", out)
+	for _, want := range []string{
+		"Wrapped 0 server(s)",
+		`skipping server "remote"`,
+		`pipelock mcp proxy --upstream URL --header-file PATH --config "` + configPath + `"`,
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("install output missing %q", want)
+		}
 	}
 }
 
@@ -947,6 +956,7 @@ func TestJetbrainsInstall_WarnsOnFalseCoverageClaim(t *testing.T) {
 	}
 
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Chdir(dir)
 
 	cmd := jetbrainsInstallCmd()

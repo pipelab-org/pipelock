@@ -759,7 +759,7 @@ func (o MCPProxyOpts) warnContext() context.Context {
 		ctx = context.Background()
 	}
 	wc := scanner.DLPWarnContextFromCtx(ctx)
-	wc.PromptInjectionMode = o.scanner().PromptInjectionMode()
+	wc.PromptInjectionMode = o.scanner().OperatorLanguageMode()
 	if hash := o.receiptPolicyHash(); hash != "" {
 		wc.PolicyHash = hash
 	}
@@ -1015,6 +1015,7 @@ func (o MCPProxyOpts) emitAdmittedReceiptDecision(d MCPDecision) ([]byte, error)
 }
 
 func (o MCPProxyOpts) emitMCPReceiptDecision(d MCPDecision, admit bool) ([]byte, error) {
+	d.receiptMetrics = o.Metrics
 	d.Receipt = o.withReceiptPolicyHash(d.Receipt)
 	if o.ReceiptGroup != nil {
 		if admit && o.ReceiptGroup.Shards != nil && d.Receipt.ActionID != "" && !d.Receipt.ShardSelected {
@@ -1049,7 +1050,7 @@ func (o MCPProxyOpts) withReceiptPolicyHash(opts receipt.EmitOpts) receipt.EmitO
 	if opts.PolicyHash == "" {
 		opts.PolicyHash = o.receiptPolicyHash()
 	}
-	return receipt.WithPromptInjectionMode(opts, o.scanner().PromptInjectionMode())
+	return receipt.WithPromptInjectionMode(opts, o.scanner().OperatorLanguageMode())
 }
 
 func (o MCPProxyOpts) deferManager() *deferred.Manager {

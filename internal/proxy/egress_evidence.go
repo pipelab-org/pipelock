@@ -175,6 +175,8 @@ func AuthorizeReverseEgressDecision(
 				return true
 			}
 			return allowRedact && d.SiteID == SiteReverseBodyOriginal && d.PlannedByteForm == egressevidence.ByteFormTransformed
+		case egressevidence.FindingExempt:
+			return egressExemptionConfigured(cfg, d)
 		default:
 			return false
 		}
@@ -616,6 +618,18 @@ func (t *reverseEgressTracker) recordActiveAudienceAllows(ctx context.Context, a
 		return nil
 	}
 	return t.recordAudienceAllows(ctx, t.activeSite, allows)
+}
+
+func (t *reverseEgressTracker) recordExemptions(siteID egressevidence.SiteID, exemptions []egressExemption) error {
+	if t == nil {
+		return nil
+	}
+	for _, x := range exemptions {
+		if err := t.recordForward(t.ctx, siteID, x.class, x.rule, egressevidence.FindingExempt, x.form, x.auth); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func outcomeWriteContext(ctx context.Context) context.Context {

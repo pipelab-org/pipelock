@@ -51,11 +51,11 @@ func jetbrainsInstallCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Wrap JetBrains MCP servers through pipelock",
-		Long: `Rewrites Junie mcp.json to route all MCP servers through pipelock's
+		Long: `Rewrites Junie mcp.json to route supported MCP servers through pipelock's
 MCP proxy. Stdio servers get their command wrapped. HTTP/SSE servers without
 custom headers are converted to stdio with --upstream. HTTP/SSE servers with
-headers (e.g. Authorization) are skipped with a warning since header
-passthrough is not yet supported.
+headers (e.g. Authorization) and entries with a url but no type or command are
+skipped with a warning.
 
 By default writes to ~/.junie/mcp/mcp.json (user-level, visible to pipelock discover).
 Use --project to write to .junie/mcp/mcp.json in the current directory instead.

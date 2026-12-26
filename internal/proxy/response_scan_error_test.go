@@ -682,6 +682,7 @@ func TestRequestHeaderTextDLPIncompleteIsScanError(t *testing.T) {
 	if w.Header().Get("X-Pipelock-Block-Reason") != "parse_error" || strings.Contains(logs.String(), "header_dlp") {
 		t.Fatalf("incomplete scan labeled as DLP: headers=%v logs=%s", w.Header(), logs.String())
 	}
+	assertIncompleteRequestLog(t, logs.String())
 }
 
 func TestWebSocketCrossMessageTextDLPIncompleteClosesRelay(t *testing.T) {

@@ -52,7 +52,9 @@ class PackageResult(_ActionResult):
 
 @dataclass
 class TestResult(_ActionResult):
-    pass
+    max_elapsed: float = 0.0
+    has_completed: bool = False
+    paused: bool = False
 
 
 def parse_events(
@@ -95,6 +97,10 @@ def parse_events(
 
         if action == "run" and test_result is not None:
             test_result.action = action
+            test_result.paused = False
+            continue
+        if action in {"pause", "cont"} and test_result is not None:
+            test_result.paused = action == "pause"
             continue
 
         if action in {"pass", "fail", "skip"}:
@@ -102,12 +108,19 @@ def parse_events(
             if test_result is not None:
                 test_result.action = action
                 test_result.elapsed = elapsed
+                test_result.paused = False
+                test_result.has_completed = True
+                test_result.max_elapsed = max(test_result.max_elapsed, elapsed)
                 continue
 
             result.action = action
             result.elapsed = elapsed
 
     return results
+
+
+def retained_elapsed(test_result: TestResult) -> float:
+    return max(test_result.elapsed, test_result.max_elapsed)
 
 
 def format_duration(seconds: float) -> str:
@@ -149,9 +162,9 @@ def print_summary(
         (package, test, test_result)
         for package, result in packages
         for test, test_result in result.tests.items()
-        if test_result.action in {"pass", "fail", "skip"}
+        if test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
     ]
-    tests.sort(key=lambda item: item[2].elapsed, reverse=True)
+    tests.sort(key=lambda item: retained_elapsed(item[2]), reverse=True)
     if tests:
         print(f"slowest {min(top_tests, len(tests))} tests:", file=out)
         print(
@@ -161,7 +174,7 @@ def print_summary(
         )
         for package, test, test_result in tests[:top_tests]:
             print(
-                f"  {format_duration(test_result.elapsed):>8}  "
+                f"  {format_duration(retained_elapsed(test_result)):>8}  "
                 f"{test_result.action:<4}  {escape_terminal_text(package)} "
                 f"{escape_terminal_text(test)}",
                 file=out,
@@ -318,10 +331,13 @@ def tests_over_ceiling(
     over = []
     for package, result in results.items():
         for test, test_result in result.tests.items():
-            if "/" in test or test_result.action not in {"pass", "fail", "skip"}:
+            if "/" in test or not (
+                test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
+            ):
                 continue
-            if test_result.elapsed > limit:
-                over.append((package, test, test_result.elapsed))
+            worst = retained_elapsed(test_result)
+            if worst > limit:
+                over.append((package, test, worst))
     over.sort(key=lambda item: item[2], reverse=True)
     return over
 

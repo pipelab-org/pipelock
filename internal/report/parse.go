@@ -31,7 +31,21 @@ type ParseResult struct {
 // sorted by timestamp. Malformed lines are counted (not silently dropped)
 // so the report can surface data integrity issues.
 func ParseEvents(r io.Reader, opts ParseOptions) (ParseResult, error) {
-	var result ParseResult
+	events, skipped, err := parseEvents(r, opts)
+	result := ParseResult{SkippedLines: skipped}
+	if len(events) != 0 {
+		result.Events = make([]Event, len(events))
+		for i, ev := range events {
+			result.Events[i] = *ev
+		}
+	}
+	return result, err
+}
+
+// Keep decoded events in place while growing and sorting the log.
+func parseEvents(r io.Reader, opts ParseOptions) ([]*Event, int, error) {
+	var events []*Event
+	var skipped int
 	scanner := bufio.NewScanner(r)
 	scanner.Split(evidencename.SplitLegacyJSONLines)
 
@@ -47,7 +61,7 @@ func ParseEvents(r io.Reader, opts ParseOptions) (ParseResult, error) {
 
 		var ev Event
 		if err := json.Unmarshal(line, &ev); err != nil {
-			result.SkippedLines++
+			skipped++
 			continue
 		}
 
@@ -59,19 +73,19 @@ func ParseEvents(r io.Reader, opts ParseOptions) (ParseResult, error) {
 			continue
 		}
 
-		result.Events = append(result.Events, ev)
+		events = append(events, &ev)
 	}
 
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			return ParseResult{}, fmt.Errorf("audit report cannot inspect the rest of an oversized log; for receipt evidence use 'pipelock verify-receipt <path>': %w", err)
+			return nil, 0, fmt.Errorf("audit report cannot inspect the rest of an oversized log; for receipt evidence use 'pipelock verify-receipt <path>': %w", err)
 		}
-		return ParseResult{}, err
+		return nil, 0, err
 	}
 
-	sort.Slice(result.Events, func(i, j int) bool {
-		return result.Events[i].Time.Before(result.Events[j].Time)
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].Time.Before(events[j].Time)
 	})
 
-	return result, nil
+	return events, skipped, nil
 }

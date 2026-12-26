@@ -10,6 +10,8 @@ Signed checkpoints prove the chain state one writer recorded at specific points.
 
 **On by default.** `enabled` defaults to `true` so receipts are available out of the box ("verify the boundary"). It only *records* once a `dir` is configured, and because `sign_checkpoints` defaults to `true` a signing key is required alongside it unless you opt into an unsigned recorder with `sign_checkpoints: false`. Without a `dir` the recorder is inert and writes nothing, so the default flip never breaks an existing config. `pipelock init` generates a recorder directory and an Ed25519 signing key and writes them into the config, which is what makes receipts live. Receipt emission is best-effort by default; set `require_receipts: true` when allow-path receipt failures must fail closed before traffic is forwarded.
 
+`pipelock init` creates the signing key next to the config and records it in your user config directory so later runs can reuse it. Outside the default config folder, init stops before writing if it finds a valid key with no record of creating or accepting it. Pass `--reuse-signing-key` if the key is yours, or choose an `--output` in another folder. If init warns that it couldn't save the record, pass `--reuse-signing-key` again when rerunning with `--force`. In the default config folder, init can reuse a valid existing key without a record. The check runs when init writes or replaces a config; `--dry-run` doesn't report it, and init doesn't check the key of a config it leaves in place.
+
 To create a receipt-signing key without running `pipelock init`, generate a deployment-level key file and set `flight_recorder.signing_key_path` to that file:
 
 ```bash
@@ -677,6 +679,20 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 | Unknown | The record can't say what was sent. |
 
 Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
+
+A finding you exempted is counted too. Read the columns to see whether the value was sent, changed or stopped: redaction can still rewrite it, and another check can still refuse the request. `--details` names the setting that exempted it:
+
+| Name in the report | Setting |
+|---|---|
+| `exemption.suppress.<rule>` | `suppress` |
+| `exemption.disabled.<rule>` | `request_body_scanning.disable_patterns` |
+| `exemption.exempt_domains.<rule>` | `exempt_domains` on a DLP pattern |
+| `exemption.sigv4_route` | `request_body_scanning.sigv4_credential_routes` |
+| `exemption.sigv4` | None. This is the built-in allowance for signed requests to AWS. |
+
+`<rule>` is the rule's name in lowercase, with spaces and most punctuation replaced by `_`, so `A/B` and `A B` both show as `a_b`. Long names are cut short.
+
+Several values under the same exemption in one request body or header set count once, as unchanged if any of them was sent as is. A value in a header Pipelock strips before sending isn't counted. A rule you delete from the config finds nothing, so it leaves no record.
 
 Read the status before the counts:
 

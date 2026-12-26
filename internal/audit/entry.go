@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/rs/zerolog"
 	"golang.org/x/net/http2"
@@ -50,6 +51,32 @@ func (e *logEntry) str(key, value string) *logEntry {
 	e.event = e.event.Str(key, sanitized)
 	e.fields[key] = sanitized
 	return e
+}
+
+// localAttribution writes only to zerolog. The parallel emitter fields feed
+// webhooks, OCSF and CEF and must retain their existing identity contract.
+func localAttribution(event *zerolog.Event, a edition.Attribution) *zerolog.Event {
+	if a == (edition.Attribution{}) {
+		return event
+	}
+	method, policy, caller := a.Fields()
+	return event.Str("selection_method", method).
+		Str("policy_binding", policy).
+		Str("caller_authentication", caller)
+}
+
+// Choose a single source for the event. A request context takes precedence
+// over a connection- or launch-scoped logger, including for anonymous events.
+func (l *Logger) attributionFor(ctx LogContext) edition.Attribution {
+	if ctx.attribution != (edition.Attribution{}) {
+		return ctx.attribution
+	}
+	return l.attribution
+}
+
+func (e *logEntry) agentContext(l *Logger, ctx LogContext) *logEntry {
+	e.event = localAttribution(e.event, l.attributionFor(ctx))
+	return e.agentField(ctx.agent, ctx.agentAuth)
 }
 
 // agentField emits the agent label together with its provenance grade. Use

@@ -281,7 +281,7 @@ func TestForwardScanned_ToolsListNotBlockedByGeneralScanner(t *testing.T) {
 	// tools/list should be forwarded (not blocked) even though the general
 	// scanner would block the text. The dedicated tool scanner still runs
 	// and may report findings, but the general scanner is skipped.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Enabled = true
@@ -312,7 +312,7 @@ func TestForwardScanned_ToolsListNotBlockedByGeneralScanner(t *testing.T) {
 }
 
 func TestForwardScanned_ToolsListInstructionLikeDescriptionsStillForward(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Enabled = true

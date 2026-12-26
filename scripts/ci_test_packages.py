@@ -17,19 +17,17 @@ are divided by top-level test name across sub-shards (`proxy-0`, `proxy-1`,
 ...). Every sub-shard of a tree runs the same packages with a different
 selector:
 
-* sub-shard i < n-1 runs `-run` of the names packed into bucket i, longest
-  measured test first onto the least-loaded bucket using
-  scripts/ci_test_durations.json (a stable name hash when a tree has no
-  measurements);
-* the last sub-shard runs `-skip` of the union of every earlier bucket.
+A tree can have disjoint prefix bands and a final band for all other names.
+Without configured bands, one band covers the tree. Within each band, the
+planner packs measured tests longest first onto the least-loaded shard or
+uses a stable name hash when measurements are unavailable.
 
-That makes the split complete and disjoint by construction rather than by the
-accuracy of the name inventory. A test the inventory never saw (a new file, an
-unusual declaration) matches no `-run` bucket and is not skipped by the last
-sub-shard, so it still runs exactly once. The inventory only affects balance,
-which is why it is a cheap source scan rather than a compile of every test
-binary. `--check-partition` compares the selectors against `go test -list`
-under the real build tags for release verification.
+Earlier shards in a band use exact-name `-run` lists. The band's last shard
+runs its prefix and skips names assigned earlier in that band. The final
+band skips the other prefixes as well. Each selector prints one flag per
+line. A name missing from the inventory runs on its band's last shard, so
+the inventory affects balance alone. Release verification compares race
+selectors against `go test -list` under the real build tags.
 
 A name the inventory lists that does not exist under the current build tags is
 harmless: no test matches it. Benchmarks are not listed because these shards
@@ -41,6 +39,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -66,6 +65,14 @@ HEAVY_TREES = {
     "runtime": "internal/cli/runtime",
 }
 TREE_SCOPE: dict[str, str] = {"mcp": "root", "mcpsub": "descendants"}
+# Literal prefixes with an optional final ASCII range that divide a large split
+# tree into prefix bands before time packing. The final band is always their
+# complement, so every top-level test (including names missed by the source
+# scan) still runs in exactly one sub-shard while each band's catch-all -skip=
+# only excludes earlier buckets from its own band.
+TREE_PREFIX_BANDS: dict[str, tuple[str, ...]] = {
+    "proxy": ("Test[A-E]", "Test[F-L]"),
+}
 
 # Number of test-name sub-shards per heavy tree. A tree absent here runs as a
 # single shard named after the tree.
@@ -704,7 +711,7 @@ def partition_names(
 def shard_selector(
     shard: str, names: list[str] | None = None, weights: dict[str, float] | None = None
 ) -> str:
-    """Return the go test selector flag for a shard, or "" when it runs all tests.
+    """Return newline-separated go test flags for a shard, or "" when it runs all tests.
 
     With names omitted, the real inventory and the checked-in durations are
     used. Passing names without weights keeps the unweighted hash split.
@@ -716,6 +723,150 @@ def shard_selector(
         return ""
     tree, index, count = located
     return tree_selector(tree, index, count, names, weights, "TEST_SPLITS")
+
+
+def _unanchor_exact_names_regex(pattern: str) -> str:
+    if pattern.startswith("^(?:") and pattern.endswith(")$"):
+        return pattern[4:-2]
+    raise ValueError(f"unexpected exact_names_regex shape: {pattern[:32]!r}")
+
+
+def _validate_prefix_bands(tree: str, prefixes: tuple[str, ...]) -> None:
+    # Prove disjointness even for names the source inventory missed. Keep
+    # the grammar small enough to expand each band to literal prefixes.
+    seen: list[str] = []
+    for prefix in prefixes:
+        match = re.fullmatch(r"([A-Za-z0-9_]+)(?:\[([A-Za-z0-9])-([A-Za-z0-9])\])?", prefix)
+        if not match:
+            raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
+        stem, first, last = match.groups()
+        literals = [stem]
+        if first:
+            if first > last or not re.fullmatch(r"[A-Z]{2}|[a-z]{2}|[0-9]{2}", first + last):
+                raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
+            literals = [stem + chr(code) for code in range(ord(first), ord(last) + 1)]
+        for literal in literals:
+            if any(literal.startswith(old) or old.startswith(literal) for old in seen):
+                raise ValueError(f"prefix bands for {tree!r} overlap on {literal!r}")
+        seen.extend(literals)
+
+
+def _band_groups(tree: str, names: list[str], prefixes: tuple[str, ...]) -> list[list[str]]:
+    """Group unique names into len(prefixes) + 1 disjoint prefix bands."""
+    _validate_prefix_bands(tree, prefixes)
+    compiled = [re.compile(f"^(?:{prefix})") for prefix in prefixes]
+    groups: list[list[str]] = [[] for _ in range(len(prefixes) + 1)]
+    for name in sorted(set(names)):
+        band = next((i for i, rx in enumerate(compiled) if rx.match(name)), len(prefixes))
+        groups[band].append(name)
+    return groups
+
+
+def _allocate_band_counts(
+    groups: list[list[str]], count: int, weights: dict[str, float] | None
+) -> list[int]:
+    """Distribute count shards across non-empty bands proportionally to load."""
+    band_count = len(groups)
+    shard_counts = [1] * band_count
+    if weights:
+        all_names = [name for group in groups for name in group]
+        known = sorted(weights[name] for name in all_names if name in weights)
+        default = max(known[len(known) // 2] if known else 1.0, MIN_UNMEASURED_SECONDS)
+        band_loads = [sum(weights.get(name, default) for name in group) for group in groups]
+    else:
+        band_loads = [float(len(group)) for group in groups]
+    for _ in range(count - band_count):
+        eligible = [b for b in range(band_count) if shard_counts[b] < len(groups[b])]
+        if not eligible:
+            # More shards than names overall; assign deterministically so the
+            # downstream empty-bucket guard fails closed cleanly.
+            eligible = list(range(band_count))
+        target = max(
+            eligible,
+            key=lambda b: (
+                band_loads[b] / shard_counts[b],
+                len(groups[b]) / shard_counts[b],
+                b,
+            ),
+        )
+        shard_counts[target] += 1
+    return shard_counts
+
+
+def tree_shard_buckets(
+    tree: str,
+    count: int,
+    names: list[str],
+    weights: dict[str, float] | None = None,
+) -> tuple[list[list[str]], tuple[str, ...], list[int]]:
+    """Partition tree's names into count buckets, respecting TREE_PREFIX_BANDS.
+
+    Unlike tree_shard_plan, this does not reject empty buckets so synthetic
+    budget fixtures with sparse inventories can still be priced.
+    """
+    prefixes = TREE_PREFIX_BANDS.get(tree, ())
+    groups = _band_groups(tree, names, prefixes) if prefixes else [sorted(set(names))]
+    use_bands = bool(prefixes) and count >= len(groups) and all(groups)
+    if not use_bands:
+        prefixes = ()
+        groups = [sorted(set(names))]
+        shard_counts = [count]
+    else:
+        shard_counts = _allocate_band_counts(groups, count, weights)
+
+    buckets: list[list[str]] = []
+    for group, band_shards in zip(groups, shard_counts):
+        buckets.extend(partition_names(group, band_shards, weights))
+    return buckets, prefixes, shard_counts
+
+
+def tree_shard_plan(
+    tree: str,
+    count: int,
+    names: list[str],
+    weights: dict[str, float] | None = None,
+) -> list[tuple[list[str], tuple[str, ...], bool]]:
+    """Return per-shard (bucket_names, selector_args, is_catchall) for a split tree.
+
+    When TREE_PREFIX_BANDS defines bands for tree and every band has at least
+    one test (with count >= len(bands)), each band gets its own sub-shards so
+    its catch-all -skip= only excludes earlier buckets from that band instead
+    of the entire tree. Otherwise falls back to a single unbanded split.
+    """
+    all_buckets, prefixes, shard_counts = tree_shard_buckets(tree, count, names, weights)
+    plan: list[tuple[list[str], tuple[str, ...], bool]] = []
+    position = 0
+    band_count = len(shard_counts)
+    for band_idx, band_shards in enumerate(shard_counts):
+        band_buckets = all_buckets[position : position + band_shards]
+        for local_idx, bucket in enumerate(band_buckets):
+            if not bucket:
+                raise ValueError(f"sub-shard {tree}-{position} would select no tests")
+            is_last_in_band = local_idx == band_shards - 1
+            is_final_band = band_idx == band_count - 1
+            if not is_last_in_band:
+                args: tuple[str, ...] = ("-run=" + exact_names_regex(bucket),)
+            elif not is_final_band:
+                prefix = prefixes[band_idx]
+                if band_shards == 1:
+                    args = (f"-run=^{prefix}",)
+                else:
+                    earlier = [name for prev in band_buckets[:-1] for name in prev]
+                    args = (f"-run=^{prefix}", "-skip=" + exact_names_regex(earlier))
+            else:
+                earlier = [name for prev in band_buckets[:-1] for name in prev]
+                skip_branches = [f"{prefix}[\\s\\S]*" for prefix in prefixes]
+                if earlier:
+                    skip_branches.append(_unanchor_exact_names_regex(exact_names_regex(earlier)))
+                args = ("-skip=^(?:" + "|".join(skip_branches) + ")$",)
+            plan.append((bucket, args, is_last_in_band))
+            position += 1
+    return plan
+
+
+def selector_args(selector: str) -> list[str]:
+    """Split a shard selector string (one go test flag per line) into arguments."""
+    return [line for line in selector.splitlines() if line]
 
 
 def tree_selector(
@@ -731,29 +882,23 @@ def tree_selector(
         names = tree_test_names(ROOT / HEAVY_TREES[tree], TREE_SCOPE.get(tree, "tree"))
         if weights is None:
             weights = load_durations().get(tree)
-    buckets = partition_names(names, count, weights)
-    for position, bucket in enumerate(buckets):
-        if not bucket:
-            raise ValueError(f"sub-shard {tree}-{position} would select no tests")
-    if index < count - 1:
-        selector = "-run=" + exact_names_regex(buckets[index])
-    else:
-        earlier = [name for bucket in buckets[:-1] for name in bucket]
-        selector = "-skip=" + exact_names_regex(earlier)
-    if len(selector.encode("utf-8")) > MAX_SELECTOR_BYTES:
-        if index < count - 1:
-            remedy = f"raise {splits_name}[{tree!r}]"
-        else:
-            # The final sub-shard skips every earlier bucket, so more splits
-            # make its selector longer, not shorter.
-            remedy = (
-                f"the final sub-shard skips every earlier bucket; lower {splits_name}[{tree!r}] "
-                "or split the tree's packages into separate heavy trees"
+    _, args, is_catchall = tree_shard_plan(tree, count, names, weights)[index]
+    for arg in args:
+        arg_bytes = len(arg.encode("utf-8"))
+        if arg_bytes > MAX_SELECTOR_BYTES:
+            if not is_catchall or arg.startswith("-run="):
+                remedy = f"raise {splits_name}[{tree!r}]"
+            else:
+                # A band catch-all skips every earlier bucket in its band, so
+                # raising splits inside the band makes its selector longer.
+                remedy = (
+                    f"the band's final sub-shard skips every earlier bucket in that band; lower {splits_name}[{tree!r}], "
+                    "add TREE_PREFIX_BANDS, or split the tree's packages into separate heavy trees"
+                )
+            raise ValueError(
+                f"selector for {tree}-{index} is {arg_bytes} bytes, over {MAX_SELECTOR_BYTES}; {remedy}"
             )
-        raise ValueError(
-            f"selector for {tree}-{index} is {len(selector)} bytes, over {MAX_SELECTOR_BYTES}; {remedy}"
-        )
-    return selector
+    return "\n".join(args)
 
 
 def unit_shard_names() -> tuple[str, ...]:
@@ -796,7 +941,7 @@ def unit_shard_packages(packages: list[str], shard: str) -> list[str]:
 
 
 def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
-    """The no-race shard's -run/-skip flag, or "" when it runs every test."""
+    """The no-race shard's newline-separated -run/-skip flags, or "" when it runs every test."""
     located = unit_shard_tree(shard)
     if located is None or located[2] == 1:
         return ""
@@ -839,7 +984,7 @@ def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree
                 selector = selector_for(shard, names, weights) if lane == "race" else selector_for(shard, names)
                 if not selector:
                     continue
-                size = len(selector.encode("utf-8"))
+                size = max(len(arg.encode("utf-8")) for arg in selector_args(selector))
                 percent = size * 100 / MAX_SELECTOR_BYTES
                 if verbose:
                     print(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
@@ -852,22 +997,30 @@ def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree
         print(
             "::warning title=CI selector nearing MAX_ARG_STRLEN::"
             + "; ".join(warnings)
-            + ". Raise TEST_SPLITS/UNIT_SPLITS for non-final shards or split the tree's packages when a final -skip= shard nears the limit."
+            + ". Raise TEST_SPLITS/UNIT_SPLITS for large exact -run lists. For large -skip lists, split the band or the package tree."
         )
     return 0
 
 
 def selector_selects(selector: str, name: str) -> bool:
-    """Evaluate a selector against a top-level name the way go test does."""
+    """Evaluate a selector (one or more -run/-skip flags) against a top-level name."""
     if not selector:
         return True
-    flag, _, pattern = selector.partition("=")
-    matched = re.search(pattern, name) is not None
-    if flag == "-run":
-        return matched
-    if flag == "-skip":
-        return not matched
-    raise ValueError(f"unknown selector flag {flag!r}")
+    for arg in selector_args(selector):
+        flag, _, pattern = arg.partition("=")
+        # Go's $ is strict. Python's $ also matches before a final newline.
+        if name.endswith("\n") and pattern.endswith("$"):
+            pattern = pattern[:-1] + r"\Z"
+        matched = re.search(pattern, name) is not None
+        if flag == "-run":
+            if not matched:
+                return False
+        elif flag == "-skip":
+            if matched:
+                return False
+        else:
+            raise ValueError(f"unknown selector flag {flag!r}")
+    return True
 
 
 def go_test_list(packages: list[str], tags: str) -> list[str]:
@@ -952,10 +1105,23 @@ def predicted_loads(
         default = max(known[len(known) // 2] if known else 1.0, MIN_UNMEASURED_SECONDS)
         # Cost the buckets CI really selects from the checked-in weights. An
         # in-memory repack would claim a balance no runner actually uses yet.
-        buckets = partition_names(names, count, baseline.get(tree) or None)
-        # Names missed by the cheap source inventory run in the final -skip
-        # bucket. AST-selected multiline declarations must still be charged.
-        buckets[-1].extend(sorted(set((overrides or {}).get("trees", {}).get(tree, {})) - set(names)))
+        raw_buckets, prefixes, shard_counts = tree_shard_buckets(tree, count, names, baseline.get(tree) or None)
+        buckets = [list(bucket) for bucket in raw_buckets]
+        # Names missed by the cheap source inventory run in whichever band's
+        # catch-all selects them. AST-selected multiline declarations must still
+        # be charged to that exact shard.
+        compiled_prefixes = [re.compile(f"^(?:{prefix})") for prefix in prefixes]
+        band_catchalls: list[int] = []
+        offset = 0
+        for band_shards in shard_counts:
+            offset += band_shards
+            band_catchalls.append(offset - 1)
+        for extra in sorted(set((overrides or {}).get("trees", {}).get(tree, {})) - set(names)):
+            band_idx = next(
+                (idx for idx, rx in enumerate(compiled_prefixes) if rx.search(extra) is not None),
+                len(band_catchalls) - 1,
+            )
+            buckets[band_catchalls[band_idx]].append(extra)
         for index, bucket in enumerate(buckets):
             loads[f"{tree}-{index}"] = sum(weights.get(name, default) for name in bucket)
     package_baseline = plan["packages"]
@@ -1164,8 +1330,8 @@ MEASURE_DEADLINE_SECONDS = 40 * 60
 MEASURE_PACKAGE_TIMEOUT_SECONDS = 15 * 60
 # Don't start a package with less time than this left.
 MEASURE_MIN_START_SECONDS = 60
-# Reserve room out of the shared deadline before edited-only head or paired base
-# measurements start so they cannot starve the impacted race pass. Sized above
+# Reserve time for impacted tests before measuring edited-only heads.
+# Paired bases run after the impacted pass. Sized above
 # IMPACTED_PACKAGE_TIMEOUT_SECONDS so at least one impacted package can run.
 IMPACTED_RESERVE_SECONDS = 10 * 60
 # Per-package timeout for bounded intra-package impacted race checks.
@@ -1478,16 +1644,19 @@ def _check_race_test_ceilings(
             for test, test_result in result.tests.items()
             if "/" not in test and test_result.action == "run"
         )
+        # A paused parallel test may just be waiting for a sequential test.
+        # Keep the fail-closed diagnostic when none of the tests is active.
+        active = [(pkg, test) for pkg, test in unfinished if not results[pkg].tests[test].paused]
+        unfinished = active or unfinished
         if unfinished:
             if max_test_seconds > 0 and interrupted_elapsed > max_test_seconds:
                 for package, test in unfinished:
                     print(
-                        f"::error title=Unfinished test killed past time ceiling::"
+                        "::error title=Unfinished test killed after package deadline::"
                         f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
                         f"was still unfinished when the package hit the measurement deadline after "
-                        f"{format_duration(interrupted_elapsed)}, so compliance with the "
-                        f"{format_duration(max_test_seconds)} ceiling could not be verified. Split it into "
-                        "smaller top-level tests, make it faster, or rerun if hosted runners were slow."
+                        f"{format_duration(interrupted_elapsed)}. Its individual test duration was not recorded, "
+                        f"so compliance with the {format_duration(max_test_seconds)} ceiling could not be verified."
                     )
                     status = OVER_CEILING_STATUS
             elif warn_test_seconds > 0 and interrupted_elapsed > warn_test_seconds:
@@ -1498,12 +1667,12 @@ def _check_race_test_ceilings(
                 )
                 for package, test in unfinished:
                     print(
-                        f"::warning title=Unfinished test killed past early warning::"
+                        "::warning title=Unfinished test killed after package early warning::"
                         f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
                         f"was still unfinished when the package hit the measurement deadline after "
                         f"{format_duration(interrupted_elapsed)}, past the "
                         f"{format_duration(warn_test_seconds)} early warning{ceiling_note}; "
-                        "its final test duration was not recorded."
+                        "its individual test duration was not recorded."
                     )
     return status
 
@@ -1522,6 +1691,26 @@ def run_impacted_race_tests(
     warn_test_seconds: float = 0.0,
 ) -> int:
     """Run bounded impacted tests under -race without altering budget weights."""
+    ran, failed, incomplete = _measure_impacted(
+        impacted_selected, truncated, tags, remaining_seconds, clock, max_test_seconds, warn_test_seconds,
+    )
+    write_changed_race_summary(
+        summary_path,
+        tags=tags,
+        direct_selected=direct_selected or {},
+        direct_status=direct_status,
+        impacted_ran=ran,
+        impacted_failed=failed,
+        impacted_incomplete=incomplete,
+        truncated=truncated,
+    )
+    return 1 if (failed or incomplete) else 0
+
+
+def _measure_impacted(
+    impacted_selected: dict[str, list[str]], truncated: list[dict], tags: str,
+    remaining_seconds, clock, max_test_seconds: float, warn_test_seconds: float,
+) -> tuple[list[tuple[str, int, float]], list[str], list[str]]:
     if truncated:
         parts = [
             f"{item.get('package', '')} ({item.get('selected', 0)}/{item.get('total_candidates', 0)}, {item.get('reason', '')})"
@@ -1630,17 +1819,7 @@ def run_impacted_race_tests(
             break
         ran.append((package, len(names), elapsed))
 
-    write_changed_race_summary(
-        summary_path,
-        tags=tags,
-        direct_selected=direct_selected or {},
-        direct_status=direct_status,
-        impacted_ran=ran,
-        impacted_failed=failed,
-        impacted_incomplete=incomplete,
-        truncated=truncated,
-    )
-    return 1 if (failed or incomplete) else 0
+    return ran, failed, incomplete
 
 
 def measure_changed_tests(
@@ -1708,38 +1887,32 @@ def measure_changed_tests(
         # inside the pair's deadline (and ahead of the impacted reserve when
         # impacted tests are selected) instead of the job's.
         unrecorded_new_rest = [pkg for pkg in whole if pkg in new and pkg not in plan.get("packages", {})]
-        discovery_remaining = reserved_remaining if impacted_selected else remaining_seconds
-        base_packages: set[str] = set()
-        base_discovery_ok = False
-        if discovery_remaining() <= 0:
-            if impacted_selected and not unrecorded_new_rest:
-                base_packages = set(plan.get("packages", {}))
-            else:
+
+        def discover_base(remaining, allow_fallback):
+            if remaining() > 0:
+                try:
+                    return set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
+                                             tests_only=True, timeout=remaining()))
+                except ValueError as err:
+                    if not allow_fallback or "package discovery" not in str(err):
+                        raise
+            elif not allow_fallback:
                 raise ValueError("measurement deadline reached before base package discovery")
-        else:
-            try:
-                base_packages = set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
-                                                  tests_only=True, timeout=discovery_remaining()))
-                base_discovery_ok = True
-            except ValueError as err:
-                if impacted_selected and not unrecorded_new_rest and "package discovery" in str(err):
-                    base_packages = set(plan.get("packages", {}))
-                else:
-                    raise
-        base_selected: dict[str, list[str]] = {}
-        for package, names in selected.items():
-            existing = sorted(set(names) - new.get(package, set()))
-            if base_discovery_ok:
-                if package not in base_packages:
+            return None
+
+        def select_base(packages):
+            chosen = {}
+            for package, names in selected.items():
+                existing = sorted(set(names) - new.get(package, set()))
+                if packages is not None and package not in packages:
                     if existing:
                         raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
                 elif package in whole or existing:
-                    base_selected[package] = existing
-            elif package in whole or existing:
-                # Discovery fell back under the impacted reserve: retain
-                # base_selected entries so paired runs record them as
-                # base_skipped and charge new rest-package increases.
-                base_selected[package] = existing
+                    chosen[package] = existing
+            return chosen
+
+        discovered = discover_base(reserved_remaining, bool(impacted_selected) and not unrecorded_new_rest)
+        base_selected = select_base(discovered)
         base_path = json_out.with_suffix(".base.json")
         # A new test has no recorded weight, so its head run is the one
         # measurement the gate can't do without. Measure every head first,
@@ -1765,13 +1938,13 @@ def measure_changed_tests(
         head_ceiling_status = 0
         base_streams: list[Path] = []
         measured: list[str] = []
-        skipped: list[str] = []
         base_measured: set[str] = set()
         base_skipped: list[str] = []
         base_seconds = head_seconds = 0.0
-        streams = iter(range(len(selected) * 2))
+        stream_indices = itertools.count()
+        over_ceiling: set[str] = set()
 
-        def check_head_stream(stream: Path, *, interrupted_elapsed: float | None = None) -> None:
+        def check_head_stream(package: str, stream: Path, *, interrupted_elapsed: float | None = None) -> None:
             nonlocal head_ceiling_status
             if not stream.exists():
                 return
@@ -1784,11 +1957,13 @@ def measure_changed_tests(
                 warn_test_seconds=warn_test_seconds,
                 interrupted_elapsed=interrupted_elapsed,
             )
+            if status:
+                over_ceiling.add(package)
             head_ceiling_status = max(head_ceiling_status, status)
 
         def measure(package: str, base_side: bool, budget_remaining=None) -> dict:
             nonlocal base_seconds, head_seconds
-            index = next(streams)
+            index = next(stream_indices)
             stream = json_out.with_suffix(f".{'base' if base_side else 'head'}.{index}.json")
             names = base_selected[package] if base_side else selected[package]
             pair_started = clock()
@@ -1800,7 +1975,7 @@ def measure_changed_tests(
                 )
             except MeasurementDeadline as exc:
                 if not base_side:
-                    check_head_stream(stream, interrupted_elapsed=exc.elapsed)
+                    check_head_stream(package, stream, interrupted_elapsed=exc.elapsed)
                 # A fail event already flushed has no exit code after the kill.
                 # That is a failed measurement on either side, not an unmeasured
                 # package that keeps its recorded weight.
@@ -1809,7 +1984,7 @@ def measure_changed_tests(
                 raise
             except ValueError:
                 if not base_side:
-                    check_head_stream(stream)
+                    check_head_stream(package, stream)
                 raise
             if base_side:
                 base_seconds += clock() - pair_started
@@ -1819,7 +1994,7 @@ def measure_changed_tests(
                 head_seconds += clock() - pair_started
                 head_stream_of[package] = stream
                 measured.append(package)
-                check_head_stream(stream)
+                check_head_stream(package, stream)
             return result
 
         def keep_skipped_records(sides: tuple[dict, ...], unmeasured: dict[str, list[str]]) -> None:
@@ -1848,125 +2023,140 @@ def measure_changed_tests(
                     f"weight, so they can't be left unmeasured: {sorted(new[package])}. Split the "
                     "pull request or record their weights from a full race run.")
             head_results[package] = measure(package, base_side=False)
-        for package in edited_order:
-            if reserved_remaining() < MEASURE_MIN_START_SECONDS:
-                skipped.append(package)
-                continue
-            # A package can start with a minute left and still be running at
-            # the deadline. It is then no more measured than one that could not
-            # start, so it keeps its recorded weight the same way. A failing
-            # test is not a deadline and still fails the gate.
-            try:
-                head_results[package] = measure(package, base_side=False, budget_remaining=reserved_remaining)
-            except MeasurementDeadline:
-                skipped.append(package)
-        head_only: dict = {"trees": {}, "packages": {}}
-        for result in head_results.values():
-            merge_overrides(head_only, result)
-        skipped_heads = {pkg: selected[pkg] for pkg in skipped}
-        keep_skipped_records((head_only,), skipped_heads)
-        paired = base_pair_needed(tags, head_only, plan)
-        if paired:
-            # Reserve time for impacted race checks when present so paired base
-            # runs cannot exhaust the shared deadline before impacted tests run.
-            for package in new_order:
-                if package not in base_selected:
-                    continue
-                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
-                    base_skipped.append(package)
+
+        def measure_edited(packages, remaining):
+            deferred = []
+            for package in packages:
+                if package in over_ceiling or remaining() < MEASURE_MIN_START_SECONDS:
+                    deferred.append(package)
                     continue
                 try:
-                    merge_overrides(base_overrides, measure(package, base_side=True, budget_remaining=reserved_remaining))
+                    head_results[package] = measure(package, base_side=False, budget_remaining=remaining)
                 except MeasurementDeadline:
-                    base_skipped.append(package)
-            for package in edited_order:
-                if package not in head_results or package not in base_selected:
-                    continue
-                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
-                    # The head already ran. Discarding it puts the recorded
-                    # weight back on both sides, so a shard this measurement
-                    # pushed over budget passes. Keep the head and leave the
-                    # base at its recorded weight.
-                    base_skipped.append(package)
-                    continue
-                try:
-                    merge_overrides(base_overrides, measure(package, base_side=True, budget_remaining=reserved_remaining))
-                except MeasurementDeadline:
-                    base_skipped.append(package)
-        else:
-            print("Every shard fits the budget at head; base measurement cannot change the verdict and was not run")
-        for result in head_results.values():
-            merge_overrides(overrides, result)
-        head_streams = [head_stream_of[pkg] for pkg in measured]
-        for target, streams in ((json_out, head_streams), (base_path, base_streams)):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("w", encoding="utf-8") as stream:
-                for part in streams:
-                    stream.write(part.read_text(encoding="utf-8"))
-        for package in skipped:
-            print(f"::warning title=Changed test not re-measured::{package} kept its recorded weight on "
-                  f"both sides; the {deadline_seconds:.0f}s measurement deadline was reached")
-        for package in base_skipped:
-            print(f"::warning title=Changed test base not re-measured::{package} was measured at head; "
-                  f"its base kept its recorded weight because the {deadline_seconds:.0f}s measurement "
-                  "deadline was reached")
-        selection_path(json_out).write_text(json.dumps({
-            "new": {pkg: sorted(names) for pkg, names in new.items()},
-            "selected": selected, "whole": [pkg for pkg in whole if pkg in measured],
-            "skipped": skipped,
-        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        selection_path(base_path).write_text(json.dumps({
-            "selected": {pkg: base_selected[pkg] for pkg in sorted(base_measured | set(skipped) | set(base_skipped))
-                         if pkg in base_selected},
-            "whole": [pkg for pkg in whole if pkg in base_measured],
-            "skipped": sorted(pkg for pkg in [*skipped, *base_skipped] if pkg in base_selected),
-        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        introduced: dict[str, dict | list] = {"trees": {}, "packages": []}
-        for package, names in new.items():
-            tree = tree_for_package(package)
-            if tree is not None:
-                # Full head measurement against an explicit zero base weight.
-                base_overrides["trees"].setdefault(tree, {}).update(dict.fromkeys(names, 0.0))
-                introduced["trees"].setdefault(tree, []).extend(names)
-            elif package not in base_packages:
-                # No base package total exists to subtract. An existing rest
-                # package is measured whole on both sides, so a new test inside
-                # it stays on the re-measured path.
-                base_overrides["packages"][package] = 0.0
-                introduced["packages"].append(package)
-        for package in base_skipped:
-            # Edited-only packages stay on the ordinary comparison: measured
-            # head against the recorded base. Only a package that added tests
-            # charges a whole-package increase as new work, because that
-            # increase includes tests the record does not know.
-            if package not in whole or package not in new:
-                continue
-            # Without a paired base, a whole-package increase cannot be
-            # dismissed as timing noise: it includes newly added tests. Charge
-            # any increase over the recorded total through the new-work check.
-            recorded = plan.get("packages", {}).get(package)
-            if recorded is None:
-                raise ValueError(f"unmeasured base has no recorded package weight: {package}; "
-                                 "split the pull request or record its weight from a full race run")
-            base_overrides["packages"][package] = recorded
-            introduced["packages"].append(package)
-        for tree in introduced["trees"]:
-            introduced["trees"][tree] = sorted(set(introduced["trees"][tree]))
-        introduced["packages"] = sorted(set(introduced["packages"]))
-        # Applied after the zero-base charge so a shared name keeps its recorded base.
-        keep_skipped_records((overrides, base_overrides), skipped_heads)
-        # A missed base keeps only its existing names; newly added names still
-        # have a zero base. Its measured head must not be raised to the record.
-        keep_skipped_records((base_overrides,), {pkg: base_selected[pkg] for pkg in base_skipped})
-        print(f"Paired measurement wall time: {clock() - started:.3f}s "
-              f"(shared deadline {deadline_seconds:.0f}s; base={base_seconds:.3f}s/{len(base_selected)} packages, "
-              f"head={head_seconds:.3f}s/{len(selected)} packages)")
-        if not paired:
-            budget_status = check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
-        else:
-            budget_status = check_budget(
-                tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
+                    deferred.append(package)
+            return deferred
+
+        skipped = measure_edited(edited_order, reserved_remaining)
+        ran, failed, incomplete = [], [], []
+        if impacted_selected or truncated:
+            ran, failed, incomplete = _measure_impacted(
+                impacted_selected, truncated or [], tags, remaining_seconds, clock,
+                max_test_seconds, warn_test_seconds,
             )
+        try:
+            if impacted_selected and skipped:
+                skipped = measure_edited(skipped, remaining_seconds)
+            impacted_status = int(bool(failed or incomplete))
+            head_only: dict = {"trees": {}, "packages": {}}
+            for result in head_results.values():
+                merge_overrides(head_only, result)
+            skipped_heads = {pkg: selected[pkg] for pkg in skipped}
+            keep_skipped_records((head_only,), skipped_heads)
+            paired = base_pair_needed(tags, head_only, plan)
+            if paired:
+                # Impacted tests have finished. Reclaim their unused time for
+                # discovery and comparisons, preserving new-test priority.
+                if discovered is None and remaining_seconds() > 0:
+                    discovered = discover_base(remaining_seconds, True)
+                    base_selected = select_base(discovered)
+                for package in new_order + edited_order:
+                    if package not in head_results or package not in base_selected:
+                        continue
+                    if discovered is None or remaining_seconds() < MEASURE_MIN_START_SECONDS:
+                        base_skipped.append(package)
+                        continue
+                    try:
+                        merge_overrides(base_overrides, measure(package, base_side=True))
+                    except MeasurementDeadline:
+                        base_skipped.append(package)
+            else:
+                print("Every shard fits the budget at head; base measurement cannot change the verdict and was not run")
+            for result in head_results.values():
+                merge_overrides(overrides, result)
+            head_streams = [head_stream_of[pkg] for pkg in measured]
+            for target, streams in ((json_out, head_streams), (base_path, base_streams)):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("w", encoding="utf-8") as stream:
+                    for part in streams:
+                        stream.write(part.read_text(encoding="utf-8"))
+            for package in skipped:
+                print(f"::warning title=Changed test not re-measured::{package} kept its recorded weight on "
+                      f"both sides; the {deadline_seconds:.0f}s measurement deadline was reached")
+            for package in base_skipped:
+                print(f"::warning title=Changed test base not re-measured::{package} was measured at head; "
+                      f"its base kept its recorded weight because the {deadline_seconds:.0f}s measurement "
+                      "deadline was reached")
+            selection_path(json_out).write_text(json.dumps({
+                "new": {pkg: sorted(names) for pkg, names in new.items()},
+                "selected": selected, "whole": [pkg for pkg in whole if pkg in measured],
+                "skipped": skipped,
+            }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            selection_path(base_path).write_text(json.dumps({
+                "selected": {pkg: base_selected[pkg] for pkg in sorted(base_measured | set(skipped) | set(base_skipped))
+                             if pkg in base_selected},
+                "whole": [pkg for pkg in whole if pkg in base_measured],
+                "skipped": sorted(pkg for pkg in [*skipped, *base_skipped] if pkg in base_selected),
+            }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            introduced: dict[str, dict | list] = {"trees": {}, "packages": []}
+            base_packages = discovered if discovered is not None else set(plan.get("packages", {}))
+            for package, names in new.items():
+                tree = tree_for_package(package)
+                if tree is not None:
+                    # Full head measurement against an explicit zero base weight.
+                    base_overrides["trees"].setdefault(tree, {}).update(dict.fromkeys(names, 0.0))
+                    introduced["trees"].setdefault(tree, []).extend(names)
+                elif package not in base_packages:
+                    # No base package total exists to subtract. An existing rest
+                    # package is measured whole on both sides, so a new test inside
+                    # it stays on the re-measured path.
+                    base_overrides["packages"][package] = 0.0
+                    introduced["packages"].append(package)
+            for package in base_skipped:
+                # Edited-only packages stay on the ordinary comparison: measured
+                # head against the recorded base. Only a package that added tests
+                # charges a whole-package increase as new work, because that
+                # increase includes tests the record does not know.
+                if package not in whole or package not in new:
+                    continue
+                # Without a paired base, a whole-package increase cannot be
+                # dismissed as timing noise: it includes newly added tests. Charge
+                # any increase over the recorded total through the new-work check.
+                recorded = plan.get("packages", {}).get(package)
+                if recorded is None:
+                    raise ValueError(f"unmeasured base has no recorded package weight: {package}; "
+                                     "split the pull request or record its weight from a full race run")
+                base_overrides["packages"][package] = recorded
+                introduced["packages"].append(package)
+            for tree in introduced["trees"]:
+                introduced["trees"][tree] = sorted(set(introduced["trees"][tree]))
+            introduced["packages"] = sorted(set(introduced["packages"]))
+            # Applied after the zero-base charge so a shared name keeps its recorded base.
+            keep_skipped_records((overrides, base_overrides), skipped_heads)
+            # A missed base keeps only its existing names; newly added names still
+            # have a zero base. Its measured head must not be raised to the record.
+            keep_skipped_records((base_overrides,), {pkg: base_selected[pkg] for pkg in base_skipped})
+            print(f"Paired measurement wall time: {clock() - started:.3f}s "
+                  f"(shared deadline {deadline_seconds:.0f}s; base={base_seconds:.3f}s/{len(base_selected)} packages, "
+                  f"head={head_seconds:.3f}s/{len(selected)} packages)")
+            if not paired:
+                budget_status = check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
+            else:
+                budget_status = check_budget(
+                    tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
+                )
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            if impacted is not None or truncated or summary_path is not None:
+                write_changed_race_summary(
+                    summary_path,
+                    tags=tags,
+                    direct_selected=selected,
+                    direct_status="failed",
+                    impacted_ran=ran,
+                    impacted_failed=failed,
+                    impacted_incomplete=incomplete,
+                    truncated=truncated or [],
+                )
+            raise
         direct_issues: list[str] = []
         if budget_status != 0:
             direct_issues.append("over budget")
@@ -1978,32 +2168,18 @@ def measure_changed_tests(
             direct_status = "partial (deadline)"
         else:
             direct_status = "passed"
-        if impacted_selected or truncated:
-            impacted_status = run_impacted_race_tests(
-                impacted_selected,
-                truncated or [],
-                tags,
-                remaining_seconds,
-                clock=clock,
-                summary_path=summary_path,
-                direct_selected=selected,
-                direct_status=direct_status,
-                max_test_seconds=max_test_seconds,
-                warn_test_seconds=warn_test_seconds,
-            )
-            return max(budget_status, head_ceiling_status, impacted_status)
-        if impacted is not None or summary_path is not None:
+        if impacted is not None or truncated or summary_path is not None:
             write_changed_race_summary(
                 summary_path,
                 tags=tags,
                 direct_selected=selected,
                 direct_status=direct_status,
-                impacted_ran=[],
-                impacted_failed=[],
-                impacted_incomplete=[],
-                truncated=[],
+                impacted_ran=ran,
+                impacted_failed=failed,
+                impacted_incomplete=incomplete,
+                truncated=truncated or [],
             )
-        return max(budget_status, head_ceiling_status)
+        return max(budget_status, head_ceiling_status, impacted_status)
 
 
 def main() -> int:
@@ -2028,7 +2204,7 @@ def main() -> int:
     parser.add_argument(
         "--selector",
         action="store_true",
-        help="print the go test -run/-skip flag for the shard instead of its packages",
+        help="print go test -run/-skip flags for the shard, one per line",
     )
     parser.add_argument(
         "--check-partition",

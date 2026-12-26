@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	encodingCompressed     = "compressed_content"
-	compressionLimitReason = "compressed content exceeds the inspection limit"
+	encodingCompressed          = "compressed_content"
+	compressionLimitReason      = "compressed content exceeds the inspection limit"
+	compressionKindReasonPrefix = "compressed content ("
 )
 
 type compressionIssue struct {
@@ -35,7 +36,7 @@ func (i compressionIssue) reason() string {
 		return compressionLimitReason
 	}
 	if i.kind != "" {
-		return "compressed content (" + i.kind + ") cannot be inspected"
+		return compressionKindReasonPrefix + i.kind + ") cannot be inspected"
 	}
 	return ""
 }

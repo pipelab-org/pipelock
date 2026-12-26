@@ -143,6 +143,129 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
         self.assertNotIn("continue-on-error:", job)
         self.assertNotIn("if:", job)
 
+    def test_verifier_rust_consumers_share_cargo_cache(self):
+        cache_key = "key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}"
+        for job_name in ("rust", "conformance", "receipt-v3", "aarp-conformance"):
+            job = job_block(self.verifiers, job_name)
+            self.assertIn("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6", job, job_name)
+            self.assertIn(cache_key, job, job_name)
+            self.assertIn("sdk/verifiers/rust/target", job, job_name)
+        receipt_v3 = job_block(self.verifiers, "receipt-v3")
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/sdk/verifiers/rust/target", receipt_v3)
+
+    def test_verifier_pr_gating_keeps_go_jobs_ungated_and_main_full(self):
+        for ungated in ("wasm-parity", "conformance", "receipt-v3", "aarp-conformance", "containment-conformance"):
+            self.assertNotIn("if:", job_block(self.verifiers, ungated), ungated)
+            self.assertNotIn("needs:", job_block(self.verifiers, ungated), ungated)
+        ts_job = job_block(self.verifiers, "typescript")
+        self.assertIn("name: TypeScript verifier\n", ts_job)
+        self.assertNotIn("${{ matrix.name }}", ts_job)
+        for job_name, output in (
+            ("typescript", "typescript"),
+            ("typescript-macos", "typescript"),
+            ("rust", "rust"),
+            ("verifier-source-drift", "drift"),
+        ):
+            job = job_block(self.verifiers, job_name)
+            self.assertIn("needs: changes\n", job, job_name)
+            self.assertIn(
+                f"if: ${{{{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.{output} != 'false') }}}}\n",
+                job,
+                job_name,
+            )
+
+    def test_verifier_changes_filter_selects_expected_jobs_and_fails_closed(self):
+        script = step_run_script(self.verifiers, "changes", "Classify changed paths")
+
+        def run_filter(repo: Path, event_name: str) -> dict[str, str]:
+            out = repo / ".github-output"
+            out.write_text("", encoding="utf-8")
+            env = os.environ | {
+                "RUNNER_TEMP": str(repo),
+                "GITHUB_EVENT_NAME": event_name,
+                "GITHUB_OUTPUT": str(out),
+            }
+            subprocess.run(
+                ["bash", "-eu", "-o", "pipefail", "-c", script],
+                cwd=repo,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return dict(
+                line.split("=", 1)
+                for line in out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+
+        def git(repo: Path, *args: str) -> None:
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        cases = (
+            ("push", ["internal/proxy/bodyscan.go"], {"typescript": "true", "rust": "true", "drift": "true"}),
+            ("pull_request", ["internal/proxy/bodyscan.go"], {"typescript": "false", "rust": "false", "drift": "false"}),
+            ("pull_request", ["sdk/verifiers/ts/src/cli.ts"], {"typescript": "true", "rust": "false", "drift": "true"}),
+            ("pull_request", ["sdk/verifiers/rust/src/main.rs"], {"typescript": "false", "rust": "true", "drift": "true"}),
+            ("pull_request", ["sdk/verifiers/python/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", ["sdk/verifiers/ts/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "true"}),
+            ("pull_request", ["sdk/verifiers/rust/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "true"}),
+            ("pull_request", ["internal/egressevidence/testdata/decision-v1/blocked-fallback-intent.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", [".cargo/config.toml", "go.mod"], {"typescript": "false", "rust": "true", "drift": "false"}),
+            ("pull_request", ["sdk/anchor-bundle/v1.json", "go.mod"], {"typescript": "true", "rust": "false", "drift": "false"}),
+            ("pull_request", ["sdk/audit-packet/v0.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", ["sdk/conformance/testdata/v3/case.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", ["internal/contract/testdata/golden/sample.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", ["release/verifier-installers.json"], {"typescript": "false", "rust": "false", "drift": "true"}),
+            ("pull_request", [".github/workflows/verifiers.yaml"], {"typescript": "true", "rust": "true", "drift": "true"}),
+        )
+        for event_name, changed_files, expected in cases:
+            with self.subTest(event=event_name, files=changed_files):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp)
+                    git(repo, "init", "-b", "main")
+                    (repo / "README.md").write_text("base\n", encoding="utf-8")
+                    git(repo, "add", "README.md")
+                    git(repo, "commit", "-m", "base")
+                    git(repo, "checkout", "-b", "pr")
+                    for rel in changed_files:
+                        target = repo / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text("changed\n", encoding="utf-8")
+                    git(repo, "add", ".")
+                    git(repo, "commit", "-m", "pr change")
+                    git(repo, "checkout", "main")
+                    git(repo, "merge", "--no-ff", "pr", "-m", "merge pr")
+                    self.assertEqual(run_filter(repo, event_name), expected)
+                    if event_name == "pull_request" and changed_files == ["internal/proxy/bodyscan.go"]:
+                        # Keep both parents readable but make Git fail during diff.
+                        git(repo, "config", "diff.orderFile", str(repo / "missing-order"))
+                        self.assertEqual(
+                            run_filter(repo, event_name),
+                            {"typescript": "true", "rust": "true", "drift": "true"},
+                        )
+
+        # Non-merge PR checkout must fail closed (run all gated jobs).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            (repo / "internal/proxy").mkdir(parents=True)
+            (repo / "internal/proxy/x.go").write_text("package proxy\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "single commit")
+            self.assertEqual(
+                run_filter(repo, "pull_request"),
+                {"typescript": "true", "rust": "true", "drift": "true"},
+            )
+
     def test_example_push_and_pr_inputs_stay_equivalent(self):
         push_paths = event_paths(self.examples, "push")
         self.assertEqual(

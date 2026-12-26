@@ -53,7 +53,7 @@ var (
 
 var (
 	otlpMarshalExportLogsRequest = marshalExportLogsRequest
-	otlpGzipCompress             = gzipCompress
+	otlpGzipCompress             = (*OTLPSink).gzipCompress
 	otlpMarshalDiagnostic        = json.Marshal
 )
 
@@ -86,6 +86,8 @@ type OTLPSink struct {
 	closeMu   sync.Mutex
 	closeWG   sync.WaitGroup
 	closeOnce sync.Once
+
+	gzipWriter *gzip.Writer // owned by run, including drain
 
 	delivered atomic.Uint64
 	failed    atomic.Uint64
@@ -237,6 +239,7 @@ func (s *OTLPSink) Close() error {
 // run is the background goroutine that sends queued events.
 func (s *OTLPSink) run() {
 	defer s.closeWG.Done()
+	defer func() { s.gzipWriter = nil }()
 
 	for {
 		select {
@@ -296,7 +299,7 @@ func (s *OTLPSink) send(event Event) {
 	}
 
 	if s.useGzip {
-		body, err = otlpGzipCompress(body)
+		body, err = otlpGzipCompress(s, body)
 		if err != nil {
 			s.recordFailure("gzip_error", event, err)
 			return
@@ -609,14 +612,26 @@ func marshalExportLogsRequest(resource *respb.Resource, record *logspb.LogRecord
 }
 
 // gzipCompress compresses data using gzip.
-func gzipCompress(data []byte) ([]byte, error) {
+func (s *OTLPSink) gzipCompress(data []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	w := gzip.NewWriter(&buf)
+	w := s.gzipWriter
+	if w == nil {
+		w = gzip.NewWriter(&buf)
+	} else {
+		// Discard the writer if compression fails or panics.
+		s.gzipWriter = nil
+		w.Reset(&buf)
+	}
 	if _, err := w.Write(data); err != nil {
 		return nil, err
 	}
 	if err := w.Close(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	// The HTTP transport owns the bytes and may still read them after
+	// RoundTrip returns. Leave the cached writer pointing at an empty buffer.
+	body := buf.Bytes()
+	buf = bytes.Buffer{}
+	s.gzipWriter = w
+	return body, nil
 }

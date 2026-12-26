@@ -1343,7 +1343,15 @@ func (h *SessionAPIHandler) HandleInspect(w http.ResponseWriter, r *http.Request
 		RecentEvents:       adminSnap.RecentEvents,
 	}
 	if detail.EscalationLevelInt > 0 {
-		detail.RecoverHint = adaptiveRecoverHint
+		kind := detail.Kind
+		if kind == "" {
+			kind, _, _ = classifySessionKey(key)
+		}
+		if kind == sessionKindInvocation {
+			detail.RecoverHint = invocationAdaptiveRecoverHint
+		} else {
+			detail.RecoverHint = adaptiveRecoverHint
+		}
 	}
 	if detail.AdaptiveScopes == nil {
 		detail.AdaptiveScopes = []AdaptiveScopeSnapshot{}

@@ -73,7 +73,7 @@ type ReverseProxyBlockResponse struct {
 
 // ReverseProxyHandler is a scanning reverse proxy that forwards all requests
 // to a configured upstream URL. Request bodies are scanned for DLP patterns
-// (secret exfiltration) and response bodies are scanned for prompt injection.
+// (secret exfiltration) and response bodies are checked by any wording rules that are on.
 type ReverseProxyHandler struct {
 	upstream            *url.URL
 	proxy               *httputil.ReverseProxy
@@ -113,7 +113,7 @@ type ReverseProxyHandler struct {
 
 // v2EmitFailLog returns the owning Proxy's v2 emit-failure limiter. Without an
 // owner it is nil, which logs every failure.
-func (rp *ReverseProxyHandler) v2EmitFailLog() *v2EmitFailureLog {
+func (rp *ReverseProxyHandler) v2EmitFailLog() *receipt.FailureLog {
 	if rp == nil || rp.owner == nil {
 		return nil
 	}
@@ -882,7 +882,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, nil)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -917,21 +917,22 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 		}
 	}
-	// hadFinding keeps an unfinished scan that already matched a secret a
-	// block, whatever ended the request context.
-	refuseRequestScanError := func(err error, hadFinding bool) bool {
+	// Only enforcing matches affect cancellation. Audit also keeps warning
+	// matches observed before the path or header scan stopped.
+	refuseRequestScanError := func(err error, scanResult scanner.TextDLPResult) bool {
 		if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			return false
 		}
 		targetURL := reverseTargetURL(rp.upstream, r)
 		actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
-		if !hadFinding && requestClientCanceled(r.Context()) {
+		if len(scanResult.Matches) == 0 && requestClientCanceled(r.Context()) {
 			logRequestCanceled(rp.logger, actx, err.Error())
 			writeClientCanceled(w)
 			return true
 		}
 		reason := "request scan failed: " + err.Error()
-		rp.logger.LogBlocked(actx, scanner.ScannerContext, err.Error())
+		detail := bodyBlockDetail(BodyScanResult{ScanError: err.Error(), DLPMatches: scanResult.Findings()})
+		rp.logger.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "scan_error")
 		emitReverseReceipt(receipt.EmitOpts{
@@ -973,7 +974,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// otherwise attaches the grade much further down, so the one event that
 	// reports a suspicious identity was reporting unknown provenance even for a
 	// bound agent.
-	r = r.WithContext(withCorrelation(context.WithValue(r.Context(), ctxKeyAgentAuth, agentAuth), correlation))
+	// The resolver supplies attribution here. The reverse route applies its
+	// own configuration even if that resolver recognized a named profile.
+	provenance := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "browser_cache", unsupportedRangeMessage)
@@ -1019,10 +1023,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	ctx = context.WithValue(ctx, ctxKeyClientIP, clientIP)
 	ctx = context.WithValue(ctx, ctxKeyRequestID, requestID)
 	ctx = context.WithValue(ctx, ctxKeyAgent, agent)
-	// Re-stated here because ctx is rebuilt from a fresh DLP-warn context above,
-	// which drops the value attached to the request earlier.
-	ctx = context.WithValue(ctx, ctxKeyAgentAuth, agentAuth)
-	ctx = withCorrelation(ctx, correlation)
+	// WithDLPWarnContext derives from r.Context(), preserving provenance
+	// and correlation for the response path.
 	ctx = context.WithValue(ctx, ctxKeyReverseEnvelopeCfg, cfg)
 	ctx = context.WithValue(ctx, ctxKeyReverseScanner, sc)
 	responseReceiptState := &reverseResponseReceiptState{client: w, header: w.Header()}
@@ -1141,7 +1143,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		urlCheck.Finish(egressobserve.URL(urlResult))
 		rp.metrics.RecordURLDecisions(TransportReverse, urlResult.Decisions)
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.CredentialAudienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1159,6 +1161,14 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			writeReverseProxyBlock(w, http.StatusForbidden,
 				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
 				blockedErr.reason)
+			return
+		}
+		if err := egressTracker.recordExemptions(SiteReverseURLTarget, urlExemptions(urlResult)); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
 			return
 		}
 		if !urlResult.Allowed {
@@ -1202,13 +1212,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		pathCheck := rp.metrics.BeginEgressCheck()
 		pathDLP := sc.ScanTextForDLP(r.Context(), pathQuery)
 		pathCheck.Finish(egressobserve.Text(pathDLP))
-		if refuseRequestScanError(pathDLP.Err(), len(pathDLP.Matches) > 0) {
+		if refuseRequestScanError(pathDLP.Err(), pathDLP) {
 			return
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
 		pathDLP.Matches = filteredMatches
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1347,7 +1357,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		var headerObservation httpEgressObservation
 		egressTracker.setActiveSite(SiteReverseHeader)
 		headerCheck := rp.metrics.BeginEgressCheck()
-		headerResult := scanRequestHeadersForTargetWithAudience(headerObservation.withContext(r.Context()), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
+		headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPReverseKey{}, true), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), match.PatternName, match.Severity, "header", reason)
 			}
@@ -1356,11 +1366,22 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
 		headerCheck.Finish(headerObservation.header(headerResult))
-		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
+		if err := egressTracker.recordExemptions(SiteReverseHeader, headerObservation.headerExemptions()); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
 			return
 		}
+		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+			warnings := headerObservation.headerWarnings(targetURL, cfg)
+			if refuseRequestScanError(scanner.ErrTextDLPIncomplete, scanner.TextDLPResult{InformationalMatches: warnings}) {
+				return
+			}
+		}
 		if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
-			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {
+			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(headerResult.CredentialAudienceReceiptErr)
@@ -2501,6 +2522,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	// scanning has the same limit and deny behavior for every content type.
 	maxBytes := reverseRequestScanMaxBytes(cfg)
 
+	var droppedBody []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
 		AuditMode:       !cfg.EnforceEnabled(),
 		Body:            r.Body,
@@ -2526,6 +2548,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		PatternActions:   cfg.RequestBodyScanning.PatternActions,
 		AudienceSurface:  "body",
 		OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+			droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), match.PatternName, match.Severity, "body", reason)
 			}
@@ -2542,13 +2565,21 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	bodyCheck := rp.metrics.BeginEgressCheck()
 	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
+	if err := reverseEgressTrackerFromContext(r.Context()).recordExemptions(SiteReverseBodyOriginal, result.exemptions(droppedBody)); err != nil {
+		blockedErr := newReceiptEmissionBlockedRequest(err)
+		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), blockedErr.layer, blockedErr.detail)
+		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+		writeReverseProxyBlock(w, http.StatusForbidden,
+			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID), blockedErr.reason)
+		return true, config.ActionBlock, nil, true, nil
+	}
 	if clientCanceledIncompleteBody(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)
 		writeClientCanceled(w)
 		return true, "", nil, false, nil
 	}
 	if result.CredentialAudienceReceiptErr != nil {
-		if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr) {
+		if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr, nil) {
 			return true, config.ActionBlock, nil, true, nil
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(result.CredentialAudienceReceiptErr)
@@ -2671,7 +2702,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		reason = limitDetail
 	}
 	receiptPattern := reason
-	reason = result.withAudienceExplanation(reason)
+	reason = result.refusalText(reason, rp.upstream.Hostname(), cfg)
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
 	actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
@@ -2680,7 +2711,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	}
 	recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
 	if len(patternNames) > 0 {
-		rp.logger.LogBodyDLP(actx, action, len(patternNames), patternNames, nil, result.CredentialAudienceMismatches...)
+		result.logBodyDLPObservation(rp.logger, actx, action, len(patternNames), patternNames, nil)
 	}
 	if result.EntropyFinding != nil {
 		rp.metrics.RecordBodyEntropy(action, "")
@@ -2736,7 +2767,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		// Record the refusal alongside any finding events already logged.
 		if isFailClosedBodyResult(result, bodyBytes) {
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
-			rp.logger.LogBlockedDetail(blockCtx, layer, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
+			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyBlockDetail(result))
 		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)
@@ -2820,7 +2851,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	return false, action, bodyBytes, true, inspectedBodyForCaller(bodyBytes, result)
 }
 
-// modifyResponse scans the upstream response body for prompt injection.
+// modifyResponse inspects the upstream response body.
 // Called by httputil.ReverseProxy after receiving the upstream response.
 // reverseRequestContext returns the originating request's context for a
 // response-side audit event, or a background context when the response carries

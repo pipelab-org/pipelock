@@ -272,7 +272,7 @@ forward_proxy:
   sni_require_tls: true
 ```
 
-**Why it works:** After sending the `200 OK` response, pipelock peeks at the first bytes of tunnel data using `bufio.Reader.Peek()`. If the data starts with a TLS ClientHello (record type `0x16`), pipelock parses it to extract the SNI extension and compares it to the CONNECT target. A mismatch causes immediate connection close. Malformed TLS data (starts with `0x16` but fails to parse) is also blocked (fail-closed). With `sni_require_tls: true`, non-TLS CONNECT traffic and TLS without an SNI extension are blocked too; without it, those legacy shapes remain hostname-only opaque tunnels.
+**Why it works:** After sending the `200 OK` response, pipelock peeks at the first bytes of tunnel data using `bufio.Reader.Peek()`. If the data starts with a TLS ClientHello (record type `0x16`), pipelock parses it to extract the SNI extension and compares it to the CONNECT target. A mismatch causes immediate connection close. Malformed TLS data (starts with `0x16` but fails to parse) is also blocked (fail-closed). When the CONNECT target is an IP address, there's no hostname to compare, so pipelock runs its host checks on the SNI name and requires that host to resolve to the address. With `sni_require_tls: true`, non-TLS CONNECT traffic and TLS without an SNI extension are blocked too; without it, those legacy shapes remain hostname-only opaque tunnels.
 
 ---
 
@@ -477,11 +477,12 @@ dlp:
     - name: "Extended Private Key"
       regex: '[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}'
       severity: critical
+      validator: xprv
     - name: "Ethereum Private Key"
       regex: '0x[0-9a-f]{64}\b'
       severity: critical
 ```
 
-**Why pipelock catches it:** These patterns are included in the default DLP pattern set and all shipped presets. The `(?i)` auto-prefix handles case variation. Base58 charset constraints (no 0, O, I, l) make WIF and xprv patterns highly specific with minimal false positive risk. The Ethereum pattern requires the `0x` prefix to avoid matching SHA-256 hashes.
+**Why pipelock catches it:** These patterns are included in the default DLP pattern set and all shipped presets. The extended private key validator checks the Base58Check checksum, 78-byte payload width, and `0x00` private-key marker for `xprv`, `yprv`, `zprv`, `tprv`, `Yprv`, and `Zprv` keys; the 4-character prefix matches case-insensitively while the 107-character Base58 body stays case-sensitive. Base58 charset constraints (no 0, O, I, l) make WIF and xprv patterns highly specific. The Ethereum pattern requires the `0x` prefix to avoid matching SHA-256 hashes.
 
 Contributions welcome via pull request.

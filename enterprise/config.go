@@ -261,10 +261,10 @@ func EnforceLicenseGate(c *config.Config) {
 	}
 
 	if c.LicenseKey == "" {
-		_, _ = fmt.Fprintf(os.Stderr, "WARNING: agents: section requires a license key. "+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n"+
-			"Get a license key at https://pipelab.org/pricing\n")
 		stripNamedAgents(c, "no license key is configured")
+		if notice := missingAgentsLicenseNotice(c); notice != "" {
+			_, _ = fmt.Fprint(os.Stderr, notice)
+		}
 		return
 	}
 
@@ -281,13 +281,13 @@ func EnforceLicenseGate(c *config.Config) {
 	crl, crlLoaded, err := loadLicenseCRL(c, pubKey)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license CRL validation failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		stripNamedAgents(c, fmt.Sprintf("license CRL validation failed: %v", err))
 		return
 	}
 	if c.LicenseIntermediateLoadError != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license intermediate validation failed: %s\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", c.LicenseIntermediateLoadError)
+			"Multi-agent profiles disabled.\n", c.LicenseIntermediateLoadError)
 		stripNamedAgents(c, "license intermediate validation failed: "+c.LicenseIntermediateLoadError)
 		return
 	}
@@ -306,7 +306,7 @@ func EnforceLicenseGate(c *config.Config) {
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license verification failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		if crlLoaded && errors.Is(err, license.ErrLicenseRevoked) {
 			c.LicenseRevoked = true
 			if revoked, ok := crl.RevocationFor(lic.ID); ok {
@@ -364,6 +364,19 @@ func loadLicenseCRL(c *config.Config, pubKey ed25519.PublicKey) (*license.CRL, b
 		return nil, true, err
 	}
 	return &crl, true, nil
+}
+
+// The loader validates the config after the license gate. If a required
+// listener is missing, that refusal already names its route, owner and
+// license requirement. Never announce active protection before startup.
+func missingAgentsLicenseNotice(c *config.Config) string {
+	// Check only whether the remaining profiles declare the route. The
+	// actual shared port is checked by the loader during validation.
+	if config.ValidateContainmentAgentListener(c.Containment.AgentListener, c.Agents, 0) != nil {
+		return ""
+	}
+	return "WARNING: agents: section requires a license key. Multi-agent profiles disabled.\n" +
+		"Get a license key at https://pipelab.org/pricing\n"
 }
 
 // stripNamedAgents removes all agent profiles except _default.
@@ -550,33 +563,8 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 			return fmt.Errorf("agent %q: session_profiling.anomaly_action must be %q or %q, got %q", name, config.ActionBlock, config.ActionWarn, cfg.SessionProfiling.AnomalyAction)
 		}
 	}
-	if cfg.MCPToolPolicy.Enabled && cfg.MCPToolPolicy.Action != "" {
-		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true, config.ActionRedirect: true}
-		if !validActions[cfg.MCPToolPolicy.Action] {
-			return fmt.Errorf("agent %q: mcp_tool_policy.action must be %q, %q, or %q, got %q", name, config.ActionBlock, config.ActionWarn, config.ActionRedirect, cfg.MCPToolPolicy.Action)
-		}
-	}
-	// Validate redirect profiles and rule references in agent policy.
-	if cfg.MCPToolPolicy.Enabled {
-		for pname, profile := range cfg.MCPToolPolicy.RedirectProfiles {
-			if len(profile.Exec) == 0 || profile.Exec[0] == "" {
-				return fmt.Errorf("agent %q: redirect_profile %q has empty exec", name, pname)
-			}
-		}
-		for _, r := range cfg.MCPToolPolicy.Rules {
-			effectiveAction := r.Action
-			if effectiveAction == "" {
-				effectiveAction = cfg.MCPToolPolicy.Action
-			}
-			if effectiveAction == config.ActionRedirect {
-				if r.RedirectProfile == "" {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q has action=redirect but no redirect_profile", name, r.Name)
-				}
-				if _, ok := cfg.MCPToolPolicy.RedirectProfiles[r.RedirectProfile]; !ok {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q references unknown redirect_profile %q", name, r.Name, r.RedirectProfile)
-				}
-			}
-		}
+	if err := cfg.MCPToolPolicy.Validate(cfg.Defer.Enabled); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
 	}
 	return nil
 }
@@ -597,8 +585,17 @@ func deepCopyConfig(cfg *config.Config) (*config.Config, error) {
 	}
 	out.LicenseIntermediateCert = licenseIntermediateCert
 	out.LicenseIntermediateLoadError = licenseIntermediateLoadError
+	// The internal YAML copy does not run the config loader to recover
+	// action-only built-in policy intent from the omitted enabled field.
+	out.MCPToolPolicy.BuiltInRules = cfg.MCPToolPolicy.BuiltInRules
+	for name, profile := range cfg.Agents {
+		if profile.MCPToolPolicy != nil {
+			out.Agents[name].MCPToolPolicy.BuiltInRules = profile.MCPToolPolicy.BuiltInRules
+		}
+	}
 	out.CopyMCPCompatibilityWarningsFrom(cfg)
 	out.CopyScannerExceptionDiagnosticsFrom(cfg)
+	out.CopyLanguageRuleStateFrom(cfg)
 	// LicenseAgentsFeature is a runtime-derived bit (yaml:"-"), so the
 	// marshal/unmarshal round-trip above drops it. It must be preserved or the
 	// per-agent scanner built from the merged config would treat a licensed

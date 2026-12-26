@@ -385,6 +385,13 @@ func (m TextDLPMatch) IsNumberOnlyCardRun() bool { return m.numberOnlyCardRun }
 // two or more JSON numbers belong to this class. Other detectors keep their policy.
 func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn }
 
+// IsAuditFinding keeps a pattern match visible when policy only warns.
+// Inspection limits and scanner-generated informational notices alone
+// do not establish a content finding.
+func (m TextDLPMatch) IsAuditFinding() bool {
+	return !m.informational && !m.IsInspectionLimit()
+}
+
 // OnlyInformational reports a nonempty set containing no enforcing finding.
 func OnlyInformational(matches []TextDLPMatch) bool {
 	if len(matches) == 0 {
@@ -483,6 +490,9 @@ type TextDLPResult struct {
 	Clean                bool           `json:"clean"`
 	Matches              []TextDLPMatch `json:"matches,omitempty"`
 	InformationalMatches []TextDLPMatch `json:"informational_matches,omitempty"` // warn-mode matches (non-blocking)
+	// SigV4Allowed reports a structurally valid SigV4 credential left out of the
+	// scan copy under an operator route.
+	SigV4Allowed bool `json:"-"`
 	// Incomplete reports that the scan context had ended by the time the
 	// scan returned. Findings already collected are preserved, but Clean is
 	// false because canceled component scans may have stopped early. Callers
@@ -679,6 +689,7 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 		s.emitDLPWarns(ctx, []WarnMatch{{PatternName: match.PatternName, Severity: match.Severity}})
 		break
 	}
+	result.SigV4Allowed = len(detections) > 0
 	return result
 }
 

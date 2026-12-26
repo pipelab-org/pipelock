@@ -241,10 +241,11 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// Rebaselined when Instruction Downgrade left the default response patterns.
 	// All three cases inherit the Microsoft Graph drive ID slots and
 	// forwarded-header ignore defaults.
+	// Balanced mode with default DLP patterns rebaselined for Extended Private Key validator: xprv.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "ee51bb483bca280a0b9f239aaa07a821629eb7e68fc83ef71fc00a24bd4a82ce"},
-		{"mode: balanced\n", "33e2deb90eb90fa4cce63b82fb03a746ff635d28f0b247235ca12adaab249d2b"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "dbb15a5b5ef5eb4c232e325aafd9b403b0264943e19b3f61b033c8da4ae8c317"},
+		{keywordConfigYAML(""), "db33a364cad7e54a6518cf2f257b674bb97c84c20d99b4e12898aaa2394c3174"},
+		{"mode: balanced\n", "907adfc15c3db498b28f477fdba2c66aaa51d8e404c93c32f2523700935e4fb9"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "e239def5689b04708b99f999a3340f74c5656c46bc6268b53cd66e8afa7e0644"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

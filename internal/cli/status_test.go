@@ -111,7 +111,9 @@ func TestStatusReportPrintsLicenseWarning(t *testing.T) {
 		t.Fatal("expected active expiry warning")
 	}
 	var text bytes.Buffer
-	printStatusReport(&text, report)
+	if err := printStatusReport(&text, report); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(text.String(), "License warning: "+report.License.Warning) {
 		t.Fatalf("status text missing license warning:\n%s", text.String())
 	}
@@ -170,7 +172,9 @@ func TestStatusReportDoesNotExposeConfiguredTokens(t *testing.T) {
 		t.Fatalf("marshal status report: %v", err)
 	}
 	var text bytes.Buffer
-	printStatusReport(&text, report)
+	if err := printStatusReport(&text, report); err != nil {
+		t.Fatal(err)
+	}
 	all := string(jsonBytes) + text.String()
 	for _, secret := range []string{apiToken, bearerToken, licenseToken, "192.0.2.10"} {
 		if strings.Contains(all, secret) {
@@ -217,4 +221,18 @@ func statusListenerByName(listeners []statusListener, name string) statusListene
 		}
 	}
 	return statusListener{}
+}
+
+func TestStatusExplainsActionOnlyToolPolicy(t *testing.T) {
+	for _, actionOnly := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
+		s := statusScannerByName(statusScanners(cfg), "mcp_tool_policy")
+		if s.Name == "" {
+			t.Fatalf("action only %v: missing mcp_tool_policy scanner", actionOnly)
+		}
+		if (s.Detail != "") != actionOnly {
+			t.Fatalf("action only %v: %+v", actionOnly, s)
+		}
+	}
 }

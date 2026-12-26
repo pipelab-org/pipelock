@@ -130,15 +130,15 @@ signer or verdict. The report uses `verdict: schema_checked_trust_unverified`,
 consumers must require full chain verification before accepting a trusted
 verdict.
 
-## Fixture-only secret-egress receipts
+## Secret-egress receipts
 
-The `receipt` command also understands the candidate EvidenceReceipt v2 kind
+The `receipt` command also understands the EvidenceReceipt v2 kind
 `secret_egress_decision_v1`, exercised by the shared signed corpus under
 `sdk/conformance/testdata/secret-egress-v1/`. It requires the matching critical
 feature, policy hash, registry commitment and strict typed decision fields.
 Ordinary JCS formatting semantics are preserved. Structural/signature success
 does not establish registry membership, policy compliance, producer coverage or
-durable append; no production transport emits this kind yet.
+durable append. Pipelock signs this kind on legacy flight recorders.
 
 Use `runReceipt` or recorder extraction for untrusted serialized input. These
 paths check the new-kind source profile before typed verification, including

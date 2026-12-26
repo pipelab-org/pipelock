@@ -33,8 +33,8 @@ func TestSSEFindingKinds(t *testing.T) {
 		{"clean", nil, nil},
 		{"aggregate", mcp.ErrSSEStreamFinding, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"a2a aggregate", mcp.ErrA2AStreamFinding, []session.HostileFindingKind{session.FindingUnattributed}},
-		{"oversize", errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEEventTooLarge), []session.HostileFindingKind{session.FindingSSEEventTooLarge}},
-		{"invalid UTF-8", errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEInvalidUTF8), []session.HostileFindingKind{session.FindingSSEInvalidUTF8}},
+		{"oversize", errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEEventTooLarge), nil},
+		{"invalid UTF-8", errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEInvalidUTF8), nil},
 		{"incomplete", mcp.ErrSSEStreamScanError, nil},
 		{"unmarked error", mcp.ErrSSEEventTooLarge, nil},
 	} {
@@ -46,6 +46,11 @@ func TestSSEFindingKinds(t *testing.T) {
 	}
 	if got := observedSSEFindingKinds(nil); !slices.Equal(got, []session.HostileFindingKind{session.FindingUnattributed}) {
 		t.Fatalf("callback lost its existing finding signal: %v", got)
+	}
+	for _, err := range []error{mcp.ErrSSEEventTooLarge, mcp.ErrSSEInvalidUTF8, errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEEventTooLarge), errors.Join(mcp.ErrSSEStreamFinding, mcp.ErrSSEInvalidUTF8)} {
+		if got := observedSSEFindingKinds(err); len(got) != 0 {
+			t.Fatalf("dropped framing event became hostile evidence: err=%v kinds=%v", err, got)
+		}
 	}
 }
 

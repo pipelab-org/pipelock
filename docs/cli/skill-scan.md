@@ -137,7 +137,7 @@ An entry without a justification, or one past its expiry, does not suppress: the
 ### Known limitations
 
 - No data-flow proof. A co-occurrence is a heuristic, not evidence that the source reaches the sink.
-- A transfer split across two separate code blocks, or expressed only in prose instructions, will not raise a combination finding (the capability inventory still lists both capabilities). Prose-based social engineering is the hidden-instruction and runtime injection scanners' job, not the capability detector's.
+- A transfer split across two separate code blocks, or expressed only in prose instructions, will not raise a combination finding (the capability inventory still lists both capabilities). The capability detector doesn't judge prose. The hidden-instruction pass finds invisible characters only, and Pipelock doesn't detect prompt injection in general.
 - The source and sink pattern set is deliberate and non-exhaustive. Covered sources include cloud-credential files, SSH / kube / gcloud config, `.env`, `.netrc`, Docker config, and common secret keywords; covered network sinks are `curl` / `wget` / `fetch` / HTTP-client calls to an `http(s)` URL. Other exfiltration channels (for example `nc`, `scp`, `rsync`, DNS tunnelling, `git push`) are not currently detected as combinations.
 
 ## Exit Codes

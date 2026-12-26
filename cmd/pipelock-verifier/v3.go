@@ -13,18 +13,19 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	receiptv3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3/command"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 func newV3Cmd() *cobra.Command {
 	var caller v3.CallerOptions
-	var claims bool
+	var claims, callerSummary bool
 	var output string
 	cmd := &cobra.Command{
 		Use:   "v3 [flags] PATH...",
 		Short: "Verify v3 receipt evidence and write canonical JSON",
 		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, paths []string) error {
-			err := runV3(cmd, paths, caller, claims, output)
+			err := runV3(cmd, paths, caller, claims, callerSummary, output)
 			var status *cliutil.ExitError
 			if errors.As(err, &status) {
 				return status
@@ -35,6 +36,7 @@ func newV3Cmd() *cobra.Command {
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	})
+	receiptv3.BindCallerSummary(cmd, &callerSummary)
 	flags := cmd.Flags()
 	flags.StringArrayVar(&caller.Keys, "key", nil, "trusted Ed25519 public key in lowercase hex (repeatable)")
 	flags.BoolVar(&caller.AllowUnpinned, "allow-unpinned", false, "allow successful exit without a pinned key")
@@ -50,7 +52,7 @@ func newV3Cmd() *cobra.Command {
 	return cmd
 }
 
-func runV3(cmd *cobra.Command, paths []string, caller v3.CallerOptions, claims bool, output string) error {
+func runV3(cmd *cobra.Command, paths []string, caller v3.CallerOptions, claims, callerSummary bool, output string) error {
 	if claims && (len(paths) != 1 || cmd.Flags().NFlag() != 1) {
 		return errors.New("--claims requires one file and no other options")
 	}
@@ -86,7 +88,7 @@ func runV3(cmd *cobra.Command, paths []string, caller v3.CallerOptions, claims b
 	if err != nil {
 		return err
 	}
-	result, err := v3.VerifyPaths(cmd.Context(), paths, opts)
+	result, err := receiptv3.VerifyForDisplay(cmd, paths, opts, callerSummary)
 	if err != nil {
 		return err
 	}

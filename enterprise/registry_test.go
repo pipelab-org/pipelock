@@ -678,6 +678,9 @@ func TestAgentRegistryResolveFromRequest_QueryCannotSelectPolicy(t *testing.T) {
 	if id.Profile != testProfileDefault || ra.Name != testProfileDefault || ra.Config.Mode != config.ModeStrict {
 		t.Fatalf("policy identity = %+v, resolved = %q mode = %q; want strict fallback", id, ra.Name, ra.Config.Mode)
 	}
+	if method, policy, caller := id.AttributionFor(ra).Fields(); method != "query" || policy != "fallback" || caller != "unverified" {
+		t.Errorf("matched query attribution = %q / %q / %q", method, policy, caller)
+	}
 }
 
 func TestAgentRegistryResolveFromRequest_BoundDefaultSelectsPolicy(t *testing.T) {
@@ -715,6 +718,9 @@ func TestAgentRegistryResolveFromRequest_BoundDefaultSelectsPolicy(t *testing.T)
 	if ra.Name != testProfileClaudeCode || ra.Config.Mode != config.ModeStrict {
 		t.Fatalf("known claim resolved = %q mode = %q, want bound default strict policy", ra.Name, ra.Config.Mode)
 	}
+	if method, policy, caller := id.AttributionFor(ra).Fields(); method != "config_default" || policy != "named_profile" || caller != "unverified" {
+		t.Errorf("bound default attribution = %q / %q / %q", method, policy, caller)
+	}
 }
 
 func TestAgentRegistryResolveFromRequest_Fallback(t *testing.T) {
@@ -746,23 +752,29 @@ func TestAgentRegistryResolveFromRequest_Fallback(t *testing.T) {
 
 func TestAgentRegistryResolveFromRequest_ExpiredProfileIsNotBound(t *testing.T) {
 	// An expired license makes Lookup fall back to _default. The identity
-	// must fall with it: an infrastructure match on a profile whose policy
-	// was not selected cannot present that profile as a trusted identity.
+	// must fall with it. A listener, source mapping or configured default
+	// keeps its selection method even when the profile loses its grade.
 	cases := []struct {
-		name  string
-		setup func(r *http.Request) *http.Request
+		name, method string
+		setup        func(r *http.Request) *http.Request
 	}{
-		{"listener", func(r *http.Request) *http.Request {
+		{"listener", "listener", func(r *http.Request) *http.Request {
 			return r.WithContext(edition.WithAgentOverride(r.Context(), testProfileClaudeCode))
 		}},
-		{"cidr", func(r *http.Request) *http.Request {
+		{"cidr", "source_ip", func(r *http.Request) *http.Request {
 			r.RemoteAddr = "10.0.0.42:12345"
+			return r
+		}},
+		{"bound default", "config_default", func(r *http.Request) *http.Request {
+			r.Header.Set(edition.AgentHeader, "caller-label")
 			return r
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
+			cfg.DefaultAgentIdentity = testProfileClaudeCode
+			cfg.BindDefaultAgentIdentity = true
 			cfg.Agents = map[string]config.AgentProfile{
 				testProfileClaudeCode: {Mode: config.ModeStrict, SourceCIDRs: []string{"10.0.0.0/24"}},
 				testProfileDefault:    {Mode: config.ModeAudit},
@@ -790,6 +802,10 @@ func TestAgentRegistryResolveFromRequest_ExpiredProfileIsNotBound(t *testing.T) 
 			}
 			if id.Auth != envelope.ActorAuthUnknown {
 				t.Errorf("auth = %q, want %q after expiry fallback", id.Auth, envelope.ActorAuthUnknown)
+			}
+			method, policy, caller := id.AttributionFor(ra).Fields()
+			if method != tc.method || policy != "fallback" || caller != "unverified" {
+				t.Errorf("expired attribution = %q / %q / %q", method, policy, caller)
 			}
 		})
 	}

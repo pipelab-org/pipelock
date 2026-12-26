@@ -1326,7 +1326,7 @@ func TestScanToolsListNonToolFields_CleanNonToolText(t *testing.T) {
 // trigger false positives. The dual-scanner architecture skips the tools[] array
 // for general injection scanning - only dedicated poisoning patterns apply.
 func TestScanToolsListNonToolFields_InstructionLikeDescriptionsNoFP(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
