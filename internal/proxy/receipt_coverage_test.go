@@ -700,6 +700,10 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
 		cfg.Enforce = ptrBool(true)
+		// Keep the relay's idle timer longer than the client's scaled echo
+		// deadline. Otherwise the relay can close a slow but valid exchange.
+		idle := time.Duration(cfg.WebSocketProxy.IdleTimeoutSeconds) * time.Second
+		cfg.WebSocketProxy.IdleTimeoutSeconds = int(max(idle, testwait.Deadline(idle)) / time.Second)
 	})
 	defer cleanup()
 
@@ -707,19 +711,25 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dialWSConn: %v", err)
 	}
+	defer func() { _ = conn.Close() }()
 
 	// Send 100 clean frames and drain the echo reply for each, ensuring the
 	// relay goroutines fully process each frame before we close.
 	const burstCount = 100
+	const payload = "hello world"
 	for i := 0; i < burstCount; i++ {
-		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello world")); writeErr != nil {
+		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte(payload)); writeErr != nil {
 			t.Fatalf("write frame %d: %v", i, writeErr)
 		}
 		if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
 			t.Fatalf("set echo %d deadline: %v", i, err)
 		}
-		if _, _, readErr := wsutil.ReadServerData(conn); readErr != nil {
+		reply, op, readErr := wsutil.ReadServerData(conn)
+		if readErr != nil {
 			t.Fatalf("read echo %d: %v", i, readErr)
+		}
+		if op != ws.OpText || string(reply) != payload {
+			t.Fatalf("echo %d: got opcode %v and payload %q, want text %q", i, op, reply, payload)
 		}
 	}
 
