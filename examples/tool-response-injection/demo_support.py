@@ -18,7 +18,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -550,7 +549,7 @@ def tamper_signature(receipt: dict[str, Any]) -> dict[str, Any]:
     return tampered
 
 
-def write_chain_break_file(source: Path) -> tuple[Path, int]:
+def write_chain_break_file(source: Path, out_dir: Path) -> tuple[Path, int]:
     lines = source.read_text(encoding="utf-8").split("\n")
     receipt_indexes: list[int] = []
     for index, line in enumerate(lines):
@@ -569,7 +568,7 @@ def write_chain_break_file(source: Path) -> tuple[Path, int]:
     next_entry = next(json.loads(line) for line in lines[line_index + 1 :] if line.strip())
     kept = [line for idx, line in enumerate(lines) if idx != line_index]
 
-    out_path = Path(tempfile.mkdtemp(prefix="pipelock-chain-break-")) / source.name
+    out_path = out_dir / source.name
     out_path.write_text("\n".join(kept), encoding="utf-8")
     return out_path, int(next_entry["seq"])
 

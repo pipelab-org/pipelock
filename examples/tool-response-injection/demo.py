@@ -5,6 +5,8 @@
 """Multi-transport reproduction harness for MCP tool-response prompt injection."""
 
 from __future__ import annotations
+
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +79,7 @@ def run_mcp_stdio_transport(pub_hex: str, payload: str | None = None, call_count
     return {
         "name": "mcp_stdio",
         "response": response,
-        "blocked": response.get("error") is not None,
+        "blocked": all(item.get("error") is not None for item in responses),
         "reason": describe_mcp_response(response),
         "receipts": new_receipts,
         "verified": new_verified,
@@ -91,11 +93,13 @@ def run_mcp_http_transport(pub_hex: str) -> dict[str, Any]:
     before_receipts, before_verified, before_files = snapshot_receipts(pub_hex)
     before_ids = {receipt_identity(receipt) for receipt in before_receipts}
     server_proc, upstream_url = start_mcp_http_server()
-    proc = start_pipelock_mcp_http(upstream_url)
     try:
-        responses = run_mcp_exchange(proc, call_count=1)
+        proc = start_pipelock_mcp_http(upstream_url)
+        try:
+            responses = run_mcp_exchange(proc, call_count=1)
+        finally:
+            stderr = stop_process(proc)
     finally:
-        stderr = stop_process(proc)
         server_stderr = stop_process(server_proc)
     after_receipts, after_verified, _ = snapshot_receipts(pub_hex)
     new_receipts = select_new_receipts(before_ids, after_receipts)
@@ -194,10 +198,11 @@ def run_chain_break_test(result: dict[str, Any], pub_hex: str) -> tuple[bool, in
     # the chain-break subtest is best-effort and shouldn't take down
     # the demo.
     try:
-        broken_path, expected_seq = write_chain_break_file(evidence_file)
+        with tempfile.TemporaryDirectory(prefix="pipelock-chain-break-") as out_dir:
+            broken_path, expected_seq = write_chain_break_file(evidence_file, Path(out_dir))
+            completed = run_verify_receipt(broken_path, pub_hex)
     except ValueError as exc:
         return False, -1, f"precondition failed: {exc}"
-    completed = run_verify_receipt(broken_path, pub_hex)
     combined = (completed.stdout + completed.stderr).strip()
     ok = completed.returncode != 0 and f"entry seq {expected_seq}: chain break" in combined
     return ok, expected_seq, combined
