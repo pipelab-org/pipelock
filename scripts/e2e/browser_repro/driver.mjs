@@ -17,8 +17,13 @@ import {checkAPIError,checkContainedIdentity,checkTLSBrowserResources,checkTLSPr
 const settings = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const tlsScenario = settings.scenario === 'tls-resource';
 const contained = settings.mode === 'contained';
-const report = {schema: 1, mode: settings.mode, cases: [], processes: [], unsupported: [
+const headedLaunchFlags = ['--window-position=0,0', '--disable-gpu',
+  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling'];
+const launchModeFlags = settings.headed ? headedLaunchFlags : ['--headless=new'];
+const report = {schema: 1, mode: settings.mode, browser_launch_flags: [...launchModeFlags], cases: [], processes: [], unsupported: [
   'agent-browser daemon lifecycle: external dependency is not exercised by this CDP driver',
+  ...(settings.headed ? ['default-flag headed Chromium rendering on bare Xvnc: headed harness runs pass software-compositing and anti-throttling flags (--disable-gpu, --disable-backgrounding-occluded-windows, --disable-renderer-backgrounding, --disable-background-timer-throttling); containment does not inject these flags into agent browsers'] : []),
   ...(settings.scenario==='operator' ? [] : ['operator viewing and control: no viewer client is launched in this scenario']),
   ...(tlsScenario ? [
     'public-site acceptance: generated HTTPS fixtures only; no real CDN, real certificate chain or production page is visited',
@@ -146,10 +151,6 @@ class Browser {
     // Headed acceptance runs on a bare virtual X display (Xvnc) with no hardware
     // GPU or window manager; force software X11 compositing and disable occlusion
     // and background throttling so Chromium's compositor does not suspend rAF.
-    const launchModeFlags=settings.headed
-      ? ['--window-position=0,0','--disable-gpu','--disable-backgrounding-occluded-windows',
-         '--disable-renderer-backgrounding','--disable-background-timer-throttling']
-      : ['--headless=new'];
     this.child=spawn(settings.chromium,[...launchModeFlags,
       '--remote-debugging-pipe',`--user-data-dir=${profile}`,
       ...(contained?[]:[`--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>']),...(settings.browser_args||[]),'--disable-background-networking',
@@ -271,6 +272,16 @@ class Browser {
       report.failure_snapshot={phase,...timing,probe_errors:['snapshot failed']};
     }
   }
+  async captureSystemDiagnostics(snapshot){
+    if(this.exited)return;
+    const recordError=(name,error)=>snapshot.probe_errors.push(name+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
+    try{
+      snapshot.compositor=snapshotCompositor(await this.call('SystemInfo.getInfo',{},null,1500));
+    }catch(error){recordError('compositor',error);}
+    try{
+      snapshot.processes=snapshotProcesses(await this.call('SystemInfo.getProcessInfo',{},null,1500));
+    }catch(error){recordError('processes',error);}
+  }
   async captureFailureSnapshot(phase,extra,pendingOverride=null){
     const pending=pendingOverride??this.requestsAtFailure??this.unfinishedRequests();
     const snapshot={phase,...extra,routes:{},pending_requests:pending.map(({route,phase,received_bytes})=>
@@ -281,18 +292,20 @@ class Browser {
         phase:phase?.split('?')[0],status:numeric(status),duration_ms:numeric(duration_ms),
         block_reason:block_reason==null?null:(blockReasons.has(block_reason)?block_reason:'unknown'),error:error?'failed':null})));
     }
-    if(this.exited||!this.session)return snapshot;
-    const recordError=(label,error)=>snapshot.probe_errors.push(label+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
-    try{
-      snapshot.dom=snapshotDOM(await this.evaluate(`(()=>{const f=window.fixture;return {
-        ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
-        fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
-          frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
-          error:f.error==null?null:true}:null,
-        paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
-        dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
-      }})()`,1500));
-    }catch(error){recordError('dom',error);}
+    if(this.exited)return snapshot;
+    const recordError=(name,error)=>snapshot.probe_errors.push(name+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
+    if(this.session){
+      try{
+        snapshot.dom=snapshotDOM(await this.evaluate(`(()=>{const f=window.fixture;return {
+          ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
+          fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
+            frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
+            error:f.error==null?null:true}:null,
+          paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
+          dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
+        }})()`,1500));
+      }catch(error){recordError('dom',error);}
+    }
     try{
       const result=await this.call('Target.getTargets',{},null,1500);
       snapshot.targets=(result?.targetInfos||[]).slice(0,16).map(info=>({
@@ -307,12 +320,7 @@ class Browser {
           windowState:label(win.bounds.windowState,['normal','minimized','maximized','fullscreen'])}};
       }catch(error){recordError('window',error);}
     }
-    try{
-      snapshot.compositor=snapshotCompositor(await this.call('SystemInfo.getInfo',{},null,1500));
-    }catch(error){recordError('compositor',error);}
-    try{
-      snapshot.processes=snapshotProcesses(await this.call('SystemInfo.getProcessInfo',{},null,1500));
-    }catch(error){recordError('processes',error);}
+    await this.captureSystemDiagnostics(snapshot);
     return snapshot;
   }
   async navigate(route,phase=route){this.phase=phase;await this.evaluate('window.fixture=undefined');const started=performance.now();const result=await this.call('Page.navigate',{url:origin+route});
@@ -481,9 +489,10 @@ async function runTLS() {
         await browser.recordFailure('tls',start);
       }else{
         browser.requestsAtFailure=browser.unfinishedRequests();
-        const snapshot={routes:{},pending:browser.requestsAtFailure};
+        const snapshot={routes:{},pending:browser.requestsAtFailure,probe_errors:[]};
         for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
         try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
+        await browser.captureSystemDiagnostics(snapshot);
         tlsReport.failure_snapshot=snapshot;
       }
     }
