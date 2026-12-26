@@ -103,6 +103,10 @@ func TestCheckProfileListenerConflicts(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.ScanAPI.Listen = "127.0.0.1:9501"
 	cfg.ReverseProxy.Listen = "127.0.0.1:9502"
+	cfg.Containment.PublishedServices = []config.ContainmentPublishedService{
+		{HostListen: "127.0.0.1:9501"},
+		{HostListen: "127.0.0.1:9502"},
+	}
 	cfg.Agents = map[string]config.AgentProfile{
 		"first": {Listeners: []string{"[::ffff:127.0.0.1]:9501"}},
 	}
@@ -110,6 +114,9 @@ func TestCheckProfileListenerConflicts(t *testing.T) {
 		"other": {":9501", "127.0.0.1:9502"},
 	}
 	got := strings.Join(checkConfigAdvisories(cfg), "\n")
+	if strings.Count(got, "conflicts with containment.published_services[].host_listen") != 1 {
+		t.Fatalf("wrong published service count: %s", got)
+	}
 	if strings.Count(got, "conflicts with scan_api.listen") != 1 || strings.Contains(got, "reverse_proxy.listen") {
 		t.Fatalf("wrong service list with reverse proxy disabled: %s", got)
 	}

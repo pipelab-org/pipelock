@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -298,6 +299,12 @@ func validatePiProfile(configPath, profile, proxyURL string) error {
 	}
 	if !slices.Contains(agent.Listeners, listener) {
 		return fmt.Errorf("the Pipelock profile %q has no listener matching %q", profile, listener)
+	}
+	// Inspection skips the normal load step that removes expired grants.
+	if len(cfg.Containment.PublishedServices) > 0 {
+		if _, err := cfg.LapseExpiredContainmentGrants(time.Now()); err != nil {
+			return fmt.Errorf("checking published service listeners: %w", err)
+		}
 	}
 	if conflict := cliutil.ProfileListenerConflict(cfg, profile, listener); conflict != "" {
 		return fmt.Errorf("listener %q for profile %q conflicts with %s. Keep the Pi address and move the conflicting listener or remove the duplicate entry", listener, profile, conflict)

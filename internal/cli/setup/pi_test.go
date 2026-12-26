@@ -483,11 +483,19 @@ func TestPiProfileValidation(t *testing.T) {
 }
 
 func TestPiListenerDeclarations(t *testing.T) {
+	const publication = "containment:\n  published_services:\n    - name: viewer\n" +
+		"      operator_user: operator\n      owner: team\n      reason: preview\n      "
+	const publishedTCP = publication + "agent_port: 5900\n      host_listen: '127.0.0.1:18889'\n      expires_at: "
+	const future = "'2099-01-01T00:00:00Z'"
 	const target = "127.0.0.1:18889"
 	for _, tc := range []struct {
 		name, listener, extra, conflict string
 	}{
 		{"shared", target, "fetch_proxy: {listen: '127.0.0.1:18889'}", "fetch_proxy.listen"},
+		{"published TCP", target, publishedTCP + future, "containment.published_services[].host_listen"},
+		{"expired publication", target, publishedTCP + "'2000-01-01T00:00:00Z'", ""},
+		{"invalid publication", target, publishedTCP + "invalid", "expires_at"},
+		{"namespace only", target, publication + "agent_port: 18889\n      expires_at: " + future, ""},
 		{"mapped", target, "fetch_proxy: {listen: '[::ffff:127.0.0.1]:18889'}", "fetch_proxy.listen"},
 		{"equivalent decimal port", target, "fetch_proxy: {listen: '127.0.0.1:018889'}", "fetch_proxy.listen"},
 		{"signed decimal port", target, "metrics_listen: '127.0.0.1:+18889'", "metrics_listen"},

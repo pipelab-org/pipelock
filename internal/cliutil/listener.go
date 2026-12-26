@@ -20,7 +20,7 @@ import (
 // inspect entitlement, apply command-line overrides or contact the service.
 func ProfileListenerConflict(cfg *config.Config, profile, listener string) string {
 	addr := parseListener(listener)
-	if fields := addr.serviceConflicts(cfg); len(fields) > 0 {
+	if fields := serviceConflicts(cfg, addr.overlaps); len(fields) > 0 {
 		return strings.Join(fields, ", ")
 	}
 	skipped := false
@@ -42,23 +42,23 @@ func ProfileListenerConflict(cfg *config.Config, profile, listener string) strin
 // declarations the license gate set aside. Keep names and addresses out
 // of the check report.
 func ProfileConflictSummary(cfg *config.Config) []string {
-	conflicts := make(map[string]bool)
+	var repeated bool
 	// Index exact and wildcard binds in one pass over the declarations.
 	seen := make(map[listenerAddress]bool)
 	ports := make(map[uint16]bool)
+	overlaps := func(addr listenerAddress) bool {
+		return seen[addr] || seen[listenerAddress{port: addr.port}] || (addr.host == "" && ports[addr.port])
+	}
 	collect := func(listeners []string) {
 		for _, raw := range listeners {
 			addr := parseListener(raw)
 			if addr.port == 0 {
 				continue
 			}
-			if seen[addr] || seen[listenerAddress{port: addr.port}] || (addr.host == "" && ports[addr.port]) {
-				conflicts["another profile listener"] = true
+			if overlaps(addr) {
+				repeated = true
 			}
 			seen[addr], ports[addr.port] = true, true
-			for _, service := range addr.serviceConflicts(cfg) {
-				conflicts[service] = true
-			}
 		}
 	}
 	for _, profile := range cfg.Agents {
@@ -67,7 +67,12 @@ func ProfileConflictSummary(cfg *config.Config) []string {
 	for _, listeners := range cfg.LicenseDisabledAgents {
 		collect(listeners)
 	}
-	return slices.Sorted(maps.Keys(conflicts))
+	conflicts := serviceConflicts(cfg, func(raw string) bool { return overlaps(parseListener(raw)) })
+	if repeated {
+		conflicts = append(conflicts, "another profile listener")
+	}
+	slices.Sort(conflicts)
+	return conflicts
 }
 
 type listenerAddress struct {
@@ -75,22 +80,30 @@ type listenerAddress struct {
 	port uint16
 }
 
-func (a listenerAddress) serviceConflicts(cfg *config.Config) []string {
+func serviceConflicts(cfg *config.Config, overlaps func(string) bool) []string {
 	var fields []string
-	if a.overlaps(cfg.FetchProxy.Listen) {
+	if overlaps(cfg.FetchProxy.Listen) {
 		fields = append(fields, "fetch_proxy.listen")
 	}
-	if a.overlaps(cfg.MetricsListen) {
+	if overlaps(cfg.MetricsListen) {
 		fields = append(fields, "metrics_listen")
 	}
-	if a.overlaps(cfg.KillSwitch.APIListen) {
+	if overlaps(cfg.KillSwitch.APIListen) {
 		fields = append(fields, "kill_switch.api_listen")
 	}
-	if a.overlaps(cfg.ScanAPI.Listen) {
+	if overlaps(cfg.ScanAPI.Listen) {
 		fields = append(fields, "scan_api.listen")
 	}
-	if cfg.ReverseProxy.Enabled && a.overlaps(cfg.ReverseProxy.Listen) {
+	if cfg.ReverseProxy.Enabled && overlaps(cfg.ReverseProxy.Listen) {
 		fields = append(fields, "reverse_proxy.listen")
+	}
+	// Only the optional TCP socket binds a host port. The service itself
+	// listens inside the namespace. The config loader drops expired grants.
+	for _, svc := range cfg.Containment.PublishedServices {
+		if overlaps(svc.HostListen) {
+			fields = append(fields, "containment.published_services[].host_listen")
+			break
+		}
 	}
 	return fields
 }
