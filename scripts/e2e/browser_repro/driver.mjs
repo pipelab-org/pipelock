@@ -87,7 +87,7 @@ function snapshotCompositor(info){
 function snapshotProcesses(procs){
   const list=Array.isArray(procs?.processInfo)?procs.processInfo:[];
   const by_type={};
-  for(const item of list.slice(0,64)){
+  for(const item of list){
     const raw=typeof item?.type==='string'?item.type.toLowerCase():'';
     const kind=processKinds.includes(raw)?raw:'other';
     by_type[kind]=(by_type[kind]||0)+1;
@@ -242,20 +242,13 @@ class Browser {
     }
   }
   async ensureCompositorFrame(timeout=5000){
-    const ms=Math.max(1,Math.floor(timeout));
+    let framed;
     try{
-      const framed=await this.evaluate(
-        `new Promise(resolve=>{const timer=setTimeout(()=>resolve(false),${ms});`+
-        `requestAnimationFrame(()=>{clearTimeout(timer);resolve(true);});})`,
-        ms+2000
-      );
-      if(framed!==true)throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
+      framed=await this.evaluate('new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))',timeout);
     }catch(error){
-      if(error.message===`compositor did not deliver an animation frame after ${timeout}ms`)throw error;
-      if(error.message?.endsWith(' timed out'))
-        throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
-      throw error;
+      if(error.message!=='CDP Runtime.evaluate timed out')throw error;
     }
+    if(framed!==true)throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
   }
   async init(){
     const target=await this.call('Target.createTarget',{url:'about:blank'},null);
@@ -441,10 +434,13 @@ async function runTLS() {
   // Before the page is delivered, the hashed CDN paths are ordinary high-entropy
   // paths: refused locally for path entropy, never reaching the origin.
   await runTLSProbes(plan.before,tlsReport);
+  const start=performance.now();
   const browser=new Browser(settings.profile);
+  let initialized=false,initFailure;
   try{
     try{
-    await browser.init();await browser.call('Network.clearBrowserCache');
+    await browser.init();initialized=true;
+    await browser.call('Network.clearBrowserCache');
     browser.phase='tls';
     await browser.navigate('/','tls');
     await until(async()=>await browser.evaluate('document.readyState')==='complete');
@@ -480,11 +476,16 @@ async function runTLS() {
       // Explain a stall or refusal from what the browser actually saw. The probe
       // matrix below still runs: its results say whether only the browser path failed.
       report.cases.push({name:'tls_cdn_page_rendered',status:'fail',failure:String(error.message||error).slice(0,512)});
-      browser.requestsAtFailure=browser.unfinishedRequests();
-      const snapshot={routes:{},pending:browser.requestsAtFailure};
-      for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
-      try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
-      tlsReport.failure_snapshot=snapshot;
+      if(!initialized){
+        initFailure=error;
+        await browser.recordFailure('tls',start);
+      }else{
+        browser.requestsAtFailure=browser.unfinishedRequests();
+        const snapshot={routes:{},pending:browser.requestsAtFailure};
+        for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
+        try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
+        tlsReport.failure_snapshot=snapshot;
+      }
     }
   }finally{await browser.close();}
   // With the page delivered, exactly the declared resources load; each altered or
@@ -497,6 +498,7 @@ async function runTLS() {
     await runTLSProbes(plan.allowed.map(label),tlsReport);
     await runTLSProbes(plan.negatives.map(label),tlsReport);
   }
+  if(initFailure)throw initFailure;
 }
 // Hold one page open while the runner, outside containment, views and controls
 // it. The agent starts a field, the operator adds a word this process is never

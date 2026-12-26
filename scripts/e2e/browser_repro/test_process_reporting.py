@@ -245,21 +245,24 @@ commands.on('data', chunk => {{
     }} else if (method === 'Runtime.evaluate' && params?.expression === 'document.visibilityState') {{
       send({{id, result: {{result: {{value: 'visible'}}}}}});
     }} else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('requestAnimationFrame')) {{
-      send({{id, result: {{result: {{value: false}}}}}});
+      const reply = value => send({{id, result: {{result: {{value}}}}}});
+      if (process.argv.includes('--late-frame')) setTimeout(() => reply(true), 6000);
+      else reply(false);
     }} else if (method === 'Page.navigate') {{
       fs.writeFileSync(navPath, 'navigated');
-      send({{id, result: {{loaderId: 'l1'}}}});
+      send({{id, error: {{message: 'unexpected navigation'}}}});
     }} else if (method === 'SystemInfo.getInfo') {{
       send({{id, result: {{gpu: {{
         featureStatus: {{gpu_compositing: 'disabled_software', opengl: 'disabled_off',
-                        rasterization: 'disabled_software', vulkan: 'disabled_off',
+                        rasterization: 'disabled_software', vulkan: 'sensitive-vendor-status',
                         extra: 'sensitive-gpu-flag'}},
         auxAttributes: {{softwareRendering: true, glRenderer: 'sensitive-renderer-string'}}
       }}}}}});
     }} else if (method === 'SystemInfo.getProcessInfo') {{
       send({{id, result: {{processInfo: [
         {{type: 'browser', id: 1}}, {{type: 'renderer', id: 2}}, {{type: 'GPU', id: 3}},
-        {{type: 'network.mojom.SensitiveService', id: 4}}
+        {{type: 'network.mojom.SensitiveService', id: 4}},
+        ...Array.from({{length: 65}}, () => ({{type: 'renderer'}}))
       ]}}}});
     }} else if (method === 'Target.getTargets') {{
       send({{id, result: {{targetInfos: [{{targetId: 't-stalled', type: 'page', attached: true, url: 'about:blank'}}]}}}});
@@ -274,32 +277,43 @@ commands.on('data', chunk => {{
   }}
 }});
 """)
-            settings = root / "settings.json"
-            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator", "headed": True,
-                                            "port": 0, "proxy": "http://127.0.0.1:1",
-                                            "chromium": str(chromium), "profile": str(root / "profile"),
-                                            "output": str(root)}))
+            configs = (
+                {"scenario": "operator"},
+                {"scenario": "operator", "browser_args": ["--late-frame"]},
+                {"scenario": "tls-resource", "probe_protocols": [],
+                 "hosts": {"page": "page.example", "cdn": "cdn.example", "third": "third.example"},
+                 "paths": {"script": "/script.js", "style": "/style.css", "image": "/image.png",
+                           "root": "/root.png", "third": "/third.png"}},
+            )
             driver = Path(__file__).with_name("driver.mjs")
-            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
-                                    text=True, timeout=15)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertFalse(navigated.exists())
-            report = json.loads((root / "browser.json").read_bytes())
-            self.assertEqual(report["failure"], "compositor did not deliver an animation frame after 5000ms")
-            self.assertEqual(report["assertions"], "fail")
-            snap = report["failure_snapshot"]
-            self.assertEqual(snap["compositor"], {
-                "gpu_compositing": "disabled_software",
-                "opengl": "disabled_off",
-                "rasterization": "disabled_software",
-                "vulkan": "disabled_off",
-                "software_rendering": True,
-            })
-            self.assertEqual(snap["processes"], {
-                "total": 4,
-                "by_type": {"browser": 1, "renderer": 1, "gpu": 1, "other": 1},
-            })
-            self.assertNotIn("sensitive", json.dumps(snap).lower())
+            for config in configs:
+                with self.subTest(config=config):
+                    settings = root / "settings.json"
+                    settings.write_text(json.dumps({"mode": "proxy-only", "headed": True,
+                                                    "port": 0, "proxy": "http://127.0.0.1:1",
+                                                    "chromium": str(chromium), "profile": str(root / "profile"),
+                                                    "output": str(root), **config}))
+                    navigated.unlink(missing_ok=True)
+                    result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                            text=True, timeout=15)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads((root / "browser.json").read_bytes())
+                    self.assertEqual(report["failure"], "compositor did not deliver an animation frame after 5000ms")
+                    self.assertFalse(navigated.exists())
+                    self.assertEqual(report["assertions"], "fail")
+                    snap = report["failure_snapshot"]
+                    self.assertEqual(snap["compositor"], {
+                        "gpu_compositing": "disabled_software",
+                        "opengl": "disabled_off",
+                        "rasterization": "disabled_software",
+                        "vulkan": "unknown",
+                        "software_rendering": True,
+                    })
+                    self.assertEqual(snap["processes"], {
+                        "total": 69,
+                        "by_type": {"browser": 1, "renderer": 66, "gpu": 1, "other": 1},
+                    })
+                    self.assertNotIn("sensitive", json.dumps(snap).lower())
 
     def test_headless_launch_keeps_headless_flags_without_headed_overrides(self):
         node = shutil.which("node")
@@ -697,7 +711,7 @@ commands.on('data', chunk => {
     } else if (method === 'SystemInfo.getInfo') {
       send({id, error: {message: 'gpu info failed ?tag=sensitive'}});
     } else if (method === 'SystemInfo.getProcessInfo') {
-      send({id, error: {message: 'process info failed ?tag=sensitive'}});
+      // No reply: exercise the host-side diagnostic deadline.
     } else if (method === 'Browser.close') {
       send({id, result: {}});
       process.exit(0);
@@ -720,7 +734,9 @@ commands.on('data', chunk => {
             self.assertEqual(record["failure"], "primary navigation error")
             self.assertEqual(record["failure_snapshot"]["phase"], "operator")
             snap = record["failure_snapshot"]
-            self.assertEqual(len(snap["probe_errors"]), 5)
+            self.assertEqual(snap["probe_errors"], [
+                "dom failed", "targets failed", "window failed", "compositor failed", "processes timed out",
+            ])
             with self.subTest("probe message"):
                 self.assertNotIn("sensitive", json.dumps(snap))
             with self.subTest("operator timing"):
