@@ -1304,7 +1304,6 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		_, _ = clientReader.Read(buffered)
 		sentEarly, _ = upstreamConn.Write(buffered)
 	}
-	killed := errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch)
 	clientRelayConn := wrapBufferedReaders(clientConn, clientReader, sniBaseReader)
 
 	p.metrics.IncrActiveTunnels()
@@ -1313,20 +1312,22 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// Bidirectional relay with idle timeout
 	idleTimeout := time.Duration(cfg.ForwardProxy.IdleTimeoutSeconds) * time.Second
 	stopKillWatch() // the relay below checks the same switch
+	killed := errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch)
 	totalBytes := int64(sentEarly)
 	var relayErr error
 	if !killed {
 		var relayed int64
 		relayed, relayErr = bidirectionalCopyWithError(clientRelayConn, upstreamConn, idleTimeout, time.Time{}, p.ks)
 		totalBytes += relayed
-		killed = errors.Is(relayErr, errConnectKillSwitch)
 	}
 	// Both copy directions have finished; nothing sent means nothing released.
 	evidence.close()
 	outcomeStatus = strconv.Itoa(http.StatusOK)
 	outcomeBytes = totalBytes
 	outcomeReason = "complete"
-	if killed {
+	// A watcher already closing the sockets can outlive stopKillWatch and
+	// leave the relay with only a socket error even if the switch has cleared.
+	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) || errors.Is(relayErr, errConnectKillSwitch) {
 		outcomeReason = killSwitchActiveReason
 	} else if relayErr != nil {
 		outcomeReason = recordStreamError(r.Context(), p.logger, targetCtx, relayErr)

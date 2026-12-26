@@ -919,10 +919,10 @@ func (w *killOnTunnelOpenWriter) Write(p []byte) (int, error) {
 }
 
 func TestConnectAddressKillAfterSnapshotRecordsKillOutcome(t *testing.T) {
-	for _, tt := range []struct{ required, failWriter bool }{
-		{required: false}, {required: true}, {failWriter: true},
+	for _, tt := range []struct{ required, failWriter, clearAfterClose bool }{
+		{required: false}, {required: true}, {failWriter: true}, {required: true, clearAfterClose: true},
 	} {
-		t.Run(fmt.Sprintf("required=%v, fail_writer=%v", tt.required, tt.failWriter), func(t *testing.T) {
+		t.Run(fmt.Sprintf("required=%v, fail_writer=%v, clear_after_close=%v", tt.required, tt.failWriter, tt.clearAfterClose), func(t *testing.T) {
 			echo := listenEcho(t)
 			defer func() { _ = echo.Close() }()
 			parent, closeParent := setupForwardProxy(t, addressHosts)
@@ -944,12 +944,24 @@ func TestConnectAddressKillAfterSnapshotRecordsKillOutcome(t *testing.T) {
 			})
 			stop := sync.OnceFunc(cleanup)
 			defer stop()
+			resume := make(chan struct{})
+			resumeRelay := sync.OnceFunc(func() { close(resume) })
+			defer resumeRelay()
+			if tt.clearAfterClose {
+				// Keep the handler before relay startup until the pre-relay watcher
+				// has closed the tunnel and the operator has cleared the switch.
+				writer.onOpen = func() { <-resume }
+			}
 			writer.ks = killswitch.New(p.cfgPtr.Load())
 			p.ks = writer.ks
 			p.receiptEmitterPtr.Store(rph.emitter)
 			if got := connectHello(t, addr, echo.Addr().String(), addressHostA); got != tunnelClosed {
 				t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
 			}
+			if tt.clearAfterClose {
+				writer.ks.SetAPI(false)
+			}
+			resumeRelay()
 			select {
 			case <-writer.activated:
 			case <-time.After(testwait.Deadline(5 * time.Second)):
