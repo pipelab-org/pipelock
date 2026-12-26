@@ -312,7 +312,7 @@ Uses the same config resolution as runtime for accurate reporting.`,
 			_, _ = fmt.Fprintf(out, "Core:     %d DLP + %d response (compiled, immutable)\n",
 				status.Core.DLP, status.Core.Response)
 			if !status.BuiltInWordingActive {
-				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. "+builtInResponseRulesRemedy(cfg))
+				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. "+builtInResponseRulesRemedy)
 			}
 			if d := status.StandardDLP; d != nil {
 				_, _ = fmt.Fprintf(out, "Std DLP:  %d patterns (%s", d.Count, d.Source)
@@ -1964,22 +1964,7 @@ func rulesRemoveCmd() *cobra.Command {
 	return cmd
 }
 
-// builtInResponseRulesRemedy says what turns the built-in response rules on in
-// this config. The core rules need only the opt-in. The standard ones also need
-// response scanning, and with include_defaults: false only those the config
-// lists itself come on.
-func builtInResponseRulesRemedy(cfg *config.Config) string {
-	const optIn = "prompt_injection_detection.enabled: true turns "
-	d := cfg.ResponseScanning.IncludeDefaults
-	listedOnly := d != nil && !*d
-	switch {
-	case cfg.ResponseScanning.Enabled && !listedOnly:
-		return optIn + "them on."
-	case cfg.ResponseScanning.Enabled:
-		return optIn + "on the core ones and any standard ones listed under response_scanning.patterns. The other standard ones also need response_scanning.include_defaults: true."
-	case !listedOnly:
-		return optIn + "only the core ones on. The standard ones also need response_scanning.enabled: true."
-	default:
-		return optIn + "only the core ones on. Standard ones listed under response_scanning.patterns also need response_scanning.enabled: true, and the others need response_scanning.include_defaults: true as well."
-	}
-}
+// builtInResponseRulesRemedy names every setting that decides which built-in
+// response rules run, without predicting the result for this config.
+const builtInResponseRulesRemedy = "To ask for them, set prompt_injection_detection.enabled: true. " +
+	"Which ones then run also depends on response_scanning.enabled, response_scanning.include_defaults and the installed bundles."
