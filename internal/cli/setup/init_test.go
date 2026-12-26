@@ -197,10 +197,12 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 		if err := os.MkdirAll(roParent, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(roParent, 0o500); err != nil {
+		readOnlyDir := os.FileMode(0o500) // non-writable parent so MkdirAll fails after ErrNotExist read
+		restoreDir := os.FileMode(0o750)
+		if err := os.Chmod(roParent, readOnlyDir); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(roParent, 0o750) })
+		t.Cleanup(func() { _ = os.Chmod(roParent, restoreDir) })
 
 		// Reading returns ErrNotExist inside the readable-but-non-writable parent,
 		// so provisioning reaches the key-directory MkdirAll branch.
