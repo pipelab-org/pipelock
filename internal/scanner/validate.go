@@ -359,7 +359,7 @@ func validateCanonicalXprvPrefix(firstByte byte, body107 string) bool {
 	if len(body107) != xprvLen-4 {
 		return false
 	}
-	// 58^111 < 2^650 < 2^672, so 21 32-bit limbs (84 bytes) hold any 111-digit Base58 value.
+	// 58^111 < 2^651 < 2^672, so 21 32-bit limbs (84 bytes) hold any 111-digit Base58 value.
 	const low32Mask uint64 = 0xffffffff
 	var limbs [21]uint32
 	prefix := [4]byte{firstByte, 'p', 'r', 'v'}
