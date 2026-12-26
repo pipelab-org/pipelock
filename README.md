@@ -308,12 +308,12 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 
 | Threat | Coverage |
 |--------|----------|
-| ASI01 Agent Goal Hijack | **Strong:** bidirectional MCP + response scanning |
+| ASI01 Agent Goal Hijack | **Partial:** tool policy and session taint limit what a tricked agent can do. Phrase rules are optional and don't detect prompt injection in general |
 | ASI02 Tool Misuse | **Partial:** proxy as controlled tool, MCP scanning |
 | ASI03 Identity & Privilege Abuse | **Strong:** capability separation + SSRF protection; configured MCP upstreams allow local/private servers but still block cloud metadata endpoints |
 | ASI04 Supply Chain Vulnerabilities | **Partial:** integrity monitoring + MCP scanning |
 | ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
-| ASI06 Memory & Context Poisoning | **Moderate:** injection detection + session taint propagation |
+| ASI06 Memory & Context Poisoning | **Partial:** session taint from where content came from. Phrase rules are optional and don't detect prompt injection in general |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
 | ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
 | ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |

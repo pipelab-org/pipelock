@@ -8,12 +8,12 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 
 | Threat | Coverage | Status |
 |--------|----------|--------|
-| ASI01 Agent Goal Hijack | Strong | Shipped |
+| ASI01 Agent Goal Hijack | Partial | Shipped |
 | ASI02 Tool Misuse | Partial | Shipped |
 | ASI03 Identity & Privilege Abuse | Strong | Shipped |
 | ASI04 Supply Chain Vulnerabilities | Partial | Shipped |
 | ASI05 Unexpected Code Execution | Moderate | Shipped |
-| ASI06 Memory & Context Poisoning | Moderate | Shipped |
+| ASI06 Memory & Context Poisoning | Partial | Shipped |
 | ASI07 Insecure Inter-Agent Communication | Partial | Shipped |
 | ASI08 Cascading Failures | Moderate | Shipped |
 | ASI09 Human-Agent Trust Exploitation | Partial | Shipped |
@@ -46,7 +46,7 @@ response_scanning:
 
 Use `pipelock generate config --preset balanced` for the complete default pattern set.
 
-**Gap:** Regex-based detection can miss novel injection patterns. Future: classifier-based detection (see roadmap).
+**Gap:** Phrase rules match known wording. They don't detect prompt injection in general, and reworded text gets past them. Tool policy, destination blocking and session taint limit what a tricked agent can do.
 
 ---
 
@@ -189,6 +189,6 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 
 ## Summary
 
-Pipelock provides strong coverage for 3/10 OWASP Agentic threats (ASI01, ASI03, ASI10), moderate coverage for 3/10 (ASI05, ASI06, ASI08), and partial coverage for 4/10 (ASI02, ASI04, ASI07, ASI09). The primary gaps are semantic content analysis (ASI06), direct off-proxy inter-agent traffic, and cross-session identity correlation (ASI07).
+Pipelock provides strong coverage for 2/10 OWASP Agentic threats (ASI03, ASI10), moderate coverage for 2/10 (ASI05, ASI08), and partial coverage for 6/10 (ASI01, ASI02, ASI04, ASI06, ASI07, ASI09). The primary gaps are prompt injection, which phrase rules don't detect in general (ASI01, ASI06), direct off-proxy inter-agent traffic, and cross-session identity correlation (ASI07).
 
 No single tool covers all 10 threats. Pipelock covers **network egress + content inspection + process containment + workspace integrity**. For complementary shell-level policy, see [agentsh](https://github.com/canyonroad/agentsh). See [comparison.md](comparison.md) for a full feature matrix.
