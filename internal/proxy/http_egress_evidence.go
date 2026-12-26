@@ -651,37 +651,54 @@ func withoutAgentHint(u *url.URL) string {
 	return sent.String()
 }
 
-// sentURLExemptions reports the exemptions of rawURL for sentURL, the form that
-// is sent. An exemption is dropped only if the same scan finds it in the full
-// URL and not in the sent one. If either scan is unfinished, the original result
-// stands and complete is false. A blocked URL isn't sent, so it isn't scanned
-// again.
-func sentURLExemptions(ctx context.Context, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) (sent scanner.Result, complete bool) {
+// sentURLFindings limits the matches that policy let through in rawURL to those
+// in sentURL, the form that is sent. It is for evidence records only. A match is
+// dropped only if the same scan finds it in the full URL and not in the sent
+// one. If either scan is unfinished, the original result stands and complete is
+// false. A blocked URL isn't sent, so it isn't scanned again.
+func sentURLFindings(ctx context.Context, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) (sent scanner.Result, complete bool) {
 	if blocked || sentURL == rawURL {
 		return result, true
 	}
-	full, fullOK := sc.URLDLPExemptions(ctx, rawURL)
-	found, foundOK := sc.URLDLPExemptions(ctx, sentURL)
+	full, fullOK := sc.URLDLPEvidence(ctx, rawURL)
+	found, foundOK := sc.URLDLPEvidence(ctx, sentURL)
 	if !fullOK || !foundOK {
-		return result, len(result.Exemptions) == 0
+		return result, len(result.Exemptions)+len(result.CredentialAudienceAllows)+len(result.WarnMatches) == 0
 	}
-	kept := slices.DeleteFunc(slices.Clone(result.Exemptions), func(x scanner.DLPExemption) bool { return slices.Contains(full, x) })
-	for _, x := range found {
-		if !slices.Contains(kept, x) {
+	sent = result
+	sent.Exemptions = onlySent(result.Exemptions, full.Exemptions, found.Exemptions, func(a, b scanner.DLPExemption) bool { return a == b })
+	sent.CredentialAudienceAllows = onlySent(result.CredentialAudienceAllows, full.CredentialAudienceAllows, found.CredentialAudienceAllows, func(a, b scanner.CredentialAudienceAllow) bool { return a == b })
+	sent.WarnMatches = onlySent(result.WarnMatches, full.WarnMatches, found.WarnMatches, func(a, b scanner.WarnMatch) bool { return a.PatternName == b.PatternName })
+	if hasActionsResultsGrant(result.CredentialAudienceAllows) && !hasActionsResultsGrant(sent.CredentialAudienceAllows) {
+		// The structural exemption rests on this grant. Without it, the record
+		// would name the wrong one.
+		return result, false
+	}
+	return sent, true
+}
+
+// onlySent drops the original matches the full scan reproduces and adds those
+// the sent scan finds.
+func onlySent[T any](original, full, sent []T, same func(a, b T) bool) []T {
+	has := func(list []T, x T) bool {
+		return slices.ContainsFunc(list, func(y T) bool { return same(x, y) })
+	}
+	kept := slices.DeleteFunc(slices.Clone(original), func(x T) bool { return has(full, x) })
+	for _, x := range sent {
+		if !has(kept, x) {
 			kept = append(kept, x)
 		}
 	}
-	result.Exemptions = kept
-	return result, true
+	return kept
 }
 
 // sentURLResult records a URL scan for the URL that is sent. If that can't be
-// worked out, the exemptions are still recorded and the run is marked incomplete.
+// worked out, the matches are still recorded and the run is marked incomplete.
 func (t *httpEgressTracker) sentURLResult(site httpEgressSite, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) {
 	if t == nil {
 		return
 	}
-	sent, complete := sentURLExemptions(t.ctx, sc, rawURL, sentURL, result, blocked)
+	sent, complete := sentURLFindings(t.ctx, sc, rawURL, sentURL, result, blocked)
 	if !complete {
 		t.incomplete()
 	}

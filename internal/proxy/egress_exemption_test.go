@@ -517,7 +517,7 @@ func TestInterceptAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
 	}
 }
 
-func TestSentURLExemptionsWithoutARescan(t *testing.T) {
+func TestSentURLFindingsWithoutARescan(t *testing.T) {
 	cfg := testScannerConfig()
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -538,9 +538,51 @@ func TestSentURLExemptionsWithoutARescan(t *testing.T) {
 		{"unfinished_scan_without_exemptions", cancelled, sc, scanner.Result{}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, complete := sentURLExemptions(tc.ctx, tc.sc, raw, "http://"+httpTestHost+"/", tc.result, tc.blocked)
+			got, complete := sentURLFindings(tc.ctx, tc.sc, raw, "http://"+httpTestHost+"/", tc.result, tc.blocked)
 			if len(got.Exemptions) != len(tc.result.Exemptions) || complete != tc.complete {
 				t.Fatalf("exemptions = %+v, complete = %t, want %t", got.Exemptions, complete, tc.complete)
+			}
+		})
+	}
+}
+
+// Token authorizations and warnings follow the sent URL too. The scanner's own
+// result is left alone, because audit and ordinary receipts report from it.
+func TestSentURLFindingsCoverAudienceAllowsAndWarnings(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: httpMarker, Severity: config.SeverityMedium, Action: config.ActionWarn})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	enc, now := base64.RawURLEncoding, time.Now().Unix()
+	token := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
+		enc.EncodeToString(fmt.Appendf(nil, `{"aud":"release-assets.githubusercontent.com","iss":"github.com","path":"releaseassetproduction.blob.core.windows.net","nbf":%d,"exp":%d}`, now-60, now+300)) + "." +
+		enc.EncodeToString([]byte(strings.Repeat("s", 32)))
+	for _, tc := range []struct {
+		name, query   string
+		allows, warns int
+		wantA, wantW  int
+	}{
+		{"token_in_hint", "agent=" + token, 1, 0, 0, 0},
+		{"token_also_sent", "agent=" + token + "&jwt=" + token, 1, 0, 1, 0},
+		{"warning_in_hint", "agent=" + httpMarker, 0, 1, 0, 0},
+		{"warning_also_sent", "agent=" + httpMarker + "&q=" + httpMarker, 0, 1, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse("https://release-assets.githubusercontent.com/asset?" + tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := sc.Scan(t.Context(), u.String())
+			if !result.Allowed || len(result.CredentialAudienceAllows) != tc.allows || len(result.WarnMatches) != tc.warns {
+				t.Fatalf("scan = %+v", result)
+			}
+			got, complete := sentURLFindings(t.Context(), sc, u.String(), withoutAgentHint(u), result, false)
+			if !complete || len(got.CredentialAudienceAllows) != tc.wantA || len(got.WarnMatches) != tc.wantW {
+				t.Fatalf("complete = %t, allows = %+v, warnings = %+v", complete, got.CredentialAudienceAllows, got.WarnMatches)
+			}
+			if len(result.CredentialAudienceAllows) != tc.allows || len(result.WarnMatches) != tc.warns {
+				t.Fatalf("the scanner's result changed: %+v", result)
 			}
 		})
 	}

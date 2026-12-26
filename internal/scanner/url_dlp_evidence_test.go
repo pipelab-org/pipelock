@@ -11,7 +11,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
-func TestURLDLPExemptions(t *testing.T) {
+func TestURLDLPEvidence(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.Patterns = append(
@@ -40,9 +40,9 @@ func TestURLDLPExemptions(t *testing.T) {
 		{"unparseable", t.Context(), "https://api.vendor.example/%zz", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := s.URLDLPExemptions(tc.ctx, tc.url)
-			if len(got) != tc.want || ok != tc.ok {
-				t.Fatalf("exemptions = %+v, ok = %t, want %d and %t", got, ok, tc.want, tc.ok)
+			got, ok := s.URLDLPEvidence(tc.ctx, tc.url)
+			if len(got.Exemptions) != tc.want || ok != tc.ok {
+				t.Fatalf("exemptions = %+v, ok = %t, want %d and %t", got.Exemptions, ok, tc.want, tc.ok)
 			}
 		})
 	}

@@ -492,7 +492,7 @@ func (t *wsEgressTracker) sentURLResult(sc *scanner.Scanner, rawURL string, resu
 	if t == nil {
 		return
 	}
-	sent, complete := sentURLExemptions(t.ctx, sc, rawURL, withoutFragment(rawURL), result, false)
+	sent, complete := sentURLFindings(t.ctx, sc, rawURL, withoutFragment(rawURL), result, false)
 	if !complete {
 		t.recordIncompleteInspection()
 	}

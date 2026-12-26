@@ -5171,34 +5171,35 @@ func deduplicateWarnMatches(matches []WarnMatch) []WarnMatch {
 	return out
 }
 
-// URLDLPExemptions reports the configured DLP matches in rawURL that an
-// exemption allows, using the same content views as Scan. It is for evidence
-// only: it makes no DNS lookup, uses no rate limit or data budget, and emits no
-// warnings. ok is false if the URL is too long, the inspection didn't finish or
+// URLDLPEvidence reports the DLP matches in rawURL that policy lets through:
+// exemptions, credential audience allows and warnings. It uses the same content
+// views as Scan. It is for evidence only: it makes no DNS lookup, uses no rate
+// limit or data budget, and emits no warnings. ok is false if the URL is too long, the inspection didn't finish or
 // the content would be blocked, because the list can then be missing entries.
-func (s *Scanner) URLDLPExemptions(ctx context.Context, rawURL string) (exemptions []DLPExemption, ok bool) {
+func (s *Scanner) URLDLPEvidence(ctx context.Context, rawURL string) (result Result, ok bool) {
 	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
-		return nil, false
+		return Result{}, false
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, false
+		return Result{}, false
 	}
 	if sigV4 := detectValidSigV4(parsed); sigV4.Valid {
 		parsed = scrubSigV4Credential(parsed, sigV4.KeyID)
 	}
 	decodes := decodingMemo{urlAccounting: true, scanCtx: ctx}
 	if !s.checkCoreDLPWithDecodes(parsed, &decodes).Allowed {
-		return nil, false
+		return Result{}, false
 	}
 	if s.hasDLPKeywords() {
 		decodes.keywordRawURL = rawURL
 	}
-	result, _ := s.checkDLPWithDecodes(parsed, &decodes)
+	result, warns := s.checkDLPWithDecodes(parsed, &decodes)
 	if !result.Allowed || decodes.inspectionIncomplete() || ctx.Err() != nil {
-		return nil, false
+		return Result{}, false
 	}
-	return result.Exemptions, true
+	result.WarnMatches = deduplicateWarnMatches(warns)
+	return result, true
 }
 
 func deduplicateDLPExemptions(exemptions []DLPExemption) []DLPExemption {
