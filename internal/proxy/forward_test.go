@@ -1303,7 +1303,7 @@ func listenHold(t *testing.T) net.Listener {
 // doGet issues a GET request via the given client with a proper context.
 func doGet(t *testing.T, client *http.Client, targetURL string) *http.Response {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -1318,7 +1318,7 @@ func doGet(t *testing.T, client *http.Client, targetURL string) *http.Response {
 
 func doPost(t *testing.T, client *http.Client, targetURL string, body string) *http.Response {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(body))
 	if err != nil {
@@ -6391,6 +6391,7 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 			return url.Parse("http://" + proxyAddr)
 		},
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
 	for i := range 25 {
@@ -6406,6 +6407,7 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("warning %d: expected 200, got %d", i, resp.StatusCode)
@@ -6419,7 +6421,8 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("clean request after warnings: expected 200, got %d", resp.StatusCode)
 	}
