@@ -148,6 +148,63 @@ func TestListenerActivityConnectAndWebSocket(t *testing.T) {
 	}
 }
 
+// A name reached by its address still counts an upstream outage as unknown, as
+// a tunnel requested by name does. The block receipt for the unserved name
+// remains.
+func TestListenerActivityConnectNamedOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, sni, tunnel string
+		want                    DecisionCounts
+		receipts                int
+	}{
+		{"outage by name", addressHostA, addressHostA, "HTTP 502", DecisionCounts{Unknown: 1}, 0},
+		{"outage by address", addressLoopback, addressHostA, tunnelClosed, DecisionCounts{Unknown: 1}, 1},
+		{"wrong address", addressLoopback, "elsewhere.example", tunnelClosed, DecisionCounts{Blocked: 1}, 1},
+		{"malformed name", addressLoopback, "api.vendor.example:443", tunnelClosed, DecisionCounts{Blocked: 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a ListenerActivity
+			a.Start()
+			var p *Proxy
+			addr, _, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+				addressHosts(cfg)
+				cfg.TLSInterception.PassthroughDomains = []string{addressHostA}
+			}, nil, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					next.ServeHTTP(w, r.WithContext(a.WithContext(r.Context())))
+				})
+			}, func(created *Proxy) { p = created })
+			stop := sync.OnceFunc(cleanup)
+			defer stop()
+			receipts := newReceiptProxyHelper(t)
+			p.receiptEmitterPtr.Store(receipts.emitter)
+			// Interception puts off the dial, so only the name's pass meets the outage.
+			_, port, err := net.SplitHostPort(testport.Addr(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := connectHello(t, addr, net.JoinHostPort(tc.host, port), tc.sni); got != tc.tunnel {
+				t.Fatalf("tunnel = %s, want %s", got, tc.tunnel)
+			}
+			testwait.For(t, 3*time.Second, func() bool { return a.Snapshot().Tunnels.Pending == 0 }, "CONNECT decision")
+			got := a.Snapshot()
+			if got.Tunnels != tc.want || (got.LastDecision != nil) != (tc.want.Blocked == 1) {
+				t.Errorf("counts = %+v last = %+v, want %+v", got.Tunnels, got.LastDecision, tc.want)
+			}
+			stop()
+			blocks := 0
+			for _, r := range receipts.findReceipts(t) {
+				if r.ActionRecord.Verdict == config.ActionBlock {
+					blocks++
+				}
+			}
+			if blocks != tc.receipts {
+				t.Errorf("block receipts = %d, want %d", blocks, tc.receipts)
+			}
+		})
+	}
+}
+
 func TestListenerActivityInterceptedRequests(t *testing.T) {
 	_, h, _, target, ic := newTaintInterceptFixture(t, nil)
 	var a ListenerActivity

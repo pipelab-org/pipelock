@@ -210,6 +210,11 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	defer func() {
 		if opts, owed := named.refusalReceipt(agent); owed {
+			// This receipt also covers an outage or a cancellation, where no
+			// check refused the name. Those stay unknown to the listener.
+			if named.refusalLayer == "" && header.Get(blockreason.HeaderReason) == "" {
+				activity.finish("")
+			}
 			emitConnectReceipt(opts)
 		}
 	}()
