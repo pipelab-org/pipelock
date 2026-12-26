@@ -80,6 +80,7 @@ func agentThreatDetectionAttrs(event Event, binaryVersion string) []*commonpb.Ke
 		event.Fields[fieldScanner] == "context" && event.Fields["block_class"] == "infrastructure_error" {
 		return nil
 	}
+	// MCP operational refusals are not observed agent threats either.
 	// The protocol field comes from the typed MCP audit context, including CEE.
 	protocol, _ := event.Fields["protocol"].(string)
 	if protocol == "mcp" {
