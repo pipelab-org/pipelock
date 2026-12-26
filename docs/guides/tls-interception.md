@@ -131,6 +131,18 @@ certutil -addstore -f "ROOT" %USERPROFILE%\.pipelock\ca.pem
 
 Some tools ignore the system trust store. Set the CA path explicitly:
 
+**Chrome and Chromium on Linux**, including browsers started by Playwright or Puppeteer. Run these commands as the browser user.
+```bash
+nssdb="$HOME/.pki/nssdb"
+if [ ! -f "$nssdb/cert9.db" ] && [ -f "$HOME/.local/share/pki/nssdb/cert9.db" ]; then
+  nssdb="$HOME/.local/share/pki/nssdb"
+fi
+mkdir -p "$nssdb"
+certutil -d "sql:$nssdb" -A -t C,, -n "Pipelock CA" -i ~/.pipelock/ca.pem
+```
+
+Restart the browser after importing the CA. Chromium 146 and newer default to `~/.local/share/pki/nssdb` and prefer an existing `~/.pki/nssdb` database. The commands use the existing database when there is one. `certutil` is in `libnss3-tools` on Debian and Ubuntu, `nss-tools` on Red Hat-family distributions, `mozilla-nss-tools` on openSUSE, and `nss` on Arch. `pipelock contain install` imports the CA for the contained agent. See the [Chromium certificate management guide](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/cert_management.md).
+
 **Node.js / npm:**
 ```bash
 export NODE_EXTRA_CA_CERTS=~/.pipelock/ca.pem

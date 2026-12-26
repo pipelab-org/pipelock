@@ -354,7 +354,7 @@ func TestStepEnableSystemUnit_SkipsWhenActive(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	seedProspectiveServiceBinary(t, env)
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
 	s := stepEnableSystemUnit()
 	applied, err := s.apply(context.Background(), env)
@@ -373,6 +373,7 @@ func TestStepEnableSystemUnit_RestartsActiveServiceAfterRuntimeChange(t *testing
 	}{
 		{name: "binary", apply: func(env *installEnv) { env.serviceBinaryChanged = true }},
 		{name: "config", apply: func(env *installEnv) { env.serviceConfigChanged = true }},
+		{name: "file the config names", apply: func(env *installEnv) { env.serviceFilesChanged = true }},
 		{name: "unit", apply: func(env *installEnv) { env.serviceUnitChanged = true }},
 	} {
 		t.Run(changed.name, func(t *testing.T) {
@@ -380,7 +381,7 @@ func TestStepEnableSystemUnit_RestartsActiveServiceAfterRuntimeChange(t *testing
 			seedProspectiveServiceBinary(t, env)
 			changed.apply(env)
 			runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-			runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
 			runner.on(argvFor(testSystemctl, "restart", "pipelock"), "", 0, nil)
 
@@ -400,7 +401,7 @@ func TestStepEnableSystemUnit_ActiveDisabledChangeEnablesAndRestarts(t *testing.
 	seedProspectiveServiceBinary(t, env)
 	env.serviceBinaryChanged = true
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "disabled\n", 1, nil)
 
 	applied, err := stepEnableSystemUnit().apply(context.Background(), env)
@@ -420,7 +421,7 @@ func TestStepEnableSystemUnit_ActiveDisabledReportsEnableFailure(t *testing.T) {
 	seedProspectiveServiceBinary(t, env)
 	env.serviceBinaryChanged = true
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "disabled\n", 1, nil)
 	runner.on(argvFor(testSystemctl, "enable", "pipelock"), "failed", 1, errors.New("enable failed"))
 
@@ -759,7 +760,7 @@ func TestStepEnableSystemUnit_EnablesWhenActiveButDisabled(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	seedProspectiveServiceBinary(t, env)
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "disabled\n", 1, nil)
 	s := stepEnableSystemUnit()
 	applied, err := s.apply(context.Background(), env)
@@ -819,7 +820,7 @@ func TestStepEnableSystemUnit_UndoRestoresPreviouslyEnabledInactive(t *testing.T
 	env, runner, _ := newFakeEnv(t)
 	seedProspectiveServiceBinary(t, env)
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "inactive\n", 3, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "inactive\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
 	s := stepEnableSystemUnit()
 	applied, err := s.apply(context.Background(), env)
@@ -853,7 +854,7 @@ func TestStepEnableSystemUnit_UndoRestoresPreviouslyActiveDisabled(t *testing.T)
 	env, runner, _ := newFakeEnv(t)
 	seedProspectiveServiceBinary(t, env)
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
-	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "disabled\n", 1, nil)
 	s := stepEnableSystemUnit()
 	applied, err := s.apply(context.Background(), env)
@@ -1557,6 +1558,8 @@ func TestActionRemoveSystemUnit_RemovesAndReloads(t *testing.T) {
 
 func TestActionDisablePipelockService_SkipsWhenAbsent(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	path := pendingServiceInstallPath(env)
+	mustWriteFile(t, path, pendingServiceInstallRecord)
 	runner.on(argvFor(testSystemctl, "disable", "--now", "pipelock"), "Unit pipelock.service not found.\n", 1, nil)
 	a := actionDisablePipelockService()
 	if err := a.undo(context.Background(), env); err != nil {
@@ -1564,6 +1567,52 @@ func TestActionDisablePipelockService_SkipsWhenAbsent(t *testing.T) {
 	}
 	if !runnerSawSystemctl(runner, "disable", "--now", "pipelock") {
 		t.Fatalf("cleanup did not handle the absent service: %v", runner.calls)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback left the pending install record: %v", err)
+	}
+}
+
+func TestRollbackKeepsSystemUnitWhenDisableFails(t *testing.T) {
+	env, runner, out := newFakeEnv(t)
+	mustWriteFile(t, env.systemUnitPath, "[Service]\nExecStart=/usr/local/bin/pipelock run\n")
+	mustWriteFile(t, env.systemUnitPath+".bak", "[Service]\nExecStart=/usr/local/bin/pipelock old\n")
+	pendingPath := pendingServiceInstallPath(env)
+	mustWriteFile(t, pendingPath, pendingServiceInstallRecord)
+
+	disableKey := argvFor(testSystemctl, "disable", "--now", "pipelock")
+	runner.on(disableKey, "Failed to stop pipelock.service: Access denied.\n", 1, nil)
+
+	steps := []step{actionRemoveSystemUnit(), actionDisablePipelockService()}
+	if err := runUndo(t.Context(), env, out, steps); err == nil {
+		t.Fatal("expected rollback error when disabling pipelock.service fails")
+	}
+	if !env.preserveSystemUnit {
+		t.Fatal("expected preserveSystemUnit to be set after disable failure")
+	}
+	for _, kept := range []string{env.systemUnitPath, env.systemUnitPath + ".bak", pendingPath} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("failed disable removed %s: %v", kept, err)
+		}
+	}
+	if runnerSawSystemctl(runner, "daemon-reload") {
+		t.Fatalf("daemon-reload ran even though unit removal was skipped: %v", runner.calls)
+	}
+
+	// Once systemctl succeeds, a retry removes the unit, backup, and pending record.
+	env.preserveSystemUnit = false
+	runner.calls = nil
+	runner.on(disableKey, "", 0, nil)
+	if err := runUndo(t.Context(), env, out, steps); err != nil {
+		t.Fatalf("retry undo failed: %v", err)
+	}
+	for _, removed := range []string{env.systemUnitPath, env.systemUnitPath + ".bak", pendingPath} {
+		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left %s behind: %v", removed, err)
+		}
+	}
+	if !runnerSawSystemctl(runner, "daemon-reload") {
+		t.Fatalf("retry did not run daemon-reload: %v", runner.calls)
 	}
 }
 
