@@ -140,11 +140,17 @@ func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 			if tt.name == "built-in" {
 				wantStatus, wantWarning = AssessmentIncomplete, true
 			}
-			warned := false
-			s.SetDLPWarnHook(func(_ context.Context, name, _ string) { warned = warned || name == PartialEncodedContentPattern })
-			got := s.ScanResponseBodyWithSuppress(t.Context(), []byte(deep), "", nil)
-			if got.Failed() || !got.Clean || got.Assessment.Status != wantStatus || warned != wantWarning {
-				t.Errorf("received text: %+v warned=%v, want delivered, %s, warned=%v", got, warned, wantStatus, wantWarning)
+			for label, scan := range map[string]func() ResponseScanResult{
+				"body":                   func() ResponseScanResult { return s.ScanResponseBodyWithSuppress(t.Context(), []byte(deep), "", nil) },
+				"text":                   func() ResponseScanResult { return s.ScanResponse(t.Context(), deep) },
+				"text with suppressions": func() ResponseScanResult { return s.ScanResponseWithSuppress(t.Context(), deep, "", nil) },
+			} {
+				warned := false
+				s.SetDLPWarnHook(func(_ context.Context, name, _ string) { warned = warned || name == PartialEncodedContentPattern })
+				got := scan()
+				if got.Failed() || !got.Clean || got.Assessment.Status != wantStatus || warned != wantWarning {
+					t.Errorf("received %s: %+v warned=%v, want delivered, %s, warned=%v", label, got, warned, wantStatus, wantWarning)
+				}
 			}
 		})
 	}
