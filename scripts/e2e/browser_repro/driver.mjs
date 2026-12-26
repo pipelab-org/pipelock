@@ -17,8 +17,13 @@ import {checkAPIError,checkContainedIdentity,checkTLSBrowserResources,checkTLSPr
 const settings = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const tlsScenario = settings.scenario === 'tls-resource';
 const contained = settings.mode === 'contained';
-const report = {schema: 1, mode: settings.mode, cases: [], processes: [], unsupported: [
+const headedLaunchFlags = ['--window-position=0,0', '--disable-gpu',
+  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling'];
+const launchModeFlags = settings.headed ? headedLaunchFlags : ['--headless=new'];
+const report = {schema: 1, mode: settings.mode, browser_launch_flags: [...launchModeFlags], cases: [], processes: [], unsupported: [
   'agent-browser daemon lifecycle: external dependency is not exercised by this CDP driver',
+  ...(settings.headed ? ['default-flag headed Chromium rendering on bare Xvnc: headed harness runs pass software-compositing and anti-throttling flags (--disable-gpu, --disable-backgrounding-occluded-windows, --disable-renderer-backgrounding, --disable-background-timer-throttling); containment does not inject these flags into agent browsers'] : []),
   ...(settings.scenario==='operator' ? [] : ['operator viewing and control: no viewer client is launched in this scenario']),
   ...(tlsScenario ? [
     'public-site acceptance: generated HTTPS fixtures only; no real CDN, real certificate chain or production page is visited',
@@ -69,6 +74,31 @@ function targetRoute(url) {
 const numeric=value=>Number.isFinite(value)?value:null;
 const measurements=(source,keys)=>Object.fromEntries(keys.map(key=>[key,numeric(source?.[key])]));
 const label=(value,allowed)=>allowed.includes(value)?value:'unknown';
+const gpuStatuses=['enabled','enabled_on','enabled_force','enabled_readback','enabled_force_on',
+  'disabled_off','disabled_off_ok','disabled_software','unavailable_off','unavailable_off_ok',
+  'unavailable_software','no_gpu','unknown'];
+const processKinds=['browser','renderer','gpu','utility','zygote','plugin'];
+function snapshotCompositor(info){
+  const fsStatus=info?.gpu?.featureStatus||{};
+  const aux=info?.gpu?.auxAttributes||{};
+  return {
+    gpu_compositing:label(fsStatus.gpu_compositing,gpuStatuses),
+    opengl:label(fsStatus.opengl,gpuStatuses),
+    rasterization:label(fsStatus.rasterization,gpuStatuses),
+    vulkan:label(fsStatus.vulkan,gpuStatuses),
+    software_rendering:typeof aux.softwareRendering==='boolean'?aux.softwareRendering:null,
+  };
+}
+function snapshotProcesses(procs){
+  const list=Array.isArray(procs?.processInfo)?procs.processInfo:[];
+  const by_type={};
+  for(const item of list){
+    const raw=typeof item?.type==='string'?item.type.toLowerCase():'';
+    const kind=processKinds.includes(raw)?raw:'other';
+    by_type[kind]=(by_type[kind]||0)+1;
+  }
+  return {total:list.length,by_type};
+}
 function snapshotDOM(dom){
   const f=dom.fixture;
   return {
@@ -118,7 +148,10 @@ class Browser {
     this.logs={stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
     // A contained browser gets no proxy flag: the launch environment alone must
     // route it, as it would for any agent. It opens a window on the managed display.
-    this.child=spawn(settings.chromium,[...(settings.headed?['--window-position=0,0']:['--headless=new']),
+    // Headed acceptance runs on a bare virtual X display (Xvnc) with no hardware
+    // GPU or window manager; force software X11 compositing and disable occlusion
+    // and background throttling so Chromium's compositor does not suspend rAF.
+    this.child=spawn(settings.chromium,[...launchModeFlags,
       '--remote-debugging-pipe',`--user-data-dir=${profile}`,
       ...(contained?[]:[`--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>']),...(settings.browser_args||[]),'--disable-background-networking',
       '--disable-component-update','--no-first-run','--no-default-browser-check','--window-size=1280,900','about:blank'],
@@ -209,12 +242,21 @@ class Browser {
       throw error;
     }
   }
+  async ensureCompositorFrame(timeout=5000){
+    let framed;
+    try{
+      framed=await this.evaluate('new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))',timeout);
+    }catch(error){
+      if(error.message!=='CDP Runtime.evaluate timed out')throw error;
+    }
+    if(framed!==true)throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
+  }
   async init(){
     const target=await this.call('Target.createTarget',{url:'about:blank'},null);
     this.targetId=target.targetId;
     this.session=(await this.call('Target.attachToTarget',{targetId:target.targetId,flatten:true},null)).sessionId;
     await this.call('Page.enable');await this.call('Network.enable');await this.call('Runtime.enable');
-    if(settings.headed)await this.ensureVisible();
+    if(settings.headed){await this.ensureVisible();await this.ensureCompositorFrame();}
     else await this.activateTarget();
   }
   async evaluate(expression,timeoutMs=12000){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},this.session,timeoutMs);
@@ -230,6 +272,16 @@ class Browser {
       report.failure_snapshot={phase,...timing,probe_errors:['snapshot failed']};
     }
   }
+  async captureSystemDiagnostics(snapshot){
+    if(this.exited)return;
+    const recordError=(name,error)=>snapshot.probe_errors.push(name+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
+    try{
+      snapshot.compositor=snapshotCompositor(await this.call('SystemInfo.getInfo',{},null,1500));
+    }catch(error){recordError('compositor',error);}
+    try{
+      snapshot.processes=snapshotProcesses(await this.call('SystemInfo.getProcessInfo',{},null,1500));
+    }catch(error){recordError('processes',error);}
+  }
   async captureFailureSnapshot(phase,extra,pendingOverride=null){
     const pending=pendingOverride??this.requestsAtFailure??this.unfinishedRequests();
     const snapshot={phase,...extra,routes:{},pending_requests:pending.map(({route,phase,received_bytes})=>
@@ -240,18 +292,20 @@ class Browser {
         phase:phase?.split('?')[0],status:numeric(status),duration_ms:numeric(duration_ms),
         block_reason:block_reason==null?null:(blockReasons.has(block_reason)?block_reason:'unknown'),error:error?'failed':null})));
     }
-    if(this.exited||!this.session)return snapshot;
-    const recordError=(label,error)=>snapshot.probe_errors.push(label+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
-    try{
-      snapshot.dom=snapshotDOM(await this.evaluate(`(()=>{const f=window.fixture;return {
-        ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
-        fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
-          frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
-          error:f.error==null?null:true}:null,
-        paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
-        dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
-      }})()`,1500));
-    }catch(error){recordError('dom',error);}
+    if(this.exited)return snapshot;
+    const recordError=(name,error)=>snapshot.probe_errors.push(name+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
+    if(this.session){
+      try{
+        snapshot.dom=snapshotDOM(await this.evaluate(`(()=>{const f=window.fixture;return {
+          ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
+          fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
+            frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
+            error:f.error==null?null:true}:null,
+          paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
+          dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
+        }})()`,1500));
+      }catch(error){recordError('dom',error);}
+    }
     try{
       const result=await this.call('Target.getTargets',{},null,1500);
       snapshot.targets=(result?.targetInfos||[]).slice(0,16).map(info=>({
@@ -266,6 +320,7 @@ class Browser {
           windowState:label(win.bounds.windowState,['normal','minimized','maximized','fullscreen'])}};
       }catch(error){recordError('window',error);}
     }
+    await this.captureSystemDiagnostics(snapshot);
     return snapshot;
   }
   async navigate(route,phase=route){this.phase=phase;await this.evaluate('window.fixture=undefined');const started=performance.now();const result=await this.call('Page.navigate',{url:origin+route});
@@ -387,10 +442,13 @@ async function runTLS() {
   // Before the page is delivered, the hashed CDN paths are ordinary high-entropy
   // paths: refused locally for path entropy, never reaching the origin.
   await runTLSProbes(plan.before,tlsReport);
+  const start=performance.now();
   const browser=new Browser(settings.profile);
+  let initialized=false,initFailure;
   try{
     try{
-    await browser.init();await browser.call('Network.clearBrowserCache');
+    await browser.init();initialized=true;
+    await browser.call('Network.clearBrowserCache');
     browser.phase='tls';
     await browser.navigate('/','tls');
     await until(async()=>await browser.evaluate('document.readyState')==='complete');
@@ -426,11 +484,17 @@ async function runTLS() {
       // Explain a stall or refusal from what the browser actually saw. The probe
       // matrix below still runs: its results say whether only the browser path failed.
       report.cases.push({name:'tls_cdn_page_rendered',status:'fail',failure:String(error.message||error).slice(0,512)});
-      browser.requestsAtFailure=browser.unfinishedRequests();
-      const snapshot={routes:{},pending:browser.requestsAtFailure};
-      for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
-      try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
-      tlsReport.failure_snapshot=snapshot;
+      if(!initialized){
+        initFailure=error;
+        await browser.recordFailure('tls',start);
+      }else{
+        browser.requestsAtFailure=browser.unfinishedRequests();
+        const snapshot={routes:{},pending:browser.requestsAtFailure,probe_errors:[]};
+        for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
+        try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
+        await browser.captureSystemDiagnostics(snapshot);
+        tlsReport.failure_snapshot=snapshot;
+      }
     }
   }finally{await browser.close();}
   // With the page delivered, exactly the declared resources load; each altered or
@@ -443,6 +507,7 @@ async function runTLS() {
     await runTLSProbes(plan.allowed.map(label),tlsReport);
     await runTLSProbes(plan.negatives.map(label),tlsReport);
   }
+  if(initFailure)throw initFailure;
 }
 // Hold one page open while the runner, outside containment, views and controls
 // it. The agent starts a field, the operator adds a word this process is never

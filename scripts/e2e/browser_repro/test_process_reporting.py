@@ -82,8 +82,10 @@ JS
             ])
 
     def _write_fake_chromium(self, root, node, script_body):
+        script = root / "fake-chromium.cjs"
+        script.write_text(script_body + "\n")
         chromium = root / "fake-chromium"
-        chromium.write_text("#!/bin/sh\nexec " + shlex.quote(node) + " - <<'JS'\n" + script_body + "\nJS\n")
+        chromium.write_text("#!/bin/sh\nexec " + shlex.quote(node) + " " + shlex.quote(str(script)) + ' "$@"\n')
         chromium.chmod(0o750)
         return chromium
 
@@ -141,7 +143,9 @@ commands.on('data', chunk => {
 const fs = require('node:fs');
 const tracePath = {json.dumps(str(trace))};
 const seen = [];
+const argv = process.argv.slice(2);
 let visChecks = 0;
+let rafChecks = 0;
 let activated = false;
 let broughtToFront = false;
 const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
@@ -168,8 +172,11 @@ commands.on('data', chunk => {{
       visChecks += 1;
       const value = (activated && broughtToFront && visChecks >= 3 && !fs.existsSync(tracePath)) ? 'visible' : 'hidden';
       send({{id, result: {{result: {{value}}}}}});
+    }} else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('requestAnimationFrame')) {{
+      rafChecks += 1;
+      send({{id, result: {{result: {{value: true}}}}}});
     }} else if (method === 'Page.navigate') {{
-      fs.writeFileSync(tracePath, JSON.stringify({{seen, visChecks, activated, broughtToFront}}));
+      fs.writeFileSync(tracePath, JSON.stringify({{seen, argv, visChecks, rafChecks, activated, broughtToFront}}));
       send({{id, error: {{message: 'stop after visibility sync'}}}});
     }} else if (method === 'Browser.close') {{
       send({{id, result: {{}}}});
@@ -193,6 +200,13 @@ commands.on('data', chunk => {{
             self.assertTrue(observed["activated"])
             self.assertTrue(observed["broughtToFront"])
             self.assertGreaterEqual(observed["visChecks"], 3)
+            self.assertEqual(observed["rafChecks"], 1)
+            for flag in ("--window-position=0,0", "--disable-gpu",
+                         "--disable-backgrounding-occluded-windows",
+                         "--disable-renderer-backgrounding",
+                         "--disable-background-timer-throttling"):
+                self.assertIn(flag, observed["argv"])
+            self.assertNotIn("--headless=new", observed["argv"])
             self.assertLess(observed["seen"].index("Target.activateTarget"), observed["seen"].index("Page.navigate"))
             self.assertLess(observed["seen"].index("Page.bringToFront"), observed["seen"].index("Page.navigate"))
 
@@ -204,6 +218,156 @@ commands.on('data', chunk => {{
             self.assertEqual(report["failure"], "tab did not become visible after 5000ms")
             self.assertEqual(report["assertions"], "fail")
             self.assertEqual(json.loads(trace.read_text(encoding="utf-8")), observed)
+
+    def test_headed_init_fails_closed_when_compositor_delivers_no_frame(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            navigated = root / "navigated"
+            chromium = self._write_fake_chromium(root, node, f"""
+const fs = require('node:fs');
+const navPath = {json.dumps(str(navigated))};
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {{fd: 3, encoding: 'utf8'}});
+let buffer = '';
+commands.on('data', chunk => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {{
+    const {{id, method, params}} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {{
+      send({{id, result: {{targetId: 't-stalled'}}}});
+    }} else if (method === 'Target.attachToTarget') {{
+      send({{id, result: {{sessionId: 's-stalled'}}}});
+    }} else if (method === 'Runtime.evaluate' && params?.expression === 'document.visibilityState') {{
+      send({{id, result: {{result: {{value: 'visible'}}}}}});
+    }} else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('requestAnimationFrame')) {{
+      const reply = value => send({{id, result: {{result: {{value}}}}}});
+      if (process.argv.includes('--late-frame')) setTimeout(() => reply(true), 6000);
+      else reply(false);
+    }} else if (method === 'Page.navigate') {{
+      fs.writeFileSync(navPath, 'navigated');
+      send({{id, error: {{message: 'unexpected navigation'}}}});
+    }} else if (method === 'SystemInfo.getInfo') {{
+      send({{id, result: {{gpu: {{
+        featureStatus: {{gpu_compositing: 'disabled_software', opengl: 'disabled_off',
+                        rasterization: 'disabled_software', vulkan: 'sensitive-vendor-status',
+                        extra: 'sensitive-gpu-flag'}},
+        auxAttributes: {{softwareRendering: true, glRenderer: 'sensitive-renderer-string'}}
+      }}}}}});
+    }} else if (method === 'SystemInfo.getProcessInfo') {{
+      send({{id, result: {{processInfo: [
+        {{type: 'browser', id: 1}}, {{type: 'renderer', id: 2}}, {{type: 'GPU', id: 3}},
+        {{type: 'network.mojom.SensitiveService', id: 4}},
+        ...Array.from({{length: 65}}, () => ({{type: 'renderer'}}))
+      ]}}}});
+    }} else if (method === 'Target.getTargets') {{
+      send({{id, result: {{targetInfos: [{{targetId: 't-stalled', type: 'page', attached: true, url: 'about:blank'}}]}}}});
+    }} else if (method === 'Browser.getWindowForTarget') {{
+      send({{id, result: {{windowId: 1, bounds: {{left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}}}}});
+    }} else if (method === 'Browser.close') {{
+      send({{id, result: {{}}}});
+      process.exit(0);
+    }} else {{
+      send({{id, result: {{result: {{value: null}}}}}});
+    }}
+  }}
+}});
+""")
+            configs = (
+                {"scenario": "operator"},
+                {"scenario": "operator", "browser_args": ["--late-frame"]},
+                {"scenario": "tls-resource", "probe_protocols": [],
+                 "hosts": {"page": "page.example", "cdn": "cdn.example", "third": "third.example"},
+                 "paths": {"script": "/script.js", "style": "/style.css", "image": "/image.png",
+                           "root": "/root.png", "third": "/third.png"}},
+            )
+            driver = Path(__file__).with_name("driver.mjs")
+            for config in configs:
+                with self.subTest(config=config):
+                    settings = root / "settings.json"
+                    settings.write_text(json.dumps({"mode": "proxy-only", "headed": True,
+                                                    "port": 0, "proxy": "http://127.0.0.1:1",
+                                                    "chromium": str(chromium), "profile": str(root / "profile"),
+                                                    "output": str(root), **config}))
+                    navigated.unlink(missing_ok=True)
+                    result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                            text=True, timeout=15)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads((root / "browser.json").read_bytes())
+                    self.assertEqual(report["failure"], "compositor did not deliver an animation frame after 5000ms")
+                    self.assertFalse(navigated.exists())
+                    self.assertEqual(report["assertions"], "fail")
+                    self.assertEqual(report["browser_launch_flags"], [
+                        "--window-position=0,0", "--disable-gpu",
+                        "--disable-backgrounding-occluded-windows",
+                        "--disable-renderer-backgrounding",
+                        "--disable-background-timer-throttling",
+                    ])
+                    self.assertTrue(any("default-flag headed Chromium rendering on bare Xvnc" in item
+                                        for item in report["unsupported"]))
+                    snap = report["failure_snapshot"]
+                    self.assertEqual(snap["compositor"], {
+                        "gpu_compositing": "disabled_software",
+                        "opengl": "disabled_off",
+                        "rasterization": "disabled_software",
+                        "vulkan": "unknown",
+                        "software_rendering": True,
+                    })
+                    self.assertEqual(snap["processes"], {
+                        "total": 69,
+                        "by_type": {"browser": 1, "renderer": 66, "gpu": 1, "other": 1},
+                    })
+                    self.assertNotIn("sensitive", json.dumps(snap).lower())
+
+    def test_headless_launch_keeps_headless_flags_without_headed_overrides(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args_path = root / "argv.json"
+            chromium = self._write_fake_chromium(root, node, f"""
+const fs = require('node:fs');
+fs.writeFileSync({json.dumps(str(args_path))}, JSON.stringify(process.argv.slice(2)));
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {{fd: 3, encoding: 'utf8'}});
+let buffer = '';
+commands.on('data', chunk => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {{
+    const {{id, method}} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') send({{id, result: {{targetId: 't-hl'}}}});
+    else if (method === 'Target.attachToTarget') send({{id, result: {{sessionId: 's-hl'}}}});
+    else if (method === 'Page.navigate') send({{id, error: {{message: 'stop after launch'}}}});
+    else if (method === 'Browser.close') {{ send({{id, result: {{}}}}); process.exit(0); }}
+    else send({{id, result: {{result: {{value: null}}}}}});
+  }}
+}});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator", "headed": False,
+                                            "port": 0, "proxy": "http://127.0.0.1:1",
+                                            "chromium": str(chromium), "profile": str(root / "profile"),
+                                            "output": str(root)}))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            argv = json.loads(args_path.read_text(encoding="utf-8"))
+            self.assertIn("--headless=new", argv)
+            for flag in ("--disable-gpu", "--disable-backgrounding-occluded-windows",
+                         "--disable-renderer-backgrounding", "--disable-background-timer-throttling"):
+                self.assertNotIn(flag, argv)
+            report = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(report["browser_launch_flags"], ["--headless=new"])
+            self.assertFalse(any("default-flag headed Chromium rendering on bare Xvnc" in item
+                                 for item in report["unsupported"]))
 
     def _start_stub_proxy(self, canary):
         class StubProxy(BaseHTTPRequestHandler):
@@ -280,6 +444,8 @@ commands.on('data', chunk => {
       const expr = params?.expression || '';
       if (expr === 'document.visibilityState') {
         send({id, result: {result: {value: 'visible'}}});
+      } else if (expr.includes('requestAnimationFrame')) {
+        send({id, result: {result: {value: true}}});
       } else if (expr === 'document.readyState') {
         send({id, result: {result: {value: 'complete'}}});
       } else if (expr.includes('window.fixture ? JSON.parse')) {
@@ -302,6 +468,14 @@ commands.on('data', chunk => {
       ]}});
     } else if (method === 'Browser.getWindowForTarget') {
       send({id, result: {windowId: 7, bounds: {left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}});
+    } else if (method === 'SystemInfo.getInfo') {
+      send({id, result: {gpu: {
+        featureStatus: {gpu_compositing: 'disabled_software', opengl: 'disabled_off',
+                        rasterization: 'disabled_software', vulkan: 'disabled_off'},
+        auxAttributes: {softwareRendering: true, glRenderer: 'do-not-leak-renderer'}
+      }}});
+    } else if (method === 'SystemInfo.getProcessInfo') {
+      send({id, result: {processInfo: [{type: 'browser'}, {type: 'renderer'}, {type: 'GPU'}]}});
     } else if (method === 'Browser.close') {
       send({method: 'Network.loadingFailed', params: {requestId: 'req-inflight', timestamp: 2, errorText: 'net::ERR_ABORTED'}});
       send({id, result: {}});
@@ -424,6 +598,8 @@ commands.on('data', chunk => {{
       const expr = params?.expression || '';
       if (expr === 'document.visibilityState') {{
         send({{id, result: {{result: {{value: 'visible'}}}}}});
+      }} else if (expr.includes('requestAnimationFrame')) {{
+        send({{id, result: {{result: {{value: true}}}}}});
       }} else if (expr === 'document.readyState') {{
         send({{id, result: {{result: {{value: 'complete'}}}}}});
       }} else if (expr.includes('document.getElementById(\\'data\\').textContent')) {{
@@ -544,6 +720,10 @@ commands.on('data', chunk => {
       send({id, error: {message: 'targets probe failed'}});
     } else if (method === 'Browser.getWindowForTarget') {
       send({id, error: {message: 'window probe failed'}});
+    } else if (method === 'SystemInfo.getInfo') {
+      send({id, error: {message: 'gpu info failed ?tag=sensitive'}});
+    } else if (method === 'SystemInfo.getProcessInfo') {
+      // No reply: exercise the host-side diagnostic deadline.
     } else if (method === 'Browser.close') {
       send({id, result: {}});
       process.exit(0);
@@ -566,11 +746,148 @@ commands.on('data', chunk => {
             self.assertEqual(record["failure"], "primary navigation error")
             self.assertEqual(record["failure_snapshot"]["phase"], "operator")
             snap = record["failure_snapshot"]
-            self.assertEqual(len(snap["probe_errors"]), 3)
+            self.assertEqual(snap["probe_errors"], [
+                "dom failed", "targets failed", "window failed", "compositor failed", "processes timed out",
+            ])
             with self.subTest("probe message"):
                 self.assertNotIn("sensitive", json.dumps(snap))
             with self.subTest("operator timing"):
                 self.assertGreaterEqual(snap["phase_elapsed_ms"], 0)
+
+    def test_early_init_failure_without_page_session_still_captures_system_diagnostics(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {
+      send({id, result: {targetId: 't-early'}});
+    } else if (method === 'Target.attachToTarget') {
+      send({id, error: {message: 'attach target failed'}});
+    } else if (method === 'Target.getTargets') {
+      send({id, result: {targetInfos: [{targetId: 't-early', type: 'page', attached: false, url: 'about:blank'}]}});
+    } else if (method === 'Browser.getWindowForTarget') {
+      send({id, result: {windowId: 7, bounds: {left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}});
+    } else if (method === 'SystemInfo.getInfo') {
+      send({id, result: {gpu: {
+        featureStatus: {gpu_compositing: 'disabled_software', opengl: 'disabled_off',
+                        rasterization: 'disabled_software', vulkan: 'disabled_off'},
+        auxAttributes: {softwareRendering: true}
+      }}});
+    } else if (method === 'SystemInfo.getProcessInfo') {
+      send({id, result: {processInfo: [{type: 'browser'}, {type: 'gpu'}]}});
+    } else if (method === 'Browser.close') {
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {}});
+    }
+  }
+});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({
+                "mode": "proxy-only", "scenario": "tls-resource", "headed": True,
+                "port": 0, "proxy": "http://127.0.0.1:1",
+                "chromium": str(chromium), "profile": str(root / "profile"), "output": str(root),
+                "probe_protocols": [],
+                "hosts": {"page": "page.example", "cdn": "cdn.example", "third": "third.example"},
+                "paths": {"script": "/script.js", "style": "/style.css", "image": "/image.png",
+                          "root": "/root.png", "third": "/third.png"},
+            }))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            record = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(record["failure"], "attach target failed")
+            snap = record["failure_snapshot"]
+            self.assertNotIn("dom", snap)
+            self.assertEqual(snap["probe_errors"], [])
+            self.assertEqual(snap["compositor"]["gpu_compositing"], "disabled_software")
+            self.assertEqual(snap["processes"], {"total": 2, "by_type": {"browser": 1, "gpu": 1}})
+
+    def test_tls_post_init_failure_includes_compositor_and_process_diagnostics(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method, params} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {
+      send({id, result: {targetId: 't-tls'}});
+    } else if (method === 'Target.attachToTarget') {
+      send({id, result: {sessionId: 's-tls'}});
+    } else if (method === 'Runtime.evaluate' && params?.expression === 'document.visibilityState') {
+      send({id, result: {result: {value: 'visible'}}});
+    } else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('requestAnimationFrame')) {
+      send({id, result: {result: {value: true}}});
+    } else if (method === 'Page.navigate') {
+      send({id, error: {message: 'post-init tls navigation error'}});
+    } else if (method === 'SystemInfo.getInfo') {
+      send({id, result: {gpu: {
+        featureStatus: {gpu_compositing: 'disabled_software', opengl: 'disabled_off',
+                        rasterization: 'disabled_software', vulkan: 'disabled_off'},
+        auxAttributes: {softwareRendering: true, glRenderer: 'sensitive-gpu'}
+      }}});
+    } else if (method === 'SystemInfo.getProcessInfo') {
+      send({id, error: {message: 'process probe failed ?tag=sensitive'}});
+    } else if (method === 'Browser.close') {
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {result: {value: null}}});
+    }
+  }
+});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({
+                "mode": "proxy-only", "scenario": "tls-resource", "headed": True,
+                "port": 0, "proxy": "http://127.0.0.1:1",
+                "chromium": str(chromium), "profile": str(root / "profile"), "output": str(root),
+                "probe_protocols": [],
+                "hosts": {"page": "page.example", "cdn": "cdn.example", "third": "third.example"},
+                "paths": {"script": "/script.js", "style": "/style.css", "image": "/image.png",
+                          "root": "/root.png", "third": "/third.png"},
+            }))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            record = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(record["assertions"], "fail")
+            tls_snap = record["tls"]["failure_snapshot"]
+            self.assertEqual(tls_snap["compositor"], {
+                "gpu_compositing": "disabled_software",
+                "opengl": "disabled_off",
+                "rasterization": "disabled_software",
+                "vulkan": "disabled_off",
+                "software_rendering": True,
+            })
+            self.assertEqual(tls_snap["probe_errors"], ["processes failed"])
+            self.assertNotIn("sensitive", json.dumps(tls_snap).lower())
 
 
 class ProcessTimeoutReportingTests(unittest.TestCase):
