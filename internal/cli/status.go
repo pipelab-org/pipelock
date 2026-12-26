@@ -82,6 +82,9 @@ command loads config and stats any configured kill-switch sentinel file, but it
 does not mutate runtime state. By default it does not contact the proxy.
 --live checks the declared shared and per-profile proxy listeners on numeric
 loopback addresses. It sends no credentials and reports only those observations.
+A healthy address does not show which profile is bound there. Declaring one
+address more than once makes the check fail. Use authenticated
+pipelock reload --status to see which profile each listener serves.
 On Linux, --systemd-unit checks if the named system service's main process
 holds each responding connection. Service matching needs NotifyAccess=main
 and status from the proxy. Neither check proves an application's route.

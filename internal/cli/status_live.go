@@ -37,6 +37,7 @@ type liveStatus struct {
 type liveListener struct {
 	Listen          string `json:"listen"`
 	Profile         string `json:"profile,omitempty"`
+	ProfileBinding  string `json:"profile_binding"`
 	ExpectedService string `json:"expected_service"`
 	ServiceReason   string `json:"service_reason,omitempty"`
 	listenerObservation
@@ -78,6 +79,11 @@ const (
 	liveSkipped           = "skipped"
 	liveTimeout           = "incomplete"
 	liveNotifyUnsupported = "notify_access_unsupported"
+
+	// An anonymous reply never identifies the profile bound to an address.
+	// Repeated declarations also leave the file itself inconclusive.
+	bindingUnverified = "unverified"
+	bindingAmbiguous  = "ambiguous"
 )
 
 func runLiveStatus(cmd *cobra.Command, supplied, resolved string, asJSON bool, check *serviceCheck) error {
@@ -107,13 +113,23 @@ func runLiveStatus(cmd *cobra.Command, supplied, resolved string, asJSON bool, c
 	} else {
 		report.print(out)
 	}
-	if !report.healthy() {
+	switch {
+	case !report.checksPassed():
 		return errors.New("could not confirm all requested listener and service checks")
+	case report.ambiguous():
+		return errors.New("more than one declaration uses the same listener address")
 	}
 	return nil
 }
 
-func (s liveStatus) healthy() bool {
+func (s liveStatus) healthy() bool { return s.checksPassed() && !s.ambiguous() }
+
+func (s liveStatus) ambiguous() bool {
+	return slices.ContainsFunc(s.Listeners, func(l liveListener) bool { return l.ProfileBinding == bindingAmbiguous })
+}
+
+// checksPassed covers address health and service matching only.
+func (s liveStatus) checksPassed() bool {
 	for _, l := range s.Listeners {
 		if l.Result != liveHealthy || (s.Service != nil && l.ExpectedService != "matched") {
 			return false
@@ -164,8 +180,9 @@ func probeListeners(ctx context.Context, cfg *config.Config, match func(net.Conn
 	var probes []probe
 	var observations []*listenerObservation
 	seen := make(map[netip.AddrPort]*listenerObservation)
+	claims := make(map[netip.AddrPort][]int) // indexes into listeners
 	add := func(profile, listen string) {
-		l := liveListener{Listen: runtime.DisplayListener(listen), Profile: profile, ExpectedService: "unverified"}
+		l := liveListener{Listen: runtime.DisplayListener(listen), Profile: profile, ProfileBinding: bindingUnverified, ExpectedService: "unverified"}
 		// Never send an automatic request to a hostname, wildcard, interface
 		// scope or non-local address from a file. Build URLs only from parsed IPs.
 		addr, err := netip.ParseAddrPort(listen)
@@ -178,6 +195,7 @@ func probeListeners(ctx context.Context, cfg *config.Config, match func(net.Conn
 				probes = append(probes, probe{addr, seen[addr]})
 			}
 			observations = append(observations, seen[addr])
+			claims[addr] = append(claims[addr], len(listeners))
 		}
 		listeners = append(listeners, l)
 	}
@@ -185,6 +203,13 @@ func probeListeners(ctx context.Context, cfg *config.Config, match func(net.Conn
 	for _, name := range slices.Sorted(maps.Keys(cfg.Agents)) {
 		for _, addr := range cfg.Agents[name].Listeners {
 			add(runtime.DisplayProfile(name), addr)
+		}
+	}
+	for _, claim := range claims {
+		if len(claim) > 1 {
+			for _, i := range claim {
+				listeners[i].ProfileBinding = bindingAmbiguous
+			}
 		}
 	}
 	// One budget for the entire check, including slow response bodies.
@@ -279,7 +304,7 @@ func (s liveStatus) print(w io.Writer) {
 		if l.Profile != "" {
 			label = "profile " + terminalDisplay(l.Profile)
 		}
-		_, _ = fmt.Fprintf(w, "%s  %s  %s  %s", label, terminalDisplay(l.Listen), l.ObservedAt.Format(time.RFC3339), l.Result)
+		_, _ = fmt.Fprintf(w, "%s  %s  %s  address=%s  profile_binding=%s", label, terminalDisplay(l.Listen), l.ObservedAt.Format(time.RFC3339), l.Result, l.ProfileBinding)
 		if s.Service != nil {
 			_, _ = fmt.Fprintf(w, "  expected_service=%s", l.ExpectedService)
 		}
@@ -290,6 +315,9 @@ func (s liveStatus) print(w io.Writer) {
 			_, _ = fmt.Fprintf(w, "  forwarding=%t  interception=%t  kill_switch=%t", h.ForwardProxyEnabled, h.TLSInterceptionEnabled, h.KillSwitchActive)
 		}
 		_, _ = fmt.Fprintln(w)
+		if l.ProfileBinding == bindingAmbiguous {
+			_, _ = fmt.Fprintln(w, "  The file declares this address more than once. Give each declaration its own address.")
+		}
 		if l.ServiceReason == "process_not_visible" {
 			_, _ = fmt.Fprintln(w, "  This account cannot inspect the service process's sockets. Use authenticated reload --status for daemon observations.")
 		}
@@ -311,8 +339,9 @@ func (s liveStatus) print(w io.Writer) {
 		_, _ = fmt.Fprintln(w, "Expected service unverified.")
 	case s.Service.State == liveNotifyUnsupported:
 		_, _ = fmt.Fprintln(w, "Service matching requires NotifyAccess=main and status from the main process. Use authenticated reload --status for daemon observations.")
-	case !s.healthy():
+	case !s.checksPassed():
 		_, _ = fmt.Fprintln(w, "Check the named service's state, current run and socket visibility. Retry after a restart or reload.")
 	}
+	_, _ = fmt.Fprintln(w, "Names and addresses come from the file. Use authenticated reload --status to see which profile each listener serves.")
 	_, _ = fmt.Fprintln(w, "These replies do not establish which clients use the proxy.")
 }

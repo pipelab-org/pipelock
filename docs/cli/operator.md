@@ -55,6 +55,19 @@ All probes share a three-second timeout.
 | `denied` or `unrecognized` | Check the address, health access and daemon version. A plain HTTP 200 is insufficient. |
 | `unhealthy` or `kill_switch_active` | Inspect service diagnostics and active stop reasons. |
 
+These results describe the address. The profile name beside it comes from
+the file, and an anonymous reply can't show which profile the daemon bound
+there. `profile_binding` in the text and JSON output keeps the two apart.
+
+| `profile_binding` | Meaning |
+| --- | --- |
+| `unverified` | The check didn't confirm the profile. It found no repeat of this address, or it skipped the address. |
+| `ambiguous` | The file declares this address more than once. The command exits 1 even if the address is healthy and the service matches. |
+
+An IPv4 address and its IPv4-mapped IPv6 form count as the same address.
+Give each declaration its own address. To see which profile each listener
+serves, use authenticated [`pipelock reload --status`](reload.md#what-the-daemon-is-serving).
+
 A different process could be answering on the same port. On Linux, give
 the name of the local system service to check the responding connection.
 
@@ -78,9 +91,10 @@ is `notify_access_unsupported` and the command exits 1. Use authenticated
 [reload status](reload.md) to inspect what the daemon is serving. That
 query does not match a connection to a system service.
 
-`--live` exits 0 when every declared listener answers healthy and any
-requested service matches. It exits 1 for a failed or incomplete check and
-2 if it cannot load the configuration. It cannot tell which path another program took.
+`--live` exits 0 when every declared listener answers healthy at its own
+address and any requested service matches. It exits 1 for a failed,
+incomplete or ambiguous check and 2 if it cannot load the configuration.
+It cannot tell which path another program took.
 For a request from this environment, run the [identity check](../identity-diagnostics.md)
 separately. For actual traffic, see the [daemon's listener activity](reload.md).
 To connect a specific client attempt to a signed decision, follow

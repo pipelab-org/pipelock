@@ -130,6 +130,87 @@ func TestStatusLiveScope(t *testing.T) {
 	}
 }
 
+func TestStatusLiveProfileBinding(t *testing.T) {
+	const ambiguityHint, retryHint = "The file declares this address more than once", "Retry after a restart"
+	var calls atomic.Int32
+	serve := func(code int, body string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(code)
+			_, _ = fmt.Fprint(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.Listener.Addr().String()
+	}
+	first, second, denied := serve(http.StatusOK, fetchHealth), serve(http.StatusOK, fetchHealth), serve(http.StatusForbidden, "")
+	absent := testport.Addr(t)
+	mapped := "[::ffff:" + strings.Replace(first, ":", "]:", 1)
+	for _, tc := range []struct {
+		name, shared string
+		agents       map[string][]string
+		// One entry per declaration: shared first, then profiles by name.
+		results, bindings []string
+		calls             int32
+		wantErr           string
+	}{
+		{"shared only", first, nil, []string{"healthy"}, []string{"unverified"}, 1, ""},
+		{"distinct addresses", first, map[string][]string{"reader": {second}}, []string{"healthy", "healthy"}, []string{"unverified", "unverified"}, 2, ""},
+		{"shared and profile", first, map[string][]string{"reader": {first}}, []string{"healthy", "healthy"}, []string{"ambiguous", "ambiguous"}, 1, "more than one declaration"},
+		{"mapped alias", first, map[string][]string{"reader": {mapped}}, []string{"healthy", "healthy"}, []string{"ambiguous", "ambiguous"}, 1, "more than one declaration"},
+		{"two profiles", second, map[string][]string{"reader": {first}, "writer": {first}}, []string{"healthy", "healthy", "healthy"}, []string{"unverified", "ambiguous", "ambiguous"}, 2, "more than one declaration"},
+		{"same profile twice", second, map[string][]string{"reader": {first, first}}, []string{"healthy", "healthy", "healthy"}, []string{"unverified", "ambiguous", "ambiguous"}, 2, "more than one declaration"},
+		{"ambiguous and unreachable", absent, map[string][]string{"reader": {absent}}, []string{"unreachable", "unreachable"}, []string{"ambiguous", "ambiguous"}, 0, "could not confirm"},
+		{"ambiguous and denied", denied, map[string][]string{"reader": {denied}}, []string{"denied", "denied"}, []string{"ambiguous", "ambiguous"}, 1, "could not confirm"},
+		{"ambiguous with another failure", first, map[string][]string{"reader": {first}, "writer": {absent}}, []string{"healthy", "healthy", "unreachable"}, []string{"ambiguous", "ambiguous", "unverified"}, 1, "could not confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var y strings.Builder
+			_, _ = fmt.Fprintf(&y, "fetch_proxy:\n  listen: %q\n", tc.shared)
+			if len(tc.agents) > 0 {
+				y.WriteString("agents:\n")
+			}
+			for name, addrs := range tc.agents {
+				_, _ = fmt.Fprintf(&y, "  %s:\n    listeners: [\"%s\"]\n", name, strings.Join(addrs, `", "`))
+			}
+			path := writeConfig(t, y.String())
+			calls.Store(0)
+			out, err := runStatusCmd(t, "--live", "--config", path, "--json")
+			if (err == nil) != (tc.wantErr == "") || err != nil && (cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err=%v, want %q", err, tc.wantErr)
+			}
+			if calls.Load() != tc.calls {
+				t.Errorf("sent %d requests, want %d", calls.Load(), tc.calls)
+			}
+			var report struct {
+				Listeners []struct {
+					Result         string
+					ProfileBinding string `json:"profile_binding"`
+				}
+			}
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Listeners) != len(tc.results) {
+				t.Fatalf("got %d declarations: %s", len(report.Listeners), out)
+			}
+			for i, l := range report.Listeners {
+				if l.Result != tc.results[i] || l.ProfileBinding != tc.bindings[i] {
+					t.Errorf("declaration %d: result=%q profile_binding=%q", i, l.Result, l.ProfileBinding)
+				}
+			}
+			text, _ := runStatusCmd(t, "--live", "--config", path)
+			for i := range tc.results {
+				if want := "address=" + tc.results[i] + "  profile_binding=" + tc.bindings[i]; !strings.Contains(text, want) {
+					t.Errorf("missing %q: %s", want, text)
+				}
+			}
+			if !strings.Contains(text, "reload --status") || strings.Contains(text, retryHint) || strings.Contains(text, ambiguityHint) != strings.Contains(out, "ambiguous") {
+				t.Errorf("wrong guidance: %s", text)
+			}
+		})
+	}
+}
+
 func TestStatusLiveIncompleteBody(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
