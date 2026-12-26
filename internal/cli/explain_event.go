@@ -115,6 +115,10 @@ type explainEventReport struct {
 	// set only when this config knows every one of them.
 	secretNames string
 
+	// unfinished is set when a body or DLP refusal is recorded as an
+	// infrastructure error: inspection stopped and no finding was recorded.
+	unfinished bool
+
 	// inspectedInside is set when requests inside an encrypted connection were
 	// inspected. mayHaveSent is set when another event under the same id shows
 	// traffic reached a destination or a redirect was followed.
@@ -699,6 +703,10 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	}
 	if head, names, _, ok := sanitizer.bodySecret(reason); ok && head == "" {
 		report.secretNames = names
+	}
+	switch scannerName {
+	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerBodyDLP:
+		report.unfinished = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
 	}
 	if report.RemediationHint == "" && scannerName != "" {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)

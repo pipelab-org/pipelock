@@ -731,6 +731,25 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 		result.RedactionBlockReason == ""
 }
 
+// bodyBlockDetail classifies only the audit event. A scan can stop after a
+// finding. Keep that evidence visible, but don't treat an inspection limit
+// stored in the match list as a detected credential.
+func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
+	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
+	if result.ScanError == "" && !result.UnscannedEncoding && result.FileInspectionIncomplete == "" &&
+		!result.isRequestMemoryStop() && !result.neverScanned && !scanner.HasInspectionLimit(result.DLPMatches) {
+		return detail
+	}
+	if slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {
+		return detail
+	}
+	result.DLPMatches = nil
+	if !result.memoryStopHadEntropy && !bodyResultHasFinding(result) {
+		detail.Class = audit.BlockClassInfrastructureError
+	}
+	return detail
+}
+
 // bodyFailureLayer keeps scanner failures distinct from malformed or unread input.
 // Both retain the existing fail-closed body verdict and public parse_error reason.
 func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
@@ -741,6 +760,16 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 		return scanner.ScannerParser
 	}
 	return ""
+}
+
+// Classify the DLP event independently of other findings in the same body.
+// A warning pattern is still evidence, even when a limit stops the scan.
+func (result BodyScanResult) logBodyDLPObservation(logger *audit.Logger, ctx audit.LogContext, action string, count int, names []string, rules []audit.BundleRuleHit) {
+	if scanner.HasInspectionLimit(result.DLPMatches) && !slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {
+		logger.LogIncompleteBodyInspection(ctx, action, count, names)
+		return
+	}
+	logger.LogBodyDLP(ctx, action, count, names, rules, result.CredentialAudienceMismatches...)
 }
 
 func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
@@ -786,7 +815,7 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 		m.RecordIncompleteBodyInspection(action, agent)
 	}
 	if logger != nil {
-		logger.LogBodyDLP(ctx, action, 1, []string{result.FileInspectionIncomplete}, nil)
+		logger.LogIncompleteBodyInspection(ctx, action, 1, []string{result.FileInspectionIncomplete})
 	}
 }
 
@@ -868,6 +897,10 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
 	observed httpEgressObservation
+	// Preserve audit attribution without changing the memory refusal or its signed pattern.
+	memoryStopHadEntropy bool
+	// neverScanned marks, for audit only, a request that ended before its turn to be scanned.
+	neverScanned bool
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -1230,7 +1263,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
 	if err != nil {
-		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error()}
+		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error(), neverScanned: true}
 		if requestClientCanceled(ctx) {
 			result.ScanError = context.Canceled.Error()
 		}
@@ -4030,7 +4063,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	}
 	if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
 		e.egress.incomplete()
-		return false, false, "", scanner.ErrTextDLPIncomplete
+		return false, false, "", headerObservation.incompleteHeaderError(e.target, e.cfg)
 	}
 	if headerResult.CredentialAudienceReceiptErr != nil {
 		e.egress.incomplete()
@@ -4068,6 +4101,31 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	return false, true, reason, nil
 }
 
+// Header observations precede destination policy. Filter a copy to preserve
+// the raw egress evidence and keep warnings out of enforcement decisions.
+func (o *httpEgressObservation) headerWarnings(target string, cfg *config.Config) []scanner.TextDLPMatch {
+	disabled := bodyDLPDisabledSet(cfg.RequestBodyScanning.DisablePatterns)
+	return filterBodyDLPMatches(slices.Clone(o.informational), target, cfg.Suppress, disabled, nil)
+}
+
+// The marker carries only audit attribution. Keep the original error text
+// for responses and signed receipts, and the same errors.Is cancellation path.
+var errIncompleteHeaderWithWarning = fmt.Errorf("%w", scanner.ErrTextDLPIncomplete)
+
+func (o *httpEgressObservation) incompleteHeaderError(target string, cfg *config.Config) error {
+	if slices.ContainsFunc(o.headerWarnings(target, cfg), scanner.TextDLPMatch.IsAuditFinding) {
+		return errIncompleteHeaderWithWarning
+	}
+	return scanner.ErrTextDLPIncomplete
+}
+
+func headerScanErrorDetail(err error) audit.BlockDetail {
+	if errors.Is(err, errIncompleteHeaderWithWarning) {
+		return audit.BlockDetail{}
+	}
+	return audit.BlockDetail{Class: audit.BlockClassInfrastructureError}
+}
+
 // refuseTextDLPScanError writes the existing parse_error/context refusal. It
 // never emits a DLP finding or permits audit mode to release unverified input.
 func refuseTextDLPScanError(w http.ResponseWriter, log *audit.Logger, actx audit.LogContext, requestID string, err error) bool {
@@ -4075,7 +4133,7 @@ func refuseTextDLPScanError(w http.ResponseWriter, log *audit.Logger, actx audit
 		return false
 	}
 	if log != nil {
-		log.LogBlocked(actx, scanner.ScannerContext, err.Error())
+		log.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), headerScanErrorDetail(err))
 	}
 	writeBlockedError(w, blockInfoFor(blockreason.ParseError, scanner.ScannerContext).WithRequestID(requestID), "request scan failed: "+err.Error(), http.StatusServiceUnavailable)
 	return true

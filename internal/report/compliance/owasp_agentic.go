@@ -9,15 +9,16 @@ func OWASPAgenticTop10() Framework {
 		ID:             frameworkOWASPAgenticTop10,
 		Name:           "OWASP Agentic Top 10",
 		Version:        "2026",
-		MappingVersion: 2,
+		MappingVersion: 3,
 		URL:            "https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/",
 		Controls: []ControlMapping{
 			{
-				ID:       "ASI01",
-				Name:     "Agent Goal Hijack",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning, featureSimulate, featureCanaryTokens},
-				Evidence: "Response injection scanning with 6-pass normalization catches goal-hijack attempts.",
+				ID:         "ASI01",
+				Name:       "Agent Goal Hijack",
+				Status:     StatusPartial,
+				Features:   []string{featureMCPToolPolicy, featureForwardProxy, featureDLP, featureResponseScanning, featureSimulate, featureCanaryTokens},
+				Evidence:   "Tool, destination and secret controls limit what a hijacked agent can reach or leak; response scanning runs any wording rules that are on.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:       "ASI02",
@@ -53,16 +54,16 @@ func OWASPAgenticTop10() Framework {
 				Name:     "Memory & Context Poisoning",
 				Status:   StatusPartial,
 				Features: []string{featureResponseScanning, featureFlightRecorder, featureSessionProfiling, featureAdaptiveEnforcement},
-				Evidence: "Response scanning detects injection payloads and the flight recorder preserves forensic evidence. Session taint propagates across the agent boundaries pipelock proxies: when a contaminated session emits an A2A request body or an MCP tool call, a cross_agent taint source is recorded on the session and hostile-level propagation raises adaptive-enforcement risk.",
+				Evidence: "Response scanning runs any wording rules that are on and the flight recorder preserves forensic evidence. Session taint propagates across the agent boundaries pipelock proxies: when a contaminated session emits an A2A request body or an MCP tool call, a cross_agent taint source is recorded on the session and hostile-level propagation raises adaptive-enforcement risk.",
 				// Honest scope: propagation is single-session, not cross-identity.
-				Limitation: "Propagation is scoped to a single proxied session. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
+				Limitation: "Wording rules match known phrases and are optional. Propagation is scoped to a single proxied session. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
 			},
 			{
 				ID:       "ASI07",
 				Name:     "Insecure Inter-Agent Communication",
 				Status:   StatusPartial,
 				Features: []string{featureResponseScanning, featureMCPInputScanning, featureA2AScanning},
-				Evidence: "Bidirectional MCP scanning covers content flowing between agents through the proxy, and A2A scanning inspects request and response bodies, service-parameter headers, Agent Cards, and SSE streams for injection, DLP, and SSRF.",
+				Evidence: "Bidirectional MCP scanning inspects proxied tool traffic. When A2A scanning is on, it checks selected fields in request and response bodies, Agent Cards, and SSE events for secrets, unsafe URLs, and enabled wording rules, and URIs in the A2A-Extensions header of A2A requests for unsafe URLs.",
 				// A2A scanning shipped; the residual gap is off-proxy traffic.
 				Limitation: "Direct agent-to-agent traffic that never transits the proxy is outside binary enforcement; end-to-end message authentication between agents remains a deployment concern.",
 			},

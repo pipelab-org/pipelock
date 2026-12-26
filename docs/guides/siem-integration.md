@@ -113,7 +113,7 @@ on a sink to receive the info events as well.
 
 MCP `blocked` events use `fields.scanner` for the gate that denied the call.
 The labels below are checked against the MCP denial catalog by a test. `block_class` separates content findings from
-protective, configuration, and inspection refusals. HTTP `blocked` events carry the same field for session-capacity, request-policy, and git-protection refusals (`protective`) and for URL-scan refusals the scanner classes as something other than a threat. Other HTTP `blocked` events omit it, including threat findings, so filter HTTP events on `block_class` only for the classes named here.
+protective, configuration, and inspection refusals. HTTP `blocked` events carry the same field for session-capacity, request-policy, and git-protection refusals (`protective`) and for URL-scan refusals the scanner classes as something other than a threat. When a request body, header, reverse proxy path, or WebSocket message scan stops without a finding and logs `scanner=context`, the `blocked` or `ws_blocked` event carries `block_class=infrastructure_error`. Body blocks for an encoded content or JSON number limit alone also carry this class under `body_dlp` or `dlp`. A companion `body_dlp` event with action `block` carries the class when it reports only an inspection limit. A redirect refused because its request header scan stopped without a finding logs `scanner=header_dlp` with this class. Other HTTP `blocked` events omit it, including threat findings, so filter HTTP events on `block_class` only for the classes named here.
 
 <!-- BEGIN MCP blocked scanner labels -->
 | Scanner | MCP denial |
