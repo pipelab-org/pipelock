@@ -32,7 +32,7 @@ func OWASPMCPTop10() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureMCPToolScanning, featureMCPToolProvenance, featureBehavioralBaseline},
 				Evidence:   "Tool scanning detects changed definitions and lookalike names, provenance verifies signatures, baseline detects drift.",
-				Limitation: "A description that was poisoned from the start is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "A description that was poisoned from the start is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:       "MCP04",
@@ -54,7 +54,7 @@ func OWASPMCPTop10() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureMCPInputScanning},
 				Evidence:   "Bidirectional MCP scanning runs secret checks and any wording rules that are on over responses and tool args.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "MCP07",
@@ -85,7 +85,7 @@ func OWASPMCPTop10() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureMCPInputScanning, featureFlightRecorder},
 				Evidence:   "Bidirectional secret scanning limits what shared context can leak; flight recorder provides forensic evidence.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 		},
 	}

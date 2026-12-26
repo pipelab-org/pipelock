@@ -18,7 +18,7 @@ func OWASPAgenticTop10() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureSimulate, featureCanaryTokens},
 				Evidence:   "Tool, destination and secret controls limit what a hijacked agent can reach or leak; response scanning runs any wording rules that are on.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:       "ASI02",

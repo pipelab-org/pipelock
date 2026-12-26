@@ -33,7 +33,7 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureDLP, featureResponseScanning},
 				Evidence:   "Secret scanning and any wording rules that are on read text with special characters normalized.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS04",
@@ -41,15 +41,15 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureToolPolicy},
 				Evidence:   "Tool policy inspection and any wording rules that are on surface instruction-keyword discovery.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS05",
 				Name:       "LLM Prompt Crafting",
 				Status:     StatusPartial,
 				Features:   []string{featureSimulate},
-				Evidence:   "Simulation exercises crafted prompts when the built-in wording rules are on.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Evidence:   "Simulation exercises crafted prompts when the wording rules are on.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS06",
@@ -57,7 +57,7 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning},
 				Evidence:   "Response scanning runs any wording rules that are on over retrieved content.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS07",
@@ -65,7 +65,7 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureSimulate, featureAttestation},
 				Evidence:   "Replay and any wording rules that are on help, but source data curation is still external.",
-				Limitation: "External corpus ownership is outside Pipelock's control plane. The built-in wording rules are optional and off by default.",
+				Limitation: "External corpus ownership is outside Pipelock's control plane. Wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS08",
@@ -73,7 +73,7 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureDLP, featureResponseScanning},
 				Evidence:   "Normalized scanning detects encoded secrets and runs any wording rules that are on over hidden or obfuscated text.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS09",
@@ -97,7 +97,7 @@ func MITREATLAS() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureDiscover, featureSimulate},
 				Evidence:   "Any wording rules that are on can surface injected entries, but source-system prevention is upstream.",
-				Limitation: "Corpus write paths are not owned by the proxy. The built-in wording rules are optional and off by default.",
+				Limitation: "Corpus write paths are not owned by the proxy. Wording rules match known phrases and are optional.",
 			},
 			{
 				ID:       "ATLAS12",
@@ -111,8 +111,8 @@ func MITREATLAS() Framework {
 				Name:       "Structured Self-Modeling",
 				Status:     StatusPartial,
 				Features:   []string{featureSimulate},
-				Evidence:   "Simulation exercises structured prompt manipulation when the built-in wording rules are on.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Evidence:   "Simulation exercises structured prompt manipulation when the wording rules are on.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "ATLAS14",

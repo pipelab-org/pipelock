@@ -61,7 +61,7 @@ func NISTAIRMF() Framework {
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureMCPToolScanning, featureBrowserShield, featureMCPSessionBinding, featureToolChainDetection},
 				Evidence:   "MCP tool scanning and session binding detect rug-pull drift; response scanning runs any wording rules that are on.",
-				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
+				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
 				ID:         "GENAI_PROVENANCE",

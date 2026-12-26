@@ -120,7 +120,7 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 	}
 }
 
-// No wording rule runs by default, so nothing about injected text is "covered".
+// Wording rules match known phrases, so nothing about injected text is "covered".
 func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 	partial := map[string]bool{
 		frameworkOWASPMCPTop10 + "/MCP03":       true,
@@ -144,7 +144,7 @@ func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 				continue
 			}
 			seen++
-			if c.Status != StatusPartial || !strings.Contains(c.Limitation, "built-in wording rules are optional and off by default") {
+			if c.Status != StatusPartial || !strings.Contains(strings.ToLower(c.Limitation), "wording rules match known phrases and are optional") {
 				t.Errorf("%s/%s = %q, limitation %q", f.ID, c.ID, c.Status, c.Limitation)
 			}
 		}

@@ -22,10 +22,10 @@ trigger fields.
 |----|------|----------|--------|
 | MCP01:2025 | Token Mismanagement & Secret Exposure | **Strong** | Shipped |
 | MCP02:2025 | Privilege Escalation via Scope Creep | **Moderate** | Shipped |
-| MCP03:2025 | Tool Poisoning | **Strong** | Shipped |
+| MCP03:2025 | Tool Poisoning | **Moderate** | Shipped |
 | MCP04:2025 | Software Supply Chain Attacks & Dependency Tampering | **Moderate** | Shipped |
 | MCP05:2025 | Command Injection & Execution | **Strong** | Shipped |
-| MCP06:2025 | Intent Flow Subversion | **Strong** | Shipped |
+| MCP06:2025 | Intent Flow Subversion | **Partial** | Shipped |
 | MCP07:2025 | Insufficient Authentication & Authorization | **Partial** | Roadmap |
 | MCP08:2025 | Lack of Audit and Telemetry | **Strong** | Shipped |
 | MCP09:2025 | Shadow MCP Servers | **Moderate** | Shipped |
@@ -83,7 +83,7 @@ trigger fields.
 
 **Configuration:** `mcp_tool_scanning`
 
-**Gap:** Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
+**Gap:** A tool whose description was bad from the start isn't flagged unless it uses known wording. Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
 
 ---
 
@@ -135,7 +135,7 @@ trigger fields.
 
 **Configuration:** `response_scanning`, `request_body_scanning`
 
-**Gap:** Pipelock uses deterministic pattern matching, not ML-based classification. Novel injection phrasing not matching any pattern variant will pass through. Pattern coverage is continuously expanded based on adversarial testing.
+**Gap:** Pipelock uses deterministic pattern matching, not ML-based classification. It doesn't detect prompt injection in general: phrasing that doesn't match a rule passes through.
 
 ---
 
