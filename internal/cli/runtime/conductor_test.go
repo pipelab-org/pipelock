@@ -1214,7 +1214,8 @@ func TestApplyConductorPolicyBundleWithBundleResolutionErrorPreservesCoverage(t 
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, signer := newConductorApplyTestServer(t)
+	// The bundle below is silent on wording, so the follower's own choice holds.
+	s, signer := newConductorApplyTestServerWithConfig(t, "prompt_injection_detection:\n  enabled: true\n")
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 	if err := os.Remove(filepath.Join(xdgDataHome, "pipelock", "rules", rules.StandardBundleName, "bundle.lock")); err != nil {
 		t.Fatalf("remove standard bundle lock: %v", err)
@@ -1230,6 +1231,19 @@ func TestApplyConductorPolicyBundleWithBundleResolutionErrorPreservesCoverage(t 
 		t.Fatalf("valid conductor apply should preserve local bundle coverage and reload despite rules-dir error: %v", err)
 	}
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
+}
+
+// Wording detection is each follower's own choice. If signed bundles are ever
+// allowed to carry it, the merge must first learn to undo a bundle's choice.
+func TestApplyConductorPolicyBundleRefusesWordingSection(t *testing.T) {
+	s, signer := newConductorApplyTestServer(t)
+	bundle := signedRuntimePolicyBundle(t, signer, "wording-section", 1, "", "mode: strict\napi_allowlist:\n  - api.vendor.example\nprompt_injection_detection:\n  enabled: true\n")
+	if _, err := s.ApplyConductorPolicyBundle(bundle, ConductorApplyOptions{Resolver: signer.resolver()}); !errors.Is(err, conductor.ErrForbiddenBundleSection) {
+		t.Fatalf("apply = %v, want ErrForbiddenBundleSection", err)
+	}
+	if section := s.proxy.CurrentConfig().PromptInjectionDetection; section != nil {
+		t.Fatalf("a refused bundle changed the wording section: %+v", section)
+	}
 }
 
 func TestApplyConductorPolicyBundleFailsClosed(t *testing.T) {

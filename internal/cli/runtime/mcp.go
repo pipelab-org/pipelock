@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -338,11 +339,19 @@ func mcpResponseLogFields(opts mcp.MCPProxyOpts) (action, trust, server string) 
 
 func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	action, trust, server := mcpResponseLogFields(opts)
-	// One global wording control governs every phrase-only check, so the
-	// startup line reports that setting, with allow shown as off.
+	// The startup line reports the wording setting for text, with allow shown as
+	// off. A bundle's tool rules, or the check an acknowledgment asks for, can be
+	// on by themselves. What they find follows other settings, so the line says
+	// on, not block.
 	wording := opts.Scanner.PromptInjectionMode()
 	if wording == config.ActionAllow {
 		wording = "off"
+		toolCfg := opts.ToolCfg
+		bundleRule := func(p *tools.ExtraPoisonPattern) bool { return p != nil && p.Re != nil && p.Name != "" }
+		if toolCfg != nil && (opts.Scanner.OperatorLanguageMode() != config.ActionAllow && slices.ContainsFunc(toolCfg.ExtraPoison, bundleRule) ||
+			toolCfg.CredentialAcks.CoversServer(opts.ServerName)) {
+			wording = "on (tool definitions only)"
+		}
 	}
 	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
 }
@@ -638,7 +647,7 @@ func mcpCmdWithAuditLoggerFactory(newAuditLogger mcpAuditLoggerFactory) *cobra.C
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "MCP (Model Context Protocol) security scanning",
-		Long: `Scan MCP JSON-RPC 2.0 responses for prompt injection and inbound generic credentials before they reach the agent.
+		Long: `Scan MCP JSON-RPC 2.0 responses for inbound generic credentials, and any wording rules that are on, before they reach the agent.
 
 Examples:
   mcp-server | pipelock mcp scan
@@ -658,16 +667,16 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for inbound credentials and configured phrases",
+		Short: "Scan MCP responses from stdin for inbound credentials and wording rules that are on",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for generic inbound credentials and, when a wording rule is
-on, for prompt-injection phrases.
+text content blocks for generic inbound credentials, and for any wording rules
+that are on. The built-in prompt-injection wording rules are off by default.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
 For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
-before forwarding, and requests are scanned for DLP leaks and injection in tool
-arguments.
+before forwarding, and requests are scanned for DLP leaks. Tool arguments are
+checked for injection phrases only when a phrase rule is on.
 
 Exit code 0 only if every response was scanned by the checks that are on and all
 were clean (the wording check is off with prompt_injection_detection.enabled:
@@ -732,6 +741,13 @@ Examples:
 			defer sc.Close()
 			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
 			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+			if cfg.PromptInjectionNotice() == "" && sc.PromptInjectionMode() == config.ActionAllow {
+				if cfg.MCPToolScanning.Enabled && len(bundleResult.ToolPoison) > 0 {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanToolWordingOnly)
+				} else {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanNoWordingRules)
+				}
+			}
 
 			// A nil toolCfg tells ScanStreamResult the operator explicitly
 			// disabled mcp_tool_scanning (RuntimeMCPScan auto-enables it
@@ -779,6 +795,12 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output results as JSON (one object per line)")
 	return cmd
 }
+
+// mcpScanNoWordingRules keeps a clean text verdict from implying a phrase check.
+const mcpScanNoWordingRules = "pipelock: no wording rule is on, so prompt-injection phrases weren't checked"
+
+// mcpScanToolWordingOnly covers an installed bundle with only tool rules.
+const mcpScanToolWordingOnly = "pipelock: only tool definitions are checked for phrases, by rules from installed bundles; no wording rule reads other text"
 
 const mcpRequestAuditModeWarning = "pipelock: some configured MCP request block and ask actions are observed; other checks, floors, limits, redirect, defer and responses still apply"
 
@@ -833,12 +855,12 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 
 	cmd := &cobra.Command{
 		Use:   "proxy [flags] [-- COMMAND [ARGS...]]",
-		Short: "Proxy an MCP server, scanning responses for prompt injection",
+		Short: "Proxy an MCP server, scanning requests and responses",
 		Long: `Launches an MCP server subprocess and proxies its stdio transport with
 bidirectional scanning:
 
-  - Responses (server->client) are scanned for prompt injection before forwarding.
-  - Requests (client->server) are scanned for DLP leaks and injection in tool arguments.
+  - Responses (server->client) are scanned for credentials, and for any wording rules that are on.
+  - Requests (client->server) are scanned for secret leaks, and for any wording rules that are on.
 
 Response action is controlled by response_scanning.action (warn/block/strip; legacy ask is deprecated and fails closed as block).
 Request action is controlled by mcp_input_scanning.action (warn/block).
@@ -1085,6 +1107,12 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: agent profile %q exists but license has expired; using default profile\n", agentName)
 				} else {
 					bootSC.Close()
+					switch disabledProfileReason(cfg, agentName, known) {
+					case profileLicenseUnavailable:
+						return fmt.Errorf("agent profile %q is configured but disabled by the license check: %s", agentName, config.LicenseDisabledProfileRefusal)
+					case profileBuildUnsupported:
+						return fmt.Errorf("agent profile %q is configured but this build does not support agent profiles", agentName)
+					}
 					return fmt.Errorf("unknown agent profile %q", agentName)
 				}
 			}
@@ -1197,7 +1225,6 @@ Key-free evidence capture:
 				return fmt.Errorf("create MCP audit logger: %w", err)
 			}
 			defer auditLogger.Close()
-			wirePromptInjectionAudit(sc, auditLogger)
 			announcePromptInjectionPolicy(cfg, auditLogger, cmd.ErrOrStderr())
 			upstreamDialContext := verifiedDialContext(
 				mcp.NewMetadataSafeDialContext(func() *scanner.Scanner { return sc }),
@@ -1297,6 +1324,12 @@ Key-free evidence capture:
 				return emitErr
 			}
 			defer func() { _ = mcpEmitter.Close() }()
+			// Derive the protocol logger after installing the audit sinks.
+			// The HTTP bridge uses the root logger and verifies its own
+			// credential independently of the MCP launch.
+			launch := edition.LaunchAttribution(agentName, resolved)
+			protocolLogger := auditLogger.WithAttribution(launch)
+			wirePromptInjectionAudit(sc, protocolLogger)
 
 			// Build CEE deps when cross-request detection is enabled.
 			var cee *mcp.CEEDeps
@@ -1688,7 +1721,7 @@ Key-free evidence capture:
 				}
 			}()
 			sc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
-				emitDLPWarn(auditLogger, nil, receiptEmitter, ctx, patternName, severity)
+				emitDLPWarn(protocolLogger, nil, receiptEmitter, ctx, patternName, severity)
 			})
 
 			// Envelope emitter: create when mediation_envelope.enabled=true.
@@ -1834,7 +1867,7 @@ Key-free evidence capture:
 						},
 						UpstreamHeaders: extraHeaders,
 						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
+						AuditLogger: protocolLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
 						InputCfg: inputCfg, RequestBodyCfg: &cfg.RequestBodyScanning,
 						ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1903,7 +1936,7 @@ Key-free evidence capture:
 					wsOpts := mcp.MCPProxyOpts{
 						TaskOperatorAPI: taskOperatorAPI,
 						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger,
+						AuditLogger: protocolLogger,
 						InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
 						CEE: cee, Store: store, Baseline: baselineChecker,
@@ -1962,7 +1995,7 @@ Key-free evidence capture:
 				httpOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
 					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2127,7 +2160,7 @@ Key-free evidence capture:
 				proxyOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
 					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2324,7 +2357,7 @@ Key-free evidence capture:
 			proxyOpts := mcp.MCPProxyOpts{
 				TaskOperatorAPI: taskOperatorAPI,
 				Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-				AuditLogger: auditLogger,
+				AuditLogger: protocolLogger,
 				InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 				KillSwitch: ks, ChainMatcher: chainMatcher,
 				CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2370,6 +2403,7 @@ Key-free evidence capture:
 					return err
 				}
 				defer releaseRecorder()
+				method, _, _ := launch.Fields()
 				bridge, bridgeErr := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
 					Rec:              proxyOpts.Rec,
 					Context:          ctx,
@@ -2384,7 +2418,7 @@ Key-free evidence capture:
 					V2ReceiptEmitter: v2ReceiptEmitter,
 					ReceiptGroup:     receiptGroup,
 					EnvelopeEmitter:  envEmitter,
-					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound},
+					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound, SelectionMethod: method},
 					ChildAgent:       resolved,
 					OperatorListener: operatorLn,
 				})

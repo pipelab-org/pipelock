@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -31,7 +32,7 @@ func benchmarkSustainedNovel(b *testing.B, a2a bool) {
 		{"TokenLeadingSpace", 1}, {"MessageLeadingSpace", 24},
 	} {
 		b.Run(size.name, func(b *testing.B) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.A2AScanning.Enabled = true
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()

@@ -874,6 +874,37 @@ func TestCoverageCertVerify_Execute(t *testing.T) {
 	}
 }
 
+func TestSessionBelongsToAgent_ControlRecordDiagnostic(t *testing.T) {
+	open := receipt.Receipt{ActionRecord: receipt.ActionRecord{
+		Actor: coverageCertControlActor, SessionControl: &receipt.SessionControl{
+			Kind: receipt.SessionControlOpen, Open: &receipt.SessionOpen{},
+		},
+	}}
+	traffic := receipt.Receipt{ActionRecord: receipt.ActionRecord{Actor: "reader"}}
+	for _, tc := range []struct {
+		name         string
+		extra        string
+		onlyControls bool
+	}{
+		{"proxy session record", "reader", true},
+		{"another traffic label", "editor", false},
+		{"proxy label on traffic", coverageCertControlActor, false},
+		{"anonymous request", coverageCertAnonymousActor, false},
+		{"unattributed request", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := []receipt.Receipt{open, traffic, {ActionRecord: receipt.ActionRecord{Actor: tc.extra}}}
+			ok, err := sessionBelongsToAgent("proxy", records, "reader")
+			if ok || err == nil || !strings.Contains(err.Error(), "mixed actors") {
+				t.Fatalf("expected refusal, got %t, %v", ok, err)
+			}
+			if strings.Contains(err.Error(), "session-control records") != tc.onlyControls {
+				t.Fatalf("misleading cause of refusal: %v", err)
+			}
+		})
+	}
+}
+
 // TestSessionBelongsToAgent_AnonymousTolerance is the regression guard for the
 // coverage-cert generate mixed-actor bug: a normal single-agent session mixes
 // the "pipelock" session-control actor with unattributed "anonymous" request

@@ -954,6 +954,28 @@ The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER`
 
 Legacy evidence readers such as `pipelock logs`, `pipelock report`, dashboard evidence views, and fleet reports refuse v3. `pipelock doctor` checks writer prerequisites and directs you to the verifier for v3 evidence. The [reader inventory](../security/receipt-readers.json) lists each reader's role. Plan which workflows need legacy evidence before switching a recorder directory.
 
+### Count caller assertions
+
+For a v3 reader that lists `--caller-summary` in its help, run either command.
+
+```bash
+pipelock verify-receipt --key "$signer" --caller-summary "$stream"
+pipelock-verifier v3 --key "$signer" --caller-summary "$stream"
+```
+
+The Go commands keep the verification JSON on standard output. A separate
+line on standard error counts v3 action records for a pinned `VALID` result.
+`none` means the record makes no caller authentication assertion.
+`mcp_door_verified` means the mediator recorded a caller verified by the MCP
+HTTP listener. The verifier checks the signed statement. It does not repeat
+the original authentication or print the caller's identifiers in the summary.
+
+Several phases of one decision can each carry an assertion. The counts cannot
+tell you how many clients connected or how the proxy selected a policy.
+Unpinned results, accepted gaps and incomplete histories leave the summary
+unavailable. Legacy receipts lack this field. Treat a v1 actor as a recorded
+label even when its signature and chain verify.
+
 ## Audit Packet v0 schema
 
 The canonical packet schema lives at [`sdk/audit-packet/`](../../sdk/audit-packet/).

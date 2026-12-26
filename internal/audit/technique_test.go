@@ -49,7 +49,6 @@ func TestTechniqueForScanner_AllMappedEntries(t *testing.T) {
 		{"mcp_header_dlp", "T1048"},
 		{"mcp_header_injection", "T1059"},
 		{"mcp_tool_scanning", "T1195.002"},
-		{"context", "T1190"},
 		{"core_dlp", "T1048"},
 		{"core_ssrf", "T1046"},
 		{"core_response", "T1059"},
@@ -135,6 +134,7 @@ func TestTechniqueForChainPattern_PersistReturnsT1053(t *testing.T) {
 
 func TestTechniqueForScanner_UnknownReturnsEmpty(t *testing.T) {
 	unknowns := []string{
+		"context",
 		"",
 		"nonexistent",
 		"kill_switch_deny",
@@ -171,7 +171,7 @@ func TestTechniqueMap_NoDuplicateKeys(t *testing.T) {
 	// This test is a compile-time guarantee in Go (duplicate map keys are a
 	// compile error), but we verify the map has the expected number of entries
 	// to catch accidental deletions during refactoring.
-	const expectedEntries = 44
+	const expectedEntries = 43
 	if len(techniqueMap) != expectedEntries {
 		t.Errorf("techniqueMap has %d entries, expected %d (was an entry added or removed?)", len(techniqueMap), expectedEntries)
 	}

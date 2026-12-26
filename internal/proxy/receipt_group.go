@@ -159,15 +159,17 @@ func (p *Proxy) receiptWarningContext(ctx context.Context, admission receipt.Emi
 	return receipt.WithDLPWarningBudget(ctx, e, admission)
 }
 
-func refuseReceiptAdmission(w http.ResponseWriter, err error) {
+func refuseReceiptAdmission(w http.ResponseWriter, err error, activity *handlerDecision) {
+	// This local refusal uses a plain 503 without a policy reason header.
+	activity.finish(config.ActionBlock)
 	writeHTTPError(w, receipt.NativeAdmissionRefusalText(err), http.StatusServiceUnavailable)
 }
 
-func refuseReceiptCapacity(w http.ResponseWriter, err error) bool {
+func refuseReceiptCapacity(w http.ResponseWriter, err error, activity *handlerDecision) bool {
 	if !isNativeCapacityStop(err) {
 		return false
 	}
-	refuseReceiptAdmission(w, ael.ErrCapacity)
+	refuseReceiptAdmission(w, ael.ErrCapacity, activity)
 	return true
 }
 

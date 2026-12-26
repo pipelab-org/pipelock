@@ -95,7 +95,11 @@ canary_tokens:
       value: "sk-canary-4eC39HqLyjWDarjtT1zdp7dc"
 
 # ── Response / Injection Scanning ─────────────────────────────
-# Built-in default prompt-injection patterns and normalization.
+# This harness runs injection cases, so it opts in to the built-in phrase rules.
+# They are off by default and don't detect prompt injection in general.
+prompt_injection_detection:
+  enabled: true
+
 response_scanning:
   enabled: true
   action: block

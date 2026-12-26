@@ -225,21 +225,34 @@ const maxResponseScanningScore = 10
 func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCategory {
 	score := 0
 	if cfg.ResponseScanning.Enabled {
-		score += 7 // inspection on; the number of wording rules is not scored
+		score += 7 // inspection on; wording rules are optional and not scored
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
 			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
+			// States the score only. What block would change depends on the wording
+			// policy and each MCP server's trust, which this line can't sum up.
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
-				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
+				Message:  fmt.Sprintf("Response scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.ResponseScanning.Action),
 			})
 		}
-		if cfg.PromptInjectionMode() == config.ActionAllow {
+		switch cfg.PromptInjectionMode() {
+		case config.ActionWarn:
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
 				Category: CategoryPhraseCheck,
-				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
+				Message:  "prompt_injection_detection.action is warn, so phrase matches are logged and never stopped, whatever response_scanning.action says. This doesn't change the score.",
+			})
+		case config.ActionAllow:
+			bundles := " unless an installed bundle adds a rule"
+			if cfg.OperatorLanguageMode() == config.ActionAllow {
+				bundles = "" // enabled: false turns those off too
+			}
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: CategoryPhraseCheck,
+				Message:  "This config has no wording rule on, so ordinary web pages aren't checked for prompt-injection phrases" + bundles + ". Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {
@@ -269,14 +282,14 @@ func scoreMCPToolScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCat
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "MCP Tool Scanning",
-				Message:  fmt.Sprintf("Tool scanning action is %q — poisoned tool descriptions won't be blocked", cfg.MCPToolScanning.Action),
+				Message:  fmt.Sprintf("Tool scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.MCPToolScanning.Action),
 			})
 		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "MCP Tool Scanning",
-			Message:  "MCP tool scanning is disabled — tool poisoning and rug-pull attacks won't be detected",
+			Message:  "MCP tool scanning is disabled — changed tool definitions (rug pulls) won't be detected",
 		})
 	}
 	return ScoreCategory{Name: "MCP Tool Scanning", Score: min(score, maxMCPToolScanningScore), MaxScore: maxMCPToolScanningScore, Detail: fmt.Sprintf("action=%s", cfg.MCPToolScanning.Action)}
@@ -403,7 +416,7 @@ func scoreMCPInputScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Input Scanning",
-			Message:  "MCP input scanning is disabled — agent-to-server DLP and injection checks are off",
+			Message:  "MCP input scanning is disabled — agent-to-server DLP checks are off",
 		})
 	}
 	return ScoreCategory{Name: "MCP Input Scanning", Score: min(score, maxMCPInputScanningScore), MaxScore: maxMCPInputScanningScore}

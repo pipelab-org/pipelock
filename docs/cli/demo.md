@@ -29,12 +29,9 @@ Each scenario simulates an attack vector AI agents face in production:
 | Scenario | What it demonstrates |
 |---|---|
 | Credential Exfiltration | A secret smuggled into an outbound URL, caught by DLP |
-| Prompt Injection | Injection patterns in fetched content, caught by response scanning |
 | Cloud Metadata SSRF | A cloud metadata endpoint probe, caught by SSRF protection |
 | Data Exfiltration via Paste Service | An upload to a known exfiltration destination, caught by the domain blocklist |
-| MCP Response Injection | Injection inside an MCP tool result |
 | MCP Input Secret Leak | A secret inside MCP tool-call arguments |
-| MCP Tool Description Attack | A poisoned tool description in `tools/list` |
 
 ## Signed receipts
 

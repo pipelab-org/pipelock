@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -77,7 +78,7 @@ func TestSSEInjectionTailBoundsAndReset(t *testing.T) {
 }
 
 func BenchmarkGenericSSEInjectionCleanRepeatedContent(b *testing.B) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 	wire := "data: The report\n\ndata:  is ready\n\ndata:  for review.\n\n"
@@ -92,7 +93,7 @@ func BenchmarkGenericSSEInjectionCleanRepeatedContent(b *testing.B) {
 }
 
 func BenchmarkA2AStreamInjectionCleanRepeatedContent(b *testing.B) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 	cfg.A2AScanning.Enabled = true

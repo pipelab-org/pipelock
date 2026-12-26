@@ -483,3 +483,18 @@ func TestDLPWarnHook_ContextCarriesTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestTextDLPMatchAuditFinding(t *testing.T) {
+	for _, tc := range []struct {
+		match TextDLPMatch
+		want  bool
+	}{
+		{TextDLPMatch{PatternName: "example", Warn: true}, true},
+		{TextDLPMatch{PatternName: "example", Warn: true, informational: true}, false},
+		{TextDLPMatch{PatternName: UninspectableEncodedContentPattern}, false},
+	} {
+		if got := tc.match.IsAuditFinding(); got != tc.want {
+			t.Errorf("audit finding for %+v = %t, want %t", tc.match, got, tc.want)
+		}
+	}
+}

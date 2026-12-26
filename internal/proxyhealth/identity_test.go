@@ -70,6 +70,90 @@ func TestGetIdentity(t *testing.T) {
 	}
 }
 
+func TestGetIdentityAttribution(t *testing.T) {
+	// The previous runtime reported the grade alone. In particular, "bound"
+	// cannot tell a listener apart from a source-address mapping.
+	legacy := strings.Replace(validIdentityJSON(t), "config-default", "bound", 1)
+	const current = `"selection_method":"source_ip","policy_binding":"named_profile","caller_authentication":"unverified"`
+	for _, tt := range []struct {
+		name, fields, method, policy, caller string
+	}{
+		{"legacy", "", "unreported", "unreported", "unreported"},
+		{"current", current, "source_ip", "named_profile", "unverified"},
+		{"partial", `"selection_method":"source_ip"`, "", "", ""},
+		{"null", strings.Replace(current, `"unverified"`, "null", 1), "", "", ""},
+		{"repeated", current + `,"caller_authentication":"unverified"`, "", "", ""},
+		{"contradictory grade", strings.Replace(current, "source_ip", "header", 1), "", "", ""},
+		{"unsupported method", strings.Replace(current, "source_ip", "private-text", 1), "", "", ""},
+		{"unsupported policy", strings.Replace(current, "named_profile", "private-text", 1), "", "", ""},
+		{"unsupported proof", strings.Replace(current, "unverified", "private-text", 1), "", "", ""},
+		{"no child proof on health", strings.Replace(current, "unverified", "child_proxy_credential", 1), "", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := legacy
+			if tt.fields != "" {
+				body = strings.Replace(body, `"identity":{`, `"identity":{`+tt.fields+",", 1)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			got, err := GetIdentity(t.Context(), srv.Client(), srv.URL, "")
+			if tt.method == "" {
+				if err == nil || got != nil || strings.Contains(err.Error(), "private-text") {
+					t.Fatal("invalid attribution accepted or echoed")
+				}
+				return
+			}
+			if err != nil || got.ActorAuth != envelope.ActorAuthBound || !got.TrustedForIdentity {
+				t.Fatalf("legacy grade changed: %+v, %v", got, err)
+			}
+			if got.SelectionMethod != tt.method || got.PolicyBinding != tt.policy || got.CallerAuthentication != tt.caller {
+				t.Fatalf("unexpected attribution: %+v", got)
+			}
+		})
+	}
+}
+
+func TestIdentityAttributionConsistency(t *testing.T) {
+	for _, tt := range []struct {
+		name                   string
+		grade                  envelope.ActorAuth
+		method, policy, caller string
+		valid                  bool
+	}{
+		{"legacy resolver", envelope.ActorAuthBound, "unreported", "unreported", "unreported", true},
+		{"unreported with proof", envelope.ActorAuthBound, "unreported", "unreported", "unverified", false},
+		{"default listener", envelope.ActorAuthBound, "listener", "fallback", "unverified", true},
+		{"expired source", envelope.ActorAuthUnknown, "source_ip", "fallback", "unverified", true},
+		{"expired named policy", envelope.ActorAuthUnknown, "source_ip", "named_profile", "unverified", false},
+		{"named default", envelope.ActorAuthConfigDefault, "config_default", "named_profile", "unverified", true},
+		{"downgraded default", envelope.ActorAuthUnknown, "config_default", "fallback", "unverified", true},
+		{"matched header", envelope.ActorAuthMatched, "header", "fallback", "unverified", true},
+		{"unknown query", envelope.ActorAuthSelfDeclared, "query", "fallback", "unverified", true},
+		{"matched query selecting policy", envelope.ActorAuthMatched, "query", "named_profile", "unverified", false},
+		{"empty request", envelope.ActorAuthSelfDeclared, "fallback", "fallback", "unverified", true},
+		{"launch on probe", envelope.ActorAuthBound, "launch", "named_profile", "unverified", false},
+		{"reverse on probe", envelope.ActorAuthBound, "listener", "reverse", "unverified", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := Identity{SelectionMethod: tt.method, PolicyBinding: tt.policy, CallerAuthentication: tt.caller}
+			data, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields, err := decodeObject(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := Identity{ActorAuth: tt.grade}
+			if got.readAttribution(fields) != tt.valid || got.ActorAuth != tt.grade {
+				t.Fatalf("inconsistent result: %+v", got)
+			}
+		})
+	}
+}
+
 func TestGetIdentityRejectsOriginsAndHeaders(t *testing.T) {
 	for _, target := range []string{"", "file:///health", "http://user:private@api.vendor.example", "http://api.vendor.example/health", "http://api.vendor.example/?agent=bound", "http://api.vendor.example/#fragment", "%"} {
 		t.Run(target, func(t *testing.T) {

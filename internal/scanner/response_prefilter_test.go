@@ -214,7 +214,7 @@ func TestScanResponse_CustomBareTopLevelAlternationCannotSkipBranch(t *testing.T
 	t.Fatalf("custom response pattern missing from matches: %+v", result.Matches)
 }
 
-func TestResponsePreFilter_DefaultPatternsRemainGated(t *testing.T) {
+func TestResponsePreFilter_BuiltInPatternsRemainGated(t *testing.T) {
 	s := MustNew(configtest.Defaults())
 	defer s.Close()
 

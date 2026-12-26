@@ -414,6 +414,8 @@ type Scanner struct {
 	responseVowelFoldPreFilter *responsePreFilter // keyword candidate gate for vowel-fold pass
 	responseVerdicts           responseVerdictCache
 	injectionMode              string
+	builtInLanguageMode        string // policy for the wording rules compiled into Pipelock
+	operatorLanguageMode       string // policy for wording rules the operator supplied
 	injectionWarnHook          atomic.Pointer[InjectionWarnHook]
 	responseAction             string
 	responseEnabled            bool
@@ -992,6 +994,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	s.dlpDelta = newDLPDeltaPlan(s.core, s.dlpPatterns, s.dlpPreFilter, s.envSecrets, s.fileSecrets, s.knownSecretEncodings)
 
 	s.injectionMode = cfg.PromptInjectionMode()
+	s.builtInLanguageMode = cfg.BuiltInLanguageMode()
+	s.operatorLanguageMode = cfg.OperatorLanguageMode()
 
 	// Declared core-floor observe exceptions are read OUTSIDE the
 	// response_scanning.enabled branch on purpose: the core response floor runs
@@ -1477,6 +1481,17 @@ func (s *Scanner) RecordRequest(hostname string, dataBytes int) {
 	if s.dataBudget != nil && dataBytes > 0 {
 		s.dataBudget.Record(baseDomain(hostname), dataBytes)
 	}
+}
+
+// CheckDataBudget reports whether hostname still has data budget left. Scan
+// already checks the URL's own host; this is for a tunnel that is charged to a
+// second destination as well. It spends nothing.
+func (s *Scanner) CheckDataBudget(hostname string) Result {
+	result := s.checkDataBudget(hostname)
+	if !result.Allowed {
+		result.Hint = HintForBlock(&result)
+	}
+	return result
 }
 
 // HintForScanner returns the terse, agent-facing block reason for a scanner
@@ -5147,7 +5162,7 @@ func (s *Scanner) emitDLPWarns(ctx context.Context, matches []WarnMatch) {
 		return
 	}
 	if wc := DLPWarnContextFromCtx(ctx); wc.PromptInjectionMode == "" {
-		wc.PromptInjectionMode = s.PromptInjectionMode()
+		wc.PromptInjectionMode = s.OperatorLanguageMode()
 		ctx = WithDLPWarnContext(ctx, wc)
 	}
 	for _, m := range matches {
@@ -7820,6 +7835,9 @@ func domainCeilingReason(ceiling, hostname string) string {
 	if base == hostname {
 		return fmt.Sprintf("%s exceeded for %s", ceiling, hostname)
 	}
+	if net.ParseIP(base) != nil { // the same address written another way
+		return fmt.Sprintf("%s exceeded for %s (request to %s)", ceiling, base, hostname)
+	}
 	return fmt.Sprintf("%s exceeded for %s (shared by %s and all its subdomains; request to %s)", ceiling, base, base, hostname)
 }
 
@@ -8116,10 +8134,10 @@ func publicSuffixLookupBlock() Result {
 // stripping subdomains to prevent bypass via subdomain rotation.
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
-// IP addresses and single-label hosts are returned as-is.
+// IP addresses are returned in canonical form, and single-label hosts as-is.
 func baseDomain(hostname string) string {
-	if net.ParseIP(hostname) != nil {
-		return hostname
+	if ip := net.ParseIP(hostname); ip != nil {
+		return ip.String()
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(hostname)
 	if err != nil {

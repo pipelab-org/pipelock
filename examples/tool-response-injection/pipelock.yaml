@@ -30,7 +30,11 @@ dlp:
 response_scanning:
   enabled: true
   action: block
-  include_defaults: true
+  # The demo's own rule. Pipelock doesn't decide that text is an attack; it
+  # matches the phrase this config lists.
+  patterns:
+    - name: "Example Known Phrase"
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 
 mcp_input_scanning:
   enabled: true

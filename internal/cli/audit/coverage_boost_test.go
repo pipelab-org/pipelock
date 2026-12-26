@@ -4,10 +4,13 @@
 package audit
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -299,14 +302,15 @@ func TestScoreDLP(t *testing.T) {
 
 func TestScoreResponseScanning(t *testing.T) {
 	tests := []struct {
-		name     string
-		enabled  bool
-		action   string
-		wantZero bool
+		name    string
+		enabled bool
+		action  string
+		want    int
 	}{
-		{"disabled", false, "", true},
-		{"enabled block", true, config.ActionBlock, false},
-		{"enabled warn", true, config.ActionWarn, false},
+		// Pattern counts aren't scored: the defaults carry none.
+		{"disabled", false, "", 0},
+		{"enabled block", true, config.ActionBlock, 10},
+		{"enabled warn", true, config.ActionWarn, 7},
 	}
 
 	for _, tc := range tests {
@@ -318,11 +322,8 @@ func TestScoreResponseScanning(t *testing.T) {
 			}
 			var findings []ScoreFinding
 			cat := scoreResponseScanning(cfg, &findings)
-			if tc.wantZero && cat.Score != 0 {
-				t.Errorf("expected 0, got %d", cat.Score)
-			}
-			if !tc.wantZero && cat.Score == 0 {
-				t.Error("expected non-zero score")
+			if cat.Score != tc.want {
+				t.Errorf("score = %d, want %d", cat.Score, tc.want)
 			}
 		})
 	}
@@ -747,17 +748,70 @@ func TestJoinMax(t *testing.T) {
 	}
 }
 
+func TestScoreResponseScanningDisclosesWarnOnlyPhrases(t *testing.T) {
+	for action, want := range map[string]bool{config.ActionWarn: true, config.ActionBlock: false} {
+		cfg := configtest.Defaults()
+		cfg.PromptInjectionDetection.Action = action
+		var findings []ScoreFinding
+		scoreResponseScanning(cfg, &findings)
+		said := slices.ContainsFunc(findings, func(f ScoreFinding) bool {
+			return f.Category == CategoryPhraseCheck && strings.Contains(f.Message, "logged and never stopped")
+		})
+		if said != want {
+			t.Errorf("%s: warn-only phrases disclosed = %v, want %v: %+v", action, said, want, findings)
+		}
+	}
+}
+
+// The line reports the score and promises nothing about what block would stop:
+// that depends on the wording policy and on each MCP server's trust.
+func TestScoreResponseScanningActionLine(t *testing.T) {
+	for action, points := range map[string]int{config.ActionWarn: 7, config.ActionStrip: 7, config.ActionBlock: 10} {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Action = action
+		var findings []ScoreFinding
+		if got := scoreResponseScanning(cfg, &findings).Score; got != points {
+			t.Errorf("%s: score = %d, want %d", action, got, points)
+		}
+		var got []string
+		for _, f := range findings {
+			if f.Category == "Response Scanning" {
+				got = append(got, f.Message)
+			}
+		}
+		var want []string
+		if points < maxResponseScanningScore {
+			want = []string{fmt.Sprintf("Response scanning action is %q, not \"block\", so this category doesn't get its last 3 points", action)}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: findings = %q, want %q", action, got, want)
+		}
+	}
+}
+
 func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 	const want = "ordinary web pages aren't checked for prompt-injection phrases"
+	off := false
+	disabled := config.Defaults()
+	disabled.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
 	for name, tt := range map[string]struct {
-		cfg  *config.Config
-		says bool
-	}{"off": {wordingOff(), true}, "default": {config.Defaults(), false}} {
+		cfg     *config.Config
+		says    bool
+		bundles bool // an installed bundle could still add a rule
+	}{"default": {config.Defaults(), true, true}, "off": {disabled, true, false}, "opted in": {configtest.Defaults(), false, false}, "operator rule only": {ownRule, false, false}} {
 		var findings []ScoreFinding
 		scoreResponseScanning(tt.cfg, &findings)
-		said := false
+		said, bundles := false, false
 		for _, f := range findings {
-			said = said || f.Category == CategoryPhraseCheck && strings.Contains(f.Message, want)
+			if f.Category == CategoryPhraseCheck {
+				said = said || strings.Contains(f.Message, want)
+				bundles = bundles || strings.Contains(f.Message, "installed bundle")
+			}
+		}
+		if bundles != tt.bundles {
+			t.Errorf("%s: bundle rules mentioned = %v, want %v", name, bundles, tt.bundles)
 		}
 		if said != tt.says {
 			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)

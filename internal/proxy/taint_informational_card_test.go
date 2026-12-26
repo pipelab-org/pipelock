@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -47,6 +48,7 @@ func TestSSEInformationalCardDoesNotCorroborateWording(t *testing.T) {
 		for _, transport := range []string{"forward", "intercept"} {
 			t.Run(tc.name+"/"+transport, func(t *testing.T) {
 				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					configtest.EnableBuiltInLanguageRules(cfg)
 					cfg.Taint.Enabled = true
 					cfg.Taint.Policy = tc.policy
 					cfg.ForwardProxy.Enabled = true

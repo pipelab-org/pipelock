@@ -7,10 +7,11 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestScansSeePastUnicodeFormatCharacters(t *testing.T) {
-	cfg := testConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns,
 		config.ResponseScanPattern{Name: "Normalization witness", Regex: `\bnormalization witness\b`})
 	s := MustNew(cfg)

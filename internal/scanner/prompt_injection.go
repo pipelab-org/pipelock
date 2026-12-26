@@ -42,6 +42,23 @@ func (s *Scanner) PromptInjectionMode() string {
 	return s.injectionMode
 }
 
+// BuiltInLanguageMode is the policy for the wording rules compiled into
+// Pipelock: allow unless the config asks for them.
+func (s *Scanner) BuiltInLanguageMode() string {
+	if s == nil {
+		return config.ActionAllow
+	}
+	return s.builtInLanguageMode
+}
+
+// OperatorLanguageMode is the policy for wording rules the operator supplied.
+func (s *Scanner) OperatorLanguageMode() string {
+	if s == nil {
+		return config.ActionBlock
+	}
+	return s.operatorLanguageMode
+}
+
 // ReportInjectionWarnings records dedicated wording findings, including tool
 // poisoning wording that does not use the general response regexes.
 func (s *Scanner) ReportInjectionWarnings(ctx context.Context, names []string) {

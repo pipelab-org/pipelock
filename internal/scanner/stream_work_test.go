@@ -16,7 +16,7 @@ import (
 )
 
 func TestStreamResponseWorkParity(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	var roll RollingResponse
 	ctx := t.Context()
@@ -56,7 +56,7 @@ func TestStreamResponseEventBounds(t *testing.T) {
 }
 
 func TestStreamResponseCanceledParity(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	var roll RollingResponse
 	var work ResponseEvent

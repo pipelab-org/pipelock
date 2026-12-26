@@ -34,6 +34,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -85,6 +86,7 @@ type wsRelay struct {
 	agent                  string
 	metricAgent            string
 	actorAuth              envelope.ActorAuth  // provenance of agent identity; gates CEE session-key namespacing
+	attribution            edition.Attribution // local audit snapshot for this relay
 	correlation            audit.CorrelationID // vetted emit.correlation_header tag from the upgrade request
 	clientIP               string
 	requestID              string
@@ -350,11 +352,13 @@ func (p *Proxy) recordWSRelayCompletion(stats wsRelayStats, revoked bool) {
 
 // handleWebSocket handles /ws WebSocket proxy requests.
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportWS)
+	defer activity.finishResponse(w.Header())
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -381,10 +385,11 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	w = p.withAdaptiveRefusal(w, refusalOpts)
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	var v3AdmissionID string
 	var upstreamAdmitted bool
 	emitWebSocketReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
@@ -457,7 +462,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log := p.logger.With("agent", agent).WithCorrelation(correlation)
+	attribution := AttributionFromContext(r.Context())
+	log := p.logger.With("agent", agent).WithCorrelation(correlation).WithAttribution(attribution)
 
 	// Extract and validate target URL. Uses the same extraction logic as /fetch
 	// to handle unencoded '&' in target URLs without silent truncation.
@@ -512,7 +518,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	sentResult := evidence.sentURL(sc, targetURL, result, urlBlocked)
 	evidence.allows(SiteWSURLTarget, sentResult.CredentialAudienceAllows)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportWS, "WS", targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -723,7 +729,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wsHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, wsHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, wsHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(wsHeaderReceiptErr)
@@ -950,6 +956,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if evidence.refused() {
+		// This local refusal uses a plain 503 without a policy reason header.
+		activity.finish(config.ActionBlock)
 		writeHTTPError(w, "WebSocket evidence unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -1404,6 +1412,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.metrics.IncrActiveWS()
+	activity.finish(config.ActionAllow)
 	log.LogWSOpen(targetURL, clientIP, requestID, agent)
 
 	scanTextFrames := cfg.WebSocketProxy.ScanTextFrames == nil || *cfg.WebSocketProxy.ScanTextFrames
@@ -1429,6 +1438,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		agent:            agent,
 		metricAgent:      id.Profile,
 		actorAuth:        id.Auth,
+		attribution:      attribution,
 		correlation:      correlation,
 		clientIP:         clientIP,
 		requestID:        requestID,
@@ -1596,7 +1606,7 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	var allMatches []scanner.TextDLPMatch
 	var audienceAllows []scanner.CredentialAudienceAllow
 	matchedHeaders := make([]string, 0, 2)
-	var scanIncomplete bool
+	var scanIncomplete, hasWarning bool
 	var headerObservation httpEgressObservation
 	defer func() {
 		// Record audience allows only when the whole header scan finished
@@ -1655,6 +1665,7 @@ scanHeaders:
 				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
 					headerObservation.drops = append(headerObservation.drops, droppedBodyDLPMatch{match: match, reason: dropReason})
 				}); len(infoMatches) > 0 {
+					hasWarning = hasWarning || slices.ContainsFunc(infoMatches, scanner.TextDLPMatch.IsAuditFinding)
 					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
 				}
 			}
@@ -1678,6 +1689,9 @@ scanHeaders:
 	}
 	if len(allMatches) == 0 {
 		if unfinished {
+			if hasWarning {
+				return false, false, "", "", "", errIncompleteHeaderWithWarning
+			}
 			return false, false, "", "", "", scanner.ErrTextDLPIncomplete
 		}
 		return false, false, "", "", "", nil
@@ -2051,7 +2065,7 @@ func (r *wsRelay) run(ctx context.Context) wsRelayStats {
 // kept on the relay itself rather than read back off a request that may already
 // be done.
 func (r *wsRelay) auditProvenanceCtx() context.Context {
-	return withCorrelation(context.WithValue(context.Background(), ctxKeyAgentAuth, string(r.actorAuth)), r.correlation)
+	return withCorrelation(withAgentProvenance(context.Background(), r.actorAuth, r.attribution), r.correlation)
 }
 
 func (r *wsRelay) applyFrameRequestPolicy(log *audit.Logger, msg []byte) bool {
@@ -2648,8 +2662,9 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
-		if warnMatches := r.filterClientFrameDLPMatches(crossWarns); len(warnMatches) > 0 {
-			r.egress.matches(SiteWSMessages, warnMatches, false)
+		crossWarns = r.filterClientFrameDLPMatches(crossWarns)
+		if len(crossWarns) > 0 {
+			r.egress.matches(SiteWSMessages, crossWarns, false)
 		}
 	}
 	crossDLP, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(crossDLP, r.targetURL, "websocket_frame")
@@ -2681,7 +2696,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	joinedFindings, _ = r.scanner.FilterTextDLPMatchesForDestination(joinedFindings, r.targetURL, "websocket_frame")
 	r.recordExemptSends(ctx, SiteWSMessages, joinedFindings, labeledWSLookback(tail, msg))
 	crossDLP = r.filterClientFrameDLPMatches(crossDLP)
-	denied := r.handleClientTextFindings(log, crossDLP, crossAddr)
+	denied := r.handleClientTextFindings(log, crossDLP, crossAddr, crossWarns...)
 	r.egress.matches(SiteWSMessages, crossDLP, denied)
 	if denied {
 		return true, true
@@ -2805,23 +2820,39 @@ func isFragmentLabel(label string) bool {
 	return true
 }
 
-func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding) (blocked bool) {
+// wsTextBlockDetail keeps the original receipt pattern separate from the
+// audit reason when text scanning stops without a content finding.
+func wsTextBlockDetail(result BodyScanResult, pattern string) (string, string) {
+	class := bodyBlockDetail(result).Class
+	if class == audit.BlockClassInfrastructureError {
+		detail := scanner.RequestBodyInspectionLimitPrefix + strings.Join(dlpMatchNames(result.DLPMatches), ", ")
+		return scanner.WithCompressionInspectionDetail(detail, result.DLPMatches), class
+	}
+	return result.withAudienceExplanation(pattern), class
+}
+
+func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding, auditWarnings ...scanner.TextDLPMatch) (blocked bool) {
 	if len(dlpMatches) > 0 {
 		names := make([]string, len(dlpMatches))
 		for i, m := range dlpMatches {
 			names[i] = m.PatternName
 		}
 		wsBundleRules := dlpBundleRules(dlpMatches)
-		diagnostic := BodyScanResult{DLPMatches: dlpMatches, CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame")}
+		// Cross-message warnings contribute evidence only. Keep enforcement and receipt patterns unchanged.
+		diagnostic := BodyScanResult{
+			DLPMatches:                   scanner.TextDLPResult{Matches: dlpMatches, InformationalMatches: auditWarnings}.Findings(),
+			AddressFindings:              addrFindings,
+			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
+		}
 		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
 		numberOnly := scanner.OnlyInformational(dlpMatches)
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
 			receiptPattern := fmt.Sprintf("DLP match: %s", strings.Join(names, ", "))
-			reason := diagnostic.withAudienceExplanation(receiptPattern)
+			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)
 			r.recordFinding(session.SignalBlock, log, scanner.ScannerDLP, receiptPattern)
 			log.LogWSBlocked(audit.WSBlockedEvent{
 				Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: audit.ScannerDLP,
-				Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
+				Reason: reason, Class: class, ClientIP: r.clientIP, RequestID: r.requestID,
 				Agent: r.agent, AgentAuth: string(r.actorAuth),
 			})
 			r.proxy.metrics.RecordWSScanHit(audit.ScannerDLP)
@@ -2849,13 +2880,13 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 		}
 		if effectiveAction == config.ActionBlock {
 			receiptPattern := fmt.Sprintf("DLP match: %s (escalated)", strings.Join(names, ", "))
-			reason := diagnostic.withAudienceExplanation(receiptPattern)
+			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)
 			r.recordFinding(decide.UpgradedWarningSignal(baseAction, session.SignalZeroPointEnforcement), log, scanner.ScannerDLP, receiptPattern)
 			sessionKey := sessionKeyFor(r.cfg, r.agent, r.clientIP, r.actorAuth)
 			recordAdaptiveUpgrade(log, r.proxy.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(r.escalationLevel()), FromAction: baseAction, ToAction: effectiveAction, Scanner: audit.ScannerDLP, ClientIP: r.clientIP, RequestID: r.requestID})
 			log.LogWSBlocked(audit.WSBlockedEvent{
 				Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: audit.ScannerDLP,
-				Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
+				Reason: reason, Class: class, ClientIP: r.clientIP, RequestID: r.requestID,
 				Agent: r.agent, AgentAuth: string(r.actorAuth),
 			})
 			r.proxy.metrics.RecordWSScanHit(audit.ScannerDLP)
@@ -3241,6 +3272,10 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	}
 
 	receiptPattern := reason
+	// Keep the signed pattern stable. A limit alone is not a secret finding.
+	if detail, _ := bodyInspectionLimitDetail(result, blockCause); detail != "" {
+		reason = detail
+	}
 	// DLP always follows the connection's opening config; promptInjectionHardBlock
 	// records when a live reload turned on prompt-injection blocking.
 	reason = result.refusalTextWithPromptBlock(reason, r.hostname, r.cfg, promptInjectionHardBlock)
@@ -3256,6 +3291,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: scannerLabel,
 			Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth), BodyBytes: result.BodyBytes,
+			Class: bodyBlockDetail(result).Class,
 		})
 		r.proxy.metrics.RecordWSScanHit(scannerLabel)
 		_ = r.emitFrameReceipt(boundaryUpstreamSend, r.clientFrameAdmission, receipt.EmitOpts{
@@ -3338,6 +3374,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: scannerLabel,
 			Reason: blockReason, ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth), BodyBytes: result.BodyBytes,
+			Class: bodyBlockDetail(result).Class,
 		})
 		r.proxy.metrics.RecordWSScanHit(scannerLabel)
 		if result.Action == "" || hardBlock || action != originalAction {
@@ -3430,7 +3467,7 @@ func (r *wsRelay) blockIdentityReload(direction string) bool {
 		return false
 	}
 	r.terminalOnce.Do(func() {
-		r.proxy.logger.LogWSBlocked(audit.WSBlockedEvent{Target: r.targetURL, Scanner: "identity_reload", Reason: stateIdentityReloadReason, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent, AgentAuth: string(r.actorAuth)})
+		r.proxy.logger.WithAttribution(r.attribution).LogWSBlocked(audit.WSBlockedEvent{Target: r.targetURL, Scanner: "identity_reload", Reason: stateIdentityReloadReason, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent, AgentAuth: string(r.actorAuth)})
 		_ = r.emitReceipt(wsFrameEffectBoundary(direction), receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionBlock, Layer: "identity_reload", Pattern: stateIdentityReloadReason, Transport: TransportWS, Method: "WS", Target: r.targetURL, RequestID: r.requestID, Agent: r.agent})
 		r.writeClientClose(ws.StatusPolicyViolation,
 			blockInfoFor(blockreason.AuthorityMismatch, "identity_reload").WithRequestID(r.requestID).CloseFramePayload())
@@ -3474,7 +3511,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	// tail cannot see across the JSON envelope between the halves.
 	fieldTail := extract.NewFieldTailsWithLimit("", r.crossMessageFieldLimit())
 	fieldTail.UseBudget(tailBudget)
-	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
+	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation).WithAttribution(r.attribution)
 	redactionEnabled := r.redaction != nil && r.redaction.required
 
 	baseCtx, nextStreamEvent, releaseStream := scanner.WithStreamSharedDecodes(ctx)
@@ -4180,7 +4217,7 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 
 func (r *wsRelay) denySessionCapacity(direction string) {
 	r.terminalOnce.Do(func() {
-		r.proxy.logger.WithCorrelation(r.correlation).LogWSBlocked(audit.WSBlockedEvent{
+		r.proxy.logger.WithCorrelation(r.correlation).WithAttribution(r.attribution).LogWSBlocked(audit.WSBlockedEvent{
 			Target: r.targetURL, Direction: direction, Scanner: sessionCapacityLayer,
 			Reason: session.ErrCapacity.Error(), ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth),
@@ -4259,7 +4296,7 @@ func (r *wsRelay) upstreamToClient(ctx context.Context, cancel context.CancelFun
 	}()
 	defer r.recoverRelayPanic(cancel, &blocked)
 	frag := &plwsutil.FragmentState{MaxBytes: r.maxMsg}
-	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
+	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation).WithAttribution(r.attribution)
 	crossMessage := newUpstreamCrossMessage(r.crossMessageFieldLimit())
 
 	baseCtx := ctx

@@ -12,13 +12,13 @@ The directories below contain `verify.sh`. A script's presence means a check is 
 | [Docker forward proxy](docker-compose-proxy/README.md) | Route HTTP through a proxy to a Compose-local upstream | Docker Engine, Compose v2, `curl`, Python 3; builds a local image |
 | [Fetch proxy and SSRF](fetch-proxy-ssrf/README.md) | Check clean fetches, private/metadata destination blocks, and response scanning | Local binary, Python HTTP fixture, `curl` |
 | [WebSocket proxy](websocket-proxy/README.md) | Check clean text, secret detection, and binary-frame rejection | Local binary, Go helper programs, Python 3, `curl` |
-| [SSE streaming scan](sse-streaming-scan/README.md) | Forward clean server-sent events and terminate an injection-bearing stream | Local binary, Python upstream, `curl`; reverse-proxy transport |
+| [SSE streaming scan](sse-streaming-scan/README.md) | Forward clean server-sent events and terminate a stream that matches a phrase rule in its config | Local binary, Python upstream, `curl`; reverse-proxy transport |
 | [GraphQL request policy](request-policy-graphql/README.md) | Allow queries and deny protected mutations or malformed operations | Local binary, Python stub, `curl`; HTTP forward proxy |
 | [Canary tokens](canary-tokens/README.md) | Detect synthetic canaries in URL forms | Offline `pipelock check`; no running proxy |
 | [Kill switch](kill-switch/README.md) | Activate and clear a sentinel-file traffic stop while health stays available | Local binary, Python HTTP fixture, `curl` |
 | [Hot reload](hot-reload/README.md) | Tighten policy without restarting the proxy | Local binary, Python HTTP fixture, `curl` |
 | [MCP tool policy](mcp-tool-policy/README.md) | Apply tool-name and argument rules before forwarding a call | Local binary and Python stdio MCP decoy |
-| [Tool poisoning honeypot](tool-poisoning-honeypot/README.md) | Block poisoned tool descriptions and a policy-denied call | Local binary and Python stdio MCP decoy |
+| [Tool poisoning honeypot](tool-poisoning-honeypot/README.md) | Block listed text in tool descriptions and a policy-denied call | Local binary and Python stdio MCP decoy |
 | [MCP media policy](mcp-media-policy/README.md) | Strip JPEG metadata and block audio/video results | Local binary and Python stdio MCP decoy |
 | [Learn and lock](learn-and-lock/README.md) | Learn a behavioral baseline, lock it, and deny a novel call | Local binary and Python stdio MCP decoy; baseline workflow |
 | [Receipt verification](receipt-verify/README.md) | Capture a signed block receipt and reject tampered evidence | Local binary, Python 3, `curl`; generates a signing key |

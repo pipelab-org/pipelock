@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 import zlib
 
-from fixture import CANARY, MAX_HANDLERS, REQUEST_TIMEOUT_SECONDS, BoundedHTTPServer
+from fixture import CANARY, MAX_HANDLERS, REQUEST_TIMEOUT_SECONDS, RESPONSE_SCANNING, BoundedHTTPServer
 
 # A separate parent domain from the HTTP fixture: Pipelock shares one request
 # budget across a parent domain, and one host can run both scenarios.
@@ -298,7 +298,7 @@ def tls_config(port, ca_cert, ca_key, recorder_dir, signing_key):
         "tls_interception": {"enabled": True, "ca_cert": str(ca_cert), "ca_key": str(ca_key)},
         "request_body_scanning": {"enabled": True, "action": "block", "scan_headers": True,
                                   "issuer_bound_session_cookies": True},
-        "response_scanning": {"enabled": True, "action": "block"},
+        "response_scanning": RESPONSE_SCANNING,
         "canary_tokens": {"enabled": True, "tokens": [{"name": "browser-repro", "value": CANARY}]},
         "flight_recorder": {"enabled": True, "dir": str(recorder_dir), "signing_key_path": str(signing_key)},
         "logging": {"format": "json", "output": "stdout", "include_allowed": True, "include_blocked": True},

@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -1259,8 +1261,10 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{
-		{"default", "", "block"},
+		{"default", "", "off"},
+		{"built-in rules on", "prompt_injection_detection:\n  enabled: true\n", "block"},
 		{"global off", "prompt_injection_detection:\n  enabled: false\n", "off"},
+		{"operator rule only", "response_scanning:\n  enabled: true\n  patterns:\n    - {name: Own Rule, regex: purple elephant}\n", "block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := config.LoadBytes([]byte(tc.yaml))
@@ -1275,6 +1279,32 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 			want := "response=block (dlp/trust), wording=" + tc.want + ", trust=untrusted, server=(unnamed)"
 			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc}); got != want {
 				t.Errorf("startup fields = %q, want %q", got, want)
+			}
+			// A bundle with only tool rules still reads tool definitions,
+			// unless wording is turned off altogether.
+			if tc.name == "default" {
+				want = strings.Replace(want, "wording=off", "wording=on (tool definitions only)", 1)
+			}
+			toolCfg := &tools.ToolScanConfig{ExtraPoison: []*tools.ExtraPoisonPattern{{Name: "vendor:rule", Re: regexp.MustCompile("a phrase")}}}
+			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg}); got != want {
+				t.Errorf("startup fields with a tool rule = %q, want %q", got, want)
+			}
+			// An acknowledgment keeps its one check on whatever the setting. An
+			// empty list has none to keep.
+			unset := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc})
+			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: &tools.ToolScanConfig{CredentialAcks: &tools.CredentialAckSet{}}}); got != unset {
+				t.Errorf("startup fields with no acknowledgment = %q, want %q", got, unset)
+			}
+			// Neither does one about another server.
+			toolCfg = &tools.ToolScanConfig{CredentialAcks: &tools.CredentialAckSet{Entries: []config.MCPAcknowledgedFinding{{Server: "vendor", Tool: "lookup", Finding: config.MCPAckFindingRequestDirective}}}}
+			for _, name := range []string{"", "other", "vendor"} {
+				want := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ServerName: name})
+				if name == "vendor" {
+					want = strings.Replace(want, "wording=off", "wording=on (tool definitions only)", 1)
+				}
+				if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ServerName: name, ToolCfg: toolCfg}); got != want {
+					t.Errorf("startup fields for server %q with an acknowledgment = %q, want %q", name, got, want)
+				}
 			}
 		})
 	}
@@ -2077,6 +2107,8 @@ func writeMCPProxyConfig(t *testing.T, evidenceDir, keyPath string, enabled bool
 
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	content := fmt.Sprintf(`mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   action: block

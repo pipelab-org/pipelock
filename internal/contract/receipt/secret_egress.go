@@ -11,9 +11,9 @@ import (
 )
 
 // PayloadSecretEgressDecisionV1Struct carries a registry commitment and a
-// strictly typed decision. It is fixture-only: signature and shape validation
-// do not establish registry membership, policy-reference resolution, producer
-// coverage, receipt durability, or permission to release bytes.
+// strictly typed decision. Signature and shape validation do not establish
+// registry membership, policy-reference resolution, producer coverage, receipt
+// durability, or permission to release bytes.
 // Field order is part of the emitted-byte profile, independently of JCS signing.
 type PayloadSecretEgressDecisionV1Struct struct {
 	RegistryHash string                  `json:"registry_hash"`

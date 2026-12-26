@@ -2223,6 +2223,7 @@ func printReceiptDetails(out io.Writer, r receipt.Receipt, opts receiptPrintOpti
 	}
 	if r.ActionRecord.Actor != "" {
 		printReceiptDisplayField(out, "  Actor:       ", r.ActionRecord.Actor, opts)
+		_, _ = fmt.Fprintln(out, "  The actor is a recorded label. V1 omits caller authentication and how the policy was selected.")
 	}
 	if r.ActionRecord.PolicyHash != "" {
 		printReceiptDisplayField(out, "  Policy Hash: ", r.ActionRecord.PolicyHash, opts)

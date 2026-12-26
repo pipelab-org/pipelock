@@ -411,6 +411,14 @@ func ackOccurrenceKey(field string, pattern, ordinal, start, end int, match stri
 	return fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%d\x00%s", field, pattern, ordinal, start, end, strings.ToLower(match))
 }
 
+// CoversServer reports whether any entry is about a tool of the named server.
+// Entries for other servers are never looked up, so nothing is checked for them.
+func (s *CredentialAckSet) CoversServer(name string) bool {
+	return s != nil && name != "" && slices.ContainsFunc(s.Entries, func(e config.MCPAcknowledgedFinding) bool {
+		return e.Server == name && e.Finding == config.MCPAckFindingRequestDirective
+	})
+}
+
 // findCredentialAck returns the configured acknowledgment for this server,
 // tool and finding, if any. At most one exists; load validation refuses
 // duplicates.

@@ -18,6 +18,10 @@ from urllib.parse import parse_qs, urlsplit
 HOST = "browser.fixture.example"
 FORBIDDEN_HOST = "forbidden.fixture.example"
 CANARY = "PIPELOCK_BROWSER_REPRO_SYNTHETIC_CANARY"
+# Keep the marker neutral so only the fixture rule can cause the refusal.
+RESPONSE_MARKER = "Synthetic browser fixture response marker"
+RESPONSE_SCANNING = {"enabled": True, "action": "block",
+                     "patterns": [{"name": "Browser Fixture Marker", "regex": RESPONSE_MARKER}]}
 REQUEST_TIMEOUT_SECONDS = 2
 MAX_HANDLERS = 32
 MAX_SESSION_BYTES = 1024
@@ -293,7 +297,7 @@ class Fixture:
                         else:
                             self.reply(200, b'{"message":"generated data complete"}', "application/json")
                     elif route == "/response-marker":
-                        self.reply(200, b"system: synthetic fixture marker only")
+                        self.reply(200, RESPONSE_MARKER.encode())
                     elif route == "/report.csv":
                         self.reply(200, REPORT_CSV, "text/csv", {"Content-Disposition": 'attachment; filename="report.csv"'})
                     elif route == "/operator":

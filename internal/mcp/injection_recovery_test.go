@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -28,21 +29,24 @@ func TestInjectionRecoveryMCPConsumers(t *testing.T) {
 			t.Run(mode+"/"+text, func(t *testing.T) {
 				cfg := config.Defaults()
 				cfg.Internal = nil
-				if mode == config.ActionAllow {
+				switch mode {
+				case "omitted":
+					// The shipped default: no built-in rule is on, so the phrase is ordinary text.
+				case config.ActionAllow:
 					enabled := false
 					cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
-				}
-				if mode == config.ActionWarn || mode == config.ActionBlock {
-					cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
-				}
-				if mode == "core_only" {
+				case config.ActionWarn, config.ActionBlock:
+					enabled := true
+					cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled, Action: mode}
+				case "core_only":
+					configtest.EnableBuiltInLanguageRules(cfg)
 					cfg.ResponseScanning.Enabled = false
 				}
 				sc := scanner.MustNew(cfg)
 				defer sc.Close()
 				// Without wording rules, completed inspection still earns recovery.
 				// Blank traffic never does, and a core rule finding doesn't.
-				want := text == "ordinary response" || text != "" && mode == config.ActionAllow
+				want := text == "ordinary response" || text != "" && (mode == config.ActionAllow || mode == "omitted")
 				response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"content": []any{map[string]string{"type": "text", "text": text}}}})
 				if text == "" {
 					response = []byte(`[]`)
@@ -194,13 +198,13 @@ func TestInjectionRecoveryMCPBlankViews(t *testing.T) {
 		{"blank_with_detection_off", config.ActionAllow, map[string]any{"q": "weather report", "cursor": ""}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			if tc.mode == config.ActionAllow {
 				enabled := false
 				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
 			} else {
-				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: tc.mode}
+				cfg.PromptInjectionDetection.Action = tc.mode
 			}
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()

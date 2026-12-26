@@ -404,6 +404,13 @@ func OnlyNonSecretEvidence(matches []TextDLPMatch) bool {
 	return len(matches) > 0
 }
 
+// IsAuditFinding keeps a pattern match visible when policy only warns.
+// Inspection limits and scanner-generated informational notices alone
+// do not establish a content finding.
+func (m TextDLPMatch) IsAuditFinding() bool {
+	return !m.informational && !m.IsInspectionLimit()
+}
+
 // OnlyInformational reports a nonempty set containing no enforcing finding.
 func OnlyInformational(matches []TextDLPMatch) bool {
 	if len(matches) == 0 {

@@ -455,8 +455,8 @@ func validateSingleActorReceipts(sessionID string, receipts []receipt.Receipt) e
 			"view refuses these because one agent's report would disclose another's target URLs, "+
 			"which can carry capability tokens. note that a v1 receipt records the label but not "+
 			"how it was established, so if this session should have only one agent, a caller may "+
-			"have supplied the extra label: set bind_default_agent_identity to make the label "+
-			"infrastructure-bound. for evidence that really does span agents, use the multi-agent "+
+			"have supplied the extra label. bind_default_agent_identity can select a configured default "+
+			"for future traffic. That does not authenticate a caller. For evidence spanning agents, use the multi-agent "+
 			"evidence console",
 		sessionID, len(named), strings.Join(named, ", "))
 }

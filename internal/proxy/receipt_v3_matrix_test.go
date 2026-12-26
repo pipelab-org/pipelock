@@ -392,6 +392,8 @@ type v3TransportExercise struct {
 	redirect      bool
 	responseBody  string
 	contentType   string
+	// upstreamStatus overrides the origin's 200.
+	upstreamStatus int
 }
 
 func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3TransportExercise, observe func()) (int, string) {
@@ -425,6 +427,9 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 			return
 		}
 		w.Header().Set(headerContentType, firstNonEmptyString(exercise.contentType, "text/plain"))
+		if exercise.upstreamStatus != 0 {
+			w.WriteHeader(exercise.upstreamStatus)
+		}
 		_, _ = io.WriteString(w, firstNonEmptyString(exercise.responseBody, "example"))
 	}))
 	t.Cleanup(upstream.Close)

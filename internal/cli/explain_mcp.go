@@ -425,7 +425,8 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
 			if config.IsCoreResponsePatternName(pattern) {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
+				// The match carries only a name, which a configured rule can share.
+				report.Notes = append(report.Notes, pattern+" is the name of a built-in core rule and cannot be suppressed through response_scanning. If the built-in rule matched, prompt_injection_detection.action: warn (or enabled: false) stops phrase matches from refusing responses. If a rule in your config has this name and matched, change its regex, or rename it and then suppress it for this server. If a bundle's rule did, add its ID to rules.disabled.")
 			}
 		}
 	}

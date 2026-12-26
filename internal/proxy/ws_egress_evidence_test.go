@@ -289,6 +289,14 @@ func TestWebSocketEgressEvidenceRequiredHandshake(t *testing.T) {
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	assertWSHandshakeStatus(t, f.addr, addr, http.StatusServiceUnavailable)
+	// This refusal carries no reason header. The listener still counts it.
+	var activity ListenerActivity
+	activity.Start()
+	w := httptest.NewRecorder()
+	f.p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(activity.WithContext(t.Context()), http.MethodGet, "/ws?url=ws://"+addr, nil))
+	if got := activity.Snapshot(); w.Code != http.StatusServiceUnavailable || got.WebSockets != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil {
+		t.Fatalf("evidence refusal: status=%d counts=%+v last=%+v", w.Code, got.WebSockets, got.LastDecision)
+	}
 	run := f.start(t, "unavailable")
 	// Trigger a terminal writer fault (closed recorder) rather than a
 	// report-only interruption so required-mode handshakes fail closed with 503.

@@ -30,10 +30,11 @@ import (
 )
 
 type blockedBodyTestOptions struct {
-	tune    func(*config.Config)
-	header  http.Header
-	prepare func(*http.Request)
-	marker  string
+	onBodyDLP func(map[string]any)
+	tune      func(*config.Config)
+	header    http.Header
+	prepare   func(*http.Request)
+	marker    string
 }
 
 // blockedBodyEvents sends one body through a transport that must refuse it and
@@ -128,6 +129,9 @@ func blockedBodyEvents(t *testing.T, surface, body string, opts blockedBodyTestO
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
 			t.Fatal(err)
 		}
+		if event["event"] == string(audit.EventBodyDLP) && opts.onBodyDLP != nil {
+			opts.onBodyDLP(event)
+		}
 		if event["event"] == string(audit.EventBlocked) || event["event"] == string(audit.EventWSBlocked) {
 			events = append(events, event)
 		}
@@ -148,6 +152,9 @@ func TestUnfinishedBodyScanLogsOneBlockWithSize(t *testing.T) {
 			if len(events) != 1 {
 				t.Fatalf("block events = %d, want 1: %v", len(events), events)
 			}
+			if events[0]["scanner"] != scanner.ScannerContext || events[0]["block_class"] != audit.BlockClassInfrastructureError || events[0]["mitre_technique"] != nil {
+				t.Errorf("unfinished inspection classified as a finding: %v", events[0])
+			}
 			if got := events[0]["body_bytes"]; got != float64(len(body)) {
 				t.Errorf("body_bytes = %v, want %d", got, len(body))
 			}
@@ -155,6 +162,62 @@ func TestUnfinishedBodyScanLogsOneBlockWithSize(t *testing.T) {
 				t.Errorf("reason = %q", reason)
 			}
 		})
+	}
+}
+
+func TestBodyNumberLimitIsNotExfiltration(t *testing.T) {
+	for _, surface := range []string{"forward", "intercept", "reverse", "websocket"} {
+		t.Run(surface, func(t *testing.T) {
+			events := blockedBodyEvents(t, surface, `[1e10001]`, blockedBodyTestOptions{tune: func(cfg *config.Config) { cfg.RequestBodyScanning.Action = config.ActionBlock }})
+			if len(events) != 1 || events[0]["mitre_technique"] != nil || events[0]["block_class"] != audit.BlockClassInfrastructureError {
+				t.Errorf("number limit classified as a finding: %v", events)
+			}
+		})
+	}
+}
+
+// The companion body_dlp event must agree with the block even when a
+// collector processes each record independently.
+func TestBodyDLPInspectionEvidence(t *testing.T) {
+	packed := base64.StdEncoding.EncodeToString(gzipUpload(t, strings.Repeat(" ", 9<<20)))
+	for _, surface := range []string{"forward", "reverse"} {
+		for _, tc := range []struct {
+			name, note, file string
+			finding          bool
+		}{
+			{"limit", "ordinary", packed, false},
+			{"finding", "ordinary-example-marker", "ordinary", true},
+			{"mixed", "ordinary-example-marker", packed, true},
+		} {
+			t.Run(surface+"/"+tc.name, func(t *testing.T) {
+				var seen int
+				body := fmt.Sprintf(`{"note":%q,"file":%q}`, tc.note, tc.file)
+				blockedBodyEvents(t, surface, body, blockedBodyTestOptions{
+					tune: func(cfg *config.Config) {
+						cfg.RequestBodyScanning.Action = config.ActionBlock
+						cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+							Name: "example marker", Regex: "ordinary-example-marker", Severity: config.SeverityHigh,
+						})
+					},
+					onBodyDLP: func(event map[string]any) {
+						seen++
+						if event["request_id"] == nil || event["action"] != config.ActionBlock || event["patterns"] == nil {
+							t.Error("missing body inspection evidence")
+						}
+						if tc.finding {
+							if event["mitre_technique"] != "T1048" || event["block_class"] != nil {
+								t.Error("lost DLP finding")
+							}
+						} else if event["mitre_technique"] != nil || event["block_class"] != audit.BlockClassInfrastructureError {
+							t.Error("inspection limit reported as exfiltration")
+						}
+					},
+				})
+				if seen != 1 {
+					t.Errorf("got %d body_dlp events", seen)
+				}
+			})
+		}
 	}
 }
 
@@ -270,6 +333,40 @@ func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
 			events := blockedBodyEvents(t, surface, body, blockedBodyTestOptions{prepare: withTrailer})
 			if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
 				t.Fatalf("block events = %v, want one with body_bytes %d", events, len(body))
+			}
+		})
+	}
+}
+
+func TestBodyBlockDetailPreservesFindings(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "example warning", Regex: "ordinary-example-marker", Severity: config.SeverityHigh, Action: config.ActionWarn,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	warning := sc.ScanTextForDLP(t.Context(), "ordinary-example-marker")
+	if !warning.Clean || len(warning.InformationalMatches) != 1 || !warning.InformationalMatches[0].Warn {
+		t.Fatal("expected one warning without enforcement")
+	}
+	limit := scanner.TextDLPMatch{PatternName: scanner.UninspectableEncodedContentPattern}
+	found := scanner.TextDLPMatch{PatternName: "example"}
+	for _, tc := range []struct {
+		name   string
+		result BodyScanResult
+		want   string
+	}{
+		{"unfinished", BodyScanResult{ScanError: "interrupted"}, audit.BlockClassInfrastructureError},
+		{"limit", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit}}, audit.BlockClassInfrastructureError},
+		{"warning before stop", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit, warning.InformationalMatches[0]}}, ""},
+		{"mixed", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit, found}}, ""},
+		{"entropy", BodyScanResult{ScanError: "interrupted", EntropyFinding: &ContentEntropyFinding{}}, ""},
+		{"complete", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{found}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bodyBlockDetail(tc.result).Class; got != tc.want {
+				t.Errorf("block class = %q, want %q", got, tc.want)
 			}
 		})
 	}

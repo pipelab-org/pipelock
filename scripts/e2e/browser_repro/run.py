@@ -26,7 +26,7 @@ import time
 import urllib.request
 import urllib.error
 
-from fixture import CANARY, FORBIDDEN_HOST, HOST, Fixture
+from fixture import CANARY, FORBIDDEN_HOST, HOST, RESPONSE_SCANNING, Fixture
 import tls_resource
 
 HERE = Path(__file__).resolve().parent
@@ -548,12 +548,12 @@ def wait_owned_proxy(process, opener, cancellation, timeout=15, expected_address
 def config_for():
     # Exact synthetic hostname trust is necessary for host-loopback fixtures.
     # No broad IP exemptions, response exemptions, disabled scanners or relaxed
-    # actions are used. Defaults supply built-in patterns; this adds a canary.
+    # actions are used. This adds a canary and one response rule for the marker page.
     return {
         "mode": "strict", "api_allowlist": [HOST], "trusted_domains": [HOST],
         "dns": {"host_overrides": {HOST: ["127.0.0.1"], FORBIDDEN_HOST: ["127.0.0.1"]}},
         "forward_proxy": {"enabled": True},
-        "response_scanning": {"enabled": True, "action": "block"},
+        "response_scanning": RESPONSE_SCANNING,
         "canary_tokens": {"enabled": True, "tokens": [{"name": "browser-repro", "value": CANARY}]},
         "logging": {"format": "json", "output": "stdout", "include_allowed": True, "include_blocked": True},
     }

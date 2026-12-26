@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testrand"
 )
@@ -92,7 +92,7 @@ var agentBodySizes = []struct {
 
 func agentBodyScanner(b *testing.B) *scanner.Scanner {
 	b.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)

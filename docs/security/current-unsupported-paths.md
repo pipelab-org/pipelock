@@ -28,7 +28,7 @@ An SSH client can be told to reach its server through an HTTP proxy, which it do
 
 1. Pipelock checks the CONNECT destination as usual (allowlist, blocklist, SSRF), then answers `200 Connection Established`.
 2. Before relaying any bytes, it reads the first bytes the client sends into the tunnel, waiting up to five seconds.
-3. It splices the tunnel only if those bytes are a TLS ClientHello carrying an SNI name that matches the CONNECT host.
+3. It splices the tunnel only if those bytes are a TLS ClientHello carrying an SNI name that matches the CONNECT host. If the CONNECT target is an IP address, the named host has to pass the same checks and resolve to that address.
 
 An SSH client opens with a plain-text version line (`SSH-2.0-...`), not a TLS record. Pipelock classifies the tunnel as `not_tls` and closes both connections. A client that waits for the server to speak first sends nothing, so it hits the five-second limit and is closed as well. That limit is part of `sni_verification`, which is on by default. In both cases the SSH server's own banner is never relayed. The client sees `200 Connection Established` followed by the connection closing, and the SSH client reports that the connection closed before the server's banner arrived. `pipelock run` logs an `sni_mismatch` event with `"category":"not_tls"` or `"category":"timeout"`. The proxy that `pipelock sandbox` starts for its bridge refuses the same tunnels. It writes the `sni_mismatch` event only when `logging.output` is `file` or `both` and `logging.file` is a private file outside the workspace and the other sandbox grants. Any other logging setup leaves a sandbox launch with no `sni_mismatch` entry.
 

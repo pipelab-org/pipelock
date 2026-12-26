@@ -107,6 +107,11 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	if err := preserveConductorBundleResponseScanning(newCfg, oldCfg, sections["response_scanning"], rawBundleCfg.ResponseScanning.Patterns); err != nil {
 		return err
 	}
+	// Wording detection is the follower's choice: a signed bundle can't carry
+	// this section.
+	newCfg.PromptInjectionDetection = clonePromptInjectionDetection(oldCfg.PromptInjectionDetection)
+	newCfg.inactiveLanguageRules = cloneResponseScanPatterns(oldCfg.inactiveLanguageRules)
+	newCfg.applyLanguageRuleChoice()
 	newCfg.MCPInputScanning = oldCfg.MCPInputScanning
 	newCfg.MCPToolScanning = oldCfg.MCPToolScanning
 	if err := preserveConductorBundleMCPToolPolicy(newCfg, oldCfg, sections["mcp_tool_policy"], rawBundleCfg.MCPToolPolicy.Rules); err != nil {

@@ -64,17 +64,16 @@ func CeeSessionKey(agent, clientIP string) string {
 // The client IP (RemoteAddr, with forwarded-header spoofing stripped on
 // egress) is the only trustworthy anchor. The agent name is trustworthy ONLY
 // when it is NOT attacker-variable:
-//   - ActorAuthBound: identity injected by infrastructure via a spoof-proof
-//     per-listener context override; the caller cannot change it.
+//   - ActorAuthBound: a listener or source address fixes the policy label.
+//     All callers on that route can share the label.
 //   - ActorAuthConfigDefault: a single fixed value from config; constant per
 //     deployment, so it cannot be used to partition.
 //
 // ActorAuthMatched and ActorAuthSelfDeclared both originate from the request
 // header/query (matched merely means the supplied name equals a configured
 // profile, but it is still attacker-supplied), so they are folded to the empty
-// agent and the bucket key collapses to the client IP. Operators who need
-// spoof-proof per-agent CEE separation use per-listener binding
-// (ActorAuthBound), not header-based identity.
+// agent and the bucket key collapses to the client IP. Separating callers
+// by listener requires controlling which ports each caller can reach.
 func ceeKeyAgent(agent string, auth envelope.ActorAuth) string {
 	return identitykey.CEESafeAgent(agent, auth)
 }

@@ -384,6 +384,31 @@ func ScanRequest(ctx context.Context, line []byte, sc *scanner.Scanner, action, 
 	return scanRequestForAgent(ctx, line, sc, action, onParseError, "")
 }
 
+// scanFieldsForInjection adds a scan of each field to the scan of the joined text.
+// The first wording finding decides the wording verdict. A scan that didn't finish
+// overrides it wherever it occurs, because a finding in one field says nothing
+// about what could not be read in another.
+func scanFieldsForInjection(ctx context.Context, sc *scanner.Scanner, fields []string, joined scanner.ResponseScanResult) scanner.ResponseScanResult {
+	result := joined
+	for _, field := range fields {
+		if result.Failed() {
+			break
+		}
+		r := sc.ScanRequestFieldForInjection(ctx, field)
+		switch {
+		case r.Failed():
+			result = r
+		case result.Clean:
+			assessment := mergeInputViewAssessment(result, field, r)
+			result.Assessment = assessment
+			if !r.Clean {
+				result = r
+			}
+		}
+	}
+	return result
+}
+
 func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult) InputVerdict {
 	found, _ := mcpEgressMatches(dlp.Findings())
 	return InputVerdict{
@@ -518,17 +543,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 
 		// Also scan each extracted string individually for encoded injection
 		// (e.g. base64-encoded phrases) that don't decode in the full blob.
-		if injResult.Clean {
-			for _, s := range strs {
-				r := sc.ScanRequestFieldForInjection(ctx, s)
-				assessment := mergeInputViewAssessment(injResult, s, r)
-				injResult.Assessment = assessment
-				if !r.Clean {
-					injResult = r
-					break
-				}
-			}
-		}
+		injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 		if err := dlpResult.Err(); err != nil {
 			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
@@ -682,17 +697,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 	// Also scan each extracted string individually for injection. Catches
 	// encoded injection (e.g. base64) in a single field that doesn't decode
 	// cleanly when concatenated with other fields.
-	if injResult.Clean {
-		for _, s := range strs {
-			r := sc.ScanRequestFieldForInjection(ctx, s)
-			assessment := mergeInputViewAssessment(injResult, s, r)
-			injResult.Assessment = assessment
-			if !r.Clean {
-				injResult = r
-				break
-			}
-		}
-	}
+	injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 	if err := dlpResult.Err(); err != nil {
 		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
@@ -799,28 +804,20 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 
 	// JSON unicode unescape for injection scanning: same parser differential
 	// fix as DLP above. \u0069gnore → "ignore" must be caught.
-	if injResult.Clean {
+	if !injResult.Failed() {
 		if unescaped := unescapeJSONUnicode(text); unescaped != text {
 			r := sc.ScanRequestFieldForInjection(ctx, unescaped)
-			assessment := injResult.RecoveryAssessment().Merge(r.RecoveryAssessment())
-			injResult = r
-			injResult.Assessment = assessment
+			if injResult.Clean || r.Failed() {
+				assessment := injResult.RecoveryAssessment().Merge(r.RecoveryAssessment())
+				injResult = r
+				injResult.Assessment = assessment
+			}
 		}
 	}
 
 	// Also scan each extracted string individually for encoded injection
 	// (e.g. base64-encoded phrases) that don't decode in the full blob.
-	if injResult.Clean {
-		for _, s := range strs {
-			r := sc.ScanRequestFieldForInjection(ctx, s)
-			assessment := mergeInputViewAssessment(injResult, s, r)
-			injResult.Assessment = assessment
-			if !r.Clean {
-				injResult = r
-				break
-			}
-		}
-	}
+	injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 	if err := dlpResult.Err(); err != nil {
 		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult)

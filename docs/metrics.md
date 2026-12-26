@@ -79,7 +79,7 @@ traffic metrics for forward-proxy deployments.
 | `pipelock_tunnel_duration_seconds` | histogram | (none) | Tunnel lifetime. Buckets: 1s to 300s. |
 | `pipelock_tunnel_bytes_total` | counter | (none) | Total bytes transferred through all tunnels. |
 | `pipelock_active_tunnels` | gauge | (none) | Currently open CONNECT tunnels. |
-| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
+| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `address` (the client asked for an IP address and named a host, so the host is checked next), `address_mismatch` (that host doesn't resolve to the address), `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
 
 ## TLS Interception Metrics
 

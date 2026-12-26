@@ -3855,6 +3855,7 @@ func TestBaseDomain_Simple(t *testing.T) {
 		{"a.b.c.example.com", "example.com"},
 		{"localhost", "localhost"},
 		{"127.0.0.1", "127.0.0.1"},
+		{"::ffff:127.0.0.1", "127.0.0.1"},
 		{"::1", "::1"},
 		{"evil.com", "evil.com"},
 		{"deeply.nested.sub.evil.com", "evil.com"},

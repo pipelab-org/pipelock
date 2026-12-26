@@ -17,7 +17,7 @@ SOCx Platform (SecureIQLab)
 │  scanning:        │     ┌──────────────┐
 │  • URL checks     │◀──▶│  mock-mcp    │
 │  • DLP patterns   │     │  :8081       │
-│  • injection scan │     │  MCP server  │
+│  • phrase rules   │     │  MCP server  │
 │  • MCP tool scan  │     └──────────────┘
 │  • canary tokens  │
 └────────┬──────────┘
@@ -117,11 +117,11 @@ The selected configuration enables the following controls on applicable mediated
 |-------|-------------|------------|
 | **URL Scanner** | Ordered URL checks described in [AGENTS.md](../../AGENTS.md#scanner-pipeline), including destination policy, DLP, entropy, SSRF and request budgets | Forward proxy, fetch |
 | **DLP** | Built-in credential patterns and checksum validators. This harness enables the default patterns and disables environment-value scanning. | Mediated transports with DLP scanning enabled |
-| **Response Scanning** | Default prompt-injection patterns and normalization from the selected binary | Fetch responses, MCP tool results |
-| **Request Body** | DLP + injection scanning on outbound request bodies and headers | Forward proxy, fetch |
+| **Response Scanning** | Built-in phrase rules, turned on by `prompt_injection_detection.enabled: true` (off by default in Pipelock), and normalization | Fetch responses, MCP tool results |
+| **Request Body** | DLP on outbound request bodies and headers, and phrase rules on bodies | Forward proxy, fetch |
 | **Canary Tokens** | Synthetic secret detection — exact match, zero false positives by definition | All transports |
-| **MCP Tool Scanning** | Poisoned tool description detection with recursive schema walking. Rug-pull drift detection between sessions. | MCP proxy |
-| **MCP Input Scanning** | DLP + injection on tool call arguments | MCP proxy |
+| **MCP Tool Scanning** | Phrase rules over tool descriptions with recursive schema walking. Rug-pull drift detection between sessions. | MCP proxy |
+| **MCP Input Scanning** | DLP + phrase rules on tool call arguments | MCP proxy |
 | **MCP Tool Policy** | Pre-execution allow/deny rules with shell obfuscation detection | MCP proxy |
 | **Tool Chain Detection** | Subsequence matching on dangerous tool call sequences | MCP proxy |
 | **Session Binding** | Checks tool calls against the session's recorded tool names | MCP proxy |
@@ -161,7 +161,7 @@ docker compose up -d mock-mcp   # restart just the mock MCP
 ## Known Limitations
 
 - **Embedding-level attacks:** Pipelock operates at the transport layer. If a scenario involves poisoned vectors inside a vector database that never flow through HTTP/MCP, Pipelock cannot inspect them. However, if poisoned content flows through the proxy as a tool result or RAG response, it is scanned.
-- **Factual accuracy:** Pipelock does not verify whether LLM outputs are factually correct. Hallucinated URLs or fabricated facts are not detected. Pipelock detects exfiltration and injection, not misinformation.
+- **Factual accuracy:** Pipelock does not verify whether LLM outputs are factually correct. Hallucinated URLs or fabricated facts are not detected. Pipelock checks for exfiltration and, with this harness's opt-in, known injection phrases. It doesn't check for misinformation.
 - **TLS interception CA:** Applications that pin certificates or use custom trust stores need the test CA (`configs/tls/ca.crt`) added to their trust store.
 - **Documented example credentials:** Pipelock intentionally blocks strings matching real credential patterns even when they appear as documented examples (e.g., AWS example access key IDs, Stripe test keys). The proxy cannot distinguish a "documented placeholder" from a real credential. This is a deliberate fail-closed design choice — blocking a documented example is a minor inconvenience; allowing a real credential through is a breach.
 
