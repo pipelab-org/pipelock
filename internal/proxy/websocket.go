@@ -350,7 +350,7 @@ func (p *Proxy) recordWSRelayCompletion(stats wsRelayStats, revoked bool) {
 // handleWebSocket handles /ws WebSocket proxy requests.
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	activity := beginDecision(r.Context(), TransportWS)
-	defer activity.finish("")
+	defer activity.finishResponse(w.Header())
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()

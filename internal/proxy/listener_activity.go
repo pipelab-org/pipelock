@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -128,6 +129,24 @@ func (d *handlerDecision) observeRefusal(verdict string) {
 	if verdict == config.ActionBlock {
 		d.finish(verdict)
 	}
+}
+
+// finishResponse settles an entry on the handler's exit. Budget, quarantine,
+// capacity and request policy refusals answer without a receipt, so read the
+// reason this proxy gave the client. Upstream copies of that header are
+// stripped before delivery. Malformed input and observe-only annotations are
+// not refusals by policy.
+func (d *handlerDecision) finishResponse(h http.Header) {
+	if d == nil {
+		return
+	}
+	verdict := ""
+	switch blockreason.Reason(h.Get(blockreason.HeaderReason)) {
+	case "", blockreason.BadRequest, blockreason.ContractObservedOnly:
+	default:
+		verdict = config.ActionBlock
+	}
+	d.finish(verdict)
 }
 
 // Each entry is settled once. Deferred cleanup only accounts for exits

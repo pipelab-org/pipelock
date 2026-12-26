@@ -719,7 +719,7 @@ func newInterceptHandler(
 		requestContext := *ic
 		ic := &requestContext
 		ic.activity = beginDecision(r.Context(), transportInterceptReceipt)
-		defer ic.activity.finish("")
+		defer ic.activity.finishResponse(w.Header())
 		ic.taintConfigCache = taintCache
 		ic.taintIngress = taintIngress
 		ic.receiptHeader = w.Header()
@@ -2697,6 +2697,9 @@ func newInterceptHandler(
 				return
 			}
 			logRequestFailure(r.Context(), ic.Logger, actx, err)
+			// A required receipt closes this intent with a verdict of its own.
+			// Neither an outage nor a canceled request is a policy decision.
+			ic.activity.finish("")
 			if requestClientCanceled(r.Context()) {
 				writeClientCanceled(w)
 				if requiredIntentEmitted {

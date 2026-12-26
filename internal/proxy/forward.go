@@ -116,7 +116,7 @@ func normalizeConnectTarget(target string) (normalized, host, port, scanURL stri
 // via the SSRF-safe dialer, and relays data bidirectionally.
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	activity := beginDecision(r.Context(), TransportConnect)
-	defer activity.finish("")
+	defer activity.finishResponse(w.Header())
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 
@@ -1260,7 +1260,7 @@ func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.R
 // request, and streams the raw response back to the client.
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	activity := beginDecision(r.Context(), TransportForward)
-	defer activity.finish("")
+	defer activity.finishResponse(w.Header())
 	taintIngress := captureHTTPTaintIngress(r)
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.

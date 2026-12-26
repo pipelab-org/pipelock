@@ -5838,7 +5838,7 @@ func serveUntilShutdown(ctx context.Context, serve func() error, shutdown func()
 // handleFetch processes URL fetch requests.
 func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	activity := beginDecision(r.Context(), TransportFetch)
-	defer activity.finish("")
+	defer activity.finishResponse(w.Header())
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
 	exposureHolds := &responseExposureHolds{}

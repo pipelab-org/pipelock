@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -213,5 +214,107 @@ func TestListenerActivityConcurrent(t *testing.T) {
 	got := a.Snapshot()
 	if got.Since != since || got.Requests != (DecisionCounts{Blocked: 32, Unknown: 1}) || got.WebSockets.Blocked != 1 || got.Tunnels.Blocked != 1 || got.LastDecision.Verdict != config.ActionBlock {
 		t.Fatalf("lost or duplicated decisions: %+v", got)
+	}
+}
+
+// Several refusals answer the client without a receipt of their own. They
+// are still decisions this proxy made, on every transport.
+func TestListenerActivityRefusalWithoutReceipt(t *testing.T) {
+	for _, transport := range []string{TransportForward, TransportConnect, TransportWS} {
+		t.Run(transport, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.APIAllowlist = nil
+			cfg.ForwardProxy.Enabled = true
+			cfg.WebSocketProxy.Enabled = true
+			p := newTestProxyWithConfig(t, cfg)
+			p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{
+				cfg: cfg, sc: p.scannerPtr.Load(), budget: requestIDDeniedBudget{newFixedRemainingBudget(0)},
+			}})
+			var a ListenerActivity
+			a.Start()
+			target, method := "https://api.vendor.example/item", http.MethodGet
+			switch transport {
+			case TransportConnect:
+				target, method = "api.vendor.example:443", http.MethodConnect
+			case TransportWS:
+				target = "/ws?url=wss://api.vendor.example/chat"
+			}
+			w := httptest.NewRecorder()
+			p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), method, target, nil))
+			got := a.Snapshot()
+			counts := map[string]DecisionCounts{TransportForward: got.Requests, TransportConnect: got.Tunnels, TransportWS: got.WebSockets}[transport]
+			if w.Code != http.StatusTooManyRequests || counts != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil || got.LastDecision.Transport != transport {
+				t.Fatalf("budget refusal status=%d counts=%+v last=%+v", w.Code, counts, got.LastDecision)
+			}
+		})
+	}
+}
+
+// Malformed input never reached a policy decision.
+func TestListenerActivityMalformedInput(t *testing.T) {
+	p := newTestProxyWithConfig(t, func() *config.Config {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.WebSocketProxy.Enabled = true
+		return cfg
+	}())
+	var a ListenerActivity
+	a.Start()
+	w := httptest.NewRecorder()
+	p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), http.MethodGet, "/ws", nil))
+	if got := a.Snapshot(); w.Code != http.StatusBadRequest || got.WebSockets != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+		t.Fatalf("missing target status=%d counts=%+v", w.Code, got.WebSockets)
+	}
+}
+
+// Required receipts close a sent request with a blocked outcome when the
+// upstream fails. That outage must not turn into a reported local refusal.
+func TestListenerActivityUpstreamFailure(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			p, _, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = required
+			})
+			if required {
+				receipts := newReceiptProxyHelper(t)
+				t.Cleanup(func() { _ = receipts.rec.Close() })
+				p.receiptEmitterPtr.Store(receipts.emitter)
+			}
+			var a ListenerActivity
+			a.Start()
+			down := roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
+			w := httptest.NewRecorder()
+			newInterceptHandler(ic, down).ServeHTTP(w, httptest.NewRequestWithContext(ic.tunnelBaseContext(a.WithContext(t.Context()))(nil), http.MethodGet, target, nil))
+			if got := a.Snapshot(); w.Code != http.StatusBadGateway || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+				t.Fatalf("upstream outage status=%d counts=%+v last=%+v", w.Code, got.Requests, got.LastDecision)
+			}
+		})
+	}
+}
+
+// An upstream can send the same reason header. It cannot turn a download that
+// was cut short into a refusal by this proxy.
+func TestListenerActivityUpstreamReasonHeader(t *testing.T) {
+	_, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.ResponseScanning.ExemptDomains = []string{"127.0.0.1"}
+	})
+	t.Cleanup(cleanup)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(blockreason.HeaderReason, string(blockreason.DLPMatch))
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "64")
+		_, _ = io.WriteString(w, "partial catalogue")
+	}))
+	t.Cleanup(up.Close)
+	var a ListenerActivity
+	a.Start()
+	w := httptest.NewRecorder()
+	func() {
+		defer func() { _ = recover() }() // the relay aborts a cut response
+		p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), http.MethodGet, up.URL+"/item", nil))
+	}()
+	if got := a.Snapshot(); w.Header().Get(blockreason.HeaderReason) != "" || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+		t.Fatalf("cut upstream response headers=%v counts=%+v last=%+v", w.Header(), got.Requests, got.LastDecision)
 	}
 }

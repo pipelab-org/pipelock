@@ -88,7 +88,8 @@ frames. Other services such as MCP and reverse proxy have separate listeners.
 
 `allowed` and `blocked` count proxy decisions. An upstream 403 can follow a
 proxy allow. `pending` means the handler has yet to record a disposition.
-`unknown` counts handlers that returned without an observed decision.
+`unknown` counts handlers that returned without an observed decision,
+including malformed requests and upstream connections that failed.
 `last_decision` contains only the time, transport and verdict. Counts cover
 this socket across reloads. Once it closes, only activity on existing
 connections can extend the window. A new run starts a new window. A quiet
