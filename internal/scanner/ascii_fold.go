@@ -145,7 +145,7 @@ func lowerASCIIForRegexp(s string) string {
 // prepareASCIIFoldedRegexp runs only while constructing immutable scanner
 // patterns from compileScannerRegexp's Perl, first-match expressions.
 func (p *compiledPattern) prepareASCIIFoldedRegexp() {
-	if p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry {
+	if p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry || p.xprvOverlapRetry {
 		return
 	}
 	p.asciiFoldedRE = compileASCIIFoldedRegexp(p.re.String())
@@ -172,7 +172,7 @@ func (v *asciiFoldedInput) get(source string) string {
 func (p *compiledPattern) matchPositionedSpanInPreparedView(text, source string, input *asciiFoldedInput, memo *decodingMemo, positions *matchingView) (int, int, bool) {
 	folded := p.asciiFoldedRE != nil && p.asciiFoldedSource == p.re
 	card := p.genericCard || p.cardPrefixRetry
-	if (!folded && card) || p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry {
+	if (!folded && card) || p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry || p.xprvOverlapRetry {
 		return p.matchPositionedSpanWithDecodes(text, source, memo, positions)
 	}
 	if !p.admitsView(text) {
