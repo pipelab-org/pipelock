@@ -647,3 +647,119 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		t.Errorf("reverse inspection-limit guidance = %+v ok=%v", reverseGuidance, ok)
 	}
 }
+
+func TestWebSocketInspectionLimitReason(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		got := refuseTuned(t, "websocket", "[1e10001]", nil, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = enabled
+		})
+		if !strings.Contains(got, scanner.RequestBodyInspectionLimitPrefix+scanner.UninspectableJSONNumberPattern) ||
+			strings.Contains(got, bodySecretPrefix) || strings.Contains(got, "T1048") || !strings.Contains(got, audit.BlockClassInfrastructureError) {
+			t.Errorf("expected a limit-only WebSocket refusal, got %s", got)
+		}
+	}
+}
+
+func TestWebSocketTextLimitKeepsFinding(t *testing.T) {
+	got := refuseTuned(t, "websocket", `["team-note-4821",1e10001]`, nil, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+	})
+	if !strings.Contains(got, refusalNote) || !strings.Contains(got, "T1048") || strings.Contains(got, audit.BlockClassInfrastructureError) {
+		t.Errorf("expected the WebSocket finding alongside the limit, got %s", got)
+	}
+}
+
+func TestWebSocketTextLimitKeepsAddressFinding(t *testing.T) {
+	got := refuseTuned(t, "websocket", "["+testPoisonedETHAddr+",1e10001]", nil, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+		cfg.AddressProtection.Enabled = true
+		cfg.AddressProtection.Action = config.ActionBlock
+		cfg.AddressProtection.UnknownAction = config.ActionAllow
+		cfg.AddressProtection.Similarity.PrefixLength = 4
+		cfg.AddressProtection.Similarity.SuffixLength = 4
+		cfg.AddressProtection.AllowedAddresses = []string{"0x742d35cc6634c0532925a3b844bc9e7595f2bd3e"}
+		eth := true
+		cfg.AddressProtection.Chains.ETH = &eth
+	})
+	if !strings.Contains(got, scanner.UninspectableJSONNumberPattern) || !strings.Contains(got, "T1048") || strings.Contains(got, audit.BlockClassInfrastructureError) {
+		t.Errorf("expected the address finding to retain threat attribution alongside the limit, got %s", got)
+	}
+}
+
+func TestBodyBlockDetailUnread(t *testing.T) {
+	for _, result := range []BodyScanResult{
+		{UnscannedEncoding: true},
+		{FileInspectionIncomplete: "unread upload", FileInspectionBlock: true},
+	} {
+		if got := bodyFailureLayer(result, []byte("body")); got != scanner.ScannerParser {
+			t.Errorf("unread layer = %q", got)
+		}
+		if got := bodyBlockDetail(result).Class; got != audit.BlockClassInfrastructureError {
+			t.Errorf("unread body class = %q", got)
+		}
+		result.DLPMatches = []scanner.TextDLPMatch{{PatternName: refusalNote, Warn: true}}
+		if got := bodyBlockDetail(result).Class; got != "" {
+			t.Errorf("lost warning alongside unread body, class = %q", got)
+		}
+	}
+}
+
+func TestWebSocketCrossMessageLimitWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		suppress, audience, limit bool
+	}{
+		{"mixed", false, false, true},
+		{"suppressed", true, false, true},
+		{"allowed destination", false, true, true},
+		{"warning only", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := refusalConfig()
+			cfg.RequestBodyScanning.Enabled = false
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: wsSuppressedPattern, Regex: "1e10001", Severity: config.SeverityLow, Action: config.ActionWarn})
+			if tc.audience {
+				cfg.DLP.Patterns[len(cfg.DLP.Patterns)-1].CredentialAudienceHosts = []string{"socket.vendor.example"}
+			}
+			if tc.suppress {
+				cfg.Suppress = []config.SuppressEntry{{Rule: wsSuppressedPattern, Path: wsAllowedTarget}}
+			}
+			relay, _ := newWebSocketFrameSuppressionRelay(t, cfg, wsAllowedTarget)
+			log, buf := newCancelAuditLogger(t)
+			tail, msg := []byte("[1e10"), []byte("001]")
+			if !tc.limit {
+				tail, msg = []byte(`["1e10`), []byte(`001"]`)
+			}
+			if got := relay.scanClientCrossMessageText(t.Context(), log, tail, msg); got != tc.limit {
+				t.Fatalf("blocked = %v, want %v", got, tc.limit)
+			}
+			noFinding := tc.suppress || tc.audience
+			if tc.limit && (strings.Contains(buf.String(), "T1048") == noFinding ||
+				strings.Contains(buf.String(), audit.BlockClassInfrastructureError) != noFinding) {
+				t.Errorf("unexpected cross-message classification: %s", buf.String())
+			}
+		})
+	}
+}
+
+// A scan the proxy stopped for its own memory limit read nothing to report.
+func TestBodyBlockDetailMemoryStop(t *testing.T) {
+	stopped := requestMemoryResult(BodyScanResult{})
+	if got := bodyFailureLayer(stopped, nil); got != scanner.ScannerParser {
+		t.Errorf("memory stop layer = %q", got)
+	}
+	if got := bodyBlockDetail(stopped).Class; got != audit.BlockClassInfrastructureError {
+		t.Errorf("memory stop class = %q", got)
+	}
+	for name, partial := range map[string]BodyScanResult{
+		"entropy": {EntropyFinding: &ContentEntropyFinding{}},
+		"warning": {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote, Warn: true}}},
+		"secret":  {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote}}},
+		"address": {AddressFindings: []addressprotect.Finding{{Explanation: "lookalike"}}},
+		"phrase":  {InjectionMatches: []scanner.ResponseMatch{{PatternName: refusalNote}}},
+	} {
+		if got := bodyBlockDetail(requestMemoryResult(partial)).Class; got != "" {
+			t.Errorf("%s: lost finding alongside memory stop, class = %q", name, got)
+		}
+	}
+}

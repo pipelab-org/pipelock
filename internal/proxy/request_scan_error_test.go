@@ -108,6 +108,8 @@ func TestReverseRequestScanErrorPreservesRefusalEvidence(t *testing.T) {
 				cfg.RequestBodyScanning.Action = config.ActionWarn
 				var calls atomic.Int32
 				rp, p, _ := newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+				logger, logs := newCancelAuditLogger(t)
+				rp.logger = logger
 				rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
 				p.receiptEmitterPtr.Store(rph.emitter)
 				rp.SetReceiptEmitter(&p.receiptEmitterPtr)
@@ -152,6 +154,7 @@ func TestReverseRequestScanErrorPreservesRefusalEvidence(t *testing.T) {
 				assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_requests_total{method="GET",status="503"} 1`)
 				assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_scan_blocked_total{direction="request",reason="scan_error"} 1`)
 				assertRequestScanErrorReceipt(t, rph, TransportReverse)
+				assertIncompleteRequestLog(t, logs.String())
 			})
 		}
 	}
@@ -185,6 +188,47 @@ func TestReverseCanceledURLScanWithSecretStaysBlocked(t *testing.T) {
 		t.Fatalf("a matched secret was recorded as a cancellation: status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
 	}
 	assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_scan_blocked_total{direction="request",reason="scan_error"} 1`)
+}
+
+// A warning match seen before the path scan stopped does not enforce, but it
+// stays on the block record rather than being reported as a failed inspection.
+func TestReverseURLScanErrorKeepsWarningMatch(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.Enforce = new(false)
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "example warning", Regex: "ordinary-example-marker", Severity: config.SeverityHigh, Action: config.ActionWarn,
+	})
+	var calls atomic.Int32
+	rp, _, _ := newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	logger, logs := newCancelAuditLogger(t)
+	rp.logger = logger
+	const path = "/ordinary-example-marker"
+	base, cancel := proxyStoppedContext(t.Context())
+	defer cancel()
+	probe := &bodyScanCheckpointContext{Context: base, cancel: cancel, after: 1}
+	if result := rp.scPtr.Load().ScanTextForDLP(probe, path); !result.Incomplete || len(result.Matches) != 0 || len(result.InformationalMatches) == 0 {
+		t.Fatalf("fixture must stop unfinished with only a warning: %+v", result)
+	}
+	reqBase, reqCancel := proxyStoppedContext(t.Context())
+	defer reqCancel()
+	ctx := &bodyScanCheckpointContext{Context: reqBase, cancel: reqCancel, after: 1}
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://reverse.example"+path, nil))
+	if w.Code != http.StatusServiceUnavailable || calls.Load() != 0 {
+		t.Fatalf("status=%d upstream=%d", w.Code, calls.Load())
+	}
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["event"] == string(audit.EventBlocked) && entry["scanner"] == scanner.ScannerContext {
+			if entry["block_class"] != nil {
+				t.Errorf("warning match reported as a failed inspection: %v", entry["block_class"])
+			}
+			return
+		}
+	}
+	t.Error("missing context block")
 }
 
 func TestFetchHeaderScanErrorPreservesRefusalEvidence(t *testing.T) {
@@ -251,6 +295,7 @@ func TestFetchHeaderScanErrorPreservesRefusalEvidence(t *testing.T) {
 				assertRequestScanErrorHeaders(t, w)
 				assertMetricsContain(t, p.metrics, `pipelock_scanner_hits_total{agent="_default",scanner="context"} 1`)
 				assertRequestScanErrorReceipt(t, rph, TransportFetch)
+				assertIncompleteRequestLog(t, logs.String())
 				break
 			}
 			if !found || calls.Load() != 0 {
@@ -296,5 +341,122 @@ func assertRequestScanErrorReceipt(t *testing.T, rph *receiptProxyHelper, transp
 	}
 	if r.ActionRecord.ActionID == "" || r.ActionRecord.RequestID == "" {
 		t.Errorf("scan error receipt lacks request identity: %+v", r.ActionRecord)
+	}
+}
+
+func assertIncompleteRequestLog(t *testing.T, logs string) {
+	t.Helper()
+	for line := range strings.SplitSeq(logs, "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["event"] == string(audit.EventBlocked) && entry["scanner"] == scanner.ScannerContext {
+			if entry["block_class"] != audit.BlockClassInfrastructureError || entry["mitre_technique"] != nil {
+				t.Error("unfinished request scan reported as a threat")
+			}
+			return
+		}
+	}
+	t.Error("missing context block")
+}
+
+func TestInterruptedHeaderWarning(t *testing.T) {
+	for _, kind := range []string{"reverse", "fetch", "forward", "connect", "intercept", "websocket"} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disabled_%t", kind, disabled), func(t *testing.T) {
+				checkInterruptedHeaderWarning(t, kind, disabled)
+			})
+		}
+	}
+}
+
+func checkInterruptedHeaderWarning(t *testing.T, kind string, disabled bool) {
+	t.Helper()
+	cfg := refusalConfig()
+	cfg.Internal = nil
+	if disabled {
+		cfg.RequestBodyScanning.DisablePatterns = []string{refusalNote}
+	}
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.WebSocketProxy.Enabled = true
+	logger, logs := newCancelAuditLogger(t)
+	var calls atomic.Int32
+	rt := forwardBoundaryRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, fmt.Errorf("unfinished headers reached upstream")
+	})
+	var p *Proxy
+	var rp *ReverseProxyHandler
+	var rph *receiptProxyHelper
+	if kind == "reverse" {
+		rp, p, _ = newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+		rp.logger = logger
+		rph = newReceiptProxyHelperWithMetrics(t, p.metrics)
+		p.receiptEmitterPtr.Store(rph.emitter)
+		rp.SetReceiptEmitter(&p.receiptEmitterPtr)
+	} else {
+		p = newTestProxyWithConfig(t, cfg)
+		p.client = &http.Client{Transport: rt}
+	}
+	p.logger = logger
+	sc := p.ScannerPtr().Load()
+	if rp != nil {
+		sc = rp.scPtr.Load()
+	}
+	for _, gone := range []bool{false, true} {
+		ctx, stop := scanStopContext(t, gone)
+		sc.SetDLPWarnHook(func(context.Context, string, string) { stop() })
+		target := "http://api.vendor.example/ordinary"
+		switch kind {
+		case "fetch":
+			target = "/fetch?url=http://api.vendor.example/ordinary"
+		case "websocket":
+			target = "/ws?url=ws://api.vendor.example/events"
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		req.Header.Set("User-Agent", "team-note-4821")
+		w := httptest.NewRecorder()
+		logs.Reset()
+		switch kind {
+		case "reverse":
+			rp.ServeHTTP(w, req)
+		case "fetch":
+			p.handleFetch(w, req)
+		case "forward":
+			p.handleForwardHTTP(w, req)
+		case "connect":
+			req.Method = http.MethodConnect
+			req.Host = "api.vendor.example:443"
+			req.URL.Host, req.URL.Scheme = req.Host, ""
+			p.handleConnect(w, req)
+		case "intercept":
+			h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics, ClientIP: "192.0.2.1", RequestID: "header-warning", Proxy: p}, rt)
+			h.ServeHTTP(w, req)
+		case "websocket":
+			p.handleWebSocket(w, req)
+		}
+		interrupted := ctx.Err() != nil
+		stop()
+		if !interrupted || w.Code != http.StatusServiceUnavailable || calls.Load() != 0 {
+			t.Fatalf("interrupted=%v status=%d upstream=%d", interrupted, w.Code, calls.Load())
+		}
+		if gone {
+			if !requestCanceledByHeaderScan(logs.String()) || w.Header().Get("X-Pipelock-Block-Reason") != "" {
+				t.Error("warning changed client cancellation into a block")
+			}
+			continue
+		}
+		if w.Header().Get("X-Pipelock-Block-Reason") != "parse_error" {
+			t.Error("warning changed the scan error reason")
+		}
+		if rph != nil {
+			assertRequestScanErrorReceipt(t, rph, TransportReverse)
+		}
+		if disabled {
+			assertIncompleteRequestLog(t, logs.String())
+			continue
+		}
+		if !strings.Contains(logs.String(), `"scanner":"context"`) || !strings.Contains(logs.String(), `"event":"blocked"`) || strings.Contains(logs.String(), audit.BlockClassInfrastructureError) || strings.Contains(logs.String(), "mitre_technique") {
+			t.Errorf("lost warning on interrupted scan: %s", logs)
+		}
 	}
 }
