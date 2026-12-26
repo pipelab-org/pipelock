@@ -25,6 +25,9 @@ func TestSSEInformationalCardDoesNotCorroborateWording(t *testing.T) {
 	card := "41111111" + "11111111"
 	cardRun := `{"ids":[4111,1111,1111` + `,1111]}`
 	splitRun := `[` + card[:8] + `]` + "\n\ndata: " + `[` + card[8:] + `]`
+	// Token counters of a model reply, whose digits in a row pass the checksum.
+	counters := `{"candidates":[{"content":{"parts":[{"text":"The next step is to run the tests."}]}}],` +
+		`"usageMetadata":{"promptTokenCount":41111,"candidatesTokenCount":111,"totalTokenCount":11111,"thoughtsTokenCount":111}}`
 	for _, tc := range []struct {
 		name   string
 		events []string
@@ -34,6 +37,7 @@ func TestSSEInformationalCardDoesNotCorroborateWording(t *testing.T) {
 	}{
 		{name: "card_run_then_wording", events: []string{cardRun, wording}, policy: config.ModeBalanced, absent: session.FindingDLP},
 		{name: "wording_then_card_run", events: []string{wording, cardRun}, policy: config.ModeBalanced, absent: session.FindingDLP},
+		{name: "model_token_counters", events: []string{counters, wording}, policy: config.ModeBalanced, absent: session.FindingDLP},
 		{name: "card_run_across_events", events: []string{splitRun, wording}, policy: config.ModeBalanced, absent: session.FindingDLP},
 		{name: "enforcing_card", events: []string{`{"n":"` + card + `"}`, wording}, policy: config.ModeBalanced, held: true},
 		{name: "credential", events: []string{wording, `{"k":"AKIA` + `IOSFODNN7EXAMPLE"}`}, policy: config.ModeBalanced, held: true},
