@@ -2245,8 +2245,8 @@ const schemeNotAllowedReason = "scheme not allowed: only http and https"
 type nestedURLCandidate struct {
 	position int
 	text     string
-	// recovered marks a "//" that hex, base32 or base64 decoding produced.
-	// Decoding a random ID can produce one by accident.
+	// recovered marks a "//" and authority that hex, base32 or base64 decoding
+	// produced. Decoding a random ID can produce them by accident.
 	recovered bool
 }
 
@@ -2266,6 +2266,7 @@ func nestedURLCandidates(rawQuery string, maxLen int) (out []nestedURLCandidate,
 
 func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodingMemo) []nestedURLCandidate {
 	var out []nestedURLCandidate
+	var recoveredAuthorities []string // of the component being read
 	add := func(position int, text, encoding string) {
 		text = strings.TrimSpace(text)
 		recovered := false
@@ -2281,10 +2282,19 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			// internal name (localhost, consul, vault) and every host spelled
 			// with a non-ASCII dot. Deciding what is NOT a destination is an
 			// allow gate, and an invented shape rule for one is a bypass.
+			authority := text[2:]
+			if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+				authority = authority[:end]
+			}
 			text = "https:" + text
 			switch encoding {
 			case encodingHex, encodingBase32, encodingBase64:
 				recovered = true
+				recoveredAuthorities = append(recoveredAuthorities, authority)
+			default:
+				// A later pass can decode the path or query of a recovered
+				// text and leave its authority alone.
+				recovered = slices.Contains(recoveredAuthorities, authority)
 			}
 		}
 		out = append(out, nestedURLCandidate{position: position, text: text, recovered: recovered})
@@ -2296,6 +2306,7 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			if component == "" {
 				continue
 			}
+			recoveredAuthorities = recoveredAuthorities[:0]
 			add(position, component, "")
 			// RFC 3986 section 2.1 escapes can appear after another encoding
 			// is recovered. Keep them in the same bounded decoding walk.
@@ -2425,6 +2436,9 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 			nestedParsed.Host += ":" + port
 		}
 	}
+	// The mapping can end a name with a space, and so can %C2%A0. The checks
+	// below read a trimmed copy, so the blocklist must not see the space.
+	nestedHost = strings.TrimSpace(nestedHost)
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}

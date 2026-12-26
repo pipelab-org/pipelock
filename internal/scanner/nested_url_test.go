@@ -612,6 +612,8 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", allowed},
 		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", allowed},
 		{"stray bytes as host", b64("//\xe2X"), allowed},
+		{"stray bytes as host, plus sign in the path", b64("//\xe2X/a+b"), allowed},
+		{"stray bytes as host, escape in the query", b64("//\xe2X/?a=%20"), allowed},
 		{"stray bytes as host and port", b64("//\xe2X:80/a"), allowed},
 
 		// A host that is text gets every check, whatever surrounds it.
@@ -628,6 +630,7 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"spelled out with a scheme", "https://%E2X/a", lookupFailed},
 		{"spelled out without a scheme", "//%E2X/a", lookupFailed},
 		{"decoded with a scheme", b64("https://\xe2X/a"), lookupFailed},
+		{"text host, plus sign in the path", b64("//localhost/a+b"), blocked},
 		{"decoded with escapes", b64("//%E2X/a"), lookupFailed},
 
 		// The zone doesn't change the address, and software that assumes
@@ -648,6 +651,7 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"uppercase international name that doesn't map", b64("//XN--BCHER-KVA\xff/"), lookupFailed},
 		{"name with two hyphens and a soft hyphen", b64("//db--one\xad/"), lookupFailed},
 		{"superscript digit in a decimal address", hex.EncodeToString([]byte("//2\xb930706433/")), blocked},
+		{"same host spelled out in another value", "x&u=" + url.QueryEscape(b64("//\xe2X")) + "&v=//\xe2X/a", lookupFailed},
 		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), blocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -685,6 +689,33 @@ func TestScan_NestedURLStrayByteAddressWithoutDNS(t *testing.T) {
 	result := scanNestedWith(t, cfg, nestedURLOuterHost+"?u="+value, &countingResolver{})
 	if result.Allowed || result.Scanner != ScannerCoreSSRF {
 		t.Fatalf("allowed = %v, scanner %q, want a refusal from %q (reason %q)", result.Allowed, result.Scanner, ScannerCoreSSRF, result.Reason)
+	}
+}
+
+// A no-break space at the end of a name must not hide it from the blocklist,
+// or let it stand in for the same name later in the request.
+func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
+	t.Parallel()
+	for _, dns := range []bool{true, false} {
+		cfg := nestedURLSSRFConfig()
+		if !dns {
+			cfg.Internal = nil
+		}
+		cfg.FetchProxy.Monitoring.Blocklist = []string{"intranet"}
+		for _, query := range []string{
+			"u=" + hex.EncodeToString([]byte("//intranet\xa0/")),
+			"u=" + hex.EncodeToString([]byte("//\xa0intranet/")),
+			"u=//intranet%C2%A0/",
+			"u=" + hex.EncodeToString([]byte("//intranet\xa0/")) + "&v=//intranet/",
+		} {
+			result := scanNestedWith(t, cfg, nestedURLOuterHost+"?"+query, &countingResolver{hosts: map[string][]string{
+				"mirror.vendor.example": {"93.184.216.34"},
+				"intranet":              {"93.184.216.34"},
+			}})
+			if result.Allowed || result.Scanner != ScannerBlocklist {
+				t.Errorf("dns %v, %s: allowed = %v, scanner %q (reason %q)", dns, query, result.Allowed, result.Scanner, result.Reason)
+			}
+		}
 	}
 }
 
