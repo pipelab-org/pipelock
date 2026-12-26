@@ -2453,6 +2453,17 @@ func TestBundlePhraseRulesToKeep(t *testing.T) {
 		if len(response) != tc.want || len(tool) != tc.want || response[len(response)-1].Bundle != vendor || tool[len(tool)-1].Bundle != vendor {
 			t.Errorf("%s: kept %v and %v, want %d of each", name, response, tool, tc.want)
 		}
+		// A broken bundle takes both kinds of rule with it, and the refusal
+		// names each kept rule it would lose.
+		reason := bundleResolutionRejectReason(old, tc.updated, &rules.LoadResult{Errors: []rules.BundleError{{Name: vendor}}}, toolRules)
+		for _, lost := range []string{"response_scanning.patterns: ", "mcp_tool_scanning.tool_poison: "} {
+			if !strings.Contains(reason, lost) {
+				t.Errorf("%s: refusal %q doesn't name %q", name, reason, lost)
+			}
+		}
+		if strings.Contains(reason, "official") != (tc.want == 2) {
+			t.Errorf("%s: refusal = %q, want the official rules named = %v", name, reason, tc.want == 2)
+		}
 	}
 }
 

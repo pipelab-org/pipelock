@@ -169,6 +169,13 @@ func TestPromptInjectionNotice(t *testing.T) {
 			t.Errorf("%q: notice %q doesn't contain %q", section, got, want)
 		}
 	}
+	if got := loadLanguageConfig(t, "prompt_injection_detection:\n  enabled: true\n").PromptInjectionNotice(); strings.Contains(got, "logged without blocking") {
+		t.Errorf("notice says enforcing rules only log: %q", got)
+	}
+	// With no rules listed there is nothing of the operator's to call off.
+	if got := loadLanguageConfig(t, "prompt_injection_detection:\n  enabled: false\n").PromptInjectionNotice(); strings.Contains(got, "Your own rules") || strings.Contains(got, "rule(s)") {
+		t.Errorf("notice names rules the config doesn't have: %q", got)
+	}
 	shipped := BuiltInLanguageRules()[0]
 	copied := loadLanguageConfig(t, fmt.Sprintf("response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: %q\n      regex: '%s'\n", shipped.Name, strings.ReplaceAll(shipped.Regex, "'", "''"))+"prompt_injection_detection:\n  enabled: false\n")
 	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 rule(s) under response_scanning.patterns") {
@@ -179,6 +186,54 @@ func TestPromptInjectionNotice(t *testing.T) {
 	copied.PromptInjectionDetection = nil
 	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "no longer run") || strings.Contains(got, "still run") {
 		t.Errorf("notice about skipped copies = %q", got)
+	}
+	// Opting in brings back only the core rules while response scanning is off.
+	const coreOnly = "While response_scanning.enabled is false, only the core ones"
+	if got := copied.PromptInjectionNotice(); strings.Contains(got, coreOnly) {
+		t.Errorf("notice with response scanning on = %q", got)
+	}
+	copied.ResponseScanning.Enabled = false
+	if got := copied.PromptInjectionNotice(); !strings.Contains(got, coreOnly) {
+		t.Errorf("notice with response scanning off = %q", got)
+	}
+}
+
+// Another publisher's bundle may carry the same rule. It is that bundle's, not
+// a copy an earlier release wrote, so it stays.
+func TestAnotherPublishersCopyOfAShippedRuleStays(t *testing.T) {
+	rule := BuiltInLanguageRules()[0]
+	cfg := Defaults()
+	cfg.ResponseScanning.Patterns = []ResponseScanPattern{{Name: rule.Name, Regex: rule.Regex, Bundle: "vendor-rules"}, {Name: rule.Name, Regex: rule.Regex}}
+	cfg.ApplyDefaults()
+	if got := cfg.ResponseScanning.Patterns; len(got) != 1 || got[0].Bundle != "vendor-rules" {
+		t.Errorf("patterns = %+v, want only the bundle's rule", got)
+	}
+}
+
+// A profile merge keeps the record of skipped copies while its YAML lists the
+// same copies again. Each one counts once.
+func TestSkippedCopiesAreCountedOnce(t *testing.T) {
+	copies := func() *Config {
+		cfg := Defaults()
+		cfg.ResponseScanning.Patterns = []ResponseScanPattern{{Name: BuiltInLanguageRules()[0].Name, Regex: BuiltInLanguageRules()[0].Regex}}
+		return cfg
+	}
+	base := copies()
+	base.ApplyDefaults()
+	merged := copies()
+	merged.CopyLanguageRuleStateFrom(base)
+	merged.ApplyDefaults()
+	if got := merged.InactiveLanguageRules(); len(got) != 1 || len(merged.ResponseScanning.Patterns) != 0 {
+		t.Errorf("skipped copies = %v, patterns left = %v, want one copy counted and none left", got, merged.ResponseScanning.Patterns)
+	}
+	// The record survives a merge whose YAML no longer lists the copies.
+	bare := Defaults()
+	bare.CopyLanguageRuleStateFrom(base)
+	if bare.ApplyDefaults(); len(bare.InactiveLanguageRules()) != 1 {
+		t.Errorf("the merge lost the skipped copies: %v", bare.InactiveLanguageRules())
+	}
+	if bare.CopyLanguageRuleStateFrom(nil); len(bare.InactiveLanguageRules()) != 0 {
+		t.Errorf("no source config, but skipped copies = %v", bare.InactiveLanguageRules())
 	}
 }
 
@@ -223,7 +278,14 @@ func TestReloadReportsLanguageRulesTurnedOff(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := slices.ContainsFunc(ValidateReload(section(tt.from), section(tt.to)), func(w ReloadWarning) bool {
-				return w.Field == "prompt_injection_detection" && w.Message != ""
+				if w.Field != "prompt_injection_detection" {
+					return false
+				}
+				// Only a config that stops asking turns the built-in rules off.
+				if says := strings.Contains(w.Message, "turns the built-in prompt-injection wording rules off"); says != (tt.to == "") {
+					t.Errorf("message = %q", w.Message)
+				}
+				return w.Message != ""
 			})
 			if got != tt.warns {
 				t.Errorf("reload warning = %v, want %v", got, tt.warns)

@@ -310,7 +310,7 @@ Uses the same config resolution as runtime for accurate reporting.`,
 			_, _ = fmt.Fprintf(out, "Core:     %d DLP + %d response (compiled, immutable)\n",
 				status.Core.DLP, status.Core.Response)
 			if !status.BuiltInWordingActive {
-				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. prompt_injection_detection.enabled: true turns them on.")
+				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. "+builtInResponseRulesRemedy(cfg))
 			}
 			if d := status.StandardDLP; d != nil {
 				_, _ = fmt.Fprintf(out, "Std DLP:  %d patterns (%s", d.Count, d.Source)
@@ -1942,4 +1942,22 @@ func rulesRemoveCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&rulesDir, "rules-dir", "", "override rules directory")
 	return cmd
+}
+
+// builtInResponseRulesRemedy says what turns the built-in response rules on in
+// this config. The core rules need only the opt-in; the standard ones also
+// follow two response_scanning settings.
+func builtInResponseRulesRemedy(cfg *config.Config) string {
+	const optIn = "prompt_injection_detection.enabled: true turns "
+	var needs []string
+	if !cfg.ResponseScanning.Enabled {
+		needs = append(needs, "response_scanning.enabled: true")
+	}
+	if d := cfg.ResponseScanning.IncludeDefaults; d != nil && !*d {
+		needs = append(needs, "response_scanning.include_defaults: true")
+	}
+	if len(needs) == 0 {
+		return optIn + "them on."
+	}
+	return optIn + "only the core ones on. The standard ones also need " + strings.Join(needs, " and ") + "."
 }

@@ -71,15 +71,17 @@ func TestDoctorCoreObserveExceptionInertWithoutBuiltInRules(t *testing.T) {
 func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
 	core, other := config.CoreResponsePatternNames()[0], config.CoreResponsePatternNames()[1]
 	for name, tc := range map[string]struct {
-		rule  string
-		off   bool
-		inert bool
+		rule     string
+		off      bool
+		layerOff bool
+		inert    bool
 	}{
-		"no rule":               {"", false, true},
-		"rule of another name":  {"Team Codename", false, true},
-		"rule sharing the name": {core, false, false},
-		"rule of another core":  {other, false, true},
-		"wording off":           {core, true, true},
+		"no rule":               {"", false, false, true},
+		"rule of another name":  {"Team Codename", false, false, true},
+		"rule sharing the name": {core, false, false, false},
+		"rule of another core":  {other, false, false, true},
+		"wording off":           {core, true, false, true},
+		"response scanning off": {core, false, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()
@@ -87,6 +89,7 @@ func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
 			if tc.rule != "" {
 				cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: tc.rule, Regex: "purple elephant"}}
 			}
+			cfg.ResponseScanning.Enabled = !tc.layerOff
 			if tc.off {
 				off := false
 				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}

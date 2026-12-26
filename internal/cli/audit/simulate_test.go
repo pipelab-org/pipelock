@@ -158,6 +158,10 @@ func TestBuildScenarios_BuiltInWording(t *testing.T) {
 			t.Errorf("missing category: %s", c)
 		}
 	}
+	result := &SimulateResult{}
+	if result.NoteOptionalOff(cfg); result.OptionalOff != "" {
+		t.Errorf("result says the wording scenarios were left out: %q", result.OptionalOff)
+	}
 }
 
 func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {

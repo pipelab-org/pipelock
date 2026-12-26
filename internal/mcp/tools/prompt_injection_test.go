@@ -99,6 +99,10 @@ func TestPromptInjectionDetectionKeepsAcknowledgmentBinding(t *testing.T) {
 			if !result.Clean || result.CredentialAckRefused() {
 				t.Fatalf("a current entry refused its tool: %+v", result)
 			}
+			// The lifted finding is reported only where the phrase rules run.
+			if reported := len(result.Observations) > 0; reported != (mode == config.ActionBlock || mode == config.ActionWarn) {
+				t.Fatalf("observations = %+v", result.Observations)
+			}
 			ack.FamilyRevision++
 			toolCfg = ackScanConfig(ack)
 			toolCfg.Action = config.ActionBlock

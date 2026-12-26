@@ -44,6 +44,54 @@ func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigHasNoWordingRule(t
 	}
 }
 
+// A bundle with only tool rules reads tool definitions and nothing else, and
+// scan says which.
+func TestMCPScanCmd_NamesABundleThatReadsOnlyToolDefinitions(t *testing.T) {
+	xdgDataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	installServerTestToolPoisonBundle(t, xdgDataHome)
+	for section, want := range map[string]string{
+		"mcp_tool_scanning: {enabled: true, action: block}\n":  mcpScanToolWordingOnly,
+		"mcp_tool_scanning: {enabled: false, action: block}\n": mcpScanNoWordingRules,
+	} {
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte(section), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := McpCmd()
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetIn(strings.NewReader(cliBenignToolsListLine))
+		cmd.SetArgs([]string{"scan", "--json", "--config", path})
+		_ = cmd.Execute() // tool scanning turned off is itself reported
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("%q: stderr = %s, want %q", section, stderr.String(), want)
+		}
+	}
+}
+
+// The startup notice already says wording detection is off, so scan doesn't
+// say it twice.
+func TestMCPScanCmd_WordingOffIsReportedOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("prompt_injection_detection: {enabled: false}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := McpCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader(cliBenignToolsListLine))
+	cmd.SetArgs([]string{"scan", "--json", "--config", path})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("scan: %v; stderr = %s", err, stderr.String())
+	}
+	if got := stderr.String(); strings.Count(got, "Prompt-injection wording detection is disabled") != 1 || strings.Contains(got, mcpScanNoWordingRules) {
+		t.Errorf("stderr = %s, want one notice that wording detection is off", got)
+	}
+}
+
 // An operator's own rule reads the text, so scan must not say nothing did.
 func TestMCPScanCmd_OperatorRuleIsNotReportedAsNoWordingRule(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pipelock.yaml")

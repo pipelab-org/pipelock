@@ -729,8 +729,9 @@ type MCPInputScanning struct {
 
 // MCPToolScanning configures scanning of tools/list responses. It tracks
 // definition hashes to detect rug pulls and checks tool names for lookalikes.
-// Phrase rules for descriptions and parameter names run only when
-// prompt_injection_detection turns wording rules on.
+// The built-in phrase rules for descriptions and parameter names run only when
+// prompt_injection_detection asks for them. An operator's response rules and
+// other publishers' tool rules read tool text without that.
 type MCPToolScanning struct {
 	Enabled     bool   `yaml:"enabled"`
 	Action      string `yaml:"action"`       // warn, block

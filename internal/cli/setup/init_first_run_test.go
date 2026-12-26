@@ -618,6 +618,7 @@ func TestInitReceivedPhrase(t *testing.T) {
 		{"default", "", none + bundles + streams, false},
 		{"no stream checks", block + "  sse_streaming:\n    enabled: false\n", none + bundles, false},
 		{"phrases off", off, none + streams, false},
+		{"layer off", layer0, none + streams, false},
 		{"phrases and layer off", off + layer0, none + streams, false},
 		{"built-in rules", on + block, all + "block" + streams, true},
 		{"own rule", block + own, all + "block" + streams, true},
