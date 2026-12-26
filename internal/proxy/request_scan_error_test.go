@@ -108,6 +108,8 @@ func TestReverseRequestScanErrorPreservesRefusalEvidence(t *testing.T) {
 				cfg.RequestBodyScanning.Action = config.ActionWarn
 				var calls atomic.Int32
 				rp, p, _ := newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+				logger, logs := newCancelAuditLogger(t)
+				rp.logger = logger
 				rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
 				p.receiptEmitterPtr.Store(rph.emitter)
 				rp.SetReceiptEmitter(&p.receiptEmitterPtr)
@@ -152,6 +154,7 @@ func TestReverseRequestScanErrorPreservesRefusalEvidence(t *testing.T) {
 				assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_requests_total{method="GET",status="503"} 1`)
 				assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_scan_blocked_total{direction="request",reason="scan_error"} 1`)
 				assertRequestScanErrorReceipt(t, rph, TransportReverse)
+				assertIncompleteRequestLog(t, logs.String())
 			})
 		}
 	}
@@ -251,6 +254,7 @@ func TestFetchHeaderScanErrorPreservesRefusalEvidence(t *testing.T) {
 				assertRequestScanErrorHeaders(t, w)
 				assertMetricsContain(t, p.metrics, `pipelock_scanner_hits_total{agent="_default",scanner="context"} 1`)
 				assertRequestScanErrorReceipt(t, rph, TransportFetch)
+				assertIncompleteRequestLog(t, logs.String())
 				break
 			}
 			if !found || calls.Load() != 0 {
@@ -297,4 +301,18 @@ func assertRequestScanErrorReceipt(t *testing.T, rph *receiptProxyHelper, transp
 	if r.ActionRecord.ActionID == "" || r.ActionRecord.RequestID == "" {
 		t.Errorf("scan error receipt lacks request identity: %+v", r.ActionRecord)
 	}
+}
+
+func assertIncompleteRequestLog(t *testing.T, logs string) {
+	t.Helper()
+	for line := range strings.SplitSeq(logs, "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["event"] == string(audit.EventBlocked) && entry["scanner"] == scanner.ScannerContext {
+			if entry["block_class"] != audit.BlockClassInfrastructureError || entry["mitre_technique"] != nil {
+				t.Error("unfinished request scan reported as a threat")
+			}
+			return
+		}
+	}
+	t.Error("missing context block")
 }

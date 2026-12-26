@@ -279,6 +279,17 @@ func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
 }
 
 func TestBodyBlockDetailPreservesFindings(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "example warning", Regex: "ordinary-example-marker", Severity: config.SeverityHigh, Action: config.ActionWarn,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	warning := sc.ScanTextForDLP(t.Context(), "ordinary-example-marker")
+	if !warning.Clean || len(warning.InformationalMatches) != 1 || !warning.InformationalMatches[0].Warn {
+		t.Fatal("expected one warning without enforcement")
+	}
 	limit := scanner.TextDLPMatch{PatternName: scanner.UninspectableEncodedContentPattern}
 	found := scanner.TextDLPMatch{PatternName: "example"}
 	for _, tc := range []struct {
@@ -288,6 +299,7 @@ func TestBodyBlockDetailPreservesFindings(t *testing.T) {
 	}{
 		{"unfinished", BodyScanResult{ScanError: "interrupted"}, audit.BlockClassInfrastructureError},
 		{"limit", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit}}, audit.BlockClassInfrastructureError},
+		{"warning before stop", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit, warning.InformationalMatches[0]}}, ""},
 		{"mixed", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit, found}}, ""},
 		{"entropy", BodyScanResult{ScanError: "interrupted", EntropyFinding: &ContentEntropyFinding{}}, ""},
 		{"complete", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{found}}, ""},

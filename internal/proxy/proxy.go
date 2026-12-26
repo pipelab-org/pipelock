@@ -6333,7 +6333,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reason := "request scan failed: " + headerReceiptErr.Error()
-		log.LogBlocked(actx, scanner.ScannerContext, headerReceiptErr.Error())
+		log.LogBlockedDetail(actx, scanner.ScannerContext, headerReceiptErr.Error(), audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
 		p.metrics.RecordBlocked(parsed.Hostname(), scanner.ScannerContext, time.Since(start), agentLabel)
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,

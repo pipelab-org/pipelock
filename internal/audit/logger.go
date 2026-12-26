@@ -303,9 +303,9 @@ func (l *Logger) LogAllowed(ctx LogContext, statusCode, sizeBytes int, duration 
 // existing LogBlocked call shape (ClassThreat, no DNS kind, MITRE technique
 // drives off the scanner label as before).
 //
-// The only consumers today are the SSRF DNS resolution path (Class set to
-// "infrastructure_error", DNSErrorKind set to one of timeout / no_such_host /
-// resolver_error). Other Class values map onto display behavior the same way
+// DNS resolution failures and unfinished request scans without a finding
+// use "infrastructure_error". Only DNS failures set DNSErrorKind.
+// Other Class values map onto display behavior the same way
 // the canonical scanner package documents them: ClassProtective and
 // ClassConfigMismatch suppress the MITRE technique because the block is not
 // threat evidence, ClassThreat keeps it.

@@ -74,7 +74,7 @@ const (
 // matched rule did not come from a loaded bundle. Callers should pass
 // the build-time-injected Pipelock version (cliutil.Version).
 func agentThreatDetectionAttrs(event Event, binaryVersion string) []*commonpb.KeyValue {
-	// An unfinished body scan without a finding still emits the native block.
+	// An unfinished request scan without a finding still emits the native block.
 	// Other HTTP classes retain their existing convention projection.
 	if (event.Type == eventTypeBlocked || event.Type == eventTypeWSBlocked) &&
 		event.Fields[fieldScanner] == "context" && event.Fields["block_class"] == "infrastructure_error" {

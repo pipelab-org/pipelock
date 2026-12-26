@@ -720,7 +720,7 @@ func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 		return detail
 	}
 	for _, match := range result.DLPMatches {
-		if !match.IsInspectionLimit() && !match.IsInformational() {
+		if match.IsAuditFinding() {
 			return detail
 		}
 	}
@@ -3891,7 +3891,7 @@ func refuseTextDLPScanError(w http.ResponseWriter, log *audit.Logger, actx audit
 		return false
 	}
 	if log != nil {
-		log.LogBlocked(actx, scanner.ScannerContext, err.Error())
+		log.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
 	}
 	writeBlockedError(w, blockInfoFor(blockreason.ParseError, scanner.ScannerContext).WithRequestID(requestID), "request scan failed: "+err.Error(), http.StatusServiceUnavailable)
 	return true
