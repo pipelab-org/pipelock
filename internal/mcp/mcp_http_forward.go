@@ -175,6 +175,7 @@ func RunHTTPProxy(
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	wireClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	defer safeLogW.flushReceiptFailures()
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
 	defer opts.closeNativeInputOnStop(clientIn)()

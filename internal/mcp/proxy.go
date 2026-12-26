@@ -2493,6 +2493,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// already blocked while this call is still on the stack.
 	inputGate := &retirableReader{r: clientIn}
 	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer safeLogW.flushReceiptFailures()
 	defer func() { inputGate.retire() }()
 
 	// Restrict child process environment to safe variables only.

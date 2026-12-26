@@ -57,6 +57,7 @@ func RunWSProxy(
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	safeClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	defer safeLogW.flushReceiptFailures()
 	ctx, stopSession, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer stopSession()
 

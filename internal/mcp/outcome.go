@@ -116,14 +116,14 @@ func (h *mcpOutcomeHandle) emit(logW io.Writer, r receipt.EmitOpts, allowFallbac
 		} else {
 			h.requiredGroupFailure(err)
 		}
-		logReceiptEmitFailure(logW, err, h.required, r.Verdict)
+		logOutcomeReceiptFailure(logW, err, h.required, r.Verdict)
 		return err
 	}
 	// Preserve the existing v2 refusal and required-mode evidence.
 	if h.v2 != nil && (h.required || r.Verdict == config.ActionBlock) {
 		if err := emitMCPV2Decision(h.v2, r, h.required, durable); err != nil {
 			h.requiredGroupFailure(err)
-			logReceiptEmitFailure(logW, err, h.required, r.Verdict)
+			logOutcomeReceiptFailure(logW, err, h.required, r.Verdict)
 			return err
 		}
 	}

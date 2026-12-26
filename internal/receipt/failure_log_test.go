@@ -90,3 +90,16 @@ func TestFailureLog_ConcurrentCountsEveryFailure(t *testing.T) {
 		t.Fatalf("summary = (%v, %d), want (%v, %d): the first failure was logged, every other counted once", v, n, LogFailureSummary, workers*perWorker)
 	}
 }
+
+func TestFailureLog_Drain(t *testing.T) {
+	var l FailureLog
+	for _, cause := range []string{"first", "second", "third", "first", "second", "first"} {
+		l.Observe(cause)
+	}
+	if got := l.Drain(); len(got) != 2 || got["first"] != 2 || got["second"] != 1 {
+		t.Fatalf("pending repeats = %v", got)
+	}
+	if got := l.Drain(); len(got) != 0 {
+		t.Fatalf("drained twice: %v", got)
+	}
+}

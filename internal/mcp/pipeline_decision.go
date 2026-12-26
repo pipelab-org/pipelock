@@ -412,7 +412,7 @@ func emitMCPOutcome(
 		_, err = EmitMCPDecision(receiptEmitter, v2Emitter, nil, d)
 	}
 	if err != nil {
-		logReceiptEmitFailure(logW, err, requireReceipts, opts.Verdict)
+		logOutcomeReceiptFailure(logW, err, requireReceipts, opts.Verdict)
 	}
 }
 

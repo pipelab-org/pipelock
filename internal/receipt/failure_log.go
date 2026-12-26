@@ -81,3 +81,21 @@ func (l *FailureLog) Reset() {
 	l.states = nil
 	l.mu.Unlock()
 }
+
+// Drain returns only repeats that have not yet appeared in a summary.
+// Call it when the log writer is leaving service.
+func (l *FailureLog) Drain() map[string]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var pending map[string]int
+	for cause, state := range l.states {
+		if state.suppressed > 0 {
+			if pending == nil {
+				pending = make(map[string]int)
+			}
+			pending[cause] = state.suppressed
+			state.suppressed = 0
+		}
+	}
+	return pending
+}

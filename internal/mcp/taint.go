@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -645,6 +644,10 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	writer, _ := logW.(*syncWriter)
 	var cause string
 	switch {
+	case errors.Is(err, receipt.ErrEmitterUnhealthy):
+		// A quarantined v1 writer wraps the original group failure, which
+		// can be a v2 error. The v1 emitter already counted this refusal.
+		cause = "emitter_unhealthy"
 	case errors.Is(err, errMCPV2ReceiptEmit):
 		// Unlike v1, the v2 emitter has no failure counter. Count before
 		// throttling since the next summary may never be triggered.
@@ -654,11 +657,18 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 				cause = "v2_emitter_unhealthy"
 			}
 		}
-	case errors.Is(err, receipt.ErrEmitterUnhealthy):
-		cause = "emitter_unhealthy"
-	case errors.Is(err, ael.ErrUnavailable):
-		cause = "native_ael_admission"
 	}
+	logReceiptDiagnostic(logW, err, cause)
+	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
+		logBlockReceiptAuditGap(logW, err)
+	}
+}
+
+func logReceiptDiagnostic(logW io.Writer, err error, cause string) {
+	if logW == nil {
+		return
+	}
+	writer, _ := logW.(*syncWriter)
 	var limiter *receipt.FailureLog
 	if writer != nil && cause != "" {
 		limiter = &writer.receiptFailures
@@ -669,9 +679,6 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	case receipt.LogFailureSummary:
 		_, _ = fmt.Fprintf(logW, "pipelock: repeated receipt emission failure cause=%s count=%d window=%s\n", cause, count, receipt.FailureSummaryInterval)
 	case receipt.SuppressFailure:
-	}
-	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
-		logBlockReceiptAuditGap(logW, err)
 	}
 }
 
@@ -825,4 +832,27 @@ func decorateMCPToolMessage(msg []byte, emitter *envelope.Emitter, actionID, mcp
 		InboundMsg: msg,
 	})
 	return out, err
+}
+
+func (w *syncWriter) flushReceiptFailures() {
+	var summary strings.Builder
+	for cause, count := range w.receiptFailures.Drain() {
+		_, _ = fmt.Fprintf(&summary, "pipelock: repeated receipt emission failure cause=%s count=%d final=true\n", cause, count)
+	}
+	if summary.Len() > 0 {
+		logAsync(w, "%s", summary.String())
+	}
+}
+
+// An allowed call can lose its required outcome after it was forwarded.
+// Keep that gap separate from the diagnostic and from block failures.
+func logOutcomeReceiptFailure(logW io.Writer, err error, required bool, verdict string) {
+	if verdict == config.ActionBlock {
+		logReceiptEmitFailure(logW, err, required, verdict)
+		return
+	}
+	logReceiptEmitFailure(logW, err, false, verdict)
+	if required && logW != nil {
+		_, _ = fmt.Fprintf(logW, "pipelock: warning event=outcome_receipt_emit_failed audit_gap=true %v\n", err)
+	}
 }

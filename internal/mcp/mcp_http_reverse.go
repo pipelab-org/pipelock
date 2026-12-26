@@ -201,6 +201,7 @@ func RunHTTPListenerProxy(
 	// that earlier window needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	defer safeLogW.flushReceiptFailures()
 	ctx, stopSession, _ := newSessionBoundContext(ctx, startupParentWatch, nil, safeLogW, opts.sessionExitForTest)
 	defer stopSession()
 	if opts.ListenerDoor != nil {

@@ -138,6 +138,7 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	// still see live intake, then the gate closes, then the writers retire.
 	inputGate := &retirableReader{r: clientIn}
 	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer safeLogW.flushReceiptFailures()
 	defer func() { inputGate.retire() }()
 
 	serverIn, err := sandboxCmd.StdinPipe()

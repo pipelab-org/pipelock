@@ -1383,6 +1383,9 @@ func TestRepeatedReceiptFailureDiagnostics(t *testing.T) {
 				if got := strings.Count(log.String(), "pipelock: receipt emission failed: "+ael.ErrUnavailable.Error()); got != 1 {
 					t.Errorf("got %d full admission errors, want 1", got)
 				}
+				if strings.Count(log.String(), "cause=native_ael_admission count=4 final=true") != 1 {
+					t.Errorf("missing final admission summary: %s", log.String())
+				}
 				want := 0
 				if required {
 					want = 5
@@ -1416,7 +1419,7 @@ func TestReceiptFailureLogWindows(t *testing.T) {
 	var log bytes.Buffer
 	writer := &syncWriter{w: &log, receiptMetrics: metrics.New()}
 	writer.receiptFailures.Now = func() time.Time { return now }
-	for _, err := range []error{ael.ErrUnavailable, receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
+	for _, err := range []error{receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
 		for range 3 {
 			logReceiptEmitFailure(writer, fmt.Errorf("emit: %w", err), false, config.ActionAllow)
 		}
@@ -1425,16 +1428,16 @@ func TestReceiptFailureLogWindows(t *testing.T) {
 		}
 	}
 	now = now.Add(time.Minute)
-	logReceiptEmitFailure(writer, ael.ErrUnavailable, false, config.ActionAllow)
-	if !strings.Contains(log.String(), "cause=native_ael_admission count=3 window=1m0s") {
+	logReceiptEmitFailure(writer, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	if !strings.Contains(log.String(), "cause=emitter_unhealthy count=3 window=1m0s") {
 		t.Errorf("missing summary: %s", log.String())
 	}
 	log.Reset()
 	for range 2 {
 		logReceiptEmitFailure(writer, errors.New("fresh error"), false, config.ActionBlock)
-		logReceiptEmitFailure(&syncWriter{w: &log}, ael.ErrUnavailable, false, config.ActionAllow)
+		logReceiptEmitFailure(&syncWriter{w: &log}, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
 	}
-	if strings.Count(log.String(), "fresh error") != 2 || strings.Count(log.String(), ael.ErrUnavailable.Error()) != 2 {
+	if strings.Count(log.String(), "fresh error") != 2 || strings.Count(log.String(), receipt.ErrEmitterUnhealthy.Error()) != 2 {
 		t.Errorf("fresh errors or independent writers suppressed: %s", log.String())
 	}
 }
@@ -1481,5 +1484,48 @@ func TestV2FailureWithoutMetricsLogsEveryRefusal(t *testing.T) {
 	}
 	if got := strings.Count(log.String(), err.Error()); got != 3 {
 		t.Fatalf("logged %d of 3 failures without a counter", got)
+	}
+}
+
+func TestQuarantinedOutcomeFailureAccounting(t *testing.T) {
+	m := metrics.New()
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log, receiptMetrics: m}
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(fmt.Errorf("%w: previous group write", errMCPV2ReceiptEmit))
+	for i := range 3 {
+		h := &mcpOutcomeHandle{v1: v1, required: true}
+		r := receipt.EmitOpts{ActionID: fmt.Sprintf("action-%d", i), Verdict: config.ActionAllow, DecisionPhase: receipt.DecisionPhaseOutcome}
+		if err := h.emit(writer, r, false); !errors.Is(err, receipt.ErrEmitterUnhealthy) {
+			t.Fatalf("required outcome failure = %v", err)
+		}
+	}
+	if strings.Count(log.String(), "pipelock: receipt emission failed:") != 1 || strings.Count(log.String(), "audit_gap=true") != 3 {
+		t.Errorf("want one diagnostic and three individual gaps: %s", log.String())
+	}
+	stats := httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	writer.flushReceiptFailures()
+	writer.flushReceiptFailures()
+	if strings.Count(log.String(), "cause=emitter_unhealthy count=2 final=true") != 1 {
+		t.Error("expected one final count of both v1 refusals")
+	}
+	if strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} `) && !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 0`+"\n") {
+		t.Error("quarantined v1 outcomes counted as v2 failures")
+	}
+}
+
+func TestMCPReceiptOutcomeGap(t *testing.T) {
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(errors.New("writer stopped"))
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log}
+	for _, required := range []bool{true, true, false} {
+		emitMCPOutcomeReceipt(v1, nil, nil, writer, receipt.EmitOpts{ActionID: "call"}, "ok", 0, "", required)
+	}
+	emitMCPBlockedOutcomeReceipt(v1, nil, nil, writer, receipt.EmitOpts{ActionID: "blocked"}, 0, "denied", true)
+	if strings.Count(log.String(), "event=outcome_receipt_emit_failed audit_gap=true") != 2 ||
+		strings.Count(log.String(), "event=block_receipt_emit_failed audit_gap=true") != 1 {
+		t.Errorf("unexpected audit gaps: %s", log.String())
 	}
 }
