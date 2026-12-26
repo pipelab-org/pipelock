@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -110,8 +111,8 @@ func runLiveStatus(cmd *cobra.Command, supplied, resolved string, asJSON bool, c
 		if err := enc.Encode(report); err != nil {
 			return fmt.Errorf("encode live status: %w", err)
 		}
-	} else {
-		report.print(out)
+	} else if err := report.print(out); err != nil {
+		return fmt.Errorf("write live status: %w", err)
 	}
 	switch {
 	case !report.checksPassed():
@@ -290,7 +291,8 @@ func observeListener(ctx context.Context, client *http.Client, addr netip.AddrPo
 	return obs
 }
 
-func (s liveStatus) print(w io.Writer) {
+func (s liveStatus) print(out io.Writer) error {
+	w := bufio.NewWriter(out)
 	_, _ = fmt.Fprintf(w, "Live proxy checks from here (%s)\n", terminalDisplay(s.ConfigFile))
 	if svc := s.Service; svc != nil {
 		_, _ = fmt.Fprintf(w, "System service %s  %s", terminalDisplay(svc.Unit), svc.State)
@@ -344,4 +346,5 @@ func (s liveStatus) print(w io.Writer) {
 	}
 	_, _ = fmt.Fprintln(w, "Names and addresses come from the file. Use authenticated reload --status to see which profile each listener serves.")
 	_, _ = fmt.Fprintln(w, "These replies do not establish which clients use the proxy.")
+	return w.Flush()
 }

@@ -112,7 +112,9 @@ func TestStatusLiveScope(t *testing.T) {
 		}
 	}
 	var out strings.Builder
-	report.print(&out)
+	if err := report.print(&out); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(out.String(), "Expected service unverified") || !strings.Contains(out.String(), "Skipped") || strings.Contains(out.String(), "private") {
 		t.Fatalf("unexpected report %s", out.String())
 	}
@@ -244,12 +246,35 @@ func TestStatusLiveErrors(t *testing.T) {
 	if out, err := runStatusCmd(t, "-c", path, "--live"); err == nil || !strings.Contains(out, "No conclusive reply") {
 		t.Fatalf("missing service: %v, %s", err, out)
 	}
-	cmd := statusCmd()
-	cmd.SetArgs([]string{"-c", path, "--live", "--json"})
-	cmd.SetOut(failingWriter{err: io.ErrClosedPipe})
-	cmd.SetErr(io.Discard)
-	if err := cmd.Execute(); !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("missing output error: %v", err)
+}
+
+func TestStatusOutputErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, fetchHealth)
+	}))
+	t.Cleanup(srv.Close)
+	healthy := writeConfig(t, "fetch_proxy:\n  listen: "+srv.Listener.Addr().String()+"\n")
+	absent := writeConfig(t, "fetch_proxy:\n  listen: "+testport.Addr(t)+"\n")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"local", []string{"-c", healthy}},
+		{"local JSON", []string{"-c", healthy, "--json"}},
+		{"healthy", []string{"-c", healthy, "--live"}},
+		{"healthy JSON", []string{"-c", healthy, "--live", "--json"}},
+		{"unreachable", []string{"-c", absent, "--live"}},
+		{"unreachable JSON", []string{"-c", absent, "--live", "--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := statusCmd()
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(failingWriter{err: io.ErrClosedPipe})
+			cmd.SetErr(io.Discard)
+			if err := cmd.Execute(); !errors.Is(err, io.ErrClosedPipe) || cliutil.ExitCodeOf(err) != cliutil.ExitGeneral {
+				t.Fatalf("expected output error before check result, got %v", err)
+			}
+		})
 	}
 }
 
@@ -301,7 +326,9 @@ func TestStatusLiveHealth(t *testing.T) {
 					t.Fatal(err)
 				}
 				var b strings.Builder
-				report.print(&b)
+				if err := report.print(&b); err != nil {
+					t.Fatal(err)
+				}
 				if !strings.Contains(b.String(), want) || strings.Contains(b.String(), "private detail") {
 					t.Fatalf("missing or unsafe guidance: %s", b.String())
 				}

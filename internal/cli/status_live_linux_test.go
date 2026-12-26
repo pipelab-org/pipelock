@@ -71,7 +71,9 @@ func TestStatusLiveService(t *testing.T) {
 			report := collectLiveStatus(t.Context(), cfg, "test", &check)
 			if tc.state == unsupported.State {
 				var out strings.Builder
-				report.print(&out)
+				if err := report.print(&out); err != nil {
+					t.Fatal(err)
+				}
 				if !strings.Contains(out.String(), "NotifyAccess=main") || !strings.Contains(out.String(), "reload --status") || strings.Contains(out.String(), "Retry after") {
 					t.Fatalf("incorrect guidance: %s", out.String())
 				}
@@ -119,7 +121,9 @@ func TestStatusLiveServiceProfileBinding(t *testing.T) {
 				}
 			}
 			var out strings.Builder
-			report.print(&out)
+			if err := report.print(&out); err != nil {
+				t.Fatal(err)
+			}
 			if strings.Contains(out.String(), "Retry after") != tc.retry {
 				t.Errorf("wrong service advice: %s", out.String())
 			}
@@ -140,7 +144,9 @@ func TestStatusLiveServiceVisibility(t *testing.T) {
 		t.Fatal("missing visibility reason")
 	}
 	var out strings.Builder
-	report.print(&out)
+	if err := report.print(&out); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(out.String(), "cannot inspect the service process") {
 		t.Errorf("missing explanation: %s", out.String())
 	}

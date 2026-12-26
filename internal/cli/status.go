@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -147,7 +148,9 @@ The remaining fields describe local configuration and audit history.`,
 				}
 				return nil
 			}
-			printStatusReport(cmd.OutOrStdout(), report)
+			if err := printStatusReport(cmd.OutOrStdout(), report); err != nil {
+				return fmt.Errorf("write status report: %w", err)
+			}
 			return nil
 		},
 	}
@@ -326,7 +329,8 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	return &events[0], unread
 }
 
-func printStatusReport(w io.Writer, report statusReport) {
+func printStatusReport(out io.Writer, report statusReport) error {
+	w := bufio.NewWriter(out)
 	_, _ = fmt.Fprintln(w, "Pipelock Status")
 	if report.Identity != nil {
 		id := report.Identity
@@ -400,6 +404,7 @@ func printStatusReport(w io.Writer, report statusReport) {
 			_, _ = fmt.Fprintf(w, "  - %s\n", terminalDisplay(warning))
 		}
 	}
+	return w.Flush()
 }
 
 func sortedSourceNames(sources map[string]bool) []string {
