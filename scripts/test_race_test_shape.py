@@ -126,11 +126,11 @@ def ci_race_shape_errors(ci: str) -> list[str]:
             and '-p="$package_parallelism" -parallel=2' in job
             and "-timeout=25m -count=1" in job
             and (
-                'ci_test_packages.py "${planner_tags[@]}" --shard "$shard" --selector'
+                'ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --shard "$shard" --selector'
                 if name.endswith("go126")
                 else 'ci_test_packages.py --shard "$TEST_SHARD" --selector'
             ) in job
-            and '${test_selector:+"$test_selector"}' in job
+            and '${selector_args[@]+"${selector_args[@]}"}' in job
         ):
             inline.append(name)
         else:
@@ -244,15 +244,25 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_oss_proxy_shape_limits_package_fanout(self) -> None:
-        last = TEST_SPLITS["proxy"] - 1
-        cases = [(f"proxy-{index}", "-run=") for index in range(last)] + [(f"proxy-{last}", "-skip=")]
-        for shard, flag in cases:
+        from scripts.ci_test_packages import selector_args, shard_selector
+
+        saw_dual = False
+        for index in range(TEST_SPLITS["proxy"]):
+            shard = f"proxy-{index}"
+            flags = [arg.partition("=")[0] + "=" for arg in selector_args(shard_selector(shard))]
+            if len(flags) == 2:
+                saw_dual = True
             with self.subTest(shard=shard):
                 command = printed_command("--shard", shard)
 
                 self.assertIn("go test -race -p=1 -parallel=2 -count=1 -timeout=20m", command)
                 self.assertIn("github.com/luckyPipewrench/pipelock/internal/proxy", command)
-                self.assertIn(flag, command)
+                for flag in flags:
+                    self.assertIn(flag, command)
+                # Multi-flag selectors must be separate argv tokens, not one
+                # newline-joined flag string.
+                self.assertNotIn("\\n", command)
+        self.assertTrue(saw_dual, "expected at least one banded proxy shard with both -run= and -skip=")
 
     def test_unsplit_shard_has_no_test_selector(self) -> None:
         command = printed_command("--shard", "rest-0")
@@ -310,6 +320,30 @@ class TestRaceTestShape(unittest.TestCase):
         ci = race_workflow()
         self.assertEqual(ci_race_shape_errors(ci), [])
 
+    def test_workflow_selector_argv(self) -> None:
+        expansion = '${selector_args[@]+"${selector_args[@]}"}'
+        for path, expected in ((".github/workflows/ci.yaml", [2, 1, 1]),
+                               (".github/workflows/ci-flake-hunter.yaml", [1]),
+                               ("scripts/ci_race_shard.sh", [1])):
+            source = (ROOT / path).read_text(encoding="utf-8")
+            blocks = source.split('test_selector="$(python3 scripts/ci_test_packages.py ')[1:]
+            self.assertEqual(len(blocks), len(expected), path)
+            for block, calls in zip(blocks, expected):
+                planner, body = block.split("\n", 1)
+                self.assertRegex(planner, r'--selector\)" \|\| (?:exit|finish) \$\?')
+                splitter = re.search(r"(?ms)^\s*selector_args=\(\).*?^\s*fi$", body)
+                self.assertIsNotNone(splitter, path)
+                commands = body.replace("\\\n", " ").splitlines()
+                self.assertEqual(sum("go test " in line and expansion in line
+                                     and not line.lstrip().startswith("#") for line in commands), calls, path)
+                for flags in ([], ["-skip=^TestZ$"], ["-run=^Test[A-E]", r"-skip=^(?:TestA|TestB\w*)$"]):
+                    with self.subTest(path=path, planner=planner, flags=flags):
+                        script = ('test_selector="$1"\n' + splitter.group() +
+                                  '\nfor arg in ' + expansion + '; do echo "$arg"; done')
+                        result = subprocess.run(["bash", "-uc", script, "test", "\n".join(flags)],
+                                                check=True, capture_output=True, text=True)
+                        self.assertEqual(result.stdout.splitlines(), flags)
+
     def test_dropping_the_shard_selector_fails_the_contract(self) -> None:
         # Sub-shard package lists are identical. Without the selector each
         # sub-shard runs the whole tree, so the split silently doubles work
@@ -318,7 +352,7 @@ class TestRaceTestShape(unittest.TestCase):
         ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         original_job = job_block(ci, first_producer)
-        dropped = original_job.replace('${test_selector:+"$test_selector"}', "")
+        dropped = original_job.replace('${selector_args[@]+"${selector_args[@]}"}', "")
         self.assertNotEqual(dropped, original_job)
         drifted = ci.replace(original_job, dropped, 1)
         self.assertIn(
@@ -330,7 +364,7 @@ class TestRaceTestShape(unittest.TestCase):
         ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         original_job = job_block(ci, first_producer)
-        original_shape = 'go test "${tags[@]}" -race -p="$package_parallelism" -parallel=2'
+        original_shape = 'go test ${tags[@]+"${tags[@]}"} -race -p="$package_parallelism" -parallel=2'
         self.assertEqual(original_job.count(original_shape), 1)
         drifted_job = original_job.replace(
             original_shape,
@@ -371,7 +405,7 @@ class TestRaceTestShape(unittest.TestCase):
                     '          for shard in "$SHARD" "$PARTNER"; do',
                     '          scripts/run-race-test.sh --shard proxy\n          for shard in "$SHARD" "$PARTNER"; do',
                     1,
-                ).replace('go test "${tags[@]}" -race', prefix + 'go test "${tags[@]}" -race', 1)
+                ).replace('go test ${tags[@]+"${tags[@]}"} -race', prefix + 'go test ${tags[@]+"${tags[@]}"} -race', 1)
                 self.assertIn(
                     f"CI race jobs mixed runner delegation with direct race execution: ['{first_producer}']",
                     ci_race_shape_errors(mixed),

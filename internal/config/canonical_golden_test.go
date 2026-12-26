@@ -482,7 +482,8 @@ const (
 	// Bumped for the two Microsoft Graph drive ID slots.
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
-	goldenHashDefaults = "1b104ff4861c9f184e1831b2ff1ea148dda2588e59a94d59d3766ffeb7f9a41c"
+	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
+	goldenHashDefaults = "f44e2864d07eae0ad001153f668d0f90bce8ceab7801e4133a24d03ec4b68c53"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -740,7 +741,8 @@ const (
 	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
 	// default response patterns. The rich fixture inherits that set.
 	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
-	goldenHashRichConfig = "264948309bf4bfcc1f7724559ab40bc9c166088327f30d683c29eebdb0a274e1"
+	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
+	goldenHashRichConfig = "8eb58e7baea33a5ba2c4a1bd5c926b9e0abbf50b4cdd76210852849237f36503"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1326,8 +1328,9 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Rebaselined when the memory-persistence response patterns left the
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "6d4ae8d080f504b4579acb9fe8c57c9fe7d9a2f2520425023acacbaae360d7ee"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "53832c0fec2548820e738ed01791f0b0ac2e35158909cb3e0aaa0646113f8b51"},
+		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "a346627a86a28aee4728b6b8d6e2bfc73a96505f0f3471885d8bf70f0c512628"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "05c3ed58e1464e8309c49a1d619cc90b1f6fff42ab90350a2db16b5fa0e4a977"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
