@@ -526,6 +526,7 @@ func TestInitAuditorInstallsForBusyRecorder(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the auditor is installed only on linux")
 	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	dir := t.TempDir()
 	recorderDir := filepath.Join(dir, "recorder")
 	for i := range recorder.MaxEvidenceReadDirectoryEntries + 1 {
