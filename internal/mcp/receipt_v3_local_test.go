@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -289,6 +290,26 @@ func TestMCPV3ForwardedDecisionAttribution(t *testing.T) {
 	}
 }
 
+// The sandbox can finish its input drain with less time to deliver timeout
+// replies than the warning's flush grace. Neither reply may wait for stderr.
+func TestMCPV3TimeoutRepliesWithStalledLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts, _, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportMCPStdio)
+		tracker := NewStrictRequestTrackerFor(json.RawMessage("1"), methodToolsCall)
+		tracker.TrackRequest(json.RawMessage("2"), methodToolsList)
+		logs := newBlockingWriter()
+		defer logs.unblock()
+		go emitPendingTimeoutResponses(transport.NewStdioWriter(client), logs, tracker, opts)
+		synctest.Wait()
+		select {
+		case <-logs.entered:
+		default:
+			t.Fatal("no attempt to warn about the pending call")
+		}
+		assertLocalMCPErrors(t, client.output.String(), "1", "2")
+	})
+}
+
 func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 	const input = jsonToolsCallEcho + "\n" + `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}` + "\n"
 	for _, surface := range []string{transportMCPStdio, "mcp_http_upstream"} {
@@ -396,13 +417,25 @@ func TestMCPV3AcknowledgedCallWithoutReplyGuidance(t *testing.T) {
 // V3 consumes the request ID before it writes an early refusal, so a client
 // that has gone away leaves nothing for the pending-request drain to report.
 func TestMCPV3EarlyDenialWriteFailureGuidance(t *testing.T) {
-	for _, method := range []string{methodToolsCall, methodToolsList} {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		audit  bool
+	}{
+		{methodToolsCall, false},
+		{methodToolsCall, true},
+		{methodToolsList, false},
+		{methodToolsList, true},
+	} {
+		t.Run(fmt.Sprintf("%s/audit=%t", tc.method, tc.audit), func(t *testing.T) {
 			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{}, transportMCPStdio)
+			var events *lockedHTTPBuffer
+			if tc.audit {
+				opts.AuditLogger, events = newListenerEventLogger(t)
+			}
 			cfg := config.Defaults()
 			cfg.KillSwitch.Enabled = true
 			opts.KillSwitch = killswitch.New(cfg)
-			tracker := NewStrictRequestTrackerFor(json.RawMessage(`42`), method)
+			tracker := NewStrictRequestTrackerFor(json.RawMessage(`42`), tc.method)
 			reply := strings.NewReader(`{"jsonrpc":"2.0","id":42,"result":{}}` + "\n")
 			var logs syncBuffer
 			_, err := ForwardScanned(transport.NewStdioReader(reply), transport.NewStdioWriter(&errWriter{}), &logs, tracker, opts)
@@ -411,7 +444,10 @@ func TestMCPV3EarlyDenialWriteFailureGuidance(t *testing.T) {
 			}
 			emitPendingIncompleteOutcomes(&logs, tracker, opts, "upstream_closed")
 			want := 0
-			if method == methodToolsCall {
+			if events != nil && !strings.Contains(events.String(), `"event":"blocked"`) {
+				t.Errorf("missing blocked event: %s", events.String())
+			}
+			if tc.method == methodToolsCall {
 				want = 1
 			}
 			if got := strings.Count(logs.String(), "Check the destination"); got != want {

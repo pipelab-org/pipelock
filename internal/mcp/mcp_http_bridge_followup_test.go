@@ -65,15 +65,15 @@ func TestMCPRoutedMethodContract(t *testing.T) {
 	}
 }
 
-// Return one message per Read, cancelling immediately before the next message
-// reaches the loop. Close is intentionally inert so the check is deterministic.
-type bridgeCancelReader struct {
-	lines   []string
-	cancel  context.CancelFunc
-	readErr error
+// Return one message per Read. Before the last line, the bridge has handled
+// the previous messages but has not yet reached EOF or run shutdown cleanup.
+type bridgeStepReader struct {
+	lines      []string
+	beforeLast func()
+	readErr    error
 }
 
-func (r *bridgeCancelReader) Read(p []byte) (int, error) {
+func (r *bridgeStepReader) Read(p []byte) (int, error) {
 	if len(r.lines) == 0 {
 		return 0, io.EOF
 	}
@@ -81,13 +81,13 @@ func (r *bridgeCancelReader) Read(p []byte) (int, error) {
 		if r.readErr != nil {
 			return 0, r.readErr
 		}
-		r.cancel()
+		r.beforeLast()
 	}
 	line := r.lines[0]
 	r.lines = r.lines[1:]
 	return copy(p, line+"\n"), nil
 }
-func (*bridgeCancelReader) Close() error { return nil }
+func (*bridgeStepReader) Close() error { return nil }
 
 func TestHTTPBridgeMessageCancelClosesPendingIntent(t *testing.T) {
 	testHTTPBridgeInputCleanup(t, nil)
@@ -126,7 +126,7 @@ func testHTTPBridgeInputCleanup(t *testing.T, readErr error) {
 	defer up.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	in := &bridgeCancelReader{cancel: cancel, readErr: readErr, lines: []string{
+	in := &bridgeStepReader{beforeLast: cancel, readErr: readErr, lines: []string{
 		`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
@@ -325,6 +325,58 @@ func TestHTTPBridgeDiscoveryKillSwitch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestHTTPBridgeAcknowledgedToolGuidance(t *testing.T) {
+	for _, recording := range []string{"off", "legacy"} {
+		t.Run(recording, func(t *testing.T) {
+			opts, manager := bridgeFollowupDeferOpts(t)
+			in := &bridgeStepReader{lines: []string{
+				makeRequest(3, methodToolsList, nil),
+				makeRequest(2, methodToolsCall, map[string]any{"name": "other"}),
+			}}
+			var h *mcpDecisionReceiptHarness
+			if recording == "legacy" {
+				h = openReceiptHarness(t, &opts, true)
+				in.lines = append(in.lines, jsonToolsCallEcho) // Only echo is held. Holds require receipts.
+			}
+			in.lines = append(in.lines, "")
+			accept := func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
+				w.WriteHeader(http.StatusAccepted)
+			}
+			up := bridgeHeaderUpstream(t, accept, accept)
+			var out, logs syncBuffer
+			check := func(stage string, want int) {
+				t.Helper()
+				if got := strings.Count(logs.String(), "Check the destination"); got != want || out.String() != "" {
+					t.Errorf("%s: want %d warnings and no reply, got %d and %q", stage, want, got, out.String())
+				}
+			}
+			want := 1
+			in.beforeLast = func() {
+				check("direct", 1)
+				if h == nil {
+					return
+				}
+				held := manager.Snapshot()
+				if len(held) != 1 {
+					t.Fatalf("want one held call, got %d", len(held))
+				}
+				if err := manager.Resolve(held[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+					t.Fatal(err)
+				}
+				want++
+				check("released", want)
+			}
+			if err := RunHTTPProxy(t.Context(), in, &out, &logs, up.URL, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			check("closed", want)
+			if h != nil {
+				assertBridgeIntentsPaired(t, h.dir)
+			}
+		})
 	}
 }
 

@@ -357,8 +357,10 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 	interruptNativeOutput(clientOut)
 }
 
+const missingToolReplyWarning = "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n"
+
 func logMissingToolReply(logW io.Writer) {
-	logAsync(logW, "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n")
+	logAsync(logW, missingToolReplyWarning)
 }
 
 func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
@@ -372,11 +374,13 @@ func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer,
 		return
 	}
 	requests := tracker.DrainPendingOutcomes()
-	// Warn once before a client that stopped reading can stall the replies.
+	// Either output can stall. Start the warning before writing to the client,
+	// but leave the full drain window available to the timeout replies.
 	if !opts.auditsReplyFailure() {
 		for _, pending := range requests {
 			if pending.Outcome.Method == methodToolsCall {
-				logMissingToolReply(logW)
+				wait := startLogWrite(logW, missingToolReplyWarning)
+				defer wait()
 				break
 			}
 		}
@@ -425,7 +429,7 @@ func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts
 	var missingToolReply bool
 	for _, pending := range tracker.DrainPendingOutcomes() {
 		pending.Outcome.settle(logW, opts, "incomplete", -1, reason)
-		missingToolReply = missingToolReply || pending.Outcome.Method == methodToolsCall
+		missingToolReply = missingToolReply || (pending.Outcome.Method == methodToolsCall && !pending.Outcome.warnedOnAck)
 	}
 	if missingToolReply {
 		logMissingToolReply(logW)

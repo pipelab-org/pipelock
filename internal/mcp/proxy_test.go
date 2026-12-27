@@ -4638,6 +4638,27 @@ func TestEmitPendingTimeoutResponses_DrainsTracker(t *testing.T) {
 }
 
 func TestPendingToolReplyGuidance(t *testing.T) {
+	t.Run("acknowledgement belongs to one registration", func(t *testing.T) {
+		id := json.RawMessage("1")
+		tracker := NewRequestTracker()
+		call := TrackedRequestOutcome{Method: methodToolsCall}
+		first := tracker.trackOutcome(id, call)
+		if !tracker.markToolAcknowledged(id, first) || tracker.markToolAcknowledged(id, first) {
+			t.Fatal("expected one warning for the acknowledged call")
+		}
+		if _, ok := tracker.takeOwnedOutcome(id, first); !ok {
+			t.Fatal("warning consumed the pending call")
+		}
+		tracker.TrackOutcome(id, call)
+		if tracker.markToolAcknowledged(id, first) {
+			t.Fatal("old acknowledgement matched a new call")
+		}
+		var logs bytes.Buffer
+		emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, "upstream_closed")
+		if !strings.Contains(logs.String(), "Check the destination") {
+			t.Fatal("old acknowledgement suppressed the next call's warning")
+		}
+	})
 	t.Run("bridge scan ended", func(t *testing.T) {
 		id := json.RawMessage(`1`)
 		tracker := NewStrictRequestTrackerFor(id, methodToolsCall)

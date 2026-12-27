@@ -839,6 +839,9 @@ func RunHTTPProxy(
 							}
 							if !foundInjection {
 								awaitingReply = !v3Hold && registration != nil && acknowledged
+								if awaitingReply && tracker.markToolAcknowledged(deferredReq.ID, registration) {
+									logMissingToolReply(safeLogW)
+								}
 								baselineIdentity := deferredReq.BaselineIdentity
 								if baselineIdentity == "" {
 									baselineIdentity = mcpFrameBaselineIdentity(ParseMCPFrame(deferredReq.ForwardMessage))
@@ -1159,6 +1162,8 @@ func RunHTTPProxy(
 		acknowledged := transport.IsHTTPAcknowledgement(respReader)
 		if acknowledged && effect != nil && awaitReply {
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
+		} else if acknowledged && tracker.markToolAcknowledged(frame.ID, registration) {
+			logMissingToolReply(safeLogW)
 		}
 		if transport.IsStreamingResponse(respReader) {
 			fwdOpts = fwdOpts.withNativePOSTStream(tracker, frame.ID, registration)

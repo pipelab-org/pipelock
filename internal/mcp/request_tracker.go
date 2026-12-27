@@ -54,6 +54,7 @@ type TrackedRequestOutcome struct {
 	Method            string
 	firstToolListPage bool
 	ownsNativeLease   bool
+	warnedOnAck       bool // HTTP 202 already prompted a destination check
 	// pinned marks a v3 registration that must stay owned until its response
 	// correlates: capacity eviction refuses a newcomer instead of evicting it.
 	pinned           bool
@@ -289,6 +290,24 @@ func (t *RequestTracker) hasPendingRegistration(id json.RawMessage, registration
 	req, ok := t.pending[canonicalID(id)]
 	return ok && req.registration == registration &&
 		(req.outcome.readyToCorrelate == nil || req.outcome.readyToCorrelate.Load())
+}
+
+// markToolAcknowledged leaves a non-v3 request pending for normal correlation
+// and receipt settlement. Only its own shutdown warning is now redundant.
+func (t *RequestTracker) markToolAcknowledged(id json.RawMessage, registration *requestRegistration) bool {
+	if t == nil || registration == nil {
+		return false
+	}
+	key := canonicalID(id)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[key]
+	if !ok || req.registration != registration || req.outcome.Method != methodToolsCall || req.outcome.warnedOnAck {
+		return false
+	}
+	req.outcome.warnedOnAck = true
+	t.pending[key] = req
+	return true
 }
 
 // takeOwnedOutcome transfers only the registration created for this intent.
