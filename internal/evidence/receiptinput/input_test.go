@@ -76,7 +76,7 @@ func TestReceiptInputRefuseTreeAndLocation(t *testing.T) {
 	}
 	testreceipt.V3(t, sub, false)
 	testreceipt.RequiresV3Refusal(t, receiptinput.RefuseTree(root, command, reader), command, reader)
-	testreceipt.RequiresV3Refusal(t, receiptinput.RefuseDoctorTree(root, 1), "evidence doctor", "the evidence doctor")
+	testreceipt.RequiresV3Refusal(t, receiptinput.RefuseDoctorTree(root, command, reader, 1), command, reader)
 	if err := os.WriteFile(filepath.Join(sub, "evidence-proxy-0.jsonl"), []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +153,11 @@ func TestDoctorTreeBudget(t *testing.T) {
 			for i := range limit {
 				create(i)
 			}
-			if err := receiptinput.RefuseDoctorTree(dir, 1); err != nil {
+			if err := receiptinput.RefuseDoctorTree(dir, "example", "the example reader", 1); err != nil {
 				t.Fatalf("at limit: %v", err)
 			}
 			create(limit)
-			if err := receiptinput.RefuseDoctorTree(dir, 1); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), tc.name) {
+			if err := receiptinput.RefuseDoctorTree(dir, "example", "the example reader", 1); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), tc.name) {
 				t.Fatalf("past limit: %v", err)
 			}
 		})

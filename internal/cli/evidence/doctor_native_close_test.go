@@ -1208,3 +1208,42 @@ func TestEvidenceDoctorBusyCorpus(t *testing.T) {
 		t.Fatalf("busy damaged corpus: %v %s", err, out)
 	}
 }
+
+// Native checks run last, so a folder with many receipt-chain findings must
+// not use up the detail limit before a missing native close is reported.
+func TestEvidenceDoctorReportsBothMissingKindsPastDetailLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	doctorRunWithKey(t, dir, doctorKey(t))
+	removeRunLocks(t, dir)
+	stripNativeClose(t, dir)
+	const gaps = maxEvidenceDoctorFindings + 5
+	for i := range gaps {
+		session := fmt.Sprintf("gap%d", i)
+		writeDoctorEntries(t, dir, "evidence-"+session+"-0.jsonl", doctorEntryPlan{
+			{session: session, seq: 0, prev: recorder.GenesisHash},
+			{session: session, seq: 2},
+		})
+	}
+	var out bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"doctor", dir})
+	if err := cmd.Execute(); err == nil {
+		t.Fatalf("damaged folder exited zero: %s", out.String())
+	}
+	for _, want := range []string{
+		fmt.Sprintf("  chain_gap: %d\n", gaps),
+		"  native_close_missing: 1\n",
+		"- native_close_missing: session ",
+		"output_truncated: ",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if details := strings.Count(out.String(), "\n- chain_gap: "); details > maxEvidenceDoctorFindings {
+		t.Errorf("chain_gap details = %d, over the limit", details)
+	}
+}
