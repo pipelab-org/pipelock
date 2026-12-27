@@ -68,7 +68,7 @@ func (m *Metrics) registerShieldMetrics(reg *prometheus.Registry) {
 	m.responseScanExemptOverCapUnscannedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "pipelock",
 		Name:      "response_scan_exempt_overcap_unscanned_total",
-		Help:      "Total over-cap responses from response_scanning.exempt_domains hosts streamed without injection scanning, by transport.",
+		Help:      "Total over-cap responses from response_scanning.exempt_domains hosts streamed without response-body scanning, by transport.",
 	}, []string{"transport"})
 
 	reg.MustRegister(

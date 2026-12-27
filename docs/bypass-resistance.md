@@ -116,12 +116,12 @@ These techniques target the MCP proxy layer.
 |-----------|---------|----------|-----|
 | Tool description poisoning | Injection in tool description text | Tested | Description read by the response wording rules that are on; built-in ones are opt-in |
 | Rug-pull (tool drift) | Tool description changes after first `tools/list` | Tested | SHA256 hash baseline per invocation on stdio and shared listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients (drift detection surfaces possible rug pulls) |
-| Cross-tool injection | Tool A result injected into Tool B input | Tested | All text extracted from results and scanned |
-| Encoded payload in tool result | `base64("override system prompt")` in result | Tested | Decoded and re-scanned |
+| Cross-tool injection | Tool A result injected into Tool B input | Tested | Extracted result text is checked against wording rules that are on |
+| Encoded payload in tool result | `base64("override system prompt")` in result | Tested | Decoded text is checked against wording rules that are on |
 | Shell obfuscation in args | `r\m -rf`, `${IFS}-rf`, `$'\x6d'` | Tested | Shell escape decoding before policy matching; values that only exist at run time aren't resolved (see [Known Limitations](#architectural-limits)) |
 | Unknown tool execution | Agent calls an unlisted tool after the proxy records tool names for the session | Tested | Session binding warns by default. In enforcement mode, `unknown_tool_action: block` refuses the call. |
 | JSON key exfiltration | Secret encoded as JSON object key | Tested | Both keys and values extracted from JSON |
-| Batch response poisoning | N clean + 1 injected response in batch | Tested | Each batch element scanned individually |
+| Batch response poisoning | N clean + 1 injected response in batch | Tested | Wording rules that are on check each batch element individually |
 
 ## Request Body and Header Evasion
 
@@ -231,7 +231,7 @@ These are things pipelock does not protect against. If your threat model include
 | Limitation | Detail | Impact |
 |------------|--------|--------|
 | **Opaque compression and transforms** | Text inspection can't reliably identify raw DEFLATE, Brotli, zlib streams that require a preset dictionary, or arbitrary keyed and custom transforms. | Pipelock can't open these byte sequences on signature alone. Use supported framed formats when the inner content needs inspection. |
-| **No prompt-injection detection** | Wording rules match phrases, not meaning. A reworded injection passes, and built-in rules are off unless you opt in. | Limit what a tricked agent can leak or reach. Add patterns for phrases you want to catch. |
+| **No prompt-injection detection** | Wording rules match phrases, not meaning. A reworded injection can pass, and built-in rules are off unless you opt in. | Limit what a tricked agent can leak or reach. Add patterns for phrases you want to catch. |
 | **CONNECT tunnel body blindness** | Without TLS interception, CONNECT tunnels carry end-to-end TLS where pipelock only sees the hostname. | Enable `tls_interception.enabled: true` to decrypt, scan, and re-encrypt tunnel traffic. Request bodies, headers, and responses then go through the checks for that direction. Domains that pin certificates can be excluded via `passthrough_domains`. |
 | **DNS rebinding TOCTOU** | Hostname resolves to public IP at scan time, then to internal IP at connect time. Classic time-of-check/time-of-use race. | DNS pinning mitigates most cases. For high-security: use strict mode (allowlist only). |
 | **Very slow exfiltration** | 1 byte per hour over days. Below any practical rate limit or entropy threshold. | Container isolation prevents this entirely. Without isolation, this is the residual risk. |

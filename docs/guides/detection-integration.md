@@ -321,8 +321,8 @@ decision. If a scanner pattern is wrong, the signed record is a
 signed wrong answer.
 
 **Real-time gateways still miss multi-week attacks.** The worked
-example above catches a prompt-injection payload in a single tool
-response because that payload is visible in flight. A slow-boiling
+example above blocks a listed phrase in a single tool
+response because that phrase is visible in flight. A slow-boiling
 attack where each individual step looks benign needs a long-window
 detector running on the receipt stream, not a faster gateway.
 
