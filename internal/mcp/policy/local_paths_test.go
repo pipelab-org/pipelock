@@ -679,3 +679,27 @@ func TestLocalPathIdentityClaudeProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalPathIdentityNewClaudeFiles(t *testing.T) {
+	dir := t.TempDir()
+	profile := dir
+	if runtime.GOOS != "windows" {
+		profile = filepath.Join(t.TempDir(), "linked")
+		if err := os.Symlink(dir, profile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	pc := New(config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: DefaultToolPolicyRules()})
+	pc.EnableLocalPathIdentity(dir)
+	for _, name := range []string{"settings.json", "settings.local.json", "hooks", "hooks/new"} {
+		for _, path := range []string{filepath.Join(dir, name), filepath.FromSlash(name)} {
+			if v := checkPath(pc, testWriteTool, "path", path); !slices.Contains(v.Rules, agentControlFileWriteRule) {
+				t.Errorf("missing control-file rule for %s: %+v", path, v)
+			}
+		}
+	}
+	if v := checkPath(pc, testWriteTool, "path", filepath.Join(dir, "notes")); slices.Contains(v.Rules, agentControlFileWriteRule) {
+		t.Errorf("unexpected block for unrelated file: %+v", v)
+	}
+}

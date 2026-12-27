@@ -223,7 +223,7 @@ func claudeHookRepairCommand(project bool, hookCommand string) string {
 	}
 	// Ownership detection already validated the generated command shape.
 	args, _ := splitHookCommandFields(hookCommand)
-	if len(args) == 5 {
+	if len(args) >= 5 && args[3] == "--config" {
 		command += " --config " + shellQuote(args[4])
 	}
 	return command

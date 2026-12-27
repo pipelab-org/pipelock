@@ -15,15 +15,17 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 	var checks []doctorReportCheck
 	for _, project := range []bool{false, true} {
 		path, repair, installed, err := setup.ClaudeHookFailurePolicy(project)
-		if path == "" || err == nil && !installed {
-			// No path means the account has no home directory, so it has no
-			// user-level settings.
+		if path == "" && os.Getenv("CLAUDE_CONFIG_DIR") == "" || err == nil && !installed {
+			// No home or override means there are no user settings to inspect.
 			continue
 		}
 		check := doctorReportCheck{
 			Name: "claude_hook_failure_policy", Surface: doctorSurfaceConfig, Configured: installed,
 		}
 		switch {
+		case path == "" && err != nil:
+			check.Status = doctorStatusWarn
+			check.Detail = err.Error()
 		case err != nil:
 			check.Status = doctorStatusWarn
 			check.Detail = fmt.Sprintf("Claude hook settings %s: %v", path, err)

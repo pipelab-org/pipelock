@@ -236,11 +236,15 @@ started without the variable still use.
 
 If one profile's `settings.json` links directly to the other, setup and removal
 update the shared file and keep the link. If both link to the same existing third
-file, edit that file directly.
+file, edit that file directly. Repair a broken link before setup
+if Pipelock cannot verify its target.
 
-When the hook inherits an absolute `CLAUDE_CONFIG_DIR`, the built-in
-[tool policy](tool-policy.md) also checks recognized file writes and edits to
-`settings.json`, `settings.local.json` and `hooks/` in that directory.
+For a custom profile, setup records the absolute directory in the hook command
+with `--settings-dir`. The built-in [tool policy](tool-policy.md) checks
+recognized file writes and edits to `settings.json`, `settings.local.json`
+and `hooks/` in that directory, even if the hook starts without
+`CLAUDE_CONFIG_DIR`. If the hook inherits a different absolute profile path,
+the rule checks both locations.
 The default hook and the Claude Code preset block those changes. If you
 supply a config, it must enable the tool policy and include the control-file
 rule to get that protection. The rule does not restrict arbitrary shell commands.

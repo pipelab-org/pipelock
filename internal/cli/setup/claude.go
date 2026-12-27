@@ -118,8 +118,9 @@ The remove subcommand removes pipelock hooks from settings.json.`,
 
 func claudeHookCmd() *cobra.Command {
 	var (
-		configFile string
-		exitCode   bool
+		configFile  string
+		settingsDir string
+		exitCode    bool
 	)
 
 	cmd := &cobra.Command{
@@ -138,11 +139,12 @@ With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons 
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runClaudeHook(cmd, configFile, exitCode)
+			return runClaudeHook(cmd, configFile, settingsDir, exitCode)
 		},
 	}
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file")
+	cmd.Flags().StringVar(&settingsDir, "settings-dir", "", "also protect control files in this absolute Claude Code settings directory")
 	cmd.Flags().BoolVar(&exitCode, "exit-code", false, "use exit code 2 for deny instead of structured JSON")
 
 	return cmd
@@ -151,7 +153,7 @@ With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons 
 // runClaudeHook is the core hook logic for Claude Code.
 // In default mode, it guarantees valid JSON on stdout and exit 0 in all paths.
 // In exit-code mode, it exits 0 for allow and returns ExitCodeError(2) for deny.
-func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (retErr error) {
+func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeMode bool) (retErr error) {
 	stdout := cmd.OutOrStdout()
 
 	// Panic recovery: fail-closed in both modes.
@@ -239,6 +241,12 @@ func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (re
 	// The agent's file tools act on this host, so a submitted path is also
 	// matched by the file it resolves to here.
 	pc.EnableLocalPathIdentity()
+	if settingsDir != "" {
+		if !filepath.IsAbs(settingsDir) {
+			return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, "pipelock: --settings-dir must be an absolute path")
+		}
+		pc.AddClaudeConfigDir(settingsDir)
+	}
 	// A relative path in tool_input is relative to the session's directory,
 	// which is the payload's cwd and not necessarily this process's.
 	if filepath.IsAbs(payload.Cwd) {
@@ -617,20 +625,20 @@ func parseClaudeSettings(data []byte) (*claudeSettings, error) {
 }
 
 // isClaudePipelockHook returns true if a hook entry was installed by pipelock.
-// mergeClaudeHooks only ever produces "<binary> claude hook" (bare) or
-// "<binary> claude hook --config <path>". Match exactly those two forms so an
-// unrelated user hook that merely contains "claude hook" mid-command is never
-// clobbered. Mirrors cursor.go's isPipelockHook detection pattern.
+// Match the exact generated forms so removal leaves user commands alone.
 func isClaudePipelockHook(h claudeHookEntry) bool {
 	return h.Type == "command" && isGeneratedPipelockHookCommand(h.Command, "claude")
 }
 
 // mergeClaudeHooks updates the first installed catch-all hook in place,
 // removing duplicates. A hook in a narrower group is moved to a catch-all.
-func mergeClaudeHooks(settings *claudeSettings, exe, configFile string) *claudeSettings {
+func mergeClaudeHooks(settings *claudeSettings, exe, configFile, settingsDir string) *claudeSettings {
 	command := shellQuote(exe) + " claude hook"
 	if configFile != "" {
 		command += " --config " + shellQuote(configFile)
+	}
+	if settingsDir != "" {
+		command += " --settings-dir " + shellQuote(settingsDir)
 	}
 	hook := claudeHookEntry{
 		Type: "command", Command: command, Timeout: claudeHookTimeout, OnFailure: claudeHookFailureBlock,
@@ -757,11 +765,11 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 	cliutil.WriteInstallConfigProvenance(cmd.ErrOrStderr(), "claude setup", resolvedConfig, quiet)
 
 	// Determine target path.
-	targetDir, _, err := claudeWriteDirs(project)
+	targetPath, err := ClaudeSetupTarget(project)
 	if err != nil {
 		return err
 	}
-	targetPath := filepath.Join(targetDir, "settings.json")
+	targetDir := filepath.Dir(targetPath)
 
 	// Find pipelock binary path.
 	exe, err := os.Executable()
@@ -789,8 +797,13 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 		return fmt.Errorf("parsing existing %s: %w", targetPath, err)
 	}
 
-	// Merge pipelock hooks.
-	merged := mergeClaudeHooks(settings, exe, resolvedConfig.Path)
+	// Keep the selected profile protected even when the hook is launched
+	// without the setup environment. Project commands never use the override.
+	var settingsDir string
+	if !project {
+		settingsDir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+	merged := mergeClaudeHooks(settings, exe, resolvedConfig.Path, settingsDir)
 
 	// Serialize with raw field preservation.
 	output, err := marshalClaudeSettings(merged, rawMap)
@@ -942,9 +955,6 @@ func claudeWriteDirs(project bool) (string, string, error) {
 		return dir, "", nil
 	}
 	if !sameFile(activePath, oldPath) {
-		if linksToMissing(activePath, oldPath) {
-			return legacy, "", nil
-		}
 		return dir, legacy, nil
 	}
 	active, err := os.Lstat(activePath)
@@ -971,34 +981,36 @@ func claudeWriteDirs(project bool) (string, string, error) {
 // ClaudeSetupTarget returns the settings file that setup writes, or the reason
 // setup refuses to write one.
 func ClaudeSetupTarget(project bool) (string, error) {
-	dir, _, err := claudeWriteDirs(project)
+	dir, legacy, err := claudeWriteDirs(project)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "settings.json"), nil
-}
-
-// linksToMissing reports whether link points directly at target, a file that
-// doesn't exist yet. sameFile can't compare a file before it is created.
-func linksToMissing(link, target string) bool {
-	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-		return false
+	path := filepath.Join(dir, "settings.json")
+	if legacy == "" {
+		return path, nil
 	}
-	dest, err := os.Readlink(link)
+	// Only setup creates a missing settings file. Removal can skip a
+	// dangling link and still clean the other profile.
+	dest, err := os.Readlink(path)
 	if err != nil {
-		return false
+		return path, nil
 	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	// Preserve .. for the filesystem to resolve after any intermediate
+	// symlink. Join and Dir would collapse those components too early.
 	if !filepath.IsAbs(dest) {
-		// A relative link starts from the real directory that holds it.
-		dir, err := filepath.EvalSymlinks(filepath.Dir(link))
-		if err != nil {
-			return false
-		}
-		dest = filepath.Join(dir, dest)
+		dest = dir + string(filepath.Separator) + dest
 	}
-	dest, target = filepath.Clean(dest), filepath.Clean(target)
-	return dest == target || filepath.Base(dest) == filepath.Base(target) &&
-		sameFile(filepath.Dir(dest), filepath.Dir(target))
+	parent, name := filepath.Split(dest)
+	target := filepath.Join(legacy, "settings.json")
+	if dest == target || name == filepath.Base(target) && sameFile(parent, legacy) {
+		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("cannot verify the missing target of %s; repair the link before setup", path)
 }
 
 // Older versions always installed global hooks under the home directory.

@@ -98,8 +98,8 @@ type localPathIdentity struct {
 	homes []string
 	// zdotdir is where zsh reads its startup files when ZDOTDIR is set.
 	zdotdir string
-	// claudeDir relocates the user settings and hook directory.
-	claudeDir string
+	// claudeDirs includes the inherited profile and any recorded at setup.
+	claudeDirs []string
 	// bases are the directories a relative value may be resolved against:
 	// Pipelock's own working directory and each directory the writer is known
 	// to resolve relative names in.
@@ -117,11 +117,21 @@ func (pc *Config) EnableLocalPathIdentity(bases ...string) {
 	}
 	cwd, _ := os.Getwd()
 	pc.localPaths = newLocalPathIdentity(CredentialHomes(nil), append([]string{cwd}, bases...)...)
-	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); filepath.IsAbs(dir) {
-		pc.localPaths.claudeDir = filepath.Clean(dir)
-	}
+	pc.AddClaudeConfigDir(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if zdotdir := os.Getenv("ZDOTDIR"); filepath.IsAbs(zdotdir) {
 		pc.localPaths.zdotdir = filepath.Clean(zdotdir)
+	}
+}
+
+// AddClaudeConfigDir includes a hook's installation directory in local
+// control-file checks. Call before sharing the policy.
+func (pc *Config) AddClaudeConfigDir(dir string) {
+	if pc == nil || pc.localPaths == nil || !filepath.IsAbs(dir) {
+		return
+	}
+	dir = filepath.Clean(dir)
+	if !slices.Contains(pc.localPaths.claudeDirs, dir) {
+		pc.localPaths.claudeDirs = append(pc.localPaths.claudeDirs, dir)
 	}
 }
 
@@ -247,15 +257,27 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 		seen[s] = struct{}{}
 		extra = append(extra, s)
 	}
-	// Give relocated control files their built-in spelling without
-	// treating unrelated files in the profile as protected.
-	addClaudeAlias := func(name string) {
-		if l.claudeDir == "" {
-			return
+	// Resolve the profile on each decision. A new hooks tree or settings
+	// file has no identity yet, but its parent directory already does.
+	profiles := l.claudeDirs
+	for _, dir := range l.claudeDirs {
+		if resolved, ok := resolveLocalPath(dir); ok && !slices.Contains(profiles, resolved) {
+			profiles = append(slices.Clip(profiles), resolved)
 		}
-		rel, ok := strings.CutPrefix(name, strings.TrimSuffix(l.claudeDir, string(filepath.Separator))+string(filepath.Separator))
-		if ok && (rel == "settings.json" || rel == "settings.local.json" || rel == "hooks" || strings.HasPrefix(rel, "hooks"+string(filepath.Separator))) {
-			add(filepath.Join(".claude", rel))
+	}
+	addClaudeAlias := func(name string) {
+		for _, dir := range profiles {
+			rel, err := filepath.Rel(dir, name)
+			if err != nil {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			if filepath.Separator == '\\' {
+				rel = strings.ToLower(rel)
+			}
+			if rel == "settings.json" || rel == "settings.local.json" || rel == "hooks" || strings.HasPrefix(rel, "hooks/") {
+				add(".claude/" + rel)
+			}
 		}
 	}
 	loadCandidates := func() []localProtectedCandidate {
@@ -273,14 +295,15 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 			protectedBases = make(map[string]bool, len(l.bases))
 			for _, b := range l.bases {
 				resolved, ok := resolveLocalPath(b)
-				protectedBases[b] = ok && len(protectedAliases(resolved, loadCandidates(), links)) > 0
+				protectedBases[b] = slices.Contains(profiles, b) ||
+					ok && (slices.Contains(profiles, resolved) || len(protectedAliases(resolved, loadCandidates(), links)) > 0)
 			}
 		}
 		return protectedBases[base]
 	}
 	for _, value := range values {
 		for _, path := range l.paths(value, baseIsProtected) {
-			if l.claudeDir != "" {
+			if len(profiles) != 0 {
 				addClaudeAlias(filepath.Clean(path))
 			}
 			for _, resolved := range resolveLocalPathViews(path) {
@@ -384,7 +407,7 @@ func (l *localPathIdentity) paths(value string, baseIsProtected func(string) boo
 	var out []string
 	for _, base := range l.bases {
 		joined := base + string(filepath.Separator) + value
-		if bare && base != l.claudeDir {
+		if bare {
 			if _, err := os.Lstat(joined); errors.Is(err, fs.ErrNotExist) && !baseIsProtected(base) {
 				continue
 			}
@@ -517,9 +540,9 @@ func (l *localPathIdentity) protectedCandidates() []localProtectedCandidate {
 			paths = append(paths, filepath.Join(home, rel))
 		}
 	}
-	if l.claudeDir != "" {
+	for _, dir := range l.claudeDirs {
 		for _, name := range []string{"settings.json", "settings.local.json", "hooks"} {
-			paths = append(paths, filepath.Join(l.claudeDir, name))
+			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
 	if l.zdotdir != "" {

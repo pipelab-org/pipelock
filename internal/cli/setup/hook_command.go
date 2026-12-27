@@ -11,16 +11,19 @@ import (
 
 func isGeneratedPipelockHookCommand(command, tool string) bool {
 	fields, ok := splitHookCommandFields(command)
-	if !ok || len(fields) != 3 && len(fields) != 5 {
+	if !ok || len(fields) < 3 {
 		return false
 	}
 	if !isPipelockHookBinary(fields[0]) || fields[1] != tool || fields[2] != "hook" {
 		return false
 	}
+	if tool == "claude" && len(fields) >= 5 && fields[len(fields)-2] == "--settings-dir" && filepath.IsAbs(fields[len(fields)-1]) {
+		fields = fields[:len(fields)-2]
+	}
 	if len(fields) == 3 {
 		return true
 	}
-	return fields[3] == "--config" && fields[4] != "" && !strings.HasPrefix(fields[4], "-")
+	return len(fields) == 5 && fields[3] == "--config" && fields[4] != "" && !strings.HasPrefix(fields[4], "-")
 }
 
 func isPipelockHookBinary(binary string) bool {

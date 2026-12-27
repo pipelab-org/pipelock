@@ -180,3 +180,16 @@ func TestDoctorClaudeHookUnreadableLocalSettings(t *testing.T) {
 		t.Fatalf("checks = %+v", got)
 	}
 }
+
+func TestDoctorClaudeHookRelativeProfile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", "relative")
+	for _, home := range []string{t.TempDir(), ""} {
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		got := checkDoctorClaudeHook()
+		if len(got) != 1 || got[0].Status != doctorStatusWarn || !strings.Contains(got[0].Detail, "CLAUDE_CONFIG_DIR must be an absolute path") {
+			t.Fatalf("checks for invalid profile = %+v", got)
+		}
+	}
+}
