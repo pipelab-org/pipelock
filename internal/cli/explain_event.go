@@ -129,6 +129,7 @@ type explainEventReport struct {
 	inspectedInside bool
 	mayHaveSent     bool
 	interceptSent   bool
+	httpNote        string
 
 	// Correlation fields are set only when more than one audit event carries
 	// the requested request_id. A single-event report omits all of them.
@@ -261,7 +262,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if redactionNote != "" {
 				report.Notes = append(report.Notes, redactionNote)
 			}
-			report.Summary = explainEventPlainSummary(report)
+			report.Summary = report.withHTTPNote(explainEventPlainSummary(report))
 			report.NotSent = lookup.skippedLines == 0 && explainEventNotSent(report)
 			if receiptOut != "" {
 				report.SavedReceipt, err = saveEventReceipt(cfg, report, receiptOut)
@@ -441,8 +442,9 @@ type explainEventCorrelation struct {
 	truncated     bool
 	omittedBlocks int
 
-	inspectedInside bool
-	mayHaveSent     bool
+	inspectedInside        bool
+	mayHaveSent            bool
+	sawRequestCancellation bool
 
 	// warned is the first flagged event and delivered the first intercepted
 	// request that reached its destination. Either describes the request better
@@ -461,11 +463,21 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	interceptSent := eventName == string(audit.EventInterceptHTTP) && hasUpstreamTiming && upstreamMS >= 0
 	switch eventName {
 	case string(audit.EventInterceptHTTP):
+		// Without upstream timing, the opener may remain primary. Describe
+		// the first inner request separately without changing its verdict.
+		if !c.inspectedInside && !interceptSent && (c.first.Event == string(audit.EventTunnelOpen) ||
+			(c.first.Event == string(audit.EventAnomaly) && c.first.Scanner == explainEventScannerTLSIntercept)) {
+			if note := explainEventHTTPNote(eventName, raw); note != "" {
+				c.first.httpNote = "First request inside the connection: " + note
+			}
+		}
 		c.inspectedInside = true
 		// An invalid field is not proof either way. Only use it to
 		// suppress an assertion that nothing was sent.
 		_, timingPresent := raw["upstream_ms"]
 		c.mayHaveSent = c.mayHaveSent || timingPresent
+	case string(audit.EventRequestCanceled):
+		c.sawRequestCancellation = true
 	case string(audit.EventRedirect), string(audit.EventAllowed), string(audit.EventForwardHTTP), string(audit.EventWSOpen), string(audit.EventResponseScan):
 		c.mayHaveSent = true
 	}
@@ -572,6 +584,11 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		report, primary = *c.warned, c.warnedSummary
 	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
+	}
+	// Without timing, a cancellation can describe the handshake or an inner
+	// request. Report it without attributing it to either phase.
+	if c.sawRequestCancellation && !c.inspectedInside && report.Event == string(audit.EventAnomaly) && report.Scanner == explainEventScannerTLSIntercept {
+		report.httpNote = "request canceled"
 	}
 	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
 	// An input refusal on a shared ID cannot rule out earlier work.
@@ -728,6 +745,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		PatternName:     sanitizer.field(explainEventPatternName(raw)),
 		Reason:          sanitizer.reason(reason),
 		StatusCode:      sanitizer.field(eventFieldString(raw, "status_code")),
+		httpNote:        explainEventHTTPNote(eventName, raw),
 		RemediationHint: sanitizer.field(eventFieldString(raw, "remediation_hint")),
 		actionID:        eventFieldString(raw, "action_id"),
 		requestID:       eventFieldString(raw, explainEventIDRequest),
