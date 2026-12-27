@@ -212,7 +212,7 @@ func TestReceiptHeartbeatCapacityLeavesEmitterSealable(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, true, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
 		t.Errorf("capacity treated as a persistence failure: %v", err)
 	})
 	cancel()

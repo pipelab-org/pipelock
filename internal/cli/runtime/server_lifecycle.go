@@ -541,13 +541,14 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		}
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt heartbeat emission failed: %w", requiredHeartbeatErr)
 	}
+	receiptsRequired := func() bool { return s.proxy.CurrentConfig().FlightRecorder.RequireReceipts }
 	if s.receiptShardSet != nil {
 		for _, shard := range s.receiptShardSet.Emitters() {
 			e := shard
-			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), func() *receipt.Emitter { return e }, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), func() *receipt.Emitter { return e }, s.opts.Stderr, receiptsRequired, setRequiredHeartbeatErr)
 		}
 	} else if receiptEmitterReady(s.liveReceiptEmitter()) {
-		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.liveReceiptEmitter, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.liveReceiptEmitter, s.opts.Stderr, receiptsRequired, setRequiredHeartbeatErr)
 	}
 	if s.recorder != nil {
 		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expireForTesting)

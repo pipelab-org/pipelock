@@ -86,7 +86,7 @@ func TestReceiptHeartbeatTickerStopsBeforeSeal(t *testing.T) {
 	var log bytes.Buffer
 	// A one-hour cadence proves this is the immediate startup beat, not a
 	// ticker event. The durable session_open above must still be first.
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, false, nil)
+	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysFalse, nil)
 	waitForHeartbeatReceipt(t, seen)
 	cancel()
 	wg.Wait()
@@ -161,7 +161,7 @@ func TestReceiptHeartbeatCadenceStillBeatsAfterTheFirst(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, false, nil)
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysFalse, nil)
 
 	// Two beats: the immediate one, then at least one from the ticker. Waiting for
 	// the second is what proves the cadence loop ran.
@@ -199,7 +199,7 @@ func TestReceiptHeartbeatWithoutAnEmitterStaysQuiet(t *testing.T) {
 			}
 		}
 		return nil
-	}, &log, true, func(err error) {
+	}, &log, alwaysTrue, func(err error) {
 		select {
 		case failures <- err:
 		default:
@@ -239,7 +239,7 @@ func TestReceiptHeartbeatPreCanceledContextDoesNotEmit(t *testing.T) {
 	cancel()
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, true, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
 		t.Fatalf("pre-canceled heartbeat reported required failure: %v", err)
 	})
 	wg.Wait()
@@ -274,7 +274,7 @@ func TestReceiptHeartbeatSealedChainIsQuiet(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, true, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
 		t.Fatalf("sealed chain reported required failure: %v", err)
 	})
 	cancel()
@@ -317,7 +317,7 @@ func TestRequiredReceiptHeartbeatFailureMarksEmitterUnhealthy(t *testing.T) {
 	var wg sync.WaitGroup
 	var log bytes.Buffer
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, true, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
 		requiredFailure <- err
 		cancel()
 	})
@@ -388,7 +388,7 @@ func TestRequiredCadenceHeartbeatFailureAfterAHealthyStartFailsClosed(t *testing
 	var wg sync.WaitGroup
 	var log bytes.Buffer
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, true, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
 		select {
 		case requiredFailure <- err:
 		default:
@@ -453,7 +453,7 @@ func TestOptionalReceiptHeartbeatFailureKeepsEmitterHealthy(t *testing.T) {
 	var wg sync.WaitGroup
 	log := newHeartbeatFailureLog()
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, log, false, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, log, alwaysFalse, func(err error) {
 		requiredFailure <- err
 	})
 	defer wg.Wait()
@@ -558,6 +558,9 @@ func readRuntimeTranscriptRoot(t *testing.T, dir string) receipt.TranscriptRoot 
 	return receipt.TranscriptRoot{}
 }
 
+func alwaysTrue() bool  { return true }
+func alwaysFalse() bool { return false }
+
 // oneEntrySpan asks for a checkpoint before every later entry.
 type oneEntrySpan struct{}
 
@@ -634,7 +637,7 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 			capacity := e.NativeCapacity()
 			watchNativeCapacity(ctx, &wg, capacity, cancel, nil)
 			var failed atomic.Bool
-			startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, nil, true, func(error) { failed.Store(true) })
+			startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, nil, alwaysTrue, func(error) { failed.Store(true) })
 			if site == "failed sync" {
 				if !failed.Load() || !errors.Is(e.HealthError(), recorder.ErrDurabilityInherited) {
 					t.Fatalf("failed sync must stop the writer immediately: %v", e.HealthError())
@@ -678,5 +681,76 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 				t.Fatal(chain.Error)
 			}
 		})
+	}
+}
+
+// The heartbeat loop outlives a reload that starts requiring receipts. A
+// refused heartbeat must then drain instead of leaving a gap in the chain.
+func TestRequiredHeartbeatFollowsReload(t *testing.T) {
+	dir, configPath := drainReceiptConfig(t, 1)
+	data, err := os.ReadFile(filepath.Clean(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, "  completeness:\n    heartbeat_interval: 25ms\n"...)
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, logs := newTestServerForStart(t, func(o *ServerOpts) {
+		o.ConfigFile = configPath
+		o.Listen, o.ListenChanged = serverTestEphemeralListen, true
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(10*time.Second))
+	defer cancel()
+	run := runJoined(t, ctx, s.Start, cancel)
+	waitForServerOutput(t, logs, "Listen:")
+
+	required := s.proxy.CurrentConfig().Clone()
+	required.FlightRecorder.RequireReceipts = true
+	if err := s.Reload(required); err != nil {
+		t.Fatal(err)
+	}
+	e := s.liveReceiptEmitter()
+	allow := func(*os.File, int64, int64) error { return nil }
+	e.SetNativeReserveForTest(allow)
+	s.recorder.SetReserveForTest(allow)
+	opts, err := e.AdmitNative(receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), Target: "https://api.vendor.example/data",
+		Transport: "forward", Method: http.MethodGet, Verdict: config.ActionAllow,
+		DecisionPhase: receipt.DecisionPhaseIntent, RequireStorage: true,
+	}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opts.ReleaseNativeAdmission()
+	if err := e.EmitDurable(opts); err != nil {
+		t.Fatal(err)
+	}
+	s.recorder.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	select {
+	case <-e.NativeCapacity().Stopped():
+	case <-ctx.Done():
+		t.Fatal("refused heartbeat kept admitting work")
+	}
+	opts.DecisionPhase, opts.RequireStorage = receipt.DecisionPhaseOutcome, false
+	if err := e.Emit(opts); err != nil {
+		t.Fatalf("reserved outcome: %v", err)
+	}
+	opts.ReleaseNativeAdmission()
+	select {
+	case err := <-run:
+		if !errors.Is(err, ael.ErrCapacity) {
+			t.Fatalf("server exit = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("server did not stop after the outcome")
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "evidence-proxy*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("segments = %v, %v", files, err)
+	}
+	key := e.SignerKeyHex()
+	if chain := receipt.VerifyChain(readRuntimeReceiptFile(t, files[0], key), key); !chain.Valid {
+		t.Fatal(chain.Error)
 	}
 }

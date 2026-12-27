@@ -26,7 +26,7 @@ func startReceiptHeartbeat(
 	interval time.Duration,
 	emitterFn receiptHeartbeatEmitter,
 	logW io.Writer,
-	requireReceipts bool,
+	receiptsRequired func() bool,
 	onRequiredFailure func(error),
 ) {
 	if wg == nil || emitterFn == nil {
@@ -38,7 +38,8 @@ func startReceiptHeartbeat(
 	emitHeartbeat := func() bool {
 		e := emitterFn()
 		var err error
-		if requireReceipts {
+		// A reload can start requiring receipts, so ask on every beat.
+		if receiptsRequired() {
 			err = e.EmitRequiredHeartbeat()
 		} else {
 			err = e.EmitHeartbeat()
@@ -50,7 +51,7 @@ func startReceiptHeartbeat(
 			if errors.Is(err, ael.ErrCapacity) {
 				return false
 			}
-			if requireReceipts {
+			if receiptsRequired() {
 				e.MarkUnhealthy(err)
 				if onRequiredFailure != nil {
 					onRequiredFailure(err)
@@ -114,7 +115,7 @@ func startStandaloneReceiptLifecycle(
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
-	startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, requireReceipts, onRequiredFailure)
+	startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, func() bool { return requireReceipts }, onRequiredFailure)
 	return func(drainErr error) {
 		cancel()
 		wg.Wait()
@@ -147,7 +148,7 @@ func startStandaloneReceiptGroupLifecycle(
 	var wg sync.WaitGroup
 	for _, shard := range shards.Emitters() {
 		e := shard
-		startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, requireReceipts, func(err error) {
+		startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, func() bool { return requireReceipts }, func(err error) {
 			shards.MarkUnhealthy(err)
 			if onRequiredFailure != nil {
 				onRequiredFailure(err)
