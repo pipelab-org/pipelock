@@ -1861,10 +1861,7 @@ func (c *Config) validateFetchProxy() error {
 		return err
 	}
 
-	if c.FetchProxy.Monitoring.MaxReqPerMinute < NoRequestLimit {
-		return errRequestLimit
-	}
-	if err := c.validateStrictRequestLimit(); err != nil {
+	if err := c.ValidateRequestLimit(); err != nil {
 		return err
 	}
 	if c.FetchProxy.Monitoring.MaxDataPerMinute < 0 {
@@ -5092,6 +5089,9 @@ func (c *Config) validateAgents() error {
 	// so an unlicensed named profile cannot hide a malformed override until a
 	// license arrives.
 	if err := c.validateAgentSandboxOverrides(time.Now()); err != nil {
+		return err
+	}
+	if err := c.ValidateAgentStrictRequestLimits(); err != nil {
 		return err
 	}
 	// Validate agent profiles (enterprise hook; nil in OSS).

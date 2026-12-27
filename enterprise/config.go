@@ -559,6 +559,9 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 	if cfg.Mode == config.ModeStrict && len(cfg.APIAllowlist) == 0 {
 		return fmt.Errorf("agent %q: strict mode requires at least one domain in api_allowlist", name)
 	}
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
+	}
 	if cfg.SessionProfiling.Enabled && cfg.SessionProfiling.AnomalyAction != "" {
 		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true}
 		if !validActions[cfg.SessionProfiling.AnomalyAction] {

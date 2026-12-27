@@ -4,7 +4,10 @@
 package runtime
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -34,5 +37,47 @@ func TestReloadRelaxedRequestLimit(t *testing.T) {
 				t.Fatalf("reject reason = %q, want %q", got, tc.refused)
 			}
 		})
+	}
+}
+
+func TestReloadRefusesStrictWithUnlimited(t *testing.T) {
+	s, _ := newTestServer(t, nil)
+	before := s.proxy.CurrentConfig().Clone()
+	before.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
+	if err := s.Reload(before); err != nil {
+		t.Fatalf("setup unlimited balanced reload: %v", err)
+	}
+	next := before.Clone()
+	next.Mode = config.ModeStrict
+	next.APIAllowlist = []string{"api.vendor.example"}
+	if err := s.Reload(next); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("Reload(strict + unlimited) = %v, want refusal", err)
+	}
+}
+
+func TestReloadPreservedStrictAgentRefusesBaseUnlimited(t *testing.T) {
+	s, _ := newTestServer(t, nil)
+	tok, pubHex := realValidAgentsLicense(t)
+	oldCfg := s.proxy.CurrentConfig()
+	oldCfg.Agents = map[string]config.AgentProfile{
+		"worker": {Mode: config.ModeStrict, APIAllowlist: []string{"api.vendor.example"}},
+	}
+	oldCfg.LicenseKey = tok
+	oldCfg.LicensePublicKey = pubHex
+	oldCfg.LicenseIssuedAt = time.Now().Add(-time.Hour).Unix()
+	oldCfg.LicenseExpiresAt = time.Now().Add(time.Hour).Unix()
+	oldCfg.LicenseTier = "pro"
+
+	// Simulate LoadReload when an unverifiable CRL strips named agents during
+	// Load, while the edited file also sets base max_requests_per_minute to
+	// unlimited. preserveLicenseInputsRestartOnly restores oldCfg.Agents, so
+	// reload must refuse rather than running strict "worker" with unlimited.
+	next := oldCfg.Clone()
+	next.Agents = nil
+	next.LicenseCRLFile = filepath.Join(t.TempDir(), "missing.crl.json")
+	next.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
+
+	if err := s.Reload(next); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("Reload(preserved strict agent + base unlimited) = %v, want refusal", err)
 	}
 }

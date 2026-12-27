@@ -44,7 +44,7 @@ func checkDoctorRequestLimits(cfg *config.Config) doctorReportCheck {
 		unit += "; enforce=false, so a request over the limit is logged and let through"
 	}
 	next := "set fetch_proxy.monitoring.max_requests_per_minute to a positive integer"
-	if cfg.Mode != config.ModeStrict {
+	if cfg.Mode != config.ModeStrict && !cfg.HasStrictAgentInheritingRequestLimit() {
 		next += " or `unlimited`"
 	}
 	if config.MergeAgentProfileFunc != nil {

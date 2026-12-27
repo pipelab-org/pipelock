@@ -4,6 +4,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +45,15 @@ func TestRequestLimitLoad(t *testing.T) {
 		{name: "negative", line: "    max_requests_per_minute: -5\n", refused: true},
 		{name: "other word", line: "    max_requests_per_minute: none\n", refused: true},
 		{name: "list", line: "    max_requests_per_minute: [60]\n", refused: true},
+		{name: "uppercase unlimited", line: "    max_requests_per_minute: Unlimited\n", refused: true},
+		{name: "whitespace unlimited", line: "    max_requests_per_minute: \" unlimited \"\n", refused: true},
+		{name: "int-tagged unlimited", line: "    max_requests_per_minute: !!int unlimited\n", refused: true},
+		{name: "bool-tagged unlimited", line: "    max_requests_per_minute: !!bool unlimited\n", refused: true},
+		{name: "float", line: "    max_requests_per_minute: 60.5\n", refused: true},
+		{name: "float whole", line: "    max_requests_per_minute: 60.0\n", refused: true},
+		{name: "overflow", line: "    max_requests_per_minute: 99999999999999999999999\n", refused: true},
+		{name: "tilde null", line: "    max_requests_per_minute: ~\n", want: 60},
+		{name: "str-tagged unlimited", line: "    max_requests_per_minute: !!str unlimited\n", want: config.NoRequestLimit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := loadRequestLimit(t, requestLimitYAML(tc.line))
@@ -203,5 +213,99 @@ func TestRateLimitReloadWarnings(t *testing.T) {
 				t.Fatalf("warnings = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRequestLimitYAMLAliasesAndMergeKeys(t *testing.T) {
+	// Anchor + alias for unlimited and a number, and merge key carrying monitoring.
+	doc := `
+fetch_proxy:
+  monitoring:
+    max_url_length: 8000
+    max_requests_per_minute: &u unlimited
+`
+	cfg, err := loadRequestLimit(t, doc)
+	if err != nil || cfg.FetchProxy.Monitoring.MaxReqPerMinute != config.NoRequestLimit {
+		t.Fatalf("anchored unlimited: cfg=%v err=%v", cfg, err)
+	}
+	aliasDoc := `
+fetch_proxy:
+  monitoring:
+    max_url_length: 8000
+    blocklist:
+      - &u "unlimited"
+    max_requests_per_minute: *u
+`
+	cfg, err = loadRequestLimit(t, aliasDoc)
+	if err != nil || cfg.FetchProxy.Monitoring.MaxReqPerMinute != config.NoRequestLimit {
+		t.Fatalf("aliased unlimited: cfg=%v err=%v", cfg, err)
+	}
+	mergeDoc := `
+fetch_proxy:
+  monitoring:
+    <<:
+      max_requests_per_minute: unlimited
+    max_url_length: 8000
+`
+	cfg, err = loadRequestLimit(t, mergeDoc)
+	if err != nil || cfg.FetchProxy.Monitoring.MaxReqPerMinute != config.NoRequestLimit {
+		t.Fatalf("merged unlimited: cfg=%v err=%v", cfg, err)
+	}
+}
+
+func TestRequestLimitJSONRoundTripAndValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  config.RequestLimit
+		want string
+	}{
+		{name: "unlimited", val: config.NoRequestLimit, want: `"unlimited"`},
+		{name: "number", val: 60, want: `60`},
+		{name: "zero", val: 0, want: `0`},
+	} {
+		t.Run("marshal/"+tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.val)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.want {
+				t.Fatalf("json.Marshal(%v) = %s, want %s", tc.val, raw, tc.want)
+			}
+			var decoded config.RequestLimit
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal(%s): %v", raw, err)
+			}
+			if decoded != tc.val {
+				t.Fatalf("round-trip = %v, want %v", decoded, tc.val)
+			}
+		})
+	}
+	for _, bad := range []string{`-1`, `-5`, `60.5`, `"none"`, `true`, `[60]`, `99999999999999999999999`} {
+		t.Run("reject/"+bad, func(t *testing.T) {
+			var decoded config.RequestLimit
+			if err := json.Unmarshal([]byte(bad), &decoded); err == nil {
+				t.Fatalf("json.Unmarshal(%s) unexpectedly succeeded with %v", bad, decoded)
+			}
+		})
+	}
+	var nullDecoded config.RequestLimit = 60
+	if err := json.Unmarshal([]byte(`null`), &nullDecoded); err != nil || nullDecoded != 0 {
+		t.Fatalf("json.Unmarshal(null) = %v, err=%v, want 0", nullDecoded, err)
+	}
+}
+
+func TestStrictProfileInheritingUnlimitedRefusedWithoutLicense(t *testing.T) {
+	doc := `
+mode: balanced
+fetch_proxy:
+  monitoring:
+    max_requests_per_minute: unlimited
+agents:
+  worker:
+    mode: strict
+    api_allowlist: ["api.vendor.example"]
+`
+	if _, err := loadRequestLimit(t, doc); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("Load(strict profile inheriting unlimited without license) = %v, want refusal", err)
 	}
 }

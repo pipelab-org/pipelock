@@ -63,3 +63,34 @@ func TestStrictProfileNeedsItsOwnRequestLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMergedAgentRefusesStrictWithUnlimited(t *testing.T) {
+	base := config.Defaults()
+	base.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
+	strictInherit := &config.AgentProfile{
+		Mode:         config.ModeStrict,
+		APIAllowlist: []string{"api.vendor.example"},
+	}
+	merged, err := MergeAgentProfile(base, strictInherit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateMergedAgent("worker", merged); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("ValidateMergedAgent(strict inheriting unlimited) = %v, want refusal", err)
+	}
+
+	// Explicit rate_limit block with only data limit replaces both ceilings and
+	// remains accepted in strict mode for compatibility.
+	dataOnly := &config.AgentProfile{
+		Mode:         config.ModeStrict,
+		APIAllowlist: []string{"api.vendor.example"},
+		RateLimit:    &config.AgentRateLimit{MaxDataPerMinute: 512},
+	}
+	mergedDataOnly, err := MergeAgentProfile(base, dataOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateMergedAgent("worker", mergedDataOnly); err != nil {
+		t.Fatalf("ValidateMergedAgent(strict data-only rate_limit) = %v, want nil", err)
+	}
+}

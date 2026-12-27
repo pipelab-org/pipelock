@@ -81,4 +81,25 @@ func TestDoctorRequestLimitsStrictHint(t *testing.T) {
 	if strings.Contains(next, "unlimited") || !strings.Contains(next, "fetch_proxy.monitoring.max_requests_per_minute") {
 		t.Errorf("strict mode needs a numeric request limit, got advice %q", next)
 	}
+
+	// Balanced base with a strict agent profile that inherits the base request
+	// limit also refuses `unlimited` on the base setting.
+	withStrictAgent := config.Defaults()
+	withStrictAgent.Mode = config.ModeBalanced
+	withStrictAgent.Agents = map[string]config.AgentProfile{
+		"worker": {Mode: config.ModeStrict, APIAllowlist: []string{"api.vendor.example"}},
+	}
+	if next := checkDoctorRequestLimits(withStrictAgent).Next; strings.Contains(next, "unlimited") {
+		t.Errorf("strict inheriting agent refuses base unlimited, got advice %q", next)
+	}
+
+	// A strict agent with its own rate_limit block does not inherit base unlimited.
+	withOwnLimit := config.Defaults()
+	withOwnLimit.Mode = config.ModeBalanced
+	withOwnLimit.Agents = map[string]config.AgentProfile{
+		"worker": {Mode: config.ModeStrict, APIAllowlist: []string{"api.vendor.example"}, RateLimit: &config.AgentRateLimit{MaxRequestsPerMinute: 30}},
+	}
+	if next := checkDoctorRequestLimits(withOwnLimit).Next; !strings.Contains(next, "unlimited") {
+		t.Errorf("strict agent with its own rate_limit allows base unlimited, got advice %q", next)
+	}
 }

@@ -4,8 +4,12 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 
 	"gopkg.in/yaml.v3"
@@ -39,22 +43,33 @@ func (l RequestLimit) String() string {
 	return requestLimitUnlimited
 }
 
-// UnmarshalYAML accepts a non-negative whole number or `unlimited`. A negative
-// number is refused so that it can never be read as "no limit".
+// UnmarshalYAML accepts a non-negative whole number, null/blank, or `unlimited`.
+// Floats, mistyped tags, and negative numbers are refused so none can silently
+// become "no limit" or the default.
 func (l *RequestLimit) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind == yaml.ScalarNode && node.Value == requestLimitUnlimited {
-		*l = NoRequestLimit
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
+	}
+	switch node.ShortTag() {
+	case "!!null":
+		*l = 0
 		return nil
-	}
-	var n int
-	if err := node.Decode(&n); err != nil {
+	case "!!str":
+		if node.Value == requestLimitUnlimited {
+			*l = NoRequestLimit
+			return nil
+		}
+		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
+	case "!!int":
+		var n int
+		if err := node.Decode(&n); err != nil || n < 0 {
+			return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
+		}
+		*l = RequestLimit(n)
+		return nil
+	default:
 		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
 	}
-	if n < 0 {
-		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
-	}
-	*l = RequestLimit(n)
-	return nil
 }
 
 // MarshalYAML keeps `unlimited` readable by UnmarshalYAML, so a config that is
@@ -64,6 +79,40 @@ func (l RequestLimit) MarshalYAML() (any, error) {
 		return requestLimitUnlimited, nil
 	}
 	return int(l), nil
+}
+
+// MarshalJSON encodes `unlimited` as a JSON string and numeric limits as JSON
+// integers so canonical hashing and JSON consumers never expose the internal -1
+// sentinel while preserving existing numeric hashes.
+func (l RequestLimit) MarshalJSON() ([]byte, error) {
+	if l == NoRequestLimit {
+		return []byte(`"` + requestLimitUnlimited + `"`), nil
+	}
+	return []byte(strconv.Itoa(int(l))), nil
+}
+
+// UnmarshalJSON accepts a non-negative whole number, null, or "unlimited".
+// Negative numbers, floats, and other types are refused.
+func (l *RequestLimit) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*l = 0
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil || s != requestLimitUnlimited {
+			return errRequestLimit
+		}
+		*l = NoRequestLimit
+		return nil
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil || n < 0 || n > int64(math.MaxInt) {
+		return errRequestLimit
+	}
+	*l = RequestLimit(n)
+	return nil
 }
 
 // AgentLimits returns the per-minute limits that apply to a named agent. A
@@ -78,6 +127,53 @@ func (c *Config) AgentLimits(name string) (requests RequestLimit, dataBytes int)
 		return c.FetchProxy.Monitoring.MaxReqPerMinute, c.FetchProxy.Monitoring.MaxDataPerMinute
 	}
 	return RequestLimit(profile.RateLimit.MaxRequestsPerMinute), profile.RateLimit.MaxDataPerMinute
+}
+
+// ValidateRequestLimit enforces bounds and the strict-mode non-unlimited
+// invariant on the config's own request limit. Shared by config validation,
+// reload, merged agent validation, and scanner construction.
+func (c *Config) ValidateRequestLimit() error {
+	if c.FetchProxy.Monitoring.MaxReqPerMinute < NoRequestLimit {
+		return errRequestLimit
+	}
+	return c.validateStrictRequestLimit()
+}
+
+// HasStrictAgentInheritingRequestLimit reports whether any configured agent
+// profile uses strict mode without its own rate_limit block, meaning setting
+// the base request limit to `unlimited` would be refused.
+func (c *Config) HasStrictAgentInheritingRequestLimit() bool {
+	if c.hasStrictAgentInheritingRequestLimit {
+		return true
+	}
+	for _, profile := range c.Agents {
+		if profile.RateLimit == nil && profile.Mode == ModeStrict {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateAgentStrictRequestLimits refuses a strict agent profile that would
+// inherit `unlimited` from the base setting. Runs both before license gating
+// (so unlicensed builds cannot hide an invalid strict profile) and after
+// restart-only preservation on reload.
+func (c *Config) ValidateAgentStrictRequestLimits() error {
+	if c.FetchProxy.Monitoring.MaxReqPerMinute != NoRequestLimit || len(c.Agents) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Agents))
+	for name := range c.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		profile := c.Agents[name]
+		if profile.RateLimit == nil && profile.Mode == ModeStrict {
+			return fmt.Errorf("agent %q: strict mode needs a request limit: set rate_limit.max_requests_per_minute, because the base setting is unlimited", name)
+		}
+	}
+	return nil
 }
 
 // validateStrictRequestLimit refuses strict mode without a request limit, for a

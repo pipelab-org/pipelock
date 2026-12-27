@@ -557,9 +557,13 @@ type Config struct {
 	// Validation consults them solely to name the real cause when another
 	// setting refers to a profile that was disabled; they never make a
 	// disabled profile count as declared.
-	LicenseDisabledAgents   map[string][]string `yaml:"-" json:"-"`
-	LicenseDisabledReason   string              `yaml:"-" json:"-"`
-	LicenseIntermediateCert []byte              `yaml:"-" json:"-"`
+	LicenseDisabledAgents map[string][]string `yaml:"-" json:"-"`
+	LicenseDisabledReason string              `yaml:"-" json:"-"`
+	// hasStrictAgentInheritingRequestLimit remembers whether the loaded YAML
+	// declared any strict agent profile without its own rate_limit block before
+	// EnforceLicenseGate could strip unlicensed named profiles.
+	hasStrictAgentInheritingRequestLimit bool
+	LicenseIntermediateCert              []byte `yaml:"-" json:"-"`
 	// LicenseIntermediateLoadError records a configured cert file that could
 	// not be loaded. LicenseIntermediateCert stays non-empty in that state so
 	// verification fails closed instead of silently downgrading to root-only.

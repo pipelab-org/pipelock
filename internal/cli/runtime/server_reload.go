@@ -617,6 +617,19 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
+	// Re-check strict request-limit invariants after restart-only preservation
+	// (which may restore strict named agent profiles onto a candidate whose base
+	// limit was changed to unlimited) and for direct callers that bypass Load.
+	if validationErr := newCfg.ValidateRequestLimit(); validationErr != nil {
+		rejectErr := fmt.Errorf("rejected: invalid config reload: %w", validationErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
+	if validationErr := newCfg.ValidateAgentStrictRequestLimits(); validationErr != nil {
+		rejectErr := fmt.Errorf("rejected: invalid config reload: %w", validationErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
 
 	// Surface advisory warnings on reload the same way NewServer does at
 	// startup. The Reloader discards warnings from Load()'s internal

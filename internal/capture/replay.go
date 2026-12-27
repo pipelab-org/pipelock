@@ -348,7 +348,29 @@ func (re *ReplayEngine) replayURL(summary CaptureSummary, scannerInput string) R
 	// would judge the replay's speed instead of the original request. The
 	// preflight scan runs every other check and never spends a slot.
 	result := re.sc.ScanPreflight(context.Background(), url)
+	if result.Allowed && isRateLimitOnlyBlock(summary) {
+		// Original refusal depended on the live 60-second request-rate window,
+		// which a single captured record lacks. Content checks still ran above,
+		// so a new content block is reported while an otherwise clean URL is
+		// marked evidence-only rather than a false "new_allow" regression.
+		return ReplayResult{
+			OriginalAction: summary.EffectiveAction,
+			EvidenceOnly:   true,
+		}
+	}
 	return re.urlResultToReplay(summary.EffectiveAction, result)
+}
+
+func isRateLimitOnlyBlock(summary CaptureSummary) bool {
+	if summary.EffectiveAction != config.ActionBlock || len(summary.EffectiveFindings) == 0 {
+		return false
+	}
+	for _, f := range summary.EffectiveFindings {
+		if f.PatternName != scanner.ScannerRateLimit {
+			return false
+		}
+	}
+	return true
 }
 
 // replayResponse replays a response injection scan. Returns summary-only
