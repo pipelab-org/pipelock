@@ -44,8 +44,9 @@ func (l RequestLimit) String() string {
 }
 
 // UnmarshalYAML accepts a non-negative whole number, null/blank, or `unlimited`.
-// Floats, mistyped tags, and negative numbers are refused so none can silently
-// become "no limit" or the default.
+// Mistyped tags and negative numbers are refused so none can silently become
+// "no limit" or the default. A number written with a fraction or an exponent
+// keeps the whole part, as it did when this field was a plain integer.
 func (l *RequestLimit) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.ScalarNode {
 		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
@@ -60,9 +61,9 @@ func (l *RequestLimit) UnmarshalYAML(node *yaml.Node) error {
 			return nil
 		}
 		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
-	case "!!int":
+	case "!!int", "!!float":
 		var n int
-		if err := node.Decode(&n); err != nil || n < 0 {
+		if err := node.Decode(&n); err != nil || n < 0 || node.Value[0] == '-' {
 			return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
 		}
 		*l = RequestLimit(n)
