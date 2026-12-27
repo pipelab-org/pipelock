@@ -10,6 +10,9 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func readEgress(t *testing.T, m *Metrics, operational any, fault bool, active bool) {
@@ -39,14 +42,21 @@ func readEgress(t *testing.T, m *Metrics, operational any, fault bool, active bo
 }
 
 func TestEgressIncompleteInspection(t *testing.T) {
+	const agent = "example"
 	// Recording an incomplete inspection is safe without a collector.
 	var disabled *Metrics
-	disabled.RecordIncompleteBodyInspection("warn", "example")
-	disabled.RecordIncompleteHeaderInspection("warn", "example")
+	disabled.RecordIncompleteBodyInspection(config.ActionWarn, agent)
+	disabled.RecordIncompleteHeaderInspection(config.ActionWarn, agent)
 
 	m := New()
-	m.RecordIncompleteBodyInspection("warn", "example")
-	m.RecordIncompleteHeaderInspection("warn", "example")
+	m.RecordIncompleteBodyInspection(config.ActionWarn, agent)
+	if got := testutil.ToFloat64(m.bodyDLPHits.WithLabelValues(config.ActionWarn, agent)); got != 1 {
+		t.Errorf("incomplete body inspection counter = %v, want 1", got)
+	}
+	m.RecordIncompleteHeaderInspection(config.ActionWarn, agent)
+	if got := testutil.ToFloat64(m.headerDLPHits.WithLabelValues(config.ActionWarn, agent)); got != 1 {
+		t.Errorf("incomplete header inspection counter = %v, want 1", got)
+	}
 	readEgress(t, m, nil, false, false)
 }
 

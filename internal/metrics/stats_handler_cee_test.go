@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,39 +17,47 @@ const fragmentMemoryMetric = "pipelock_cross_request_fragment_buffer_bytes"
 
 func TestPrometheusHandler_CEELiveState(t *testing.T) {
 	t.Parallel()
-	m := New()
-	handler := m.PrometheusHandler()
-	var retained atomic.Int64
+	t.Run("manual gauge", func(t *testing.T) {
+		m := New()
+		handler := m.PrometheusHandler()
+		m.SetCrossRequestFragmentBytes(13)
+		checkExportedSample(t, scrapeMetricsHandler(t, handler), fragmentMemoryMetric+" 13")
+	})
+
 	for _, tc := range []struct {
-		name  string
-		setup func()
-		want  int
+		name   string
+		change func(*Metrics, *atomic.Int64)
+		want   int
 	}{
-		{"manual gauge", func() { m.SetCrossRequestFragmentBytes(13) }, 13},
-		{"callback installed after handler", func() {
-			retained.Store(78)
-			m.SetCEEStatsFunc(func() CEEStats {
-				return CEEStats{FragmentBufferActive: true, FragmentBufferBytes: int(retained.Load())}
-			})
-		}, 78},
-		{"retained bytes grow", func() { retained.Store(120) }, 120},
-		{"retained bytes cleared", func() { retained.Store(0) }, 0},
-		{"callback replaced", func() {
+		{"callback installed after handler", nil, 78},
+		{"retained bytes grow", func(_ *Metrics, retained *atomic.Int64) { retained.Store(120) }, 120},
+		{"retained bytes cleared", func(_ *Metrics, retained *atomic.Int64) { retained.Store(0) }, 0},
+		{"callback replaced", func(m *Metrics, _ *atomic.Int64) {
 			m.SetCEEStatsFunc(func() CEEStats { return CEEStats{FragmentBufferBytes: 9} })
 		}, 9},
-		{"callback removed preserves manual setter", func() {
+		{"callback removed preserves manual setter", func(m *Metrics, _ *atomic.Int64) {
 			m.SetCEEStatsFunc(nil)
 			m.SetCrossRequestFragmentBytes(27)
 		}, 27},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.setup()
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-			want := fmt.Sprintf("\n%s %d\n", fragmentMemoryMetric, tc.want)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
-				t.Fatalf("scrape status=%d, missing sample %q", w.Code, want)
+			m := New()
+			handler := m.PrometheusHandler()
+			check := func(want int) {
+				t.Helper()
+				checkExportedSample(t, scrapeMetricsHandler(t, handler), fmt.Sprintf("%s %d", fragmentMemoryMetric, want))
 			}
+			var retained atomic.Int64
+			m.SetCrossRequestFragmentBytes(13)
+			retained.Store(78)
+			m.SetCEEStatsFunc(func() CEEStats {
+				return CEEStats{FragmentBufferActive: true, FragmentBufferBytes: int(retained.Load())}
+			})
+			if tc.change != nil {
+				check(78)
+				tc.change(m, &retained)
+			}
+			check(tc.want)
 		})
 	}
 }
@@ -63,11 +70,7 @@ func TestPrometheusHandler_CEECallbackOutsideLock(t *testing.T) {
 		m.SetCEEStatsFunc(nil)
 		return CEEStats{FragmentBufferActive: true, FragmentBufferBytes: 41}
 	})
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	if !strings.Contains(w.Body.String(), "\n"+fragmentMemoryMetric+" 41\n") {
-		t.Fatal("live callback did not supply the scraped sample")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), fragmentMemoryMetric+" 41")
 }
 
 func TestPrometheusHandler_CEEConcurrentReplacement(t *testing.T) {
@@ -95,12 +98,8 @@ func TestPrometheusHandler_CEEConcurrentReplacement(t *testing.T) {
 	wg.Wait()
 	// Once writers settle, both operator views must agree on the current value.
 	m.SetCEEStatsFunc(func() CEEStats { return CEEStats{FragmentBufferBytes: 53} })
+	checkExportedSample(t, scrapeMetricsHandler(t, handler), fragmentMemoryMetric+" 53")
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	if !strings.Contains(w.Body.String(), "\n"+fragmentMemoryMetric+" 53\n") {
-		t.Fatal("scrape did not observe the final callback")
-	}
-	w = httptest.NewRecorder()
 	m.StatsHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
 	var stats statsResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {

@@ -345,36 +345,34 @@ func TestStatsHandler_IncludesReceiptFailureSummary(t *testing.T) {
 
 func TestTopDomainsCapped(t *testing.T) {
 	m := New()
-	// Fill to the cap
 	for i := range maxTopEntries {
-		m.RecordBlocked("domain"+string(rune('A'+i%26))+string(rune('0'+i/26))+".com", "dlp", time.Millisecond, testAgent)
+		m.RecordBlocked(fmt.Sprintf("domain%d.example", i), "dlp", time.Millisecond, testAgent)
 	}
-
-	// This domain should be ignored (cap reached, new key)
-	m.RecordBlocked("overflow.com", "dlp", time.Millisecond, testAgent)
+	m.RecordBlocked("overflow.example", "dlp", time.Millisecond, testAgent)
+	m.RecordBlocked("domain0.example", "dlp", time.Millisecond, testAgent)
 
 	m.mu.Lock()
-	if len(m.topBlockedDomains) > maxTopEntries {
-		t.Errorf("expected at most %d domains, got %d", maxTopEntries, len(m.topBlockedDomains))
+	defer m.mu.Unlock()
+	if got := len(m.topBlockedDomains); got != maxTopEntries {
+		t.Errorf("tracked domains = %d, want %d", got, maxTopEntries)
 	}
-	if _, exists := m.topBlockedDomains["overflow.com"]; exists {
+	if _, exists := m.topBlockedDomains["overflow.example"]; exists {
 		t.Error("overflow domain should not be tracked after cap")
 	}
-	m.mu.Unlock()
+	if got := m.topBlockedDomains["domain0.example"]; got != 2 {
+		t.Errorf("existing domain count at capacity = %d, want 2", got)
+	}
 }
 
 func TestTopDomainsExistingKeyStillIncrements(t *testing.T) {
 	m := New()
-	// Fill to the cap with one domain
-	for range maxTopEntries {
-		m.RecordBlocked("same.com", "dlp", time.Millisecond, testAgent)
+	for range maxTopEntries + 1 {
+		m.RecordBlocked("same.example", "dlp", time.Millisecond, testAgent)
 	}
-	// Existing key should still increment even after cap
-	m.RecordBlocked("same.com", "dlp", time.Millisecond, testAgent)
 
 	m.mu.Lock()
-	if m.topBlockedDomains["same.com"] != maxTopEntries+1 {
-		t.Errorf("expected %d, got %d", maxTopEntries+1, m.topBlockedDomains["same.com"])
+	if got := m.topBlockedDomains["same.example"]; got != maxTopEntries+1 {
+		t.Errorf("expected %d, got %d", maxTopEntries+1, got)
 	}
 	m.mu.Unlock()
 }
@@ -406,23 +404,23 @@ func TestConcurrentAccess(t *testing.T) {
 
 func TestTopScannersCapped(t *testing.T) {
 	m := New()
-	// Fill scanner hits to the cap with unique scanner names
 	for i := range maxTopEntries {
-		name := "scanner" + string(rune('A'+i%26)) + string(rune('0'+i/26))
-		m.RecordBlocked("test.com", name, time.Millisecond, testAgent)
+		m.RecordBlocked("test.example", fmt.Sprintf("scanner%d", i), time.Millisecond, testAgent)
 	}
-
-	// This scanner should be ignored (cap reached, new key)
-	m.RecordBlocked("test.com", "overflow_scanner", time.Millisecond, testAgent)
+	m.RecordBlocked("test.example", "overflow_scanner", time.Millisecond, testAgent)
+	m.RecordBlocked("test.example", "scanner0", time.Millisecond, testAgent)
 
 	m.mu.Lock()
-	if len(m.topScannerHits) > maxTopEntries {
-		t.Errorf("expected at most %d scanners, got %d", maxTopEntries, len(m.topScannerHits))
+	defer m.mu.Unlock()
+	if got := len(m.topScannerHits); got != maxTopEntries {
+		t.Errorf("tracked scanners = %d, want %d", got, maxTopEntries)
 	}
 	if _, exists := m.topScannerHits["overflow_scanner"]; exists {
 		t.Error("overflow scanner should not be tracked after cap")
 	}
-	m.mu.Unlock()
+	if got := m.topScannerHits["scanner0"]; got != 2 {
+		t.Errorf("existing scanner count at capacity = %d, want 2", got)
+	}
 }
 
 func TestRecordSessionAnomaly(t *testing.T) {
@@ -476,42 +474,21 @@ func TestRecordSessionEscalation(t *testing.T) {
 func TestSetSessionsActive(t *testing.T) {
 	m := New()
 	m.SetSessionsActive(42)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-	if !strings.Contains(text, "pipelock_sessions_active") {
-		t.Error("expected pipelock_sessions_active gauge in /metrics")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_sessions_active 42")
 }
 
 func TestRecordSessionEvicted(t *testing.T) {
 	m := New()
 	m.RecordSessionEvicted()
 	m.RecordSessionEvicted()
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-	if !strings.Contains(text, "pipelock_sessions_evicted_total") {
-		t.Error("expected pipelock_sessions_evicted_total counter in /metrics")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_sessions_evicted_total 2")
 }
 
 func TestTopScannersExistingKeyStillIncrements(t *testing.T) {
 	m := New()
-	// Fill scanners to cap with same key
-	for range maxTopEntries {
-		m.RecordBlocked("test.com", "dlp", time.Millisecond, testAgent)
+	for range maxTopEntries + 1 {
+		m.RecordBlocked("test.example", "dlp", time.Millisecond, testAgent)
 	}
-	// Existing key should still increment
-	m.RecordBlocked("test.com", "dlp", time.Millisecond, testAgent)
 
 	m.mu.Lock()
 	if m.topScannerHits["dlp"] != int64(maxTopEntries)+1 {
@@ -590,17 +567,7 @@ func TestIncrDecrActiveTunnels(t *testing.T) {
 	m.IncrActiveTunnels()
 	m.IncrActiveTunnels()
 	m.DecrActiveTunnels()
-
-	// Check gauge via /metrics
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-	if !strings.Contains(text, "pipelock_active_tunnels") {
-		t.Error("expected pipelock_active_tunnels in /metrics output")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_active_tunnels 2")
 }
 
 func TestStatsHandler_IncludesTunnels(t *testing.T) {
@@ -790,14 +757,7 @@ func TestIncrDecrActiveWS(t *testing.T) {
 	m.IncrActiveWS()
 	m.IncrActiveWS()
 	m.DecrActiveWS()
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-	body, _ := io.ReadAll(w.Body)
-	if !strings.Contains(string(body), "pipelock_ws_active_connections") {
-		t.Error("expected pipelock_ws_active_connections gauge")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_ws_active_connections 1")
 }
 
 func TestRecordWSFrame(t *testing.T) {
@@ -841,14 +801,7 @@ func TestRecordWSRedirectHint(t *testing.T) {
 	m := New()
 	m.RecordWSRedirectHint()
 	m.RecordWSRedirectHint()
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-	body, _ := io.ReadAll(w.Body)
-	if !strings.Contains(string(body), "pipelock_forward_ws_redirect_hint_total") {
-		t.Error("expected forward_ws_redirect_hint_total counter")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_forward_ws_redirect_hint_total 2")
 }
 
 func TestStatsHandler_IncludesWebSockets(t *testing.T) {
@@ -872,22 +825,23 @@ func TestStatsHandler_IncludesWebSockets(t *testing.T) {
 
 func TestTopAnomalyTypesCapped(t *testing.T) {
 	m := New()
-	// Fill anomaly types to the cap
 	for i := range maxTopEntries {
-		m.RecordSessionAnomaly("type" + string(rune('A'+i%26)) + string(rune('0'+i/26)))
+		m.RecordSessionAnomaly(fmt.Sprintf("type%d", i))
 	}
-
-	// New type should be ignored after cap
 	m.RecordSessionAnomaly("overflow_type")
+	m.RecordSessionAnomaly("type0")
 
 	m.mu.Lock()
-	if len(m.topAnomalyTypes) > maxTopEntries {
-		t.Errorf("expected at most %d anomaly types, got %d", maxTopEntries, len(m.topAnomalyTypes))
+	defer m.mu.Unlock()
+	if got := len(m.topAnomalyTypes); got != maxTopEntries {
+		t.Errorf("tracked anomaly types = %d, want %d", got, maxTopEntries)
 	}
 	if _, exists := m.topAnomalyTypes["overflow_type"]; exists {
 		t.Error("overflow anomaly type should not be tracked after cap")
 	}
-	m.mu.Unlock()
+	if got := m.topAnomalyTypes["type0"]; got != 2 {
+		t.Errorf("existing anomaly type count at capacity = %d, want 2", got)
+	}
 }
 
 func TestConcurrentSessionMetrics(t *testing.T) {
@@ -2188,14 +2142,27 @@ func TestRecordDLPCredentialAudienceAllow_NilSafe(t *testing.T) {
 
 func scrapeMetrics(t *testing.T, m *Metrics) string {
 	t.Helper()
-	handler := m.PrometheusHandler()
+	return scrapeMetricsHandler(t, m.PrometheusHandler())
+}
+
+func scrapeMetricsHandler(t *testing.T, handler http.Handler) string {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	body, err := io.ReadAll(rec.Body)
-	if err != nil {
-		t.Fatalf("reading metrics: %v", err)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200", rec.Code)
 	}
-	return string(body)
+	return rec.Body.String()
+}
+
+func checkExportedSample(t *testing.T, body, want string) {
+	t.Helper()
+	for line := range strings.Lines(body) {
+		if strings.TrimSuffix(line, "\n") == want {
+			return
+		}
+	}
+	t.Errorf("missing /metrics sample %q", want)
 }
 
 func TestRecordAdaptiveResidualExpiration(t *testing.T) {
