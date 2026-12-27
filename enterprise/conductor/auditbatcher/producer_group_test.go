@@ -153,6 +153,7 @@ func TestProducerPreservesAbandonmentOrderUnderPressure(t *testing.T) {
 	}
 	segment := checkpointSegment(0)
 	p.ObserveRecorderEntry(segment[1])
+	p.ObserveRetiredSession("first")
 	for _, session := range []string{"first", "second", "first"} {
 		p.ObserveAbandonedSpan(session)
 	}
@@ -166,6 +167,9 @@ func TestProducerPreservesAbandonmentOrderUnderPressure(t *testing.T) {
 	}
 	p.ObserveRecorderEntry(segment[0])
 	next := drain()
+	if !next.abandoned[legacySessionKey("first")] || next.abandoned[legacySessionKey("second")] {
+		t.Fatal("lost retirement or confused abandonment with retirement")
+	}
 	if len(next.abandoned) != 2 {
 		t.Fatalf("got %d abandoned sessions, want two", len(next.abandoned))
 	}

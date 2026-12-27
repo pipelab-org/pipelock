@@ -1146,3 +1146,90 @@ func splitJSONLines(payload []byte) [][]byte {
 	}
 	return lines
 }
+
+func TestProducerRecoveryReusesOnlyRetiredSession(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := openTestQueue(t, Config{})
+	metrics := &transportMetricsRecorder{}
+	p := newTestProducer(t, q, metrics, priv)
+	defer func() { _ = p.Close() }()
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: t.TempDir(), SignCheckpoints: true, CheckpointInterval: 2,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	rec.SetObserver(p)
+	session, err := recorder.AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(id string) {
+		t.Helper()
+		e := testRecorderEntry("example")
+		e.SessionID = id
+		if err := rec.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(session)
+	record(session)
+	// Keep all other slots occupied. A span failure alone must not
+	// discard the previous tail or free a namespace.
+	for i := 1; i < maxActiveRecorderNamespaces; i++ {
+		e := checkpointSegment(0)[0]
+		e.SessionID = fmt.Sprintf("other-%d", i)
+		p.ObserveRecorderEntry(e)
+	}
+	failure := errors.New("sync failure")
+	rec.SetSyncForTest(func(*os.File) error { return failure })
+	entry := testRecorderEntry("unconfirmed")
+	entry.SessionID = session
+	if err := rec.RecordDurable(entry); !errors.Is(err, failure) {
+		t.Fatalf("sync = %v", err)
+	}
+	p.ObserveRecorderEntry(checkpointSegment(0)[0])
+	rec.SetSyncForTest(nil)
+	next, err := rec.RecoverTornRunSession("proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record(next)
+	record(next)
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := metrics.delivery["drop:"+producerDropNamespaceCapacity]; got != 1 {
+		t.Fatalf("capacity drops = %d, want only the entry before recovery", got)
+	}
+	if _, ok := p.previousSegmentTails[legacySessionKey(session)]; ok {
+		t.Fatal("retired tail still tracked")
+	}
+	assertStats(t, q, Stats{Pending: 2})
+	want := map[string]uint64{session: 0, next: 1}
+	for range 2 {
+		lease, err := q.Claim()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := lease.Batch
+		ns, err := b.Envelope.PayloadNamespace(t.Context(), b.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := want[ns.SessionID]; !ok || b.Envelope.Dropped.Count != n || b.Envelope.Chain.PreviousSegmentTail != "" {
+			t.Fatalf("unexpected session or drop accounting: %q %+v", ns.SessionID, b.Envelope.Dropped)
+		}
+		delete(want, ns.SessionID)
+		if err := q.Ack(lease.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

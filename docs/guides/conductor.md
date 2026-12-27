@@ -325,8 +325,10 @@ Run Conductor or the standalone sink at 3.8 or later before you set
 `flight_recorder.receipt_chains` above `1`. Earlier receivers treat the
 overlapping sequence numbers as a fork and reject the batch.
 
-The producer tracks up to 1,024 recorder namespaces over its lifetime.
-Each v2 session uses one slot. At the limit, the producer keeps exporting
+The producer tracks up to 1,024 recorder namespaces at once. Each v2
+session uses one slot. After single-chain recovery switches to a fresh
+run, the producer releases the old slot before processing the next entry.
+A failed sync alone keeps the slot. At the limit, the producer keeps exporting
 known sessions and drops entries from new sessions. Check
 `pipelock_conductor_audit_deliveries_total{outcome="drop",reason="namespace_capacity"}`
 and inspect the local files for records missing from the export.

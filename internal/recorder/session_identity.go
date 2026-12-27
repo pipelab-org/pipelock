@@ -250,7 +250,7 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		return "", err
 	}
 	// A torn tail can retire a run even without a failed sync ticket.
-	r.notifyAbandonedSpan(predecessor)
+	r.notifyRetiredSession(predecessor)
 	if predecessorFailure != nil && predecessor != "" {
 		if r.abandonedFailures == nil {
 			r.abandonedFailures = make(map[string]error)
@@ -265,6 +265,17 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		r.durableCond.Broadcast()
 	}
 	return next, nil
+}
+
+// A failed sync abandons a span. Only a completed run switch also lets
+// the observer forget that session's chain state.
+func (r *Recorder) notifyRetiredSession(session string) {
+	if observer, ok := r.observer.(interface{ ObserveRetiredSession(string) }); ok {
+		defer func() { _ = recover() }()
+		observer.ObserveRetiredSession(session)
+		return
+	}
+	r.notifyAbandonedSpan(session)
 }
 
 // RecoveryPredecessor is the damaged run abandoned by this recorder, if any.

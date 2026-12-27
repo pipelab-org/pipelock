@@ -50,7 +50,7 @@ const (
 // lose the notice or apply it ahead of a checkpoint already in the channel.
 type recorderObservation struct {
 	entry     recorder.Entry
-	abandoned map[string]struct{}
+	abandoned map[string]bool // true only for a permanently retired session
 }
 
 // Producer observes locally written recorder entries and turns checkpoint
@@ -72,7 +72,7 @@ type Producer struct {
 	done                  chan struct{}
 	closeOnce             sync.Once
 	sendMu                sync.Mutex
-	abandoned             map[string]struct{}
+	abandoned             map[string]bool
 	closed                atomic.Bool
 	dropMu                sync.Mutex
 	dropped               map[string]uint64
@@ -230,6 +230,16 @@ func (p *Producer) ObserveRecorderEntry(entry recorder.Entry) {
 // entries. The recorder sends this notice after the corresponding entries
 // and never sends an unconfirmed durable write to the observer.
 func (p *Producer) ObserveAbandonedSpan(session string) {
+	p.abandon(session, false)
+}
+
+// ObserveRetiredSession follows the last entry of a damaged run once the
+// recorder has switched to its successor. No further entry can use this run.
+func (p *Producer) ObserveRetiredSession(session string) {
+	p.abandon(session, true)
+}
+
+func (p *Producer) abandon(session string, retired bool) {
 	if p == nil || p.closed.Load() {
 		return
 	}
@@ -239,11 +249,14 @@ func (p *Producer) ObserveAbandonedSpan(session string) {
 		return
 	}
 	if p.abandoned == nil {
-		p.abandoned = make(map[string]struct{})
+		p.abandoned = make(map[string]bool)
 	}
-	if !admitRecorderNamespace(p.abandoned, legacySessionKey(session)) {
+	key := legacySessionKey(session)
+	if _, known := p.abandoned[key]; !known && len(p.abandoned) >= maxActiveRecorderNamespaces {
 		p.drop(producerDropNamespaceCapacity, 0)
+		return
 	}
+	p.abandoned[key] = retired || p.abandoned[key]
 }
 
 func (p *Producer) Close() error {
@@ -304,10 +317,15 @@ func (p *Producer) run() {
 	blocked := make(map[string]bool)
 	knownNamespaces := make(map[string]struct{})
 	for observation := range p.entries {
-		for key := range observation.abandoned {
+		for key, retired := range observation.abandoned {
 			if prior := pending[key]; len(prior) > 0 {
 				p.drop(producerDropSequenceGap, droppedActionReceiptCount(prior))
 				delete(pending, key)
+			}
+			if retired {
+				delete(knownNamespaces, key)
+				delete(blocked, key)
+				delete(p.previousSegmentTails, key)
 			}
 		}
 		entry := observation.entry
