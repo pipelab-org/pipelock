@@ -161,6 +161,23 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 	t.Cleanup(func() { _ = feed.Close() })
 	out := settlementOutput{p: p, written: make(chan struct{}, 3), refused: make(chan struct{}, 1)}
 	var logs syncBuffer
+	if p.cell.bridge() && !p.cell.notification {
+		// A client that stopped reading may never let this write finish.
+		// The guidance must not wait for it.
+		out.beforeError = func() {
+			timeout := time.After(testwait.Deadline(5 * time.Second))
+			poll := time.NewTicker(time.Millisecond)
+			defer poll.Stop()
+			for !strings.Contains(logs.String(), "Check the destination") {
+				select {
+				case <-poll.C:
+				case <-timeout:
+					t.Error("tool guidance waited for the local upstream error")
+					return
+				}
+			}
+		}
+	}
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Log(logs.String())
@@ -400,6 +417,21 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 		}
 		if p.cell.fault == settlementTimeout && strings.Contains(logs.String(), "timeout") {
 			p.fault.Add(1)
+		}
+		if !p.cell.notification {
+			// Losing the reply cannot tell the client whether the tool took
+			// effect, whether the call went out directly or after a hold.
+			// An HTTP send error can also follow a request the server acted on.
+			warnings := strings.Count(logs.String(), "Check the destination")
+			switch fault := p.cell.fault; {
+			case fault == settlementTimeout, fault == settlementShutdown, fault == settlementWriteClient, fault == settlementReadEmpty,
+				fault == settlementReadPartial, fault == settlementReadSSE, fault == settlementWriteUpstream && p.cell.bridge():
+				if warnings != 1 {
+					t.Errorf("want one pending tool warning, got %d", warnings)
+				}
+			case fault == settlementSuccess && warnings != 0:
+				t.Error("unexpected pending tool guidance after a complete reply")
+			}
 		}
 	case <-time.After(testwait.Deadline(settlementBound)):
 		t.Fatal("transport did not finish before the teardown deadline")

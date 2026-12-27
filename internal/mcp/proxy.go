@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
@@ -67,6 +68,9 @@ type syncWriter struct {
 	w                  io.Writer
 	requireFullMessage bool
 	retired            bool
+	// Only the HTTP bridge diagnostic sink can have a tool warning still
+	// writing after the flush budget. Client and subprocess writers stay synchronous.
+	bridgeWarning *atomic.Bool
 	// beforeWriteLockForTest, when set, runs after a write passes the first
 	// retirement check and before it waits for mu. Production leaves it nil.
 	beforeWriteLockForTest func()
@@ -119,6 +123,9 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 		return 0, errMCPWriterRetired
 	}
 	defer sw.mu.Unlock()
+	if sw.bridgeWarning != nil && sw.bridgeWarning.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	return sw.w.Write(p)
 }
 
@@ -357,17 +364,98 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 	interruptNativeOutput(clientOut)
 }
 
+const missingToolReplyWarning = "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n"
+
+func logMissingToolReply(logW io.Writer) {
+	wait := startToolWarning(logW)
+	wait()
+}
+
+func startToolWarning(logW io.Writer) func() bool {
+	if logW == nil {
+		return func() bool { return true }
+	}
+	if sw, ok := logW.(*syncWriter); ok && sw.bridgeWarning != nil {
+		return startLogWrite(sw.writeBridgeWarning)
+	}
+	return startLogWrite(func() { _, _ = logW.Write([]byte(missingToolReplyWarning)) })
+}
+
+// Bound ownership of the log lock as well as the caller's wait. The next
+// request may need that lock to report an error. A stalled Write cannot be
+// cancelled, so don't touch the sink again until that one write completes.
+func (sw *syncWriter) writeBridgeWarning() {
+	if !sw.beginWrite() {
+		return
+	}
+	defer sw.mu.Unlock()
+	if sw.bridgeWarning.Load() {
+		return
+	}
+	sw.bridgeWarning.Store(true)
+	wait := startLogWrite(func() {
+		defer sw.bridgeWarning.Store(false)
+		_, _ = sw.w.Write([]byte(missingToolReplyWarning))
+	})
+	wait()
+}
+
+func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
+	wait := o.startMissingToolReply(logW)
+	wait()
+}
+
+// startMissingToolReply lets a caller send the client's error before waiting
+// for the warning. Either output can stall.
+func (o TrackedRequestOutcome) startMissingToolReply(logW io.Writer) func() {
+	if o.Method != methodToolsCall {
+		return func() {}
+	}
+	wait := startToolWarning(logW)
+	return func() { wait() }
+}
+
+// warnMissingToolReply uses the method just sent. A reused ID can still carry
+// the first request's method in the tracker.
+func (f MCPFrame) warnMissingToolReply(logW io.Writer) {
+	TrackedRequestOutcome{Method: f.Method}.warnMissingToolReply(logW)
+}
+
 func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
 	if tracker == nil {
 		return
 	}
-	for _, pending := range tracker.DrainPendingOutcomes() {
+	requests := tracker.DrainPendingOutcomes()
+	// Either output can stall. Start the warning before writing to the client,
+	// but leave the full drain window available to the timeout replies.
+	waitWarning := func() bool { return true }
+	if !opts.auditsReplyFailure() {
+		for _, pending := range requests {
+			if pending.Outcome.Method == methodToolsCall {
+				waitWarning = startToolWarning(logW)
+				break
+			}
+		}
+	}
+	var writeErrs strings.Builder
+	for _, pending := range requests {
 		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
-		emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts)
+		if writeErr := emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts); writeErr != nil {
+			_, _ = fmt.Fprintf(&writeErrs, "pipelock: failed to send timeout response: %v\n", writeErr)
+		}
+	}
+	if waitWarning() && writeErrs.Len() > 0 {
+		logAsync(logW, "%s", writeErrs.String())
 	}
 }
 
-func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) {
+// Only the v3 timeout and upstream error paths call writeMCPDenial with
+// recovery advice. Other recording modes need a local warning instead.
+func (opts MCPProxyOpts) auditsReplyFailure() bool {
+	return opts.receiptEffects.enabled && opts.AuditLogger.RecordsBlocked()
+}
+
+func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) error {
 	resp := timeoutErrorResponse(id)
 	size := int64(len(resp))
 	var writeErr error
@@ -379,14 +467,12 @@ func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json
 	} else {
 		writeErr = deliverMCPDeniedMessage(writer, resp)
 	}
-	if writeErr != nil {
-		_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", writeErr)
-	}
 	status := "error"
 	if opts.receiptEffects.enabled && writeErr != nil && opts.warnContext().Err() != nil {
 		status = "incomplete"
 	}
 	outcome.settle(logW, opts, status, size, "response_timeout")
+	return writeErr
 }
 
 func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts, reason string) {
@@ -396,8 +482,13 @@ func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts
 	if reason == "upstream_closed" && opts.nativeCapacityStopError() != nil {
 		reason = nativeCapacityReason
 	}
+	var missingToolReply bool
 	for _, pending := range tracker.DrainPendingOutcomes() {
 		pending.Outcome.settle(logW, opts, "incomplete", -1, reason)
+		missingToolReply = missingToolReply || (pending.Outcome.Method == methodToolsCall && !pending.Outcome.warnedOnAck)
+	}
+	if missingToolReply {
+		logMissingToolReply(logW)
 	}
 }
 
@@ -496,6 +587,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	var eventAdmission receipt.EmitOpts
 	var trackedOutcome TrackedRequestOutcome
 	responsePending := false
+	var warnIfUndelivered bool
 	var outcomeStatus, outcomeReason string
 	var outcomeSize int64
 	var cardDelivery *mcpV3EffectToken
@@ -518,11 +610,17 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 			}
 			trackedOutcome.settle(logW, opts, outcomeStatus, outcomeSize, outcomeReason)
+			// The reply consumed the request ID before the client write.
+			// A failed delivery won't appear in the pending-request drain.
+			if scanErr != nil && outcomeStatus == "incomplete" && warnIfUndelivered {
+				logMissingToolReply(logW)
+			}
 		}
 		eventAdmission.ReleaseNativeAdmission()
 		eventAdmission = receipt.EmitOpts{}
 		trackedOutcome = TrackedRequestOutcome{}
 		responsePending = false
+		warnIfUndelivered = false
 		outcomeStatus = ""
 	}
 	defer finishMessage()
@@ -543,6 +641,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if err := writeMCPDenial(opts, descriptor, denialWriter, outbound); err != nil {
 			if correlated {
 				outcome.settle(logW, opts, "incomplete", -1, "response_not_delivered")
+				outcome.warnMissingToolReply(logW)
 			}
 			return err
 		}
@@ -809,6 +908,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					continue
 				}
 				responsePending = !opts.listenerOwnsResponseOutcome
+				// A reused ID can carry an earlier method. Other replies on
+				// this stream still belong to their own tracked requests.
+				warnIfUndelivered = trackedMethod == methodToolsCall
+				if post := opts.untrackedPOST; post != nil && bytes.Equal(post.ID, rpcID) {
+					warnIfUndelivered = post.Method == methodToolsCall
+				}
 			}
 		}
 
@@ -2918,7 +3023,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		} else if downstreamWriteFailed {
 			reason = "downstream frame write failure"
 		}
-		_, _ = fmt.Fprintf(safeLogW, "pipelock: terminating MCP subprocess after %s\n", reason)
+		logAsync(safeLogW, "pipelock: terminating MCP subprocess after %s\n", reason)
 		if c, ok := clientIn.(io.Closer); ok {
 			_ = c.Close()
 		}
@@ -2993,7 +3098,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		defer drainCancel()
 		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
 			timeoutDrainFailed = true
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
 		}
 	case sessionExit.inProgress() || replyAdmissionFailed || downstreamWriteFailed:
 		reason = "session_exit"
@@ -3007,7 +3112,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		defer drainCancel()
 		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
 			interruptNativeOutput(clientOut)
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
 		}
 	default:
 		// The server exited on its own. Its exit does not end the input

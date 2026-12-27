@@ -36,17 +36,26 @@ func emitRequestScopedTimeout(
 	writer transport.MessageWriter,
 	logW io.Writer,
 	tracker *RequestTracker,
-	id json.RawMessage,
+	request MCPFrame,
 	logMessage string,
 	opts MCPProxyOpts,
 ) {
 	if c, ok := respReader.(io.Closer); ok {
 		_ = c.Close()
 	}
-	if len(id) != 0 {
+	if id := request.ID; len(id) != 0 {
 		outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 		if ok {
-			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			// Use this POST's method for advice. A reused ID can still
+			// carry the first request's method in the tracker.
+			waitForWarning := func() bool { return true }
+			if request.Method == methodToolsCall && !opts.auditsReplyFailure() {
+				waitForWarning = startToolWarning(logW)
+			}
+			writeErr := emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			if waitForWarning() && writeErr != nil {
+				_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", writeErr)
+			}
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)
@@ -62,12 +71,14 @@ func emitContractRefusedOutcome(logW io.Writer, outcome TrackedRequestOutcome, g
 	outcome.settle(logW, opts, mcpOutcomeStatusBlocked, bytesTransferred, reason)
 }
 
-func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, reason string, opts MCPProxyOpts) {
-	outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
+func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, request MCPFrame, opts MCPProxyOpts) {
+	const reason = "scan_error"
+	outcome, ok := consumeTrackedRequestOutcome(tracker, request.ID, opts)
 	if !ok {
 		return
 	}
 	outcome.settle(logW, opts, "incomplete", -1, reason)
+	request.warnMissingToolReply(logW)
 }
 
 func settleBridgeCapacityOutcome(ctx context.Context, logW io.Writer, tracker *RequestTracker, id json.RawMessage, opts MCPProxyOpts, outcome TrackedRequestOutcome) {
@@ -75,7 +86,7 @@ func settleBridgeCapacityOutcome(ctx context.Context, logW io.Writer, tracker *R
 		outcome.settle(logW, opts, "cancelled", -1, nativeCapacityReason)
 		return
 	}
-	emitTrackedStreamError(ctx, logW, tracker, id, opts, ael.ErrCapacity)
+	emitTrackedStreamError(ctx, logW, tracker, MCPFrame{ID: id, Method: outcome.Method}, opts, ael.ErrCapacity)
 }
 
 func settleBridgeNotificationScanError(ctx context.Context, logW io.Writer, opts MCPProxyOpts, outcome TrackedRequestOutcome, err error) {
@@ -134,6 +145,8 @@ func (o MCPProxyOpts) finishV3HTTPAcknowledgement(ctx context.Context, logW io.W
 	o.finishV3Send(ctx, logW, effect, true)
 	if pending, ok := tracker.takeOwnedOutcome(id, registration); ok {
 		pending.settle(logW, o, "forwarded", -1, "upstream_acknowledged")
+		// A later reply can no longer be matched to this call.
+		pending.warnMissingToolReply(logW)
 	}
 }
 
@@ -174,7 +187,7 @@ func RunHTTPProxy(
 	// syscall race; that needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	wireClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics, bridgeWarning: &atomic.Bool{}}
 	defer safeLogW.flushReceiptFailures()
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
@@ -674,6 +687,7 @@ func RunHTTPProxy(
 							}
 							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
 								pending.settle(safeLogW, heldOpts, "incomplete", -1, "upstream_no_response")
+								pending.warnMissingToolReply(safeLogW)
 							}
 						}()
 						if reason := mcpTaskReleaseRefusal(heldOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
@@ -754,7 +768,8 @@ func RunHTTPProxy(
 								settleBridgeCapacityOutcome(releaseCtx, safeLogW, tracker, deferredReq.ID, releaseOpts, releaseOutcome)
 								return
 							}
-							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
+							pending, tracked := tracker.takeOwnedOutcome(deferredReq.ID, registration)
+							if tracked {
 								releaseOutcome = pending
 							}
 							releaseOutcome.settle(safeLogW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
@@ -765,9 +780,14 @@ func RunHTTPProxy(
 								finishDeniedRelease()
 							}
 							logUpstreamSendError(safeLogW, sendErr)
+							waitForWarning := func() {}
+							if tracked {
+								waitForWarning = pending.startMissingToolReply(safeLogW)
+							}
 							if !deferredReq.IsNotification {
 								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, upstreamRequestError(sendErr)))
 							}
+							waitForWarning()
 							return
 						}
 						if transport.IsStreamingResponse(respReader) {
@@ -797,7 +817,7 @@ func RunHTTPProxy(
 								localReply,
 								safeLogW,
 								tracker,
-								deferredReq.ID,
+								MCPFrame{ID: deferredReq.ID, Method: deferredReq.Method},
 								"pipelock: upstream response timeout on deferred request; failed request closed",
 								releaseOpts,
 							)
@@ -808,6 +828,7 @@ func RunHTTPProxy(
 							if deferredReq.IsNotification {
 								settleBridgeNotificationScanError(releaseCtx, safeLogW, releaseOpts, releaseOutcome, scanErr)
 							} else if outcome, pending := tracker.takeOwnedOutcome(deferredReq.ID, registration); pending {
+								waitForWarning := outcome.startMissingToolReply(safeLogW)
 								errResp := upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP response failed"))
 								_ = localReply.WriteMessage(errResp)
 								status, reason, size := "error", "scan_error", int64(len(errResp))
@@ -819,6 +840,7 @@ func RunHTTPProxy(
 									status, reason, size = "incomplete", streamReason, -1
 								}
 								outcome.settle(safeLogW, releaseOpts, status, size, reason)
+								waitForWarning()
 							}
 						} else {
 							if deferredReq.IsNotification {
@@ -826,6 +848,9 @@ func RunHTTPProxy(
 							}
 							if !foundInjection {
 								awaitingReply = !v3Hold && registration != nil && acknowledged
+								if awaitingReply && tracker.markToolAcknowledged(deferredReq.ID, registration) {
+									logMissingToolReply(safeLogW)
+								}
 								baselineIdentity := deferredReq.BaselineIdentity
 								if baselineIdentity == "" {
 									baselineIdentity = mcpFrameBaselineIdentity(ParseMCPFrame(deferredReq.ForwardMessage))
@@ -1111,6 +1136,12 @@ func RunHTTPProxy(
 				}
 				continue
 			}
+			// A failed POST can have reached the service even when this
+			// request reused a pending ID and has no registration of its own.
+			waitForWarning := func() {}
+			if attempted && !fwdOpts.auditsReplyFailure() {
+				waitForWarning = decision.Outcome.startMissingToolReply(safeLogW)
+			}
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
 			rpcID := frame.ID
@@ -1126,29 +1157,41 @@ func RunHTTPProxy(
 			} else {
 				writeErr = wireClientOut.WriteMessage(errResp)
 			}
-			if writeErr != nil {
-				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
-			}
+			// Keep the ID owned until its error is written, so an approved
+			// held call can't reuse it first.
 			outcome := decision.Outcome
 			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
 				outcome = pending
 			}
 			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
+			waitForWarning()
+			if writeErr != nil {
+				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
+			}
 			continue
 		}
 
 		// Scan and forward response. Apply the optional per-read response
 		// timeout (no-op when disabled) so a hung HTTP upstream fails closed.
+		untrackedCall := registration == nil && awaitReply && frame.Method == methodToolsCall
 		acknowledged := transport.IsHTTPAcknowledgement(respReader)
 		if acknowledged && effect != nil && awaitReply {
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
+		} else if acknowledged && (untrackedCall || tracker.markToolAcknowledged(frame.ID, registration)) {
+			// A reused outstanding ID has no registration of its own, so the
+			// shutdown drain can't report this call.
+			logMissingToolReply(safeLogW)
 		}
 		if transport.IsStreamingResponse(respReader) {
 			fwdOpts = fwdOpts.withNativePOSTStream(tracker, frame.ID, registration)
 			fwdOpts.WarnContext = ctx
 		}
 		fwdOpts = fwdOpts.withV3POST(effect, registration)
-		foundInjection, scanErr := ForwardScanned(fwdOpts.withResponseTimeout(respReader), wireClientOut, safeLogW, tracker, fwdOpts)
+		scanOpts := fwdOpts
+		if awaitReply && registration == nil {
+			scanOpts.untrackedPOST = &MCPFrame{ID: frame.ID, Method: frame.Method}
+		}
+		foundInjection, scanErr := ForwardScanned(fwdOpts.withResponseTimeout(respReader), wireClientOut, safeLogW, tracker, scanOpts)
 		if awaitReply && !acknowledged {
 			fwdOpts.finishV3Send(ctx, safeLogW, effect, true)
 		}
@@ -1165,7 +1208,7 @@ func RunHTTPProxy(
 				fwdOpts.localV3ReplyWriter(wireClientOut, safeLogW, effect),
 				safeLogW,
 				tracker,
-				frame.ID,
+				frame,
 				"pipelock: upstream response timeout; failed request closed, session continues",
 				fwdOpts,
 			)
@@ -1181,9 +1224,9 @@ func RunHTTPProxy(
 			if isRPCNotification(frame.ID) {
 				settleBridgeNotificationScanError(ctx, safeLogW, fwdOpts, decision.Outcome, scanErr)
 			} else if errors.Is(scanErr, transport.ErrIncompleteResponse) || ctx.Err() != nil {
-				emitTrackedStreamError(ctx, safeLogW, tracker, frame.ID, fwdOpts, scanErr)
+				emitTrackedStreamError(ctx, safeLogW, tracker, frame, fwdOpts, scanErr)
 			} else {
-				emitTrackedIncompleteOutcome(safeLogW, tracker, frame.ID, "scan_error", fwdOpts)
+				emitTrackedIncompleteOutcome(safeLogW, tracker, frame, fwdOpts)
 			}
 			lastScanErr = scanErr
 		} else if !foundInjection {
@@ -1197,6 +1240,11 @@ func RunHTTPProxy(
 		} else if !acknowledged {
 			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
 				pending.settle(safeLogW, fwdOpts, "incomplete", -1, "upstream_no_response")
+				pending.warnMissingToolReply(safeLogW)
+			} else if untrackedCall && tracker.hasPendingID(frame.ID) {
+				// The stream ended without even a matching ID. Leave the
+				// earlier request's registration and receipt alone.
+				logMissingToolReply(safeLogW)
 			}
 		}
 

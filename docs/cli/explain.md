@@ -52,11 +52,11 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest refusal. Each entry has the result, a short reason and the ID. The list doesn't identify which program sent a request. It covers web requests that were logged, and some MCP tool calls have no request ID and aren't listed. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests and MCP events with a request ID. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests
-pipelock explain event --blocked                              # only the ones Pipelock stopped
+pipelock explain event --blocked                              # recorded blocks, including replies
 pipelock explain event req-abc-123                            # explain one
 pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
 ```
@@ -87,7 +87,7 @@ log and explains the operator-facing reason. It matches `request_id` first,
 then `event_id` and `id`, and it uses the configured DLP rules when redacting
 untrusted log content before printing it.
 
-The report opens with a one-sentence answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
+The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 
 The report only describes the recorded outcome. A response finding logged with `warn` is reported as warned, and a rewritten response is reported as modified. An operator-approved response is reported as allowed with a note that the scan found a match.
 
@@ -107,6 +107,22 @@ pipelock explain event req-abc-123 \
 When `--log` is omitted, the command uses `logging.file` from the config when
 that config writes JSONL audit events to a file. The command is read-only: it
 does not contact the proxy and does not mutate the log. The text and JSON reports count all malformed lines skipped throughout the log. An unreadable line could belong to the requested event.
+
+### Should I repeat an MCP tool call?
+
+If a tool saves a note and Pipelock withholds the reply, the note can still be there. Check the file before asking the tool to add the same entry again.
+
+| What the report says | What to do |
+| --- | --- |
+| Pipelock refused the request before forwarding it | Review the input or tool rule that stopped this attempt. |
+| Pipelock withheld the reply | Check the destination for the change. The tool may have acted. |
+| The reply timed out or the record leaves the outcome unknown | Check the destination's history. If you can't tell what happened, ask its operator before repeating the action. |
+
+The recent list and the individual report use the direction recorded in the audit log. An older entry may lack that detail. When an old MCP inspection hint recommends an unconditional retry, `explain event` displays current guidance and leaves the log intact.
+
+If the connection closes during a tool call or the reply can't reach the client, there may be no blocked event to look up. With a stdio client, check the proxy's standard error for `MCP tool outcome unknown`. That warning is best effort and doesn't apply to the HTTP listener.
+
+If standard error stalls while the stdio-to-HTTP bridge writes this warning, the bridge can skip later diagnostic messages until the write finishes. Check the destination even if you see no warning.
 
 ### Why the MCP HTTP listener refused a request
 
