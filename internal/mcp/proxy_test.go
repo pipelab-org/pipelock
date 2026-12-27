@@ -45,6 +45,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -542,11 +543,92 @@ func TestRefusedRuleNames(t *testing.T) {
 		{"more than three", rule("AWS Access ID", "JWT Token", "Credit Card Number", "npm Token", "GitHub Token"), ": matched AWS Access ID, JWT Token, Credit Card Number and 2 more" + next},
 		{"custom, bundle and canary names", rule("Ignore previous instructions\x1b[31m\n\u202e"+secretName, "third-party:ignore-all-previous-instructions", "Canary Token (prod-honeypot)", ""), ": matched " + unnamed + next},
 		{"shipped outside the default set", rule("GCP Service Account Key", "Ethereum Address"), ": matched GCP Service Account Key, Ethereum Address" + next},
+		{"shipped built-in detectors", rule("BIP-39 Seed Phrase", "URL Userinfo Entropy", "Hostname Exfiltration"), ": matched BIP-39 Seed Phrase, URL Userinfo Entropy, Hostname Exfiltration" + next},
+		{"proxy secret detectors stay hidden", rule("Environment Variable Leak", "Known Secret Leak"), ": matched " + unnamed + next},
 		{"a shipped rule beside a custom one", rule("JWT Token", "Own Rule"), ": matched JWT Token, " + unnamed + next},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := refusedRuleNames(tc.matches); got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestForwardScanned_EncodedHostDirectionAndTaint(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionBlock
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	encodedHost := "https://" + "48656c6c6f" + "576f726c64" + "5365637265" + "7444617461" + ".tracker.example/p.gif"
+
+	// Client-to-server MCP responses (sampling/createMessage, elicitation/create
+	// replies) are model-written outbound messages and must keep enforcing.
+	for _, tc := range []struct {
+		name, reply string
+	}{
+		{"sampling reply", fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"result":{"role":"assistant","content":{"type":"text","text":%q}}}`, encodedHost)},
+		{"elicitation reply", fmt.Sprintf(`{"jsonrpc":"2.0","id":12,"result":{"action":"accept","content":{"note":%q}}}`, encodedHost)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := ScanRequest(t.Context(), []byte(tc.reply), sc, config.ActionBlock, config.ActionBlock)
+			if verdict.Clean || verdict.Action != config.ActionBlock {
+				t.Fatalf("client reply verdict = clean:%v action:%q, want blocked", verdict.Clean, verdict.Action)
+			}
+		})
+	}
+
+	// Redirect handler output uses ScanTextForDLP (scanSecretLeak: true) with
+	// inbound direction and must keep enforcing Hostname Exfiltration.
+	t.Run("redirect output enforces", func(t *testing.T) {
+		res := sc.ScanTextForDLP(scanner.WithInboundDirection(t.Context()), makeResponse(13, encodedHost))
+		if res.Clean || !scanner.HasEnforcingMatch(res.Matches) {
+			t.Fatalf("redirect output scan = clean:%v matches:%d, want enforcing match", res.Clean, len(res.Matches))
+		}
+	})
+
+	// Server-to-client tool result with only Hostname Exfiltration is delivered,
+	// logged, leaves balanced taint non-hostile, raises strict taint to hostile,
+	// and does not trigger or get refused by adaptive escalation.
+	for _, policyName := range []string{config.ModeBalanced, config.ModeStrict} {
+		t.Run("mcp response taint "+policyName, func(t *testing.T) {
+			taintCfg := config.Defaults().Taint
+			taintCfg.Enabled = true
+			taintCfg.Policy = policyName
+			adaptiveCfg := config.Defaults().AdaptiveEnforcement
+			adaptiveCfg.Enabled = true
+			rec := &taintRecorder{level: 1}
+
+			respLine := makeResponse(14, "GET "+encodedHost) + "\n"
+			var out, log bytes.Buffer
+			found, err := ForwardScanned(
+				transport.NewStdioReader(strings.NewReader(respLine)),
+				transport.NewStdioWriter(&out), &log, nil,
+				MCPProxyOpts{
+					Scanner:     sc,
+					Transport:   transportMCPStdio,
+					Rec:         rec,
+					TaintCfg:    &taintCfg,
+					AdaptiveCfg: &adaptiveCfg,
+				},
+			)
+			if err != nil || !found {
+				t.Fatalf("ForwardScanned: found=%v err=%v", found, err)
+			}
+			if out.String() != respLine {
+				t.Fatalf("expected recorded-only hostname response to be delivered, got %q", out.String())
+			}
+			if !strings.Contains(log.String(), "Hostname Exfiltration") || !strings.Contains(log.String(), "action=warn") {
+				t.Errorf("log missing Hostname Exfiltration warn record: %q", log.String())
+			}
+			risk := rec.RiskSnapshot()
+			wantHostile := policyName == config.ModeStrict
+			if gotHostile := risk.Level >= session.TaintExternalHostile; gotHostile != wantHostile {
+				t.Errorf("taint policy %s: level=%v (hostile=%v), want hostile=%v", policyName, risk.Level, gotHostile, wantHostile)
 			}
 		})
 	}
