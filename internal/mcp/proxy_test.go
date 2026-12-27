@@ -4845,6 +4845,75 @@ func TestEmitPendingTimeoutResponses_FailedWriteSettlesWhenWarningStalled(t *tes
 	}
 }
 
+// When a diagnostic finishes before the flush deadline, wait() must still
+// report true even if the caller arrives after the deadline has elapsed.
+func TestStartLogWrite_CompletedBeforeDeadlineWins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for range 32 {
+			wait := startLogWrite(func() {})
+			<-time.After(2 * logFlushGrace)
+			synctest.Wait()
+			if !wait() {
+				t.Fatal("completed log write reported timed out after deadline elapsed")
+			}
+		}
+	})
+}
+
+type shortErrWriter struct{}
+
+func (shortErrWriter) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
+
+// A stalled destination warning emitted during a downstream write failure must
+// not block RunProxy teardown or settlement of other pending requests.
+func TestRunProxy_DownstreamWriteFailureCompletesTeardownWhileWarningStalled(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("shell subprocess test requires unix")
+	}
+	var opts MCPProxyOpts
+	h := openReceiptHarness(t, &opts, true)
+	opts.Scanner = testScannerWithAction(t, config.ActionWarn)
+	opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionWarn}
+	opts.Transport = transportMCPStdio
+
+	// Server reads both requests, answers only request 1, and stays open waiting
+	// for EOF so teardown must actively kill it and drain request 2.
+	cmdArgs := []string{
+		"sh", "-c",
+		`read -r _; read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[]}}'; exec cat >/dev/null`,
+	}
+	in := strings.NewReader(
+		makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]any{}}) + "\n" +
+			makeRequest(2, methodToolsCall, map[string]any{"name": "other", "arguments": map[string]any{}}) + "\n",
+	)
+	logSink := &warningOnlyStallWriter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(logSink.release)
+
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(10*time.Second))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunProxy(ctx, in, shortErrWriter{}, logSink, cmdArgs, opts)
+	}()
+	select {
+	case <-logSink.entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("expected destination warning to enter stalled sink")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected downstream write error from RunProxy")
+		}
+	case <-time.After(testwait.Deadline(8 * time.Second)):
+		t.Fatal("RunProxy teardown blocked behind stalled warning")
+	}
+	assertBridgeIntentsPaired(t, h.dir)
+}
+
 func TestEmitRequestScopedTimeout_StalledLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := json.RawMessage("7")

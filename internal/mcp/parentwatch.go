@@ -390,7 +390,12 @@ func startLogWrite(write func()) func() bool {
 		case <-done:
 			return true
 		case <-deadline:
-			return false
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
 		}
 	}
 }

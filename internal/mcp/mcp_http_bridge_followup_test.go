@@ -576,7 +576,8 @@ func TestHTTPBridgeFailedCallRepliesWhileGuidanceStalled(t *testing.T) {
 			}
 			up := bridgeHeaderUpstream(t, fail, fail)
 			client := &notifyingWriter{wrote: make(chan struct{})}
-			logs := &stalledGuidanceLog{replied: client.wrote}
+			settled := make(chan struct{})
+			logs := &stalledGuidanceLog{replied: settled}
 			call := makeRequest(2, methodToolsCall, map[string]any{"name": tc.tool, "arguments": map[string]any{}})
 			in := &bridgeStepReader{lines: []string{call, ""}, beforeLast: func() {
 				for _, held := range manager.Snapshot() {
@@ -585,6 +586,33 @@ func TestHTTPBridgeFailedCallRepliesWhileGuidanceStalled(t *testing.T) {
 					}
 				}
 			}}
+			go func() {
+				defer close(settled)
+				select {
+				case <-client.wrote:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					return
+				}
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				deadline := time.After(testwait.Deadline(5 * time.Second))
+				for {
+					files, err := filepath.Glob(filepath.Join(h.dir, "*"))
+					if err == nil {
+						for _, file := range files {
+							data, readErr := os.ReadFile(filepath.Clean(file))
+							if readErr == nil && bytes.Contains(data, []byte(receipt.DecisionPhaseOutcome)) {
+								return
+							}
+						}
+					}
+					select {
+					case <-ticker.C:
+					case <-deadline:
+						return
+					}
+				}
+			}()
 			if err := RunHTTPProxy(t.Context(), in, client, logs, up.URL, nil, opts); err != nil {
 				t.Fatal(err)
 			}
@@ -593,7 +621,7 @@ func TestHTTPBridgeFailedCallRepliesWhileGuidanceStalled(t *testing.T) {
 				t.Errorf("want one warning, got %d", got)
 			}
 			if logs.waited >= logFlushGrace*3/4 {
-				t.Errorf("stalled warning delayed the client error by %s", logs.waited)
+				t.Errorf("stalled warning delayed client error or receipt settlement by %s", logs.waited)
 			}
 			assertBridgeIntentsPaired(t, h.dir)
 		})

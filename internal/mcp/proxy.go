@@ -3023,7 +3023,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		} else if downstreamWriteFailed {
 			reason = "downstream frame write failure"
 		}
-		_, _ = fmt.Fprintf(safeLogW, "pipelock: terminating MCP subprocess after %s\n", reason)
+		logAsync(safeLogW, "pipelock: terminating MCP subprocess after %s\n", reason)
 		if c, ok := clientIn.(io.Closer); ok {
 			_ = c.Close()
 		}
@@ -3098,7 +3098,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		defer drainCancel()
 		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
 			timeoutDrainFailed = true
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
 		}
 	case sessionExit.inProgress() || replyAdmissionFailed || downstreamWriteFailed:
 		reason = "session_exit"
@@ -3112,7 +3112,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		defer drainCancel()
 		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
 			interruptNativeOutput(clientOut)
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
 		}
 	default:
 		// The server exited on its own. Its exit does not end the input

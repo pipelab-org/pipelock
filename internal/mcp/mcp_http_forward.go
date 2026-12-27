@@ -831,7 +831,6 @@ func RunHTTPProxy(
 								waitForWarning := outcome.startMissingToolReply(safeLogW)
 								errResp := upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP response failed"))
 								_ = localReply.WriteMessage(errResp)
-								waitForWarning()
 								status, reason, size := "error", "scan_error", int64(len(errResp))
 								streamReason := httpstream.Reason(releaseCtx, scanErr)
 								switch {
@@ -841,6 +840,7 @@ func RunHTTPProxy(
 									status, reason, size = "incomplete", streamReason, -1
 								}
 								outcome.settle(safeLogW, releaseOpts, status, size, reason)
+								waitForWarning()
 							}
 						} else {
 							if deferredReq.IsNotification {
@@ -1163,11 +1163,11 @@ func RunHTTPProxy(
 			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
 				outcome = pending
 			}
+			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
 			waitForWarning()
 			if writeErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
 			}
-			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
 			continue
 		}
 
