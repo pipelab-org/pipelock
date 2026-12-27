@@ -387,7 +387,8 @@ conductor:
   # Optional: omit to keep the existing plaintext-compatible durable queue.
   # Set only after provisioning the keyring outside the queue directory.
   durable_audit_queue_keyring: /etc/pipelock/secrets/audit-queue-keyring.json
-  # audit_signing_key_id and recorder_key_id default to instance_id when omitted; override only if the audit sink expects a different key id
+  # audit_signing_key_id and recorder_key_id default to instance_id when omitted.
+  # Give each new audit signing key its own ID (see "Rotate certs and keys").
   # audit_signing_key_id: edge-01-audit
   # recorder_key_id: edge-01-recorder
   enrollment_token_path: /etc/pipelock/conductor/enrollment-token  # single-use; auto-enroll on startup
@@ -883,6 +884,9 @@ pipelock conductor follower remove \
   --ca-file /etc/pipelock/conductor-ca.pem
 ```
 
+   Removal ends trust in the follower's current audit key. If the follower has
+   already recorded traffic, [send its pending batches first](#17-rotate-certs-and-keys).
+
 2. Mint a new enrollment token (`enrollment-token mint`).
 3. Re-enroll the follower using the new token. With no marker or a new
    `audit_signing_key_id`, configured auto-enrollment attempts the new token
@@ -1116,20 +1120,37 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
   approver key, update the roster and the Conductor `--trusted-control-key`
   flags, revoke the old one. The threshold means losing one approver key does not
   compromise the authority.
-- **Recorder and audit signing keys.** Preserve the closing records, queued
-  batches and old public keys. Use a new signer ID for the replacement key.
-  A queued batch retains its original signer. After an enrollment switches
-  to the new signer, Conductor refuses batches signed under the old ID.
-  Check outstanding deliveries before a planned rotation. Keep unresolved
-  records for offline comparison.
-  Coordinate the [enrollment change](#11-mint-enrollment-tokens) or static
-  trust update with each receiver. A matching local enrollment marker
-  checks the org, fleet, instance and audit key ID. It omits the public key.
-  Replacing the private key under the old ID can skip enrollment on restart.
-  A second enrollment for an active identity can return 409. Verify a new
-  signed batch under the expected ID after the change. Keep the old public
-  keys for [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
-  A local key transition does not authorize the new signer at the receiver.
+- **Recorder and audit signing keys.** This is the key at
+  `flight_recorder.signing_key_path`: it signs both the local receipt chain and
+  the follower's Conductor audit batches. A local key transition does not
+  authorize the new signer at the receiver, and Conductor refuses batches signed
+  with a retired key with HTTP 401 (moving them to `dead/`). Send pending
+  uploads signed under the old key before switching:
+
+  1. Pick a new `audit_signing_key_id`. It defaults to `instance_id`, so a new
+     key otherwise reuses the old ID; `conductor fleet report` cannot cover both
+     keys in one report if they share an ID.
+  2. Save the old public key, its ID, and the dates it was in use for
+     [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
+  3. Stop new agent traffic and shut the follower down normally while Conductor
+     is reachable. Confirm that `pending/` and `inflight/` are empty and that
+     the log has no `final conductor audit delivery incomplete` entry.
+  4. Coordinate the key change with each receiver. For an enrolled follower,
+     [remove the enrollment and enroll again](#troubleshooting-re-enrolling-after-an-aborted-attempt)
+     with the new key and ID: Conductor keeps one audit key per enrolled
+     follower, and `--trusted-audit-key` does not add a second one. A matching
+     local enrollment marker checks the org, fleet, instance and audit key ID
+     (not the public key), so replacing the private key under the old ID can
+     skip enrollment on restart, and a second enrollment for an active identity
+     can return 409. For a follower that never enrolled and is trusted only
+     through `--trusted-audit-key`, list both keys during the change and remove
+     the old one afterwards.
+  5. Start the follower, send a test request, and confirm a fresh signed batch
+     arrives under the new ID.
+
+  Preserve closing records, original recorder files, and any batch left in
+  `dead/` for offline comparison. A normal shutdown cannot deliver a batch that
+  is already older than the freshness window.
 - **Operator tokens.** Tokens are file-mounted. Rotate by writing a new token to
   the Secret and restarting the consuming server; there is no in-flight token
   refresh.

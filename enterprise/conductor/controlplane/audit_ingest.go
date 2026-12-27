@@ -72,6 +72,9 @@ type ingestAuditBatchRequest struct {
 	Payload  []byte                       `json:"payload"`
 }
 
+// Wire contract: followers strictly decode this reply in auditbatcher.ConfirmConductorIngest
+// (rejecting unknown fields and responses larger than maxAuditAckBytes). Treat the JSON
+// fields below as fixed for compatibility with already-shipped followers.
 type ingestAuditBatchResponse struct {
 	Status       string    `json:"status"`
 	BatchID      string    `json:"batch_id"`
