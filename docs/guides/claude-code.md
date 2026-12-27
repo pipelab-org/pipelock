@@ -234,8 +234,8 @@ that directory and `~/.claude` for Pipelock hooks from earlier installs.
 It removes every Pipelock hook in `~/.claude`, including one that sessions
 started without the variable still use.
 
-If one profile's `settings.json` links to the other, setup and removal
-update the shared file and keep the link. If both link to the same third
+If one profile's `settings.json` links directly to the other, setup and removal
+update the shared file and keep the link. If both link to the same existing third
 file, edit that file directly.
 
 When the hook inherits an absolute `CLAUDE_CONFIG_DIR`, the built-in
