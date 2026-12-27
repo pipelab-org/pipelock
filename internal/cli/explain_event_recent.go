@@ -211,7 +211,8 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 // Keep timing evidence on its own row. Several requests can share a tunnel ID.
 func explainEventHTTPNote(event string, raw map[string]any) string {
 	intercept := event == string(audit.EventInterceptHTTP)
-	if !intercept && event != string(audit.EventForwardHTTP) {
+	// Fetch records the destination's status on its allowed event.
+	if !intercept && event != string(audit.EventForwardHTTP) && event != string(audit.EventAllowed) {
 		return ""
 	}
 	var notes []string

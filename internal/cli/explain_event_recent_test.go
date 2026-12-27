@@ -1339,3 +1339,45 @@ func TestExplainEventInterceptedRefusalAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestExplainEventFetchStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		note   string
+	}{
+		{http.StatusOK, ""},
+		{http.StatusTooManyRequests, "HTTP 429"},
+		{http.StatusInternalServerError, "HTTP 500"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			var buf bytes.Buffer
+			logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger.LogAllowed(request, tc.status, 0, 0)
+			path := writeAuditLines(t, buf.String())
+			recent := recentJSON(t, "--log", path).Events[0]
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			if recent.Outcome != explainEventOutcomeAllowed || report.Outcome != explainEventOutcomeAllowed {
+				t.Errorf("outcomes = %q and %q, want allowed", recent.Outcome, report.Outcome)
+			}
+			for _, summary := range []string{recent.Summary, report.Summary} {
+				if strings.Contains(summary, "source unknown") || strings.Contains(summary, "HTTP ") != (tc.note != "") || !strings.HasPrefix(summary, tc.note) {
+					t.Errorf("summary = %q, want note %q", summary, tc.note)
+				}
+			}
+		})
+	}
+}
