@@ -186,8 +186,21 @@ func TestDirectionalReadersRejectTornTail(t *testing.T) {
 	}
 }
 
+type abandonedSpanObserver struct {
+	sessions []string
+}
+
+func (*abandonedSpanObserver) ObserveRecorderEntry(Entry) {}
+
+func (o *abandonedSpanObserver) ObserveAbandonedSpan(session string) {
+	o.sessions = append(o.sessions, session)
+	panic("observer failure must not change recorder results")
+}
+
 func TestRecorderTornTailRecoveryPreservesBytes(t *testing.T) {
 	rec := newTestRecorderForAcquire(t)
+	o := &abandonedSpanObserver{}
+	rec.SetObserver(o)
 	session, err := AcquireRunSession(rec, "proxy")
 	if err != nil {
 		t.Fatal(err)
@@ -256,6 +269,9 @@ func TestRecorderTornTailRecoveryPreservesBytes(t *testing.T) {
 	}
 	if _, err := rec.RecoverTornRunSession("proxy"); err == nil {
 		t.Fatal("healthy recovery accepted")
+	}
+	if len(o.sessions) != 1 || o.sessions[0] != session {
+		t.Fatalf("only the retired session should be abandoned, got %v", o.sessions)
 	}
 }
 

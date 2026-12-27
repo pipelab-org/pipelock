@@ -90,6 +90,7 @@ func newMCPTransportReceiptGroup(t *testing.T) (MCPProxyOpts, *recorder.Recorder
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec.SetReserveForTest(allowTestReservation)
 	t.Cleanup(func() { _ = rec.Close() })
 	shards, err := receipt.OpenInitialReceiptShardSet(receipt.EmitterConfig{
 		Recorder: rec, PrivKey: key, ConfigHash: mcpTestPolicyHash,

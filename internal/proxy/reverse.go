@@ -454,6 +454,7 @@ func (rp *ReverseProxyHandler) emitRequiredReceiptWithEmitter(opts receipt.EmitO
 		}
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	var err error
 	if group := rp.receiptGroup(); group != nil {
 		err = group.shards.EmitDurable(opts)
@@ -507,6 +508,7 @@ func (rp *ReverseProxyHandler) emitOutcomeReceiptWithPattern(cfg *config.Config,
 	}
 	opts = opts.NativeTerminal()
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Verdict = config.ActionAllow
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = pattern

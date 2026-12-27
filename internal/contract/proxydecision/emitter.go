@@ -91,6 +91,7 @@ func SanitizeFromRedactor(rf recorder.RedactFunc) SanitizeFunc {
 // The proxy derives it from its receipt.EmitOpts; this package is transport
 // agnostic and never sees agent-controlled structs directly.
 type Decision struct {
+	Storage recorder.StorageRequest `json:"-"`
 	// ActionType labels the action class: "http_request", "mcp_tool_call",
 	// or "websocket_frame".
 	ActionType string
@@ -460,18 +461,21 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	if err != nil {
 		return fmt.Errorf("hash proxy_decision receipt: %w", err)
 	}
-	ticket, recordErr := e.contentStamper().AppendPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
+	prescan.Storage = d.Storage
+	advanced := false
+	ticket, recordErr := e.contentStamper().AppendPrescannedPreAdvance(context.Background(), e.recorder, e.session, rcpt, durable, prescan, func() {
+		advanced = true
+	})
 	if errors.Is(recordErr, contractreceipt.ErrNoDurableRecorder) {
 		return errors.New("proxy_decision recorder does not support durable writes")
 	}
 	if err := recordErr; err != nil {
-		// The recorder rejects an oversized serialized line, and the content
-		// boundary rejects refused content, before opening or writing a file.
-		// Neither consumed a chain position, and both are deterministic for
-		// their input, so a later clean decision may still be recorded.
-		// Durability and other write failures remain sticky because their
-		// on-disk outcome can be uncertain.
-		if !errors.Is(err, recorder.ErrSerializedEntryTooLarge) && !errors.Is(err, receiptcontent.ErrRejected) {
+		// Only a pre-write refusal before the recorder advanced may be
+		// forgotten without latching unhealthy. An already-owed outcome or any
+		// post-write/maintenance failure (advanced == true) latches.
+		refused := errors.Is(err, recorder.ErrSerializedEntryTooLarge) || errors.Is(err, receiptcontent.ErrRejected) ||
+			(!advanced && !d.Storage.Outcome() && errors.Is(err, recorder.ErrReservation))
+		if !refused {
 			e.latchLocked(err)
 		}
 		return fmt.Errorf("record proxy_decision receipt: %w", err)

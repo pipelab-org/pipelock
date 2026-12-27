@@ -1439,3 +1439,154 @@ func TestMaintenanceFailureStaysWithItsDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestReservationRefusalPreservesAdmittedDecision(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var full atomic.Bool
+	rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if full.Load() {
+			return errors.ErrUnsupported
+		}
+		return nil
+	})
+	first := validDecision()
+	first.Storage.RequireStorage(nil, "first", true)
+	if err := em.EmitDurable(first); err != nil {
+		t.Fatal(err)
+	}
+	seq, hash := em.ChainState()
+	full.Store(true)
+	second := validDecision()
+	second.Storage.RequireStorage(nil, "second", true)
+	if err := em.EmitDurable(second); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("second admission: %v", err)
+	}
+	if n, h := em.ChainState(); n != seq || h != hash {
+		t.Fatal("refusal changed the chain")
+	}
+	// A best-effort durable or buffered decision refused for space while
+	// another required outcome holds space must leave the emitter healthy
+	// and the chain intact.
+	bestEffort := validDecision()
+	if err := em.EmitDurable(bestEffort); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("best-effort durable decision: %v", err)
+	}
+	if em.HealthError() != nil {
+		t.Fatalf("best-effort durable reservation refusal marked emitter unhealthy: %v", em.HealthError())
+	}
+	if err := em.Emit(bestEffort); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("best-effort buffered decision: %v", err)
+	}
+	if em.HealthError() != nil {
+		t.Fatalf("best-effort buffered reservation refusal marked emitter unhealthy: %v", em.HealthError())
+	}
+	if n, h := em.ChainState(); n != seq || h != hash {
+		t.Fatal("best-effort refusal changed the chain")
+	}
+	result := validDecision()
+	result.Storage.SettleStorage(nil, "first")
+	if err := em.EmitDurable(result); err != nil {
+		t.Fatalf("reserved result: %v", err)
+	}
+	full.Store(false)
+	if err := em.EmitDurable(second); err != nil {
+		t.Fatalf("after recovery: %v", err)
+	}
+	if n, _ := em.ChainState(); n != seq+2 {
+		t.Fatalf("sequence = %d, want %d", n, seq+2)
+	}
+}
+
+// A refused admission is safe to forget, because nothing was sent. A result
+// that finds no space is a lost record and must still stop the writer.
+func TestReservationRefusalOfResultLatches(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var full atomic.Bool
+	rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if full.Load() {
+			return errors.ErrUnsupported
+		}
+		return nil
+	})
+	admitted := validDecision()
+	admitted.Storage.RequireStorage(nil, "admitted", true)
+	if err := em.EmitDurable(admitted); err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	// This result has no space of its own and may not spend the other hold.
+	result := validDecision()
+	result.Storage.SettleStorage(nil, "sent")
+	if err := em.EmitDurable(result); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("result = %v, want a storage refusal", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want the lost result", em.HealthError())
+	}
+}
+
+type failingReservationRecorder struct{}
+
+func (failingReservationRecorder) Record(recorder.Entry) error {
+	return recorder.ErrReservation
+}
+
+// A recorder that cannot report whether bytes were written before an error
+// counts as post-advance, so even a reservation-shaped error latches unhealthy.
+func TestBufferedPostAdvanceReservationErrorLatches(t *testing.T) {
+	em, _, _ := newTestEmitter(t, failingReservationRecorder{}, nil)
+	if err := em.Emit(validDecision()); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("emit = %v, want ErrReservation", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want latched ErrReservation", em.HealthError())
+	}
+}
+
+// A buffered decision can be on disk when the checkpoint behind it finds no
+// space. That is the same error as a pre-write refusal, but the chain position
+// is spent, so the emitter must latch or it would sign the position twice.
+func TestBufferedCheckpointReservationErrorAfterWriteLatches(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var armed, grown atomic.Bool
+	rec.SetReserveForTest(func(f *os.File, _, _ int64) error {
+		if !armed.Load() {
+			return nil
+		}
+		if grown.CompareAndSwap(false, true) {
+			// Another writer on the shared segment pushes the checkpoint
+			// past the space reserved for this decision.
+			_, err := f.WriteString(strings.Repeat("\n", 1<<16))
+			return err
+		}
+		return errors.ErrUnsupported
+	})
+	// A held outcome makes every later append reserve space.
+	admitted := validDecision()
+	admitted.Storage.RequireStorage(nil, "admitted", true)
+	if err := em.EmitDurable(admitted); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	if err := em.Emit(validDecision()); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("emit = %v, want the checkpoint storage refusal", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want latched after the decision was written", em.HealthError())
+	}
+}

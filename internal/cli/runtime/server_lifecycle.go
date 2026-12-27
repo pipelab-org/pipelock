@@ -411,6 +411,15 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				}
 			}
 		}
+		// Wait for any signer rotation to publish and reject later reloads
+		// before choosing the emitter to seal. Keep the I/O outside reloadMu.
+		s.reloadMu.Lock()
+		s.shuttingDown.Store(true)
+		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
+		retiredWSEgress, finishWSEgressClose := s.wsEgressEvidence.BeginClose()
+		retiredHTTPEgress, finishHTTPEgressClose := s.httpEgressEvidence.BeginClose()
+		s.reloadMu.Unlock()
+
 		if s.agentDrainIncomplete.Load() {
 			proxyDrainIncomplete = true
 			startErr = errors.Join(startErr, fmt.Errorf("agent listeners unbound before shutdown: %w", proxy.ErrShutdownIncomplete))
@@ -426,12 +435,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				startErr = errors.Join(startErr, err)
 			}
 		}
-		s.reloadMu.Lock()
-		s.shuttingDown.Store(true)
-		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
-		retiredWSEgress, finishWSEgressClose := s.wsEgressEvidence.BeginClose()
-		retiredHTTPEgress, finishHTTPEgressClose := s.httpEgressEvidence.BeginClose()
-		s.reloadMu.Unlock()
 		if finishEgressClose {
 			egressDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.ReverseProxy.Enabled && !reverseListenerActive)
 			if err := s.egressEvidence.FinishClose(retiredEgress, egressDrainIncomplete); err != nil {
@@ -544,10 +547,10 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	if s.receiptShardSet != nil {
 		for _, shard := range s.receiptShardSet.Emitters() {
 			e := shard
-			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), func() *receipt.Emitter { return e }, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.heartbeatSource(func() *receipt.Emitter { return e }), s.opts.Stderr, setRequiredHeartbeatErr)
 		}
 	} else if receiptEmitterReady(s.liveReceiptEmitter()) {
-		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.liveReceiptEmitter, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.heartbeatSource(s.liveReceiptEmitter), s.opts.Stderr, setRequiredHeartbeatErr)
 	}
 	if s.recorder != nil {
 		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expireForTesting)

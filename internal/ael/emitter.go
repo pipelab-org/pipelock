@@ -84,10 +84,12 @@ type Emitter struct {
 	opened, closed bool
 	lastErr        error
 	fileSync       func(*os.File) error
+	reserveSpace   func(*os.File, int64, int64) error
 	syncBatch      *durabilityBatch
 	syncMu         sync.Mutex
 	capacity       *Capacity
 	written        int64
+	allocated      int64
 	reserved       int64
 	prepared       *PreparedRecord
 }
@@ -108,7 +110,7 @@ func NewEmitter(rec *recorder.Recorder, privKey ed25519.PrivateKey, run string, 
 	if heartbeatSeconds > 0 {
 		heartbeatTolerance = max(1, heartbeatSeconds/10)
 	}
-	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash}
+	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash, reserveSpace: recorder.ReserveFileSpace}
 	if len(capacity) != 0 {
 		e.capacity = capacity[0]
 	}
@@ -282,6 +284,9 @@ func (e *Emitter) Abort() error {
 	if e.file == nil {
 		return nil
 	}
+	if e.allocated > e.written {
+		recorder.ReleaseFileSpace(e.file)
+	}
 	err := e.file.Close()
 	e.file = nil
 	e.closed = true
@@ -326,11 +331,12 @@ func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 
 // PreparedRecord holds the next encoded record until its receipt is persisted.
 type PreparedRecord struct {
-	emitter   *Emitter
-	lease     *Lease
-	kind      string
-	canonical []byte
-	size      int64
+	priorAllocation int64
+	emitter         *Emitter
+	lease           *Lease
+	kind            string
+	canonical       []byte
+	size            int64
 }
 
 func (e *Emitter) prepare(kind string, extra map[string]any, lease *Lease) (*PreparedRecord, error) {
@@ -388,13 +394,18 @@ func (e *Emitter) prepareLocked(kind string, extra map[string]any, lease *Lease)
 		return nil, fmt.Errorf("marshal canonical AEL payload: %w", err)
 	}
 	size := int64(recordLineSize(len(canonical)))
+	if e.allocated > 0 && lease == nil && kind != closeRecordKind && e.reserved > 0 {
+		if err := e.reserveThrough(e.written + e.reserved + size + maxCloseBytes); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.checkRecordSpace(kind, size, lease); err != nil {
 		return nil, err
 	}
 	if lease != nil {
 		lease.remaining -= lease.recordLimit
 	}
-	record := &PreparedRecord{emitter: e, lease: lease, kind: kind, canonical: canonical, size: size}
+	record := &PreparedRecord{priorAllocation: e.allocated, emitter: e, lease: lease, kind: kind, canonical: canonical, size: size}
 	e.prepared = record
 	return record, nil
 }
@@ -416,6 +427,11 @@ func (r *PreparedRecord) cancelLocked() {
 		return
 	}
 	e.prepared = nil
+	// Trim to EOF only when no earlier admission owns the tail. Otherwise
+	// keep the extension accounted for and reuse it until normal close.
+	if e.file != nil && r.priorAllocation <= e.written && e.allocated > e.written && recorder.ReleaseFileSpace(e.file) {
+		e.allocated = r.priorAllocation
+	}
 	if r.lease != nil {
 		if !r.lease.released {
 			r.lease.remaining += r.lease.recordLimit
@@ -486,6 +502,9 @@ func (r *PreparedRecord) appendLocked(durable bool) error {
 		return fmt.Errorf("persist native AEL %s: %w", kind, err)
 	}
 	if kind == closeRecordKind {
+		if e.allocated > e.written {
+			recorder.ReleaseFileSpace(e.file)
+		}
 		if err := e.file.Close(); err != nil {
 			e.lastErr = err
 			return fmt.Errorf("close native AEL stream: %w", err)
@@ -495,5 +514,36 @@ func (r *PreparedRecord) appendLocked(durable bool) error {
 			return fmt.Errorf("sync closed native AEL stream directory: %w", err)
 		}
 	}
+	return nil
+}
+
+// ReserveStorage backs the existing native run budget on its own file.
+// Leased appends transfer at most one reserved slot to written bytes.
+func (r *PreparedRecord) ReserveStorage() error {
+	if r == nil {
+		return nil
+	}
+	e := r.emitter
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.prepared != r || e.file == nil {
+		return ErrInvalidLease
+	}
+	end := e.written + e.reserved + maxCloseBytes
+	if r.lease == nil {
+		end += r.size
+	}
+	return e.reserveThrough(end)
+}
+
+func (e *Emitter) reserveThrough(end int64) error {
+	start := max(e.written, e.allocated)
+	if end <= start {
+		return nil
+	}
+	if err := e.reserveSpace(e.file, start, end-start); err != nil {
+		return fmt.Errorf("%w: native log: %w", recorder.ErrReservation, err)
+	}
+	e.allocated = end
 	return nil
 }

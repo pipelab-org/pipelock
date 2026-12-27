@@ -20,9 +20,9 @@ const (
 	// AuditBatchesPath is the stable follower-to-sink ingest endpoint.
 	AuditBatchesPath = "/api/v1/conductor/audit/batches"
 
-	// DefaultMaxRequestBytes admits the maximum signed audit payload plus the
-	// envelope/signature wrapper while keeping hostile requests bounded.
-	DefaultMaxRequestBytes = int64(conductor.MaxAuditPayloadBytes + 128*1024)
+	// DefaultMaxRequestBytes bounds the entire JSON request, reserving
+	// 128 KiB for the signed envelope and framing around the base64 payload.
+	DefaultMaxRequestBytes = int64(conductor.AuditEncodedPayloadBudget + 128*1024)
 )
 
 var (
