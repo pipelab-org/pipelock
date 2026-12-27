@@ -129,7 +129,9 @@ func TestURLDecisionLabelsBounded(t *testing.T) {
 				}
 			}
 		}
+		return
 	}
+	t.Fatal("missing pipelock_url_check_decisions_total family")
 }
 
 func TestURLDecisionRecordingConcurrent(t *testing.T) {

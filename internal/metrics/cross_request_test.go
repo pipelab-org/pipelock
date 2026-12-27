@@ -37,22 +37,31 @@ func TestRecordCrossRequestJSONPartitionFallbackBoundsItsLabel(t *testing.T) {
 	t.Parallel()
 	m := New()
 
-	for _, reason := range []string{"malformed", "incomplete", "unkeyed"} {
+	reasons := []string{"malformed", "incomplete", "unkeyed"}
+	for _, reason := range reasons {
 		m.RecordCrossRequestJSONPartitionFallback(reason)
 		if got := testutil.ToFloat64(m.CrossRequestJSONPartitionFallback.WithLabelValues(reason)); got != 1 {
 			t.Fatalf("%s counter = %v, want 1", reason, got)
 		}
 	}
-
 	m.RecordCrossRequestJSONPartitionFallback("$(attacker-chosen)")
-	if got := testutil.ToFloat64(m.CrossRequestJSONPartitionFallback.WithLabelValues("other")); got != 1 {
-		t.Fatalf("unrecognized reason folded into = %v, want 1 under other", got)
+	reasons = append(reasons, "other")
+
+	checkCounters := func(stage string) {
+		t.Helper()
+		if got := testutil.CollectAndCount(m.CrossRequestJSONPartitionFallback); got != len(reasons) {
+			t.Fatalf("%s: got %d fallback series, want %d", stage, got, len(reasons))
+		}
+		for _, reason := range reasons {
+			if got := testutil.ToFloat64(m.CrossRequestJSONPartitionFallback.WithLabelValues(reason)); got != 1 {
+				t.Fatalf("%s: %s counter = %v, want 1", stage, reason, got)
+			}
+		}
 	}
+	checkCounters("before empty reason")
 
 	// An empty reason means the body was fully partitioned, which is not a
 	// fallback and must not be counted as one.
 	m.RecordCrossRequestJSONPartitionFallback("")
-	if got := testutil.ToFloat64(m.CrossRequestJSONPartitionFallback.WithLabelValues("")); got != 0 {
-		t.Fatalf("empty reason counter = %v, want 0", got)
-	}
+	checkCounters("after empty reason")
 }
