@@ -3672,7 +3672,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						})
 						activity.finish(config.ActionAllow)
 						p.metrics.RecordAllowed(duration, agentLabel)
-						p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+						p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = written
 						outcomeReason = "unscannable_passthrough"
@@ -4198,7 +4198,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				duration := time.Since(start)
 				activity.finish(config.ActionAllow)
 				p.metrics.RecordAllowed(duration, agentLabel)
-				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+				p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
@@ -4221,7 +4221,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+		p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
 		outcomeReason = "complete"
 		if responseBudgetTruncated {
 			outcomeReason = "budget_truncated"

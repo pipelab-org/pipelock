@@ -93,7 +93,14 @@ Handles plaintext HTTP requests where the client sends the full URL as the reque
 - Response body buffered (up to MaxResponseMB), checked, then forwarded; oversized buffered responses are blocked fail-closed
 - Data budget tracking on response size
 
-**What the agent receives:** Raw HTTP response from the origin server.
+**What the agent receives:** The origin response, subject to the configured checks.
+
+Pipelock handles server-sent events (`text/event-stream`) as a stream. On a
+clean completion, the `forward_http` audit event reports the response body
+bytes the writer accepted, including event framing. The legacy outcome receipt
+reports the same count when required receipts are enabled and the final flush
+succeeds. A failed final flush leaves the receipt count unknown. A byte count
+alone cannot establish that the client processed the events.
 
 **Redirects and browser sessions:** Absolute-URI forwarding returns an allowed
 origin redirect (`3xx`, `Location`, and separate `Set-Cookie` headers) to the

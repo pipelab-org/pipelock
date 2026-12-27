@@ -181,7 +181,10 @@ func (d *forwardResponseDelivery) deliverSSE() {
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
-	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, sc, sseOpts); err != nil {
+	// Count only writes released by the scanner. Keep the original flusher
+	// so delivery errors still reach the stream and outcome handlers.
+	delivery := &responseDeliveryWriter{ResponseWriter: w}
+	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: delivery}, flusher, sc, sseOpts); err != nil {
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
@@ -266,9 +269,9 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		d.activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, 0, duration)
+		p.logger.LogForwardHTTP(actx, resp.StatusCode, delivery.bytes, duration)
 		*outcomeStatus = strconv.Itoa(resp.StatusCode)
-		*outcomeBytes = 0
+		*outcomeBytes = delivery.bytes
 		*outcomeReason = "complete"
 		*sseDelivered = true
 		if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !structuralExemption && !redirectExempt.Load() && !policyObserved.Load() {
@@ -345,7 +348,7 @@ func (d *forwardResponseDelivery) deliverExempt() {
 	if !p.legacyReceiptsRequired(cfg) {
 		emitForwardReceipt(forwardAllowReceipt)
 	}
-	p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+	p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
 	*outcomeStatus = strconv.Itoa(resp.StatusCode)
 	*outcomeBytes = written
 	*outcomeReason = streamCloseReason(copyErr, written, configMaxBytes, "complete")
@@ -396,7 +399,7 @@ func (d *forwardResponseDelivery) deliverStream() {
 	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	emitForwardAllowReceipt()
-	p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+	p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
 	*outcomeStatus = strconv.Itoa(resp.StatusCode)
 	*outcomeBytes = written
 	*outcomeReason = "complete"

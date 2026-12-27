@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -94,6 +95,49 @@ func newStreamDelivery(t *testing.T, body io.Reader, budgetRemaining int64) (*fo
 		sseDelivered:            &out.sseDelivered,
 		responseFindingKinds:    &out.findingKinds,
 	}, w, out, budget, allowCalls
+}
+
+func TestForwardSSEAuditCountsWrittenEvents(t *testing.T) {
+	const complete = "data: first\n\ndata: café\n\n"
+	origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Flush the headers first so there is no upstream Content-Length to copy.
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("flush headers: %v", err)
+			return
+		}
+		_, _ = io.WriteString(w, complete)
+	}))
+	defer origin.Close()
+	logger, logs, _ := identityAuditLogger(t)
+	addr, _, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+		cfg.ResponseScanning.SSEStreaming.Enabled = true
+		cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+	})
+	defer cleanup()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := proxyClient(addr).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != complete {
+		t.Fatalf("stream = %q, err = %v, want %q", body, err, complete)
+	}
+	var logged struct {
+		Size int64 `json:"size_bytes"`
+	}
+	line := identityAuditLine(t, logs, string(audit.EventForwardHTTP))
+	if err := json.Unmarshal([]byte(line), &logged); err != nil {
+		t.Fatal(err)
+	}
+	if logged.Size != int64(len(body)) {
+		t.Fatalf("forward audit size = %d, wrote %d bytes", logged.Size, len(body))
+	}
 }
 
 func TestForwardResponseDelivery_DeliverStream(t *testing.T) {
