@@ -8,6 +8,8 @@ In this example, the public MCP URL is `https://mcp.vendor.example/mcp` and the 
 
 Use this option with an issuer that emits RFC 9068 access tokens. Give the caller an RS256-signed access token with a JOSE header type of `at+jwt` or `application/at+jwt`. The token must carry `iss`, `aud`, `sub`, `client_id`, `iat`, `exp`, and `jti`.
 
+If an enrolled caller gets a 401, check the access token profile at the issuer before changing enrollment. A generic `JWT` header type fails verification. An `azp` claim alone doesn't supply the required `client_id`. Keep tokens out of logs and support requests.
+
 Save your issuer's public RSA signing keys as a pinned JSON Web Key Set (JWKS) at `/etc/pipelock/issuer-public.jwks.json`. Keep the key IDs intact. Copy this example to `door.yaml` and replace the issuer, audience, subject, and client ID with your values. The enrollment must match the token's `sub` and `client_id` exactly.
 
 ```yaml
@@ -78,7 +80,7 @@ Run `pipelock check --config door.yaml` as the account that will start the liste
 
 1. **Verifier material.** In JWT mode, the operator pins the issuer's public signing keys in a local file. The listener verifies tokens locally. In introspection mode, the listener needs its own client secret and access to the issuer's introspection endpoint. `pipelock check` runs the listener's own startup check on the file, including its permissions and contents, and prints an advisory if the listener would refuse it. It doesn't contact the issuer, so it can't tell you whether the pinned keys are current or the issuer accepts the secret.
 2. **OAuth discovery and sign-in.** Confirm the app can discover the resource and issuer, the browser can reach sign-in, and the OAuth client can exchange the code at the token endpoint. Match the registered redirect URI exactly. A tunnel to the MCP listener alone doesn't establish issuer access.
-3. **End-to-end evidence.** Use a harmless tool call with a known reply. To record the verified caller and reply decision in signed receipts, first add [v3 receipts](receipt-verification.md#enable-v3-receipts) to `door.yaml`; the examples above don't write any. Compare the actual result with those receipts. A successful config check proves none of these network or delivery steps.
+3. **End-to-end evidence.** To [check a signed reply](#check-a-signed-reply), first add [v3 receipts](receipt-verification.md#enable-v3-receipts) to `door.yaml`. The examples above don't write any.
 
 ## Start the listener
 
@@ -97,3 +99,13 @@ Point your MCP client at the public MCP URL and send its access token in `Author
 | `400 Bad Request` | The token presentation was malformed, for example multiple `Authorization` values or an `access_token` query parameter. |
 
 Missing verifier material at startup prevents the listener from starting. Restart the proxy after editing `door.yaml`, including changes to enrollment. See [OAuth caller verification](../configuration.md#oauth-caller-verification-mcp_door) for claim validation, scopes, and verifier file rotation.
+
+## Check a signed reply
+
+Use a read-only tool with a known result. Record the request ID and check what the client received. HTTP 200 can carry a JSON-RPC error. If Pipelock withholds a reply and sends an error, delivery of that error can still count as `completed`.
+
+Stop the test listener cleanly to close the stream. Run `pipelock verify-receipt --chain <dir> --key <public-key>` with the recorder directory and a signer key you trusted before the test. Once [verification](receipt-verification.md#receipt-v3-readers) returns a pinned `VALID` result, inspect the matching action records in that same stream.
+
+1. Check the request ID, method and target. Match `caller.authn` to `mcp_door_verified` and compare the issuer, resource, subject and client ID with the expected enrollment. The [caller summary](receipt-verification.md#count-caller-assertions) counts records. It can't identify a particular call.
+2. For a forwarded read, find the `upstream_send` action. Match its `action_id` to the `parent_action_id` on the `downstream_delivery` records. Check every linked decision and outcome. A block followed by a completed error delivery means the original reply was withheld.
+3. Confirm the client got the expected result. A signed send or a delivery count alone can't tell you whether the tool succeeded.
