@@ -180,10 +180,14 @@ func sortedEnvKeys(env map[string]string) []string {
 	return keys
 }
 
-// Go's %q can emit escapes such as \x1f that JSON clients cannot parse.
+// Go's %q can emit escapes such as \x1f that JSON clients cannot parse. HTML
+// escaping is off so that & in a URL or shell command stays readable.
 func jsonString(value string) string {
-	data, _ := json.Marshal(value) // A string always marshals.
-	return string(data)
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(value) // A string always encodes.
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func formatArgs(args []string) string {

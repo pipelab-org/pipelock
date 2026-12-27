@@ -889,8 +889,13 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 	if err := os.WriteFile("invalid.yaml", []byte("mode: do-not-print-this\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A directory where the saved config belongs stops the search.
+	badXDG := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badXDG, "pipelock", "pipelock.yaml"), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name, env           string
+		name, env, xdg      string
 		args                []string
 		wantPath, wantError string
 	}{
@@ -902,8 +907,12 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 		{name: "empty explicit", env: policy, args: []string{"--config="}, wantError: "--config"},
 		{name: "directory", env: policy, args: []string{"--config", home}, wantError: "permissions"},
 		{name: "invalid", env: policy, args: []string{"--config", "invalid.yaml"}, wantError: "invalid.yaml"},
+		{name: "unusable saved config", xdg: badXDG, wantError: filepath.Join(badXDG, "pipelock", "pipelock.yaml")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.xdg != "" {
+				t.Setenv("XDG_CONFIG_HOME", tc.xdg)
+			}
 			t.Setenv("PIPELOCK_CONFIG", tc.env)
 			var out bytes.Buffer
 			cmd := DiscoverCmd()
@@ -926,5 +935,24 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 				t.Fatalf("unexpected HTTP wrapper: %v\n%s", err, &out)
 			}
 		})
+	}
+}
+
+func TestDiscoverGenerateRejectsNonUTF8ConfigPath(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy\xff.yaml")
+	if err := os.WriteFile(policy, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Skipf("filesystem rejects non-UTF-8 names: %v", err)
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+	if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "UTF-8") || strings.Contains(out.String(), "After:") {
+		t.Fatalf("expected a UTF-8 path error, got %v\n%s", err, &out)
 	}
 }

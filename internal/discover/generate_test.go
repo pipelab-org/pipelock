@@ -4,6 +4,7 @@
 package discover
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -155,6 +156,35 @@ func TestGenerateWrapperHTTP(t *testing.T) {
 	}
 	if !strings.Contains(suggestion, testHTTPMCPURL) {
 		t.Error("suggestion should contain original URL")
+	}
+}
+
+func TestGenerateWrapperJSONStaysReadable(t *testing.T) {
+	const url = "https://api.vendor.example/mcp?a=1&b=2"
+	const script = "echo <a> && printf '\x1f'"
+	for _, tc := range []struct {
+		name   string
+		server MCPServer
+		want   string
+		last   string
+	}{
+		{"HTTP", MCPServer{Client: "cursor", Transport: TransportHTTP, URL: url}, url, url},
+		{"stdio", MCPServer{Client: "cursor", Transport: TransportStdio, Command: "sh", Args: []string{"-c", script}}, "echo <a> && printf", script},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suggestion := generateWrapper(tc.server, "/opt/pipelock", testWrapperPolicy)
+			before, after, ok := strings.Cut(suggestion, "  After:\n")
+			if !ok || !strings.Contains(before, tc.want) || !strings.Contains(after, tc.want) {
+				t.Fatalf("value is not shown as written: %s", suggestion)
+			}
+			var entry struct{ Args []string }
+			if err := json.Unmarshal([]byte("{"+after+"}"), &entry); err != nil {
+				t.Fatalf("suggestion is not JSON: %v\n%s", err, after)
+			}
+			if len(entry.Args) == 0 || entry.Args[len(entry.Args)-1] != tc.last {
+				t.Fatalf("args = %q, want last %q", entry.Args, tc.last)
+			}
+		})
 	}
 }
 

@@ -133,16 +133,22 @@ func wrapperConfigPath(report *discover.Report, path string, alternateHome bool)
 		// An override is a choice, even when that file has disappeared.
 		path = os.Getenv("PIPELOCK_CONFIG")
 	}
+	if path == "" {
+		found, err := cliutil.DiscoverConfigPathStrict()
+		if err != nil {
+			// The search stats files without reading them, so its error names
+			// the path and problem but never config contents.
+			return "", fmt.Errorf("cannot use the saved Pipelock config for new wrappers: %w. Fix that file or pass --config PATH to choose another", err)
+		}
+		if found == "" {
+			return "", errors.New("no Pipelock config found. Run 'pipelock init' first or use 'pipelock discover --generate --config PATH' with an existing file")
+		}
+		path = found
+	}
 	resolved, err := cliutil.ResolveConfigForInstall(path)
 	if err != nil {
 		// Parser errors can quote private values from the config.
-		if path != "" {
-			return "", fmt.Errorf("cannot use Pipelock config %q for new wrappers. Check the file and its permissions or pass --config PATH to choose another", path)
-		}
-		return "", errors.New("cannot use the saved Pipelock config for new wrappers. Check the file and its permissions or pass --config PATH")
-	}
-	if resolved.Path == "" {
-		return "", errors.New("no Pipelock config found. Run 'pipelock init' first or use 'pipelock discover --generate --config PATH' with an existing file")
+		return "", fmt.Errorf("cannot use Pipelock config %q for new wrappers. Check the file and its permissions or pass --config PATH to choose another", path)
 	}
 	if !utf8.ValidString(resolved.Path) {
 		return "", errors.New("the Pipelock config path cannot be represented in the client settings. Use --config with a UTF-8 path")
