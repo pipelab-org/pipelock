@@ -90,6 +90,9 @@ func emitTrackedStreamError(ctx context.Context, logW io.Writer, tracker *Reques
 	} else {
 		outcome.settle(logW, opts, status, -1, reason)
 	}
+	if pending {
+		outcome.warnMissingToolReply(logW)
+	}
 }
 
 func mcpStreamReceipt(opts MCPProxyOpts, method string) receipt.EmitOpts {

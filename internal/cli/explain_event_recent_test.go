@@ -813,6 +813,51 @@ func TestExplainEventRecent_UnreadableLogIsNotEmpty(t *testing.T) {
 	}
 }
 
+func TestExplainEvent_MCPIncompleteEvidence(t *testing.T) {
+	const (
+		request = `{"event":"blocked","protocol":"mcp","direction":"input","method":"MCP","scanner":"mcp_tool_policy","request_id":"r","event_id":"ev"}`
+		timeout = `{"event":"blocked","method":"MCP","scanner":"mcp_response_inspection","reason":"response_timeout","request_id":"r"`
+		oldHint = `The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection.`
+	)
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{"earlier send", []string{`{"event":"forward_http","request_id":"r"}`, request}},
+		{"unreadable line", []string{"not json", request}},
+		{"no direction", []string{strings.Replace(request, `"direction":"input",`, "", 1)}},
+		{"unconfirmed input", []string{strings.Replace(request, "mcp_tool_policy", "mcp_redirect", 1)}},
+		{"old reply", []string{`{"event":"blocked","method":"MCP","resource":"[redacted]","scanner":"response_scan","request_id":"r"}`}},
+		{"missing hint", []string{timeout + `}`}},
+		{"old hint", []string{timeout + `,"remediation_hint":"` + oldHint + `"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := writeAuditLines(t, tc.lines...)
+			recent := recentJSON(t, "--log", log)
+			out, err := runExplainCmd(t, "event", "r", "--json", "--log", log)
+			var report explainEventReport
+			if err != nil || json.Unmarshal([]byte(out), &report) != nil || len(recent.Events) != 1 {
+				t.Fatalf("lookup failed: %v, %s, %+v", err, out, recent)
+			}
+			if report.NotSent || !strings.Contains(report.Summary, "does not show") || recent.Events[0].Summary != report.Summary {
+				t.Fatalf("unexpected outcome claim: %s, %+v", out, recent)
+			}
+			if report.Scanner == scanner.AuditMCPResponseInspection && (!strings.Contains(report.RemediationHint, "timed out") || strings.Contains(out, "and retry")) {
+				t.Fatalf("unsafe timeout advice: %s", out)
+			}
+		})
+	}
+	log := writeAuditLines(t, request, timeout+`,"remediation_hint":"Check the calendar."}`)
+	out, err := runExplainCmd(t, "event", "ev", "--log", log)
+	if err != nil || strings.Contains(out, "before forwarding") || !strings.Contains(out, "Check the destination") {
+		t.Fatalf("single-line lookup claimed no send: %v, %s", err, out)
+	}
+	out, err = runExplainCmd(t, "event", "r", "--log", log)
+	if err != nil || !strings.Contains(out, "Check the calendar.") {
+		t.Fatalf("lost recorded guidance: %v, %s", err, out)
+	}
+}
+
 // An action id lookup reads one line, so it must not claim nothing was sent,
 // whether or not the request had already been delivered.
 func TestExplainEvent_ActionIDLookupMakesNoSendClaim(t *testing.T) {

@@ -357,14 +357,42 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 	interruptNativeOutput(clientOut)
 }
 
+func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) bool {
+	if o.Method != methodToolsCall {
+		return false
+	}
+	logAsync(logW, "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n")
+	return true
+}
+
+// A dropped connection may leave no audit event. Give one bounded warning
+// per drain, even with the recorder off, without logging call IDs or arguments.
+func warnPendingTools(logW io.Writer, pending []PendingRequestOutcome) {
+	for _, p := range pending {
+		if p.Outcome.warnMissingToolReply(logW) {
+			return
+		}
+	}
+}
+
 func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
 	if tracker == nil {
 		return
 	}
-	for _, pending := range tracker.DrainPendingOutcomes() {
+	requests := tracker.DrainPendingOutcomes()
+	for _, pending := range requests {
 		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
 		emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts)
 	}
+	if !opts.auditsReplyFailure() {
+		warnPendingTools(logW, requests)
+	}
+}
+
+// Only the v3 timeout and upstream error paths call writeMCPDenial with
+// recovery advice. Other recording modes need a local warning instead.
+func (opts MCPProxyOpts) auditsReplyFailure() bool {
+	return opts.receiptEffects.enabled && opts.AuditLogger.RecordsBlocked()
 }
 
 func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) {
@@ -396,9 +424,11 @@ func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts
 	if reason == "upstream_closed" && opts.nativeCapacityStopError() != nil {
 		reason = nativeCapacityReason
 	}
-	for _, pending := range tracker.DrainPendingOutcomes() {
+	requests := tracker.DrainPendingOutcomes()
+	for _, pending := range requests {
 		pending.Outcome.settle(logW, opts, "incomplete", -1, reason)
 	}
+	warnPendingTools(logW, requests)
 }
 
 // isResponse returns true if msg is a JSON-RPC response (has "result" or "error"

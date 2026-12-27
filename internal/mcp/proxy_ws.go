@@ -238,6 +238,7 @@ func RunWSProxy(
 			(errors.Is(lastScanErr, transport.ErrIncompleteResponse) || lastScanErr == nil && !upstreamClosedCleanly && !upstreamBlocked) {
 			emitMCPStreamDiagnostic(wsOpts, safeLogW, mcpStreamReceipt(wsOpts, "WS"), "incomplete", httpstream.Incomplete)
 		}
+		warnPendingTools(safeLogW, pendingOutcomes)
 	}()
 
 	// startUpstream opens the upstream connection once. When it fails before any

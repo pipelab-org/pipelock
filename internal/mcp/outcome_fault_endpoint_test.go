@@ -401,6 +401,20 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 		if p.cell.fault == settlementTimeout && strings.Contains(logs.String(), "timeout") {
 			p.fault.Add(1)
 		}
+		if !p.cell.deferred && !p.cell.notification {
+			// For a held reply the probe already observed the send. A timeout
+			// or shutdown cannot tell the client whether the tool took effect.
+			switch p.cell.fault {
+			case settlementTimeout, settlementShutdown:
+				if strings.Count(logs.String(), "Check the destination") != 1 {
+					t.Error("missing or repeated pending tool guidance")
+				}
+			case settlementSuccess:
+				if strings.Contains(logs.String(), "Check the destination") {
+					t.Error("unexpected pending tool guidance after a complete reply")
+				}
+			}
+		}
 	case <-time.After(testwait.Deadline(settlementBound)):
 		t.Fatal("transport did not finish before the teardown deadline")
 	}

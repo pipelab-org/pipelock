@@ -300,13 +300,18 @@ func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 				defer cancel()
 				opts, writer, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: mode.required}, surface)
 				opts.InputCfg = &InputScanConfig{ResponseTimeoutSeconds: 1}
+				var logs syncBuffer
+				var events *lockedHTTPBuffer
+				if mode.required {
+					opts.AuditLogger, events = newListenerEventLogger(t)
+				}
 				var err error
 				if surface == transportMCPStdio {
 					in, feed := io.Pipe()
 					defer func() { _ = in.Close(); _ = feed.Close() }()
 					go func() { _, _ = io.WriteString(feed, input) }()
 					cmd := []string{"sh", "-c", "read -r first && read -r second && read -r keep_open"}
-					err = RunProxy(ctx, in, client, io.Discard, cmd, opts)
+					err = RunProxy(ctx, in, client, &logs, cmd, opts)
 				} else {
 					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set("Content-Type", "application/json")
@@ -314,10 +319,16 @@ func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 						<-r.Context().Done()
 					}))
 					defer upstream.Close()
-					err = RunHTTPProxy(ctx, strings.NewReader(input), client, io.Discard, upstream.URL, nil, opts)
+					err = RunHTTPProxy(ctx, strings.NewReader(input), client, &logs, upstream.URL, nil, opts)
 				}
 				if !errors.Is(err, transport.ErrResponseTimeout) {
 					t.Fatalf("expected response timeout, got %v", err)
+				}
+				if events != nil && strings.Count(events.String(), "Check the destination") != 2 {
+					t.Errorf("expected recovery guidance on each timeout event: %s", events.String())
+				}
+				if strings.Contains(logs.String(), "Check the destination") != (events == nil) {
+					t.Errorf("expected a local warning only without an audit event: %s", logs.String())
 				}
 				assertLocalMCPErrors(t, client.output.String(), "1", "2")
 				if !client.intent {

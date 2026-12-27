@@ -4632,6 +4632,47 @@ func TestEmitPendingTimeoutResponses_DrainsTracker(t *testing.T) {
 	if got := tracker.DrainPending(); len(got) != 0 {
 		t.Fatalf("tracker still has pending ids after drain: %q", got)
 	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("no pending tool calls, got %q", logBuf.String())
+	}
+}
+
+func TestPendingToolReplyGuidance(t *testing.T) {
+	t.Run("bridge scan ended", func(t *testing.T) {
+		id := json.RawMessage(`1`)
+		tracker := NewStrictRequestTrackerFor(id, methodToolsCall)
+		var logs bytes.Buffer
+		emitTrackedIncompleteOutcome(&logs, tracker, id, "scan_error", MCPProxyOpts{})
+		emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, "upstream_closed")
+		if strings.Count(logs.String(), "Check the destination") != 1 {
+			t.Fatalf("want one warning across both cleanup paths, got %q", &logs)
+		}
+	})
+	for _, reason := range []string{"response_timeout", "upstream_closed"} {
+		t.Run(reason, func(t *testing.T) {
+			tracker := NewRequestTracker()
+			var logs, out bytes.Buffer
+			drain := func() {
+				if reason == "response_timeout" {
+					emitPendingTimeoutResponses(transport.NewStdioWriter(&out), &logs, tracker, MCPProxyOpts{})
+				} else {
+					emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, reason)
+				}
+			}
+			tracker.TrackRequest(json.RawMessage(`1`), "tools/list")
+			drain()
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected warning for tool listing: %s", &logs)
+			}
+			tracker.TrackRequest(json.RawMessage(`"private-id"`), methodToolsCall)
+			tracker.TrackRequest(json.RawMessage(`3`), methodToolsCall)
+			drain()
+			drain()
+			if strings.Count(logs.String(), "Check the destination") != 1 || strings.Contains(logs.String(), "private-id") {
+				t.Fatalf("want one recovery message without call details, got %q", &logs)
+			}
+		})
+	}
 }
 
 func TestEmitRequestScopedTimeout(t *testing.T) {
@@ -4649,7 +4690,7 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := NewRequestTracker()
 			if tt.trackID {
-				tracker.Track(tt.id)
+				tracker.TrackRequest(tt.id, methodToolsCall)
 			}
 			reader := &closeTrackingReader{}
 			var out, logBuf bytes.Buffer
@@ -4680,6 +4721,9 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 			}
 			if !strings.Contains(logBuf.String(), "upstream response timeout") {
 				t.Fatalf("expected timeout log, got: %s", logBuf.String())
+			}
+			if strings.Contains(logBuf.String(), "Check the destination") != tt.trackID {
+				t.Fatalf("expected recovery guidance only for pending tool requests, got %q", logBuf.String())
 			}
 		})
 	}

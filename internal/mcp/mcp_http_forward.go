@@ -47,6 +47,9 @@ func emitRequestScopedTimeout(
 		outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 		if ok {
 			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			if !opts.auditsReplyFailure() {
+				outcome.warnMissingToolReply(logW)
+			}
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)
@@ -68,6 +71,7 @@ func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, id js
 		return
 	}
 	outcome.settle(logW, opts, "incomplete", -1, reason)
+	outcome.warnMissingToolReply(logW)
 }
 
 func settleBridgeCapacityOutcome(ctx context.Context, logW io.Writer, tracker *RequestTracker, id json.RawMessage, opts MCPProxyOpts, outcome TrackedRequestOutcome) {
@@ -1130,10 +1134,14 @@ func RunHTTPProxy(
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
 			}
 			outcome := decision.Outcome
-			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
+			pending, tracked := tracker.takeOwnedOutcome(frame.ID, registration)
+			if tracked {
 				outcome = pending
 			}
 			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
+			if tracked && !fwdOpts.auditsReplyFailure() {
+				pending.warnMissingToolReply(safeLogW)
+			}
 			continue
 		}
 
@@ -1197,6 +1205,7 @@ func RunHTTPProxy(
 		} else if !acknowledged {
 			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
 				pending.settle(safeLogW, fwdOpts, "incomplete", -1, "upstream_no_response")
+				pending.warnMissingToolReply(safeLogW)
 			}
 		}
 
