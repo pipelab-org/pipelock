@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 
@@ -61,9 +62,11 @@ func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFind
 // stoppedByClient reports whether a stream ended only because the client went
 // away. A scan that this interrupts reports an unfinished scan as well, some as
 // text that ends in the reason. One that failed on the content itself, such as
-// on its nesting depth, still counts as unread even if the client has left.
+// on its nesting depth, still counts as unread even if the client has left. So
+// does an upstream that broke off first: a stream cut by the client ends in a
+// canceled or closed read, never in an unexpected end.
 func stoppedByClient(ctx context.Context, err error) bool {
-	if httpstream.Reason(ctx, err) != httpstream.Cancelled {
+	if httpstream.Reason(ctx, err) != httpstream.Cancelled || errors.Is(err, io.ErrUnexpectedEOF) {
 		return false
 	}
 	return !IsSSEStreamScanError(err) || errors.Is(err, context.Canceled) || errors.Is(err, scanner.ErrTextDLPIncomplete) ||
