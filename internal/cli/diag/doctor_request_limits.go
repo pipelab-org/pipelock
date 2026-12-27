@@ -33,15 +33,18 @@ func checkDoctorRequestLimits(cfg *config.Config) doctorReportCheck {
 			if !requests.Limited() && data > 0 && base.MaxReqPerMinute.Limited() {
 				line += " (its rate_limit block sets only the data limit, which removes the default request limit)"
 			}
+			if enforce := cfg.Agents[name].Enforce; enforce != nil && *enforce != doctorGlobalEnforce(cfg) {
+				line += fmt.Sprintf(" (this profile sets enforce=%t)", *enforce)
+			}
 			parts = append(parts, line)
 		}
 	}
-	unit := "HTTPS counts once per connection, because inspection is off"
+	unit := "an HTTPS tunnel counts once per connection, because inspection is off; /fetch and plain HTTP count each request"
 	if cfg.TLSInterception.Enabled {
 		unit = "each inspected HTTPS request counts, so one large web page can use up a low limit"
 	}
 	if !doctorGlobalEnforce(cfg) {
-		unit += "; enforce=false, so a request over the limit is logged and let through"
+		unit += "; the default has enforce=false, so a request over the limit is logged and let through unless the agent's profile sets enforce=true"
 	}
 	next := "set fetch_proxy.monitoring.max_requests_per_minute to a positive integer"
 	if cfg.Mode != config.ModeStrict && !cfg.HasStrictAgentInheritingRequestLimit() {

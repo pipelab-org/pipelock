@@ -15,14 +15,14 @@ func TestDoctorRequestLimits(t *testing.T) {
 	t.Cleanup(func() { config.MergeAgentProfileFunc = saved })
 	config.MergeAgentProfileFunc = func(base *config.Config, _ *config.AgentProfile) (*config.Config, error) { return base, nil }
 
-	off := false
+	off, on := false, true
 	for _, tc := range []struct {
 		name   string
 		mutate func(*config.Config)
 		want   []string
 		absent []string
 	}{
-		{name: "default", want: []string{"default: 60 requests a minute per site", "once per connection"}, absent: []string{"agent", "bytes", "logged and let through"}},
+		{name: "default", want: []string{"default: 60 requests a minute per site", "tunnel counts once per connection", "/fetch and plain HTTP count each request"}, absent: []string{"agent", "bytes", "logged and let through"}},
 		{
 			name: "unlimited and inspected",
 			mutate: func(c *config.Config) {
@@ -42,6 +42,22 @@ func TestDoctorRequestLimits(t *testing.T) {
 			},
 			want:   []string{`agent "a": 5 requests a minute per site; agent "b": no request limit, 512 bytes a minute per site (its rate_limit block sets only the data limit`},
 			absent: []string{`agent "c"`},
+		},
+		{
+			name: "profile enforces over an observing default",
+			mutate: func(c *config.Config) {
+				c.Enforce = &off
+				c.Agents = map[string]config.AgentProfile{"a": {Enforce: &on, RateLimit: &config.AgentRateLimit{MaxRequestsPerMinute: 5}}}
+			},
+			want: []string{`agent "a": 5 requests a minute per site (this profile sets enforce=true)`, "the default has enforce=false"},
+		},
+		{
+			name: "profile observes under an enforcing default",
+			mutate: func(c *config.Config) {
+				c.Agents = map[string]config.AgentProfile{"a": {Enforce: &off, RateLimit: &config.AgentRateLimit{MaxRequestsPerMinute: 5}}}
+			},
+			want:   []string{`agent "a": 5 requests a minute per site (this profile sets enforce=false)`},
+			absent: []string{"logged and let through"},
 		},
 		{name: "observe only", mutate: func(c *config.Config) { c.Enforce = &off }, want: []string{"logged and let through"}},
 	} {
