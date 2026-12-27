@@ -13,6 +13,32 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 )
 
+func TestPiLockError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, piLockFilename)
+	settings := filepath.Join(dir, piSettingsFilename)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"publish", &os.LinkError{Op: "link", Old: "staged", New: path, Err: errors.ErrUnsupported}, "hard link support"},
+		{"unsupported", errors.ErrUnsupported, "support file locking"},
+		{"reopen", os.ErrNotExist, "settings directory and retry"},
+		{"permissions", os.ErrPermission, "Check permissions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := piLockError(path, tc.err)
+			if !errors.Is(got, tc.err) || !strings.Contains(got.Error(), path) || !strings.Contains(got.Error(), tc.want) {
+				t.Fatalf("lock error lost cause, path or remedy: %v", got)
+			}
+			if piLockDirMissing(settings, got) {
+				t.Fatalf("lock error misreported as missing state: %v", got)
+			}
+		})
+	}
+}
+
 func TestPiLockLeavesExistingFileAlone(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(piConfigDirEnv, dir)
