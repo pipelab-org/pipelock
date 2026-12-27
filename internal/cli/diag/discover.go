@@ -15,10 +15,15 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 )
 
 func DiscoverCmd() *cobra.Command {
+	return discoverCmd(cliutil.DiscoverConfigPathStrict)
+}
+
+func discoverCmd(findConfig func() (string, error)) *cobra.Command {
 	var jsonOutput bool
 	var generate bool
 	var configPath string
@@ -90,11 +95,11 @@ Examples:
 			printDiscoverHuman(cmd, report, generate)
 
 			if generate {
-				path, err := wrapperConfigPath(report, configPath, cmd.Flags().Changed("home"))
+				policy, err := wrapperConfigForPreview(report, configPath, cmd.Flags().Changed("home"), findConfig)
 				if err != nil {
 					return cliutil.ExitCodeError(2, err)
 				}
-				printDiscoverGenerate(cmd, report, path)
+				printDiscoverGenerate(cmd, report, policy)
 			}
 
 			if report.Summary.Unprotected > 0 || report.Summary.Unknown > 0 || report.Summary.Unconfirmed > 0 || report.Summary.ParseErrors > 0 {
@@ -118,42 +123,58 @@ Examples:
 	return cmd
 }
 
-// wrapperConfigPath pins the operator's choice now. A client may later launch
-// from another directory with a different environment.
-func wrapperConfigPath(report *discover.Report, path string, alternateHome bool) (string, error) {
+type wrapperConfig struct {
+	path           string
+	metricsEnabled bool
+	v3Requested    bool
+}
+
+// Only the path goes into the client settings. The proxy loads it on each launch.
+func wrapperConfigForPreview(report *discover.Report, path string, alternateHome bool, findConfig func() (string, error)) (wrapperConfig, error) {
 	if !slices.ContainsFunc(report.Servers, func(s discover.MCPServer) bool {
 		return s.Protection == discover.Unprotected && s.NeedsWrapperConfig()
 	}) {
-		return "", nil
+		return wrapperConfig{}, nil
 	}
 	if path == "" && alternateHome {
-		return "", errors.New("with --home, add --config PATH to choose the Pipelock config for that client")
+		return wrapperConfig{}, errors.New("with --home, add --config PATH to choose the Pipelock config for that client")
 	}
 	if path == "" {
 		// An override is a choice, even when that file has disappeared.
 		path = os.Getenv("PIPELOCK_CONFIG")
 	}
 	if path == "" {
-		found, err := cliutil.DiscoverConfigPathStrict()
+		found, err := findConfig()
 		if err != nil {
 			// The search stats files without reading them, so its error names
 			// the path and problem but never config contents.
-			return "", fmt.Errorf("cannot use the saved Pipelock config for new wrappers: %w. Fix that file or pass --config PATH to choose another", err)
+			return wrapperConfig{}, fmt.Errorf("cannot use the saved Pipelock config for new wrappers: %w. Fix that file or pass --config PATH to choose another", err)
 		}
 		if found == "" {
-			return "", errors.New("no Pipelock config found. Run 'pipelock init' first or use 'pipelock discover --generate --config PATH' with an existing file")
+			return wrapperConfig{}, errors.New("no Pipelock config found. Run 'pipelock init' first or use 'pipelock discover --generate --config PATH' with an existing file")
 		}
 		path = found
 	}
-	resolved, err := cliutil.ResolveConfigForInstall(path)
+	resolved, err := cliutil.CheckInstallConfigPath(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return wrapperConfig{}, fmt.Errorf("config file %q not found. Restore the file or pass --config PATH to choose another", path)
+	}
+	if err != nil {
+		return wrapperConfig{}, fmt.Errorf("cannot use Pipelock config: %w. Check permissions or pass --config PATH to choose another", err)
+	}
+	if !utf8.ValidString(resolved) {
+		return wrapperConfig{}, errors.New("the Pipelock config path cannot be represented in the client settings. Use --config with a UTF-8 path")
+	}
+	cfg, err := config.Load(resolved)
 	if err != nil {
 		// Parser errors can quote private values from the config.
-		return "", fmt.Errorf("cannot use Pipelock config %q for new wrappers. Check the file and its permissions or pass --config PATH to choose another", path)
+		return wrapperConfig{}, fmt.Errorf("invalid or unreadable Pipelock config %q. Check the file and its permissions or pass --config PATH to choose another", resolved)
 	}
-	if !utf8.ValidString(resolved.Path) {
-		return "", errors.New("the Pipelock config path cannot be represented in the client settings. Use --config with a UTF-8 path")
-	}
-	return resolved.Path, nil
+	return wrapperConfig{
+		path:           resolved,
+		metricsEnabled: cfg.MetricsListen != "",
+		v3Requested:    cfg.FlightRecorder.ReceiptFormat == config.ReceiptFormatV3,
+	}, nil
 }
 
 func printDiscoverJSON(cmd *cobra.Command, report *discover.Report) error {
@@ -260,7 +281,7 @@ func printDiscoverHuman(cmd *cobra.Command, report *discover.Report, generate bo
 	_, _ = fmt.Fprintln(w, "Use --json for machine-readable output.")
 }
 
-func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, configPath string) {
+func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy wrapperConfig) {
 	w := cmd.OutOrStdout()
 	printed := false
 	if report.Summary.Unconfirmed > 0 {
@@ -276,6 +297,15 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, configPa
 			_, _ = fmt.Fprintln(w, "Wrapper suggestions:")
 			_, _ = fmt.Fprintln(w, "====================")
 			_, _ = fmt.Fprintln(w, "No files changed. Review each change, keep unrelated settings, then restart the client and try a tool.")
+			if policy.path != "" {
+				_, _ = fmt.Fprintln(w, "New wrappers read the config at launch. Use a file and folders only trusted people can change.")
+			}
+			if policy.metricsEnabled {
+				_, _ = fmt.Fprintln(w, "Warning: metrics_listen opens an unauthenticated listener. Each running proxy needs its own port. Use separate configs or omit metrics_listen in a shared wrapper config.")
+			}
+			if policy.v3Requested {
+				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts in a directory at a time. Give each concurrent proxy a separate config with its own flight_recorder.dir.")
+			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true
 		}
@@ -286,7 +316,7 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, configPa
 		} else {
 			_, _ = fmt.Fprintf(w, "Server: %s (%s)\n", s.ServerName, s.Client)
 		}
-		suggestion := discover.GenerateWrapper(safeServer, configPath)
+		suggestion := discover.GenerateWrapper(safeServer, policy.path)
 		_, _ = fmt.Fprintf(w, "Config: %s\n", safeServer.ConfigPath)
 		_, _ = fmt.Fprintln(w, suggestion)
 	}

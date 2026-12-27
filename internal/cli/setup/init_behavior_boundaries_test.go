@@ -513,6 +513,35 @@ func TestInitFollowupsUseAbsoluteQuotedPath(t *testing.T) {
 	}
 }
 
+func TestInitFollowupKeepsProjectDirectory(t *testing.T) {
+	home, project := t.TempDir(), filepath.Join(t.TempDir(), "team's project")
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := os.MkdirAll(filepath.Join(project, ".grok"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".grok", "config.toml"), []byte("[mcp_servers.demo]\ncommand='demo'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	if err := runInit(cmd, initOptions{preset: config.ModeBalanced, output: filepath.Join(home, "policy.yaml"), noAuditor: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), " --project "+initCommandQuote(cwd, runtime.GOOS)+"\n") {
+		t.Fatalf("discovery lost the project directory: %s", &out)
+	}
+}
+
 func TestInitCommandQuoteWindows(t *testing.T) {
 	if got := initCommandQuote(`C:\Jane's files\$policy.yaml`, "windows"); got != `'C:\Jane''s files\$policy.yaml'` {
 		t.Fatalf("PowerShell quote = %s", got)

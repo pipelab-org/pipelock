@@ -178,6 +178,8 @@ func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {
 		command := "pipelock discover --generate --config " + pathArg
 		if result.Discover.scanHome != "" {
 			command += " --home " + initCommandQuote(result.Discover.scanHome, runtime.GOOS)
+		} else if result.Discover.project != "" {
+			command += " --project " + initCommandQuote(result.Discover.project, runtime.GOOS)
 		}
 		p("       %s", command)
 		p("  The following steps cover web requests:")

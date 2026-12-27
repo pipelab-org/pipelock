@@ -840,7 +840,7 @@ func TestDiscoverGenerateAfterInit(t *testing.T) {
 	if err := initCmd.Execute(); err != nil {
 		t.Fatalf("init: %v\n%s", err, &buf)
 	}
-	if got := buf.String(); strings.Count(got, "pipelock discover --generate") != 1 || !strings.Contains(got, "pipelock discover --generate --config ") {
+	if got := buf.String(); strings.Count(got, "pipelock discover --generate") != 1 || !strings.Contains(got, "pipelock discover --generate --config ") || strings.Contains(got, " --project ") {
 		t.Errorf("expected one follow-up naming the saved file:\n%s", got)
 	}
 	buf.Reset()
@@ -901,12 +901,12 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 	}{
 		{name: "environment", env: policy, wantPath: policy},
 		{name: "relative overrides environment", env: "missing", args: []string{"--config", "chosen policy.yaml"}, wantPath: filepath.Join(home, "chosen policy.yaml")},
-		{name: "missing override", env: "missing", wantError: "missing"},
+		{name: "missing override", env: "missing", wantError: "not found"},
 		{name: "alternate home", env: policy, args: []string{"--home", home}, wantError: "--config"},
 		{name: "missing explicit", env: policy, args: []string{"--config", "missing"}, wantError: "missing"},
 		{name: "empty explicit", env: policy, args: []string{"--config="}, wantError: "--config"},
 		{name: "directory", env: policy, args: []string{"--config", home}, wantError: "permissions"},
-		{name: "invalid", env: policy, args: []string{"--config", "invalid.yaml"}, wantError: "invalid.yaml"},
+		{name: "invalid", env: policy, args: []string{"--config", "invalid.yaml"}, wantError: "invalid or unreadable"},
 		{name: "unusable saved config", xdg: badXDG, wantError: filepath.Join(badXDG, "pipelock", "pipelock.yaml")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -935,6 +935,68 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 				t.Fatalf("unexpected HTTP wrapper: %v\n%s", err, &out)
 			}
 		})
+	}
+}
+
+func TestDiscoverGenerateWithoutSavedConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PIPELOCK_CONFIG", "")
+	if err := os.WriteFile(".claude.json", []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--generate"}, "pipelock init"},
+		{[]string{"--config", "test.yaml"}, "--generate"},
+		{[]string{"--config", "test.yaml", "--generate", "--json"}, "omit --json"},
+	} {
+		var out bytes.Buffer
+		cmd := discoverCmd(func() (string, error) { return "", nil })
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs(tc.args)
+		if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.want) || strings.Contains(out.String(), "After:") {
+			t.Fatalf("%v: got %v, output %s", tc.args, err, &out)
+		}
+	}
+}
+
+func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"one":{"command":"demo"},"two":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	for _, tc := range []struct {
+		yaml        string
+		metrics, v3 int
+	}{
+		{"mode: balanced\n", 0, 0},
+		{"metrics_listen: 127.0.0.1:9091\n", 1, 0},
+		{"flight_recorder:\n  enabled: true\n  receipt_format: v3\n  dir: recorder\n  signing_key_path: signing.key\n", 0, 1},
+	} {
+		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		cmd := DiscoverCmd()
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+		err := cmd.Execute()
+		got := out.String()
+		if cliutil.ExitCodeOf(err) != 1 || strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
+			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "flight_recorder.dir") != tc.v3 {
+			t.Fatalf("config %q: %v\n%s", tc.yaml, err, got)
+		}
 	}
 }
 

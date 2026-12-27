@@ -60,11 +60,19 @@ Some entries previously reported as protected now report **unconfirmed**. This c
 
 ## Preview a change for one server
 
-After `pipelock init`, run `pipelock discover --generate`. If you chose a custom file with `init --output`, use the command printed by `init` or pass that file with `--config`. A new wrapper uses the absolute path to the config so the client can start it from another directory.
+After `pipelock init`, run the preview command it prints. It names the saved config and includes `--project` when the working directory contributed an unprotected project server. If you chose a custom file with `init --output`, you can also pass that file with `discover --generate --config`.
+
+New wrappers use an absolute path so the client can start them from another directory. Discovery checks the file when it prints the preview. Each launch reads whatever is at that path then. Choose a file and parent directories that only trusted users can change. If the file moves, regenerate the preview with the new path.
+
+If the config sets `metrics_listen`, each proxy starts its own unauthenticated metrics listener. A second process using the same address and port cannot start. Use a separate config with a distinct, access-controlled metrics port for each proxy, or leave `metrics_listen` unset in a shared wrapper config.
 
 1. Find the server and client file in the output. Compare **Before** and **After**. Discovery leaves your files alone.
 2. Change only that entry. Keep unrelated settings and supply redacted values from your local file. For an HTTP server, the command replaces the URL and HTTP transport settings. If the client manages sign-in or supplies headers, check how the upstream will authenticate before changing it. The suggestion doesn't transfer that authorization.
-3. Restart your client and try a harmless tool. A working tool alone doesn't prove that Pipelock saw the call. With recording enabled, use `pipelock evidence view --receipt-dir DIR --session ID --out report.html` to check the tool decision in the relevant session. The web request list in `pipelock explain event` can be empty after a tool call.
+3. Restart your client and try a harmless tool. A working tool alone doesn't prove that Pipelock saw the call. Calls without a request ID won't appear in `pipelock explain event`.
+
+With recording enabled, check the decision in the relevant session. For legacy receipts, run `pipelock evidence view --receipt-dir DIR --session ID --out report.html`. For `flight_recorder.receipt_format: v3` or a directory already switched to v3, follow the [receipt v3 verification steps](verify-receipt.md#receipt-v3).
+
+Only one process can write v3 receipts to a directory at a time. Give each concurrent proxy its own config with a separate `flight_recorder.dir`. If your client starts the same wrapper twice, the second launch can still fail until the first exits. The preview warns when the config requests v3. It doesn't inspect the recorder directory for a previous switch.
 
 Without `--config`, new wrappers use `PIPELOCK_CONFIG` if set, then the standard user and system config search when it is unset. A missing override stops generation. With `--home`, pass `--config` explicitly so you choose the policy for that client. If there is no saved config, run `pipelock init` first. A file named `local.yaml` or a file in the current project needs an explicit path.
 

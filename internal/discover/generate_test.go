@@ -250,6 +250,15 @@ func TestGenerateWrapperNoArgs(t *testing.T) {
 }
 
 func TestGenerateWrapperUnavailableExecutable(t *testing.T) {
+	for _, server := range []MCPServer{
+		{Client: "cursor", Transport: TransportStdio, Command: "demo"},
+		{Client: clientCodex, Transport: TransportHTTP, URL: "https://api.vendor.example/mcp"},
+		{Client: clientGrok, Transport: TransportStdio, Command: "old", Args: []string{"mcp", "proxy"}},
+	} {
+		if got := generateWrapper(server, "/bad\xff/path", testWrapperPolicy); !strings.Contains(got, "UTF-8") || strings.Contains(got, "After:") {
+			t.Fatalf("invalid executable path produced %q", got)
+		}
+	}
 	if got := generateWrapper(MCPServer{Transport: TransportStdio, Command: "server"}, "", testWrapperPolicy); !strings.Contains(got, "path is unavailable") {
 		t.Fatalf("generateWrapper unavailable executable = %q", got)
 	}

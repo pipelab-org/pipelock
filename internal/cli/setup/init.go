@@ -74,6 +74,7 @@ type initDiscoverResult struct {
 	Unknown      int `json:"unknown"`
 
 	scanHome string // Explicit --scan-home for the follow-up command only.
+	project  string // Working directory that contributed an unprotected project entry.
 }
 
 type initSetupResult struct {
@@ -279,6 +280,14 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 
 	if opts.scanHome != "" {
 		result.Discover.scanHome = home
+	} else if len(discoverOpts.ProjectDirs) > 0 {
+		cwd := discoverOpts.ProjectDirs[0]
+		for _, server := range report.Servers {
+			if server.Protection == discover.Unprotected && server.ProjectPath == cwd {
+				result.Discover.project = cwd
+				break
+			}
+		}
 	}
 	if !opts.jsonOutput {
 		printDiscoverPhase(w, report)

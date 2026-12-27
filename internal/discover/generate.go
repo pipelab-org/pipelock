@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 )
@@ -33,6 +34,9 @@ func generateWrapper(s MCPServer, pipelockBin, configPath string) string {
 	var b strings.Builder
 	if pipelockBin == "" {
 		return "  (cannot suggest a verified wrapper because the current pipelock executable path is unavailable)"
+	}
+	if !utf8.ValidString(pipelockBin) {
+		return "  (cannot represent the pipelock executable path in client settings. Run pipelock from a UTF-8 path)"
 	}
 	if s.NeedsWrapperConfig() && configPath == "" {
 		return "  (choose a config with --config before generating a wrapper)"

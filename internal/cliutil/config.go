@@ -84,17 +84,27 @@ type InstallConfigResolution struct {
 	Explicit bool
 }
 
+// CheckInstallConfigPath makes a named path absolute and checks file metadata.
+// Callers must still load and validate the contents before suggesting it.
+func CheckInstallConfigPath(path string) (string, error) {
+	clean, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("resolving config path %q: %w", path, err)
+	}
+	if err := ConfigPathIsSecure(clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
 // ResolveConfigForInstall resolves the config an installer should embed into
 // generated hook or wrapper commands. It intentionally never checks cwd-local
 // pipelock.yaml files; install-time config must be stable and operator-owned,
 // not dependent on the directory the agent later runs from.
 func ResolveConfigForInstall(path string) (InstallConfigResolution, error) {
 	if path != "" {
-		clean, err := filepath.Abs(filepath.Clean(path))
+		clean, err := CheckInstallConfigPath(path)
 		if err != nil {
-			return InstallConfigResolution{}, fmt.Errorf("resolving config path %q: %w", path, err)
-		}
-		if err := ConfigPathIsSecure(clean); err != nil {
 			return InstallConfigResolution{}, err
 		}
 		if _, err := config.Load(clean); err != nil {
