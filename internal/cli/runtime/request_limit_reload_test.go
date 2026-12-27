@@ -40,6 +40,15 @@ func TestReloadRelaxedRequestLimit(t *testing.T) {
 	}
 }
 
+// assertUnlimitedPolicyKept checks that a refused reload left the running
+// policy alone.
+func assertUnlimitedPolicyKept(t *testing.T, s *Server, mode string) {
+	t.Helper()
+	if live := s.proxy.CurrentConfig(); live.Mode != mode || live.FetchProxy.Monitoring.MaxReqPerMinute != config.NoRequestLimit {
+		t.Fatalf("refused reload changed the policy: mode=%s limit=%v", live.Mode, live.FetchProxy.Monitoring.MaxReqPerMinute)
+	}
+}
+
 func TestReloadRefusesStrictWithUnlimited(t *testing.T) {
 	s, _ := newTestServer(t, nil)
 	before := s.proxy.CurrentConfig().Clone()
@@ -53,6 +62,7 @@ func TestReloadRefusesStrictWithUnlimited(t *testing.T) {
 	if err := s.Reload(next); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
 		t.Fatalf("Reload(strict + unlimited) = %v, want refusal", err)
 	}
+	assertUnlimitedPolicyKept(t, s, before.Mode)
 }
 
 func TestReloadPreservedStrictAgentRefusesBaseUnlimited(t *testing.T) {
@@ -79,6 +89,9 @@ func TestReloadPreservedStrictAgentRefusesBaseUnlimited(t *testing.T) {
 
 	if err := s.Reload(next); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
 		t.Fatalf("Reload(preserved strict agent + base unlimited) = %v, want refusal", err)
+	}
+	if live := s.proxy.CurrentConfig(); live != oldCfg || live.FetchProxy.Monitoring.MaxReqPerMinute == config.NoRequestLimit {
+		t.Fatal("a refused reload changed the running policy")
 	}
 }
 

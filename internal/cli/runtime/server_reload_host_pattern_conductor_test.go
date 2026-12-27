@@ -82,6 +82,9 @@ func TestReload_RequestLimitRejectionPrecedesConductorTeardown(t *testing.T) {
 			if s.conductorDown.Load() {
 				t.Fatal("a refused reload stopped the Conductor follower")
 			}
+			if s.proxy.CurrentConfig() != live {
+				t.Fatal("a refused reload changed the running policy")
+			}
 		})
 	}
 }
