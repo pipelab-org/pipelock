@@ -344,12 +344,6 @@ func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
 		field, path = "client_secret_file", cfg.ClientSecretFile
 		needs = "a one-line secret of at most 8192 bytes with owner-only permissions"
 	}
-	if !pathReadableFile(path) {
-		return []string{fmt.Sprintf(
-			"mcp_door.%s %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
-			field, path,
-		)}
-	}
 	// Use the listener's constructor so check and startup can't disagree about
 	// permissions or contents. It reads the file and makes no connection; the
 	// dialer refuses in case that ever changes.
@@ -359,12 +353,20 @@ func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
 			return nil, errors.New("pipelock check does not contact the issuer")
 		},
 	})
-	if err != nil {
+	if err == nil {
+		verifier.Close()
+		return nil
+	}
+	// The listener cleans the path before reading it. Classify its refusal
+	// using that same path.
+	if !pathReadableFile(filepath.Clean(path)) {
 		return []string{fmt.Sprintf(
-			"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start (it needs %s)",
-			field, path, needs,
+			"mcp_door.%s %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
+			field, path,
 		)}
 	}
-	verifier.Close()
-	return nil
+	return []string{fmt.Sprintf(
+		"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start (it needs %s)",
+		field, path, needs,
+	)}
 }

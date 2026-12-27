@@ -52,14 +52,17 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 		perm                os.FileMode
 		advisory            string
 		posixOnly           bool
+		redundantPath       bool
 	}{
 		{name: "disabled", content: marker, perm: 0o600},
 		{name: "jwt usable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600},
+		{name: "jwt usable with redundant path segment", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600, redundantPath: true},
 		{name: "jwt usable world-readable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o644},
 		{name: "jwt missing", mode: config.MCPDoorJWT, perm: missing, advisory: unreadable},
 		{name: "jwt not a key set", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable},
 		{name: "jwt group-writable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o660, advisory: unusable, posixOnly: true},
 		{name: "introspection usable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600},
+		{name: "introspection usable with redundant path segment", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600, redundantPath: true},
 		{name: "introspection missing", mode: config.MCPDoorIntrospection, perm: missing, advisory: unreadable},
 		{name: "introspection empty", mode: config.MCPDoorIntrospection, perm: 0o600, advisory: unusable},
 		{name: "introspection world-readable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o644, advisory: unusable, posixOnly: true},
@@ -83,6 +86,10 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 				raw = fmt.Sprintf("mcp_door:\n  enabled: true\n  mode: %s\n  issuer: %s\n  audience: https://mcp.vendor.example/mcp\n  enrollments:\n    - subject: caller\n      client_id: client\n", tc.mode, issuer.URL)
 			}
 			label, otherLabel := jwtLabel, introspectionLabel
+			if tc.redundantPath {
+				sep := string(filepath.Separator)
+				file = dir + sep + "absent" + sep + ".." + sep + filepath.Base(file)
+			}
 			switch tc.mode {
 			case config.MCPDoorJWT:
 				raw += fmt.Sprintf("  jwks_file: %q\n", file)
