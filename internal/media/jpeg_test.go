@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -205,7 +206,7 @@ func TestStripJPEGRefusesMalformed(t *testing.T) {
 		return jpegSegment(jpegAPP14, "Adobe\x00\x64\x00\x00\x00\x00"+transform)
 	}
 
-	if _, err := StripMetadata("image/jpeg", slices.Concat(soi, jpegSegment(jpegDQT, table), jpegSegment(jpegDHT, huffman), adobe("\x01"), adobe("\x01"), jpegSegment(jpegDRI, "\x00\x01"), jpegSegment(jpegDAC, "\x00\x01"), frame, scan, jpegSegment(jpegDNL, "\x00\x01"), eoi)); err != nil {
+	if _, err := StripMetadata("image/jpeg", slices.Concat(soi, jpegSegment(jpegDQT, table), jpegSegment(jpegDHT, huffman), adobe("\x01"), adobe("\x01"), jpegSegment(jpegDRI, "\x00\x01"), jpegSegment(jpegDAC, "\x00\x10\x13\x05"), frame, scan, jpegSegment(jpegDNL, "\x00\x01"), eoi)); err != nil {
 		t.Fatalf("positive control refused: %v", err)
 	}
 	for name, data := range map[string][]byte{
@@ -220,7 +221,15 @@ func TestStripJPEGRefusesMalformed(t *testing.T) {
 		"quantization table slot":      slices.Concat(soi, jpegSegment(jpegDQT, "\x04"+table[1:]), frame, scan, eoi),
 		"text in restart interval":     slices.Concat(soi, jpegSegment(jpegDRI, "\x00\x01"+plantedMarker), frame, scan, eoi),
 		"text in line count":           slices.Concat(soi, frame, scan, jpegSegment(jpegDNL, plantedMarker), eoi),
-		"text in arithmetic table":     slices.Concat(soi, jpegSegment(jpegDAC, plantedMarker+"x"), frame, scan, eoi),
+		"text in arithmetic table":     slices.Concat(soi, jpegSegment(jpegDAC, plantedMarker), frame, scan, eoi),
+		"longer arithmetic text":       slices.Concat(soi, jpegSegment(jpegDAC, plantedMarker+"x"), frame, scan, eoi),
+		"empty arithmetic table":       slices.Concat(soi, jpegSegment(jpegDAC, ""), frame, scan, eoi),
+		"arithmetic table class":       slices.Concat(soi, jpegSegment(jpegDAC, "\x20\x05"), frame, scan, eoi),
+		"arithmetic table slot":        slices.Concat(soi, jpegSegment(jpegDAC, "\x14\x05"), frame, scan, eoi),
+		"arithmetic DC bounds":         slices.Concat(soi, jpegSegment(jpegDAC, "\x00\x01"), frame, scan, eoi),
+		"arithmetic AC zero":           slices.Concat(soi, jpegSegment(jpegDAC, "\x10\x00"), frame, scan, eoi),
+		"arithmetic AC too large":      slices.Concat(soi, jpegSegment(jpegDAC, "\x10\x40"), frame, scan, eoi),
+		"repeated arithmetic tables":   slices.Concat(soi, jpegSegment(jpegDAC, strings.Repeat("\x10\x05", 9)), frame, scan, eoi),
 		"text after frame header":      slices.Concat(soi, jpegSegment(jpegSOF0, string(frame[4:])+plantedMarker), scan, eoi),
 		"text after scan header":       slices.Concat(soi, frame, jpegSegment(jpegSOS, string(scan[4:10])+plantedMarker), scan[10:], eoi),
 		"reserved marker":              slices.Concat(soi, jpegSegment(0xF0, plantedMarker), frame, scan, eoi),

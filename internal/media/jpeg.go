@@ -210,6 +210,23 @@ func adobeTransform(p []byte) []byte {
 	return append(bytes.Clone(adobeIdentifier), 0, 100, 0, 0, 0, 0, p[fixed-1])
 }
 
+// validArithmeticConditioning checks each table selector and value against
+// T.81 section B.2.4.3. There are eight tables, so a longer segment repeats one.
+func validArithmeticConditioning(p []byte) bool {
+	if len(p) == 0 || len(p)%2 != 0 || len(p) > 2*8 {
+		return false
+	}
+	for ; len(p) > 0; p = p[2:] {
+		class, table, value := p[0]>>4, p[0]&0x0F, p[1]
+		if class > 1 || table > 3 ||
+			class == 0 && value&0x0F > value>>4 ||
+			class == 1 && (value < 1 || value > 63) {
+			return false
+		}
+	}
+	return true
+}
+
 func isJPEGFrame(marker byte) bool {
 	return marker >= jpegSOF0 && marker <= jpegSOF15 && marker != jpegDHT && marker != jpegJPG && marker != jpegDAC
 }
@@ -244,7 +261,7 @@ func validJPEGSegment(marker byte, p []byte) bool {
 		}
 		return true
 	case jpegDAC:
-		return len(p)%2 == 0
+		return validArithmeticConditioning(p)
 	case jpegDRI, jpegDNL:
 		return len(p) == 2
 	case jpegSOS:
