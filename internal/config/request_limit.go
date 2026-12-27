@@ -227,6 +227,10 @@ func rateLimitReloadWarnings(old, updated *Config) []ReloadWarning {
 		return warnings // profiles do not apply in this build
 	}
 	for _, name := range agentNames(old, updated) {
+		_, licenseDisabled := updated.LicenseDisabledAgents[name]
+		if _, kept := updated.Agents[name]; licenseDisabled && !kept {
+			continue // the license gate removed it; no one relaxed a limit
+		}
 		before, after := agent(old, name), agent(updated, name)
 		if before == oldBase && after == newBase {
 			continue

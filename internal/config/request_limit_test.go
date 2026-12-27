@@ -174,6 +174,19 @@ func TestRateLimitReloadWarnings(t *testing.T) {
 			old: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(10, 0)} },
 		},
 		{
+			name: "profile removed by the license gate",
+			old:  func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(10, 512)} },
+			next: func(c *config.Config) { c.LicenseDisabledAgents = map[string][]string{"worker": nil} },
+		},
+		{
+			name: "profile kept after a license problem", want: []string{"agents.worker.rate_limit.max_requests_per_minute"},
+			old: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(10, 0)} },
+			next: func(c *config.Config) {
+				c.Agents = map[string]config.AgentProfile{"worker": profile(20, 0)}
+				c.LicenseDisabledAgents = map[string][]string{"worker": nil}
+			},
+		},
+		{
 			name: "profile sets only data", want: []string{"agents.worker.rate_limit.max_requests_per_minute"},
 			next: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(0, 512)} },
 		},

@@ -81,3 +81,34 @@ func TestReloadPreservedStrictAgentRefusesBaseUnlimited(t *testing.T) {
 		t.Fatalf("Reload(preserved strict agent + base unlimited) = %v, want refusal", err)
 	}
 }
+
+// Losing a license removes agent profiles. That must apply in strict mode, even
+// when a removed profile had a lower limit than the base.
+func TestStrictReloadAppliesLicenseLossWithLowerAgentLimit(t *testing.T) {
+	saved := config.MergeAgentProfileFunc
+	t.Cleanup(func() { config.MergeAgentProfileFunc = saved })
+	if saved == nil { // agent profiles apply only where this hook is set
+		config.MergeAgentProfileFunc = func(base *config.Config, _ *config.AgentProfile) (*config.Config, error) { return base, nil }
+	}
+	s, _ := newTestServer(t, nil)
+	tok, pubHex, crlPath := realRevokedAgentsLicense(t)
+	oldCfg := s.proxy.CurrentConfig()
+	oldCfg.Mode = config.ModeStrict
+	oldCfg.APIAllowlist = []string{"api.vendor.example"}
+	oldCfg.Agents = map[string]config.AgentProfile{
+		"worker": {RateLimit: &config.AgentRateLimit{MaxRequestsPerMinute: 10, MaxDataPerMinute: 512}},
+	}
+	oldCfg.LicenseKey, oldCfg.LicensePublicKey, oldCfg.LicenseCRLFile = tok, pubHex, crlPath
+	oldCfg.LicenseExpiresAt = time.Now().Add(time.Hour).Unix()
+	oldCfg.LicenseAgentsFeature = true
+
+	next := oldCfg.Clone()
+	next.Agents = nil
+	next.LicenseDisabledAgents = map[string][]string{"worker": nil}
+	if err := s.Reload(next); err != nil {
+		t.Fatalf("license loss refused: %v", err)
+	}
+	if live := s.proxy.CurrentConfig(); len(live.Agents) != 0 || live.LicenseAgentsFeature {
+		t.Fatalf("license loss not applied: agents=%v feature=%v", live.Agents, live.LicenseAgentsFeature)
+	}
+}
