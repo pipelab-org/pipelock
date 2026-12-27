@@ -722,7 +722,7 @@ func flushSSEEvent(flusher http.Flusher, observe bool) (bool, error) {
 		return false, nil
 	}
 	if f, ok := flusher.(interface{ FlushError() error }); observe && ok {
-		err := f.FlushError()
+		err := httpstream.Flush(f)
 		return err == nil && httpstream.CanObserveFlush(flusher), err
 	}
 	flusher.Flush()

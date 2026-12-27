@@ -35,6 +35,17 @@ func (w Writer) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Flush sends what f has buffered and tags a failure like a failed write, since
+// a write can succeed into a buffer and only fail here. A writer that cannot
+// flush says nothing about the client, so that error stays untagged.
+func Flush(f interface{ FlushError() error }) error {
+	err := f.FlushError()
+	if err == nil || errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return clientWriteError{err}
+}
+
 // Copy preserves the origin of an error while streaming a response body.
 func Copy(w io.Writer, r io.Reader) (int64, error) {
 	return io.Copy(Writer{w}, r)

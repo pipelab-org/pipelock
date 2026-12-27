@@ -2522,6 +2522,10 @@ func TestV3SSEFindingFailedFlushRemainsUnconfirmed(t *testing.T) {
 	if !errors.Is(err, flushErr) || out.flushes != 1 || observations < 2 {
 		t.Fatalf("stream error = %v, flushes = %d, observations = %d", err, out.flushes, observations)
 	}
+	pair := []session.HostileFindingKind{session.FindingWording, session.FindingDLPInformational}
+	if slices.Contains(finishedSSEFindingKinds(req.Context(), pair, err), session.FindingInspectionIncomplete) {
+		t.Fatalf("a client lost during a flush counted as unread: %v", err)
+	}
 	finish()
 	if err := writer.Close(t.Context(), nil); err != nil {
 		t.Fatal(err)
