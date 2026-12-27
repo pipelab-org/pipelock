@@ -267,11 +267,7 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 	}
 	addClaudeAlias := func(name string) {
 		for _, dir := range profiles {
-			rel, err := filepath.Rel(dir, name)
-			if err != nil {
-				continue
-			}
-			rel = filepath.ToSlash(rel)
+			rel := claudeProfileRelative(dir, name)
 			// Match the built-in rule's case folding even before the file
 			// exists. Keep the original spelling for configured rules.
 			first, _, _ := strings.Cut(rel, "/")
@@ -279,6 +275,16 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 				add(".claude/" + rel)
 			}
 		}
+	}
+	profileBase := func(name string) bool {
+		for _, dir := range profiles {
+			rel := claudeProfileRelative(dir, name)
+			first, _, _ := strings.Cut(rel, "/")
+			if rel == "." || strings.EqualFold(first, "hooks") {
+				return true
+			}
+		}
+		return false
 	}
 	loadCandidates := func() []localProtectedCandidate {
 		if !candidatesLoaded {
@@ -295,8 +301,8 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 			protectedBases = make(map[string]bool, len(l.bases))
 			for _, b := range l.bases {
 				resolved, ok := resolveLocalPath(b)
-				protectedBases[b] = slices.Contains(profiles, b) ||
-					ok && (slices.Contains(profiles, resolved) || len(protectedAliases(resolved, loadCandidates(), links)) > 0)
+				protectedBases[b] = profileBase(b) ||
+					ok && (profileBase(resolved) || len(protectedAliases(resolved, loadCandidates(), links)) > 0)
 			}
 		}
 		return protectedBases[base]
@@ -376,6 +382,34 @@ func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 func readersMayExpand(path string) bool {
 	return strings.ContainsAny(path, "*?[{$%`") ||
 		strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "~/")
+}
+
+// claudeProfileRelative takes clean absolute paths. A new file may not
+// exist yet, so check the profile directory itself for a case variant.
+// Different directories named Profile and PROFILE must stay distinct.
+func claudeProfileRelative(dir, name string) string {
+	if rel, err := filepath.Rel(dir, name); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	prefix, rest := name, "."
+	for i, c := range name {
+		if c == filepath.Separator && strings.EqualFold(dir, name[:i]) {
+			prefix, rest = name[:i], name[i+1:]
+			break
+		}
+	}
+	if !strings.EqualFold(dir, prefix) {
+		return ""
+	}
+	a, err := os.Stat(dir)
+	if err != nil {
+		return ""
+	}
+	b, err := os.Stat(prefix)
+	if err != nil || !os.SameFile(a, b) {
+		return ""
+	}
+	return filepath.ToSlash(rest)
 }
 
 // paths returns the absolute spellings value may name, or none when it is not

@@ -986,9 +986,6 @@ func ClaudeSetupTarget(project bool) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, "settings.json")
-	if legacy == "" {
-		return path, nil
-	}
 	// Only setup creates a missing settings file. Removal can skip a
 	// dangling link and still clean the other profile.
 	dest, err := os.Readlink(path)
@@ -1005,7 +1002,7 @@ func ClaudeSetupTarget(project bool) (string, error) {
 	}
 	parent, name := filepath.Split(dest)
 	target := filepath.Join(legacy, "settings.json")
-	if dest == target || name == filepath.Base(target) && sameFile(parent, legacy) {
+	if legacy != "" && (dest == target || name == filepath.Base(target) && sameFile(parent, legacy)) {
 		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
 			return target, nil
 		}

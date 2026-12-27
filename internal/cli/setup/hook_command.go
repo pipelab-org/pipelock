@@ -63,7 +63,11 @@ func splitHookCommandFields(command string) ([]string, bool) {
 			i++
 			b.WriteByte(command[i])
 			inField = true
-		case !inSingle && (c == ' ' || c == '\t' || c == '\n' || c == '\r'):
+		case !inSingle && strings.ContainsRune(";&|<>()\n\r`$\"", rune(c)):
+			// Generated commands quote these characters. Outside quotes
+			// they can change the command or start another one.
+			return nil, false
+		case !inSingle && (c == ' ' || c == '\t'):
 			if inField {
 				fields = append(fields, b.String())
 				b.Reset()

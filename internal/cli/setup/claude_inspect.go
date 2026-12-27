@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -64,7 +65,7 @@ func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall strin
 	if settings == nil || err != nil {
 		return path, "", "", false, err
 	}
-	config := ""
+	var options []string
 	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
 		for _, hook := range group.Hooks {
 			if !isClaudePipelockHook(hook) {
@@ -72,11 +73,10 @@ func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall strin
 			}
 			// Ownership detection already validated the command shape.
 			args, _ := splitHookCommandFields(hook.Command)
-			next := strings.Join(args[3:], " ")
-			if installed && next != config {
+			if installed && !slices.Equal(args[3:], options) {
 				return path, "", "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
 			}
-			installed, config = true, next
+			installed, options = true, args[3:]
 			reinstall = claudeHookRepairCommand(project, hook.Command)
 			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
 				repair = reinstall

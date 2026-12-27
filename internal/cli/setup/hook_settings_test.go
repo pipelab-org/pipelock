@@ -300,6 +300,30 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 	}
 }
 
+func TestClaudeHookArgumentBoundaries(t *testing.T) {
+	setClaudeManagedSettings(t)
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	const prefix = "pipelock claude hook --config "
+	first := prefix + shellQuote("policy --settings-dir "+dir)
+	second := prefix + "policy --settings-dir " + shellQuote(dir)
+	data, err := json.Marshal(claudeSettings{Hooks: map[string][]claudeMatcherGroup{
+		claudeHookEventPreToolUse: {{Hooks: []claudeHookEntry{
+			{Type: "command", Command: first},
+			{Type: "command", Command: second},
+		}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, repair, installed, err := ClaudeHookFailurePolicy(false); !installed || repair != "" || err == nil || !strings.Contains(err.Error(), "hooks differ") {
+		t.Fatalf("expected conflicting policies, got installed=%v repair=%q err=%v", installed, repair, err)
+	}
+}
+
 // setClaudeManagedSettings points managed settings away from the real machine.
 func setClaudeManagedSettings(t *testing.T) string {
 	t.Helper()
@@ -522,6 +546,19 @@ func TestClaudeCustomSettingsDirWithoutHome(t *testing.T) {
 	cmd.SetOut(&bytes.Buffer{})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("remove: %v", err)
+	}
+	link := filepath.Join(custom, "settings.json")
+	if err := os.Symlink("missing.json", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	cmd = ClaudeCmd()
+	cmd.SetArgs([]string{"setup", "--global"})
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "repair the link") {
+		t.Fatalf("expected refusal for a dangling link without a home, got %v", err)
+	}
+	if dest, err := os.Readlink(link); err != nil || dest != "missing.json" {
+		t.Fatalf("link changed: %q, %v", dest, err)
 	}
 }
 
@@ -948,6 +985,16 @@ func TestClaudeInstalledProfileWithoutEnvironment(t *testing.T) {
 func TestClaudeHookSettingsDirArgument(t *testing.T) {
 	dir := t.TempDir()
 	command := "pipelock claude hook --settings-dir " + shellQuote(dir)
+	for _, op := range []string{"&&", "||", ";", "|", ">", "<", "&", "\n"} {
+		user := claudeHookEntry{Type: "command", Command: command + op + "notify-hook"}
+		if isClaudePipelockHook(user) {
+			t.Errorf("claimed a user command with operator %q", op)
+		}
+		user.Command = "pipelock claude hook --settings-dir " + shellQuote(dir+op+"profile")
+		if !isClaudePipelockHook(user) {
+			t.Errorf("missed a quoted directory containing %q", op)
+		}
+	}
 	if !isClaudePipelockHook(claudeHookEntry{Type: "command", Command: command}) || claudeHookRepairCommand(false, command) != "pipelock claude setup --global" {
 		t.Fatal("expected a managed hook with no explicit policy")
 	}

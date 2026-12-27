@@ -249,6 +249,13 @@ The default hook and the Claude Code preset block those changes. If you
 supply a config, it must enable the tool policy and include the control-file
 rule to get that protection. The rule does not restrict arbitrary shell commands.
 
+Before downgrading, check whether the older binary lists `--settings-dir` in
+`pipelock claude hook --help`. If it doesn't, keep the compatible binary at
+the path in the saved hook command or restore the previous settings before
+switching binaries. Otherwise the hook can fail and block tool calls. Save a
+copy of the settings before upgrading because later setup runs can replace
+the `.bak` file. Older versions may not recognize the new command for removal.
+
 Add `--project` to either command to use only `.claude/settings.json` in
 the current project. Preview the same scope before
 writing it. Both operations preserve unrelated settings and hooks, and a real

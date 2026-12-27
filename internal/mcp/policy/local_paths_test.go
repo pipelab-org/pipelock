@@ -708,3 +708,45 @@ func TestLocalPathIdentityNewClaudeFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalPathIdentityClaudeProfileSpelling(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "Profile")
+	alternate := filepath.Join(root, "PROFILE")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(root, "linked")
+	if err := os.Symlink(dir, profile); err != nil {
+		profile = dir
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	pc := New(config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: DefaultToolPolicyRules()})
+	pc.EnableLocalPathIdentity(alternate)
+	check := func(want bool) {
+		t.Helper()
+		for _, name := range []string{"settings.local.json", "hooks/new"} {
+			for _, path := range []string{filepath.Join(alternate, name), filepath.FromSlash(name)} {
+				v := checkPath(pc, testWriteTool, "path", path)
+				if slices.Contains(v.Rules, agentControlFileWriteRule) != want {
+					t.Errorf("control-file rule for %s: want %v, got %+v", path, want, v)
+				}
+			}
+		}
+	}
+	if _, err := os.Stat(alternate); os.IsNotExist(err) {
+		// On a case-sensitive volume the second spelling can name an
+		// unrelated directory. Then make it another name for the profile.
+		if err := os.Mkdir(alternate, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+		if err := os.Remove(alternate); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dir, alternate); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	check(true)
+}
