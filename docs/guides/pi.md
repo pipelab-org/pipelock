@@ -69,7 +69,7 @@ If installation stopped partway through, you can retry it with the same proxy an
 
 If Pi already has the previous proxy setting, removal clears only the interrupted operation's record. If Pi has the installed setting, removal restores the previous one. An incomplete record or a different proxy value stops recovery. Finish an interrupted removal with the same CLI before reinstalling or downgrading. Older versions cannot resume a removal recorded as `removing`.
 
-Run setup commands one at a time for each Pi settings directory. A preview reads the files without locking them. Another command can change them before you apply the update. Install and remove check the files again under a lock, then release it before printing the result.
+Keep the Pi settings directory on a local filesystem. Run setup commands one at a time for each directory. A preview reads the files without locking them. Another command can change them before you apply the update. Install and remove check the files again under a lock, then release it before printing the result.
 
 Both commands use an empty `.pipelock-pi.lock` file beside `settings.json`. The file stays there after removal. Its presence alone does not mean a command is running. If another update holds the lock, let it finish and retry. Never delete the file during an update. Older versions and other programs that edit the settings do not share this lock.
 

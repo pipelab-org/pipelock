@@ -123,6 +123,10 @@ func beginPiUpdate(cmd *cobra.Command, settingsPath string, dryRun bool) (*piUpd
 	path := filepath.Join(filepath.Dir(settingsPath), piLockFilename)
 	unlock, err := lockPiFile(path)
 	if err != nil {
+		var linkErr *os.LinkError
+		if errors.As(err, &linkErr) {
+			return nil, fmt.Errorf("cannot lock Pi settings using %s. Check permissions and hard link support on the local filesystem: %w", path, err)
+		}
 		return nil, fmt.Errorf("cannot lock Pi settings using %s. Check permissions and wait for any other Pi setup command to finish: %w", path, err)
 	}
 	return &piUpdate{cmd: cmd, unlock: unlock}, nil
