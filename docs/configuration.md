@@ -4318,6 +4318,26 @@ dashboard_snapshot:
 | `anchor.interval` | `1h` | Time trigger. Anchor after this much time has elapsed since the last successful anchor. `0` disables this trigger. |
 | `anchor.receipt_threshold` | `1000` | Count trigger. Anchor after this many new receipts. `0` disables this trigger. The first non-empty chain anchors immediately; the two triggers are ORed, and both cannot be disabled when an anchor point is set. |
 
+With `require_receipts: true`, the legacy flight recorder must reserve disk
+space before forwarding. The reservation covers the signed decision, a
+maximum-size outcome for each paired receipt family and the checkpoints
+between them. Pending replies keep their share. The native activity log
+reserves space in its own file. Best-effort recording has no such requirement.
+
+This requires Linux file preallocation without extending the visible file.
+When pending records could span files, the filesystem must also support
+unnamed temporary files that can be linked at rotation. If storage is full
+or unsupported, Pipelock refuses the request. Check free space, quotas and
+filesystem support on the recorder volume. Keep the existing recordings.
+Allocated blocks can exceed visible file sizes, especially with concurrent
+requests or frequent rotation.
+
+A reservation cannot guarantee a later sync, a successful file operation,
+raw escrow or delivery to Conductor. After forwarding, a missing outcome
+leaves the result unknown. Check the local chain and delivery status
+separately. This reservation applies to the legacy writer. The v3 writer
+uses a separate admission path.
+
 Configuring an anchor point is the complete opt-in. Without `anchor.rekor_url`
 or `anchor.local_log`, the section is inert. Auto-anchor failures degrade
 evidence health and retry later. Capturing a confirmed receipt head waits for

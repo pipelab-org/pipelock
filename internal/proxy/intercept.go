@@ -384,6 +384,7 @@ func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 		return errReceiptEmitterUnavailable
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	if err := e.EmitDurable(opts); err != nil {
 		ic.Proxy.logReceiptChannelBroken(opts, err)
 		// v1 stays authoritative: skip v2 when v1 failed to record.

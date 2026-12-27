@@ -44,6 +44,7 @@ func v2DecisionFromOpts(opts receipt.EmitOpts) (proxydecision.Decision, bool) {
 	}
 
 	d := proxydecision.Decision{
+		Storage:    opts.StorageRequest(),
 		ActionType: v2ActionType(opts),
 		Transport:  opts.Transport,
 		Target:     opts.Target, // raw; the emitter sanitizes before signing (#676)

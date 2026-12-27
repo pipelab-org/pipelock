@@ -14,6 +14,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 var ErrReceiptRequired = errors.New("receipt required but not emitted")
@@ -220,6 +221,7 @@ func emitMCPDecision(
 		d.Receipt.DecisionPhase = receipt.DecisionPhaseIntent
 	}
 	syncReceipt := durableReceipt || d.Durable
+	d.Receipt.RequireStorage = durableReceipt && d.Receipt.DecisionPhase != receipt.DecisionPhaseOutcome
 	if receiptRequired && d.Receipt.ActionID == "" {
 		err = fmt.Errorf("empty action id: %w", ErrReceiptRequired)
 	} else if receiptEmitter != nil && d.Receipt.ActionID != "" {
@@ -231,7 +233,7 @@ func emitMCPDecision(
 			}
 			// A pre-append refusal leaves the v1 chain unchanged. Quarantined
 			// writers and errors after advancement must never be retried.
-			if attempt != 0 || !d.retryV1NotAppended || !errors.Is(err, receipt.ErrReceiptNotAppended) {
+			if errors.Is(err, recorder.ErrReservation) || attempt != 0 || !d.retryV1NotAppended || !errors.Is(err, receipt.ErrReceiptNotAppended) {
 				break
 			}
 		}
@@ -252,7 +254,7 @@ func emitMCPDecision(
 	}
 	// Native admission failures precede the v1 write. A compatibility
 	// receipt must not advance after the native writer refuses the decision.
-	if errors.Is(err, ael.ErrCapacity) || errors.Is(err, ael.ErrInvalidLease) || errors.Is(err, ael.ErrRecordTooLarge) {
+	if errors.Is(err, recorder.ErrReservation) || errors.Is(err, ael.ErrCapacity) || errors.Is(err, ael.ErrInvalidLease) || errors.Is(err, ael.ErrRecordTooLarge) {
 		return outbound, fmt.Errorf("%w: %w", ErrReceiptRequired, err)
 	}
 	if d.Receipt.ActionID != "" && v2Emitter != nil {
@@ -478,6 +480,7 @@ func mcpV2DecisionFromReceipt(opts receipt.EmitOpts) (proxydecision.Decision, bo
 		return proxydecision.Decision{}, false
 	}
 	d := proxydecision.Decision{
+		Storage:    opts.StorageRequest(),
 		ActionType: "mcp_tool_call",
 		Transport:  opts.Transport,
 		Target:     opts.Target,

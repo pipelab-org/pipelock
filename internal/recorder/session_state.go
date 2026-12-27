@@ -412,6 +412,7 @@ func (r *Recorder) FinalizeGroupSessions() error {
 // sync, close. A shard whose stream already failed, or that fails here, has
 // its file closed without a checkpoint. Callers hold groupMu and r.mu.
 func (r *Recorder) finalizeGroupShardLocked() error {
+	defer r.span.storage.trim(0)
 	if r.durableFailure != nil {
 		return errors.Join(fmt.Errorf("%w: %w", ErrDurabilityInherited, r.durableFailure), r.closeFile())
 	}

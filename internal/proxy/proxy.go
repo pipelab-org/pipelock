@@ -1922,6 +1922,7 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 		return nil
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	var err error
 	if group := p.receiptGroupPtr.Load(); group != nil {
 		err = group.shards.EmitDurable(opts)

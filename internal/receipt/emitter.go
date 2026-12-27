@@ -602,6 +602,8 @@ func (e *Emitter) SignerKeyHex() string {
 
 // EmitOpts holds the per-decision context for emitting a receipt.
 type EmitOpts struct {
+	// RequireStorage applies only to required pre-forward decisions.
+	RequireStorage         bool `json:"-"`
 	NativeLease            *aelpkg.Lease
 	NativeTerminalLease    *aelpkg.Lease
 	nativeEmitter          *Emitter
@@ -1117,6 +1119,17 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		return fmt.Errorf("emitting native AEL record: %w", prepareErr)
 	}
 	defer native.Cancel()
+	scan.Storage = opts.StorageRequest()
+	if opts.RequireStorage && durable && opts.DecisionPhase != DecisionPhaseOutcome {
+		if prepareErr != nil {
+			e.recordFailure(FailReasonAEL)
+			return fmt.Errorf("preparing required native evidence: %w", prepareErr)
+		}
+		if err := native.ReserveStorage(); err != nil {
+			e.recordFailure(FailReasonAEL)
+			return fmt.Errorf("%w: %w", ErrReceiptNotAppended, err)
+		}
+	}
 	appendNative := func(durable bool) error {
 		if prepareErr != nil {
 			return prepareErr
@@ -2107,4 +2120,16 @@ func isGroupSessionShards(shards []indexedRecorderShard) bool {
 		return err == nil && seen && first.Type == recorder.GroupGateEntryType
 	}
 	return false
+}
+
+// StorageRequest carries the same admission to each configured receipt
+// family. The recorder scopes its accounting to the actual entry type.
+func (opts EmitOpts) StorageRequest() recorder.StorageRequest {
+	var req recorder.StorageRequest
+	if opts.DecisionPhase == DecisionPhaseOutcome {
+		req.SettleStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID)
+	} else if opts.RequireStorage {
+		req.RequireStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent)
+	}
+	return req
 }

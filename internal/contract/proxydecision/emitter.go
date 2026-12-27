@@ -91,6 +91,7 @@ func SanitizeFromRedactor(rf recorder.RedactFunc) SanitizeFunc {
 // The proxy derives it from its receipt.EmitOpts; this package is transport
 // agnostic and never sees agent-controlled structs directly.
 type Decision struct {
+	Storage recorder.StorageRequest `json:"-"`
 	// ActionType labels the action class: "http_request", "mcp_tool_call",
 	// or "websocket_frame".
 	ActionType string
@@ -460,6 +461,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	if err != nil {
 		return fmt.Errorf("hash proxy_decision receipt: %w", err)
 	}
+	prescan.Storage = d.Storage
 	ticket, recordErr := e.contentStamper().AppendPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
 	if errors.Is(recordErr, contractreceipt.ErrNoDurableRecorder) {
 		return errors.New("proxy_decision recorder does not support durable writes")

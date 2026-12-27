@@ -88,6 +88,7 @@ type Emitter struct {
 	syncMu         sync.Mutex
 	capacity       *Capacity
 	written        int64
+	allocated      int64
 	reserved       int64
 	prepared       *PreparedRecord
 }
@@ -388,6 +389,11 @@ func (e *Emitter) prepareLocked(kind string, extra map[string]any, lease *Lease)
 		return nil, fmt.Errorf("marshal canonical AEL payload: %w", err)
 	}
 	size := int64(recordLineSize(len(canonical)))
+	if e.allocated > 0 && lease == nil && kind != closeRecordKind && e.reserved > 0 {
+		if err := e.reserveThrough(e.written + e.reserved + size + maxCloseBytes); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.checkRecordSpace(kind, size, lease); err != nil {
 		return nil, err
 	}
@@ -495,5 +501,36 @@ func (r *PreparedRecord) appendLocked(durable bool) error {
 			return fmt.Errorf("sync closed native AEL stream directory: %w", err)
 		}
 	}
+	return nil
+}
+
+// ReserveStorage backs the existing native run budget on its own file.
+// Leased appends transfer at most one reserved slot to written bytes.
+func (r *PreparedRecord) ReserveStorage() error {
+	if r == nil {
+		return nil
+	}
+	e := r.emitter
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.prepared != r || e.file == nil {
+		return ErrInvalidLease
+	}
+	end := e.written + e.reserved + maxCloseBytes
+	if r.lease == nil {
+		end += r.size
+	}
+	return e.reserveThrough(end)
+}
+
+func (e *Emitter) reserveThrough(end int64) error {
+	start := max(e.written, e.allocated)
+	if end <= start {
+		return nil
+	}
+	if err := recorder.ReserveFileSpace(e.file, start, end-start); err != nil {
+		return fmt.Errorf("%w: native log: %w", recorder.ErrReservation, err)
+	}
+	e.allocated = end
 	return nil
 }

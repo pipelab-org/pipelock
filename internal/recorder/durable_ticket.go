@@ -52,6 +52,9 @@ type DurableTicket struct {
 // the entry as recorded.
 func (r *Recorder) AppendDurableWithReceiptScanPreAdvance(e Entry, scan *ReceiptScan, advance func()) (*DurableTicket, error) {
 	if r.nop {
+		if scan != nil && scan.Storage.required {
+			return nil, ErrReservation
+		}
 		if advance != nil {
 			advance()
 		}

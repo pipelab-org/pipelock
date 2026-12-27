@@ -257,7 +257,10 @@ func (s *Stamper) Record(ctx context.Context, rec EntryRecorder, session string,
 // fields (chain position, timestamp, signature) are final. Content does not
 // depend on them, so a producer can scan outside its chain lock and bind the
 // result to the final bytes under it.
-type Prescan struct{ cs *recorder.ContentScan }
+type Prescan struct {
+	cs      *recorder.ContentScan
+	Storage recorder.StorageRequest `json:"-"`
+}
 
 // Prescan scans rcpt's content. A rejection is returned as an error, exactly
 // as Record would return it. A recorder that does not scan content needs no
@@ -307,11 +310,12 @@ func (s *Stamper) AppendPrescanned(ctx context.Context, rec EntryRecorder, sessi
 	if err != nil {
 		return nil, fmt.Errorf("marshal evidence receipt: %w", err)
 	}
-	var cs *recorder.ContentScan
+	w := evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable}
 	if pre != nil {
-		cs = pre.cs
+		w.pre = pre.cs
+		w.storage = pre.Storage
 	}
-	return recordEvidenceAs(ctx, s.contentProducer(), rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable, pre: cs})
+	return recordEvidenceAs(ctx, s.contentProducer(), rec, w)
 }
 
 func recordEvidence(ctx context.Context, rec EntryRecorder, session string, rcptJSON []byte, durable bool) error {
@@ -324,6 +328,7 @@ func recordEvidence(ctx context.Context, rec EntryRecorder, session string, rcpt
 
 // evidenceWrite is one serialized v2 receipt and how to persist it.
 type evidenceWrite struct {
+	storage  recorder.StorageRequest
 	session  string
 	rcptJSON []byte
 	durable  bool
@@ -359,6 +364,7 @@ func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, re
 	if err != nil {
 		return nil, err
 	}
+	scan.Storage = w.storage
 	if durable {
 		if r, ok := rec.(*recorder.Recorder); ok {
 			return r.AppendDurableWithReceiptScanPreAdvance(entry, &scan, nil)

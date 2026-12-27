@@ -1,0 +1,220 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package recorder
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+)
+
+// ErrReservation is a refusal before admitting a required action. It is
+// distinct from reaching the signed stream limit or losing an attempted write.
+var ErrReservation = errors.New("cannot reserve required evidence storage")
+
+// ReceiptOwner follows an admission through terminal and pending-reply
+// splits. The final release cancels unused holds without calling back into
+// the recorder under the native stream lock.
+type ReceiptOwner struct{ parts atomic.Int64 }
+
+func (o *ReceiptOwner) Retain() {
+	if o != nil {
+		o.parts.Add(1)
+	}
+}
+
+func (o *ReceiptOwner) Release() {
+	if o != nil {
+		o.parts.Add(-1)
+	}
+}
+
+type outcomeKey struct {
+	owner  *ReceiptOwner
+	action string
+	family string
+}
+
+// StorageRequest is runtime bookkeeping. It never enters an evidence record.
+type StorageRequest struct {
+	required bool
+	intent   bool
+	outcome  bool
+	key      outcomeKey
+}
+
+// RequireStorage binds the space check to this exact scanned append.
+// Single-phase decisions need a checkpoint but no later outcome.
+func (s *StorageRequest) RequireStorage(owner *ReceiptOwner, action string, paired bool) {
+	*s = StorageRequest{required: true, intent: paired, key: outcomeKey{owner: owner, action: action}}
+}
+
+// SettleStorage spends only the matching intent's outcome allowance.
+func (s *StorageRequest) SettleStorage(owner *ReceiptOwner, action string) {
+	*s = StorageRequest{outcome: true, key: outcomeKey{owner: owner, action: action}}
+}
+
+type storageWindow struct {
+	pending    map[outcomeKey]int
+	held       int
+	checkpoint bool
+	end        int64
+	spares     []*os.File
+}
+
+func (w *storageWindow) trim(n int) {
+	for len(w.spares) > n {
+		last := len(w.spares) - 1
+		_ = w.spares[last].Close()
+		w.spares = w.spares[:last]
+	}
+}
+
+func (w *storageWindow) reap() {
+	for k, n := range w.pending {
+		if k.owner != nil && k.owner.parts.Load() == 0 {
+			delete(w.pending, k)
+			w.held -= n
+		}
+	}
+}
+
+func (w *storageWindow) consume(k outcomeKey) {
+	if w.pending[k] > 0 {
+		w.held--
+		w.pending[k]--
+		if w.pending[k] == 0 {
+			delete(w.pending, k)
+		}
+	}
+}
+
+// reserveAppendLocked runs under the same lock and on the same descriptor
+// as the append. Interleaved decisions cannot spend another action's space.
+// An ordinary record leaves room for the checkpoint that closes its span.
+// An early checkpoint consumes that room before a new span starts.
+func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line int64) error {
+	w := &r.span.storage
+	if w.held == 0 && !req.required && !w.checkpoint {
+		return nil
+	}
+	w.reap()
+	pending := w.held
+	if req.intent {
+		pending++
+	}
+	if req.outcome && w.pending[req.key] > 0 {
+		pending--
+	}
+	if pending == 0 && !req.required && !w.checkpoint && w.held == 0 {
+		w.trim(0)
+		return nil
+	}
+	if err := r.ensureCheckpointBound(); err != nil {
+		return err
+	}
+	info, err := r.file.Stat()
+	if err != nil {
+		return err
+	}
+	start := info.Size()
+	after := start + line
+	const maxLine = int64(MaxEntryLineBytes + 1)
+	cp := int64(r.span.maxCheckpointBytes)
+	if cp > maxLine {
+		return ErrSerializedEntryTooLarge
+	}
+	// Each outstanding outcome may require a split immediately before it
+	// and a closing checkpoint. Adjacent outcomes share the boundary.
+	future := int64(pending) * (maxLine + cp)
+	records := 2 * pending
+	if !checkpoint {
+		future += cp
+		records++
+	}
+	remaining := max(0, r.cfg.MaxEntriesPerFile-r.fileEntryCount-1)
+	end := after + future
+	spares := 0
+	if end > MaxEvidenceReadFileBytes || records > remaining {
+		// At rollover the order and exact sizes are unknown. Count only
+		// whole worst-case lines guaranteed to fit on this and future shards.
+		slots := min(remaining, int((MaxEvidenceReadFileBytes-after)/maxLine))
+		perFile := min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine))
+		spares = (records - slots + perFile - 1) / perFile
+		end = min(MaxEvidenceReadFileBytes, after+min(future, int64(remaining)*maxLine))
+	}
+	if end > w.end {
+		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
+			return err
+		}
+		w.end = end
+	}
+	previous := len(w.spares)
+	for len(w.spares) < spares {
+		f, err := newSpare(r.cfg.Dir)
+		if err != nil {
+			w.trim(previous)
+			return fmt.Errorf("reserve rotation: %w", err)
+		}
+		w.spares = append(w.spares, f)
+		size := r.spareBytes()
+		if err := r.reserveSpace(f, 0, size); err != nil {
+			w.trim(previous)
+			return err
+		}
+	}
+	w.trim(spares)
+	return nil
+}
+
+func (w *storageWindow) appended(req StorageRequest, checkpoint bool) {
+	if req.intent {
+		if w.pending == nil {
+			w.pending = make(map[outcomeKey]int)
+		}
+		w.pending[req.key]++
+		w.held++
+	}
+	w.checkpoint = !checkpoint && (req.required || w.held > 0 || w.checkpoint)
+	if req.outcome {
+		w.consume(req.key)
+	}
+}
+
+func (r *Recorder) openSegment(path string) (*os.File, error) {
+	w := &r.span.storage
+	w.end = 0
+	flags := os.O_WRONLY | os.O_APPEND
+	if len(w.spares) == 0 {
+		return os.OpenFile(filepath.Clean(path), flags|os.O_CREATE, r.cfg.FileMode)
+	}
+	spare := w.spares[0]
+	info, err := spare.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := linkSpare(spare, path); err != nil {
+		return nil, fmt.Errorf("activate reserved evidence file: %w", err)
+	}
+	w.spares = w.spares[1:]
+	_ = spare.Close()
+	f, err := os.OpenFile(filepath.Clean(path), flags, r.cfg.FileMode)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(info, actual) {
+		_ = f.Close()
+		return nil, errors.Join(errors.New("reserved evidence file changed"), err)
+	}
+	w.end = r.spareBytes()
+	return f, nil
+}
+
+func (r *Recorder) spareBytes() int64 {
+	const maxLine = int64(MaxEntryLineBytes + 1)
+	return min(MaxEvidenceReadFileBytes, int64(min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine)+1))*maxLine)
+}

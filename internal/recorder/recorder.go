@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -133,6 +134,7 @@ type EntryObserver interface {
 // Each session has its own observed span. The size of a checkpoint depends
 // on the session name, the signer and the widths of its sequence numbers.
 type checkpointSpan struct {
+	storage            storageWindow
 	observedBytes      int
 	maxCheckpointBytes int
 }
@@ -238,6 +240,7 @@ type Recorder struct {
 
 	fileSync       func(*os.File) error
 	dirSync        func(string) error
+	reserveSpace   func(*os.File, int64, int64) error
 	durableCond    *sync.Cond
 	durableBatch   *durableBatch
 	durableSyncing bool
@@ -279,6 +282,7 @@ type Recorder struct {
 // detail bytes that may be written by this recorder. Its fields are private so
 // callers cannot manufacture a clean result.
 type ReceiptScan struct {
+	Storage  StorageRequest
 	recorder *Recorder
 	detail   []byte
 	// outer is the mirror derived by the detail's registered producer; nil
@@ -407,6 +411,7 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 		checkpointThreshold: safeUint64(cfg.CheckpointInterval, 1),
 		fileSync:            func(f *os.File) error { return f.Sync() },
 		dirSync:             directorysync.Sync,
+		reserveSpace:        ReserveFileSpace,
 		durablePending:      make(map[uint64]int),
 	}
 	r.durableCond = sync.NewCond(&r.mu)
@@ -585,6 +590,9 @@ func (r *Recorder) RecordWithReceiptScanPreAdvance(e Entry, scan *ReceiptScan, a
 
 func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.nop {
+		if scan != nil && scan.Storage.required {
+			return ErrReservation
+		}
 		if advance != nil {
 			advance()
 		}
@@ -998,7 +1006,12 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 			return Entry{}, err
 		}
 	}
-	if err := r.writeEncodedEntryLocked(data, e, notify, advance); err != nil {
+	var req StorageRequest
+	if scan != nil {
+		req = scan.Storage
+		req.key.family = e.Type
+	}
+	if err := r.writeEncodedEntryLocked(data, e, notify, advance, req); err != nil {
 		return Entry{}, fmt.Errorf("writing entry: %w", err)
 	}
 	if r.checkpointByteLimit > 0 {
@@ -1330,6 +1343,7 @@ func (r *Recorder) close() (retErr error) {
 
 	r.closed = true
 	defer func() {
+		r.span.storage.trim(0)
 		r.shutdownDone = true
 		if r.durableCond != nil {
 			r.durableCond.Broadcast()
@@ -1450,6 +1464,19 @@ func (r *Recorder) checkpointLineBytes(detail CheckpointDetail, hash string) (in
 	return len(checkpoint) + 1, nil
 }
 
+func (r *Recorder) ensureCheckpointBound() error {
+	if r.span.maxCheckpointBytes != 0 {
+		return nil
+	}
+	n, err := r.checkpointLineBytes(CheckpointDetail{
+		EntryCount: math.MaxUint64, FirstSeq: math.MaxUint64 - 1, LastSeq: math.MaxUint64 - 1,
+	}, strings.Repeat("0", hex.EncodedLen(sha256.Size)))
+	if err == nil {
+		r.span.maxCheckpointBytes = n
+	}
+	return err
+}
+
 // fitCheckpointSpanLocked runs only for a nonempty observed span. Keep an
 // entry that cannot fit even by itself on disk, isolated from its neighbors.
 // Reuse the encoded line on the common path without escrow or a split.
@@ -1462,13 +1489,8 @@ func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func()) ([]byte
 	// Measure the widest possible counters once per session. Only size a
 	// specific checkpoint on the slow path near the limit. LastSeq + 1
 	// is the checkpoint's own sequence number.
-	if r.span.maxCheckpointBytes == 0 {
-		r.span.maxCheckpointBytes, err = r.checkpointLineBytes(CheckpointDetail{
-			EntryCount: math.MaxUint64, FirstSeq: math.MaxUint64 - 1, LastSeq: math.MaxUint64 - 1,
-		}, entry.Hash)
-		if err != nil {
-			return nil, err
-		}
+	if err := r.ensureCheckpointBound(); err != nil {
+		return nil, err
 	}
 	remaining := r.checkpointByteLimit - r.span.observedBytes - len(data) - 1
 	if remaining >= r.span.maxCheckpointBytes {
@@ -1739,6 +1761,7 @@ func (r *Recorder) resumeSessionLocked(sessionID string) error {
 	r.seq = resumedSeq
 	r.prevHash = resumedPrevHash
 	r.sinceCheckpoint = 0
+	r.span.storage.trim(0)
 	r.span = checkpointSpan{}
 	r.firstSeqInSpan = resumedFirstSeqInSpan
 	r.lastFileName, r.lastFileSize = resumedFile, resumedFileSize
@@ -1928,7 +1951,7 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 	if err := InspectEvidenceTail(path, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, r.cfg.FileMode)
+	f, err := r.openSegment(path)
 	if err != nil {
 		return err
 	}
@@ -1966,7 +1989,7 @@ func (r *Recorder) writeEntryBounded(e Entry, notify bool, advance func()) error
 	if err != nil {
 		return err
 	}
-	return r.writeEncodedEntryLocked(data, e, notify, advance)
+	return r.writeEncodedEntryLocked(data, e, notify, advance, StorageRequest{})
 }
 
 func marshalBoundedEntry(e Entry) ([]byte, error) {
@@ -1980,10 +2003,10 @@ func marshalBoundedEntry(e Entry) ([]byte, error) {
 	return data, nil
 }
 
-func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, advance func()) error {
-	// Advance only after the exact bytes to be written pass the size check.
-	// A subsequent storage failure must leave a detectable chain gap.
-	if advance != nil {
+func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, advance func(), req StorageRequest) error {
+	// A deterministic reservation refusal has not attempted a signed write.
+	// Preserve advance-before-persist for all other storage failures.
+	if advance != nil && !req.required {
 		advance()
 	}
 	lineBytes := int64(len(data)) + int64(len("\n"))
@@ -2010,7 +2033,18 @@ func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, ad
 	if err := r.ensureEntryCapacityLocked(e.SessionID, e.Sequence, lineBytes); err != nil {
 		return err
 	}
-	return r.writeEntryData(data, e, notify)
+	checkpoint := e.Type == checkpointType
+	if err := r.reserveAppendLocked(req, checkpoint, lineBytes); err != nil {
+		return fmt.Errorf("%w: %w", ErrReservation, err)
+	}
+	if req.required && advance != nil {
+		advance()
+	}
+	if err := r.writeEntryData(data, e, notify); err != nil {
+		return err
+	}
+	r.span.storage.appended(req, checkpoint)
+	return nil
 }
 
 func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
