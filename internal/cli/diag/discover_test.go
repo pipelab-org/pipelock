@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/setup"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -1009,7 +1010,8 @@ command = "demo"
 	}
 }
 
-func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
+func mixedWrapperHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"local":{"command":"demo"}}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -1020,6 +1022,51 @@ func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("[mcp_servers.remote]\nurl = \"https://tools.example/mcp\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return home
+}
+
+func TestDiscoverGenerateRejectsManagedMetrics(t *testing.T) {
+	home := mixedWrapperHome(t)
+	policy := writeWrapperPolicy(t)
+	const exposure = `containment:
+  metrics_exposure:
+    allow_full_metrics: true
+    allowed_source_cidrs: [192.0.2.0/24]
+    owner: operations
+    reason: managed scraper
+    expires_at: %q
+`
+	managed := "metrics_listen: 192.0.2.10:9091\n" + fmt.Sprintf(exposure, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(policy, []byte(managed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preview := func(path string) (string, error) {
+		var out bytes.Buffer
+		cmd := DiscoverCmd()
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs([]string{"--generate", "--home", home, "--config", path})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	out, err := preview(policy)
+	if err == nil || cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "containment.metrics_exposure") ||
+		!strings.Contains(err.Error(), "--config PATH") || !strings.Contains(err.Error(), "metrics_listen") ||
+		strings.Contains(err.Error(), "managed scraper") || !strings.Contains(out, "MCP Servers: 2 total") || strings.Contains(out, "After:") {
+		t.Fatalf("expected inventory and safe recovery without replacements, got %v\n%s", err, out)
+	}
+	out, err = preview(writeWrapperPolicy(t))
+	requireUnprotectedExit(t, err)
+	if strings.Count(out, "After:") != 2 {
+		t.Fatalf("expected both replacements with a separate config, got %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Clean(policy)); err != nil || string(got) != managed {
+		t.Fatalf("managed config changed or unreadable: %v", err)
+	}
+}
+
+func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
+	home := mixedWrapperHome(t)
 	policy := writeWrapperPolicy(t)
 	door := fmt.Sprintf("mcp_door:\n  enabled: true\n  issuer: https://issuer.example\n  audience: https://resource.example/mcp\n  mode: jwt\n  jwks_file: %q\n", filepath.Join(home, "keys.json"))
 	if err := os.WriteFile(policy, []byte(door), 0o600); err != nil {

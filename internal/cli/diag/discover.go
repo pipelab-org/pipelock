@@ -178,6 +178,9 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 	if cfg.MCPDoor.Enabled {
 		return wrapperConfig{}, fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", resolved)
 	}
+	if cfg.MetricsListen != "" && cfg.Containment.MetricsExposure != nil {
+		return wrapperConfig{}, fmt.Errorf("config %q uses containment.metrics_exposure, which standalone MCP wrappers cannot enforce. Keep the managed config unchanged. Pass --config PATH with a separate wrapper config that keeps your request policy and omits metrics_listen", resolved)
+	}
 	return wrapperConfig{
 		path:           resolved,
 		metricsEnabled: cfg.MetricsListen != "",
