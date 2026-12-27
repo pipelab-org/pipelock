@@ -976,6 +976,39 @@ func TestDiscoverGenerateWithoutSavedConfig(t *testing.T) {
 	}
 }
 
+func TestDiscoverGenerateMixedRepairs(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const client = `{"mcpServers":{"old":{"command":"missing-pipelock","args":["mcp","proxy","--","demo"]},"new":{"url":"https://tools.example/mcp"}}}`
+	const tomlClient = `[mcp_servers.existing]
+command = "missing-pipelock"
+args = ["mcp", "proxy", "--config", "old policy.yaml", "--", "demo"]
+[mcp_servers.fresh]
+command = "demo"
+`
+	for path, content := range map[string]string{".claude.json": client, ".codex/config.toml": tomlClient} {
+		if err := os.WriteFile(filepath.Join(home, path), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", filepath.Join(home, "missing.yaml")})
+	err := cmd.Execute()
+	got := out.String()
+	if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "not found") ||
+		strings.Count(got, "After:") != 2 || !strings.Contains(got, "Server: old ") ||
+		!strings.Contains(got, "Server: existing ") || !strings.Contains(got, "Existing wrappers only") ||
+		strings.Contains(got, "Server: new ") || strings.Contains(got, "Server: fresh ") ||
+		strings.Contains(got, "missing.yaml") {
+		t.Fatalf("expected only command repairs and a config error, got %v\n%s", err, got)
+	}
+}
+
 func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"local":{"command":"demo"}}}`), 0o600); err != nil {
@@ -1019,20 +1052,21 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 	const operatorAPI = "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n"
 	const noDefer = "defer:\n  enabled: false\n"
 	for _, tc := range []struct {
-		yaml                                     string
-		metrics, api, v3, auto, chains, relative int
+		yaml                                              string
+		metrics, api, v3, auto, chains, relative, journal int
 	}{
 		{yaml: "mode: balanced\n"},
 		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
 		{yaml: operatorAPI, api: 1},
 		{yaml: operatorAPI + noDefer},
 		{yaml: operatorAPI + noDefer + "session_profiling:\n  enabled: true\n", api: 1},
-		{yaml: recorder(dir, key), auto: 1},
-		{yaml: recorder("recorder", key), relative: 1, auto: 1},
-		{yaml: recorder(dir, "signing.key"), relative: 1, auto: 1},
+		{yaml: recorder(dir, key), auto: 1, journal: 1},
+		{yaml: recorder("recorder", key), relative: 1, auto: 1, journal: 1},
+		{yaml: recorder(dir, "signing.key"), relative: 1, auto: 1, journal: 1},
 		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
-		{yaml: recorder(dir, key) + "  receipt_format: legacy\n"},
-		{yaml: recorder(dir, key) + "  receipt_chains: 1\n", auto: 1},
+		{yaml: recorder(dir, key) + "  receipt_format: legacy\n", journal: 1},
+		{yaml: "flight_recorder:\n  enabled: false\n  dir: recorder\n" + noDefer, relative: 1, journal: 1},
+		{yaml: recorder(dir, key) + "  receipt_chains: 1\n", auto: 1, journal: 1},
 		{yaml: recorder(dir, key) + "  receipt_chains: 2\n", chains: 1},
 	} {
 		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
@@ -1047,6 +1081,7 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		got := out.String()
 		if strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
 			strings.Count(got, "already uses v3") != tc.auto ||
+			strings.Count(got, "pending calls") != tc.journal ||
 			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
 			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
 			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
@@ -1066,7 +1101,7 @@ func TestDiscoverGenerateNamesRelativePaths(t *testing.T) {
 		settings   []string
 	}{
 		{"recorder", "flight_recorder:\n  dir: '%[1]srec'\n  signing_key_path: '%[1]skey'\n", []string{"flight_recorder.dir", "flight_recorder.signing_key_path"}},
-		{"recorder off", "flight_recorder:\n  enabled: false\n  dir: '%[1]srec'\n", nil},
+		{"recorder off", "flight_recorder:\n  enabled: false\n  dir: '%[1]srec'\n", []string{"flight_recorder.dir"}},
 		{"kill switch", "kill_switch:\n  sentinel_file: '%[1]skill'\n", []string{"kill_switch.sentinel_file"}},
 		{"rules", "rules:\n  rules_dir: '%[1]srules'\n", []string{"rules.rules_dir"}},
 		{"integrity", "mcp_binary_integrity:\n  enabled: true\n  manifest_path: '%[1]sm.json'\n  signature_path: '%[1]sm.sig'\n", []string{"mcp_binary_integrity.manifest_path"}},

@@ -97,10 +97,12 @@ Examples:
 
 			if generate {
 				policy, err := wrapperConfigForPreview(report, configPath, cmd.Flags().Changed("home"), findConfig)
+				// Command-only repairs preserve the existing arguments and do
+				// not depend on the policy selected for new wrappers.
+				printDiscoverGenerate(cmd, report, policy)
 				if err != nil {
 					return cliutil.ExitCodeError(2, err)
 				}
-				printDiscoverGenerate(cmd, report, policy)
 			}
 
 			if report.Summary.Unprotected > 0 || report.Summary.Unknown > 0 || report.Summary.Unconfirmed > 0 || report.Summary.ParseErrors > 0 {
@@ -129,6 +131,7 @@ type wrapperConfig struct {
 	metricsEnabled bool
 	apiListen      bool
 	relativePaths  []string // Setting names that depend on the client's working directory.
+	recorderDir    bool
 	receiptGroup   bool
 	v3Requested    bool
 	autoFormat     bool
@@ -184,6 +187,7 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 		metricsEnabled: cfg.MetricsListen != "",
 		apiListen:      cfg.KillSwitch.APIListen != "" && (cfg.Defer.Enabled || cfg.SessionProfiling.Enabled),
 		relativePaths:  clientRelativePaths(cfg),
+		recorderDir:    rec.Dir != "",
 		receiptGroup:   rec.Enabled && rec.Dir != "" && rec.ReceiptChainCount() > 1,
 		v3Requested:    rec.ReceiptFormat == config.ReceiptFormatV3,
 		autoFormat:     rec.Enabled && rec.Dir != "" && rec.ReceiptFormat == "",
@@ -200,7 +204,8 @@ func clientRelativePaths(cfg *config.Config) []string {
 		name, path string
 		used       bool
 	}{
-		{"flight_recorder.dir", rec.Dir, rec.Enabled},
+		// MCP restart recovery uses the directory even with recording off.
+		{"flight_recorder.dir", rec.Dir, true},
 		{"flight_recorder.signing_key_path", rec.SigningKeyPath, rec.Enabled},
 		{"kill_switch.sentinel_file", cfg.KillSwitch.SentinelFile, true},
 		{"rules.rules_dir", cfg.Rules.RulesDir, true},
@@ -330,7 +335,7 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 	}
 
 	for _, s := range report.Servers {
-		if s.Protection != discover.Unprotected {
+		if s.Protection != discover.Unprotected || (policy.path == "" && s.NeedsWrapperConfig()) {
 			continue
 		}
 		if !printed {
@@ -340,6 +345,8 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			_, _ = fmt.Fprintln(w, "No files changed. Review each change, keep unrelated settings, then restart the client and try a tool.")
 			if policy.path != "" {
 				_, _ = fmt.Fprintln(w, "New wrappers read the config at launch. Use a file and folders only trusted people can change.")
+			} else {
+				_, _ = fmt.Fprintln(w, "Existing wrappers only. Keep their arguments and check the config they already name.")
 			}
 			if policy.metricsEnabled {
 				_, _ = fmt.Fprintln(w, "Warning: metrics_listen opens an unauthenticated listener. Each running proxy needs its own port. Use separate configs or omit metrics_listen in a shared wrapper config.")
@@ -355,8 +362,11 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 				_, _ = fmt.Fprintln(w, "Warning: with flight_recorder.receipt_chains above 1, a recorder directory accepts one running proxy at a time. Give each proxy its own flight_recorder.dir in a separate config.")
 			case policy.v3Requested:
 				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails.")
-			case policy.autoFormat:
-				_, _ = fmt.Fprintln(w, "If the recorder directory already uses v3, each running proxy needs its own flight_recorder.dir.")
+			case policy.recorderDir:
+				_, _ = fmt.Fprintln(w, "Give each running proxy its own flight_recorder.dir in a separate config. A second proxy can close another proxy's pending calls at startup.")
+				if policy.autoFormat {
+					_, _ = fmt.Fprintln(w, "If the directory already uses v3, a second writer cannot start.")
+				}
 			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true
