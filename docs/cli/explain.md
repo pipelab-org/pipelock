@@ -89,7 +89,7 @@ untrusted log content before printing it.
 
 The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 
-When the selected HTTP record shows a 4xx or 5xx status, the summary includes it. For intercepted requests, `SENT` means Pipelock observed an upstream write or response. Pipelock can still withhold the reply, so the timing record alone can't tell you who returned the error. The summary also shows a recorded cancellation. A separate block under the same request ID takes priority and keeps its own reason.
+When the selected HTTP record shows a 4xx or 5xx status, the summary includes it. For intercepted requests, `SENT` means Pipelock observed an upstream write or response. Pipelock can still withhold the reply, so the timing record alone can't tell you who returned the error. The summary also shows a recorded cancellation. If the connection opening remains the reported event, the summary labels any error or cancellation from the first request inside that connection separately. A separate block under the same request ID takes priority and keeps its own reason.
 
 The report only describes the recorded outcome. A response finding logged with `warn` is reported as warned, and a rewritten response is reported as modified. An operator-approved response is reported as allowed with a note that the scan found a match.
 

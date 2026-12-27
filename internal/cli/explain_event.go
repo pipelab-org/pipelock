@@ -462,6 +462,14 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	interceptSent := eventName == string(audit.EventInterceptHTTP) && hasUpstreamTiming && upstreamMS >= 0
 	switch eventName {
 	case string(audit.EventInterceptHTTP):
+		// Without upstream timing, the opener may remain primary. Describe
+		// the first inner request separately without changing its verdict.
+		if !c.inspectedInside && !interceptSent && (c.first.Event == string(audit.EventTunnelOpen) ||
+			(c.first.Event == string(audit.EventAnomaly) && c.first.Scanner == explainEventScannerTLSIntercept)) {
+			if note := explainEventHTTPNote(eventName, raw); note != "" {
+				c.first.httpNote = "First request inside the connection: " + note
+			}
+		}
 		c.inspectedInside = true
 		// An invalid field is not proof either way. Only use it to
 		// suppress an assertion that nothing was sent.

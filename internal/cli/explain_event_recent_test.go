@@ -1260,6 +1260,8 @@ func TestExplainEventHTTPAttribution(t *testing.T) {
 		{"ambiguous", []string{`{"event":"intercept_http","request_id":"r","status_code":403}`}, "HTTP 403", "Pipelock stopped"},
 		{"forward", []string{`{"event":"forward_http","request_id":"r","status_code":502}`}, "HTTP 502", "Pipelock stopped"},
 		{"approval", []string{sent, denied}, "outside the granted task", "HTTP 429"},
+		{"later send", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`, sent}, "HTTP 429", "request canceled"},
+		{"approval with remedy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired; additional detail)"}`}, "outside the granted task", "additional detail"},
 		{"different policy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`}, "other policy", "granted task"},
 		{"malformed", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":"429","request_canceled":"true"}`}, "no final decision", "HTTP 429"},
 	} {
@@ -1278,6 +1280,59 @@ func TestExplainEventHTTPAttribution(t *testing.T) {
 				if !strings.Contains(summary, tc.want) || strings.Contains(summary, tc.absent) {
 					t.Errorf("summary = %q, want %q without %q", summary, tc.want, tc.absent)
 				}
+			}
+		})
+	}
+}
+
+func TestExplainEventInterceptedRefusalAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		denied     bool
+	}{
+		{"canceled", "First request inside the connection: HTTP 503 (source unknown), request canceled", false},
+		{"task refusal", "outside the granted task", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			connect, err := audit.NewConnectLogContext("api.vendor.example:443", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := audit.NewHTTPLogContext(http.MethodPost, "https://api.vendor.example", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger.LogAnomaly(connect, "tls_intercept", "TLS MITM interception active", 0)
+			if tc.denied {
+				logger.LogTaintDecision(request, audit.TaintDecision{Decision: "ask", Reason: "task_permission_required"})
+				logger.LogBlocked(request, scanner.AuditTaintPolicy, "task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired)")
+				logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusForbidden})
+			} else {
+				logger.LogRequestCanceled(request, "context canceled")
+				logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusServiceUnavailable, RequestCanceled: true})
+			}
+			path := writeAuditLines(t, buf.String())
+			recent := recentJSON(t, "--log", path).Events[0]
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []string{recent.Summary, report.Summary} {
+				if !strings.Contains(summary, tc.want) || strings.Contains(summary, "retired") || strings.Contains(summary, "HTTP 403") {
+					t.Errorf("unexpected summary %q", summary)
+				}
+			}
+			if recent.Sent || report.NotSent || (tc.denied && report.Event != "blocked") || (!tc.denied && (report.Event != "anomaly" || recent.Outcome != explainEventOutcomeUnknown)) {
+				t.Errorf("unexpected primary event %s or outcome %s", report.Event, recent.Outcome)
 			}
 		})
 	}

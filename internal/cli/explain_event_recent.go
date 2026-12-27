@@ -236,7 +236,7 @@ func (report explainEventReport) withHTTPNote(summary string) string {
 	if summary == "" {
 		return report.httpNote
 	}
-	return report.httpNote + ". " + summary
+	return report.httpNote + " — " + summary
 }
 
 // explainEventSentWithoutDecision reports a recorded upstream send for the
@@ -375,7 +375,10 @@ func explainEventFindingReason(report explainEventReport) string {
 	}
 	switch report.Scanner {
 	case scanner.AuditTaintPolicy:
-		if reason, _ := session.TaskApprovalRefusal(); report.Reason == reason {
+		// Intercepted requests include the standard detail in parentheses.
+		reason, detail := session.TaskApprovalRefusal()
+		if report.Reason == reason || report.Reason == reason+" ("+detail+")" ||
+			(strings.HasPrefix(report.Reason, reason+" ("+detail+"; ") && strings.HasSuffix(report.Reason, ")")) {
 			return "the action was outside the granted task and interactive approval was unavailable"
 		}
 	case scanner.ScannerSSRFMetadata:
