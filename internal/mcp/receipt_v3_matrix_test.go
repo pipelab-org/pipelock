@@ -548,7 +548,7 @@ func exerciseMCPV3Row(t *testing.T, row v3MCPMatrixRow) {
 		}
 		if row.path == "WebSocket upstream" {
 			return runMCPMatrixWS(t, ctx, in, client, opts, mcpMatrixWSPeer{
-				reply: reply, seen: seen, priorIntent: priorIntent, dir: writerOpts.Dir,
+				reply: reply, seen: seen, priorIntent: priorIntent, dir: writerOpts.Dir, logW: &bridgeLog,
 				truncated: row.scenario == "upstream closes mid-response", withheld: admissionDenied,
 			})
 		}
@@ -625,6 +625,9 @@ func exerciseMCPV3Row(t *testing.T, row v3MCPMatrixRow) {
 	}
 	if wantSend != (len(upstream) != 0) {
 		t.Fatalf("request observed = %s, want sent %t; receipts: %+v", upstream, wantSend, actions)
+	}
+	if row.path == "WebSocket upstream" && !wantSend && strings.Contains(bridgeLog.String(), "Check the destination") {
+		t.Errorf("missing-reply warning for an unsent call: %s", bridgeLog.String())
 	}
 	if row.scenario == "media/redaction rewrite" && (!bytes.Contains(upstream, []byte(mcpPlaceholderAWS)) || bytes.Contains(upstream, []byte(mcpRedactionSecret()))) {
 		t.Fatalf("upstream request did not apply redaction: %s", upstream)
@@ -927,6 +930,7 @@ func exerciseMCPV3GET(t *testing.T, row v3MCPMatrixRow) {
 type mcpMatrixWSPeer struct {
 	reply, seen, priorIntent, dir string
 	truncated, withheld           bool
+	logW                          io.Writer
 }
 
 func runMCPMatrixWS(t *testing.T, ctx context.Context, in io.Reader, out io.Writer, opts MCPProxyOpts, peer mcpMatrixWSPeer) error {
@@ -980,7 +984,10 @@ func runMCPMatrixWS(t *testing.T, ctx context.Context, in io.Reader, out io.Writ
 			_ = wr.Close()
 		}
 	}()
-	return RunWSProxy(ctx, rd, out, io.Discard, wsURL(srv), opts)
+	if peer.logW == nil {
+		peer.logW = io.Discard
+	}
+	return RunWSProxy(ctx, rd, out, peer.logW, wsURL(srv), opts)
 }
 
 type mcpMatrixReplySignal struct {
@@ -1559,9 +1566,13 @@ func TestMCPV3WebSocketSendWithoutReply(t *testing.T) {
 			defer peer.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 			defer cancel()
-			err := RunWSProxy(ctx, strings.NewReader(tc.request+"\n"), client, io.Discard, wsURL(peer), opts)
+			var logs syncBuffer
+			err := RunWSProxy(ctx, strings.NewReader(tc.request+"\n"), client, &logs, wsURL(peer), opts)
 			if !tc.upgrade && err == nil {
 				t.Fatal("refused handshake returned success")
+			}
+			if strings.Contains(logs.String(), "Check the destination") {
+				t.Fatalf("unexpected missing-reply warning for %s: %s", tc.name, logs.String())
 			}
 			if tc.upgrade {
 				select {
@@ -1612,9 +1623,13 @@ func TestMCPV3WebSocketWriteFailureSettlesUnknown(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 	defer cancel()
-	err := RunWSProxy(ctx, strings.NewReader(jsonToolsCallEcho+"\n"), client, io.Discard, wsURL(peer), opts)
+	var logs syncBuffer
+	err := RunWSProxy(ctx, strings.NewReader(jsonToolsCallEcho+"\n"), client, &logs, wsURL(peer), opts)
 	if !errors.Is(err, errSettlementFault) {
 		t.Fatalf("write failure returned %v", err)
+	}
+	if got := strings.Count(logs.String(), "Check the destination"); got != 1 {
+		t.Fatalf("want one warning after an attempted write, got %d: %s", got, logs.String())
 	}
 	for _, action := range localMCPReceiptActions(t, writer, client.dir) {
 		if action.EffectBoundary == mcpUpstreamSendBoundary && action.OutcomeClass == "attempt_unknown" {

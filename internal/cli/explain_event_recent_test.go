@@ -827,6 +827,7 @@ func TestExplainEvent_MCPIncompleteEvidence(t *testing.T) {
 		{"unreadable line", []string{"not json", request}},
 		{"no direction", []string{strings.Replace(request, `"direction":"input",`, "", 1)}},
 		{"unconfirmed input", []string{strings.Replace(request, "mcp_tool_policy", "mcp_redirect", 1)}},
+		{"deferred release", []string{strings.Replace(request, "mcp_tool_policy", scanner.AuditMCPDefer, 1)}},
 		{"old reply", []string{`{"event":"blocked","method":"MCP","resource":"[redacted]","scanner":"response_scan","request_id":"r"}`}},
 		{"missing hint", []string{timeout + `}`}},
 		{"old hint", []string{timeout + `,"remediation_hint":"` + oldHint + `"}`}},
@@ -863,6 +864,15 @@ func TestExplainEvent_MCPIncompleteEvidence(t *testing.T) {
 func TestExplainEvent_MCPBlockKeepsCause(t *testing.T) {
 	for _, tc := range []struct{ direction, scanner, reason, want string }{
 		{"input", scanner.AuditMCPToolPolicy, "MCP tool policy blocked", "before forwarding it: MCP tool policy blocked."},
+		{"input", scanner.ScannerBlocklist, "domain_blocklist", "before forwarding it: destination is on the blocklist."},
+		{"input", scanner.ScannerDLP, "dlp_match", "before forwarding it: the request may contain a secret."},
+		{"input", scanner.AuditChainDetection, "review before publish", "before forwarding it: review before publish."},
+		{"input", scanner.ScannerDenialOfWallet, "tool budget exceeded", "before forwarding it: tool budget exceeded."},
+		{"input", scanner.AuditMCPSessionBinding, "MCP session binding blocked", "before forwarding it: MCP session binding blocked."},
+		{"input", scanner.ScannerDataBudget, "data_budget", "before forwarding it: data budget exceeded."},
+		{"input", scanner.AuditToolScanning, "tool definition changed", "before forwarding it: tool definition changed."},
+		{"input", scanner.AuditRedaction, "MCP redaction blocked the request", "before forwarding it: MCP redaction blocked the request."},
+		{"response", scanner.ScannerBlocklist, "domain_blocklist", "The record does not show"},
 		{"input", scanner.AuditKillSwitch, "MCP kill switch active", "MCP traffic: MCP kill switch active. The record does not show"},
 		{"response", scanner.AuditResponseScan, "prompt injection detected", "reply: prompt injection detected. The action may have"},
 		{"response", scanner.AuditToolScanning, "tool definition changed", "MCP traffic: tool definition changed. The record does not show"},
@@ -873,6 +883,12 @@ func TestExplainEvent_MCPBlockKeepsCause(t *testing.T) {
 			recent := recentJSON(t, "--log", log)
 			if len(recent.Events) != 1 || !strings.Contains(recent.Events[0].Summary, tc.want) {
 				t.Fatalf("want %q, got %+v", tc.want, recent.Events)
+			}
+			out, err := runExplainCmd(t, "event", "r", "--json", "--log", log)
+			var report explainEventReport
+			if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.NotSent ||
+				report.Summary != recent.Events[0].Summary || report.Reason != tc.reason {
+				t.Fatalf("inconsistent MCP explanation: %v, %s", err, out)
 			}
 		})
 	}

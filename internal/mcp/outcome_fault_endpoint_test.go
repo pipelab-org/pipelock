@@ -161,6 +161,14 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 	t.Cleanup(func() { _ = feed.Close() })
 	out := settlementOutput{p: p, written: make(chan struct{}, 3), refused: make(chan struct{}, 1)}
 	var logs syncBuffer
+	if p.cell.bridge() && !p.cell.notification {
+		// A client that stopped reading may never let this write finish.
+		out.beforeError = func() {
+			if !strings.Contains(logs.String(), "Check the destination") {
+				t.Error("missing tool guidance before writing the local upstream error")
+			}
+		}
+	}
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Log(logs.String())

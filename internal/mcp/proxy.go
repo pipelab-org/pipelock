@@ -357,21 +357,13 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 	interruptNativeOutput(clientOut)
 }
 
-func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) bool {
-	if o.Method != methodToolsCall {
-		return false
-	}
+func logMissingToolReply(logW io.Writer) {
 	logAsync(logW, "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n")
-	return true
 }
 
-// A dropped connection may leave no audit event. Give one bounded warning
-// per drain, even with the recorder off, without logging call IDs or arguments.
-func warnPendingTools(logW io.Writer, pending []PendingRequestOutcome) {
-	for _, p := range pending {
-		if p.Outcome.warnMissingToolReply(logW) {
-			return
-		}
+func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
+	if o.Method == methodToolsCall {
+		logMissingToolReply(logW)
 	}
 }
 
@@ -380,9 +372,14 @@ func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer,
 		return
 	}
 	requests := tracker.DrainPendingOutcomes()
-	// Warn first. A client that stopped reading can stall the replies past exit.
+	// Warn once before a client that stopped reading can stall the replies.
 	if !opts.auditsReplyFailure() {
-		warnPendingTools(logW, requests)
+		for _, pending := range requests {
+			if pending.Outcome.Method == methodToolsCall {
+				logMissingToolReply(logW)
+				break
+			}
+		}
 	}
 	for _, pending := range requests {
 		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
@@ -425,11 +422,14 @@ func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts
 	if reason == "upstream_closed" && opts.nativeCapacityStopError() != nil {
 		reason = nativeCapacityReason
 	}
-	requests := tracker.DrainPendingOutcomes()
-	for _, pending := range requests {
+	var missingToolReply bool
+	for _, pending := range tracker.DrainPendingOutcomes() {
 		pending.Outcome.settle(logW, opts, "incomplete", -1, reason)
+		missingToolReply = missingToolReply || pending.Outcome.Method == methodToolsCall
 	}
-	warnPendingTools(logW, requests)
+	if missingToolReply {
+		logMissingToolReply(logW)
+	}
 }
 
 // isResponse returns true if msg is a JSON-RPC response (has "result" or "error"

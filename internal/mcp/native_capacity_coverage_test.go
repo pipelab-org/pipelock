@@ -299,7 +299,7 @@ func TestEmitTrackedIncompleteOutcomeReleasesNativeReservation(t *testing.T) {
 	if err := trackNativeOutcome(tracker, id, TrackedRequestOutcome{Receipt: parent, Method: methodToolsCall}); err != nil {
 		t.Fatal(err)
 	}
-	emitTrackedIncompleteOutcome(io.Discard, tracker, id, "scan_error", MCPProxyOpts{})
+	emitTrackedIncompleteOutcome(io.Discard, tracker, id, MCPProxyOpts{})
 	if _, stillTracked := tracker.Consume(id); stillTracked {
 		t.Fatal("incomplete outcome remained tracked")
 	}

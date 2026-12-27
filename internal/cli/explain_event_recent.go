@@ -227,6 +227,8 @@ var explainEventDLPReasonRe = regexp.MustCompile(`(?i)DLP match: (.+?)(?: \((?:c
 // before inspection completed.
 const explainEventUnfinishedSummary = "the data being sent could not be fully inspected"
 
+const explainEventGenericSecret = "secret or credential"
+
 // explainEventSecretName names the credential pattern behind a DLP refusal, or
 // returns "" when this event is not one.
 func explainEventSecretName(report explainEventReport) string {
@@ -250,7 +252,7 @@ func explainEventSecretName(report explainEventReport) string {
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
 		return m[1]
 	}
-	return "secret or credential"
+	return explainEventGenericSecret
 }
 
 // explainEventBodyNonSecretReason reports a body_dlp refusal reason whose
@@ -326,7 +328,14 @@ func explainEventShortReason(report explainEventReport) string {
 	default:
 		return report.Outcome
 	}
+	return explainEventFindingReason(report)
+}
+
+func explainEventFindingReason(report explainEventReport) string {
 	if name := explainEventSecretName(report); name != "" {
+		if report.mcpDirection == "input" && name == explainEventGenericSecret {
+			return "the request may contain a secret"
+		}
 		return "looks like it contains a secret: " + name
 	}
 	if report.unfinished {
@@ -343,6 +352,10 @@ func explainEventShortReason(report explainEventReport) string {
 		return "destination is not on the allowlist"
 	case scanner.ScannerRateLimit:
 		return "too many requests in a short time"
+	case scanner.ScannerDataBudget:
+		if report.mcpDirection == "input" {
+			return "data budget exceeded"
+		}
 	case scanner.ScannerEntropy, scanner.ScannerSubdomainEntropy:
 		return "address contains random-looking text"
 	}
@@ -353,22 +366,22 @@ func explainEventShortReason(report explainEventReport) string {
 }
 
 // A response block says what Pipelock withheld. It cannot establish whether
-// the action took effect. Some input decisions also follow local processing
-// (for example a redirect), so only identify known pre-forward checks.
-// Keep the recorded cause: the recent list shows nothing else about why.
+// the action took effect. Keep the cause in the summary for the recent list.
 func explainEventMCPBlock(report explainEventReport) string {
 	const check = " Check the destination before repeating the action."
-	cause := "."
-	if reason := strings.TrimSuffix(report.Reason, "."); reason != "" {
-		cause = ": " + reason + "."
+	beforeSend := report.mcpDirection == "input" && explainEventMCPPreForward(report.Scanner)
+	reason := report.Reason
+	if beforeSend && reason != "" {
+		reason = explainEventFindingReason(report)
 	}
-	switch report.mcpDirection {
-	case "input":
-		switch report.Scanner {
-		case scanner.AuditMCPToolPolicy, scanner.AuditMCPInputDLP, scanner.AuditMCPInputInjection, scanner.AuditMCPInputInspection:
-			return "Pipelock refused the MCP request before forwarding it" + cause
-		}
-	case "response":
+	cause := "."
+	if text := strings.TrimSuffix(reason, "."); text != "" {
+		cause = ": " + text + "."
+	}
+	if beforeSend {
+		return "Pipelock refused the MCP request before forwarding it" + cause
+	}
+	if report.mcpDirection == "response" {
 		switch report.Scanner {
 		case scanner.AuditResponseScan:
 			return "Pipelock withheld the MCP reply" + cause + " The action may have taken effect." + check
@@ -379,6 +392,21 @@ func explainEventMCPBlock(report explainEventReport) string {
 		}
 	}
 	return "Pipelock blocked MCP traffic" + cause + " The record does not show whether the action took effect." + check
+}
+
+// Only include labels that the MCP input path emits before a send. Other
+// input records can describe a redirect handler or a failed deferred release.
+func explainEventMCPPreForward(label string) bool {
+	switch label {
+	case scanner.AuditMCPToolPolicy, scanner.AuditMCPInputDLP, scanner.AuditMCPInputInjection, scanner.AuditMCPInputInspection,
+		scanner.AuditAddressProtection, scanner.AuditMCPSessionBinding, scanner.AuditChainDetection, scanner.AuditSessionAnomaly,
+		scanner.AuditToolScanning, scanner.AuditRedaction, scanner.AuditAdaptiveEnforcement, scanner.AuditA2AScan,
+		scanner.AuditMCPProtocol, scanner.AuditContract, scanner.AuditMediationEnvelope, scanner.AuditAirlock,
+		scanner.AuditRequestPolicy, scanner.AuditFrozenTool,
+		scanner.ScannerDenialOfWallet, scanner.ScannerParser, scanner.ScannerContext, scanner.ScannerDataBudget:
+		return true
+	}
+	return explainEventURLCheck(label)
 }
 
 func explainEventIsTunnel(report explainEventReport) bool {
@@ -432,14 +460,19 @@ func explainEventNotSent(report explainEventReport) bool {
 	if !strings.Contains(report.Target, "://") && report.Method != http.MethodConnect {
 		return false
 	}
-	switch report.Scanner {
+	if report.Scanner == scanner.ScannerBodyDLP {
+		// HTTP bodies are held and scanned whole before anything is forwarded.
+		return strings.HasPrefix(report.Target, "http") && strings.HasPrefix(report.Reason, explainEventBodySecretPrefix)
+	}
+	return explainEventURLCheck(report.Scanner)
+}
+
+func explainEventURLCheck(label string) bool {
+	switch label {
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerSSRF, scanner.ScannerSSRFMetadata, scanner.ScannerCoreSSRF,
 		scanner.ScannerAllowlist, scanner.ScannerBlocklist, scanner.ScannerRateLimit, scanner.ScannerEntropy,
 		scanner.ScannerSubdomainEntropy, scanner.ScannerPathTraversal, scanner.ScannerCRLF, scanner.ScannerScheme, scanner.ScannerLength:
 		return true
-	case scanner.ScannerBodyDLP:
-		// HTTP bodies are held and scanned whole before anything is forwarded.
-		return strings.HasPrefix(report.Target, "http") && strings.HasPrefix(report.Reason, explainEventBodySecretPrefix)
 	default:
 		return false
 	}

@@ -65,7 +65,8 @@ func emitContractRefusedOutcome(logW io.Writer, outcome TrackedRequestOutcome, g
 	outcome.settle(logW, opts, mcpOutcomeStatusBlocked, bytesTransferred, reason)
 }
 
-func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, reason string, opts MCPProxyOpts) {
+func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, opts MCPProxyOpts) {
+	const reason = "scan_error"
 	outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 	if !ok {
 		return
@@ -817,6 +818,7 @@ func RunHTTPProxy(
 							if deferredReq.IsNotification {
 								settleBridgeNotificationScanError(releaseCtx, safeLogW, releaseOpts, releaseOutcome, scanErr)
 							} else if outcome, pending := tracker.takeOwnedOutcome(deferredReq.ID, registration); pending {
+								outcome.warnMissingToolReply(safeLogW)
 								errResp := upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP response failed"))
 								_ = localReply.WriteMessage(errResp)
 								status, reason, size := "error", "scan_error", int64(len(errResp))
@@ -828,7 +830,6 @@ func RunHTTPProxy(
 									status, reason, size = "incomplete", streamReason, -1
 								}
 								outcome.settle(safeLogW, releaseOpts, status, size, reason)
-								outcome.warnMissingToolReply(safeLogW)
 							}
 						} else {
 							if deferredReq.IsNotification {
@@ -1121,6 +1122,14 @@ func RunHTTPProxy(
 				}
 				continue
 			}
+			// Warn while we still can. The client may have stopped reading.
+			outcome := decision.Outcome
+			if pending, tracked := tracker.takeOwnedOutcome(frame.ID, registration); tracked {
+				outcome = pending
+				if !fwdOpts.auditsReplyFailure() {
+					pending.warnMissingToolReply(safeLogW)
+				}
+			}
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
 			rpcID := frame.ID
@@ -1139,15 +1148,7 @@ func RunHTTPProxy(
 			if writeErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
 			}
-			outcome := decision.Outcome
-			pending, tracked := tracker.takeOwnedOutcome(frame.ID, registration)
-			if tracked {
-				outcome = pending
-			}
 			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
-			if tracked && !fwdOpts.auditsReplyFailure() {
-				pending.warnMissingToolReply(safeLogW)
-			}
 			continue
 		}
 
@@ -1197,7 +1198,7 @@ func RunHTTPProxy(
 			} else if errors.Is(scanErr, transport.ErrIncompleteResponse) || ctx.Err() != nil {
 				emitTrackedStreamError(ctx, safeLogW, tracker, frame.ID, fwdOpts, scanErr)
 			} else {
-				emitTrackedIncompleteOutcome(safeLogW, tracker, frame.ID, "scan_error", fwdOpts)
+				emitTrackedIncompleteOutcome(safeLogW, tracker, frame.ID, fwdOpts)
 			}
 			lastScanErr = scanErr
 		} else if !foundInjection {

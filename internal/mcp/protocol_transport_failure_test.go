@@ -773,7 +773,7 @@ func TestTrackedRequestCleanupSurvivesDownstreamFailure(t *testing.T) {
 
 	t.Run("missing terminal outcome", func(t *testing.T) {
 		tracker := NewRequestTracker()
-		emitTrackedIncompleteOutcome(io.Discard, tracker, []byte(`9`), "scan_error", MCPProxyOpts{})
+		emitTrackedIncompleteOutcome(io.Discard, tracker, []byte(`9`), MCPProxyOpts{})
 	})
 
 	t.Run("nil tracker drains are harmless", func(t *testing.T) {
