@@ -192,7 +192,7 @@ type displayBudgetCaller struct {
 // budget, a stopped offline ceremony, ingress of one artifact with its own
 // size contract, or the writer's rotation size.
 var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
-	{"internal/evidence/receiptinput/input.go", "refuseTree", "recorder.MaxEvidenceReadDirectoryEntries"}: "fail-closed preflight tree limit",
+	{"internal/evidence/receiptinput/input.go", "legacyTreeLimits", "recorder.MaxEvidenceReadDirectoryEntries"}: "fail-closed preflight tree limit",
 	// Dashboard and operator displays: a bounded page, refusing past the budget.
 	{"enterprise/dashboard/readmodel.go", "ReceiptActionDetail", "receipt.ExtractReceiptsFromSessionDirWithLimits"}:    "dashboard read model",
 	{"enterprise/dashboard/readmodel.go", "Session", "receipt.ExtractReceiptsFromSessionDirWithLimits"}:                "dashboard read model",
@@ -206,7 +206,7 @@ var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
 	{"internal/cli/evidence/evidence.go", "renderSessionHTML", "receipt.ExtractReceiptsFromResolvedSessionDirBounded"}: "evidence view page",
 	{"internal/cli/evidence/evidence.go", "resolveServeSessionResolved", "recorder.ListSessionsBoundedResultResolved"}: "evidence serve session list",
 	{"internal/cli/evidence/evidence.go", "resolveSession", "recorder.ListSessionsBoundedResultResolved"}:              "evidence view session list",
-	{"internal/cli/evidence/doctor.go", "<package scope>", "recorder.MaxEvidenceReadDirectoryEntries"}:                 "evidence doctor diagnostic with its own documented budget",
+	{"internal/evidence/receiptinput/input.go", "<package scope>", "recorder.MaxEvidenceReadDirectoryEntries"}:         "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor.go", "scanJSONL", "recorder.MaxEvidenceReadFileBytes"}:                              "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor.go", "scanJSONL", "recorder.ReadEntriesFromReader"}:                                 "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor_snapshot.go", "doctorCorpusInventory", "recorder.MaxEvidenceReadFileBytes"}:         "evidence doctor append proof bounded by its scan budget",

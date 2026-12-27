@@ -127,13 +127,13 @@ func TestReceiptInputRefuseLocationMultiLocationRenamedV3(t *testing.T) {
 }
 
 func TestDoctorTreeBudget(t *testing.T) {
-	// One run permits four descendant directories and ten entries in all.
+	// One run permits six descendant directories and 22 entries in all.
 	for _, tc := range []struct {
 		name        string
 		dirs, files int
 	}{
-		{"directories", 4, 0},
-		{"entries", 0, 10},
+		{"directories", 6, 0},
+		{"entries", 0, 22},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

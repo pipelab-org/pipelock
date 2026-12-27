@@ -124,15 +124,18 @@ func legacyTreeLimits() treeLimits {
 // MaxDoctorFiles is how many evidence files one evidence doctor audit reads.
 const MaxDoctorFiles = 16 * recorder.MaxEvidenceReadDirectoryEntries
 
-// RefuseDoctorTree checks the same formats as RefuseTree, allowing a native
-// log per diagnostic file. The init step that schedules the doctor uses it too,
-// so init doesn't skip a folder the doctor can check. Count the root and ael,
-// then the run, keys and recorders directories, manifest, public key, stream,
-// shard, lock and link.
+// RefuseDoctorTree gives the doctor and its scheduled audit the same budget.
+// A run adds three native directories, a manifest, key, stream, shard, lock
+// and link. Allow three more entries for the proxy listener locks, or an MCP
+// egress lock and its per-process closing report.
 func RefuseDoctorTree(dir, command, reader string, maxFiles int) error {
+	// Each location needs room for its directory, ael and .append.lock.
+	// Also allow the epochs directory and its two markers, and the egress
+	// report directory with up to three shared listener reports.
+	locations := 1 + maxFiles/recorder.DefaultEpochMaxShards
 	return refuseTree(dir, command, reader, nil, nil, treeLimits{
-		directories: 2 + 3*maxFiles,
-		entries:     1 + 9*maxFiles,
+		directories: 2 + 2*locations + 3*maxFiles,
+		entries:     7 + 3*locations + 12*maxFiles,
 	})
 }
 

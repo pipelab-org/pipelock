@@ -32,8 +32,8 @@ timestamp in Prometheus textfile format. The generated alert rule is
 
 The doctor checks up to 4,096 evidence files per recorder location, counting
 both JSONL shards and raw escrow sidecars. Before scanning, it checks the
-folder tree for unsupported formats. That check covers up to 12,290
-directories including the root and 36,865 entries across the tree. A run
+folder tree for unsupported formats. That check covers up to 12,420
+directories including the root and 49,354 entries across the tree. A run
 can use several files, so the number of runs that fit varies. If the doctor
 exceeds any of these limits, it reports an inconclusive result, exits
 nonzero and sets the integrity metric to zero.
