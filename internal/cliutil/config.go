@@ -136,6 +136,10 @@ func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, er
 	}
 	cfg, err := config.Load(resolved.Path)
 	if err != nil {
+		// Parser errors can include private values from the selected policy.
+		if wrapperFlag != "" {
+			return refuse(fmt.Errorf("invalid or unreadable Pipelock config %q", resolved.Path))
+		}
 		if !resolved.Explicit {
 			return refuse(fmt.Errorf("loading discovered config %q: %w", resolved.Path, err))
 		}

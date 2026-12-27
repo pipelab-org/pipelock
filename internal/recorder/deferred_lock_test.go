@@ -6,6 +6,7 @@ package recorder
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,12 @@ func TestLockDeferredJournal(t *testing.T) {
 	// Windows locks must leave the actual journal bytes accessible.
 	if err := os.WriteFile(filepath.Clean(path), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if competing, err := LockDeferredJournal(path, false); err == nil || !strings.Contains(err.Error(), "another proxy") {
+		if competing != nil {
+			_ = competing.Close()
+		}
+		t.Fatalf("recovery must refuse a journal with a live owner: %v", err)
 	}
 	if err := file.Close(); err != nil {
 		t.Fatal(err)

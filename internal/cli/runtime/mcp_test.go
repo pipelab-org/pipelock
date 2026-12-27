@@ -2351,10 +2351,15 @@ func TestMCPDeferredJournalOwnership(t *testing.T) {
 	if err := manager.RecordRestartRecovery(deferred.HeldAction{DeferID: "held"}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("callback after journal release: %v", err)
 	}
-	// Once the owner exits we must try to recover, even with recording off.
-	for range 2 {
+	// Recovery still needs a signer after the owner exits, even when the
+	// new config turns recording off. Failed recovery must release the lock.
+	for _, recording := range []bool{false, true} {
+		cfg.FlightRecorder.Enabled = recording
 		if _, err := start(); !errors.Is(err, mcp.ErrReceiptRequired) {
-			t.Fatalf("startup without a recovery signer: %v", err)
+			t.Fatalf("startup without a recovery signer (recording=%v): %v", recording, err)
+		}
+		if after, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("unsigned recovery changed the journal (recording=%v): %v", recording, err)
 		}
 	}
 }

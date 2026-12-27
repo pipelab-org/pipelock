@@ -562,7 +562,17 @@ func TestResolveMCPConfigForInstall(t *testing.T) {
 // scanning is off: the wrapped proxy turns it on. It must say what is missing.
 func TestMCPDefaultsWarning(t *testing.T) {
 	var stderr bytes.Buffer
-	warnMCPDefaults(&stderr, "--config")
+	oldSystem := defaultSystemConfigPath
+	defaultSystemConfigPath = filepath.Join(t.TempDir(), "missing.yaml")
+	t.Cleanup(func() { defaultSystemConfigPath = oldSystem })
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("PIPELOCK_CONFIG", "")
+	if got, err := ResolveMCPWrapperPath(&stderr, "", "--config"); err != nil || got != "" {
+		t.Fatalf("expected built-in defaults, got %q, %v", got, err)
+	}
 	for _, want := range []string{
 		"no pipelock config found",
 		"MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded.",
@@ -582,13 +592,40 @@ func TestResolveMCPWrapperPath(t *testing.T) {
 	if err != nil || !filepath.IsAbs(got) || filepath.Base(got) != name || !strings.Contains(w.String(), "cannot start until") {
 		t.Fatalf("future file = %q, %v, warning %q", got, err, w.String())
 	}
-	if err := os.WriteFile(name, []byte("mode: invalid\n"), 0o600); err != nil {
+	if err := os.WriteFile(name, []byte("mode: private-fixture-value\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PIPELOCK_CONFIG", got)
 	for _, path := range []string{name, ""} {
-		if _, err := ResolveMCPWrapperPath(&w, path, "--pipelock-config"); err == nil || !strings.Contains(err.Error(), "pass --pipelock-config PATH") {
-			t.Fatalf("invalid config %q: expected a refusal naming the flag, got %v", path, err)
+		_, err := ResolveMCPWrapperPath(&w, path, "--pipelock-config")
+		if err == nil || !strings.Contains(err.Error(), "pass --pipelock-config PATH") || !strings.Contains(err.Error(), name) {
+			t.Fatalf("invalid config %q: expected a refusal naming the file and flag, got %v", path, err)
 		}
+		if strings.Contains(err.Error()+w.String(), "private-fixture-value") {
+			t.Errorf("installer disclosed config contents for %q", path)
+		}
+	}
+}
+
+func TestMCPWrapperPolicySelection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "saved policy.yaml")
+	t.Setenv("PIPELOCK_CONFIG", path)
+	var w bytes.Buffer
+	if _, err := ResolveMCPWrapperPath(&w, dir, "--config"); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected a directory refusal, got %v", err)
+	}
+	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveMCPWrapperPath(&w, "", "--config"); err != nil || got != path || !strings.Contains(w.String(), path) {
+		t.Fatalf("automatic selection = %q, %v, %q", got, err, w.String())
+	}
+	door := "mcp_door:\n  enabled: true\n  issuer: https://issuer.example\n  audience: https://resource.example/mcp\n  mode: jwt\n  jwks_file: " + filepath.ToSlash(filepath.Join(dir, "keys.json")) + "\n"
+	if err := os.WriteFile(path, []byte(door), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveMCPWrapperPath(&w, path, "--pipelock-config"); err == nil || !strings.Contains(err.Error(), "mcp_door") || !strings.Contains(err.Error(), "--pipelock-config PATH") {
+		t.Fatalf("expected listener-only config refusal with recovery flag, got %v", err)
 	}
 }

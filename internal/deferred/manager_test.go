@@ -1385,6 +1385,18 @@ func TestResolveAllKillSwitchBlocksHeldActions(t *testing.T) {
 	}
 }
 
+func TestCloseJournalPreventsLateRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deferred-actions.jsonl")
+	m := NewManager(Config{Enabled: true, JournalPath: path})
+	m.CloseJournal()
+	if err := m.RecordRestartRecovery(HeldAction{DeferID: "late"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("late recovery after close: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late recovery created a journal: %v", err)
+	}
+}
+
 func TestRecordRestartRecoveryClearsPendingJournal(t *testing.T) {
 	path := t.TempDir() + "/deferred-actions.jsonl"
 	m := NewManager(Config{Enabled: true, Timeout: time.Hour, JournalPath: path})
