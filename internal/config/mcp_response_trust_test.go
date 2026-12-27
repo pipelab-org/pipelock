@@ -186,12 +186,28 @@ func TestCanonicalPolicyHash_MCPResponseTrustOrderInvariant(t *testing.T) {
 	}
 }
 
-// The option has no effect, so any config that carries it still loads.
+// The option has no effect, so any config that carries it still loads, keeps
+// the same canonical policy hash, and produces no reload warnings.
 func TestPartialNetworkResultsStillLoads(t *testing.T) {
 	for _, response := range []string{"enabled: true\n  action: block", "enabled: true\n  action: warn", "enabled: false"} {
-		cfg := loadMCPResponseTrustConfig(t, "version: 1\nresponse_scanning:\n  "+response+"\n  mcp_servers:\n    - server: browser\n      trust: untrusted\n      partial_network_results: true\n")
-		if err := cfg.Validate(); err != nil {
-			t.Errorf("%q: %v", response, err)
+		base := "version: 1\nresponse_scanning:\n  " + response + "\n  mcp_servers:\n    - server: browser\n      trust: untrusted\n"
+		omitted := loadMCPResponseTrustConfig(t, base)
+		if err := omitted.Validate(); err != nil {
+			t.Fatalf("%q omitted: %v", response, err)
+		}
+		for _, v := range []string{"", "null", "false", "true"} {
+			cfg := loadMCPResponseTrustConfig(t, base+"      partial_network_results: "+v+"\n")
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("%q (%q): %v", response, v, err)
+			}
+			if got, want := cfg.CanonicalPolicyHash(), omitted.CanonicalPolicyHash(); got != want {
+				t.Errorf("%q (%q): CanonicalPolicyHash changed for retired no-op field:\ngot  %s\nwant %s", response, v, got, want)
+			}
+			for _, w := range append(ValidateReload(omitted, cfg), ValidateReload(cfg, omitted)...) {
+				if w.Field == "response_scanning.mcp_servers" {
+					t.Errorf("%q (%q): unexpected reload warning for retired option: %+v", response, v, w)
+				}
+			}
 		}
 	}
 }
