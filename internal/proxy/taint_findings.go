@@ -6,8 +6,8 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -62,22 +62,32 @@ func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFind
 }
 
 // stoppedByClient reports whether a stream ended only because the client went
-// away. A scan that this interrupts reports an unfinished scan as well, some as
-// text that ends in the reason. One that failed on the content itself, such as
-// on its nesting depth, still counts as unread even if the client has left. So
-// does an upstream that broke off first: a stream cut by the client ends in a
-// canceled or closed read, never in an unexpected end.
+// away: a write to it failed, or it left and the scan or the read of the
+// upstream was cut short for that reason. Any other error counts as unread even
+// if the client has left, since it can have come first.
 func stoppedByClient(ctx context.Context, err error) bool {
-	if httpstream.ClientWriteFailed(err) || errors.Is(err, net.ErrClosed) {
+	if httpstream.ClientWriteFailed(err) {
 		return true
 	}
-	if httpstream.Reason(ctx, err) != httpstream.Cancelled || errors.Is(err, io.ErrUnexpectedEOF) {
+	if !errors.Is(ctx.Err(), context.Canceled) {
 		return false
 	}
-	if !IsSSEStreamScanError(err) {
-		return errors.Is(err, context.Canceled)
+	if errors.Is(err, context.Canceled) {
+		return true
 	}
-	return errors.Is(err, context.Canceled) || errors.Is(err, scanner.ErrTextDLPIncomplete) || strings.HasSuffix(err.Error(), context.Canceled.Error())
+	if IsSSEStreamScanError(err) {
+		// Some scans report the reason they stopped as text.
+		return errors.Is(err, scanner.ErrTextDLPIncomplete) || strings.HasSuffix(err.Error(), context.Canceled.Error())
+	}
+	return bodyClosedHere(err)
+}
+
+// bodyClosedHere reports a read of an upstream body that this side closed, as
+// the proxy does to end a blocked read once the client has left. net/http does
+// not export the HTTP/2 error for it.
+func bodyClosedHere(err error) bool {
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrBodyReadAfterClose) ||
+		strings.HasSuffix(err.Error(), "http2: response body closed")
 }
 
 // sseFramingRejected reports whether an event was refused before it was read,

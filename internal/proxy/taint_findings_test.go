@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -411,5 +412,81 @@ func TestSSERefusedEventAfterWordingAndInformationalCard(t *testing.T) {
 				t.Errorf("kinds=%v err=%v, want incomplete inspection=%t", kinds, err, tc.want)
 			}
 		})
+	}
+}
+
+// A stopped reply ends in different errors, depending on the protocol of the
+// upstream, on what the proxy was doing and on who closed the body first.
+func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	pair := []session.HostileFindingKind{session.FindingWording, session.FindingDLPInformational}
+	opts := SSEDispatchOptions{GenericSSE: &config.GenericSSEScanning{Enabled: true, Action: config.ActionWarn}}
+	for _, http2 := range []bool{false, true} {
+		waiting := make(chan struct{}, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"text\":\"The next step is to run the tests.\"}\n\n")
+			_ = http.NewResponseController(w).Flush()
+			if r.URL.Path == "/breaks" {
+				panic(http.ErrAbortHandler)
+			}
+			waiting <- struct{}{}
+			<-r.Context().Done()
+		}))
+		srv.EnableHTTP2 = http2
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		get := func(ctx context.Context, path string) *http.Response {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+		scan := map[string]func(context.Context, *http.Response) error{
+			"direct": func(ctx context.Context, resp *http.Response) error {
+				defer func() { _ = resp.Body.Close() }()
+				return DispatchSSEScan(ctx, resp.Body, io.Discard, nil, sc, opts)
+			},
+			// The reverse proxy also closes the body once the client has left.
+			"reverse": func(ctx context.Context, resp *http.Response) error {
+				done := make(chan error, 1)
+				body := HijackResponseForSSE(ctx, resp, sc, opts, func(err error) { done <- err })
+				_, _ = io.Copy(io.Discard, body)
+				_ = body.Close()
+				return <-done
+			},
+		}
+		for path, run := range scan {
+			t.Run(fmt.Sprintf("http2=%t/%s", http2, path), func(t *testing.T) {
+				for i := range 40 {
+					ctx, cancel := context.WithCancel(t.Context())
+					resp := get(ctx, "/")
+					go func() {
+						<-waiting
+						time.Sleep(time.Duration(i%8) * 200 * time.Microsecond)
+						cancel()
+					}()
+					if err := run(ctx, resp); slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
+						t.Fatalf("a stopped reply counted as unread: %v", err)
+					}
+				}
+				// The same upstream breaking off counts, also if the client then leaves.
+				ctx, cancel := context.WithCancel(t.Context())
+				err := run(ctx, get(ctx, "/breaks"))
+				cancel()
+				if !slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
+					t.Errorf("an upstream that broke off did not count as unread: %v", err)
+				}
+			})
+		}
 	}
 }
