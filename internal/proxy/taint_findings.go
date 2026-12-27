@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -50,11 +51,23 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 // goes away, as when a user stops a reply, says nothing about the content.
 func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
 	kinds := session.MergeFindingKinds(recorded, sseTaintFindingKinds(err))
-	unread := err != nil && !IsSSEStreamFinding(err) && (IsSSEStreamScanError(err) || httpstream.Reason(ctx, err) != httpstream.Cancelled)
+	unread := err != nil && !IsSSEStreamFinding(err) && !stoppedByClient(ctx, err)
 	if unread && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	}
 	return kinds
+}
+
+// stoppedByClient reports whether a stream ended only because the client went
+// away. A scan that this interrupts reports an unfinished scan as well, some as
+// text that ends in the reason. One that failed on the content itself, such as
+// on its nesting depth, still counts as unread even if the client has left.
+func stoppedByClient(ctx context.Context, err error) bool {
+	if httpstream.Reason(ctx, err) != httpstream.Cancelled {
+		return false
+	}
+	return !IsSSEStreamScanError(err) || errors.Is(err, context.Canceled) || errors.Is(err, scanner.ErrTextDLPIncomplete) ||
+		strings.HasSuffix(err.Error(), context.Canceled.Error())
 }
 
 // OnFinding itself establishes the old finding signal, even without a marker.
