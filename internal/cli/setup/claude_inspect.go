@@ -24,28 +24,45 @@ const maxClaudeDoctorSettingsBytes = 1 << 20
 func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool, err error) {
 	dir, err := claudeSettingsDir(project)
 	if err != nil {
-		return "", "", false, err
+		// A rejected CLAUDE_CONFIG_DIR must not hide an earlier install.
+		home, homeErr := defaultClaudeDir()
+		if project || homeErr != nil {
+			return "", "", false, err
+		}
+		oldPath, _, _, found, oldErr := inspectClaudeHooks(home, false)
+		if !found && oldErr == nil {
+			return "", "", false, err
+		}
+		return oldPath, "", found, err
 	}
-	path, repair, installed, err = inspectClaudeHooks(dir, project)
+	path, repair, _, installed, err = inspectClaudeHooks(dir, project)
 	if err != nil || installed {
 		return path, repair, installed, err
 	}
-	legacy, err := legacyClaudeDir(project, dir)
-	if err != nil || legacy == "" {
-		return path, "", false, err
+	legacy := legacyClaudeDir(project, dir)
+	if legacy == "" {
+		return path, "", false, nil
 	}
-	oldPath, _, found, err := inspectClaudeHooks(legacy, false)
+	oldPath, _, reinstall, found, err := inspectClaudeHooks(legacy, false)
 	if found {
-		return oldPath, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code does not read the hook in %s; run pipelock claude setup --global", dir, oldPath)
+		if reinstall == "" {
+			reinstall = "pipelock claude setup --global with the --config you want"
+		}
+		return oldPath, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the hook in %s; run %s", dir, oldPath, reinstall)
 	}
-	return path, "", false, err
+	if err != nil {
+		return oldPath, "", false, err
+	}
+	return path, "", false, nil
 }
 
-func inspectClaudeHooks(dir string, project bool) (path, repair string, installed bool, err error) {
+// inspectClaudeHooks reads one settings file. reinstall is the setup command
+// that keeps the installed hook's --config; it is empty when hooks differ.
+func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall string, installed bool, err error) {
 	path = filepath.Join(dir, "settings.json")
 	settings, _, err := readClaudeSettings(path)
 	if settings == nil || err != nil {
-		return path, "", false, err
+		return path, "", "", false, err
 	}
 	config := ""
 	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
@@ -57,24 +74,25 @@ func inspectClaudeHooks(dir string, project bool) (path, repair string, installe
 			args, _ := splitHookCommandFields(hook.Command)
 			next := strings.Join(args[3:], " ")
 			if installed && next != config {
-				return path, "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
+				return path, "", "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
 			}
 			installed, config = true, next
+			reinstall = claudeHookRepairCommand(project, hook.Command)
 			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
-				repair = claudeHookRepairCommand(project, hook.Command)
+				repair = reinstall
 			}
 		}
 	}
 	if installed {
 		source, unread := claudeHooksDisabledBy()
 		if source == "" && unread != "" {
-			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
+			return path, "", reinstall, true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
 		}
 		if source != "" {
-			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run. Run /hooks in Claude Code to check. Removing the setting turns every other hook back on too", source)
+			return path, "", reinstall, true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run. Run /hooks in Claude Code to check. Removing the setting turns every other hook back on too", source)
 		}
 	}
-	return path, repair, installed, nil
+	return path, repair, reinstall, installed, nil
 }
 
 // sameDir also matches two paths that reach one folder through a link.

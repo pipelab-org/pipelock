@@ -854,10 +854,7 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	legacy, err := legacyClaudeDir(project, targetDir)
-	if err != nil {
-		return err
-	}
+	legacy := legacyClaudeDir(project, targetDir)
 	err = removeClaudeHooksAt(cmd, targetDir, dryRun)
 	if legacy != "" {
 		err = errors.Join(err, removeClaudeHooksAt(cmd, legacy, dryRun))
@@ -932,15 +929,16 @@ func claudeSettingsDir(project bool) (string, error) {
 }
 
 // Older versions always installed global hooks under the home directory.
-func legacyClaudeDir(project bool, active string) (string, error) {
+// Without a home directory there is no such location to check.
+func legacyClaudeDir(project bool, active string) string {
 	if project || os.Getenv("CLAUDE_CONFIG_DIR") == "" {
-		return "", nil
+		return ""
 	}
 	dir, err := defaultClaudeDir()
 	if err != nil || dir == active || sameDir(dir, active) {
-		return "", err
+		return ""
 	}
-	return dir, nil
+	return dir
 }
 
 func defaultClaudeDir() (string, error) {

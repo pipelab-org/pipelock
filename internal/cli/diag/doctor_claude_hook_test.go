@@ -86,6 +86,7 @@ func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
 // Service accounts and minimal containers often have no home directory, so
 // there is no user-level settings file to report on.
 func TestDoctorClaudeHookWithoutHome(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "")
 	t.Chdir(t.TempDir())

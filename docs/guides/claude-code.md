@@ -231,6 +231,10 @@ If you set `CLAUDE_CONFIG_DIR`, use an absolute path. Setup writes to
 `settings.json` in that directory, and `pipelock claude remove` checks both
 that directory and `~/.claude` for Pipelock hooks from earlier installs.
 
+The built-in rule that stops an agent from editing its own settings matches
+`.claude/settings.json`. It does not cover `settings.json` in a custom
+directory with another name.
+
 Add `--project` to either command to use only `.claude/settings.json` in
 the current project. Preview the same scope before
 writing it. Both operations preserve unrelated settings and hooks, and a real

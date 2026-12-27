@@ -469,3 +469,107 @@ func TestClaudeCustomSettingsDir(t *testing.T) {
 		run(action, "--project")
 	}
 }
+
+// An install made before CLAUDE_CONFIG_DIR was honored must still be reported,
+// against its own file, with a remedy that keeps its policy file.
+func TestClaudeHookFailurePolicyOldInstall(t *testing.T) {
+	setClaudeManagedSettings(t)
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	custom := filepath.Join(home, "profile")
+	legacy := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook --config /srv/strict.yaml","onFailure":"block"}]}]}}`
+	for _, tc := range []struct {
+		name, env, contents, want string
+		installed                 bool
+	}{
+		{"absolute", custom, hook, "pipelock claude setup --global --config " + shellQuote("/srv/strict.yaml"), true},
+		{"relative", "profile", hook, "CLAUDE_CONFIG_DIR must be an absolute path", true},
+		{"unparseable", custom, "{", "parsing settings", false},
+		{"relative unparseable", "profile", "{", "CLAUDE_CONFIG_DIR", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CLAUDE_CONFIG_DIR", tc.env)
+			if err := os.WriteFile(legacy, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path, repair, installed, err := ClaudeHookFailurePolicy(false)
+			if path != legacy || repair != "" || installed != tc.installed || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("path %q, repair %q, installed %t, err %v", path, repair, installed, err)
+			}
+		})
+	}
+}
+
+// Without a home directory there is no earlier install to look for, so an
+// absolute CLAUDE_CONFIG_DIR must still work on its own.
+func TestClaudeCustomSettingsDirWithoutHome(t *testing.T) {
+	setClaudeManagedSettings(t)
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Chdir(t.TempDir())
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	if _, _, installed, err := ClaudeHookFailurePolicy(false); installed || err != nil {
+		t.Fatalf("doctor: installed %t, err %v", installed, err)
+	}
+	cmd := ClaudeCmd()
+	cmd.SetArgs([]string{"remove"})
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+}
+
+// remove must not rewrite a file it has nothing to take out of, and must treat
+// two names for one directory as one.
+func TestClaudeRemoveLeavesUnaffectedFiles(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "settings.json")
+	remove := func(args ...string) string {
+		t.Helper()
+		cmd := ClaudeCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(append([]string{"remove"}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+
+	const other = `{"theme":"dark"}`
+	if err := os.WriteFile(path, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	remove()
+	if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != other {
+		t.Fatalf("rewritten: %s, %v", data, err)
+	}
+	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected backup: %v", err)
+	}
+
+	link := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`
+	if err := os.WriteFile(path, []byte(hook), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", link)
+	if out := remove("--dry-run"); strings.Count(out, "Would write to") != 1 || strings.Contains(out, "No Pipelock hooks") {
+		t.Fatal(out)
+	}
+}
