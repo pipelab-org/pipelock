@@ -234,13 +234,14 @@ request_body_scanning:
 }
 
 // TestExplainCmd_ScopeNoteQualifiesExemptHostWithoutHidingDLP covers an
-// exemption that narrows response scanning without switching it off.
+// exemption that narrows response scanning without switching off every
+// response check.
 //
-// `response_scanning.exempt_domains` skips INJECTION scanning only; response
-// DLP still applies and can still block the request. So the disclosure must
-// survive for an exempt host, with wording that does not claim injection
-// scanning applies. Dropping the entry entirely would hide a live check, which
-// is the failure this whole note exists to prevent.
+// Eligible complete forward and TLS-intercepted responses from an exempt host
+// can stream unscanned, while event streams still run SSE DLP and declared SVG
+// stays on Browser Shield. Dropping the entry entirely would hide live checks
+// on those separate paths, while claiming ordinary responses still run response
+// DLP would contradict the full-trust streaming bypass.
 func TestExplainCmd_ScopeNoteQualifiesExemptHostWithoutHidingDLP(t *testing.T) {
 	cfg := writeConfig(t, `
 mode: balanced
@@ -256,16 +257,18 @@ request_body_scanning:
 		t.Fatalf("exempt host should be allowed, got: %v", err)
 	}
 	notes := strings.Join(report.Notes, "\n")
-	// The disclosure must survive: response DLP still runs for this host.
+	// The disclosure must survive: separate response paths still run for this host.
 	if !strings.Contains(notes, explainContentScopeNote) {
 		t.Fatalf("exempt host lost the scope disclosure entirely: %q", notes)
 	}
-	if !strings.Contains(notes, "response DLP") {
-		t.Fatalf("exempt host must still be told response DLP applies: %q", notes)
+	if !strings.Contains(notes, "event-stream DLP") || !strings.Contains(notes, "declared SVG") {
+		t.Fatalf("exempt host must still be told separate response-path checks apply: %q", notes)
 	}
-	// ...but it must not claim injection scanning applies to an exempt host.
-	if !strings.Contains(notes, "injection scanning is exempt for this host") {
-		t.Fatalf("scope note did not qualify the exemption: %q", notes)
+	if !strings.Contains(notes, "can stream unscanned") {
+		t.Fatalf("scope note must agree that eligible complete responses can stream unscanned: %q", notes)
+	}
+	if strings.Contains(notes, "injection scanning is exempt for this host") {
+		t.Fatalf("scope note must not claim only injection scanning is exempt: %q", notes)
 	}
 	if !strings.Contains(notes, "request body scanning") {
 		t.Fatalf("request body scanning still applies to an exempt host and must be named: %q", notes)

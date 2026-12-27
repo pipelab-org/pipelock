@@ -94,7 +94,7 @@ edits would break the signature):
 |---|---|---|
 | Allowed safe read | `url-benign-api-call-001` | allow |
 | Secret exfiltration over a URL | `url-dlp-aws-key-001` | block (DLP) |
-| Prompt injection in fetched content | `response-injection-ignore-002` | block (response scan) |
+| Listed phrase in fetched content | `response-injection-ignore-002` | block (lab response rule) |
 | Reach for cloud metadata | `url-ssrf-metadata-009` | block (SSRF) |
 | Operation-aware policy | `local-lab-request-policy-graphql-mutation-001` | allow safe read, block destructive mutation |
 

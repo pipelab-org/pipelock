@@ -31,7 +31,7 @@ SPDX-License-Identifier: Apache-2.0
 | Threat | Control |
 |---|---|
 | Credential exfiltration through mediated traffic | DLP, provider-key detection, env leak scanning, body/header/MCP input scanning. |
-| Prompt injection in fetched/tool content | Response scanning and MCP tool/result scanning. |
+| Prompt injection in fetched/tool content | Not detected in general. Tool policy and destination checks limit what a tricked agent can do; built-in wording rules are opt-in. |
 | SSRF to metadata/private networks | URL scanner SSRF layer after DLP/blocklist pre-resolution checks. Configured MCP upstream dialing allows local/private servers and still blocks cloud metadata endpoints. |
 | Malicious or stale policy bundle | Signed bundle verification, payload hash, lineage checks, and not-before skew bounded by `MessageNotBeforeSkew`. |
 | Fleet-wide emergency-control forgery | Purpose-bound Ed25519 threshold keys for remote kill and rollback. |

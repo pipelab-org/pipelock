@@ -43,8 +43,8 @@ pipelock vscode remove
 | Direction | Content |
 |---|---|
 | VS Code → MCP server | Tool-call arguments, DLP and policy checks |
-| MCP server → VS Code | Tool results and response-injection checks |
-| MCP definitions | Poisoned descriptions and schema changes |
+| MCP server → VS Code | Tool results: secrets and wording rules that are on |
+| MCP definitions | Schema changes, lookalike names, wording rules that are on |
 
 ## See also
 
