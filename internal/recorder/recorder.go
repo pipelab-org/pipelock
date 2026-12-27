@@ -982,11 +982,11 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 			// Size the reference with a token of the same JSON width.
 			e.RawRef = r.escrowName(strings.Repeat("0", hex.EncodedLen(escrowNameTokenBytes)))
 		}
-		// A required admission has not attempted its own write yet. A
-		// failed checkpoint refuses it without consuming a receipt position.
+		// A required admission or heartbeat has not attempted its own write.
+		// A failed checkpoint refuses it without consuming a receipt position.
 		// Already owed results and ordinary records still leave a visible gap.
 		onFailure := advance
-		if scan != nil && scan.Storage.required {
+		if scan != nil && scan.Storage.advancesAfterReservation() {
 			onFailure = nil
 		}
 		data, err = r.fitCheckpointSpanLocked(&e, onFailure)
@@ -2020,7 +2020,7 @@ func marshalBoundedEntry(e Entry) ([]byte, error) {
 func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, advance func(), req StorageRequest) error {
 	// A deterministic reservation refusal has not attempted a signed write.
 	// Preserve advance-before-persist for all other storage failures.
-	deferAdvance := req.required || req.heartbeat
+	deferAdvance := req.advancesAfterReservation()
 	if advance != nil && !deferAdvance {
 		advance()
 	}

@@ -62,6 +62,10 @@ func (s *StorageRequest) RequireStorage(owner *ReceiptOwner, action string, pair
 // Required reports whether this is an admission, refused before any send.
 func (s StorageRequest) Required() bool { return s.required }
 
+// advancesAfterReservation reports whether a refusal before this record's
+// own write must leave the caller's chain position unused.
+func (s StorageRequest) advancesAfterReservation() bool { return s.required || s.heartbeat }
+
 // SettleStorage spends only the matching intent's outcome allowance.
 func (s *StorageRequest) SettleStorage(owner *ReceiptOwner, action string) {
 	*s = StorageRequest{outcome: true, key: outcomeKey{owner: owner, action: action}}

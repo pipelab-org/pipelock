@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -503,7 +504,12 @@ func waitForHeartbeatFailureLog(t *testing.T, seen <-chan string) string {
 
 func readRuntimeReceipts(t *testing.T, dir, expectedKey string) []receipt.Receipt {
 	t.Helper()
-	entries, err := recorder.ReadEntries(filepath.Join(dir, "evidence-proxy-0.jsonl"))
+	return readRuntimeReceiptFile(t, filepath.Join(dir, "evidence-proxy-0.jsonl"), expectedKey)
+}
+
+func readRuntimeReceiptFile(t *testing.T, path, expectedKey string) []receipt.Receipt {
+	t.Helper()
+	entries, err := recorder.ReadEntries(path)
 	if err != nil {
 		t.Fatalf("ReadEntries: %v", err)
 	}
@@ -552,8 +558,14 @@ func readRuntimeTranscriptRoot(t *testing.T, dir string) receipt.TranscriptRoot 
 	return receipt.TranscriptRoot{}
 }
 
+// oneEntrySpan asks for a checkpoint before every later entry.
+type oneEntrySpan struct{}
+
+func (oneEntrySpan) CheckpointByteLimit() int            { return 1 }
+func (oneEntrySpan) ObserveRecorderEntry(recorder.Entry) {}
+
 func TestRequiredHeartbeatReservationDrains(t *testing.T) {
-	for _, site := range []string{"native", "recorder", "failed sync"} {
+	for _, site := range []string{"native", "recorder", "early checkpoint", "failed sync"} {
 		t.Run(site, func(t *testing.T) {
 			dir := t.TempDir()
 			pub, priv, err := signing.GenerateKeyPair()
@@ -567,6 +579,9 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = rec.Close() }()
+			if site == "early checkpoint" {
+				rec.SetObserver(oneEntrySpan{})
+			}
 			e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: priv})
 			defer func() { _ = e.AbortNativeAEL() }()
 			if err := e.EmitSessionOpen(); err != nil {
@@ -588,11 +603,24 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 				t.Fatal(err)
 			}
 			full := func(*os.File, int64, int64) error { return syscall.ENOSPC }
+			firstDir := dir
 			switch site {
 			case "native":
 				e.SetNativeReserveForTest(full)
 			case "recorder":
 				rec.SetReserveForTest(full)
+			case "early checkpoint":
+				// The export limit closes the span before the heartbeat. A
+				// replaced directory has none of the reserved blocks.
+				if goruntime.GOOS == "windows" {
+					t.Skip("cannot rename a directory with an open file")
+				}
+				moved := filepath.Join(t.TempDir(), "moved")
+				if err := errors.Join(os.Rename(dir, moved), os.Mkdir(dir, 0o750)); err != nil {
+					t.Fatal(err)
+				}
+				rec.SetReserveForTest(full)
+				firstDir = moved
 			case "failed sync":
 				rec.SetSyncForTest(func(*os.File) error { return syscall.ENOSPC })
 				if err := rec.RecordDurable(recorder.Entry{SessionID: e.Session(), Type: "request"}); !errors.Is(err, syscall.ENOSPC) {
@@ -619,6 +647,10 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 			if _, err := e.AdmitNative(receipt.EmitOpts{}, 1); !errors.Is(err, ael.ErrCapacity) {
 				t.Fatalf("admission during drain = %v", err)
 			}
+			if site == "early checkpoint" {
+				// Space can return while the run drains.
+				rec.SetReserveForTest(allow)
+			}
 			opts.DecisionPhase, opts.RequireStorage = receipt.DecisionPhaseOutcome, false
 			if err := e.Emit(opts); err != nil {
 				t.Fatalf("reserved outcome: %v", err)
@@ -630,7 +662,14 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 				t.Fatal("runtime did not stop after the outcome")
 			}
 			key := hex.EncodeToString(pub)
-			records := readRuntimeReceipts(t, dir, key)
+			records := readRuntimeReceipts(t, firstDir, key)
+			if firstDir != dir {
+				files, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+				if err != nil || len(files) != 1 {
+					t.Fatalf("replacement segments = %v, %v", files, err)
+				}
+				records = append(records, readRuntimeReceiptFile(t, files[0], key)...)
+			}
 			if len(records) != 3 || records[2].ActionRecord.ActionID != opts.ActionID ||
 				records[2].ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
 				t.Fatalf("want open, intent and matching outcome, got %d records", len(records))
