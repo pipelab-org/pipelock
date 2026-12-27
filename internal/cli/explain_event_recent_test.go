@@ -1381,3 +1381,34 @@ func TestExplainEventFetchStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestExplainEventStandaloneCancellation(t *testing.T) {
+	var buf bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "r", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogRequestCanceled(request, "context canceled")
+	path := writeAuditLines(t, buf.String())
+	recent := recentJSON(t, "--log", path).Events[0]
+	out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report explainEventReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range []string{recent.Summary, report.Summary} {
+		if !strings.HasPrefix(summary, "request canceled") {
+			t.Errorf("summary = %q, want the cancellation", summary)
+		}
+	}
+	if recent.Outcome != explainEventOutcomeUnknown || recent.Sent || report.Outcome != "" || report.NotSent {
+		t.Errorf("cancellation changed the verdict: %+v, outcome %q, not sent %t", recent, report.Outcome, report.NotSent)
+	}
+}
