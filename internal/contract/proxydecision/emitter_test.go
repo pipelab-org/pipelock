@@ -1552,3 +1552,41 @@ func TestBufferedPostAdvanceReservationErrorLatches(t *testing.T) {
 		t.Fatalf("health = %v, want latched ErrReservation", em.HealthError())
 	}
 }
+
+// A buffered decision can be on disk when the checkpoint behind it finds no
+// space. That is the same error as a pre-write refusal, but the chain position
+// is spent, so the emitter must latch or it would sign the position twice.
+func TestBufferedCheckpointReservationErrorAfterWriteLatches(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var armed, grown atomic.Bool
+	rec.SetReserveForTest(func(f *os.File, _, _ int64) error {
+		if !armed.Load() {
+			return nil
+		}
+		if grown.CompareAndSwap(false, true) {
+			// Another writer on the shared segment pushes the checkpoint
+			// past the space reserved for this decision.
+			_, err := f.WriteString(strings.Repeat("\n", 1<<16))
+			return err
+		}
+		return errors.ErrUnsupported
+	})
+	// A held outcome makes every later append reserve space.
+	admitted := validDecision()
+	admitted.Storage.RequireStorage(nil, "admitted", true)
+	if err := em.EmitDurable(admitted); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	if err := em.Emit(validDecision()); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("emit = %v, want the checkpoint storage refusal", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want latched after the decision was written", em.HealthError())
+	}
+}
