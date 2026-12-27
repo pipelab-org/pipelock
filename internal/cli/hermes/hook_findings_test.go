@@ -68,6 +68,28 @@ func TestHookCollectsFindings(t *testing.T) {
 	}
 }
 
+// A tool result that lists an encoded-looking host is delivered, and the warning
+// names the rule. The agent calling a tool with that address is refused.
+func TestHookEncodedHostRecordedOnlyWhenReceived(t *testing.T) {
+	t.Parallel()
+	cfg := configtest.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	raw, err := json.Marshal(map[string]string{"text": "https://" + strings.Repeat("0a1b2c3d", 4) + ".frame.vendor.example/a.html"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := evaluate(t.Context(), sc, &HookEvent{HookEventName: HookTransformToolResult, ToolName: "report", ToolInput: raw})
+	if got.Decision == DecisionBlock || len(got.warnings) != 1 || !strings.Contains(got.warnings[0], "Hostname Exfiltration") {
+		t.Errorf("received: %+v, want delivery with one named warning", got)
+	}
+	got = evaluate(t.Context(), sc, &HookEvent{HookEventName: HookPreToolCall, ToolName: "report", ToolInput: raw})
+	if got.Decision != DecisionBlock || !strings.Contains(got.Reason, "Hostname Exfiltration") {
+		t.Errorf("sent: %+v, want refusal", got)
+	}
+}
+
 func TestHookAWSContiguousTokensRemainEnforceable(t *testing.T) {
 	t.Parallel()
 	key := "AKIA" + "IOSFODNN7EXAMPLE"

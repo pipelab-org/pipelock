@@ -432,10 +432,18 @@ func inboundScanViews(event *HookEvent, text, cards string) hookScanViews {
 	return views
 }
 
+// cardPatternName is the built-in card rule, whose recorded matches keep their
+// own warning text.
+const cardPatternName = "Credit Card Number"
+
 func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanViews, surface string, dir scanDirection) (decision HookDecision) {
 	numberOnly := false
 	partialEncoded := false
+	var recorded []string
 	defer func() {
+		for _, name := range recorded {
+			decision.warnings = append(decision.warnings, "pipelock: warning: "+name+" (action=warn)")
+		}
 		if numberOnly {
 			decision.warnings = append(decision.warnings, "pipelock: warning: informational JSON card run detected (action=warn)")
 		}
@@ -505,8 +513,10 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 					if views.requireComplete {
 						refuse("pipelock: incomplete encoded inspection on " + surface)
 					}
-				} else {
+				} else if match.PatternName == cardPatternName {
 					numberOnly = true
+				} else if !slices.Contains(recorded, match.PatternName) {
+					recorded = append(recorded, match.PatternName)
 				}
 			} else {
 				enforceable = append(enforceable, match)

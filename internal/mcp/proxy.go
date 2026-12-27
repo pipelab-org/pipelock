@@ -1635,12 +1635,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			// distinguish them from direct injection blocks (-32000).
 			if escalationDriven {
 				outbound = blockSessionDenyResponse(verdict.ID, mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_response_scan", logW))
-			} else if partial := opts.partialNetworkResponse(line, trackedOutcome.networkListing, verdict, sc); partial != nil {
-				effectiveAction = config.ActionStrip
-				outbound = partial
-				writeContext = "writing partial network response"
-				label = "incomplete network listing (one request withheld)"
-				observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(kinds, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
 			} else {
 				outbound = blockResponseForFinding(verdict)
 			}
@@ -2184,12 +2178,38 @@ func blockResponseForFinding(verdict jsonrpc.ScanVerdict) []byte {
 	case scanner.HasInspectionLimit(verdict.DLPMatches):
 		return blockResponseReason(verdict.ID, "MCP response inspection incomplete")
 	case scanner.HasEnforcingMatch(verdict.DLPMatches):
-		return blockResponseReason(verdict.ID, "inbound DLP detected in MCP response")
+		return blockResponseReason(verdict.ID, "inbound DLP detected in MCP response"+refusedRuleNames(verdict.DLPMatches))
 	case len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
 		return blockResponse(verdict.ID)
 	default:
 		return blockResponseReason(verdict.ID, "MCP response security finding")
 	}
+}
+
+// refusedRuleNames tells the agent which rules refused a result and what it can
+// do about it. It names rules only, as HTTP refusals do, never what matched.
+func refusedRuleNames(matches []scanner.TextDLPMatch) string {
+	const maxNames, maxNameRunes = 3, 64
+	var names []string
+	for _, m := range matches {
+		if m.IsInformational() || slices.Contains(names, m.PatternName) {
+			continue
+		}
+		names = append(names, m.PatternName)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	more := ""
+	if n := len(names) - maxNames; n > 0 {
+		more, names = fmt.Sprintf(" and %d more", n), names[:maxNames]
+	}
+	for i, name := range names {
+		if r := []rune(name); len(r) > maxNameRunes {
+			names[i] = string(r[:maxNameRunes]) + "..."
+		}
+	}
+	return fmt.Sprintf(": matched %s%s. The whole result was withheld. If you don't need that value, ask the tool for a smaller part or a filtered list", strings.Join(names, ", "), more)
 }
 
 func responseFindingRemediation(verdict jsonrpc.ScanVerdict) string {
