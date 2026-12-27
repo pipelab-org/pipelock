@@ -30,6 +30,15 @@ func TestEvidenceLocalRecorderOperationalTable(t *testing.T) {
 		{name: "recorder_only", in: EvidenceOperationalInput{RecorderEnabled: true}, want: false},
 		{name: "selfaudit_latched_bad", in: EvidenceOperationalInput{RecorderEnabled: true, EmitterHealthy: true}, want: false},
 		{name: "local_process_healthy", in: base, want: true},
+		{name: "only_recorder_disabled", in: withEvidenceOperational(base, func(in *EvidenceOperationalInput) {
+			in.RecorderEnabled = false
+		}), want: false},
+		{name: "emitter_unhealthy", in: withEvidenceOperational(base, func(in *EvidenceOperationalInput) {
+			in.EmitterHealthy = false
+		}), want: false},
+		{name: "selfaudit_pending", in: withEvidenceOperational(base, func(in *EvidenceOperationalInput) {
+			in.SelfAuditPending = true
+		}), want: false},
 		{name: "unresolved_gap", in: withEvidenceOperational(base, func(in *EvidenceOperationalInput) {
 			in.UnresolvedGaps = true
 		}), want: false},

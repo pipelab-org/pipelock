@@ -120,6 +120,30 @@ func TestNormalizeReceiptTransport(t *testing.T) {
 	}
 }
 
+type receiptStatsResponse struct {
+	Receipts struct {
+		EmitFailures   []rankedEntry                 `json:"emit_failures"`
+		RequiredBlocks []requiredReceiptBlockSummary `json:"required_blocks"`
+	} `json:"receipts"`
+}
+
+func readReceiptStats(t *testing.T, m *Metrics) receiptStatsResponse {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.StatsHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/stats status = %d, want 200", rec.Code)
+	}
+	var got receiptStatsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if got.Receipts.EmitFailures == nil || got.Receipts.RequiredBlocks == nil {
+		t.Fatal("expected receipts.emit_failures and receipts.required_blocks arrays")
+	}
+	return got
+}
+
 func TestStatsHandler_IncludesReceiptHealth(t *testing.T) {
 	m := New()
 	m.RecordEmitFailure("record")
@@ -128,19 +152,8 @@ func TestStatsHandler_IncludesReceiptHealth(t *testing.T) {
 	m.RecordRequiredReceiptBlock("emit_error", "fetch")
 	m.RecordRequiredReceiptBlock("unavailable", "websocket")
 
-	rec := httptest.NewRecorder()
-	m.StatsHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
-
-	var got struct {
-		Receipts struct {
-			EmitFailures   []rankedEntry                 `json:"emit_failures"`
-			RequiredBlocks []requiredReceiptBlockSummary `json:"required_blocks"`
-		} `json:"receipts"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal stats: %v", err)
-	}
-	if len(got.Receipts.EmitFailures) < 2 {
+	got := readReceiptStats(t, m)
+	if len(got.Receipts.EmitFailures) != 2 {
 		t.Fatalf("emit_failures = %+v, want record and unavailable", got.Receipts.EmitFailures)
 	}
 	if got.Receipts.EmitFailures[0] != (rankedEntry{Name: "record", Count: 2}) {
@@ -153,6 +166,9 @@ func TestStatsHandler_IncludesReceiptHealth(t *testing.T) {
 		{Reason: "emit_error", Transport: "fetch", Count: 1}:      true,
 		{Reason: "unavailable", Transport: "websocket", Count: 1}: true,
 	}
+	if len(got.Receipts.RequiredBlocks) != len(wantBlocks) {
+		t.Fatalf("required_blocks = %+v, want two blocks", got.Receipts.RequiredBlocks)
+	}
 	for _, block := range got.Receipts.RequiredBlocks {
 		delete(wantBlocks, block)
 	}
@@ -164,18 +180,7 @@ func TestStatsHandler_IncludesReceiptHealth(t *testing.T) {
 func TestStatsHandler_ReceiptHealthEmptyByDefault(t *testing.T) {
 	m := New()
 
-	rec := httptest.NewRecorder()
-	m.StatsHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
-
-	var got struct {
-		Receipts struct {
-			EmitFailures   []rankedEntry                 `json:"emit_failures"`
-			RequiredBlocks []requiredReceiptBlockSummary `json:"required_blocks"`
-		} `json:"receipts"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal stats: %v", err)
-	}
+	got := readReceiptStats(t, m)
 	if len(got.Receipts.EmitFailures) != 0 {
 		t.Fatalf("default emit_failures = %+v, want empty", got.Receipts.EmitFailures)
 	}
@@ -189,18 +194,7 @@ func TestStatsHandler_ReceiptHealthUsesBoundedLabels(t *testing.T) {
 	m.RecordEmitFailure("client supplied reason")
 	m.RecordRequiredReceiptBlock("client supplied reason", "client supplied transport")
 
-	rec := httptest.NewRecorder()
-	m.StatsHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
-
-	var got struct {
-		Receipts struct {
-			EmitFailures   []rankedEntry                 `json:"emit_failures"`
-			RequiredBlocks []requiredReceiptBlockSummary `json:"required_blocks"`
-		} `json:"receipts"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal stats: %v", err)
-	}
+	got := readReceiptStats(t, m)
 	if len(got.Receipts.EmitFailures) != 1 || got.Receipts.EmitFailures[0] != (rankedEntry{Name: "unknown", Count: 1}) {
 		t.Fatalf("emit_failures = %+v, want bounded unknown=1", got.Receipts.EmitFailures)
 	}
@@ -232,17 +226,9 @@ func TestReceiptHealthMetricsConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	rec := httptest.NewRecorder()
-	m.StatsHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
-
-	var got struct {
-		Receipts struct {
-			EmitFailures   []rankedEntry                 `json:"emit_failures"`
-			RequiredBlocks []requiredReceiptBlockSummary `json:"required_blocks"`
-		} `json:"receipts"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal stats: %v", err)
+	got := readReceiptStats(t, m)
+	if len(got.Receipts.EmitFailures) != 2 || len(got.Receipts.RequiredBlocks) != 2 {
+		t.Fatalf("receipts = %+v, want two emit failures and two required blocks", got.Receipts)
 	}
 	wantEach := int64(workers / 2 * perWorker)
 	wantFailures := map[string]int64{
@@ -341,11 +327,24 @@ func TestDurabilityInheritedLabelIsDistinct(t *testing.T) {
 	m := New()
 	m.RecordEmitFailure("durability_inherited")
 	m.RecordRequiredReceiptBlock("durability_inherited", "fetch")
-	if got := testutil.ToFloat64(m.receiptEmitFailures.WithLabelValues("durability_inherited")); got != 1 {
-		t.Fatalf("emit failures durability_inherited = %v, want 1", got)
+
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, `pipelock_receipt_emit_failures_total{reason="durability_inherited"} 1`)
+	checkExportedSample(t, body, `pipelock_required_receipt_blocks_total{reason="durability_inherited",transport="fetch"} 1`)
+	if got := testutil.CollectAndCount(m.receiptEmitFailures); got != 1 {
+		t.Errorf("emit failure series = %d, want only durability_inherited", got)
 	}
-	if got := testutil.ToFloat64(m.receiptEmitFailures.WithLabelValues("unknown")); got != 0 {
-		t.Fatalf("emit failures unknown = %v, want 0", got)
+	if got := testutil.CollectAndCount(m.requiredReceiptBlockings); got != 1 {
+		t.Errorf("required block series = %d, want only durability_inherited on fetch", got)
+	}
+
+	stats := readReceiptStats(t, m).Receipts
+	if len(stats.EmitFailures) != 1 || stats.EmitFailures[0] != (rankedEntry{Name: "durability_inherited", Count: 1}) {
+		t.Errorf("emit_failures = %+v, want durability_inherited=1", stats.EmitFailures)
+	}
+	want := requiredReceiptBlockSummary{Reason: "durability_inherited", Transport: "fetch", Count: 1}
+	if len(stats.RequiredBlocks) != 1 || stats.RequiredBlocks[0] != want {
+		t.Errorf("required_blocks = %+v, want %+v", stats.RequiredBlocks, want)
 	}
 	if _, blocks := m.EvidenceCountersSnapshot(); blocks != 0 {
 		t.Fatalf("durability blocks = %d, want 0 for an inherited denial", blocks)

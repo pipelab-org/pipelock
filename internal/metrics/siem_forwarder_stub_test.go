@@ -6,6 +6,7 @@
 package metrics
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -25,8 +26,8 @@ func TestSIEMForwarderMetricStubs(t *testing.T) {
 		t.Fatalf("Gather: %v", err)
 	}
 	for _, family := range families {
-		if family.GetName() == "pipelock_siem_forwarder_queued" {
-			t.Fatal("OSS metrics registry exposed Enterprise SIEM forwarder metrics")
+		if strings.HasPrefix(family.GetName(), "pipelock_siem_forwarder_") {
+			t.Errorf("OSS metrics registry exposed Enterprise metric %q", family.GetName())
 		}
 	}
 }

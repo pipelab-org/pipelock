@@ -4,6 +4,8 @@
 package metrics
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,8 +29,26 @@ func TestRecordAirlockTransition(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			m := New()
+			const session = `pipelock_airlock_sessions{tier=%q} %d`
+			hasSource := tt.from != "" && tt.from != "none"
+			if hasSource {
+				m.RecordAirlockTransition("none", tt.from, "seed")
+				checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(session, tt.from, 1))
+			}
 			m.RecordAirlockTransition(tt.from, tt.to, tt.trigger)
-			// No panic = pass. Prometheus counters are correctly incremented.
+			body := scrapeMetrics(t, m)
+			checkExportedSample(t, body, fmt.Sprintf(`pipelock_airlock_transitions_total{from=%q,to=%q,trigger=%q} 1`, tt.from, tt.to, tt.trigger))
+			if hasSource {
+				checkExportedSample(t, body, fmt.Sprintf(session, tt.from, 0))
+			}
+			if tt.to != "" && tt.to != "none" {
+				checkExportedSample(t, body, fmt.Sprintf(session, tt.to, 1))
+			}
+			for _, tier := range []string{"", "none"} {
+				if strings.Contains(body, fmt.Sprintf(`pipelock_airlock_sessions{tier=%q}`, tier)) {
+					t.Errorf("unexpected session gauge for tier %q", tier)
+				}
+			}
 		})
 	}
 }
@@ -56,6 +76,7 @@ func TestRecordAirlockDenial(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordAirlockDenial(tt.tier, tt.transport, tt.actionClass)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_airlock_denials_total{action_class=%q,tier=%q,transport=%q} 1`, tt.actionClass, tt.tier, tt.transport))
 		})
 	}
 }
@@ -70,7 +91,10 @@ func TestRecordAirlockDrainCompleted(t *testing.T) {
 	t.Parallel()
 	m := New()
 	m.RecordAirlockDrainCompleted()
-	m.RecordAirlockDrainCompleted() // multiple calls should not panic
+	m.RecordAirlockDrainCompleted()
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, "pipelock_airlock_drain_completed_total 2")
+	checkExportedSample(t, body, "pipelock_airlock_drain_timeout_total 0")
 }
 
 func TestRecordAirlockDrainCompleted_NilReceiver(t *testing.T) {
@@ -84,6 +108,9 @@ func TestRecordAirlockDrainTimeout(t *testing.T) {
 	m := New()
 	m.RecordAirlockDrainTimeout()
 	m.RecordAirlockDrainTimeout()
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, "pipelock_airlock_drain_timeout_total 2")
+	checkExportedSample(t, body, "pipelock_airlock_drain_completed_total 0")
 }
 
 func TestRecordAirlockDrainTimeout_NilReceiver(t *testing.T) {
@@ -108,6 +135,7 @@ func TestRecordShieldRewrite(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldRewrite(tt.category, tt.transport)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_shield_rewrites_total{category=%q,transport=%q} 1`, tt.category, tt.transport))
 		})
 	}
 }
@@ -134,6 +162,7 @@ func TestRecordShieldBytesStripped(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldBytesStripped(tt.category, tt.bytes)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_shield_bytes_stripped_total{category=%q} %d`, tt.category, tt.bytes))
 		})
 	}
 }
@@ -158,6 +187,7 @@ func TestRecordShieldShimInjected(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldShimInjected(tt.transport)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_shield_shims_injected_total{transport=%q} 1`, tt.transport))
 		})
 	}
 }
@@ -183,6 +213,7 @@ func TestRecordShieldSkipped(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldSkipped(tt.reason)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_shield_skipped_total{reason=%q} 1`, tt.reason))
 		})
 	}
 }
@@ -208,6 +239,7 @@ func TestRecordShieldOversizeScanHead(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldOversizeScanHead(tt.transport)
+			checkExportedSample(t, scrapeMetrics(t, m), fmt.Sprintf(`pipelock_shield_oversize_scan_head_total{transport=%q} 1`, tt.transport))
 		})
 	}
 }
@@ -234,6 +266,9 @@ func TestRecordShieldLatency(t *testing.T) {
 			t.Parallel()
 			m := New()
 			m.RecordShieldLatency(tt.transport, tt.duration)
+			body := scrapeMetrics(t, m)
+			checkExportedSample(t, body, fmt.Sprintf(`pipelock_shield_latency_seconds_count{transport=%q} 1`, tt.transport))
+			checkExportedSample(t, body, fmt.Sprintf(`pipelock_shield_latency_seconds_sum{transport=%q} %g`, tt.transport, tt.duration.Seconds()))
 		})
 	}
 }

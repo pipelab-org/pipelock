@@ -36,10 +36,8 @@ func TestRecordCaptureSessionIDSanitized_DropsNonCanonical(t *testing.T) {
 	m.RecordCaptureSessionIDSanitized("../../../etc/passwd")
 	m.RecordCaptureSessionIDSanitized("")
 
-	for _, label := range []string{"unsafe_path", "overlength", "unknown"} {
-		if got := testutil.ToFloat64(m.captureSessionIDSanitized.WithLabelValues(label)); got != 0 {
-			t.Errorf("%s counter = %v, want 0 after non-canonical inputs", label, got)
-		}
+	if got := testutil.CollectAndCount(m.captureSessionIDSanitized); got != 0 {
+		t.Errorf("captureSessionIDSanitized collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 
@@ -70,10 +68,8 @@ func TestRecordCaptureActionClassSanitized_DropsNonCanonical(t *testing.T) {
 	m.RecordCaptureActionClassSanitized("read")
 	m.RecordCaptureActionClassSanitized("")
 
-	for _, label := range []string{"missing", "normalized", "non_canonical"} {
-		if got := testutil.ToFloat64(m.captureActionClassSanitized.WithLabelValues(label)); got != 0 {
-			t.Errorf("%s counter = %v, want 0 after non-canonical inputs", label, got)
-		}
+	if got := testutil.CollectAndCount(m.captureActionClassSanitized); got != 0 {
+		t.Errorf("captureActionClassSanitized collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 
