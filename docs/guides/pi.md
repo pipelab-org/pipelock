@@ -77,4 +77,6 @@ On Unix, creating the lock requires a filesystem that supports hard links. Setup
 
 An older installation can have a recovery record but no lock file. On Unix its first `pi remove` needs hard links too. A successful preview doesn't test locking. If the platform or filesystem lacks the required support, setup stops before changing the settings or recovery record.
 
-To recover, stop Pi and all setup commands. Use a build that supports file locking. If you need to move the Pi directory, keep the settings and recovery record together, preserve private permissions and choose a local filesystem that supports locking and hard links. Set `PI_CODING_AGENT_DIR` to the new directory for both Pi and Pipelock. Run the preview and removal commands above before restarting Pi. Removing from a copy leaves the original settings in effect wherever Pi still reads them.
+To recover, stop Pi and all setup commands. Use a build that supports file locking. If you need to move the Pi directory, keep the settings and recovery record together, preserve private permissions and choose a local filesystem that supports locking and hard links.
+
+Set `PI_CODING_AGENT_DIR` to the new directory for both Pi and Pipelock. If you start Pi with `--agent-dir`, point it at the same directory. That flag overrides the environment variable. Run the preview and removal commands above before restarting Pi. Removing from a copy leaves the original settings in effect wherever Pi still reads them.
