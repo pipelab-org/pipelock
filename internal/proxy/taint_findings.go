@@ -48,11 +48,12 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 // early end says nothing by itself: no unread event was delivered. But wording
 // is only excused beside evidence that is not a secret when the whole stream
 // was read, so there an unread rest counts, whether the scan could not finish or
-// the upstream broke off. A finding ends a stream on purpose, and a client that
-// goes away, as when a user stops a reply, says nothing about the content.
+// the upstream broke off or an event was refused unread. Any other finding ends
+// a stream on purpose, and a client that goes away, as when a user stops a
+// reply, says nothing about the content.
 func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
 	kinds := session.MergeFindingKinds(recorded, sseTaintFindingKinds(err))
-	unread := err != nil && !IsSSEStreamFinding(err) && !stoppedByClient(ctx, err)
+	unread := err != nil && !IsSSEStreamFinding(err) && !stoppedByClient(ctx, err) || sseFramingRejected(err)
 	if unread && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	}
@@ -73,11 +74,17 @@ func stoppedByClient(ctx context.Context, err error) bool {
 		strings.HasSuffix(err.Error(), context.Canceled.Error())
 }
 
+// sseFramingRejected reports whether an event was refused before it was read,
+// for its size or for bytes that are not UTF-8.
+func sseFramingRejected(err error) bool {
+	return errors.Is(err, mcp.ErrSSEEventTooLarge) || errors.Is(err, mcp.ErrSSEInvalidUTF8)
+}
+
 // OnFinding itself establishes the old finding signal, even without a marker.
 func observedSSEFindingKinds(err error) []session.HostileFindingKind {
 	kinds := mcp.SSETaintFindingKinds(err)
 	if len(kinds) == 0 {
-		if errors.Is(err, mcp.ErrSSEEventTooLarge) || errors.Is(err, mcp.ErrSSEInvalidUTF8) {
+		if sseFramingRejected(err) {
 			return nil
 		}
 		kinds = append(kinds, session.FindingUnattributed)
