@@ -489,21 +489,56 @@ func TestSidecarCanaryReportsSyntheticScopeAndConfig(t *testing.T) {
 func TestInitFollowupsUseAbsoluteQuotedPath(t *testing.T) {
 	home := t.TempDir()
 	t.Chdir(home)
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	path := "policy ' $value;.yaml"
 	var out bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
-	if err := runInit(cmd, initOptions{preset: config.ModeBalanced, scanHome: home, output: path, noAuditor: true}); err != nil {
+	if err := runInit(cmd, initOptions{preset: config.ModeBalanced, scanHome: ".", output: path, noAuditor: true}); err != nil {
 		t.Fatal(err)
 	}
 	abs := filepath.Join(home, path)
-	for _, command := range []string{"check", "doctor", "verify-install", "run"} {
+	for _, command := range []string{"check", "doctor", "verify-install", "run", "discover --generate"} {
 		if !strings.Contains(out.String(), "pipelock "+command+" --config "+initCommandQuote(abs, runtime.GOOS)) {
 			t.Fatalf("missing config for %s: %s", command, &out)
 		}
 	}
+	if !strings.Contains(out.String(), " --home "+initCommandQuote(home, runtime.GOOS)+"\n") {
+		t.Fatalf("discovery lost the scanned home: %s", &out)
+	}
 	if strings.Contains(out.String(), "DLP working") || !strings.Contains(out.String(), "do not prove a real client") {
 		t.Fatalf("scope missing: %s", &out)
+	}
+}
+
+func TestInitFollowupKeepsProjectDirectory(t *testing.T) {
+	home, project := t.TempDir(), filepath.Join(t.TempDir(), "team's project")
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := os.MkdirAll(filepath.Join(project, ".grok"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".grok", "config.toml"), []byte("[mcp_servers.demo]\ncommand='demo'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	if err := runInit(cmd, initOptions{preset: config.ModeBalanced, output: filepath.Join(home, "policy.yaml"), noAuditor: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), " --project "+initCommandQuote(cwd, runtime.GOOS)+"\n") {
+		t.Fatalf("discovery lost the project directory: %s", &out)
 	}
 }
 

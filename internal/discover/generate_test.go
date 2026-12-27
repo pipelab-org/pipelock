@@ -4,12 +4,15 @@
 package discover
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/BurntSushi/toml"
 )
+
+const testWrapperPolicy = "C:\\User Files\\MCP policy.yaml"
 
 // TestGenerateTOMLWrapperSuggestionsComposeIntoOneConfig applies every After
 // snippet the way an operator would, replacing each server's table in one
@@ -25,7 +28,7 @@ func TestGenerateTOMLWrapperSuggestionsComposeIntoOneConfig(t *testing.T) {
 	}
 	config := "[mcp_servers.untouched]\ncommand = \"node\"\n"
 	for _, s := range servers {
-		suggestion := generateWrapper(s, "/opt/pipelock")
+		suggestion := generateWrapper(s, "/opt/pipelock", testWrapperPolicy)
 		_, after, ok := strings.Cut(suggestion, "  After:\n")
 		if !ok {
 			t.Fatalf("no After snippet for %q: %s", s.ServerName, suggestion)
@@ -58,12 +61,12 @@ func TestGenerateTOMLWrapperProducesParseableClientEntries(t *testing.T) {
 		server MCPServer
 		want   []string
 	}{
-		{"Codex stdio", MCPServer{Client: clientCodex, ServerName: "api.vendor.example", Transport: TransportStdio, Command: "npx", Args: []string{"-y", "server"}, Env: map[string]string{"API_KEY": "secret"}}, []string{"mcp", "proxy", flagConfig, "~/.config/pipelock/local.yaml", "--env", "API_KEY", "--", "npx", "-y", "server"}},
-		{"Grok HTTP", MCPServer{Client: clientGrok, ServerName: "remote", Transport: TransportHTTP, URL: "https://api.vendor.example/mcp"}, []string{"mcp", "proxy", flagConfig, "~/.config/pipelock/local.yaml", "--upstream", "https://api.vendor.example/mcp"}},
+		{"Codex stdio", MCPServer{Client: clientCodex, ServerName: "api.vendor.example", Transport: TransportStdio, Command: "npx", Args: []string{"-y", "server"}, Env: map[string]string{"API_KEY": "secret"}}, []string{"mcp", "proxy", flagConfig, testWrapperPolicy, "--env", "API_KEY", "--", "npx", "-y", "server"}},
+		{"Grok HTTP", MCPServer{Client: clientGrok, ServerName: "remote", Transport: TransportHTTP, URL: "https://api.vendor.example/mcp"}, []string{"mcp", "proxy", flagConfig, testWrapperPolicy, "--upstream", "https://api.vendor.example/mcp"}},
 		{"Codex repoint", MCPServer{Client: clientCodex, ServerName: "old", Transport: TransportStdio, Command: "/tmp/old", Args: []string{"mcp", "proxy", "--", "node", "server.js"}}, []string{"mcp", "proxy", "--", "node", "server.js"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			suggestion := generateWrapper(tc.server, "/opt/pipelock")
+			suggestion := generateWrapper(tc.server, "/opt/pipelock", testWrapperPolicy)
 			_, rest, ok := strings.Cut(suggestion, "  Before:\n")
 			if !ok {
 				t.Fatalf("no Before snippet: %s", suggestion)
@@ -117,9 +120,12 @@ func TestGenerateWrapperStdio(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if suggestion == "" {
 		t.Fatal("expected non-empty suggestion")
+	}
+	if got := generateWrapper(server, "/opt/pipelock", ""); strings.Contains(got, "After:") || !strings.Contains(got, "--config") {
+		t.Fatalf("missing policy should offer recovery only: %s", got)
 	}
 	if !strings.Contains(suggestion, wrapperCommand) {
 		t.Error("suggestion should contain pipelock")
@@ -144,12 +150,41 @@ func TestGenerateWrapperHTTP(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if !strings.Contains(suggestion, "--upstream") {
 		t.Error("HTTP suggestion should contain --upstream")
 	}
 	if !strings.Contains(suggestion, testHTTPMCPURL) {
 		t.Error("suggestion should contain original URL")
+	}
+}
+
+func TestGenerateWrapperJSONStaysReadable(t *testing.T) {
+	const url = "https://api.vendor.example/mcp?a=1&b=2"
+	const script = "echo <a> && printf '\x1f'"
+	for _, tc := range []struct {
+		name   string
+		server MCPServer
+		want   string
+		last   string
+	}{
+		{"HTTP", MCPServer{Client: "cursor", Transport: TransportHTTP, URL: url}, url, url},
+		{"stdio", MCPServer{Client: "cursor", Transport: TransportStdio, Command: "sh", Args: []string{"-c", script}}, "echo <a> && printf", script},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suggestion := generateWrapper(tc.server, "/opt/pipelock", testWrapperPolicy)
+			before, after, ok := strings.Cut(suggestion, "  After:\n")
+			if !ok || !strings.Contains(before, tc.want) || !strings.Contains(after, tc.want) {
+				t.Fatalf("value is not shown as written: %s", suggestion)
+			}
+			var entry struct{ Args []string }
+			if err := json.Unmarshal([]byte("{"+after+"}"), &entry); err != nil {
+				t.Fatalf("suggestion is not JSON: %v\n%s", err, after)
+			}
+			if len(entry.Args) == 0 || entry.Args[len(entry.Args)-1] != tc.last {
+				t.Fatalf("args = %q, want last %q", entry.Args, tc.last)
+			}
+		})
 	}
 }
 
@@ -160,7 +195,7 @@ func TestGenerateWrapperUnknown(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if !strings.Contains(suggestion, "no suggestion") {
 		t.Error("should indicate no suggestion available")
 	}
@@ -177,7 +212,7 @@ func TestGenerateWrapperStdioWithEnv(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if !strings.Contains(suggestion, `"--env"`) {
 		t.Error("suggestion should contain --env flags for env vars")
 	}
@@ -205,7 +240,7 @@ func TestGenerateWrapperNoArgs(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if !strings.Contains(suggestion, wrapperCommand) {
 		t.Error("suggestion should contain pipelock")
 	}
@@ -215,11 +250,20 @@ func TestGenerateWrapperNoArgs(t *testing.T) {
 }
 
 func TestGenerateWrapperUnavailableExecutable(t *testing.T) {
-	if got := generateWrapper(MCPServer{Transport: TransportStdio, Command: "server"}, ""); !strings.Contains(got, "path is unavailable") {
+	for _, server := range []MCPServer{
+		{Client: "cursor", Transport: TransportStdio, Command: "demo"},
+		{Client: clientCodex, Transport: TransportHTTP, URL: "https://api.vendor.example/mcp"},
+		{Client: clientGrok, Transport: TransportStdio, Command: "old", Args: []string{"mcp", "proxy"}},
+	} {
+		if got := generateWrapper(server, "/bad\xff/path", testWrapperPolicy); !strings.Contains(got, "UTF-8") || strings.Contains(got, "After:") {
+			t.Fatalf("invalid executable path produced %q", got)
+		}
+	}
+	if got := generateWrapper(MCPServer{Transport: TransportStdio, Command: "server"}, "", testWrapperPolicy); !strings.Contains(got, "path is unavailable") {
 		t.Fatalf("generateWrapper unavailable executable = %q", got)
 	}
 	resolver := func() (string, error) { return "/untrusted/partial/path", errors.New("unsupported") }
-	if got := generateWrapperForCurrent(MCPServer{Transport: TransportStdio, Command: "server"}, resolver); !strings.Contains(got, "path is unavailable") {
+	if got := generateWrapperForCurrent(MCPServer{Transport: TransportStdio, Command: "server"}, testWrapperPolicy, resolver); !strings.Contains(got, "path is unavailable") {
 		t.Fatalf("generateWrapper resolver error = %q", got)
 	}
 }
@@ -237,7 +281,7 @@ func TestGenerateWrapperRepointsBrokenWrapper(t *testing.T) {
 		Protection: Unprotected,
 	}
 
-	suggestion := generateWrapper(server, "/opt/pipelock")
+	suggestion := generateWrapper(server, "/opt/pipelock", testWrapperPolicy)
 	if strings.Count(suggestion, "/tmp/pipelock-dev") != 1 {
 		t.Fatalf("broken executable should appear only in Before, got:\n%s", suggestion)
 	}

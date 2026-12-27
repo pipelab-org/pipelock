@@ -15,7 +15,9 @@ pipelock rules install --source https://example.com/my-bundle/bundle.yaml my-bun
 pipelock rules install --path /path/to/bundle/ --allow-unsigned
 ```
 
-Bundles are stored in `$XDG_DATA_HOME/pipelock/rules/` by default (typically `~/.local/share/pipelock/rules/`). Override with the `--rules-dir` flag or the `rules_dir` config field.
+By default, Pipelock uses `$XDG_DATA_HOME/pipelock/rules/` when `XDG_DATA_HOME` is absolute. Otherwise it uses `.local/share/pipelock/rules/` under your home directory.
+
+For a custom location, use the same absolute path for `--rules-dir` during installation and `rules.rules_dir` in the proxy config. Pipelock reads `~` literally in YAML. A relative path depends on the directory where the client starts the proxy.
 
 > **Note:** Official bundle verification works in source builds because the official rules signing public key is compiled into the source. Release binaries additionally embed the rules keyring via ldflags. Use `trusted_keys` for third-party bundles signed by keys outside the official keyring.
 
@@ -133,12 +135,12 @@ Bundles other than the officially signed `pipelock-standard` bundle add patterns
 | The bundle format is incompatible | Refuse the bundle. |
 
 During a rolling upgrade, set `allow_unversioned_bundle_load` explicitly on every instance. A binary from before this behavior treats an omitted value as refuse, so an omitted setting reads differently across a mixed fleet and the effective policy hash differs with it.
+
 ## Configuration
 
 ```yaml
 # pipelock.yaml
 rules:
-  rules_dir: ~/.local/share/pipelock/rules  # default ($XDG_DATA_HOME/pipelock/rules)
   min_confidence: medium                    # skip experimental rules (low confidence)
   include_experimental: false               # default: only stable rules are active
   allow_degraded: false                     # strict mode refuses installed-bundle integrity failures

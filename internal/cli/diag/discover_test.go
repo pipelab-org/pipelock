@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cli/setup"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 )
@@ -297,7 +300,7 @@ func TestDiscoverCmd_HumanAndGenerateRedactSensitiveValues(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SilenceUsage = true
 	cmd.SilenceErrors = true
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 
 	err := cmd.Execute()
 	var exitErr *cliutil.ExitError
@@ -362,6 +365,16 @@ func TestDiscoverCmd_ExitCodeOneUnconfirmed(t *testing.T) {
 	if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 		t.Fatalf("expected exit 1, got %v", err)
 	}
+
+	// A server with an existing wrapper needs no policy selection.
+	buf.Reset()
+	cmd = DiscoverCmd()
+	cmd.SetOut(&buf)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--home", home, "--generate"})
+	if err := cmd.Execute(); !errors.As(err, &exitErr) || exitErr.Code != 1 || !strings.Contains(buf.String(), "already contain a wrapper") || strings.Contains(buf.String(), "After:") {
+		t.Fatalf("expected unconfirmed wrapper guidance, got %v\n%s", err, &buf)
+	}
 }
 
 func protectedDiscoveryConfig(t *testing.T) string {
@@ -407,7 +420,7 @@ func TestDiscoverCmd_GenerateFlag(t *testing.T) {
 	cmd := DiscoverCmd()
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 	_ = cmd.Execute() // exit 1 expected
 
 	output := buf.String()
@@ -507,7 +520,7 @@ func TestDiscoverCmd_ProjectPathInGenerate(t *testing.T) {
 	cmd := DiscoverCmd()
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 	_ = cmd.Execute() // exit 1 expected
 
 	output := buf.String()
@@ -552,7 +565,7 @@ func TestDiscoverCmd_GenerateNamesCommandConfig(t *testing.T) {
 			cmd := DiscoverCmd()
 			cmd.SetOut(&output)
 			cmd.SetErr(&errOutput)
-			cmd.SetArgs([]string{"--generate", "--home", home, "--project", nested})
+			cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home, "--project", nested})
 			var exitErr *cliutil.ExitError
 			if err := cmd.Execute(); !errors.As(err, &exitErr) || exitErr.Code != 1 {
 				t.Fatalf("discover error = %v, want exit 1", err)
@@ -786,5 +799,418 @@ func TestDiscoverCmd_CodexHomeSource(t *testing.T) {
 	}
 	if got := run("--home", t.TempDir()); got.Summary.TotalServers != 0 {
 		t.Fatalf("--home inspected the ambient CODEX_HOME: %+v", got.Summary)
+	}
+}
+
+func writeWrapperPolicy(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "my policy.yaml")
+	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func requireUnprotectedExit(t *testing.T, err error) {
+	t.Helper()
+	var exit *cliutil.ExitError
+	if !errors.As(err, &exit) || exit.Code != 1 {
+		t.Fatalf("expected exit 1 for unprotected server, got %v", err)
+	}
+}
+
+func TestDiscoverGenerateAfterInit(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Fresh home")
+	if err := os.Mkdir(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE"} {
+		t.Setenv(key, home)
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "AppData", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+	t.Setenv("PIPELOCK_CONFIG", "")
+	client := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(client, []byte(`{"mcpServers":{"demo":{"command":"demo","args":["two words"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(configDir, "pipelock", "pipelock.yaml")
+	var buf bytes.Buffer
+	initCmd := setup.InitCmd()
+	initCmd.SetOut(&buf)
+	initCmd.SetErr(&buf)
+	initCmd.SetArgs([]string{"--no-auditor"})
+	if err := initCmd.Execute(); err != nil {
+		t.Fatalf("init: %v\n%s", err, &buf)
+	}
+	if got := buf.String(); strings.Count(got, "pipelock discover --generate") != 1 || !strings.Contains(got, "pipelock discover --generate --config ") || strings.Contains(got, " --project ") {
+		t.Errorf("expected one follow-up naming the saved file:\n%s", got)
+	}
+	buf.Reset()
+	cmd := DiscoverCmd()
+	cmd.SetOut(&buf)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate"})
+	requireUnprotectedExit(t, cmd.Execute())
+	_, after, ok := strings.Cut(buf.String(), "  After:\n")
+	if !ok {
+		t.Fatalf("missing suggestion:\n%s", &buf)
+	}
+	var entry struct{ Args []string }
+	if err := json.Unmarshal([]byte("{"+after+"}"), &entry); err != nil {
+		t.Fatalf("decode generated entry: %v\n%s", err, after)
+	}
+	if want := []string{"mcp", "proxy", "--config", path, "--", "demo", "two words"}; !slices.Equal(entry.Args, want) {
+		t.Errorf("args = %q, want %q", entry.Args, want)
+	}
+}
+
+func TestDiscoverGenerateConfigChoice(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	if err := os.WriteFile(".claude.json", []byte(`{"mcpServers":{"demo":{"url":"https://api.vendor.example/mcp"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	// A missing override must not silently select this valid fallback.
+	if err := os.Mkdir("pipelock", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("pipelock", "pipelock.yaml"), []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("chosen policy.yaml", []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("invalid.yaml", []byte("mode: do-not-print-this\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the saved config belongs stops the search.
+	badXDG := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badXDG, "pipelock", "pipelock.yaml"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, env, xdg      string
+		args                []string
+		wantPath, wantError string
+	}{
+		{name: "environment", env: policy, wantPath: policy},
+		{name: "relative overrides environment", env: "missing", args: []string{"--config", "chosen policy.yaml"}, wantPath: filepath.Join(home, "chosen policy.yaml")},
+		{name: "missing override", env: "missing", wantError: "not found"},
+		{name: "alternate home", env: policy, args: []string{"--home", home}, wantError: "--config"},
+		{name: "missing explicit", env: policy, args: []string{"--config", "missing"}, wantError: "missing"},
+		{name: "empty explicit", env: policy, args: []string{"--config="}, wantError: "--config"},
+		{name: "directory", env: policy, args: []string{"--config", home}, wantError: "permissions"},
+		{name: "invalid", env: policy, args: []string{"--config", "invalid.yaml"}, wantError: "invalid or unreadable"},
+		{name: "unusable saved config", xdg: badXDG, wantError: filepath.Join(badXDG, "pipelock", "pipelock.yaml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.xdg != "" {
+				t.Setenv("XDG_CONFIG_HOME", tc.xdg)
+			}
+			t.Setenv("PIPELOCK_CONFIG", tc.env)
+			var out bytes.Buffer
+			cmd := DiscoverCmd()
+			cmd.SetOut(&out)
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs(append([]string{"--generate"}, tc.args...))
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("expected nonzero exit for unprotected server")
+			}
+			if tc.wantError != "" {
+				if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(out.String(), "After:") || strings.Contains(out.String()+err.Error(), "do-not-print-this") {
+					t.Fatalf("unexpected generation error: %v\n%s", err, &out)
+				}
+				return
+			}
+			_, after, ok := strings.Cut(out.String(), "  After:\n")
+			var entry struct{ Args []string }
+			requireUnprotectedExit(t, err)
+			if !ok || json.Unmarshal([]byte("{"+after+"}"), &entry) != nil || !slices.Equal(entry.Args, []string{"mcp", "proxy", "--config", tc.wantPath, "--upstream", "https://api.vendor.example/mcp"}) {
+				t.Fatalf("unexpected HTTP wrapper: %v\n%s", err, &out)
+			}
+		})
+	}
+}
+
+func TestDiscoverGenerateWithoutSavedConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PIPELOCK_CONFIG", "")
+	if err := os.WriteFile(".claude.json", []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--generate"}, "pipelock init"},
+		{[]string{"--config", "test.yaml"}, "--generate"},
+		{[]string{"--config", "test.yaml", "--generate", "--json"}, "omit --json"},
+	} {
+		var out bytes.Buffer
+		cmd := discoverCmd(func() (string, error) { return "", nil })
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs(tc.args)
+		if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.want) || strings.Contains(out.String(), "After:") {
+			t.Fatalf("%v: got %v, output %s", tc.args, err, &out)
+		}
+	}
+}
+
+func TestDiscoverGenerateMixedRepairs(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const client = `{"mcpServers":{"old":{"command":"missing-pipelock","args":["mcp","proxy","--","demo"]},"new":{"url":"https://tools.example/mcp"}}}`
+	const tomlClient = `[mcp_servers.existing]
+command = "missing-pipelock"
+args = ["mcp", "proxy", "--config", "old policy.yaml", "--", "demo"]
+[mcp_servers.fresh]
+command = "demo"
+`
+	for path, content := range map[string]string{".claude.json": client, ".codex/config.toml": tomlClient} {
+		if err := os.WriteFile(filepath.Join(home, path), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", filepath.Join(home, "missing.yaml")})
+	err := cmd.Execute()
+	got := out.String()
+	if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "not found") ||
+		strings.Count(got, "After:") != 2 || !strings.Contains(got, "Server: old ") ||
+		!strings.Contains(got, "Server: existing ") || !strings.Contains(got, "Existing wrappers only") ||
+		strings.Contains(got, "Server: new ") || strings.Contains(got, "Server: fresh ") ||
+		strings.Contains(got, "missing.yaml") {
+		t.Fatalf("expected only command repairs and a config error, got %v\n%s", err, got)
+	}
+}
+
+func mixedWrapperHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"local":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("[mcp_servers.remote]\nurl = \"https://tools.example/mcp\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+func TestDiscoverGenerateRejectsManagedMetrics(t *testing.T) {
+	home := mixedWrapperHome(t)
+	policy := writeWrapperPolicy(t)
+	const exposure = `containment:
+  metrics_exposure:
+    allow_full_metrics: true
+    allowed_source_cidrs: [192.0.2.0/24]
+    owner: operations
+    reason: managed scraper
+    expires_at: %q
+`
+	managed := "metrics_listen: 192.0.2.10:9091\n" + fmt.Sprintf(exposure, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(policy, []byte(managed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preview := func(path string) (string, error) {
+		var out bytes.Buffer
+		cmd := DiscoverCmd()
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs([]string{"--generate", "--home", home, "--config", path})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	out, err := preview(policy)
+	if err == nil || cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "containment.metrics_exposure") ||
+		!strings.Contains(err.Error(), "--config PATH") || !strings.Contains(err.Error(), "metrics_listen") ||
+		strings.Contains(err.Error(), "managed scraper") || !strings.Contains(out, "MCP Servers: 2 total") || strings.Contains(out, "After:") {
+		t.Fatalf("expected inventory and safe recovery without replacements, got %v\n%s", err, out)
+	}
+	out, err = preview(writeWrapperPolicy(t))
+	requireUnprotectedExit(t, err)
+	if strings.Count(out, "After:") != 2 {
+		t.Fatalf("expected both replacements with a separate config, got %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Clean(policy)); err != nil || string(got) != managed {
+		t.Fatalf("managed config changed or unreadable: %v", err)
+	}
+}
+
+func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
+	home := mixedWrapperHome(t)
+	policy := writeWrapperPolicy(t)
+	door := fmt.Sprintf("mcp_door:\n  enabled: true\n  issuer: https://issuer.example\n  audience: https://resource.example/mcp\n  mode: jwt\n  jwks_file: %q\n", filepath.Join(home, "keys.json"))
+	if err := os.WriteFile(policy, []byte(door), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+	err := cmd.Execute()
+	if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "mcp_door") ||
+		!strings.Contains(err.Error(), "--listen") || !strings.Contains(err.Error(), "--config PATH") ||
+		!strings.Contains(out.String(), "MCP Servers: 2 total") || strings.Contains(out.String(), "After:") {
+		t.Fatalf("expected inventory and guidance without replacements, got %v\n%s", err, out.String())
+	}
+}
+
+func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"one":{"command":"demo"},"two":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	dir := filepath.Join(home, "recorder")
+	key := filepath.Join(home, "signing.key")
+	recorder := func(dir, key string) string {
+		return fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", dir, key)
+	}
+	const operatorAPI = "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n"
+	const noDefer = "defer:\n  enabled: false\n"
+	for _, tc := range []struct {
+		yaml                                                        string
+		metrics, api, v3, auto, chains, relative, journal, recovery int
+	}{
+		{yaml: "mode: balanced\n"},
+		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
+		{yaml: operatorAPI, api: 1},
+		{yaml: operatorAPI + noDefer},
+		{yaml: operatorAPI + noDefer + "session_profiling:\n  enabled: true\n", api: 1},
+		{yaml: recorder(dir, key), auto: 1, journal: 1},
+		{yaml: recorder("recorder", key), relative: 1, auto: 1, journal: 1},
+		{yaml: recorder(dir, "signing.key"), relative: 1, auto: 1, journal: 1},
+		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
+		{yaml: recorder(dir, key) + "  receipt_format: legacy\n", journal: 1},
+		{yaml: "flight_recorder:\n  enabled: false\n"},
+		{yaml: "flight_recorder:\n  enabled: false\n  dir: recorder\n" + noDefer, relative: 1, recovery: 1},
+		{yaml: fmt.Sprintf("flight_recorder:\n  enabled: false\n  dir: %q\n  receipt_format: legacy\n", dir), recovery: 1},
+		{yaml: recorder(dir, key) + "  receipt_chains: 1\n", auto: 1, journal: 1},
+		{yaml: recorder(dir, key) + "  receipt_chains: 2\n", chains: 1},
+	} {
+		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		cmd := DiscoverCmd()
+		cmd.SetOut(&out)
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+		requireUnprotectedExit(t, cmd.Execute())
+		got := out.String()
+		if strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
+			strings.Count(got, "already uses v3") != tc.auto ||
+			strings.Count(got, "close another proxy's pending calls") != tc.journal ||
+			strings.Count(got, "pending calls can prevent startup") != tc.recovery ||
+			strings.Count(got, "original recorder and signing key") != tc.recovery ||
+			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
+			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
+			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
+			t.Fatalf("config %q:\n%s", tc.yaml, got)
+		}
+	}
+}
+
+func TestDiscoverGenerateNamesRelativePaths(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	for _, tc := range []struct {
+		name, yaml string // %s is the directory prefix for each path.
+		settings   []string
+	}{
+		{"recorder", "flight_recorder:\n  dir: '%[1]srec'\n  signing_key_path: '%[1]skey'\n", []string{"flight_recorder.dir", "flight_recorder.signing_key_path"}},
+		{"recorder off", "flight_recorder:\n  enabled: false\n  dir: '%[1]srec'\n", []string{"flight_recorder.dir"}},
+		{"kill switch", "kill_switch:\n  sentinel_file: '%[1]skill'\n", []string{"kill_switch.sentinel_file"}},
+		{"rules", "rules:\n  rules_dir: '%[1]srules'\n", []string{"rules.rules_dir"}},
+		{"integrity", "mcp_binary_integrity:\n  enabled: true\n  manifest_path: '%[1]sm.json'\n  signature_path: '%[1]sm.sig'\n", []string{"mcp_binary_integrity.manifest_path"}},
+		{"signed integrity", "mcp_binary_integrity:\n  enabled: true\n  require_signature: true\n  trusted_signer: ops\n  manifest_path: '%[1]sm.json'\n  signature_path: '%[1]sm.sig'\n  keystore: '%[1]skeys'\n", []string{"mcp_binary_integrity.manifest_path", "mcp_binary_integrity.signature_path", "mcp_binary_integrity.keystore"}},
+		{"baseline", "session_profiling:\n  enabled: true\nbehavioral_baseline:\n  enabled: true\n  profile_dir: '%[1]sprofiles'\n", []string{"behavioral_baseline.profile_dir"}},
+		{"quarantine", "mcp_tool_policy:\n  quarantine_dir: '%[1]squarantine'\n", []string{"mcp_tool_policy.quarantine_dir"}},
+		{"sandbox", "sandbox:\n  enabled: true\n  workspace: '%[1]swork'\n", []string{"sandbox.workspace"}},
+		{"beside config", "dlp:\n  secrets_file: '%[1]ssecrets.txt'\n", nil}, // Load resolves this one.
+	} {
+		for _, prefix := range []string{"", home + string(filepath.Separator)} {
+			t.Run(fmt.Sprintf("%s/absolute=%t", tc.name, prefix != ""), func(t *testing.T) {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(policy), "secrets.txt"), []byte("fixture-value\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(home, "secrets.txt"), []byte("fixture-value\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(policy, []byte(fmt.Sprintf(tc.yaml, prefix)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				cmd := DiscoverCmd()
+				cmd.SetOut(&out)
+				cmd.SilenceErrors, cmd.SilenceUsage = true, true
+				cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+				requireUnprotectedExit(t, cmd.Execute())
+				if !strings.Contains(out.String(), "After:") {
+					t.Fatalf("expected a preview, got\n%s", &out)
+				}
+				if prefix != "" || tc.settings == nil {
+					if strings.Contains(out.String(), "working directory") {
+						t.Fatalf("unexpected relative path warning:\n%s", &out)
+					}
+					return
+				}
+				if !strings.Contains(out.String(), "Use absolute paths for "+strings.Join(tc.settings, ", ")+".\n") {
+					t.Fatalf("warning does not name %v:\n%s", tc.settings, &out)
+				}
+			})
+		}
+	}
+}
+
+func TestDiscoverGenerateRejectsNonUTF8ConfigPath(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy\xff.yaml")
+	if err := os.WriteFile(policy, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Skipf("filesystem rejects non-UTF-8 names: %v", err)
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+	if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "UTF-8") || strings.Contains(out.String(), "After:") {
+		t.Fatalf("expected a UTF-8 path error, got %v\n%s", err, &out)
 	}
 }
