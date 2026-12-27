@@ -4326,11 +4326,13 @@ reserves space in its own file. Best-effort recording has no such requirement.
 
 This requires Linux file preallocation without extending the visible file.
 When pending records could span files, the filesystem must also support
-unnamed temporary files that can be linked at rotation. If storage is full
-or unsupported, Pipelock refuses the request. Check free space, quotas and
-filesystem support on the recorder volume. Keep the existing recordings.
+unnamed temporary files that can be linked at rotation, and `/proc` must be
+mounted. If storage is full or unsupported, Pipelock refuses the request.
+Check free space, quotas and filesystem support on the recorder volume. Keep
+the existing recordings.
 Allocated blocks can exceed visible file sizes, especially with concurrent
-requests or frequent rotation.
+requests or frequent rotation. Closing a file normally releases its unused
+blocks.
 
 A reservation cannot guarantee a later sync, a successful file operation,
 raw escrow or delivery to Conductor. After forwarding, a missing outcome

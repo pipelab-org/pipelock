@@ -495,6 +495,13 @@ func (r *Recorder) SetSyncForTest(syncFn func(*os.File) error) {
 	r.fileSync = syncFn
 }
 
+// SetReserveForTest replaces physical allocation, like SetSyncForTest.
+func (r *Recorder) SetReserveForTest(reserve func(*os.File, int64, int64) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reserveSpace = reserve
+}
+
 // SetReceiptAppendGuardForTest injects a failure before a signed receipt
 // consumes a chain position. The guard runs under the recorder lock.
 func (r *Recorder) SetReceiptAppendGuardForTest(guard func(Entry) error) {
@@ -2173,6 +2180,7 @@ func (r *Recorder) closeFile() error {
 		r.writer = nil
 		return err
 	}
+	r.releaseUnusedLocked()
 	var verifyErr error
 	if r.groupFileVerifier != nil {
 		info, statErr := r.file.Stat()

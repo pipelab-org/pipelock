@@ -1114,7 +1114,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	openControl := isSessionOpenControl(sessionControl)
 	closeControl := isSessionCloseControl(sessionControl)
 	native, prepareErr := e.prepareNativeAEL(ar, sessionControl, opts.NativeLease)
-	if errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
+	if errors.Is(prepareErr, recorder.ErrReservation) || errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
 		e.recordFailure(FailReasonAEL)
 		return fmt.Errorf("emitting native AEL record: %w", prepareErr)
 	}
@@ -1122,8 +1122,12 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	scan.Storage = opts.StorageRequest()
 	if opts.RequireStorage && durable && opts.DecisionPhase != DecisionPhaseOutcome {
 		if prepareErr != nil {
+			// The native writer itself is broken, not short of space. Stop
+			// admission as an append failure would, before v1 advances.
 			e.recordFailure(FailReasonAEL)
-			return fmt.Errorf("preparing required native evidence: %w", prepareErr)
+			emitErr := fmt.Errorf("preparing required native evidence: %w", prepareErr)
+			e.MarkUnhealthy(emitErr)
+			return emitErr
 		}
 		if err := native.ReserveStorage(); err != nil {
 			e.recordFailure(FailReasonAEL)

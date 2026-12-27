@@ -84,6 +84,7 @@ type Emitter struct {
 	opened, closed bool
 	lastErr        error
 	fileSync       func(*os.File) error
+	reserveSpace   func(*os.File, int64, int64) error
 	syncBatch      *durabilityBatch
 	syncMu         sync.Mutex
 	capacity       *Capacity
@@ -109,7 +110,7 @@ func NewEmitter(rec *recorder.Recorder, privKey ed25519.PrivateKey, run string, 
 	if heartbeatSeconds > 0 {
 		heartbeatTolerance = max(1, heartbeatSeconds/10)
 	}
-	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash}
+	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash, reserveSpace: recorder.ReserveFileSpace}
 	if len(capacity) != 0 {
 		e.capacity = capacity[0]
 	}
@@ -282,6 +283,9 @@ func (e *Emitter) Abort() error {
 	}
 	if e.file == nil {
 		return nil
+	}
+	if e.allocated > e.written {
+		recorder.ReleaseFileSpace(e.file)
 	}
 	err := e.file.Close()
 	e.file = nil
@@ -492,6 +496,9 @@ func (r *PreparedRecord) appendLocked(durable bool) error {
 		return fmt.Errorf("persist native AEL %s: %w", kind, err)
 	}
 	if kind == closeRecordKind {
+		if e.allocated > e.written {
+			recorder.ReleaseFileSpace(e.file)
+		}
 		if err := e.file.Close(); err != nil {
 			e.lastErr = err
 			return fmt.Errorf("close native AEL stream: %w", err)
@@ -528,7 +535,7 @@ func (e *Emitter) reserveThrough(end int64) error {
 	if end <= start {
 		return nil
 	}
-	if err := recorder.ReserveFileSpace(e.file, start, end-start); err != nil {
+	if err := e.reserveSpace(e.file, start, end-start); err != nil {
 		return fmt.Errorf("%w: native log: %w", recorder.ErrReservation, err)
 	}
 	e.allocated = end

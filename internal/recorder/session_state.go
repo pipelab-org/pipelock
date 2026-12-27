@@ -468,6 +468,7 @@ func (r *Recorder) closeGroup() (retErr error) {
 			}
 		}
 		retErr = errors.Join(retErr, r.closeFile())
+		r.span.storage.trim(0)
 		if r.runPresence != nil {
 			retErr = errors.Join(retErr, unlockEvidenceFile(r.runPresence), r.runPresence.Close())
 			r.runPresence = nil

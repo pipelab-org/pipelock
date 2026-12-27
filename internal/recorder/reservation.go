@@ -144,7 +144,13 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 		slots := min(remaining, int((MaxEvidenceReadFileBytes-after)/maxLine))
 		perFile := min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine))
 		spares = (records - slots + perFile - 1) / perFile
-		end = min(MaxEvidenceReadFileBytes, after+min(future, int64(remaining)*maxLine))
+		// A checkpoint due with the last counted entry goes into this file
+		// before the count rotates it, so it needs room beyond the entries.
+		here := int64(remaining)*maxLine + cp
+		if checkpoint && remaining == 0 {
+			here = 0
+		}
+		end = min(MaxEvidenceReadFileBytes, after+min(future, here))
 	}
 	if end > w.end {
 		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
@@ -188,8 +194,11 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 	w := &r.span.storage
 	w.end = 0
 	flags := os.O_WRONLY | os.O_APPEND
-	if len(w.spares) == 0 {
+	open := func() (*os.File, error) {
 		return os.OpenFile(filepath.Clean(path), flags|os.O_CREATE, r.cfg.FileMode)
+	}
+	if len(w.spares) == 0 {
+		return open()
 	}
 	spare := w.spares[0]
 	info, err := spare.Stat()
@@ -197,7 +206,13 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 		return nil, err
 	}
 	if err := linkSpare(spare, path); err != nil {
-		return nil, fmt.Errorf("activate reserved evidence file: %w", err)
+		// A failed earlier open can leave this name behind, and a replaced
+		// directory can sit on another filesystem. Continue on an ordinary
+		// file. The append reserves its space again or fails visibly.
+		if !errors.Is(err, os.ErrExist) {
+			w.trim(0)
+		}
+		return open()
 	}
 	w.spares = w.spares[1:]
 	_ = spare.Close()
@@ -216,5 +231,27 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 
 func (r *Recorder) spareBytes() int64 {
 	const maxLine = int64(MaxEntryLineBytes + 1)
-	return min(MaxEvidenceReadFileBytes, int64(min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine)+1))*maxLine)
+	entries := int64(min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine)+1))
+	return min(MaxEvidenceReadFileBytes, entries*maxLine+int64(r.span.maxCheckpointBytes))
+}
+
+// releaseUnusedLocked returns blocks a closing segment never used. Another
+// process can append to the same segment, so resize it only while no other
+// writer holds it. A new writer waits for this lock before it appends.
+func (r *Recorder) releaseUnusedLocked() {
+	if r.span.storage.end == 0 {
+		return
+	}
+	r.span.storage.end = 0
+	if alone, err := tryLockEvidenceFileForExpiry(r.file); err == nil && alone {
+		ReleaseFileSpace(r.file)
+	}
+}
+
+// ReleaseFileSpace drops blocks reserved past the end of f. The caller must be
+// the only writer. Failure costs disk space, not evidence.
+func ReleaseFileSpace(f *os.File) {
+	if info, err := f.Stat(); err == nil {
+		_ = f.Truncate(info.Size())
+	}
 }

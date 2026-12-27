@@ -1,0 +1,186 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package recorder
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func recordReserved(r *Recorder, session string, owner *ReceiptOwner, action string, outcome bool, size int) error {
+	var scan ReceiptScan
+	if outcome {
+		scan.Storage.SettleStorage(owner, action)
+	} else {
+		scan.Storage.RequireStorage(owner, action, true)
+	}
+	e := Entry{SessionID: session, Type: "test", Detail: strings.Repeat("x", size)}
+	if r.groupSessions == nil {
+		return r.recordPrepared(e, &scan, nil, true)
+	}
+	r.groupMu.Lock()
+	defer r.groupMu.Unlock()
+	return r.withGroupSessionLocked(session, func() error { return r.recordPrepared(e, &scan, nil, false) })
+}
+
+func heldOwner() *ReceiptOwner {
+	owner := new(ReceiptOwner)
+	owner.Retain()
+	return owner
+}
+
+// The checkpoint due with a file's last counted entry lands in that same
+// file, ahead of rotation, so a spare alone does not back it.
+func TestReservationCoversCheckpointAtCountBoundary(t *testing.T) {
+	for limit := 2; limit <= 5; limit++ {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: limit, CheckpointInterval: limit})
+			defer func() { _ = r.Close() }()
+			owner := heldOwner()
+			defer owner.Release()
+			for i := range limit - 1 {
+				if err := r.Record(Entry{SessionID: durableTestSession, Type: "test", Detail: i}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Admission is the last allocation. The checkpoint follows it.
+			admitted := false
+			r.SetReserveForTest(func(f *os.File, off, size int64) error {
+				if admitted {
+					return syscall.ENOSPC
+				}
+				return ReserveFileSpace(f, off, size)
+			})
+			var scan ReceiptScan
+			scan.Storage.RequireStorage(owner, "a", true)
+			err := r.recordPrepared(Entry{SessionID: durableTestSession, Type: "test"}, &scan, func() { admitted = true }, true)
+			if err != nil {
+				t.Fatalf("checkpoint after admission: %v", err)
+			}
+			if err := recordReserved(r, durableTestSession, owner, "a", true, MaxEntryLineBytes-1024); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A failure after the spare is named must not strand later records behind
+// the name it left.
+func TestReservationRotationRecoversFromFailedActivation(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: 2})
+	defer func() { _ = r.Close() }()
+	owner := heldOwner()
+	defer owner.Release()
+	for _, id := range []string{"a", "b"} {
+		if err := recordReserved(r, durableTestSession, owner, id, false, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync := r.dirSync
+	r.dirSync = func(string) error { return errors.New("transient") }
+	if err := recordReserved(r, durableTestSession, owner, "a", true, 1); err == nil {
+		t.Fatal("directory sync failure was hidden")
+	}
+	r.dirSync = sync
+	for _, id := range []string{"a", "b"} {
+		if err := recordReserved(r, durableTestSession, owner, id, true, 1); err != nil {
+			t.Fatalf("outcome %s after recovery: %v", id, err)
+		}
+	}
+}
+
+func TestReservationReleasesUnusedBlocks(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: 4})
+	owner := heldOwner()
+	for i := range 6 {
+		id := fmt.Sprint(i)
+		if err := errors.Join(recordReserved(r, durableTestSession, owner, id, false, 1), recordReserved(r, durableTestSession, owner, id, true, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner.Release()
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(r.cfg.Dir, "evidence-*.jsonl"))
+	if err != nil || len(files) < 3 {
+		t.Fatalf("segments = %d, error = %v", len(files), err)
+	}
+	for _, file := range files {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatal("missing block count")
+		}
+		if unused := stat.Blocks*512 - info.Size(); unused > 64<<10 {
+			t.Errorf("%s keeps %d unused bytes after close", filepath.Base(file), unused)
+		}
+		if entries, err := ReadEntries(file); err != nil || len(entries) == 0 {
+			t.Errorf("read closed segment: %d entries, %v", len(entries), err)
+		}
+	}
+}
+
+// Another writer attached to the segment may still be appending.
+func TestReservationKeepsBlocksOfSharedSegment(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{})
+	owner := heldOwner()
+	defer owner.Release()
+	if err := recordReserved(r, durableTestSession, owner, "a", false, 1); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(r.file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	if err := lockEvidenceFileForWrite(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := other.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Blocks*512 < MaxEntryLineBytes {
+		t.Fatal("close resized a segment another writer holds")
+	}
+}
+
+func TestGroupCloseReleasesSpares(t *testing.T) {
+	r, _, _ := newGroupRecorder(t)
+	r.cfg.MaxEntriesPerFile = 2
+	sessions := groupSessionIDs(t, 2)
+	if err := r.AcquireGroupSessions(sessions); err != nil {
+		t.Fatal(err)
+	}
+	owner := heldOwner()
+	defer owner.Release()
+	if err := recordReserved(r, sessions[1], owner, "a", false, 1); err != nil {
+		t.Fatal(err)
+	}
+	spares := r.groupSessions[sessions[1]].span.storage.spares
+	if len(spares) == 0 {
+		t.Fatal("no spare to release")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spares[0].Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("spare still open after group close: %v", err)
+	}
+}

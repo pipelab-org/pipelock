@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1132,5 +1133,34 @@ func TestEmitMCPDecision_RequiredResolutionAllowKeepsResolutionPhase(t *testing.
 	}
 	if phase := receipts[0].ActionRecord.DecisionPhase; phase != receipt.DecisionPhaseResolution {
 		t.Fatalf("decision_phase = %q, want %q (resolution phase overwritten to intent)", phase, receipt.DecisionPhaseResolution)
+	}
+}
+
+// Required mode can be turned off while its last reservation is still held.
+// A best-effort call must still pass when its own receipt finds no space.
+func TestEmitMCPDecision_BestEffortSurvivesReservationFailure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	h := newMCPDecisionReceiptHarness(t)
+	decision := func(required bool) error {
+		_, err := EmitMCPDecision(h.v1, nil, nil, MCPDecision{
+			Receipt: receipt.EmitOpts{
+				ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: transportMCPStdio,
+				Target: "fetch", PolicyHash: mcpTestPolicyHash,
+			},
+			RequireReceipt: required,
+		})
+		return err
+	}
+	if err := decision(true); err != nil {
+		t.Fatal(err)
+	}
+	h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+	if err := decision(true); !errors.Is(err, ErrReceiptRequired) || !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("required call = %v, want a reservation refusal", err)
+	}
+	if err := decision(false); errors.Is(err, ErrReceiptRequired) {
+		t.Fatalf("best-effort call refused: %v", err)
 	}
 }

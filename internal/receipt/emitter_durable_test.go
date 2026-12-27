@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -188,5 +189,36 @@ func TestEmitter_EmitDurable_SyncFailureLeavesReceiptGapNotFork(t *testing.T) {
 	receipts := allReceiptsRaw(t, dir)
 	if len(receipts) != 1 || receipts[0].ActionRecord.ChainSeq != 0 {
 		t.Fatalf("receipts = %d, want only the failed seq 0 receipt (gap kept, no fork, no reuse)", len(receipts))
+	}
+}
+
+// A heartbeat that cannot get space of its own must leave the writer usable
+// for the outcome whose space is already reserved.
+func TestEmitter_RefusedHeartbeatKeepsPendingOutcome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	e, _ := newDeferredTestEmitter(t, nil)
+	emitSessionOpenForTest(t, e)
+	opts, err := e.AdmitNative(deferredTestOpts("https://api.vendor.example/pending"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opts.ReleaseNativeAdmission()
+	opts.RequireStorage = true
+	opts.DecisionPhase = DecisionPhaseIntent
+	if err := e.EmitDurable(opts); err != nil {
+		t.Fatal(err)
+	}
+	e.nativeAEL.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	if err := e.EmitHeartbeat(); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("heartbeat = %v, want ErrReservation", err)
+	}
+	if err := e.HealthError(); err != nil {
+		t.Fatalf("refused heartbeat quarantined the writer: %v", err)
+	}
+	opts.DecisionPhase = DecisionPhaseOutcome
+	if err := e.Emit(opts); err != nil {
+		t.Fatalf("pending outcome: %v", err)
 	}
 }

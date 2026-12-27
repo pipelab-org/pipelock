@@ -254,7 +254,8 @@ func emitMCPDecision(
 	}
 	// Native admission failures precede the v1 write. A compatibility
 	// receipt must not advance after the native writer refuses the decision.
-	if errors.Is(err, recorder.ErrReservation) || errors.Is(err, ael.ErrCapacity) || errors.Is(err, ael.ErrInvalidLease) || errors.Is(err, ael.ErrRecordTooLarge) {
+	// A best-effort decision still forwards when only disk space is missing.
+	if (receiptRequired && errors.Is(err, recorder.ErrReservation)) || errors.Is(err, ael.ErrCapacity) || errors.Is(err, ael.ErrInvalidLease) || errors.Is(err, ael.ErrRecordTooLarge) {
 		return outbound, fmt.Errorf("%w: %w", ErrReceiptRequired, err)
 	}
 	if d.Receipt.ActionID != "" && v2Emitter != nil {
