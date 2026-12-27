@@ -131,10 +131,7 @@ type wrapperConfig struct {
 	metricsEnabled bool
 	apiListen      bool
 	relativePaths  []string // Setting names that depend on the client's working directory.
-	recorderDir    bool
-	receiptGroup   bool
-	v3Requested    bool
-	autoFormat     bool
+	recorderAdvice string
 }
 
 // Only the path goes into the client settings. The proxy loads it on each launch.
@@ -181,17 +178,34 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 	if cfg.MCPDoor.Enabled {
 		return wrapperConfig{}, fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", resolved)
 	}
-	rec := cfg.FlightRecorder
 	return wrapperConfig{
 		path:           resolved,
 		metricsEnabled: cfg.MetricsListen != "",
 		apiListen:      cfg.KillSwitch.APIListen != "" && (cfg.Defer.Enabled || cfg.SessionProfiling.Enabled),
 		relativePaths:  clientRelativePaths(cfg),
-		recorderDir:    rec.Dir != "",
-		receiptGroup:   rec.Enabled && rec.Dir != "" && rec.ReceiptChainCount() > 1,
-		v3Requested:    rec.ReceiptFormat == config.ReceiptFormatV3,
-		autoFormat:     rec.Enabled && rec.Dir != "" && rec.ReceiptFormat == "",
+		recorderAdvice: wrapperRecorderAdvice(cfg.FlightRecorder),
 	}, nil
+}
+
+// Discovery does not open the evidence directory. Describe the startup
+// constraints without assuming that the directory is fresh or idle.
+func wrapperRecorderAdvice(rec config.FlightRecorder) string {
+	switch {
+	case rec.Dir == "":
+		return ""
+	case !rec.Enabled:
+		// Recovery still checks the legacy journal and needs a signed receipt.
+		return "Recording is off. In flight_recorder.dir, pending calls can prevent startup. After the previous proxy stops, recover them with the original recorder and signing key."
+	case rec.ReceiptChainCount() > 1:
+		return "Warning: with flight_recorder.receipt_chains above 1, a recorder directory accepts one running proxy at a time. Give each proxy its own flight_recorder.dir in a separate config."
+	case rec.ReceiptFormat == config.ReceiptFormatV3:
+		return "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails."
+	}
+	advice := "Give each running proxy its own flight_recorder.dir in a separate config. A second proxy can close another proxy's pending calls at startup."
+	if rec.ReceiptFormat == "" {
+		advice += " If the directory already uses v3, a second writer cannot start."
+	}
+	return advice
 }
 
 // clientRelativePaths names the settings a stdio wrapper would resolve from the
@@ -357,16 +371,8 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			if len(policy.relativePaths) > 0 {
 				_, _ = fmt.Fprintf(w, "Warning: some relative paths in this config use the client's working directory, so a wrapper can miss the intended files. Use absolute paths for %s.\n", strings.Join(policy.relativePaths, ", "))
 			}
-			switch {
-			case policy.receiptGroup:
-				_, _ = fmt.Fprintln(w, "Warning: with flight_recorder.receipt_chains above 1, a recorder directory accepts one running proxy at a time. Give each proxy its own flight_recorder.dir in a separate config.")
-			case policy.v3Requested:
-				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails.")
-			case policy.recorderDir:
-				_, _ = fmt.Fprintln(w, "Give each running proxy its own flight_recorder.dir in a separate config. A second proxy can close another proxy's pending calls at startup.")
-				if policy.autoFormat {
-					_, _ = fmt.Fprintln(w, "If the directory already uses v3, a second writer cannot start.")
-				}
+			if policy.recorderAdvice != "" {
+				_, _ = fmt.Fprintln(w, policy.recorderAdvice)
 			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true

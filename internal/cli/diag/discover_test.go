@@ -1052,8 +1052,8 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 	const operatorAPI = "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n"
 	const noDefer = "defer:\n  enabled: false\n"
 	for _, tc := range []struct {
-		yaml                                              string
-		metrics, api, v3, auto, chains, relative, journal int
+		yaml                                                        string
+		metrics, api, v3, auto, chains, relative, journal, recovery int
 	}{
 		{yaml: "mode: balanced\n"},
 		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
@@ -1065,7 +1065,9 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		{yaml: recorder(dir, "signing.key"), relative: 1, auto: 1, journal: 1},
 		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
 		{yaml: recorder(dir, key) + "  receipt_format: legacy\n", journal: 1},
-		{yaml: "flight_recorder:\n  enabled: false\n  dir: recorder\n" + noDefer, relative: 1, journal: 1},
+		{yaml: "flight_recorder:\n  enabled: false\n"},
+		{yaml: "flight_recorder:\n  enabled: false\n  dir: recorder\n" + noDefer, relative: 1, recovery: 1},
+		{yaml: fmt.Sprintf("flight_recorder:\n  enabled: false\n  dir: %q\n  receipt_format: legacy\n", dir), recovery: 1},
 		{yaml: recorder(dir, key) + "  receipt_chains: 1\n", auto: 1, journal: 1},
 		{yaml: recorder(dir, key) + "  receipt_chains: 2\n", chains: 1},
 	} {
@@ -1081,7 +1083,9 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		got := out.String()
 		if strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
 			strings.Count(got, "already uses v3") != tc.auto ||
-			strings.Count(got, "pending calls") != tc.journal ||
+			strings.Count(got, "close another proxy's pending calls") != tc.journal ||
+			strings.Count(got, "pending calls can prevent startup") != tc.recovery ||
+			strings.Count(got, "original recorder and signing key") != tc.recovery ||
 			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
 			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
 			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
