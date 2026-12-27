@@ -370,6 +370,9 @@ func setupWSProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func(*con
 			}()
 			select {
 			case <-finished:
+				// Background cleanup goroutines otherwise keep every proxy and
+				// scanner reachable until the test process exits.
+				p.Close()
 			case <-time.After(testwait.Deadline(10 * time.Second)):
 				t.Errorf("websocket handler still running")
 			}
