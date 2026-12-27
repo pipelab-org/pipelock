@@ -210,11 +210,12 @@ fetch_proxy:
 | HTTPS without TLS interception | Each connection, however many requests go through it |
 | HTTPS with TLS interception | Each request; the first one uses the connection's own slot |
 | Plain HTTP and `/fetch` | Each request, and each redirect that `/fetch` follows |
+| Reverse proxy | Nothing, unless `reverse_proxy.profile` is `submit`; then each request |
 | WebSocket | The opening request, not the messages |
 
-Ordinary MCP tool calls aren't counted; use `agents.<name>.budget` (Pro) for those. A URL sent to the Scan API uses the same count.
+Ordinary MCP tool calls aren't counted; use `agents.<name>.budget` (Pro) for those. MCP resource addresses, A2A URLs and URLs sent to the Scan API, alone or inside text, use the same count.
 
-There is no pacing: the whole allowance can be used at once, and the next request is refused with HTTP 429 until an earlier one is a minute old. An accepted configuration reload starts the count again. With TLS interception on, one large web page or package install can need several hundred requests, so set a number that fits that work. The limit is not a control against leaking secrets; scanning does that.
+There is no pacing: the whole allowance can be used at once, and the next request is refused with HTTP 429 until an earlier one is a minute old. A redirect to a site over its limit, or a refused reverse-proxy request, gets HTTP 403. An accepted configuration reload starts the count again. With TLS interception on, one large web page or package install can need several hundred requests, so set a number that fits that work. The limit is not a control against leaking secrets; scanning does that.
 
 `unlimited` turns the limit off. A stuck agent can then send as many otherwise allowed requests as it likes. Strict mode refuses to start while this setting is `unlimited`. A strict agent profile that would inherit `unlimited` is refused too, unless it sets its own `rate_limit.max_requests_per_minute`. A profile's `rate_limit` block replaces both limits, so one that leaves that number out has no request limit, even in strict mode. If a Conductor bundle turns strict mode on where the local setting is `unlimited`, the default of 60 applies. Versions that don't know `unlimited` refuse the file.
 
