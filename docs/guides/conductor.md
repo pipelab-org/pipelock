@@ -477,3 +477,5 @@ prunes older batches at startup. The default of zero disables that pruning.
   entitlement map and deny cases.
 - [Receipt verification](receipt-verification.md) — verify follower evidence
   offline.
+- [Compare a recorder run with a signed fleet report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report)
+  after an outage. Current delivery status can't account for earlier records.

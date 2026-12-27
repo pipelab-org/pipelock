@@ -330,9 +330,9 @@ func installMCPOnly(cmd *cobra.Command, opts *installOptions) error {
 
 // mcpProxyConfigForWrap returns the config path embedded into wrapped MCP
 // proxy invocations. Explicit --pipelock-config wins; otherwise mirror the
-// setup installers and discover the standard pipelock config path so a
-// successful-looking wrap does not silently spawn proxies with built-in
-// defaults that disable MCP scanning features.
+// setup installers and discover the standard pipelock config path so a wrap
+// does not silently spawn proxies that ignore the operator's settings and
+// record no receipts.
 func mcpProxyConfigForWrap(cmd *cobra.Command, explicit string) string {
 	if explicit != "" {
 		return explicit
@@ -342,7 +342,7 @@ func mcpProxyConfigForWrap(cmd *cobra.Command, explicit string) string {
 		return discovered
 	}
 	_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
-		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, tool policy, and the flight recorder are disabled in the defaults. Pass --pipelock-config explicitly or place a config at one of the standard locations to enable scanning.")
+		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --pipelock-config explicitly or place a config at one of the standard locations to use your own settings.")
 	return ""
 }
 

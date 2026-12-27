@@ -136,9 +136,9 @@ args = [
 
 | Direction | What | Scanning |
 |-----------|------|----------|
-| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), injection patterns |
-| MCP server → Codex | Tool results, descriptions | Prompt injection (6-pass normalization) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
+| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), wording rules that are on |
+| MCP server → Codex | Tool results, error messages | DLP (secrets), wording rules that are on |
+| Tool definitions | `tools/list` responses | Rug-pull detection, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (read-then-exfil, persist-then-callback) |
 
 ## Forward Proxy Mode
@@ -157,8 +157,8 @@ export NO_PROXY=127.0.0.1,localhost
 ```
 
 This scans outbound HTTP traffic that honors the proxy settings for DLP,
-SSRF, and URL-based exfiltration. Response content is scanned for prompt
-injection before reaching the agent. Use `pipelock contain`, sandboxing, or
+SSRF, and URL-based exfiltration. Response content is
+checked against wording rules that are on before reaching the agent. Use `pipelock contain`, sandboxing, or
 another network boundary for tools that ignore proxy environment variables or
 open raw sockets directly.
 
@@ -300,18 +300,19 @@ The remove command doesn't change servers it does not recognize as Pipelock wrap
 
 ### False positives
 
-If legitimate tool responses are blocked, start with `warn` mode:
+If you enabled the built-in wording rules, you can log their matches while
+you investigate a refusal:
 
 ```yaml
 prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
-deliver a refused MCP result, because a server without a
-[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
-applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
-including those on outgoing tool arguments and tool descriptions. Credential checks
-are unchanged: an untrusted server's tool results that contain one are still refused.
+This setting opts into the built-in rules even if you leave `enabled` unset.
+It logs matches across wording checks, including tool arguments and descriptions.
+A secret in an untrusted server's result still blocks. If only a rule you wrote
+is matching, narrow that rule to keep the built-in list off. For a match in a
+server's response, you can also [scope a suppression to the server](../mcp/per-server-false-positives.md).
+Suppressions don't change checks on tool arguments or descriptions.
 
 Check pipelock stderr for detection logs, then adjust patterns.

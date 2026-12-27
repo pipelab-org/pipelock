@@ -49,7 +49,7 @@ only by living behind the `enterprise` build tag.
 
 The audit found no license gate on core detection/enforcement surfaces. Scanner
 pipeline, proxy modes, TLS interception, WebSocket scanning, MCP scanning,
-tool poisoning detection, tool policy, session binding, chain detection, kill
+tool scanning, tool policy, session binding, chain detection, kill
 switch, audit logging, receipts/verification, metrics, sandbox default policy,
 and free CLI operational commands remain outside `HasFeature` gates.
 
