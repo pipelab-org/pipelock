@@ -1204,7 +1204,9 @@ func TestEvidenceDoctorBusyCorpus(t *testing.T) {
 		{session: "proxy", seq: 0, prev: recorder.GenesisHash},
 		{session: "proxy", seq: 2},
 	})
-	if out, err := check(); err == nil || !strings.Contains(out, "native_close_missing") || !strings.Contains(out, "chain_gap") || !strings.Contains(out, "evidence doctor: damaged") {
+	if out, err := check(); err == nil || !strings.Contains(out, "evidence doctor: damaged") ||
+		!strings.Contains(out, "\n- native_close_missing: session ") ||
+		!strings.Contains(out, "\n- chain_gap: recorder session=proxy missing seq 1 before seq 2") {
 		t.Fatalf("busy damaged corpus: %v %s", err, out)
 	}
 }
@@ -1243,7 +1245,7 @@ func TestEvidenceDoctorReportsBothMissingKindsPastDetailLimit(t *testing.T) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
 	}
-	if details := strings.Count(out.String(), "\n- chain_gap: "); details > maxEvidenceDoctorFindings {
-		t.Errorf("chain_gap details = %d, over the limit", details)
+	if details := strings.Count(out.String(), "\n- chain_gap: "); details < 1 || details > maxEvidenceDoctorFindings {
+		t.Errorf("chain_gap details = %d, want 1 to %d", details, maxEvidenceDoctorFindings)
 	}
 }
