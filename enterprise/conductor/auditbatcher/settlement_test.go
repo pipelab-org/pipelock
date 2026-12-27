@@ -33,6 +33,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func enqueueForRecovery(t *testing.T, q *Queue, name string) string {
@@ -339,7 +341,7 @@ func TestQueueMissingInflightDirectory(t *testing.T) {
 		if q.uncertain == nil || !q.uncertain.claim || filepath.Base(q.uncertain.move.src) != id {
 			t.Fatal("failed rename must be resolved before issuing the next lease")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		moveFixture(t, saved, q.inflightDir)
 		t.Fatal("claim did not return a storage error")
 	}
