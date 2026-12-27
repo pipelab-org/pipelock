@@ -698,6 +698,9 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	if err := cfg.ValidateHostPatterns(); err != nil {
 		return nil, fmt.Errorf("invalid host pattern: %w", err)
 	}
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		return nil, err
+	}
 	grants, err := cfg.DestinationGrantSet()
 	if err != nil {
 		return nil, err
@@ -744,8 +747,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 
 	// Initialize rate limiter if enabled
-	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
-		s.rateLimiter = NewRateLimiter(cfg.FetchProxy.Monitoring.MaxReqPerMinute)
+	if cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited() {
+		s.rateLimiter = NewRateLimiter(int(cfg.FetchProxy.Monitoring.MaxReqPerMinute))
 	}
 
 	// Compile DLP patterns - must succeed since config.Validate checks these.
@@ -8135,9 +8138,18 @@ func publicSuffixLookupBlock() Result {
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
 // IP addresses are returned in canonical form, and single-label hosts as-is.
+// A trailing root dot, case difference, or IDN spelling names the same site,
+// so the host is normalized before taking the registrable domain.
 func baseDomain(hostname string) string {
-	if ip := net.ParseIP(hostname); ip != nil {
+	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
+	if ip := destination.ParseIPLiteral(hostname); ip != nil {
 		return ip.String()
+	}
+	if ascii, err := destination.LookupASCII(hostname); err == nil && ascii != "" {
+		hostname = strings.ToLower(strings.TrimSuffix(ascii, "."))
+		if ip := destination.ParseIPLiteral(hostname); ip != nil {
+			return ip.String()
+		}
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(hostname)
 	if err != nil {

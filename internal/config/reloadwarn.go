@@ -122,6 +122,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 		})
 	}
 	warnings = append(warnings, agentDLPReloadWarnings(old, updated)...)
+	warnings = append(warnings, rateLimitReloadWarnings(old, updated)...)
 	if removed := removedOrWeakenedResponsePatterns(old.ResponseScanning.Patterns, updated.ResponseScanning.Patterns); len(removed) > 0 {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "response_scanning.patterns",
@@ -2409,12 +2410,8 @@ func scannerExceptionExpiryIdentity(expires string) string {
 	return " expires=" + expires
 }
 
-// agentDLPReloadWarnings compares the same resolved policies that the agent
-// registry installs. Removed profiles resolve through the configured fallback.
-func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
-	if MergeAgentProfileFunc == nil {
-		return nil
-	}
+// agentNames lists every profile named in either config, in a stable order.
+func agentNames(old, updated *Config) []string {
 	names := make(map[string]bool, len(old.Agents)+len(updated.Agents))
 	for name := range old.Agents {
 		names[name] = true
@@ -2427,6 +2424,16 @@ func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
+	return ordered
+}
+
+// agentDLPReloadWarnings compares the same resolved policies that the agent
+// registry installs. Removed profiles resolve through the configured fallback.
+func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
+	if MergeAgentProfileFunc == nil {
+		return nil
+	}
+	ordered := agentNames(old, updated)
 	resolve := func(cfg *Config, name string) (*Config, error) {
 		profile, ok := cfg.Agents[name]
 		if !ok {

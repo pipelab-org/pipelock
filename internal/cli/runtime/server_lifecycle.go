@@ -282,7 +282,7 @@ func startupEnabledCheckCount(cfg *config.Config) int {
 	if cfg.Internal != nil {
 		count++
 	}
-	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
+	if cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited() {
 		count++
 	}
 	if cfg.FetchProxy.Monitoring.MaxDataPerMinute > 0 {

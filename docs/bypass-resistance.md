@@ -82,7 +82,7 @@ These techniques exfiltrate data in small pieces over time.
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Many small requests | 1 byte per request, 1000 requests | Tested | Per-domain rate limiting (default 60/min) |
+| Many small requests | 1 byte per request, 1000 requests | Partial | The per-site request limit (default 60/min) slows requests it can count. It does not stop a short secret sent in pieces, because the first 60 can go at once. Fragment reassembly in `cross_request_detection` looks for split secrets; it is on in the strict and hostile-model presets |
 | Data budget exhaustion | Stay under rate limit, send lots of data | Tested | Per-domain byte budget (sliding 60-second window) |
 | Subdomain rotation for rate bypass | Different subdomains to reset counters | Tested | Rate limit keyed on base domain, not full hostname |
 | Query parameter splitting | `?a=sk-&b=ant-&c=api03` across params | Tested | Ordered query subsequence matching: combinations of 2-4 values for up to 20 non-empty values; above 20, every combination of 3 (up to 33 values) or 2 (up to 111 values); a URL with more values is refused, never truncated |
