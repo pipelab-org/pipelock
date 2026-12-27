@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
@@ -107,6 +109,16 @@ Examples:
 				_, _ = fmt.Fprintf(out, "  DLP patterns:   %d rules\n", len(cfg.DLP.Patterns))
 				_, _ = fmt.Fprintf(out, "  Entropy thresh: %.1f bits\n", cfg.FetchProxy.Monitoring.EntropyThreshold)
 				_, _ = fmt.Fprintf(out, "  Max URL length: %d bytes\n", cfg.FetchProxy.Monitoring.MaxURLLength)
+				if cfg.MCPDoor.Enabled {
+					switch cfg.MCPDoor.Mode {
+					case config.MCPDoorJWT:
+						_, _ = fmt.Fprintln(out, "  MCP door: local JWT verification with operator-pinned public JWKS")
+					case config.MCPDoorIntrospection:
+						_, _ = fmt.Fprintln(out, "  MCP door: online introspection with a client secret")
+					}
+					_, _ = fmt.Fprintln(out, "  Verifier material: checked locally with the listener's own startup check")
+					_, _ = fmt.Fprintln(out, "  Issuer acceptance of that material, OAuth discovery, issuer reachability and end-to-end calls: not tested")
+				}
 			} else {
 				cfg = config.Defaults()
 				_, _ = fmt.Fprintln(out, "Using default config (no --config specified)")
@@ -232,6 +244,10 @@ func checkConfigAdvisories(cfg *config.Config) []string {
 		}
 	}
 
+	if cfg.MCPDoor.Enabled {
+		advisories = append(advisories, mcpDoorFileAdvisories(cfg.MCPDoor)...)
+	}
+
 	// Flight recorder enabled but inert (no dir configured).
 	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir == "" {
 		advisories = append(advisories, "flight_recorder is enabled but dir is unset; no receipts will be written")
@@ -334,4 +350,41 @@ func conductorSigningKeyAdvisories(cfg *config.Config) []string {
 			cfg.Conductor.RecorderKeyID, kf.KeyID))
 	}
 	return out
+}
+
+// mcpDoorFileAdvisories reports verifier material that would stop the MCP
+// listener from starting. It never contacts the issuer.
+func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
+	field, path := "jwks_file", cfg.JWKSFile
+	needs := "Use a non-empty JWKS of public RSA signing keys of at least 2048 bits with distinct key IDs. " +
+		"If specified, alg must be RS256 and use must be sig. Group and other users must not have write access."
+	if cfg.Mode == config.MCPDoorIntrospection {
+		field, path = "client_secret_file", cfg.ClientSecretFile
+		needs = "Use a non-empty one-line secret of at most 8192 bytes with owner-only permissions."
+	}
+	// Use the listener's constructor so check and startup can't disagree about
+	// permissions or contents. It reads the file and makes no connection; the
+	// dialer refuses in case that ever changes.
+	verifier, err := door.New(door.Options{
+		Config: cfg,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("pipelock check does not contact the issuer")
+		},
+	})
+	if err == nil {
+		verifier.Close()
+		return nil
+	}
+	// The listener cleans the path before reading it. Classify its refusal
+	// using that same path.
+	if !pathReadableFile(filepath.Clean(path)) {
+		return []string{fmt.Sprintf(
+			"mcp_door.%s %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
+			field, path,
+		)}
+	}
+	return []string{fmt.Sprintf(
+		"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start. %s A symlink must resolve within its directory.",
+		field, path, needs,
+	)}
 }

@@ -18,6 +18,12 @@
     "test": "TestCoverageCertRefusesReceiptV3"
   },
   {
+    "package": "enterprise/cli/conductor",
+    "role": "refuses-v3",
+    "reason": "Fleet comparisons match legacy recorder runs to signed report batches.",
+    "test": "TestFleetCompareRefusesReceiptV3"
+  },
+  {
     "package": "enterprise/conductor",
     "role": "refuses-v3",
     "reason": "The audit batch receiver reads the legacy recorder payload format.",

@@ -1,6 +1,6 @@
 # OpenClaw + Pipelock Deployment Guide
 
-Pipelock sits between your AI agent and the OpenClaw gateway when the agent's MCP client is configured to use the Pipelock wrapper or generated MCP launcher contract. It scans that mediated MCP traffic for secret exfiltration, prompt injection, and tool poisoning. This guide covers deploying pipelock as a security layer for OpenClaw.
+Pipelock sits between your AI agent and the OpenClaw gateway when the agent's MCP client is configured to use the Pipelock wrapper or generated MCP launcher contract. It checks that mediated MCP traffic for secret leaks and for wording rules that are on, and it checks tools for changes. Built-in phrase rules are off unless you opt in. Pipelock doesn't detect prompt injection. This guide covers deploying pipelock as a security layer for OpenClaw.
 
 ## Why
 
@@ -78,9 +78,9 @@ prevents a compromised agent from exfiltrating secrets directly.
 
 Wraps the OpenClaw gateway connection with bidirectional scanning:
 
-- **Response scanning** detects prompt injection in tool results
-- **Input scanning** catches DLP violations and injection in tool arguments
-- **Tool scanning** detects poisoned tool descriptions and rug-pull drift
+- **Response scanning** checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in
+- **Input scanning** catches DLP violations in tool arguments, and runs wording rules that are on
+- **Tool scanning** detects rug-pull drift and lookalike tool names
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)
 - **Chain detection** catches suspicious tool call sequences (read-then-exfil patterns)
 - **Session binding** checks calls against the session's recorded tool names and warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the proxy has recorded a list.
@@ -90,7 +90,7 @@ Wraps the OpenClaw gateway connection with bidirectional scanning:
 When the agent makes outbound HTTP requests through pipelock's fetch proxy:
 
 - Ordered URL scanning (CRLF, path traversal, destination policy, DLP, SSRF, rate limiting, entropy checks)
-- Response injection detection on fetched content
+- Wording rules that are on, applied to fetched content
 - Data budget tracking per domain
 
 ## Configuration
@@ -274,7 +274,7 @@ These controls apply when the relevant traffic passes through Pipelock. They do 
 | Sandbox disable via a mediated MCP tool call | Configured tool policy can deny matching tool invocations | MCP proxy |
 | Shell/exec operation via a mediated MCP tool call | Configured tool policy can deny matching tool names and arguments; direct gateway `node.invoke` calls bypass it | MCP proxy |
 | Data exfiltration via tool args | Input scanning catches secrets in outbound calls | MCP proxy |
-| Prompt injection in tool results | Response scanning detects injection attempts | MCP proxy |
+| Prompt injection in tool results | Not detected in general. Opt-in wording rules match listed phrases | MCP proxy |
 | Read-then-exfil tool sequences | Chain detection catches multi-step patterns | MCP proxy |
 | Outbound HTTP exfiltration | Ordered URL scanning, DLP on request URLs | HTTP proxy |
 
@@ -285,8 +285,8 @@ Pipelock does not patch the CVE itself; upgrade OpenClaw as described above. Pip
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 

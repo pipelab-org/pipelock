@@ -80,7 +80,10 @@ These are reserved for a future L2 forensic profile; the current verifier reject
 ## Unpinned verification
 
 Without `--key`, the verifier resolves the signer identity from the envelope's
-`keyid` field directly and performs structural-only verification. The output shows
+`keyid` field directly and performs structural-only verification. The `keyid` must
+be the hex Ed25519 public key. A report signed with a label such as
+`fleet-report-key` exits 1 without `--key`, even with `--allow-unpinned`. For a
+hex `keyid`, the output shows
 `FLEET RECEIPT UNPINNED` and exits 1 unless `--allow-unpinned` is passed, which still exits 3 for the unproven end:
 
 ```bash
