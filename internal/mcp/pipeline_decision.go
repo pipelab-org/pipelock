@@ -263,8 +263,8 @@ func emitMCPDecision(
 			if err == nil || syncReceipt {
 				err = v2Err
 			}
-			if receiptRequired && v1Emitted && d.Receipt.Layer == mcpTransportAdmissionLayer {
-				// The v1 admission is durable, but the upstream cannot open.
+			if receiptRequired && v1Emitted && d.Receipt.ReserveResult {
+				// The v1 admission is durable, but nothing can be sent.
 				// Preserve the refusal on that writer before group quarantine.
 				refusal := transportAdmissionResult(d.Receipt, "error", "admission_receipt_failed")
 				if refusalErr := receiptEmitter.EmitDurable(refusal); refusalErr != nil {

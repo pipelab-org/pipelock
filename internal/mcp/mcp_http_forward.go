@@ -922,6 +922,7 @@ func RunHTTPProxy(
 			// them. Mirror the kill-switch and input-scan paths above.
 			if isRPCNotification(frame.ID) {
 				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, mcpContractEvaluationFailedReason)
 				emitContractRefusedOutcome(safeLogW, outcome, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, 0, fwdOpts)
 				continue
 			}
@@ -941,6 +942,7 @@ func RunHTTPProxy(
 			}
 			if isRPCNotification(frame.ID) {
 				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, mcpContractDeniedReason)
 				emitContractRefusedOutcome(safeLogW, outcome, gate, mcpContractDeniedReason, 0, fwdOpts)
 				continue
 			}
@@ -961,6 +963,7 @@ func RunHTTPProxy(
 			// decision, as the upstream gate above does.
 			if isRPCNotification(frame.ID) {
 				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, reason)
 				emitBridgeHeaderContractRefusal(safeLogW, outcome, reason, fwdOpts)
 				continue
 			}
@@ -978,6 +981,7 @@ func RunHTTPProxy(
 			effect, admitErr = fwdOpts.startV3Send(ctx, frame, decision.v3Evidence)
 		}
 		if admitErr != nil {
+			settleWithheldAdmission(safeLogW, fwdOpts, decision.admission)
 			decision.Outcome.settle(safeLogW, fwdOpts, "blocked", -1, "receipt_admission_failed")
 			logMCPV3Error(safeLogW, admitErr)
 			_ = fwdOpts.writeV3SendDenial(safeLogW, wireClientOut, frame, effect, admitErr)
@@ -1095,6 +1099,7 @@ func RunHTTPProxy(
 		if err != nil {
 			unlockInventory()
 			if errors.Is(context.Cause(ctx), ael.ErrCapacity) {
+				recordTransportAdmissionResult(safeLogW, fwdOpts, decision.admission, "cancelled", nativeCapacityReason)
 				settleBridgeCapacityOutcome(ctx, safeLogW, tracker, frame.ID, fwdOpts, decision.Outcome)
 				break
 			}

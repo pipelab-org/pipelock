@@ -532,6 +532,7 @@ func RunWSProxy(
 		}
 		if err != nil {
 			tracker.removeOwnedOutcome(frame.ID, registration)
+			settleWithheldAdmission(safeLogW, inputOpts, decision.admission)
 			decision.Outcome.settle(safeLogW, inputOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
 			logMCPV3Error(safeLogW, err)
 			_ = inputOpts.writeV3SendDenial(safeLogW, transport.NewStdioWriter(safeClientOut), frame, effect, err)
@@ -539,6 +540,8 @@ func RunWSProxy(
 		}
 		if innerCtx.Err() != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
+			// A notification isn't tracked, so session cleanup can't close it.
+			recordTransportAdmissionResult(safeLogW, inputOpts, decision.admission, "cancelled", httpstream.Cancelled)
 			break
 		}
 
@@ -566,6 +569,7 @@ func RunWSProxy(
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
 			if effect == nil {
 				tracker.removeOwnedOutcome(frame.ID, registration)
+				recordTransportAdmissionResult(safeLogW, inputOpts, decision.admission, "cancelled", httpstream.Cancelled)
 				continue
 			}
 			outcome, tracked := tracker.takeOwnedOutcome(frame.ID, registration)

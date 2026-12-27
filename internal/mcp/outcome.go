@@ -173,6 +173,16 @@ func warnTransportAdmission(logW io.Writer, opts MCPProxyOpts, admission receipt
 	recordTransportAdmissionResult(logW, opts, admission, "error", reason)
 }
 
+// settleWithheldAdmission closes a single-phase admission whose message was
+// stopped by the evidence gate. The caller's own shutdown isn't a refusal.
+func settleWithheldAdmission(logW io.Writer, opts MCPProxyOpts, admission receipt.EmitOpts) {
+	if opts.egress != nil && opts.egress.cancelled {
+		recordTransportAdmissionResult(logW, opts, admission, "cancelled", mcpEvidenceCanceledReason)
+		return
+	}
+	warnTransportAdmission(logW, opts, admission, mcpEvidenceRefusedReason)
+}
+
 func recordTransportAdmissionResult(logW io.Writer, opts MCPProxyOpts, admission receipt.EmitOpts, status, reason string) {
 	if admission.ActionID == "" {
 		return

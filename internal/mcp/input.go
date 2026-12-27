@@ -953,6 +953,7 @@ func ForwardScannedInput(
 				effect, admitErr = opts.startV3Send(ctx, frame, v3Evidence)
 			}
 			if admitErr != nil {
+				settleWithheldAdmission(logW, opts, forwardAdmission)
 				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
 				logMCPV3Error(logW, admitErr)
 				sendInputDenial(opts, mcpReceiptMcpInputDenialAudit(), mcpV3SendDenial(frame, effect, admitErr), blockedCh)
