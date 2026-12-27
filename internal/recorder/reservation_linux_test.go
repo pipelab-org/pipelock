@@ -4,6 +4,8 @@
 package recorder
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -299,5 +301,84 @@ func TestReleaseFileSpacePreservesWrittenRecords(t *testing.T) {
 	data, err := os.ReadFile(filepath.Clean(f.Name()))
 	if err != nil || string(data) != entry {
 		t.Fatalf("record changed after release: %q, %v", data, err)
+	}
+}
+
+// Damaged and failed segments are kept as evidence, not as disk reservations.
+func TestRetiredSegmentReleasesUnusedBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+		retire func(*testing.T, *Recorder)
+	}{
+		{"torn recovery", false, recoverTornReservation},
+		{"torn recovery beside another writer", true, recoverTornReservation},
+		{"failed flush", false, func(t *testing.T, r *Recorder) {
+			r.writer = bufio.NewWriter(failedWriter{})
+			if err := r.writer.WriteByte('x'); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Close(); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("close = %v, want flush failure", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDurableTestRecorder(t, Config{})
+			defer func() { _ = r.Close() }()
+			owner := heldOwner()
+			defer owner.Release()
+			if err := recordReserved(r, durableTestSession, owner, "a", false, 1); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Clean(r.file.Name())
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if tc.shared {
+				if err := lockEvidenceFileForWrite(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.WriteString("\x00\x00"); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tc.retire(t, r)
+
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("retired segment changed, read error = %v", err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("missing block count")
+			}
+			unused := stat.Blocks*512 - info.Size()
+			if released := unused <= 64<<10; released == tc.shared {
+				t.Fatalf("shared=%t segment keeps %d unused bytes", tc.shared, unused)
+			}
+		})
+	}
+}
+
+type failedWriter struct{}
+
+func (failedWriter) Write([]byte) (int, error) { return 0, syscall.EIO }
+
+func recoverTornReservation(t *testing.T, r *Recorder) {
+	t.Helper()
+	if _, err := r.RecoverTornRunSession("proxy"); err != nil {
+		t.Fatal(err)
 	}
 }

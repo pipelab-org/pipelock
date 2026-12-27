@@ -2182,6 +2182,7 @@ func (r *Recorder) closeFile() error {
 		}
 	}(r.file.Name())
 	if err := r.writer.Flush(); err != nil {
+		r.releaseUnusedLocked()
 		_ = r.file.Close()
 		r.file = nil
 		r.writer = nil

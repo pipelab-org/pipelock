@@ -221,6 +221,7 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		if r.writer != nil && r.writer.Buffered() != 0 {
 			return "", errors.New("recorder: refusing recovery with pending buffered evidence")
 		}
+		r.releaseUnusedLocked()
 		err := errors.Join(unlockEvidenceFile(r.file), r.file.Close())
 		r.file = nil
 		r.writer = nil
