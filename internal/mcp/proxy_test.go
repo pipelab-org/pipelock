@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
@@ -4724,22 +4725,39 @@ func TestPendingToolReplyGuidance_StalledClient(t *testing.T) {
 	}, "warning while the client reply is stalled")
 }
 
+func TestEmitRequestScopedTimeout_StalledLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := json.RawMessage("7")
+		tracker := NewStrictRequestTrackerFor(id, methodToolsCall)
+		logs := newBlockingWriter()
+		defer logs.unblock()
+		var out syncBuffer
+		request := MCPFrame{ID: id, Method: methodToolsCall}
+		go emitRequestScopedTimeout(&closeTrackingReader{}, transport.NewStdioWriter(&out), logs, tracker, request, "request timed out", MCPProxyOpts{})
+		synctest.Wait()
+		assertLocalMCPErrors(t, out.String(), "7")
+	})
+}
+
 func TestEmitRequestScopedTimeout(t *testing.T) {
 	tests := []struct {
 		name    string
 		id      json.RawMessage
-		trackID bool
+		pending string
+		method  string
 		wantOut string
 	}{
-		{name: "tracked request", id: json.RawMessage(`7`), trackID: true, wantOut: `"id":7`},
+		{name: "tracked request", id: json.RawMessage(`7`), pending: methodToolsCall, method: methodToolsCall, wantOut: `"id":7`},
+		{name: "call reuses listing ID", id: json.RawMessage(`7`), pending: methodToolsList, method: methodToolsCall, wantOut: `"id":7`},
+		{name: "listing reuses call ID", id: json.RawMessage(`7`), pending: methodToolsCall, method: methodToolsList, wantOut: `"id":7`},
 		{name: "explicit null id", id: json.RawMessage(jsonrpc.Null), wantOut: `"id":null`},
 		{name: "notification without id", id: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := NewRequestTracker()
-			if tt.trackID {
-				tracker.TrackRequest(tt.id, methodToolsCall)
+			if tt.pending != "" {
+				tracker.TrackRequest(tt.id, tt.pending)
 			}
 			reader := &closeTrackingReader{}
 			var out, logBuf bytes.Buffer
@@ -4749,7 +4767,7 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 				transport.NewStdioWriter(&out),
 				&logBuf,
 				tracker,
-				tt.id,
+				MCPFrame{ID: tt.id, Method: tt.method},
 				"pipelock: upstream response timeout; failed request closed, session continues",
 				MCPProxyOpts{},
 			)
@@ -4771,8 +4789,8 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 			if !strings.Contains(logBuf.String(), "upstream response timeout") {
 				t.Fatalf("expected timeout log, got: %s", logBuf.String())
 			}
-			if strings.Contains(logBuf.String(), "Check the destination") != tt.trackID {
-				t.Fatalf("expected recovery guidance only for pending tool requests, got %q", logBuf.String())
+			if strings.Contains(logBuf.String(), "Check the destination") != (tt.method == methodToolsCall) {
+				t.Fatalf("expected recovery guidance only for this POST's tool call, got %q", logBuf.String())
 			}
 		})
 	}

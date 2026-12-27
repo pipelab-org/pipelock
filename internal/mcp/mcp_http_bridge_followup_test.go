@@ -380,17 +380,21 @@ func TestHTTPBridgeAcknowledgedToolGuidance(t *testing.T) {
 	}
 }
 
-// A client can reuse an ID while its first request is still outstanding. The
-// second call has no registration, but its acknowledgement still needs advice.
+// A second call can reuse a pending ID without getting its own registration.
+// Its warning depends on what happened to this POST, not the first method.
 func TestHTTPBridgeAcknowledgedToolGuidanceReusedID(t *testing.T) {
 	for _, tc := range []struct {
-		first string
-		want  int
+		first, reply string
+		want         int
 	}{
-		{methodToolsCall, 2},
-		{methodToolsList, 1},
+		{methodToolsCall, "accepted", 2},
+		{methodToolsList, "accepted", 1},
+		{methodToolsCall, "error", 2},
+		{methodToolsList, "error", 1},
+		{methodToolsList, "empty stream", 1},
+		{methodToolsList, "answered", 0},
 	} {
-		t.Run(tc.first, func(t *testing.T) {
+		t.Run(tc.first+"/"+tc.reply, func(t *testing.T) {
 			opts, _ := bridgeFollowupDeferOpts(t)
 			call := map[string]any{"name": "other"}
 			var params any
@@ -398,11 +402,24 @@ func TestHTTPBridgeAcknowledgedToolGuidanceReusedID(t *testing.T) {
 				params = call
 			}
 			var posts atomic.Int32
-			accept := func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
-				posts.Add(1)
-				w.WriteHeader(http.StatusAccepted)
+			reply := func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
+				if posts.Add(1) == 1 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				switch tc.reply {
+				case "accepted":
+					w.WriteHeader(http.StatusAccepted)
+				case "error":
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case "empty stream":
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, ": still waiting\n\n")
+				case "answered":
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{}}`)
+				}
 			}
-			up := bridgeHeaderUpstream(t, accept, accept)
+			up := bridgeHeaderUpstream(t, reply, reply)
 			var out, logs syncBuffer
 			check := func(stage string) {
 				t.Helper()
@@ -412,12 +429,15 @@ func TestHTTPBridgeAcknowledgedToolGuidanceReusedID(t *testing.T) {
 			}
 			in := &bridgeStepReader{
 				lines:      []string{makeRequest(2, tc.first, params), makeRequest(2, methodToolsCall, call), ""},
-				beforeLast: func() { check("acknowledged") },
+				beforeLast: func() { check("before close") },
 			}
 			if err := RunHTTPProxy(t.Context(), in, &out, &logs, up.URL, nil, opts); err != nil {
 				t.Fatal(err)
 			}
 			check("closed")
+			if tc.reply == "answered" && !strings.Contains(out.String(), `"result"`) {
+				t.Errorf("missing successful reply: %s", out.String())
+			}
 		})
 	}
 }

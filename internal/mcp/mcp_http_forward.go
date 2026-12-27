@@ -36,20 +36,24 @@ func emitRequestScopedTimeout(
 	writer transport.MessageWriter,
 	logW io.Writer,
 	tracker *RequestTracker,
-	id json.RawMessage,
+	request MCPFrame,
 	logMessage string,
 	opts MCPProxyOpts,
 ) {
 	if c, ok := respReader.(io.Closer); ok {
 		_ = c.Close()
 	}
-	if len(id) != 0 {
+	if id := request.ID; len(id) != 0 {
 		outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 		if ok {
-			if !opts.auditsReplyFailure() {
-				outcome.warnMissingToolReply(logW)
+			// Use this POST's method for advice. A reused ID can still
+			// carry the first request's method in the tracker.
+			waitForWarning := func() {}
+			if request.Method == methodToolsCall && !opts.auditsReplyFailure() {
+				waitForWarning = startLogWrite(logW, missingToolReplyWarning)
 			}
 			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			waitForWarning()
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)
@@ -809,7 +813,7 @@ func RunHTTPProxy(
 								localReply,
 								safeLogW,
 								tracker,
-								deferredReq.ID,
+								MCPFrame{ID: deferredReq.ID, Method: deferredReq.Method},
 								"pipelock: upstream response timeout on deferred request; failed request closed",
 								releaseOpts,
 							)
@@ -1127,13 +1131,14 @@ func RunHTTPProxy(
 				}
 				continue
 			}
-			// Warn while we still can. The client may have stopped reading.
 			outcome := decision.Outcome
 			if pending, tracked := tracker.takeOwnedOutcome(frame.ID, registration); tracked {
 				outcome = pending
-				if !fwdOpts.auditsReplyFailure() {
-					pending.warnMissingToolReply(safeLogW)
-				}
+			}
+			// A failed POST can have reached the service even when this
+			// request reused a pending ID and has no registration of its own.
+			if attempted && !fwdOpts.auditsReplyFailure() {
+				decision.Outcome.warnMissingToolReply(safeLogW)
 			}
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
@@ -1159,11 +1164,11 @@ func RunHTTPProxy(
 
 		// Scan and forward response. Apply the optional per-read response
 		// timeout (no-op when disabled) so a hung HTTP upstream fails closed.
+		untrackedCall := registration == nil && awaitReply && frame.Method == methodToolsCall
 		acknowledged := transport.IsHTTPAcknowledgement(respReader)
 		if acknowledged && effect != nil && awaitReply {
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
-		} else if acknowledged && awaitReply && frame.Method == methodToolsCall &&
-			(registration == nil || tracker.markToolAcknowledged(frame.ID, registration)) {
+		} else if acknowledged && (untrackedCall || tracker.markToolAcknowledged(frame.ID, registration)) {
 			// A reused outstanding ID has no registration of its own, so the
 			// shutdown drain can't report this call.
 			logMissingToolReply(safeLogW)
@@ -1190,7 +1195,7 @@ func RunHTTPProxy(
 				fwdOpts.localV3ReplyWriter(wireClientOut, safeLogW, effect),
 				safeLogW,
 				tracker,
-				frame.ID,
+				frame,
 				"pipelock: upstream response timeout; failed request closed, session continues",
 				fwdOpts,
 			)
@@ -1223,6 +1228,10 @@ func RunHTTPProxy(
 			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
 				pending.settle(safeLogW, fwdOpts, "incomplete", -1, "upstream_no_response")
 				pending.warnMissingToolReply(safeLogW)
+			} else if untrackedCall && !foundInjection && tracker.hasPendingID(frame.ID) {
+				// The stream ended without even a matching ID. Leave the
+				// earlier request's registration and receipt alone.
+				logMissingToolReply(safeLogW)
 			}
 		}
 

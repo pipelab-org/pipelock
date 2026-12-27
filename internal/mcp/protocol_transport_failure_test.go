@@ -759,7 +759,7 @@ func TestTrackedRequestCleanupSurvivesDownstreamFailure(t *testing.T) {
 		tracker.Track(id)
 		var log bytes.Buffer
 
-		emitRequestScopedTimeout(reader, writer, &log, tracker, id, "request timed out", MCPProxyOpts{})
+		emitRequestScopedTimeout(reader, writer, &log, tracker, MCPFrame{ID: id}, "request timed out", MCPProxyOpts{})
 		if !reader.closed.Load() {
 			t.Fatal("response reader was not closed")
 		}

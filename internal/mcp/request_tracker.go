@@ -280,6 +280,17 @@ func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage, expected *requ
 	return request.outcome, true
 }
 
+// hasPendingID is for diagnostics only. A matching ID doesn't prove ownership.
+func (t *RequestTracker) hasPendingID(id json.RawMessage) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.pending[canonicalID(id)]
+	return ok
+}
+
 // hasPendingRegistration reports whether this send still owns its reply.
 func (t *RequestTracker) hasPendingRegistration(id json.RawMessage, registration *requestRegistration) bool {
 	if t == nil || registration == nil {
