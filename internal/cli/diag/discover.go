@@ -131,6 +131,7 @@ type wrapperConfig struct {
 	relativePaths  []string // Setting names that depend on the client's working directory.
 	receiptGroup   bool
 	v3Requested    bool
+	autoFormat     bool
 }
 
 // Only the path goes into the client settings. The proxy loads it on each launch.
@@ -181,10 +182,11 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 	return wrapperConfig{
 		path:           resolved,
 		metricsEnabled: cfg.MetricsListen != "",
-		apiListen:      cfg.KillSwitch.APIListen != "",
+		apiListen:      cfg.KillSwitch.APIListen != "" && (cfg.Defer.Enabled || cfg.SessionProfiling.Enabled),
 		relativePaths:  clientRelativePaths(cfg),
 		receiptGroup:   rec.Enabled && rec.Dir != "" && rec.ReceiptChainCount() > 1,
 		v3Requested:    rec.ReceiptFormat == config.ReceiptFormatV3,
+		autoFormat:     rec.Enabled && rec.Dir != "" && rec.ReceiptFormat == "",
 	}, nil
 }
 
@@ -348,11 +350,13 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			if len(policy.relativePaths) > 0 {
 				_, _ = fmt.Fprintf(w, "Warning: some relative paths in this config use the client's working directory, so a wrapper can miss the intended files. Use absolute paths for %s.\n", strings.Join(policy.relativePaths, ", "))
 			}
-			if policy.receiptGroup {
+			switch {
+			case policy.receiptGroup:
 				_, _ = fmt.Fprintln(w, "Warning: with flight_recorder.receipt_chains above 1, a recorder directory accepts one running proxy at a time. Give each proxy its own flight_recorder.dir in a separate config.")
-			}
-			if policy.v3Requested {
+			case policy.v3Requested:
 				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails.")
+			case policy.autoFormat:
+				_, _ = fmt.Fprintln(w, "If the recorder directory already uses v3, each running proxy needs its own flight_recorder.dir.")
 			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true

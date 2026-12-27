@@ -810,6 +810,14 @@ func writeWrapperPolicy(t *testing.T) string {
 	return path
 }
 
+func requireUnprotectedExit(t *testing.T, err error) {
+	t.Helper()
+	var exit *cliutil.ExitError
+	if !errors.As(err, &exit) || exit.Code != 1 {
+		t.Fatalf("expected exit 1 for unprotected server, got %v", err)
+	}
+}
+
 func TestDiscoverGenerateAfterInit(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "Fresh home")
 	if err := os.Mkdir(home, 0o750); err != nil {
@@ -848,9 +856,7 @@ func TestDiscoverGenerateAfterInit(t *testing.T) {
 	cmd.SetOut(&buf)
 	cmd.SilenceErrors, cmd.SilenceUsage = true, true
 	cmd.SetArgs([]string{"--generate"})
-	if err := cmd.Execute(); err == nil || cliutil.ExitCodeOf(err) != 1 {
-		t.Fatalf("discover: %v\n%s", err, &buf)
-	}
+	requireUnprotectedExit(t, cmd.Execute())
 	_, after, ok := strings.Cut(buf.String(), "  After:\n")
 	if !ok {
 		t.Fatalf("missing suggestion:\n%s", &buf)
@@ -931,7 +937,8 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 			}
 			_, after, ok := strings.Cut(out.String(), "  After:\n")
 			var entry struct{ Args []string }
-			if cliutil.ExitCodeOf(err) != 1 || !ok || json.Unmarshal([]byte("{"+after+"}"), &entry) != nil || !slices.Equal(entry.Args, []string{"mcp", "proxy", "--config", tc.wantPath, "--upstream", "https://api.vendor.example/mcp"}) {
+			requireUnprotectedExit(t, err)
+			if !ok || json.Unmarshal([]byte("{"+after+"}"), &entry) != nil || !slices.Equal(entry.Args, []string{"mcp", "proxy", "--config", tc.wantPath, "--upstream", "https://api.vendor.example/mcp"}) {
 				t.Fatalf("unexpected HTTP wrapper: %v\n%s", err, &out)
 			}
 		})
@@ -1009,18 +1016,23 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 	recorder := func(dir, key string) string {
 		return fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", dir, key)
 	}
+	const operatorAPI = "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n"
+	const noDefer = "defer:\n  enabled: false\n"
 	for _, tc := range []struct {
-		yaml                               string
-		metrics, api, v3, chains, relative int
+		yaml                                     string
+		metrics, api, v3, auto, chains, relative int
 	}{
 		{yaml: "mode: balanced\n"},
 		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
-		{yaml: "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n", api: 1},
-		{yaml: recorder(dir, key)},
-		{yaml: recorder("recorder", key), relative: 1},
-		{yaml: recorder(dir, "signing.key"), relative: 1},
+		{yaml: operatorAPI, api: 1},
+		{yaml: operatorAPI + noDefer},
+		{yaml: operatorAPI + noDefer + "session_profiling:\n  enabled: true\n", api: 1},
+		{yaml: recorder(dir, key), auto: 1},
+		{yaml: recorder("recorder", key), relative: 1, auto: 1},
+		{yaml: recorder(dir, "signing.key"), relative: 1, auto: 1},
 		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
-		{yaml: recorder(dir, key) + "  receipt_chains: 1\n"},
+		{yaml: recorder(dir, key) + "  receipt_format: legacy\n"},
+		{yaml: recorder(dir, key) + "  receipt_chains: 1\n", auto: 1},
 		{yaml: recorder(dir, key) + "  receipt_chains: 2\n", chains: 1},
 	} {
 		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
@@ -1031,13 +1043,14 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		cmd.SetOut(&out)
 		cmd.SilenceErrors, cmd.SilenceUsage = true, true
 		cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
-		err := cmd.Execute()
+		requireUnprotectedExit(t, cmd.Execute())
 		got := out.String()
-		if cliutil.ExitCodeOf(err) != 1 || strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
+		if strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
+			strings.Count(got, "already uses v3") != tc.auto ||
 			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
 			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
 			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
-			t.Fatalf("config %q: %v\n%s", tc.yaml, err, got)
+			t.Fatalf("config %q:\n%s", tc.yaml, got)
 		}
 	}
 }
@@ -1079,8 +1092,9 @@ func TestDiscoverGenerateNamesRelativePaths(t *testing.T) {
 				cmd.SetOut(&out)
 				cmd.SilenceErrors, cmd.SilenceUsage = true, true
 				cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
-				if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 1 || !strings.Contains(out.String(), "After:") {
-					t.Fatalf("expected a preview, got %v\n%s", err, &out)
+				requireUnprotectedExit(t, cmd.Execute())
+				if !strings.Contains(out.String(), "After:") {
+					t.Fatalf("expected a preview, got\n%s", &out)
 				}
 				if prefix != "" || tc.settings == nil {
 					if strings.Contains(out.String(), "working directory") {
