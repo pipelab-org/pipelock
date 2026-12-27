@@ -52,7 +52,7 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest refusal. Each entry has the result, a short reason and the ID. The list doesn't identify which program sent a request. It covers web requests that were logged, and some MCP tool calls have no request ID and aren't listed. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests and MCP events with a request ID. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests
@@ -120,7 +120,7 @@ If a tool saves a note and Pipelock withholds the reply, the note can still be t
 
 The recent list and the individual report use the direction recorded in the audit log. An older entry may lack that detail. When an old MCP inspection hint recommends an unconditional retry, `explain event` displays current guidance and leaves the log intact.
 
-If the connection closes with a tool call pending, there may be no blocked event to look up. Check the proxy's standard error for `MCP tool outcome unknown`.
+If the connection closes during a tool call or the reply can't reach the client, there may be no blocked event to look up. With a stdio client, check the proxy's standard error for `MCP tool outcome unknown`. That warning is best effort and doesn't apply to the HTTP listener. If a reply goes missing, check the destination even if you see no warning.
 
 ### Why the MCP HTTP listener refused a request
 

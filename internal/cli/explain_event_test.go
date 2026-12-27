@@ -266,7 +266,7 @@ func TestExplainEventCmd_MCPToolReplies(t *testing.T) {
 		t.Fatalf("want timeout, withheld reply and input refusal, got %+v", recent.Events)
 	}
 	list, err := runExplainCmd(t, "event", "--blocked", "--log", logPath)
-	if err != nil || !strings.Contains(list, "Recent blocks") {
+	if err != nil || !strings.Contains(list, "Recent blocks") || !strings.Contains(list, "MCP events with a request ID") {
 		t.Fatalf("recent blocks: %v, %s", err, list)
 	}
 	for i, want := range []string{"timed out", "withheld the MCP reply", "before forwarding"} {

@@ -549,6 +549,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 			}
 			trackedOutcome.settle(logW, opts, outcomeStatus, outcomeSize, outcomeReason)
+			// The reply consumed the request ID before the client write.
+			// A failed delivery won't appear in the pending-request drain.
+			if scanErr != nil && outcomeStatus == "incomplete" {
+				trackedOutcome.warnMissingToolReply(logW)
+			}
 		}
 		eventAdmission.ReleaseNativeAdmission()
 		eventAdmission = receipt.EmitOpts{}

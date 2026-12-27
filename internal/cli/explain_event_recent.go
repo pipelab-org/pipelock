@@ -543,7 +543,7 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		if report.AllowedNotLogged {
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests.")
 		}
-		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock. Some MCP tool calls have no id and are not listed.")
+		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock and MCP events with a request ID. Tool calls without an ID are not listed.")
 	}
 	if report.Note != "" {
 		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(report.Note))

@@ -407,7 +407,7 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 			// An HTTP send error can also follow a request the server acted on.
 			warnings := strings.Count(logs.String(), "Check the destination")
 			switch fault := p.cell.fault; {
-			case fault == settlementTimeout, fault == settlementShutdown, fault == settlementReadEmpty,
+			case fault == settlementTimeout, fault == settlementShutdown, fault == settlementWriteClient, fault == settlementReadEmpty,
 				fault == settlementReadPartial, fault == settlementReadSSE, fault == settlementWriteUpstream && p.cell.bridge():
 				if warnings != 1 {
 					t.Errorf("want one pending tool warning, got %d", warnings)
