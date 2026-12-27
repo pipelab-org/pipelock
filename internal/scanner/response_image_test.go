@@ -78,15 +78,23 @@ func gifFixture(t *testing.T) []byte {
 	return b.Bytes()
 }
 
+// fixtureSize converts the length of a small fixture for a chunk header.
+func fixtureSize(n int) uint32 {
+	if n < 0 || n > 1<<20 {
+		panic("fixture too large")
+	}
+	return uint32(n)
+}
+
 // webpWithData is a WebP whose image data is data. The header is that of a 1x1
 // key frame, so the file holds nothing except drawing data.
 func webpWithData(data string) []byte {
 	if len(data)%2 != 0 {
 		data += "\x00"
 	}
-	chunk := append([]byte("WEBPVP8 "), binary.LittleEndian.AppendUint32(nil, uint32(len(data)+10))...) //nolint:gosec // short fixture
+	chunk := append([]byte("WEBPVP8 "), binary.LittleEndian.AppendUint32(nil, fixtureSize(len(data)+10))...)
 	chunk = append(append(chunk, "\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"...), data...)
-	return append(binary.LittleEndian.AppendUint32([]byte("RIFF"), uint32(len(chunk))), chunk...) //nolint:gosec // short fixture
+	return append(binary.LittleEndian.AppendUint32([]byte("RIFF"), fixtureSize(len(chunk))), chunk...)
 }
 
 // Drawing data is scanned for text a reader could see, and not for short runs
@@ -136,7 +144,7 @@ func TestScanResponseBodyReadsMostlyTextDrawingDataAsText(t *testing.T) {
 		"gif": func(text string) []byte {
 			blocks := "\x02\x44\x01"
 			for _, word := range strings.SplitAfter(strings.TrimSpace(text), " ") {
-				blocks += string([]byte{byte(len(word))}) + word //nolint:gosec // short words
+				blocks += string([]byte{byte(min(fixtureSize(len(word)), 255))}) + word
 			}
 			return []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02" + blocks + "\x00\x3b")
 		},
@@ -166,7 +174,7 @@ func wideTextGIF(text string) []byte {
 	}
 	// Each block length replaces the zero byte that falls on its offset.
 	for at := start; at < len(body); at += 256 {
-		body[at] = byte(min(255, len(body)-at-1)) //nolint:gosec // at most 255
+		body[at] = byte(min(fixtureSize(len(body)-at-1), 255))
 	}
 	return append(body, 0, 0x3b)
 }

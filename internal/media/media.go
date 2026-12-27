@@ -26,9 +26,14 @@ package media
 import (
 	"bytes"
 	"errors"
+	"math"
 	"mime"
 	"strings"
 )
+
+// ErrImageTooLarge is returned for input whose length does not fit the 32-bit
+// sizes that these formats use.
+var ErrImageTooLarge = errors.New("media: image too large to rebuild")
 
 // StripResult describes the outcome of a metadata-strip pass.
 type StripResult struct {
@@ -81,6 +86,15 @@ func (r *StripResult) finish(data, out []byte) *StripResult {
 	return r
 }
 
+// size32 converts a length for a chunk header. StripMetadata refuses input long
+// enough to be cut here, and no rewrite is longer than its input.
+func size32(n int) uint32 {
+	if n < 0 || n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return uint32(n)
+}
+
 // shortSignatureError picks the error for an input too short to hold a header:
 // a mismatch when its bytes already differ from the signature, otherwise
 // truncation.
@@ -100,6 +114,9 @@ func shortSignatureError(data, signature []byte, mismatch, truncated error) erro
 // The media type string may include parameters (charset, boundary); they
 // are parsed and ignored.
 func StripMetadata(contentType string, data []byte) (*StripResult, error) {
+	if len(data) >= math.MaxInt32 {
+		return nil, ErrImageTooLarge
+	}
 	switch strippedFormats[canonicalMediaType(contentType)] {
 	case "image/jpeg":
 		return stripJPEG(data)

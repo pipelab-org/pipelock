@@ -39,7 +39,7 @@ func gifFixture(tb testing.TB) []byte {
 func gifExt(label byte, blocks ...string) []byte {
 	b := []byte{gifExtension, label}
 	for _, block := range blocks {
-		b = append(append(b, byte(len(block))), block...) //nolint:gosec // short fixture
+		b = append(append(b, byte(min(size32(len(block)), 255))), block...)
 	}
 	return append(b, 0)
 }

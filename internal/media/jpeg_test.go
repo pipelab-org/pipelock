@@ -5,10 +5,12 @@ package media
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -48,7 +50,7 @@ func jpegFixtures(tb testing.TB) map[string][]byte {
 
 func jpegSegment(marker byte, payload string) []byte {
 	n := len(payload) + 2
-	return append([]byte{0xFF, marker, byte(n >> 8), byte(n)}, payload...) //nolint:gosec // short fixture
+	return append(binary.BigEndian.AppendUint16([]byte{0xFF, marker}, uint16(min(size32(n), math.MaxUint16))), payload...)
 }
 
 // jpegParts splits a JPEG into SOI, whole segments with their scan data, and EOI.

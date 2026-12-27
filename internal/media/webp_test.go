@@ -16,7 +16,7 @@ const plantedMarker = "PLANTED-MARKER!!"
 // webpFile wraps chunks in a RIFF header with a correct size.
 func webpFile(chunks ...[]byte) []byte {
 	body := append([]byte("WEBP"), bytes.Join(chunks, nil)...)
-	return append(binary.LittleEndian.AppendUint32([]byte("RIFF"), uint32(len(body))), body...) //nolint:gosec // small fixture
+	return append(binary.LittleEndian.AppendUint32([]byte("RIFF"), size32(len(body))), body...)
 }
 
 func webpRaw(name string, payload []byte) []byte { return appendWebPChunk(nil, name, payload) }

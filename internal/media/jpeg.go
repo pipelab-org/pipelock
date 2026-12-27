@@ -5,8 +5,10 @@ package media
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ErrInvalidJPEG is returned when a JPEG stream is truncated, or has a segment
@@ -129,8 +131,8 @@ func stripJPEG(data []byte) (*StripResult, error) {
 		if len(kept) != len(payload) {
 			result.SegmentsRemoved++
 		}
-		size := len(kept) + 2
-		out = append(append(out, 0xFF, marker, byte(size>>8), byte(size)), kept...) //nolint:gosec // a segment length fits in two bytes
+		size := uint16(min(size32(len(kept)+2), math.MaxUint16)) // never longer than the segment that was read
+		out = append(binary.BigEndian.AppendUint16(append(out, 0xFF, marker), size), kept...)
 		if marker == jpegSOS {
 			sawScan = true
 			if i, err = skipJPEGScan(data, end); err != nil {

@@ -56,7 +56,7 @@ func metadataImages(t *testing.T) map[string]metadataImage {
 
 	webp := relabeledWebP()
 	dirtyWebP := append(bytes.Clone(webp), "XMP \x18\x00\x00\x00"+imageMetadataMarker...)
-	binary.LittleEndian.PutUint32(dirtyWebP[4:], uint32(len(dirtyWebP)-8)) //nolint:gosec // small fixture
+	binary.LittleEndian.PutUint32(dirtyWebP[4:], binary.LittleEndian.Uint32(webp[4:])+8+0x18)
 	add("webp", webp, dirtyWebP)
 
 	var encoded bytes.Buffer

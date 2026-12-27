@@ -100,7 +100,7 @@ func stripWebP(data []byte) (*StripResult, error) {
 		return nil, err
 	}
 	// The output never exceeds the input, whose size already fit in uint32.
-	binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-webpChunkHeaderSize)) //nolint:gosec // bounded by riffSize above
+	binary.LittleEndian.PutUint32(out[4:8], size32(len(out)-webpChunkHeaderSize))
 	return result.finish(data, out), nil
 }
 
@@ -312,7 +312,7 @@ func appendWebPImage(out []byte, img webpImage) []byte {
 
 func appendWebPChunk(out []byte, name string, payload []byte) []byte {
 	out = append(out, name...)
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(payload))) //nolint:gosec // never longer than a chunk that was read
+	out = binary.LittleEndian.AppendUint32(out, size32(len(payload)))
 	out = append(out, payload...)
 	if len(payload)%2 != 0 {
 		out = append(out, 0)

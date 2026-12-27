@@ -248,7 +248,7 @@ func (s *pngStripper) filterTransparency(p []byte) ([]byte, error) {
 	}
 	// Bits above the sample depth must be ignored, so clear them.
 	masked := bytes.Clone(p)
-	mask := uint16(1<<s.depth - 1) //nolint:gosec // depth is at most 16
+	mask := uint16(1)<<s.depth - 1 // all ones for a depth of 16
 	for i := 0; i < len(masked); i += 2 {
 		binary.BigEndian.PutUint16(masked[i:], binary.BigEndian.Uint16(masked[i:])&mask)
 	}
@@ -393,7 +393,7 @@ func validPNGChunkName(name string) bool {
 }
 
 func appendPNGChunk(out []byte, name string, payload []byte) []byte {
-	out = binary.BigEndian.AppendUint32(out, uint32(len(payload))) //nolint:gosec // never longer than the chunk that was read
+	out = binary.BigEndian.AppendUint32(out, size32(len(payload)))
 	start := len(out)
 	out = append(append(out, name...), payload...)
 	return binary.BigEndian.AppendUint32(out, crc32.ChecksumIEEE(out[start:]))
