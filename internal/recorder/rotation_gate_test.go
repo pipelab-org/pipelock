@@ -1355,6 +1355,8 @@ func TestFinalizeGroupSessionsLatchesPerShardSyncFailure(t *testing.T) {
 				}
 			}
 			shard0Syncs := 0
+			o := &abandonedSpanObserver{}
+			rec.SetObserver(o)
 			rec.SetSyncForTest(func(f *os.File) error {
 				if strings.Contains(filepath.Base(f.Name()), sessions[0]) {
 					shard0Syncs++
@@ -1366,6 +1368,9 @@ func TestFinalizeGroupSessionsLatchesPerShardSyncFailure(t *testing.T) {
 			})
 			if err := rec.FinalizeGroupSessions(); err == nil || !strings.Contains(err.Error(), "injected finalize sync failure") {
 				t.Fatalf("FinalizeGroupSessions err = %v, want injected finalize sync failure", err)
+			}
+			if len(o.sessions) != 1 || o.sessions[0] != sessions[0] {
+				t.Fatalf("expected a notice only for the failed shard, got %v", o.sessions)
 			}
 			rec.mu.Lock()
 			failed0 := rec.groupSessions[sessions[0]].durableFailure != nil

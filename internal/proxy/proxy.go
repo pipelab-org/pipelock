@@ -1934,6 +1934,7 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 		return nil
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	var err error
 	if group := p.receiptGroupPtr.Load(); group != nil {
 		err = group.shards.EmitDurable(opts)
@@ -2039,6 +2040,7 @@ func (p *Proxy) emitOutcomeReceiptWithPattern(cfg *config.Config, opts receipt.E
 	}
 	opts = opts.NativeTerminal()
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = pattern
 	opts = withReceiptConfig(opts, cfg)
@@ -2094,6 +2096,10 @@ func receiptEmissionFailureMarkerOpts(opts receipt.EmitOpts, pattern, verdict st
 	marker := opts
 	marker.ActionID = receipt.NewActionID()
 	marker.ParentActionID = opts.ActionID
+	if opts.RequireStorage && opts.DecisionPhase == receipt.DecisionPhaseIntent && verdict == config.ActionBlock {
+		// v2 refused before egress. No outcome will use the v1 hold.
+		marker.SettleResultFor = opts.ActionID
+	}
 	marker.Verdict = verdict
 	marker.Layer = receiptEmissionFailedLayer
 	marker.Pattern = pattern

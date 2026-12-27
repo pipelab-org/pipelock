@@ -104,7 +104,9 @@ type GenericSSEScanOptions struct {
 // Contract:
 //   - Caller copies response headers to w BEFORE calling this function.
 //   - Caller has already verified the response is NOT compressed.
-//   - Clean events are flushed immediately when flusher is non-nil.
+//   - Warn mode flushes each event as soon as it is scanned. Block mode
+//     holds events while a later one could still complete a match with
+//     them (see sseHoldback), then flushes them.
 //   - Block-mode detection returns an error wrapping ErrSSEStreamFinding;
 //     caller closes the connection.
 //   - Warn-mode detection calls opts.OnFinding and keeps forwarding.
@@ -215,6 +217,8 @@ func ScanGenericSSEStreamWithOptions(
 	// allowance, and incomplete accounting.
 	eventCtx, nextEventShared, releaseStream := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseStream()
+	holdback := newSSEHoldback(ctx, reader, cfg.Action != config.ActionWarn)
+	holdback.headers = flusher
 	for {
 		nextEventShared()
 		warnedFinding = nil
@@ -225,13 +229,12 @@ func ScanGenericSSEStreamWithOptions(
 		default:
 		}
 
-		event, err := reader.ReadMessage()
-		if errors.Is(err, io.EOF) {
-			// EOF can race with cancellation while the read is in flight.
-			return ctx.Err()
+		event, err, deliverErr := holdback.next()
+		if deliverErr != nil {
+			return deliverErr
 		}
 		if err != nil {
-			return fmt.Errorf("sse stream read: %w", err)
+			return endSSEStream(ctx, holdback, err, "sse stream read")
 		}
 
 		if len(event) > maxEventBytes {
@@ -297,6 +300,7 @@ func ScanGenericSSEStreamWithOptions(
 		cardIDDataText := sseIDDataEventText(cardText, "")
 		idDataInjectionText := sseIDDataEventText(text, " ")
 		payloadText := string(event)
+		eventTailBytes := min(len(rollingText), len(event))
 		numberText, numberCard := extract.JSONNumberStreamViews(event)
 
 		clearDLPTailAfterCurrent := false
@@ -691,15 +695,38 @@ func ScanGenericSSEStreamWithOptions(
 		if marker := tails.marker(ErrSSEStreamFinding); marker != nil {
 			warnedFinding = errors.Join(warnedFinding, marker)
 		}
-		if err := opts.deliverWarnedEvent(warnedFinding, func() (bool, error) {
-			if err := writeSSEEvent(w, event, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()); err != nil {
-				return false, fmt.Errorf("sse stream write: %w", err)
-			}
-			return flushSSEEvent(flusher, warnedFinding != nil && opts.DeliverFinding != nil)
+		// Aggregate rolling tails advance by at least eventTailBytes; per-field
+		// JSON tails advance per path and share the documented 4 KiB aggregate
+		// holdback window.
+		finding, eventType, retry := warnedFinding, reader.LastEventType(), reader.LastRetry()
+		if err := holdback.add(eventTailBytes, len(event)+len(eventType)+len(retry), reader.LastEventID(), func(id string) error {
+			return opts.deliverWarnedEvent(finding, func() (bool, error) {
+				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
+					return false, fmt.Errorf("sse stream write: %w", err)
+				}
+				return flushSSEEvent(flusher, finding != nil && opts.DeliverFinding != nil)
+			})
 		}); err != nil {
 			return err
 		}
 	}
+}
+
+// endSSEStream delivers held events only when the upstream ends cleanly. A
+// read error, reader limit, or canceled stream drops them because the stream
+// contents were not fully scanned.
+func endSSEStream(ctx context.Context, holdback *sseHoldback, readErr error, label string) error {
+	// The reader marks a broken stream, whose cause can itself wrap io.EOF. The
+	// read error is returned alone: a cancellation joined to it would make the
+	// caller record a failed scan as an ordinary stop.
+	if !errors.Is(readErr, io.EOF) || errors.Is(readErr, transport.ErrIncompleteResponse) {
+		return fmt.Errorf("%s: %w", label, readErr)
+	}
+	// EOF can race with cancellation while the read is in flight.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return holdback.releaseAll()
 }
 
 func (o GenericSSEScanOptions) deliverWarnedEvent(finding error, deliver func() (bool, error)) error {

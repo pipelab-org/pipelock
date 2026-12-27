@@ -886,7 +886,7 @@ func RunHTTPListenerProxy(
 				headerSeverity:  blockreason.SeverityCritical,
 				retry:           blockreason.RetryPolicy,
 				layer:           "mcp_listener_session",
-				pattern:         "listener_session_token_required",
+				pattern:         listenerSessionRequiredPattern,
 				target:          "mcp:listener-session",
 				receiptSeverity: config.SeverityHigh,
 				intent:          intent,
@@ -978,7 +978,8 @@ func RunHTTPListenerProxy(
 		// is zero for GET and DELETE, which have none.
 		// intent is read only on refusal so a held best-effort receipt becomes an
 		// intent only for a call that is actually refused.
-		blockedByUpstreamContract := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) bool {
+		// It returns the reason the contract refused the request, or "".
+		upstreamContractRefusal := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) string {
 			gateOpts.egress = evidence
 			if gate, gateErr := evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts); gateErr != nil {
 				denialAudit = mcpListenerContractEvalDenialAudit()
@@ -996,7 +997,7 @@ func RunHTTPListenerProxy(
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(blockRequestResponse(mcpContractBlockRequest(rpcID, mcpContractGateOutput{}, "pipelock: contract upstream evaluation failed")))
-				return true
+				return mcpContractEvaluationFailedReason
 			} else if gate.Verdict == config.ActionBlock {
 				denialAudit = mcpUpstreamGateDenialAudit(gate)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream denied: %s\n", gate.Reason)
@@ -1017,9 +1018,9 @@ func RunHTTPListenerProxy(
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(blockRequestResponse(mcpContractBlockRequest(rpcID, gate, "pipelock: upstream URL blocked by live-lock contract")))
-				return true
+				return mcpContractDeniedReason
 			}
-			return false
+			return ""
 		}
 
 		// GET and DELETE forward client Authorization / A2A headers to the
@@ -1302,6 +1303,22 @@ func RunHTTPListenerProxy(
 			}
 		}
 
+		// A legacy transport or notification can already have a durable
+		// admission. Record why it did not leave, and give a paired POST
+		// its own terminal status for the existing deferred settlement.
+		refuseOutgoingHeaders := func(o MCPProxyOpts, admission receipt.EmitOpts) (string, string) {
+			status, reason := mcpOutcomeStatusBlocked, mcpEvidenceRefusedReason
+			if evidence.cancelled {
+				status, reason = "cancelled", mcpEvidenceCanceledReason
+				recordTransportAdmissionResult(safeLogW, o, admission, status, reason)
+			} else {
+				warnTransportAdmission(safeLogW, o, admission, reason)
+			}
+			denialAudit = mcpReceiptMcpInputDenialAudit()
+			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			return status, reason
+		}
+
 		admitLegacyMethod := func() (receipt.EmitOpts, bool) {
 			admission, err := admitDurableTransport(requestBaseOpts, r.Method, upstreamURL)
 			if err != nil {
@@ -1354,7 +1371,7 @@ func RunHTTPListenerProxy(
 					return
 				}
 			}
-			if blockedByUpstreamContract(nil, requestBaseOpts, noListenerIntent) {
+			if upstreamContractRefusal(nil, requestBaseOpts, noListenerIntent) != "" {
 				return
 			}
 			if blockedByForwardedHeaderDLP() {
@@ -1406,8 +1423,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !evidence.outgoingHeaders(upReq, reqScanner) {
-				denialAudit = mcpReceiptMcpInputDenialAudit()
-				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				refuseOutgoingHeaders(requestBaseOpts, admission)
 				return
 			}
 			effect.sent = true
@@ -1581,7 +1597,7 @@ func RunHTTPListenerProxy(
 					return
 				}
 			}
-			if blockedByUpstreamContract(nil, requestBaseOpts, noListenerIntent) {
+			if upstreamContractRefusal(nil, requestBaseOpts, noListenerIntent) != "" {
 				return
 			}
 			if blockedByForwardedHeaderDLP() {
@@ -1630,8 +1646,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !evidence.outgoingHeaders(upReq, reqScanner) {
-				denialAudit = mcpReceiptMcpInputDenialAudit()
-				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				refuseOutgoingHeaders(requestBaseOpts, admission)
 				return
 			}
 			effect.sent = true
@@ -2198,11 +2213,13 @@ func RunHTTPListenerProxy(
 		}
 
 		if !stateBound && (requireStateToken || (principalControls && listenerPrincipal.key == "")) && listenerMethodRequiresPrincipal(frame.Method) {
+			warnTransportAdmission(safeLogW, scanOpts, decision.admission, listenerSessionRequiredPattern)
 			rejectMissingListenerState(frame.ID, refusalIntent())
 			return
 		}
 
-		if blockedByUpstreamContract(frame.ID, scanOpts, refusalIntent) {
+		if reason := upstreamContractRefusal(frame.ID, scanOpts, refusalIntent); reason != "" {
+			warnTransportAdmission(safeLogW, scanOpts, decision.admission, reason)
 			return
 		}
 		if requestBaseOpts.validateToolHeaders && frame.Method == methodToolsCall {
@@ -2345,8 +2362,7 @@ func RunHTTPListenerProxy(
 			upReq = upReq.WithContext(sendCtx)
 		}
 		if !evidence.outgoingHeaders(upReq, reqScanner) {
-			denialAudit = mcpReceiptMcpInputDenialAudit()
-			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			terminalStatus, terminalReason = refuseOutgoingHeaders(scanOpts, decision.admission)
 			return
 		}
 		effect.sent = true

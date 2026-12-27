@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 const closeRecordKind = "close"
@@ -33,6 +35,7 @@ type Capacity struct {
 	stopped   chan struct{}
 	drained   chan struct{}
 	stopping  bool
+	stopCause error
 	stoppedAt time.Time
 	active    int
 }
@@ -57,6 +60,27 @@ func (c *Capacity) Stopped() <-chan struct{} {
 // Drained closes when the last admitted obligation is released after a stop.
 func (c *Capacity) Drained() <-chan struct{} { return c.drained }
 
+// Stop closes admission across the run while existing leases drain.
+func (c *Capacity) Stop(cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.stopping {
+		c.stopCause = cause
+	}
+	c.stopLocked()
+}
+
+// StopError preserves the first storage refusal for operators. A normal
+// stream limit still reports ErrCapacity alone.
+func (c *Capacity) StopError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopCause != nil {
+		return fmt.Errorf("%w: %w", ErrCapacity, c.stopCause)
+	}
+	return ErrCapacity
+}
+
 func (c *Capacity) stopLocked() {
 	if c.stopping {
 		return
@@ -72,6 +96,7 @@ func (c *Capacity) stopLocked() {
 // Lease tracks an admitted unit and any bytes reserved for it. The stream
 // mutex guards the lease and the stream's byte counters.
 type Lease struct {
+	owner       *recorder.ReceiptOwner
 	emitter     *Emitter
 	remaining   int64
 	recordLimit int64
@@ -109,7 +134,9 @@ func (e *Emitter) Reserve(records int, recordLimit int64) (*Lease, error) {
 	size := int64(records) * recordLimit
 	e.reserved += size
 	c.active++
-	return &Lease{emitter: e, remaining: size, recordLimit: recordLimit}, nil
+	owner := new(recorder.ReceiptOwner)
+	owner.Retain()
+	return &Lease{owner: owner, emitter: e, remaining: size, recordLimit: recordLimit}, nil
 }
 
 type unavailableReservationError struct {
@@ -166,7 +193,8 @@ func (l *Lease) Split(records int) (*Lease, error) {
 	e.capacity.mu.Lock()
 	e.capacity.active++
 	e.capacity.mu.Unlock()
-	return &Lease{emitter: e, remaining: size, recordLimit: l.recordLimit, waived: l.waived}, nil
+	l.owner.Retain()
+	return &Lease{owner: l.owner, emitter: e, remaining: size, recordLimit: l.recordLimit, waived: l.waived}, nil
 }
 
 // Stopped closes when the run stops admitting new work.
@@ -245,6 +273,7 @@ func (l *Lease) Release() {
 		return
 	}
 	l.released = true
+	l.owner.Release()
 	e.reserved -= l.remaining
 	l.remaining = 0
 	if e.prepared == nil || e.prepared.lease != l {
@@ -320,4 +349,13 @@ func (e *Emitter) checkRecordSpace(kind string, size int64, lease *Lease) error 
 	}
 	c.active++
 	return nil
+}
+
+// ReceiptOwner is shared by the action, its terminal slots and any
+// independently settled reply. It is never part of signed evidence.
+func (l *Lease) ReceiptOwner() *recorder.ReceiptOwner {
+	if l == nil {
+		return nil
+	}
+	return l.owner
 }

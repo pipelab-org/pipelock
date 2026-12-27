@@ -615,3 +615,23 @@ func TestCapacityRefusesTimestampOutsideRFC3339(t *testing.T) {
 		t.Fatalf("verified head after timestamp refusal=%+v error=%v", head, err)
 	}
 }
+
+// Several shards can report a refusal as the shared run stops. The first
+// one explains why admission closed, even if another cause follows.
+func TestCapacityStopPreservesFirstCause(t *testing.T) {
+	for _, first := range []error{nil, errors.New("storage refusal")} {
+		c := NewCapacity(0)
+		c.Stop(first)
+		c.Stop(io.ErrClosedPipe)
+		err := c.StopError()
+		if !errors.Is(err, ErrCapacity) || errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("stop lost its original cause: %v", err)
+		}
+		if first != nil && !errors.Is(err, first) {
+			t.Fatalf("missing storage refusal: %v", err)
+		}
+		if first == nil && err.Error() != ErrCapacity.Error() {
+			t.Fatalf("unexpected stream limit diagnostic: %v", err)
+		}
+	}
+}

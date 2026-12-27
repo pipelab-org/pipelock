@@ -1646,7 +1646,7 @@ Use `unscannable_passthrough` only for opaque-by-construction artifact downloads
 
 ### Generic SSE streaming (`response_scanning.sse_streaming`)
 
-Inline body scanning of `text/event-stream` responses for non-A2A LLM traffic (OpenAI chat completions, Anthropic messages, OpenAI-compatible gateways, generic LLM SSE). Without this, streaming responses fall back to the buffered scan path, which caps the body at the proxy's max-body limit and breaks per-event flushing — the agent waits for the whole response before seeing any tokens.
+Inline body scanning of `text/event-stream` responses for non-A2A LLM traffic (OpenAI chat completions, Anthropic messages, OpenAI-compatible gateways, generic LLM SSE). When this is off, generic SSE responses stream through without a body scan.
 
 ```yaml
 response_scanning:
@@ -1659,13 +1659,13 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Run per-event plus rolling cross-event DLP and wording-rule scanning on non-A2A SSE responses. When `false`, SSE responses still stream with per-read flushing — they are NOT silently downgraded to the buffered path. |
-| `action` | `block` | `block` terminates the stream on detection. `warn` logs an anomaly and continues forwarding events. |
+| `action` | `block` | `block` holds recent events briefly. A blocking finding ends the stream and drops pending events. `warn` holds nothing back, logs an anomaly and continues, except for the events described under `max_event_bytes`. |
 | `max_event_bytes` | `65536` | Per-event data-payload ceiling. Measures only the bytes inside the SSE `data:` field(s) — `event:`, `id:`, and `retry:` metadata are not counted. With `block`, an oversized event ends the stream; with `warn`, Pipelock drops that event and continues. Invalid UTF-8 events are also dropped. Neither rejected event reaches the client or by itself raises hostile session taint. Set higher only for providers with genuinely large single events. Independently, the SSE reader bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling to prevent unbounded buffering, so values above 10 MB do not take effect. |
 
 **Behavior:**
 - Each event's canonical SSE text (`data:` plus `event:`, `id:`, and `retry:` metadata) is checked for secrets, and by the wording rules used for buffered responses. Built-in phrase rules run only when the config asks for them.
 - A bounded rolling tail catches secrets, and phrases from wording rules that are on, split across sequential events.
-- Clean events flush to the client immediately. In block mode, the first detected event terminates the stream; later events are not forwarded. In warn mode, findings are logged and forwarding continues.
+- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends cleanly. If pending event data and metadata would exceed 10 MiB, Pipelock ends the stream with a scan error and drops the pending events. A blocking finding ends the stream before Pipelock delivers the matching event or any pending events. A broken connection also drops pending events. Warn mode logs findings and forwards well-formed events within the size limit as soon as inspection completes. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
 - `response_scanning.exempt_domains` still pins prompt-injection findings to visibility-only for trusted hosts. DLP findings are not exempted.
 - Global `suppress` rules apply before SSE action selection.
 - Compressed SSE (`gzip`, `br`, `zstd`) is fail-closed-blocked on every transport. The streaming scanner is never given compressed bytes.
@@ -4311,7 +4311,7 @@ dashboard_snapshot:
 |-------|---------|-------------|
 | `enabled` | `true` | Enable evidence recording. **On by default**, but recording requires `dir` and a signing key — `enabled: true` with no `dir` is inert (nothing written), not an error. `pipelock init` provisions both. Set `enabled: false` to opt out. |
 | `dir` | (empty) | Directory for evidence files. Recorder is inert until set; `pipelock init` generates one. A fresh init file omits the default evidence-health block, the default dashboard snapshot block, and an anchor block that has no anchor point, so you can set `receipt_format: v3` without deleting those sections. Evidence health and the dashboard snapshot stay at their defaults. Add `anchor.rekor_url` or `anchor.local_log` when you want auto-anchoring. |
-| `checkpoint_interval` | `1000` | Entries between signed checkpoints |
+| `checkpoint_interval` | `1000` | Entry count that triggers a checkpoint. A [Conductor follower](guides/conductor.md) can checkpoint earlier to fit the audit payload limit. |
 | `retention_days` | `0` | Auto-expire raw-escrow sidecars after N days. JSONL receipt-chain shards are preserved for offline verification. 0 = keep forever. |
 | `redact` | `true` | DLP-redact evidence content before writing. Signed receipts are scanned on their content fields only; Pipelock's own hashes, signatures, keys, nonces, generated IDs, run-session suffixes and computed policy hashes are never scanned. A matching content field is redacted before signing; a matching identity field (action, request, session or defer ID) or a match that spans fields refuses that one receipt with `receipt content rejected` and leaves the chain healthy. Session roots and signed decision records are never redacted: a match refuses them. A principal, actor, supplied policy hash or session base that matches is refused at startup, reload, or receipt group and Guard activation (`configuration content trips the receipt detector`, naming the field and pattern); Guard refuses the run even without `require_receipts`. The receipt content check and capture redaction retain startup DLP patterns, environment and file secrets and their minimum length, canary tokens, and seed-phrase detection until restart. They are built from the local config, so DLP and canary inputs from a Conductor policy bundle never reach them, even after a restart. See [Receipt content boundary](guides/receipt-verification.md#receipt-content-boundary). |
 | `require_receipts` | `false` | Require durable allow-path receipts from every configured receipt family before forwarding traffic or executing an MCP redirect handler. This includes TLS-intercepted CONNECT inner HTTP requests and accepted legacy MCP HTTP DELETE requests before their upstream request; a legacy GET that only opens the server event stream is not itself an action, and each event delivered on it confirms its own receipt. Response-scan warnings, successful prompt-injection strips, warned generic SSE events, image metadata and MIME rewrites, authenticated artifact and unscannable passthrough exceptions, Browser Shield decisions, and permitted A2A findings and verified card signatures also confirm receipts before delivery. Accepted Agent Card baselines confirm receipts before adoption. Signing/recorder failures block with `receipt_emission_failed`. Block-path receipts remain best-effort because the action is already denied; explicitly durable deferred-resolution receipts must confirm every configured family before the journal commits the resolution. |
@@ -4335,6 +4335,33 @@ dashboard_snapshot:
 | `anchor.log_id` | `local-fake-log` | Log identifier for the local backend. |
 | `anchor.interval` | `1h` | Time trigger. Anchor after this much time has elapsed since the last successful anchor. `0` disables this trigger. |
 | `anchor.receipt_threshold` | `1000` | Count trigger. Anchor after this many new receipts. `0` disables this trigger. The first non-empty chain anchors immediately; the two triggers are ORed, and both cannot be disabled when an anchor point is set. |
+
+With `require_receipts: true`, the legacy flight recorder must reserve disk
+space before forwarding. The reservation covers the signed decision, a
+maximum-size outcome for each paired receipt family and the checkpoints
+between them. Pending replies keep their share. The native activity log
+reserves space in its own file. Best-effort recording has no such requirement.
+
+This requires Linux file preallocation without extending the visible file.
+When pending records could span files, the filesystem must also support
+unnamed temporary files that can be linked at rotation, and `/proc` must be
+mounted. If storage is full or unsupported, Pipelock refuses the request.
+Check free space, quotas and filesystem support on the recorder volume. Keep
+the existing recordings.
+Allocated blocks can exceed visible file sizes, especially with concurrent
+requests or frequent rotation. Closing a file normally releases its unused
+blocks.
+
+If a required heartbeat cannot reserve space before writing, Pipelock
+stops accepting new work. It waits for admitted requests to finish their
+receipts before shutdown. Free space on the recorder volume before restarting.
+A heartbeat write or sync failure still stops the writer immediately.
+
+A reservation cannot guarantee a later sync, a successful file operation,
+raw escrow or delivery to Conductor. After forwarding, a missing outcome
+leaves the result unknown. Check the local chain and delivery status
+separately. This reservation applies to the legacy writer. The v3 writer
+uses a separate admission path.
 
 Configuring an anchor point is the complete opt-in. Without `anchor.rekor_url`
 or `anchor.local_log`, the section is inert. Auto-anchor failures degrade

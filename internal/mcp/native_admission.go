@@ -49,6 +49,9 @@ func (o MCPProxyOpts) resolveNativeRequest(logW io.Writer, admission receipt.Emi
 	if err != nil {
 		return admission, err
 	}
+	if o.legacyReceiptsRequired() {
+		admission = admission.WithResultOwner()
+	}
 	return admission.ReserveNativeTerminal()
 }
 

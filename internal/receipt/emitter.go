@@ -602,9 +602,19 @@ func (e *Emitter) SignerKeyHex() string {
 
 // EmitOpts holds the per-decision context for emitting a receipt.
 type EmitOpts struct {
+	// RequireStorage reserves space for a required pre-forward decision.
+	// On a buffered outcome it only marks the result as owed.
+	RequireStorage bool `json:"-"`
+	// A stream opening can reserve its result without signing an intent.
+	// A terminal record can use the allowance for its own opening or
+	// for the parent action that was refused before forwarding.
+	ReserveResult          bool   `json:"-"`
+	SettleResultFor        string `json:"-"`
 	NativeLease            *aelpkg.Lease
 	NativeTerminalLease    *aelpkg.Lease
 	nativeEmitter          *Emitter
+	resultOwner            *recorder.ReceiptOwner
+	requiredHeartbeat      bool
 	promptInjectionModeSet bool
 	promptInjectionMode    string
 	// ContentScanContext can cancel an ordinary action's content inspection.
@@ -751,20 +761,43 @@ func (e *Emitter) DurabilityBlocks() uint64 {
 // single heartbeat on crash is acceptable because the resulting gap is
 // detectable in the chain and self-heals on the next beat.
 func (e *Emitter) EmitHeartbeat() error {
+	return e.emitHeartbeat(false)
+}
+
+// EmitRequiredHeartbeat stops admission before returning a pre-write
+// reservation refusal. Existing leases can still record their outcomes.
+func (e *Emitter) EmitRequiredHeartbeat() error {
+	return e.emitHeartbeat(true)
+}
+
+func (e *Emitter) emitHeartbeat(required bool) error {
 	if e == nil {
 		return nil
 	}
 	return e.emitWithControl(EmitOpts{
-		ActionID:  NewActionID(),
-		Verdict:   config.ActionAllow,
-		Transport: sessionControlTransport,
-		Target:    sessionHeartbeatTarget,
+		ActionID:          NewActionID(),
+		Verdict:           config.ActionAllow,
+		Transport:         sessionControlTransport,
+		Target:            sessionHeartbeatTarget,
+		requiredHeartbeat: required,
 	}, false, func() (*SessionControl, error) {
 		return &SessionControl{
 			Kind:      SessionControlHeartbeat,
 			Heartbeat: &SessionHeartbeat{},
 		}, nil
 	})
+}
+
+// Only a pre-append reservation refusal can request a drain. A write
+// or sync failure must still take the runtime's immediate failure path.
+func (e *Emitter) heartbeatReservationError(opts EmitOpts, err error) error {
+	if opts.requiredHeartbeat && errors.Is(err, recorder.ErrReservation) && !errors.Is(err, recorder.ErrDurabilityInherited) {
+		if capacity := e.NativeCapacity(); capacity != nil {
+			capacity.Stop(err)
+			return errors.Join(aelpkg.ErrCapacity, err)
+		}
+	}
+	return err
 }
 
 // EmitSessionClose emits a signed session_close control receipt that seals the
@@ -851,6 +884,8 @@ func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
 // ReserveNativeChild admits another unit on the same signed stream.
 func (opts EmitOpts) ReserveNativeChild(records int) (EmitOpts, error) {
 	lease, err := opts.NativeLease.Reserve(records)
+	// A stream and each of its messages finish independently.
+	opts.resultOwner = nil
 	opts.NativeLease = lease
 	opts.NativeTerminalLease = nil
 	return opts, err
@@ -870,10 +905,22 @@ func (opts EmitOpts) ReserveNativeTerminal() (EmitOpts, error) {
 	return opts, nil
 }
 
+// WithResultOwner gives a single-phase admission a lifetime even when an
+// embedded caller has no native lease. Paired replies can outlive the request
+// and continue to use their own settlement path.
+func (opts EmitOpts) WithResultOwner() EmitOpts {
+	if opts.NativeLease == nil && opts.resultOwner == nil {
+		opts.resultOwner = new(recorder.ReceiptOwner)
+		opts.resultOwner.Retain()
+	}
+	return opts
+}
+
 // ReleaseNativeAdmission settles both parts of the unit's reservation.
 func (opts EmitOpts) ReleaseNativeAdmission() {
 	opts.NativeLease.Release()
 	opts.NativeTerminalLease.Release()
+	opts.resultOwner.Release()
 }
 
 // NativeTerminal routes standalone close or outcome evidence to its reserved
@@ -888,6 +935,11 @@ func (opts EmitOpts) NativeTerminal() EmitOpts {
 
 // InheritAdmission routes a receipt to the shard and reservation for its unit.
 func (opts EmitOpts) InheritAdmission(admission EmitOpts) EmitOpts {
+	// A result can be reported through its stream's options. Keep the owner
+	// of the message that reserved it.
+	if opts.resultOwner == nil {
+		opts.resultOwner = admission.resultOwner
+	}
 	if admission.ShardSelected {
 		opts.ShardIndex = admission.ShardIndex
 		opts.ShardSelected = true
@@ -1112,11 +1164,35 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	openControl := isSessionOpenControl(sessionControl)
 	closeControl := isSessionCloseControl(sessionControl)
 	native, prepareErr := e.prepareNativeAEL(ar, sessionControl, opts.NativeLease)
-	if errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
+	if errors.Is(prepareErr, recorder.ErrReservation) || errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
 		e.recordFailure(FailReasonAEL)
-		return fmt.Errorf("emitting native AEL record: %w", prepareErr)
+		emitErr := fmt.Errorf("emitting native AEL record: %w", prepareErr)
+		// A refused admission can recover. A required result is already
+		// owed and this refusal leaves no gap in the signed sequence.
+		if (durable || opts.RequireStorage) && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
+			e.MarkUnhealthy(emitErr)
+		}
+		return e.heartbeatReservationError(opts, emitErr)
 	}
 	defer native.Cancel()
+	scan.Storage = opts.StorageRequest()
+	if opts.requiredHeartbeat {
+		scan.Storage = recorder.RequiredHeartbeat()
+	}
+	if opts.RequireStorage && durable && opts.storageResultFor() == "" {
+		if prepareErr != nil {
+			// The native writer itself is broken, not short of space. Stop
+			// admission as an append failure would, before v1 advances.
+			e.recordFailure(FailReasonAEL)
+			emitErr := fmt.Errorf("preparing required native evidence: %w", prepareErr)
+			e.MarkUnhealthy(emitErr)
+			return emitErr
+		}
+		if err := native.ReserveStorage(); err != nil {
+			e.recordFailure(FailReasonAEL)
+			return fmt.Errorf("%w: %w", ErrReceiptNotAppended, err)
+		}
+	}
 	appendNative := func(durable bool) error {
 		if prepareErr != nil {
 			return prepareErr
@@ -1194,7 +1270,8 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 			} else {
 				e.recordFailure(FailReasonRecord)
 			}
-			return fmt.Errorf("recording receipt before chain advance: %w: %w", ErrReceiptNotAppended, recordErr)
+			emitErr := fmt.Errorf("recording receipt before chain advance: %w: %w", ErrReceiptNotAppended, recordErr)
+			return e.heartbeatReservationError(opts, emitErr)
 		}
 		// A failed first write may leave no successor chain at all. Never
 		// claim its predecessor; later attempts have advanced chain state
@@ -2107,4 +2184,32 @@ func isGroupSessionShards(shards []indexedRecorderShard) bool {
 		return err == nil && seen && first.Type == recorder.GroupGateEntryType
 	}
 	return false
+}
+
+func (opts EmitOpts) storageResultFor() string {
+	if opts.DecisionPhase == DecisionPhaseOutcome {
+		return opts.ActionID
+	}
+	return opts.SettleResultFor
+}
+
+// SetNativeReserveForTest replaces physical allocation on the native log.
+func (e *Emitter) SetNativeReserveForTest(reserve func(*os.File, int64, int64) error) {
+	e.nativeAEL.SetReserveForTest(reserve)
+}
+
+// StorageRequest carries the same admission to each configured receipt
+// family. The recorder scopes its accounting to the actual entry type.
+func (opts EmitOpts) StorageRequest() recorder.StorageRequest {
+	var req recorder.StorageRequest
+	owner := opts.NativeLease.ReceiptOwner()
+	if owner == nil && (opts.ReserveResult || opts.SettleResultFor != "") {
+		owner = opts.resultOwner
+	}
+	if action := opts.storageResultFor(); action != "" {
+		req.SettleStorage(owner, action)
+	} else if opts.RequireStorage {
+		req.RequireStorage(owner, opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent || opts.ReserveResult)
+	}
+	return req
 }

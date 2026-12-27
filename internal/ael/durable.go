@@ -83,6 +83,13 @@ func (e *Emitter) SetSyncForTest(fn func(*os.File) error) {
 	e.fileSync = fn
 }
 
+// SetReserveForTest replaces physical allocation, like SetSyncForTest.
+func (e *Emitter) SetReserveForTest(reserve func(*os.File, int64, int64) error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reserveSpace = reserve
+}
+
 // syncFile reads the seam without e.mu so a sync never holds the emitter lock.
 func (e *Emitter) syncFile(f *os.File) error {
 	e.mu.Lock()
