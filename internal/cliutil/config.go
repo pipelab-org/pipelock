@@ -112,6 +112,13 @@ func ResolveMCPConfigForInstall(path string) (InstallConfigResolution, error) {
 }
 
 func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, error) {
+	// A wrapper installer stops here, so name the flag that gets past it.
+	refuse := func(err error) (InstallConfigResolution, error) {
+		if wrapperFlag != "" {
+			err = fmt.Errorf("%w. Check the file's contents, owner and permissions or pass %s PATH to choose another", err, wrapperFlag)
+		}
+		return InstallConfigResolution{}, err
+	}
 	var resolved InstallConfigResolution
 	var err error
 	if path != "" {
@@ -122,7 +129,7 @@ func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, er
 		resolved.Source = "auto-discovered"
 	}
 	if err != nil {
-		return InstallConfigResolution{}, err
+		return refuse(err)
 	}
 	if resolved.Path == "" {
 		return InstallConfigResolution{Source: "built-in defaults"}, nil
@@ -130,9 +137,9 @@ func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, er
 	cfg, err := config.Load(resolved.Path)
 	if err != nil {
 		if !resolved.Explicit {
-			return InstallConfigResolution{}, fmt.Errorf("loading discovered config %q: %w", resolved.Path, err)
+			return refuse(fmt.Errorf("loading discovered config %q: %w", resolved.Path, err))
 		}
-		return InstallConfigResolution{}, fmt.Errorf("loading config %q: %w", resolved.Path, err)
+		return refuse(fmt.Errorf("loading config %q: %w", resolved.Path, err))
 	}
 	if wrapperFlag != "" {
 		if err := checkMCPWrapperConfig(cfg, resolved.Path, wrapperFlag); err != nil {

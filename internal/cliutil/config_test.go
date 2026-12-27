@@ -587,8 +587,8 @@ func TestResolveMCPWrapperPath(t *testing.T) {
 	}
 	t.Setenv("PIPELOCK_CONFIG", got)
 	for _, path := range []string{name, ""} {
-		if _, err := ResolveMCPWrapperPath(&w, path, "--config"); err == nil {
-			t.Fatalf("invalid config %q accepted", path)
+		if _, err := ResolveMCPWrapperPath(&w, path, "--pipelock-config"); err == nil || !strings.Contains(err.Error(), "pass --pipelock-config PATH") {
+			t.Fatalf("invalid config %q: expected a refusal naming the flag, got %v", path, err)
 		}
 	}
 }
