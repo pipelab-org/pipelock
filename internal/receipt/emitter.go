@@ -602,7 +602,8 @@ func (e *Emitter) SignerKeyHex() string {
 
 // EmitOpts holds the per-decision context for emitting a receipt.
 type EmitOpts struct {
-	// RequireStorage applies only to required pre-forward decisions.
+	// RequireStorage reserves space for a required pre-forward decision.
+	// On a buffered outcome it only marks the result as owed.
 	RequireStorage bool `json:"-"`
 	// A stream opening can reserve its result without signing an intent.
 	// A terminal record can use the allowance for its own opening or
@@ -1144,7 +1145,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		emitErr := fmt.Errorf("emitting native AEL record: %w", prepareErr)
 		// A refused admission can recover. A required result is already
 		// owed and this refusal leaves no gap in the signed sequence.
-		if durable && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
+		if (durable || opts.RequireStorage) && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
 			e.MarkUnhealthy(emitErr)
 		}
 		return emitErr
@@ -2162,6 +2163,11 @@ func (opts EmitOpts) storageResultFor() string {
 		return opts.ActionID
 	}
 	return opts.SettleResultFor
+}
+
+// SetNativeReserveForTest replaces physical allocation on the native log.
+func (e *Emitter) SetNativeReserveForTest(reserve func(*os.File, int64, int64) error) {
+	e.nativeAEL.SetReserveForTest(reserve)
 }
 
 // StorageRequest carries the same admission to each configured receipt

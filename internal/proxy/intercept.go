@@ -408,6 +408,7 @@ func interceptEmitOutcomeReceipt(ic *InterceptContext, opts receipt.EmitOpts, ve
 	}
 	opts = withInterceptTaint(ic, opts)
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Verdict = verdict
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = receiptOutcomePattern(strconv.Itoa(status), bytesTransferred, reason)

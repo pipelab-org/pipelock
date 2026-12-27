@@ -278,6 +278,10 @@ func TestEmitter_RefusedNativeResultMarksLoss(t *testing.T) {
 	// The result needs room beyond the other action's reserved space.
 	e.nativeAEL.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
 	first.DecisionPhase, first.RequireStorage = DecisionPhaseOutcome, false
+	// A best-effort result reports the refusal without stopping the writer.
+	if err := e.Emit(first); !errors.Is(err, recorder.ErrReservation) || e.HealthError() != nil {
+		t.Fatalf("best-effort result = %v, writer health = %v", err, e.HealthError())
+	}
 	if err := e.EmitDurable(first); !errors.Is(err, recorder.ErrReservation) {
 		t.Fatalf("result = %v, want storage refusal", err)
 	}

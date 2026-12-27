@@ -2028,6 +2028,7 @@ func (p *Proxy) emitOutcomeReceiptWithPattern(cfg *config.Config, opts receipt.E
 	}
 	opts = opts.NativeTerminal()
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = pattern
 	opts = withReceiptConfig(opts, cfg)
