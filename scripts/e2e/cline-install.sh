@@ -148,13 +148,13 @@ assert_no_discovery_warning() {
   local outcomes warned discovered config
   # Count malformed or stale discovery lines too. They must fail even when
   # stderr also contains a valid outcome.
-  outcomes=$(grep -Ec '^(warning: no pipelock config found|Using config )' "$stderr_file" || true)
-  warned=$(grep -Fxc 'warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config explicitly or place a config at one of the standard locations to use your own settings.' "$stderr_file" || true)
-  discovered=$(grep -Ec '^Using config .+ for the wrapped MCP proxy\.$' "$stderr_file" || true)
+  outcomes=$(grep -Ec '^(warning: no pipelock config found|Using config |pipelock: using config )' "$stderr_file" || true)
+  warned=$(grep -Fxc 'warning: no pipelock config found. The wrapped MCP proxy will run with built-in defaults. MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config PATH to use your own settings.' "$stderr_file" || true)
+  discovered=$(grep -Ec '^pipelock: using config .+ for the wrapped MCP proxy\.$' "$stderr_file" || true)
   if [ "$outcomes" -eq 1 ] && [ "$warned" -eq 1 ]; then
     assert "$desc" jq -e 'all(.mcpServers[]; .args | index("--config") == null)' "$CONFIG"
   elif [ "$outcomes" -eq 1 ] && [ "$discovered" -eq 1 ]; then
-    config=$(sed -n 's/^Using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
+    config=$(sed -n 's/^pipelock: using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
     if jq -e --arg expected "$config" \
       'all(.mcpServers[]; .args | index("--config") as $i | $i != null and .[$i+1] == $expected)' \
       "$CONFIG" >/dev/null; then
@@ -268,13 +268,13 @@ echo ""
 echo "[1b] install honors auto-discovery"
 DISCOVER_HOME="$WORKDIR/discover-home"
 mkdir -p "$DISCOVER_HOME/.config/pipelock"
-echo "mode: balanced" >"$DISCOVER_HOME/.config/pipelock/pipelock.yaml"
+(umask 077; echo "mode: balanced" >"$DISCOVER_HOME/.config/pipelock/pipelock.yaml")
 DISCOVER_CFG="$WORKDIR/discover-cline.json"
 cp "$SEED" "$DISCOVER_CFG"
 PIPELOCK_CONFIG="" XDG_CONFIG_HOME="" HOME="$DISCOVER_HOME" \
   "$PIPELOCK" cline install --path "$DISCOVER_CFG" >"$WORKDIR/install-discover.stdout" 2>"$WORKDIR/install-discover.stderr"
 assert "install-discover stderr notes the discovered config" \
-  grep -q "Using config $DISCOVER_HOME/.config/pipelock/pipelock.yaml" "$WORKDIR/install-discover.stderr"
+  grep -Fxq "pipelock: using config $DISCOVER_HOME/.config/pipelock/pipelock.yaml for the wrapped MCP proxy." "$WORKDIR/install-discover.stderr"
 assert "install-discover stdio args carry --config" \
   jq -e --arg expected "$DISCOVER_HOME/.config/pipelock/pipelock.yaml" \
     '.mcpServers["fixture-stdio"].args | index("--config") as $i | .[$i+1] == $expected' "$DISCOVER_CFG"
