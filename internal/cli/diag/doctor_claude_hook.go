@@ -36,10 +36,20 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 			if !strings.Contains(repair, " --config ") {
 				check.Detail += "; the hook uses built-in defaults, and setup will use a Pipelock config file if it finds one"
 			}
-			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-				check.Detail += "; this path is a link, and setup replaces it with a separate file, so change the linked file yourself to keep sharing it"
-			}
 			check.Next = repair
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				target, targetErr := setup.ClaudeSetupTarget(project)
+				switch {
+				case targetErr != nil:
+					// Setup refuses here, so it can't be the next step.
+					check.Detail += "; setup can't change it: " + targetErr.Error()
+					check.Next = ""
+				case target != path:
+					check.Detail += "; this path links to the other profile's file, and setup updates " + target + " and keeps the link"
+				default:
+					check.Detail += "; this path is a link, and setup replaces it with a separate file, so change the linked file yourself to keep sharing it"
+				}
+			}
 		}
 		checks = append(checks, check)
 	}

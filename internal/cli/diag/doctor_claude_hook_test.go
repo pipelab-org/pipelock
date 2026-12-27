@@ -119,6 +119,42 @@ func TestDoctorClaudeHookLinkedSettings(t *testing.T) {
 	}
 }
 
+// Doctor must describe what setup does with a file both profiles share, and
+// must not offer setup where setup refuses.
+func TestDoctorClaudeHookProfilesShareSettings(t *testing.T) {
+	skipWithManagedClaudeSettings(t)
+	for _, external := range []bool{false, true} {
+		home, custom := t.TempDir(), t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("CLAUDE_CONFIG_DIR", custom)
+		t.Chdir(t.TempDir())
+		def := filepath.Join(home, ".claude", "settings.json")
+		if err := os.Mkdir(filepath.Dir(def), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		shared, links := def, []string{filepath.Join(custom, "settings.json")}
+		want, next := "setup updates "+def, "pipelock claude setup --global"
+		if external {
+			shared, links = filepath.Join(home, "shared.json"), append(links, def)
+			want, next = "edit that file directly", ""
+		}
+		if err := os.WriteFile(shared, []byte(`{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, link := range links {
+			if err := os.Symlink(shared, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+		}
+		got := checkDoctorClaudeHook()
+		if len(got) != 1 || got[0].Status != doctorStatusWarn || got[0].Next != next ||
+			!strings.Contains(got[0].Detail, want) || strings.Contains(got[0].Detail, "separate file") {
+			t.Fatalf("external %t: checks = %+v", external, got)
+		}
+	}
+}
+
 // Another settings file that can't be read may turn every hook off.
 func TestDoctorClaudeHookUnreadableLocalSettings(t *testing.T) {
 	skipWithManagedClaudeSettings(t)

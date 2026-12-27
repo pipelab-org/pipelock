@@ -938,7 +938,13 @@ func claudeWriteDirs(project bool) (string, string, error) {
 	legacy := legacyClaudeDir(project, dir)
 	activePath := filepath.Join(dir, "settings.json")
 	oldPath := filepath.Join(legacy, "settings.json")
-	if legacy == "" || !sameFile(activePath, oldPath) {
+	if legacy == "" {
+		return dir, "", nil
+	}
+	if !sameFile(activePath, oldPath) {
+		if linksToMissing(activePath, oldPath) {
+			return legacy, "", nil
+		}
 		return dir, legacy, nil
 	}
 	active, err := os.Lstat(activePath)
@@ -960,6 +966,39 @@ func claudeWriteDirs(project bool) (string, string, error) {
 	default:
 		return "", "", errors.New("both profiles link to a shared settings file outside the two paths; edit that file directly")
 	}
+}
+
+// ClaudeSetupTarget returns the settings file that setup writes, or the reason
+// setup refuses to write one.
+func ClaudeSetupTarget(project bool) (string, error) {
+	dir, _, err := claudeWriteDirs(project)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "settings.json"), nil
+}
+
+// linksToMissing reports whether link points directly at target, a file that
+// doesn't exist yet. sameFile can't compare a file before it is created.
+func linksToMissing(link, target string) bool {
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	dest, err := os.Readlink(link)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(dest) {
+		// A relative link starts from the real directory that holds it.
+		dir, err := filepath.EvalSymlinks(filepath.Dir(link))
+		if err != nil {
+			return false
+		}
+		dest = filepath.Join(dir, dest)
+	}
+	dest, target = filepath.Clean(dest), filepath.Clean(target)
+	return dest == target || filepath.Base(dest) == filepath.Base(target) &&
+		sameFile(filepath.Dir(dest), filepath.Dir(target))
 }
 
 // Older versions always installed global hooks under the home directory.

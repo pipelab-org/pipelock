@@ -617,6 +617,72 @@ func TestClaudeRemoveSharedSettingsFile(t *testing.T) {
 	}
 }
 
+// A link can be created before the settings file it shares. Setup must create
+// that file, not replace the link and split the two profiles.
+func TestClaudeSetupSharedSettingsNotCreatedYet(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		defaultIsLink, relative    bool
+		customDirIsLink, noDefault bool
+	}{
+		{name: "custom links to default"},
+		{name: "no default directory", noDefault: true},
+		{name: "relative link", relative: true},
+		{name: "relative link in linked directory", relative: true, customDirIsLink: true},
+		{name: "default links to custom", defaultIsLink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			t.Setenv("USERPROFILE", home)
+			def := filepath.Join(home, ".claude")
+			custom := filepath.Join(home, "nested", "profile")
+			dirs := []string{custom}
+			if !tc.noDefault {
+				dirs = append(dirs, def)
+			}
+			for _, dir := range dirs {
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link, target := filepath.Join(custom, "settings.json"), filepath.Join(def, "settings.json")
+			if tc.defaultIsLink {
+				link, target = target, link
+			}
+			dest := target
+			if tc.relative {
+				dest = filepath.Join("..", "..", ".claude", "settings.json")
+			}
+			if err := os.Symlink(dest, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if tc.customDirIsLink {
+				alias := filepath.Join(home, "alias")
+				if err := os.Symlink(custom, alias); err != nil {
+					t.Fatal(err)
+				}
+				custom = alias
+			}
+			t.Setenv("CLAUDE_CONFIG_DIR", custom)
+			for _, action := range []string{"setup", "remove"} {
+				cmd := ClaudeCmd()
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetArgs([]string{action, "--global"})
+				if err := cmd.Execute(); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.Readlink(link); err != nil || got != dest {
+					t.Fatalf("%s changed the link: %q, %v", action, got, err)
+				}
+				data, err := os.ReadFile(filepath.Clean(target))
+				if err != nil || bytes.Contains(data, []byte("claude hook")) != (action == "setup") {
+					t.Fatalf("%s: shared settings: %s, %v", action, data, err)
+				}
+			}
+		})
+	}
+}
+
 func TestClaudeCustomProfileControlFiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
