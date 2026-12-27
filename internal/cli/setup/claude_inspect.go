@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -24,14 +25,47 @@ const maxClaudeDoctorSettingsBytes = 1 << 20
 func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool, err error) {
 	dir, err := claudeSettingsDir(project)
 	if err != nil {
-		return "", "", false, err
+		// A rejected CLAUDE_CONFIG_DIR must not hide an earlier install.
+		home, homeErr := defaultClaudeDir()
+		if project || homeErr != nil {
+			return "", "", false, err
+		}
+		oldPath, _, _, found, oldErr := inspectClaudeHooks(home, false)
+		if !found && oldErr == nil {
+			return "", "", false, err
+		}
+		return oldPath, "", found, err
 	}
+	path, repair, _, installed, err = inspectClaudeHooks(dir, project)
+	if err != nil || installed {
+		return path, repair, installed, err
+	}
+	legacy := legacyClaudeDir(project, dir)
+	if legacy == "" {
+		return path, "", false, nil
+	}
+	oldPath, _, reinstall, found, err := inspectClaudeHooks(legacy, false)
+	if found {
+		if reinstall == "" {
+			reinstall = "pipelock claude setup --global with the --config you want"
+		}
+		return oldPath, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the hook in %s; run %s", dir, oldPath, reinstall)
+	}
+	if err != nil {
+		return oldPath, "", false, err
+	}
+	return path, "", false, nil
+}
+
+// inspectClaudeHooks reads one settings file. reinstall is the setup command
+// that keeps the installed hook's --config; it is empty when hooks differ.
+func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall string, installed bool, err error) {
 	path = filepath.Join(dir, "settings.json")
-	settings, _, err := readClaudeSettings(path)
+	settings, err := readClaudeSettings(path)
 	if settings == nil || err != nil {
-		return path, "", false, err
+		return path, "", "", false, err
 	}
-	config := ""
+	var options []string
 	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
 		for _, hook := range group.Hooks {
 			if !isClaudePipelockHook(hook) {
@@ -39,33 +73,30 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 			}
 			// Ownership detection already validated the command shape.
 			args, _ := splitHookCommandFields(hook.Command)
-			next := strings.Join(args[3:], " ")
-			if installed && next != config {
-				return path, "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
+			if installed && !slices.Equal(args[3:], options) {
+				return path, "", "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
 			}
-			installed, config = true, next
+			installed, options = true, args[3:]
+			reinstall = claudeHookRepairCommand(project, hook.Command)
 			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
-				repair = claudeHookRepairCommand(project, hook.Command)
+				repair = reinstall
 			}
 		}
 	}
 	if installed {
-		if moved := os.Getenv("CLAUDE_CONFIG_DIR"); !project && moved != "" && !sameDir(moved, dir) {
-			return path, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the Pipelock hook here; run \"pipelock claude setup --project\" in each project instead", moved)
-		}
 		source, unread := claudeHooksDisabledBy()
 		if source == "" && unread != "" {
-			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
+			return path, "", reinstall, true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
 		}
 		if source != "" {
-			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run. Run /hooks in Claude Code to check. Removing the setting turns every other hook back on too", source)
+			return path, "", reinstall, true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run. Run /hooks in Claude Code to check. Removing the setting turns every other hook back on too", source)
 		}
 	}
-	return path, repair, installed, nil
+	return path, repair, reinstall, installed, nil
 }
 
-// sameDir also matches two paths that reach one folder through a link.
-func sameDir(a, b string) bool {
+// sameFile compares files or directories, following symbolic links.
+func sameFile(a, b string) bool {
 	infoA, errA := os.Stat(a)
 	infoB, errB := os.Stat(b)
 	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
@@ -73,16 +104,16 @@ func sameDir(a, b string) bool {
 
 // readClaudeSettings returns nil settings for a missing or empty file, which
 // setup treats as fresh.
-func readClaudeSettings(path string) (*claudeSettings, map[string]json.RawMessage, error) {
+func readClaudeSettings(path string) (*claudeSettings, error) {
 	data, err := readClaudeSettingsFile(path)
 	if err != nil || len(data) == 0 {
-		return nil, nil, err
+		return nil, err
 	}
-	settings, raw, err := parseClaudeSettingsRaw(data)
+	settings, _, err := parseClaudeSettingsRaw(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parsing settings: %w", err)
+		return nil, fmt.Errorf("parsing settings: %w", err)
 	}
-	return settings, raw, nil
+	return settings, nil
 }
 
 // readClaudeSettingsFile returns no data for a missing file.
@@ -192,7 +223,7 @@ func claudeHookRepairCommand(project bool, hookCommand string) string {
 	}
 	// Ownership detection already validated the generated command shape.
 	args, _ := splitHookCommandFields(hookCommand)
-	if len(args) == 5 {
+	if len(args) >= 5 && args[3] == "--config" {
 		command += " --config " + shellQuote(args[4])
 	}
 	return command

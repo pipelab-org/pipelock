@@ -206,7 +206,7 @@ Pipelock integrates with Claude Code's hook system to scan tool calls before
 execution. The `pipelock claude setup` command installs hooks automatically:
 
 ```bash
-# Install hooks (writes to ~/.claude/settings.json)
+# Install hooks in the current user's settings
 pipelock claude setup
 
 # Install hooks with an explicit policy file
@@ -227,9 +227,37 @@ absolute path into the generated hook command, and prints the config source. If
 no standard config is available, the hook is installed with built-in defaults
 and the setup output says so.
 
-`pipelock claude setup` and `pipelock claude remove` modify
-`~/.claude/settings.json` by default; add `--project` for
-`.claude/settings.json` in the current project. Preview the same scope before
+`pipelock claude setup` writes to `~/.claude/settings.json` by default.
+If you set `CLAUDE_CONFIG_DIR`, use an absolute path. Setup writes to
+`settings.json` in that directory, and `pipelock claude remove` checks both
+that directory and `~/.claude` for Pipelock hooks from earlier installs.
+It removes every Pipelock hook in `~/.claude`, including one that sessions
+started without the variable still use.
+
+If one profile's `settings.json` links directly to the other, setup and removal
+update the shared file and keep the link. If both link to the same existing third
+file, edit that file directly. Repair a broken link before setup
+if Pipelock cannot verify its target.
+
+For a custom profile, setup records the absolute directory in the hook command
+with `--settings-dir`. The built-in [tool policy](tool-policy.md) checks
+recognized file writes and edits to `settings.json`, `settings.local.json`
+and `hooks/` in that directory, even if the hook starts without
+`CLAUDE_CONFIG_DIR`. If the hook inherits a different absolute profile path,
+the rule checks both locations.
+The default hook and the Claude Code preset block those changes. If you
+supply a config, it must enable the tool policy and include the control-file
+rule to get that protection. The rule does not restrict arbitrary shell commands.
+
+Before downgrading, check whether the older binary lists `--settings-dir` in
+`pipelock claude hook --help`. If it doesn't, keep the compatible binary at
+the path in the saved hook command or restore the previous settings before
+switching binaries. Otherwise the hook can fail and block tool calls. Save a
+copy of the settings before upgrading because later setup runs can replace
+the `.bak` file. Older versions may not recognize the new command for removal.
+
+Add `--project` to either command to use only `.claude/settings.json` in
+the current project. Preview the same scope before
 writing it. Both operations preserve unrelated settings and hooks, and a real
 change saves the previous file as a one-version `.bak` backup.
 
