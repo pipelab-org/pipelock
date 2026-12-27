@@ -268,11 +268,11 @@
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream WebSocket handshake fails with an admitted request pending."
     },
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/633d74e707c2519c": {
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/cc67464b9e8ee4b3": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Required egress evidence refuses the upstream WebSocket dial of a request that waited for the connection, before any handshake."
     },
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/a2ab61f1803c6eec": {
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/69e16a98a02f37cf": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The session ends before required egress evidence admits a message or the upstream WebSocket dial, so nothing is sent."
     },
@@ -1488,9 +1488,9 @@
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A response produces a delivery or denial outcome that is recorded immediately. A buffered listener result is recorded by the listener after delivery."
     },
-    "internal/mcp/pipeline_decision.go/emitMCPDecision/EmitDurable/1b0e3c9dfd031c83": {
+    "internal/mcp/pipeline_decision.go/emitMCPDecision/EmitDurable/f61eb9b347126593": {
       "fields": "Set `phase` and `effect_relation` from the single-phase result. Use the admission action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
-      "when": "The v1 transport admission was recorded but required v2 confirmation failed. The same v1 writer records that the transport did not open."
+      "when": "Required v2 confirmation fails after the v1 writer records admission. The same writer records that the transport did not open or the notification was withheld."
     },
     "internal/mcp/proxy.go/ForwardScanned/settle/2999892428bde960": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
@@ -1886,8 +1886,8 @@
     "internal/mcp/proxy.go/emitPendingIncompleteOutcomes/settle/2be7d15c848dc9b1": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/1072ca5eb0af9429": "downstream_delivery",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/0410e1cce5d7f8f7": "upstream_send",
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/633d74e707c2519c": "upstream_send",
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/a2ab61f1803c6eec": "upstream_send",
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/cc67464b9e8ee4b3": "upstream_send",
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/69e16a98a02f37cf": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/879584910ff6a2d6": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/af3c00839de40c1e": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/2d200dd7420bfdb6": "upstream_send",
@@ -2191,7 +2191,7 @@
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/5d5ae7c43b3e1261": "upstream_send",
     "internal/mcp/mcp_http_forward.go/settleBridgeCapacityOutcome/settle/5fbf87f5fad6dca4": "upstream_send",
     "internal/mcp/outcome.go/(TrackedRequestOutcome).recordResponseOutcome/settle/91dfa1ed8c8c7c4c": "downstream_delivery",
-    "internal/mcp/pipeline_decision.go/emitMCPDecision/EmitDurable/1b0e3c9dfd031c83": "upstream_send",
+    "internal/mcp/pipeline_decision.go/emitMCPDecision/EmitDurable/f61eb9b347126593": "upstream_send",
     "internal/mcp/proxy.go/ForwardScanned/settle/2999892428bde960": "upstream_send",
     "internal/proxy/intercept_taint.go/refuseInterceptTaint/interceptEmitReceipt/3727ae1d7f179453": "none",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseStreamReceipt/5785e62d3d5d9515": "downstream_delivery",
