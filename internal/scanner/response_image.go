@@ -54,9 +54,8 @@ func verifiedDrawingData(body []byte) bool {
 }
 
 // readableRuns returns the runs of printable text in data that are at least
-// binaryResponseTextRunMinBytes long. Compressed data holds short runs by
-// chance; joining and decoding those costs several times more than scanning
-// prose of the same size, and finds nothing a reader would see as text.
+// binaryResponseTextRunMinBytes long. Compressed data holds shorter runs by
+// chance.
 func readableRuns(ctx context.Context, data []byte) (string, error) {
 	var out strings.Builder
 	start, nextCheck := 0, 0

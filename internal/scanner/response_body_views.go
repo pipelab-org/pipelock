@@ -93,13 +93,14 @@ func firstResponseBodyView(ctx context.Context, body []byte) (bodyInjectionView,
 		return bodyInjectionView{Kind: bodyViewWideUnicode, Text: decoded}, nil
 	}
 	// Only after the text checks: a file that is mostly prose, in any Unicode
-	// encoding, reads as prose even when it parses as an image.
+	// encoding, reads as prose even when it parses as an image. Drawing data with
+	// no readable run holds nothing to scan. With one, scan it as any other
+	// binary body, because text can continue across a block boundary.
 	if verifiedDrawingData(body) {
 		runs, err := readableRuns(ctx, body)
 		if err != nil || runs == "" {
 			return bodyInjectionView{}, err
 		}
-		return bodyInjectionView{Kind: bodyViewImageMetadata, Text: runs}, nil
 	}
 	return bodyInjectionView{Kind: bodyViewOpaque}, nil
 }
