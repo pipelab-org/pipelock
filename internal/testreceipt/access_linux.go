@@ -472,8 +472,7 @@ func runAccessProbe(t *testing.T, suite AccessOracle, cmd *cobra.Command, name s
 	if cmd.Flags().Lookup("config") != nil && !slices.Contains(args, "--config") {
 		args = replaceAccessFlag(args, "config", "$config")
 	}
-	replace := strings.NewReplacer("$dir", dir, "$file", file, "$pub", fixture.key,
-		"$keyfile", fixture.keyFile, "$config", configPath, "$tmp", side)
+	replace := probeReplacer(t, fixture, args, dir, file, configPath, side)
 	argv := strings.Fields(name)
 	for _, arg := range args {
 		argv = append(argv, replace.Replace(arg))
