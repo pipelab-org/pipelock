@@ -382,3 +382,54 @@ func recoverTornReservation(t *testing.T, r *Recorder) {
 		t.Fatal(err)
 	}
 }
+
+// A single outcome and its checkpoints fit within two maximum lines, even
+// when the next file has to be reserved before the count boundary.
+func TestReservationGrowsSpareOnlyForAdmittedWork(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: 3})
+	defer func() { _ = r.Close() }()
+	owner := heldOwner()
+	defer owner.Release()
+	var spareEnd int64
+	const budget = 2 * MaxEntryLineBytes
+	r.SetReserveForTest(func(f *os.File, off, size int64) error {
+		if f != r.file {
+			if off+size > budget {
+				return syscall.ENOSPC
+			}
+			spareEnd = off + size
+		}
+		return ReserveFileSpace(f, off, size)
+	})
+	if err := recordReserved(r, durableTestSession, owner, "a", false, 1); err != nil {
+		t.Fatalf("one outcome fits: %v", err)
+	}
+	if spareEnd < MaxEntryLineBytes+1 {
+		t.Fatalf("spare covers only %d bytes", spareEnd)
+	}
+	if err := recordReserved(r, durableTestSession, owner, "b", false, 1); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("second outcome exceeds spare allowance: %v", err)
+	}
+	if r.span.storage.held != 1 || r.seq != 1 {
+		t.Fatalf("refusal changed held=%d seq=%d", r.span.storage.held, r.seq)
+	}
+
+	// Let the second intent extend the first spare. No more allocation
+	// is available while the outcomes cross the rotation boundary.
+	r.SetReserveForTest(ReserveFileSpace)
+	if err := recordReserved(r, durableTestSession, owner, "b", false, 1); err != nil {
+		t.Fatal(err)
+	}
+	r.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	for _, id := range []string{"a", "b"} {
+		if err := recordReserved(r, durableTestSession, owner, id, true, MaxEntryLineBytes-1024); err != nil {
+			t.Fatalf("reserved outcome %s: %v", id, err)
+		}
+	}
+	if end := r.span.storage.end; end <= budget || end >= MaxEvidenceReadFileBytes {
+		t.Fatalf("activated spare claims %d bytes", end)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

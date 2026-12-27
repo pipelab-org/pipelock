@@ -71,12 +71,17 @@ func (s *StorageRequest) SettleStorage(owner *ReceiptOwner, action string) {
 	*s = StorageRequest{outcome: true, key: outcomeKey{owner: owner, action: action}}
 }
 
+type reservedSegment struct {
+	*os.File
+	end int64
+}
+
 type storageWindow struct {
 	pending    map[outcomeKey]int
 	held       int
 	checkpoint bool
 	end        int64
-	spares     []*os.File
+	spares     []reservedSegment
 }
 
 func (w *storageWindow) trim(n int) {
@@ -171,17 +176,28 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 	// Allocate disposable spares first. A failed rotation reservation must
 	// not leave new blocks on a segment shared with other writers.
 	previous := len(w.spares)
-	for len(w.spares) < spares {
-		f, err := newSpare(r.cfg.Dir)
-		if err != nil {
-			w.trim(previous)
-			return fmt.Errorf("reserve rotation: %w", err)
+	// Any spare may take the remaining outcomes and checkpoints after
+	// rotation. None can need more than their combined worst-case size.
+	// Extend existing spares before admitting another obligation.
+	target := min(future, MaxEvidenceReadFileBytes)
+	for i := range spares {
+		if i == len(w.spares) {
+			f, err := newSpare(r.cfg.Dir)
+			if err != nil {
+				w.trim(previous)
+				return fmt.Errorf("reserve rotation: %w", err)
+			}
+			w.spares = append(w.spares, reservedSegment{File: f})
 		}
-		w.spares = append(w.spares, f)
-		if err := r.reserveSpace(f, 0, MaxEvidenceReadFileBytes); err != nil {
+		spare := &w.spares[i]
+		if target <= spare.end {
+			continue
+		}
+		if err := r.reserveSpace(spare.File, spare.end, target-spare.end); err != nil {
 			w.trim(previous)
 			return err
 		}
+		spare.end = target
 	}
 	if end > w.end {
 		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
@@ -223,7 +239,7 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := linkSpare(spare, path); err != nil {
+	if err := linkSpare(spare.File, path); err != nil {
 		// A failed earlier open can leave this name behind, and a replaced
 		// directory can sit on another filesystem. Continue on an ordinary
 		// file. The append reserves its space again or fails visibly.
@@ -243,7 +259,7 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, errors.Join(errors.New("reserved evidence file changed"), err)
 	}
-	w.end = MaxEvidenceReadFileBytes
+	w.end = spare.end
 	return f, nil
 }
 
