@@ -160,6 +160,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 		checkDoctorMetrics(cfg),
 		checkDoctorTLSInterception(cfg),
 		checkDoctorTLSInterceptionCoverage(cfg),
+		checkDoctorRequestLimits(cfg),
 		checkDoctorRequestBodyScanning(cfg),
 		checkDoctorBrowserShield(cfg),
 		checkDoctorMCPWrapperFeatures(cfg),

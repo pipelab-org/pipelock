@@ -557,9 +557,13 @@ type Config struct {
 	// Validation consults them solely to name the real cause when another
 	// setting refers to a profile that was disabled; they never make a
 	// disabled profile count as declared.
-	LicenseDisabledAgents   map[string][]string `yaml:"-" json:"-"`
-	LicenseDisabledReason   string              `yaml:"-" json:"-"`
-	LicenseIntermediateCert []byte              `yaml:"-" json:"-"`
+	LicenseDisabledAgents map[string][]string `yaml:"-" json:"-"`
+	LicenseDisabledReason string              `yaml:"-" json:"-"`
+	// hasStrictAgentInheritingRequestLimit remembers whether the loaded YAML
+	// declared any strict agent profile without its own rate_limit block before
+	// EnforceLicenseGate could strip unlicensed named profiles.
+	hasStrictAgentInheritingRequestLimit bool
+	LicenseIntermediateCert              []byte `yaml:"-" json:"-"`
 	// LicenseIntermediateLoadError records a configured cert file that could
 	// not be loaded. LicenseIntermediateCert stays non-empty in that state so
 	// verification fails closed instead of silently downgrading to root-only.
@@ -1238,13 +1242,13 @@ type FetchProxy struct {
 
 // Monitoring configures IPC channel anomaly detection.
 type Monitoring struct {
-	MaxURLLength               int      `yaml:"max_url_length"`
-	EntropyThreshold           float64  `yaml:"entropy_threshold"`
-	SubdomainEntropyThreshold  float64  `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
-	MaxReqPerMinute            int      `yaml:"max_requests_per_minute"`
-	MaxDataPerMinute           int      `yaml:"max_data_per_minute"` // bytes per domain per minute (0 = disabled)
-	Blocklist                  []string `yaml:"blocklist"`
-	SubdomainEntropyExclusions []string `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
+	MaxURLLength               int          `yaml:"max_url_length"`
+	EntropyThreshold           float64      `yaml:"entropy_threshold"`
+	SubdomainEntropyThreshold  float64      `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
+	MaxReqPerMinute            RequestLimit `yaml:"max_requests_per_minute"`     // requests per site per minute; `unlimited` turns it off
+	MaxDataPerMinute           int          `yaml:"max_data_per_minute"`         // bytes per domain per minute (0 = disabled)
+	Blocklist                  []string     `yaml:"blocklist"`
+	SubdomainEntropyExclusions []string     `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
 	// QueryEntropyExclusions lists hosts whose URL query parameter keys and
 	// values should bypass the entropy block, while subdomain and path
 	// entropy gates and DLP body scanning remain enforced. Intended for

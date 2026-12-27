@@ -18,6 +18,7 @@ The command does not make network requests. It checks local config, file readabi
 | `http_proxy` | HTTP | Whether at least one fetch, forward, WebSocket, or reverse-proxy listener is configured and whether global `enforce` is blocking. |
 | `tls_interception` | HTTP | Whether TLS interception is enabled and the configured CA certificate/key are readable. |
 | `tls_interception_coverage` | HTTP | Warns when the forward proxy is enabled without TLS interception, because CONNECT HTTPS bodies remain opaque. This warning does not depend on content-scanner settings. |
+| `request_limits` | HTTP | The requests-per-minute and data-per-minute limits that apply by default and to each agent profile that sets its own, and whether HTTPS is counted per connection or per request. Informational. |
 | `request_body_scanning` | HTTP | Whether request-body scanning is enabled with blocking action. |
 | `browser_shield` | HTTP | Whether Browser Shield is enabled and whether HTTPS body visibility depends on TLS interception. |
 | `mcp_wrapper_scanning` | MCP | Which wrapper-dependent MCP features are configured and need proof that the agent launches through `pipelock mcp proxy` or a Pipelock MCP listener. |

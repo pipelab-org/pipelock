@@ -401,8 +401,8 @@ func (c *Config) ApplyDefaults() {
 	if c.FetchProxy.Monitoring.Blocklist == nil {
 		c.FetchProxy.Monitoring.Blocklist = append([]string(nil), Defaults().FetchProxy.Monitoring.Blocklist...)
 	}
-	if c.FetchProxy.Monitoring.MaxReqPerMinute <= 0 {
-		c.FetchProxy.Monitoring.MaxReqPerMinute = 60
+	if c.FetchProxy.Monitoring.MaxReqPerMinute == 0 {
+		c.FetchProxy.Monitoring.MaxReqPerMinute = DefaultRequestLimit
 	}
 	if c.Logging.Format == "" {
 		c.Logging.Format = DefaultLogFormat

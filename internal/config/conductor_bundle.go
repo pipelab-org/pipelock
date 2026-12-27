@@ -41,6 +41,12 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	// still needs an explicit ownership/version marker before it can be remotely
 	// overridden.
 	newCfg.FetchProxy = oldCfg.FetchProxy
+	// Strict mode always has a request limit. A bundle that turns strict mode on
+	// must still apply to a follower whose own setting is unlimited, so the
+	// default limit fills in; refusing would block the tightening.
+	if newCfg.Mode == ModeStrict && newCfg.FetchProxy.Monitoring.MaxReqPerMinute == NoRequestLimit {
+		newCfg.FetchProxy.Monitoring.MaxReqPerMinute = DefaultRequestLimit
+	}
 	newCfg.ForwardProxy = oldCfg.ForwardProxy
 	// The parent proxy is restart-only, network-local plumbing; a bundle must
 	// neither clear nor change it.

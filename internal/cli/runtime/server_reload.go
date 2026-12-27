@@ -130,6 +130,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
+	// Same boundary: a strict policy without a request limit must be refused
+	// before anything below stops a listener or the Conductor follower.
+	if rejectErr := rejectInvalidRequestLimits(newCfg); rejectErr != nil {
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
 	// Startup refuses block on this listener, so a reload that asks for it is
 	// requesting enforcement this runtime cannot provide. Reject the whole
 	// reload atomically and record it through the reload audit path; applying
@@ -565,6 +571,14 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			PreserveAgentListeners(oldCfg, newCfg)
 		}
 
+		// Preserving the old agents can put a strict profile back onto a base
+		// limit that this candidate made unlimited, so check again before the
+		// teardown below.
+		if err := rejectInvalidRequestLimits(newCfg); err != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), err)
+			return err
+		}
+
 		if conductorFleetLost {
 			// New license inputs PROVE the fleet entitlement is gone: stop the
 			// running Conductor follower fail-closed. Detection keeps running;
@@ -617,7 +631,6 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
-
 	// Surface advisory warnings on reload the same way NewServer does at
 	// startup. The Reloader discards warnings from Load()'s internal
 	// Validate() call, so re-run the idempotent validator after deduping
@@ -1127,6 +1140,19 @@ func implausibleReloadTeardownReasons(oldCfg, newCfg *config.Config) []string {
 	}
 
 	return reasons
+}
+
+// rejectInvalidRequestLimits refuses a candidate whose strict policy, or strict
+// agent profile, would run without a request limit.
+func rejectInvalidRequestLimits(cfg *config.Config) error {
+	err := cfg.ValidateRequestLimit()
+	if err == nil {
+		err = cfg.ValidateAgentStrictRequestLimits()
+	}
+	if err != nil {
+		return fmt.Errorf("rejected: invalid config reload: %w", err)
+	}
+	return nil
 }
 
 // requiredModeTeardowns reports the "required" security contracts that this

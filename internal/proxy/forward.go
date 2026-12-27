@@ -3270,12 +3270,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				TaskOverrideApplied: redirectTaint.TaskOverrideApplied,
 			}))
 			p.metrics.RecordBlocked(r.URL.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
-			// Open-redirect hint fires on any fail-closed redirect
-			// block regardless of scanner layer. Match on the reason
-			// prefix rather than the layer label because the layer
-			// now carries the scanner provenance (ssrf / dlp / …).
-			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
-				w.Header().Set("X-Pipelock-Hint", "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks.")
+			if hint := redirectBlockHint(blockedErr); hint != "" && cfg.ExplainBlocksEnabled() {
+				w.Header().Set("X-Pipelock-Hint", hint)
 			}
 			if blockedErr.hint != "" {
 				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)

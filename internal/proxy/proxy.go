@@ -306,6 +306,18 @@ func newRedirectBlockedRequest(originLayer, reason string) *blockedRequestError 
 	return newBlockedRequestError(layer, fullReason, fullReason)
 }
 
+// redirectBlockHint explains a refused redirect by the check that refused it.
+// A redirect may stay on the same site, so the hint must not claim otherwise.
+func redirectBlockHint(blockedErr *blockedRequestError) string {
+	if !strings.HasPrefix(blockedErr.reason, "redirect blocked:") {
+		return ""
+	}
+	if hint := scanner.HintForScanner(blockedErr.layer); hint != "" {
+		return hint
+	}
+	return "The request was redirected, and the redirect target was refused."
+}
+
 func newRedirectTaintBlockedRequest(decision taintDecision, reason string) *blockedRequestError {
 	blockedErr := newRedirectBlockedRequest("taint_policy", reason)
 	blockedErr.taint = &decision
@@ -7122,14 +7134,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				Blocked:     true,
 				BlockReason: blockedErr.reason,
 			}
-			// Open-redirect hint: fires on any fail-closed redirect
-			// block regardless of which scanner layer owned the
-			// decision. Detect via the reason-string prefix rather
-			// than the layer label, because the layer now carries
-			// the scanner provenance (ssrf / dlp / blocklist / …)
-			// rather than a generic "redirect" bucket.
-			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
-				resp.Hint = "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks."
+			if cfg.ExplainBlocksEnabled() {
+				resp.Hint = redirectBlockHint(blockedErr)
 			}
 			if blockedErr.hint != "" {
 				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)
@@ -8081,7 +8087,7 @@ func (p *Proxy) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp.DLPPatterns = len(cfg.DLP.Patterns)
 		resp.ResponseScanEnabled = cfg.ResponseScanning.Enabled
 		resp.GitProtectionEnabled = cfg.GitProtection.Enabled
-		resp.RateLimitEnabled = cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0
+		resp.RateLimitEnabled = cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited()
 		resp.ForwardProxyEnabled = cfg.ForwardProxy.Enabled
 		resp.WebSocketProxyEnabled = cfg.WebSocketProxy.Enabled
 		resp.RequestBodyScanEnabled = cfg.RequestBodyScanning.Enabled
