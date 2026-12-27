@@ -4334,6 +4334,11 @@ Allocated blocks can exceed visible file sizes, especially with concurrent
 requests or frequent rotation. Closing a file normally releases its unused
 blocks.
 
+If a required heartbeat cannot reserve space before writing, Pipelock
+stops accepting new work. It waits for admitted requests to finish their
+receipts before shutdown. Free space on the recorder volume before restarting.
+A heartbeat write or sync failure still stops the writer immediately.
+
 A reservation cannot guarantee a later sync, a successful file operation,
 raw escrow or delivery to Conductor. After forwarding, a missing outcome
 leaves the result unknown. Check the local chain and delivery status

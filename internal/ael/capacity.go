@@ -59,6 +59,13 @@ func (c *Capacity) Stopped() <-chan struct{} {
 // Drained closes when the last admitted obligation is released after a stop.
 func (c *Capacity) Drained() <-chan struct{} { return c.drained }
 
+// Stop closes admission across the run while existing leases drain.
+func (c *Capacity) Stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopLocked()
+}
+
 func (c *Capacity) stopLocked() {
 	if c.stopping {
 		return

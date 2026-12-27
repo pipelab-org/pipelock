@@ -2020,7 +2020,8 @@ func marshalBoundedEntry(e Entry) ([]byte, error) {
 func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, advance func(), req StorageRequest) error {
 	// A deterministic reservation refusal has not attempted a signed write.
 	// Preserve advance-before-persist for all other storage failures.
-	if advance != nil && !req.required {
+	deferAdvance := req.required || req.heartbeat
+	if advance != nil && !deferAdvance {
 		advance()
 	}
 	lineBytes := int64(len(data)) + int64(len("\n"))
@@ -2051,7 +2052,7 @@ func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, ad
 	if err := r.reserveAppendLocked(req, checkpoint, lineBytes); err != nil {
 		return fmt.Errorf("%w: %w", ErrReservation, err)
 	}
-	if req.required && advance != nil {
+	if deferAdvance && advance != nil {
 		advance()
 	}
 	if err := r.writeEntryData(data, e, notify); err != nil {

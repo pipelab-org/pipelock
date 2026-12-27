@@ -37,7 +37,7 @@ var receiptEmissionCalls = strings.Fields(
 		"emitReceiptDecisionWithControl EmitMCPDecision EmitMCPGroupDecision emitMCPDecision emitMCPV2Decision emitMCPBlockedOutcomeReceipt " +
 		"emitReceiptWithEmitter emitRequiredReceiptWithEmitter interceptEmitReceipt interceptEmitResponseReceipt " +
 		"emitV2Receipt emitV2 emitRequiredV2 emitGroupV2Receipt emitDLPWarn EmitDLPWarning " +
-		"EmitSessionOpen EmitSessionClose EmitHeartbeat EmitTranscriptRoot prepareNativeAEL " +
+		"EmitSessionOpen EmitSessionClose EmitHeartbeat EmitRequiredHeartbeat EmitTranscriptRoot prepareNativeAEL " +
 		"BuildProxyDecisionReceipt BuildProxyDecisionWithSpansReceipt BuildSecretEgressDecisionReceipt " +
 		"SignReceipt EmitBatch RecordPrescanned AppendPrescanned buildReceipt confirmMCPCardAcceptance " +
 		"admitV3CardAcceptance sseFindingDelivery legacySSEFindingConfirmer recordEffectRefusal " +

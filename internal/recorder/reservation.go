@@ -40,10 +40,17 @@ type outcomeKey struct {
 
 // StorageRequest is runtime bookkeeping. It never enters an evidence record.
 type StorageRequest struct {
-	required bool
-	intent   bool
-	outcome  bool
-	key      outcomeKey
+	heartbeat bool
+	required  bool
+	intent    bool
+	outcome   bool
+	key       outcomeKey
+}
+
+// RequiredHeartbeat preserves the chain position if reserving space for
+// outstanding outcomes refuses this heartbeat. It creates no new hold.
+func RequiredHeartbeat() StorageRequest {
+	return StorageRequest{heartbeat: true}
 }
 
 // RequireStorage binds the space check to this exact scanned append.

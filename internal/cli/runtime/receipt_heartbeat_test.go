@@ -8,13 +8,19 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -544,4 +550,94 @@ func readRuntimeTranscriptRoot(t *testing.T, dir string) receipt.TranscriptRoot 
 	}
 	t.Fatal("transcript root not found")
 	return receipt.TranscriptRoot{}
+}
+
+func TestRequiredHeartbeatReservationDrains(t *testing.T) {
+	for _, site := range []string{"native", "recorder", "failed sync"} {
+		t.Run(site, func(t *testing.T) {
+			dir := t.TempDir()
+			pub, priv, err := signing.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := recorder.New(recorder.Config{
+				Enabled: true, Dir: dir, CheckpointInterval: 1000, SignCheckpoints: true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rec.Close() }()
+			e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: priv})
+			defer func() { _ = e.AbortNativeAEL() }()
+			if err := e.EmitSessionOpen(); err != nil {
+				t.Fatal(err)
+			}
+			allow := func(*os.File, int64, int64) error { return nil }
+			e.SetNativeReserveForTest(allow)
+			rec.SetReserveForTest(allow)
+			opts, err := e.AdmitNative(receipt.EmitOpts{
+				ActionID: receipt.NewActionID(), Target: "https://api.vendor.example/data",
+				Transport: "forward", Method: http.MethodGet, Verdict: config.ActionAllow,
+				DecisionPhase: receipt.DecisionPhaseIntent, RequireStorage: true,
+			}, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opts.ReleaseNativeAdmission()
+			if err := e.EmitDurable(opts); err != nil {
+				t.Fatal(err)
+			}
+			full := func(*os.File, int64, int64) error { return syscall.ENOSPC }
+			switch site {
+			case "native":
+				e.SetNativeReserveForTest(full)
+			case "recorder":
+				rec.SetReserveForTest(full)
+			case "failed sync":
+				rec.SetSyncForTest(func(*os.File) error { return syscall.ENOSPC })
+				if err := rec.RecordDurable(recorder.Entry{SessionID: e.Session(), Type: "request"}); !errors.Is(err, syscall.ENOSPC) {
+					t.Fatalf("sync = %v", err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			defer cancel()
+			capacity := e.NativeCapacity()
+			watchNativeCapacity(ctx, &wg, capacity, cancel, nil)
+			var failed atomic.Bool
+			startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, nil, true, func(error) { failed.Store(true) })
+			if site == "failed sync" {
+				if !failed.Load() || !errors.Is(e.HealthError(), recorder.ErrDurabilityInherited) {
+					t.Fatalf("failed sync must stop the writer immediately: %v", e.HealthError())
+				}
+				return
+			}
+			if failed.Load() || e.HealthError() != nil || ctx.Err() != nil {
+				t.Fatalf("premature failure while draining: %v", e.HealthError())
+			}
+			if _, err := e.AdmitNative(receipt.EmitOpts{}, 1); !errors.Is(err, ael.ErrCapacity) {
+				t.Fatalf("admission during drain = %v", err)
+			}
+			opts.DecisionPhase, opts.RequireStorage = receipt.DecisionPhaseOutcome, false
+			if err := e.Emit(opts); err != nil {
+				t.Fatalf("reserved outcome: %v", err)
+			}
+			opts.ReleaseNativeAdmission()
+			select {
+			case <-ctx.Done():
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("runtime did not stop after the outcome")
+			}
+			key := hex.EncodeToString(pub)
+			records := readRuntimeReceipts(t, dir, key)
+			if len(records) != 3 || records[2].ActionRecord.ActionID != opts.ActionID ||
+				records[2].ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
+				t.Fatalf("want open, intent and matching outcome, got %d records", len(records))
+			}
+			if chain := receipt.VerifyChain(records, key); !chain.Valid {
+				t.Fatal(chain.Error)
+			}
+		})
+	}
 }

@@ -36,10 +36,14 @@ func startReceiptHeartbeat(
 		interval = time.Minute
 	}
 	emitHeartbeat := func() bool {
-		// receipt.Emitter.EmitHeartbeat is nil-safe, so this needs no nil guard of
-		// its own and adding one would create a branch nothing can exercise.
 		e := emitterFn()
-		if err := e.EmitHeartbeat(); err != nil && !errors.Is(err, receipt.ErrChainSealed) {
+		var err error
+		if requireReceipts {
+			err = e.EmitRequiredHeartbeat()
+		} else {
+			err = e.EmitHeartbeat()
+		}
+		if err != nil && !errors.Is(err, receipt.ErrChainSealed) {
 			if logW != nil {
 				_, _ = fmt.Fprintf(logW, "pipelock: receipt heartbeat emit failed: %v\n", err)
 			}
@@ -61,9 +65,8 @@ func startReceiptHeartbeat(
 	// Every production caller starts this only after its durable session_open
 	// succeeds, so the paired native AEL stream is necessarily open first. This
 	// makes hmax truthful even for a run that ends before one full interval.
-	// Failures retain the existing heartbeat failure direction: optional
-	// recording logs and continues; required recording marks the emitter
-	// unhealthy and asks the owning runtime to stop.
+	// Capacity stops drain leases. Other required failures quarantine the
+	// writer immediately. Optional failures log and continue.
 	if ctx.Err() != nil {
 		return
 	}

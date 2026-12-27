@@ -614,6 +614,7 @@ type EmitOpts struct {
 	NativeTerminalLease    *aelpkg.Lease
 	nativeEmitter          *Emitter
 	resultOwner            *recorder.ReceiptOwner
+	requiredHeartbeat      bool
 	promptInjectionModeSet bool
 	promptInjectionMode    string
 	// ContentScanContext can cancel an ordinary action's content inspection.
@@ -760,20 +761,43 @@ func (e *Emitter) DurabilityBlocks() uint64 {
 // single heartbeat on crash is acceptable because the resulting gap is
 // detectable in the chain and self-heals on the next beat.
 func (e *Emitter) EmitHeartbeat() error {
+	return e.emitHeartbeat(false)
+}
+
+// EmitRequiredHeartbeat stops admission before returning a pre-write
+// reservation refusal. Existing leases can still record their outcomes.
+func (e *Emitter) EmitRequiredHeartbeat() error {
+	return e.emitHeartbeat(true)
+}
+
+func (e *Emitter) emitHeartbeat(required bool) error {
 	if e == nil {
 		return nil
 	}
 	return e.emitWithControl(EmitOpts{
-		ActionID:  NewActionID(),
-		Verdict:   config.ActionAllow,
-		Transport: sessionControlTransport,
-		Target:    sessionHeartbeatTarget,
+		ActionID:          NewActionID(),
+		Verdict:           config.ActionAllow,
+		Transport:         sessionControlTransport,
+		Target:            sessionHeartbeatTarget,
+		requiredHeartbeat: required,
 	}, false, func() (*SessionControl, error) {
 		return &SessionControl{
 			Kind:      SessionControlHeartbeat,
 			Heartbeat: &SessionHeartbeat{},
 		}, nil
 	})
+}
+
+// Only the two pre-append reservation checks can request a drain. A write
+// or sync failure must still take the runtime's immediate failure path.
+func (e *Emitter) heartbeatReservationError(opts EmitOpts, err error) error {
+	if opts.requiredHeartbeat && errors.Is(err, recorder.ErrReservation) && !errors.Is(err, recorder.ErrDurabilityInherited) {
+		if capacity := e.NativeCapacity(); capacity != nil {
+			capacity.Stop()
+			return errors.Join(aelpkg.ErrCapacity, err)
+		}
+	}
+	return err
 }
 
 // EmitSessionClose emits a signed session_close control receipt that seals the
@@ -1148,10 +1172,13 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		if (durable || opts.RequireStorage) && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
 			e.MarkUnhealthy(emitErr)
 		}
-		return emitErr
+		return e.heartbeatReservationError(opts, emitErr)
 	}
 	defer native.Cancel()
 	scan.Storage = opts.StorageRequest()
+	if opts.requiredHeartbeat {
+		scan.Storage = recorder.RequiredHeartbeat()
+	}
 	if opts.RequireStorage && durable && opts.storageResultFor() == "" {
 		if prepareErr != nil {
 			// The native writer itself is broken, not short of space. Stop
@@ -1243,7 +1270,8 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 			} else {
 				e.recordFailure(FailReasonRecord)
 			}
-			return fmt.Errorf("recording receipt before chain advance: %w: %w", ErrReceiptNotAppended, recordErr)
+			emitErr := fmt.Errorf("recording receipt before chain advance: %w: %w", ErrReceiptNotAppended, recordErr)
+			return e.heartbeatReservationError(opts, emitErr)
 		}
 		// A failed first write may leave no successor chain at all. Never
 		// claim its predecessor; later attempts have advanced chain state
