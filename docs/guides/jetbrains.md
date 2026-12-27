@@ -30,8 +30,8 @@ JetBrains IDE  <-->  pipelock mcp proxy  <-->  MCP Server
   (Junie)            (scan both directions)     (subprocess)
 ```
 
-All scanning layers apply: DLP pattern matching, prompt injection detection,
-tool poisoning checks, chain detection, and session binding.
+The wrapper runs the MCP checks your config turns on: DLP pattern matching,
+opt-in wording rules, tool drift checks, chain detection, and session binding.
 
 ## Install Options
 

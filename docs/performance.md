@@ -45,7 +45,7 @@ An earlier interleaved comparison measured clean-text canary scanning about 54% 
 
 ### MCP Scanning (tool call/response inspection)
 
-JSON-RPC parsing + text extraction + prompt injection pattern matching.
+JSON-RPC parsing + text extraction + phrase matching with the built-in rules on.
 
 | Operation | Latency | Throughput (one request at a time) |
 |-----------|---------|--------------------:|
@@ -53,10 +53,11 @@ JSON-RPC parsing + text extraction + prompt injection pattern matching.
 | Injection detected (early exit) | ~155 μs | ~6,500/sec |
 | Text extraction | ~6.6 μs | ~152,000/sec |
 
-### Response Scanning (fetched content injection detection)
+### Response Scanning (built-in phrase rules on fetched content)
 
-Pattern matching against 34 prompt-injection and state/control patterns on
-fetched page content.
+Pattern matching against the 34 built-in phrase rules v3.6.0 ran by default, on
+fetched page content. Later releases leave these rules
+[off unless you ask for them](guides/upgrading-wording-rules.md).
 
 | Operation | Latency | Throughput (one request at a time) |
 |-----------|---------|--------------------:|
