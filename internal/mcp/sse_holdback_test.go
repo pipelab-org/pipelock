@@ -222,6 +222,30 @@ func TestSSEHoldback_WarnedEventIsConfirmedWhenDelivered(t *testing.T) {
 
 // A required receipt can fail while the upstream is silent. The stream must
 // end then, not when the upstream next sends something.
+func TestSSEHoldback_A2AWriteFailureEndsSilentStream(t *testing.T) {
+	sc := testA2AScanner(t)
+	t.Cleanup(sc.Close)
+	synctest.Test(t, func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			done <- ScanA2AStreamWithOptions(t.Context(), pr, sseWriteFailure{err: io.ErrClosedPipe}, nil, sc, A2AStreamOptions{Config: blockingA2ACfg()})
+		}()
+		_, _ = io.WriteString(pw, sseEvents(sseTextDelta("pending")))
+		<-time.After(sseHoldbackWait)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("delivery error = %v, want closed pipe", err)
+			}
+		default:
+			t.Fatal("A2A stream still open after its delivery failed")
+		}
+	})
+}
+
 func TestSSEHoldback_DeliveryFailureEndsSilentStream(t *testing.T) {
 	sc := testA2AScanner(t)
 	t.Cleanup(sc.Close)

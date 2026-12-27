@@ -239,6 +239,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			// in the outcome reason.
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "response_scan_error"
+			abortSSEStream(r.Context(), flusher, err)
 		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			p.logger.LogError(actx, err)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)

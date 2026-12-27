@@ -3037,24 +3037,16 @@ func newInterceptHandler(
 					}))
 				}
 			}
-			// A first-event block can leave the upstream status buffered.
-			// Preserve it, but never send a normal end to a blocked stream.
-			abortBlockedStream := func() {
-				if flusher != nil {
-					flusher.Flush()
-				}
-				_ = httpstream.Abort(r.Context(), streamErr)
-			}
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
-				abortBlockedStream()
+				abortSSEStream(r.Context(), flusher, streamErr)
 			} else if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream_cancelled")
 			} else {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, sseLayer)
-				abortBlockedStream()
+				abortSSEStream(r.Context(), flusher, streamErr)
 			}
 			return
 		}

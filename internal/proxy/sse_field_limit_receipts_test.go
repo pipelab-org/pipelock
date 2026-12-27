@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,8 +23,12 @@ import (
 const withheldFieldEvent = "withheld-field-event"
 
 func fieldLimitSSEBody() string {
+	return "data: {\"text\":\"first-event\"}\n\n" + "data: {\"filler\":\"" + strings.Repeat("steady filler text ", 230) + "\"}\n\n" + overLimitSSEEvent()
+}
+
+func overLimitSSEEvent() string {
 	var body strings.Builder
-	body.WriteString("data: {\"text\":\"first-event\"}\n\n" + "data: {\"filler\":\"" + strings.Repeat("steady filler text ", 230) + "\"}\n\ndata: {\"text\":\"" + withheldFieldEvent + "\"")
+	body.WriteString("data: {\"text\":\"" + withheldFieldEvent + "\"")
 	for i := range extract.FieldTailFrameMaxLeaves {
 		_, _ = fmt.Fprintf(&body, ",\"f%d\":\"value\"", i)
 	}
@@ -103,6 +108,35 @@ func TestInterceptSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 	}
 }
 
+func TestForwardProxy_SSE_IncompleteScanAbortsPendingResponse(t *testing.T) {
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// The first event is still pending when inspection of the next fails.
+		_, _ = io.WriteString(w, "data: {\"text\":\"pending\"}\n\n"+overLimitSSEEvent())
+	}))
+	defer backend.Close()
+
+	addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) {
+		cfg.ResponseScanning.SSEStreaming.Enabled = true
+		cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+	})
+	defer cleanup()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := proxyClient(addr).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("status=%d bytes=%d err=%v, want 200 with an interrupted empty body", resp.StatusCode, len(body), err)
+	}
+}
+
 func TestForwardAndReverseSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 	for _, transport := range []string{TransportForward, TransportReverse} {
 		for _, a2a := range []bool{false, true} {
@@ -161,8 +195,11 @@ func TestForwardAndReverseSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					body, _ := io.ReadAll(resp.Body)
+					body, readErr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
+					if transport == TransportForward && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+						t.Errorf("read error = %v, want interrupted response", readErr)
+					}
 					if !strings.Contains(string(body), "first-event") || strings.Contains(string(body), withheldFieldEvent) {
 						t.Errorf("stream delivery = %q", body)
 					}

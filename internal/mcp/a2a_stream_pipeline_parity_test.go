@@ -202,6 +202,7 @@ func TestA2AStreamPipelineMatchesBaselineOracle(t *testing.T) {
 	block := a2aParityCfg(config.ActionBlock, warnMarker)
 	warn := a2aParityCfg(config.ActionWarn, warnMarker)
 
+	const shortSplit = "aws split"
 	cases := []struct {
 		name   string
 		cfg    func() *config.Config
@@ -209,7 +210,7 @@ func TestA2AStreamPipelineMatchesBaselineOracle(t *testing.T) {
 	}{
 		{"benign evicted", block, a2aParityStream(long, nil, nil)},
 		{"japanese", block, a2aParityStream(a2aParityProse(8, a2aParityJapanese), nil, nil)},
-		{"aws split", block, a2aParityStream(a2aWithTail(short, awsKey[:7], awsKey[7:]), nil, nil)},
+		{shortSplit, block, a2aParityStream(a2aWithTail(short, awsKey[:7], awsKey[7:]), nil, nil)},
 		{"hex split", block, a2aParityStream(a2aWithTail(short, hexKey[:11], hexKey[11:]), nil, nil)},
 		{"base64 split", block, a2aParityStream(a2aWithTail(short, b64Key[:9], b64Key[9:]), nil, nil)},
 		{"card split across seq", block, a2aParityStream(a2aParityProse(6, a2aParityEnglish), append(a2aParitySeq(2), visa[:4], visa[4:8], visa[8:12], visa[12:]), nil)},
@@ -233,7 +234,15 @@ func TestA2AStreamPipelineMatchesBaselineOracle(t *testing.T) {
 				a2aStreamParity(t, tc.cfg, tc.stream, false)
 				return
 			}
-			a2aStreamParity(t, tc.cfg, tc.stream)
+			got := a2aStreamParity(t, tc.cfg, tc.stream)
+			if tc.name == shortSplit && !got.finding {
+				t.Fatal("expected a finding on the short split stream")
+			}
+			// No short case can fill the holdback window before a finding.
+			// A strict prefix is only valid for the evicting stream above.
+			if got.finding && tc.cfg().A2AScanning.Action == config.ActionBlock && got.written != "" {
+				t.Fatalf("delivered %d bytes before a blocking finding", len(got.written))
+			}
 		})
 	}
 }

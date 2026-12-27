@@ -50,6 +50,15 @@ func IsSSECompressed(h http.Header) bool {
 	return responseencoding.HasNonIdentityContentEncoding(h)
 }
 
+// abortSSEStream preserves the upstream status even if no event was
+// delivered, but prevents a clean end of body after a failed stream.
+func abortSSEStream(ctx context.Context, flusher http.Flusher, err error) {
+	if flusher != nil {
+		flusher.Flush()
+	}
+	_ = httpstream.Abort(ctx, err)
+}
+
 // effectiveSSEAction resolves the SSE default before comparing policies.
 // An omitted YAML action means block, but StricterAction ignores empty values.
 func effectiveSSEAction(cfg *config.Config, isA2A bool) string {
