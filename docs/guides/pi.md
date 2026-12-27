@@ -67,8 +67,10 @@ pipelock pi remove
 
 If installation stopped partway through, you can retry it with the same proxy and a valid configuration. To undo it instead, use the two removal commands above. Use the same commands to resume an interrupted removal. Removal works even if the listener now conflicts with another declaration or the configuration file is gone.
 
-If Pi already has the previous proxy setting, removal clears only the interrupted operation's record. If Pi has the installed setting, removal restores the previous one. An incomplete record or a different proxy value stops recovery. Finish an interrupted removal before installing again.
+If Pi already has the previous proxy setting, removal clears only the interrupted operation's record. If Pi has the installed setting, removal restores the previous one. An incomplete record or a different proxy value stops recovery. Finish an interrupted removal with the same CLI before reinstalling or downgrading. Older versions cannot resume a removal recorded as `removing`.
 
 Run setup commands one at a time for each Pi settings directory. A preview reads the files without locking them. Another command can change them before you apply the update. Install and remove check the files again under a lock, then release it before printing the result.
 
 Both commands use an empty `.pipelock-pi.lock` file beside `settings.json`. The file stays there after removal. Its presence alone does not mean a command is running. If another update holds the lock, let it finish and retry. Never delete the file during an update. Older versions and other programs that edit the settings do not share this lock.
+
+On Unix, creating the lock requires a filesystem that supports hard links. Setup prepares the file with owner read and write access before giving it the lock name. An interruption can leave an empty `.pipelock-pi.lock.tmp-*` file, which the next command ignores. If the lock itself is inaccessible, stop setup commands and check its ownership and permissions. Setup leaves existing permissions alone.

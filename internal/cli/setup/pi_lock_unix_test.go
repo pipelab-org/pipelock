@@ -7,6 +7,7 @@ package setup
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +38,91 @@ func TestPiLockOwnerAccessSurvivesUmask(t *testing.T) {
 	}
 	if _, _, err := runPiCommand(t, "remove"); err != nil {
 		t.Fatalf("remove after masked install: %v", err)
+	}
+}
+
+func TestPiLockInterruptedCreation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, piLockFilename)
+	// An earlier process stopped after creating the temporary file with
+	// owner access masked out, before it could finish preparing the lock.
+	orphan := path + ".tmp-interrupted"
+	if err := os.WriteFile(orphan, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockPiFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	initial, err := os.Stat(path)
+	if err != nil || initial.Mode().Perm() != 0o600 {
+		t.Fatalf("expected a private lock, got %v, %v", initial, err)
+	}
+	// A second command had also observed a missing marker. Finishing its
+	// staging step cannot replace the marker that the first command holds.
+	if err := publishPiLock(path); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := lockPiFile(path); err == nil {
+		other()
+		t.Fatal("a second command acquired the held lock")
+	}
+	if got, err := os.Stat(path); err != nil || !os.SameFile(initial, got) {
+		t.Fatalf("lock was replaced: %v", err)
+	}
+	if got, err := os.Stat(orphan); err != nil || got.Mode().Perm() != 0 {
+		t.Fatalf("abandoned temporary file was changed: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected staging files: %v, %v", entries, err)
+	}
+}
+
+func TestPiLockRefusesInaccessibleMarker(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires Unix file permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, piLockFilename)
+	if err := os.WriteFile(path, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An existing empty file might have another purpose. Never change
+	// permissions on it, even if its owner is running the command.
+	if unlock, err := lockPiFile(path); err == nil {
+		unlock()
+		t.Fatal("unexpected access to mode 000 file")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission error, got %v", err)
+	}
+	if got, err := os.Stat(path); err != nil || !os.SameFile(before, got) || got.Mode().Perm() != 0 {
+		t.Fatalf("inaccessible marker was changed: %v", err)
+	}
+}
+
+func TestPiLockStagingFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, piLockFilename)
+	if err := os.Chmod(dir, os.ModeDir|0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreDirPerms(dir) })
+	if unlock, err := lockPiFile(path); err == nil {
+		unlock()
+		t.Fatal("created a lock in a read-only directory")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected staging permission error, got %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed staging published a file: %v, %v", entries, err)
 	}
 }
 

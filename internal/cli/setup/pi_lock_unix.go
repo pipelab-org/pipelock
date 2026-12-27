@@ -7,6 +7,7 @@ package setup
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
@@ -16,9 +17,11 @@ import (
 func lockPiFile(path string) (func(), error) {
 	const flags = unix.O_RDWR | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	path = filepath.Clean(path)
-	fd, err := unix.Open(path, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
-	created := err == nil
-	if errors.Is(err, unix.EEXIST) {
+	fd, err := unix.Open(path, flags, 0)
+	if errors.Is(err, unix.ENOENT) {
+		if err := publishPiLock(path); err != nil {
+			return nil, err
+		}
 		fd, err = unix.Open(path, flags, 0)
 	}
 	if err != nil {
@@ -33,17 +36,25 @@ func lockPiFile(path string) (func(), error) {
 		_ = unix.Close(fd)
 		return nil, errors.New("expected an empty regular lock file")
 	}
-	// umask can leave the new lock inaccessible to the next command.
-	// Restore owner access only on the file we just created.
-	if created && info.Mode&0o600 != 0o600 {
-		if err := unix.Fchmod(fd, 0o600); err != nil {
-			_ = unix.Close(fd)
-			return nil, err
-		}
-	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = unix.Close(fd)
 		return nil, err
 	}
 	return func() { _ = unix.Close(fd) }, nil
+}
+
+// Prepare owner access before publishing the lock. A restrictive umask and
+// an interruption during chmod can then strand only an unused temporary file.
+// Link never replaces a lock published by a concurrent command. Both open
+// and validate the same stable name, regardless of which one won the race.
+func publishPiLock(path string) error {
+	staged, err := stageInstallerFile(path, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(staged) }()
+	if err := os.Link(staged, path); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
 }
