@@ -181,6 +181,8 @@ func RunWSProxy(
 	var upstreamClosedCleanly bool
 	var upstreamBlocked bool
 	var upstreamWriteFailed bool
+	var missingToolReply bool
+	var unsentID string
 	defer func() {
 		cancel()
 		if wsClient != nil {
@@ -202,6 +204,9 @@ func RunWSProxy(
 				reason, status = nativeCapacityReason, "cancelled"
 			}
 			pending.Outcome.settle(safeLogW, wsOpts, status, -1, reason)
+			if pending.Outcome.Method == methodToolsCall && canonicalID(pending.ID) != unsentID {
+				missingToolReply = true
+			}
 		}
 		if transportAdmission.ActionID != "" && wsClient != nil {
 			status, reason := "cancelled", httpstream.Cancelled
@@ -227,6 +232,9 @@ func RunWSProxy(
 		} else if len(pendingOutcomes) == 0 && upstreamEnded && ctx.Err() == nil &&
 			(errors.Is(lastScanErr, transport.ErrIncompleteResponse) || lastScanErr == nil && !upstreamClosedCleanly && !upstreamBlocked) {
 			emitMCPStreamDiagnostic(wsOpts, safeLogW, mcpStreamReceipt(wsOpts, "WS"), "incomplete", httpstream.Incomplete)
+		}
+		if missingToolReply {
+			logMissingToolReply(safeLogW)
 		}
 	}()
 
@@ -542,6 +550,11 @@ func RunWSProxy(
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
 			// A notification isn't tracked, so session cleanup can't close it.
 			recordTransportAdmissionResult(safeLogW, inputOpts, decision.admission, "cancelled", httpstream.Cancelled)
+			// Leave settlement to the drain, but exclude this unsent request
+			// from the warning. Earlier calls may still be awaiting replies.
+			if registration != nil {
+				unsentID = canonicalID(frame.ID)
+			}
 			break
 		}
 
@@ -550,6 +563,7 @@ func RunWSProxy(
 		// check in scanHTTPInputDecision.
 		if preDial, err := startUpstream(); err != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
+			tracker.removeOwnedOutcome(frame.ID, registration)
 			settleDialFailure(decision, preDial)
 			if sessionExit.inProgress() && errors.Is(err, context.Canceled) {
 				break
@@ -594,6 +608,8 @@ func RunWSProxy(
 		if writeErr != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, true)
 			upstreamWriteFailed = ctx.Err() == nil
+			// An attempted write can fail after the server received the call.
+			missingToolReply = registration != nil && frame.Method == methodToolsCall
 			tracker.removeOwnedOutcome(frame.ID, registration)
 			warnTransportAdmission(safeLogW, wsOpts, decision.admission, mcpUpstreamWriteFailed)
 			decision.Outcome.settle(safeLogW, wsOpts, "error", -1, mcpUpstreamWriteFailed)

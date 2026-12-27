@@ -547,6 +547,23 @@ func TestRunHTTPProxy_BlockedResponseDoesNotCommitBehavioralBaseline(t *testing.
 	}
 }
 
+func TestRunHTTPProxy_SSEProgressWithoutReply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+jsonProgressNotification50+"\n\n")
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := RunHTTPProxy(t.Context(), strings.NewReader(jsonToolsCallEcho+"\n"), &stdout, &stderr, srv.URL, nil, MCPProxyOpts{Scanner: testScannerForHTTP(t)})
+	if err != nil || strings.TrimSpace(stdout.String()) != jsonProgressNotification50 {
+		t.Fatalf("expected only the progress notification, got %q, %v", &stdout, err)
+	}
+	if strings.Count(stderr.String(), "Check the destination") != 1 {
+		t.Fatalf("missing or repeated warning for a tool without a final reply: %s", &stderr)
+	}
+}
+
 func TestRunHTTPProxy_SSEStreamingResponse(t *testing.T) {
 	notification := jsonProgressNotification50
 	result := `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"done"}]}}`

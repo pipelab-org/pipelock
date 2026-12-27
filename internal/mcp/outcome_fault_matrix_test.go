@@ -473,12 +473,16 @@ func (c settlementConn) Write(b []byte) (int, error) {
 }
 
 type settlementOutput struct {
-	p       *settlementProbe
-	written chan struct{}
-	refused chan struct{}
+	p           *settlementProbe
+	written     chan struct{}
+	refused     chan struct{}
+	beforeError func()
 }
 
 func (o settlementOutput) Write(b []byte) (int, error) {
+	if o.beforeError != nil && bytes.Contains(b, []byte(`"code":-32003`)) {
+		o.beforeError()
+	}
 	if bytes.Contains(b, []byte(settlementDuplicateRefused)) {
 		select {
 		case o.refused <- struct{}{}:

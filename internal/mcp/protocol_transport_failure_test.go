@@ -759,7 +759,7 @@ func TestTrackedRequestCleanupSurvivesDownstreamFailure(t *testing.T) {
 		tracker.Track(id)
 		var log bytes.Buffer
 
-		emitRequestScopedTimeout(reader, writer, &log, tracker, id, "request timed out", MCPProxyOpts{})
+		emitRequestScopedTimeout(reader, writer, &log, tracker, MCPFrame{ID: id}, "request timed out", MCPProxyOpts{})
 		if !reader.closed.Load() {
 			t.Fatal("response reader was not closed")
 		}
@@ -773,7 +773,7 @@ func TestTrackedRequestCleanupSurvivesDownstreamFailure(t *testing.T) {
 
 	t.Run("missing terminal outcome", func(t *testing.T) {
 		tracker := NewRequestTracker()
-		emitTrackedIncompleteOutcome(io.Discard, tracker, []byte(`9`), "scan_error", MCPProxyOpts{})
+		emitTrackedIncompleteOutcome(io.Discard, tracker, MCPFrame{ID: []byte(`9`)}, MCPProxyOpts{})
 	})
 
 	t.Run("nil tracker drains are harmless", func(t *testing.T) {
