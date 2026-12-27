@@ -1302,6 +1302,22 @@ func RunHTTPListenerProxy(
 			}
 		}
 
+		// A legacy transport or notification can already have a durable
+		// admission. Record why it did not leave, and give a paired POST
+		// its own terminal status for the existing deferred settlement.
+		refuseOutgoingHeaders := func(o MCPProxyOpts, admission receipt.EmitOpts) (string, string) {
+			status, reason := mcpOutcomeStatusBlocked, mcpEvidenceRefusedReason
+			if evidence.cancelled {
+				status, reason = "cancelled", mcpEvidenceCanceledReason
+				recordTransportAdmissionResult(safeLogW, o, admission, status, reason)
+			} else {
+				warnTransportAdmission(safeLogW, o, admission, reason)
+			}
+			denialAudit = mcpReceiptMcpInputDenialAudit()
+			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			return status, reason
+		}
+
 		admitLegacyMethod := func() (receipt.EmitOpts, bool) {
 			admission, err := admitDurableTransport(requestBaseOpts, r.Method, upstreamURL)
 			if err != nil {
@@ -1406,8 +1422,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !evidence.outgoingHeaders(upReq, reqScanner) {
-				denialAudit = mcpReceiptMcpInputDenialAudit()
-				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				refuseOutgoingHeaders(requestBaseOpts, admission)
 				return
 			}
 			effect.sent = true
@@ -1630,8 +1645,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !evidence.outgoingHeaders(upReq, reqScanner) {
-				denialAudit = mcpReceiptMcpInputDenialAudit()
-				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				refuseOutgoingHeaders(requestBaseOpts, admission)
 				return
 			}
 			effect.sent = true
@@ -2345,8 +2359,7 @@ func RunHTTPListenerProxy(
 			upReq = upReq.WithContext(sendCtx)
 		}
 		if !evidence.outgoingHeaders(upReq, reqScanner) {
-			denialAudit = mcpReceiptMcpInputDenialAudit()
-			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			terminalStatus, terminalReason = refuseOutgoingHeaders(scanOpts, decision.admission)
 			return
 		}
 		effect.sent = true
