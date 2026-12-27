@@ -698,8 +698,11 @@ func TestEmitOpts_WithResultOwnerAndStorageRequest(t *testing.T) {
 	if same := admission.WithResultOwner(); same.resultOwner != admission.resultOwner {
 		t.Fatal("repeated WithResultOwner replaced existing owner")
 	}
-	if !admission.StorageRequest().Required() || admission.StorageRequest().Outcome() {
-		t.Fatalf("unexpected admission StorageRequest: %+v", admission.StorageRequest())
+	// The hold is keyed to this owner, not only to the action ID.
+	var wantAdmission recorder.StorageRequest
+	wantAdmission.RequireStorage(admission.resultOwner, actionID, true)
+	if got := admission.StorageRequest(); got != wantAdmission {
+		t.Fatalf("admission StorageRequest = %+v, want %+v", got, wantAdmission)
 	}
 
 	if err := e.EmitDurable(admission); err != nil {
@@ -721,8 +724,10 @@ func TestEmitOpts_WithResultOwnerAndStorageRequest(t *testing.T) {
 	if settlement.resultOwner != admission.resultOwner {
 		t.Fatal("InheritAdmission did not propagate resultOwner")
 	}
-	if !settlement.StorageRequest().Outcome() {
-		t.Fatalf("unexpected settlement StorageRequest: %+v", settlement.StorageRequest())
+	var wantSettlement recorder.StorageRequest
+	wantSettlement.SettleStorage(admission.resultOwner, actionID)
+	if got := settlement.StorageRequest(); got != wantSettlement {
+		t.Fatalf("settlement StorageRequest = %+v, want %+v", got, wantSettlement)
 	}
 	if err := e.Emit(settlement); err != nil {
 		t.Fatalf("settle paired result under ENOSPC: %v", err)
@@ -738,5 +743,58 @@ func TestEmitOpts_WithResultOwnerAndStorageRequest(t *testing.T) {
 	}
 	if result := VerifyChain(receipts, hex.EncodeToString(pub)); !result.Valid {
 		t.Fatalf("paired result chain invalid: %s", result.Error)
+	}
+}
+
+func TestEmitOpts_ReleaseNativeAdmissionCancelsUnsettledResultHold(t *testing.T) {
+	// reservationGrowth admits two paired actions and reports how much
+	// further the second one had to reserve than the first.
+	reservationGrowth := func(t *testing.T, releaseFirst bool) int64 {
+		t.Helper()
+		_, priv := generateTestKey(t)
+		rec, err := recorder.New(recorder.Config{
+			Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000, SignCheckpoints: true,
+		}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+		var reservedEnd int64
+		rec.SetReserveForTest(func(_ *os.File, offset, length int64) error {
+			reservedEnd = max(reservedEnd, offset+length)
+			return nil
+		})
+		e := NewEmitter(EmitterConfig{
+			Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+		})
+		e.SetNativeReserveForTest(func(*os.File, int64, int64) error { return nil })
+		emitSessionOpenForTest(t, e)
+
+		admit := func() EmitOpts {
+			opts := EmitOpts{
+				RequireStorage: true, ReserveResult: true, ActionID: NewActionID(), Target: testTarget,
+				Verdict: config.ActionAllow, Transport: testTransport, Method: http.MethodPost,
+			}.WithResultOwner()
+			t.Cleanup(opts.ReleaseNativeAdmission)
+			if err := e.EmitDurable(opts); err != nil {
+				t.Fatalf("admit: %v", err)
+			}
+			return opts
+		}
+		first := admit()
+		firstEnd := reservedEnd
+		if releaseFirst {
+			first.ReleaseNativeAdmission()
+		}
+		admit()
+		return reservedEnd - firstEnd
+	}
+
+	// An outstanding result keeps at least one worst-case line on hold.
+	if growth := reservationGrowth(t, false); growth < recorder.MaxEntryLineBytes {
+		t.Fatalf("growth with the first result outstanding = %d, want >= %d", growth, recorder.MaxEntryLineBytes)
+	}
+	if growth := reservationGrowth(t, true); growth >= recorder.MaxEntryLineBytes {
+		t.Fatalf("growth after releasing the first admission = %d, want < %d", growth, recorder.MaxEntryLineBytes)
 	}
 }

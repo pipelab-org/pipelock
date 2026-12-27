@@ -730,13 +730,22 @@ func TestNativeUnleasedAppendReservesPastActiveLease(t *testing.T) {
 	// Unleased ReserveStorage on a fresh run must include r.size and wrap
 	// storage refusal as recorder.ErrReservation without closing the writer.
 	e2, dir2, signer2 := newIncrementalRun(t)
-	e2.SetReserveForTest(func(_ *os.File, _, _ int64) error { return syscall.ENOSPC })
+	var requestedEnd int64
+	e2.SetReserveForTest(func(_ *os.File, offset, length int64) error {
+		requestedEnd = offset + length
+		return syscall.ENOSPC
+	})
 	unleased2, err := e2.PrepareActivity(activity, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := unleased2.ReserveStorage(); !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("unleased ReserveStorage refusal = %v, want wrapped ErrReservation/ENOSPC", err)
+	}
+	// The close allowance alone also forces an allocation, so check that
+	// the request covers this record as well.
+	if want := e2.written + unleased2.size + maxCloseBytes; requestedEnd != want {
+		t.Fatalf("unleased reservation end = %d, want %d", requestedEnd, want)
 	}
 	e2.SetReserveForTest(func(_ *os.File, _, _ int64) error { return nil })
 	if err := unleased2.ReserveStorage(); err != nil {
