@@ -75,3 +75,4 @@ Host  # INERT: GuardService.Host validated by Config.validateGuard(); consumed b
 Port  # INERT: GuardService.Port validated by Config.validateGuard(); consumed by the guard runtime evaluator when it lands. Same ops item as Guard.
 ReadOnly  # INERT: GuardManifest.ReadOnly validated by Config.validateGuard(); consumed by the guard runtime evaluator when it lands. Same ops item as Guard.
 ReadOnlyDirectories  # INERT: GuardManifest.ReadOnlyDirectories validated by Config.validateGuard(); consumed by the guard runtime evaluator when it lands. Same ops item as Guard.
+PartialNetworkResults  # retired response_scanning.mcp_servers field, accepted with no effect for older configs
