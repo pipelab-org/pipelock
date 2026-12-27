@@ -263,11 +263,6 @@ func proxyOneNetnsConn(ctx context.Context, downstream net.Conn, network, target
 		return fmt.Errorf("dial host doorway %s: %w", target, err)
 	}
 	defer func() { _ = upstream.Close() }()
-	stop := context.AfterFunc(ctx, func() {
-		_ = downstream.Close()
-		_ = upstream.Close()
-	})
-	defer stop()
 
 	// Propagate each EOF as a half-close so a peer can finish its response.
 	// Keep both connections open until both directions have finished.
@@ -303,9 +298,11 @@ func proxyOneNetnsConn(ctx context.Context, downstream net.Conn, network, target
 				firstErr = err
 			}
 		case <-ctx.Done():
-			_ = downstream.Close()
-			_ = upstream.Close()
-			return nil
+			// Nothing else may close either side on cancellation: a second
+			// closer lets a copy fail with "closed" before this case is seen,
+			// reporting a clean shutdown as a connection failure. The deferred
+			// closes end both copies. An error already received is real.
+			return firstErr
 		}
 	}
 	return firstErr

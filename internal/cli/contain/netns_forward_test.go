@@ -186,6 +186,82 @@ func TestProxyOneNetnsConnClosesBothSidesOnCopyError(t *testing.T) {
 	}
 }
 
+// cancelOnCloseConn fails its read only once the opposite copy is stuck in
+// Write, then cancels from Close. The forwarder therefore holds a real copy
+// error when it sees cancellation, with no second result available.
+type cancelOnCloseConn struct {
+	net.Conn
+	cancel    context.CancelFunc
+	readErr   error
+	writing   chan struct{}
+	release   chan struct{}
+	writeOnce sync.Once
+}
+
+func (c *cancelOnCloseConn) Read([]byte) (int, error) {
+	select {
+	case <-c.writing:
+	case <-c.release:
+	}
+	return 0, c.readErr
+}
+
+func (c *cancelOnCloseConn) Write([]byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writing) })
+	<-c.release
+	return 0, io.ErrClosedPipe
+}
+
+func (c *cancelOnCloseConn) Close() error {
+	c.cancel()
+	return c.Conn.Close()
+}
+
+func TestProxyOneNetnsConnKeepsCopyErrorAcrossCancel(t *testing.T) {
+	dir, err := os.MkdirTemp("", "plnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	target := filepath.Join(dir, "w.sock")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.Write([]byte("x"))
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	peer, downstream := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readErr := errors.New("injected read failure")
+	conn := &cancelOnCloseConn{
+		Conn: downstream, cancel: cancel, readErr: readErr,
+		writing: make(chan struct{}), release: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(conn.release) })
+
+	done := make(chan error, 1)
+	go func() { done <- proxyOneNetnsConn(ctx, conn, "unix", target) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, readErr) {
+			t.Fatalf("result = %v, want the copy error seen before cancel", err)
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("forwarder did not return after copy error and cancel")
+	}
+}
+
 type failingListener struct {
 	first    net.Conn
 	accepted chan struct{}
