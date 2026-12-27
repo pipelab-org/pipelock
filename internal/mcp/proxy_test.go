@@ -4747,6 +4747,104 @@ func TestToolWarningReleasesLogAfterStall(t *testing.T) {
 	})
 }
 
+type warningOnlyStallWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	buf     syncBuffer
+}
+
+func (w *warningOnlyStallWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Check the destination")) {
+		w.once.Do(func() { close(w.entered) })
+		<-w.release
+	}
+	return w.buf.Write(p)
+}
+
+// A stalled stderr warning must not prevent pending stdio timeout outcomes from
+// settling when the client timeout reply write fails.
+func TestEmitPendingTimeoutResponses_FailedWriteSettlesWhenWarningStalled(t *testing.T) {
+	for _, stalled := range []bool{true, false} {
+		name := "working_log"
+		if stalled {
+			name = "stalled_warning"
+		}
+		t.Run(name, func(t *testing.T) {
+			var opts MCPProxyOpts
+			h := openReceiptHarness(t, &opts, true)
+			tracker := NewRequestTracker()
+			trackIntent := func(id, method, target string) {
+				t.Helper()
+				actionID := receipt.NewActionID()
+				r := receipt.EmitOpts{
+					ActionID:      actionID,
+					Verdict:       config.ActionAllow,
+					Layer:         "mcp_input",
+					Transport:     transportMCPStdio,
+					MCPMethod:     method,
+					Target:        target,
+					ToolName:      target,
+					PolicyHash:    mcpTestPolicyHash,
+					DecisionPhase: receipt.DecisionPhaseIntent,
+				}
+				if err := h.v1.Emit(r); err != nil {
+					t.Fatal(err)
+				}
+				tracker.TrackOutcome(json.RawMessage(id), TrackedRequestOutcome{
+					Method:  method,
+					Receipt: r,
+				})
+			}
+			trackIntent("1", methodToolsCall, "echo")
+			trackIntent("2", methodToolsList, methodToolsList)
+
+			var workingBuf syncBuffer
+			var logSink *warningOnlyStallWriter
+			var logW io.Writer
+			if stalled {
+				logSink = &warningOnlyStallWriter{
+					entered: make(chan struct{}),
+					release: make(chan struct{}),
+				}
+				defer close(logSink.release)
+				logW = &syncWriter{w: logSink}
+			} else {
+				logW = &syncWriter{w: &workingBuf}
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				emitPendingTimeoutResponses(transport.NewStdioWriter(&errWriter{}), logW, tracker, opts)
+			}()
+			if stalled {
+				select {
+				case <-logSink.entered:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("expected warning write to enter stalled sink")
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("emitPendingTimeoutResponses blocked behind stalled warning")
+			}
+
+			if !stalled {
+				got := workingBuf.String()
+				if strings.Count(got, "Check the destination") != 1 {
+					t.Errorf("working log missing warning: %q", got)
+				}
+				if strings.Count(got, "pipelock: failed to send timeout response") != 2 {
+					t.Errorf("working log missing timeout reply failure lines: %q", got)
+				}
+			}
+			assertBridgeIntentsPaired(t, h.dir)
+		})
+	}
+}
+
 func TestEmitRequestScopedTimeout_StalledLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := json.RawMessage("7")

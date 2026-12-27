@@ -371,9 +371,9 @@ func logMissingToolReply(logW io.Writer) {
 	wait()
 }
 
-func startToolWarning(logW io.Writer) func() {
+func startToolWarning(logW io.Writer) func() bool {
 	if logW == nil {
-		return func() {}
+		return func() bool { return true }
 	}
 	if sw, ok := logW.(*syncWriter); ok && sw.bridgeWarning != nil {
 		return startLogWrite(sw.writeBridgeWarning)
@@ -411,7 +411,8 @@ func (o TrackedRequestOutcome) startMissingToolReply(logW io.Writer) func() {
 	if o.Method != methodToolsCall {
 		return func() {}
 	}
-	return startToolWarning(logW)
+	wait := startToolWarning(logW)
+	return func() { wait() }
 }
 
 // warnMissingToolReply uses the method just sent. A reused ID can still carry
@@ -427,18 +428,24 @@ func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer,
 	requests := tracker.DrainPendingOutcomes()
 	// Either output can stall. Start the warning before writing to the client,
 	// but leave the full drain window available to the timeout replies.
+	waitWarning := func() bool { return true }
 	if !opts.auditsReplyFailure() {
 		for _, pending := range requests {
 			if pending.Outcome.Method == methodToolsCall {
-				wait := startToolWarning(logW)
-				defer wait()
+				waitWarning = startToolWarning(logW)
 				break
 			}
 		}
 	}
+	var writeErrs strings.Builder
 	for _, pending := range requests {
 		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
-		emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts)
+		if writeErr := emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts); writeErr != nil {
+			_, _ = fmt.Fprintf(&writeErrs, "pipelock: failed to send timeout response: %v\n", writeErr)
+		}
+	}
+	if waitWarning() && writeErrs.Len() > 0 {
+		logAsync(logW, "%s", writeErrs.String())
 	}
 }
 
@@ -448,7 +455,7 @@ func (opts MCPProxyOpts) auditsReplyFailure() bool {
 	return opts.receiptEffects.enabled && opts.AuditLogger.RecordsBlocked()
 }
 
-func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) {
+func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) error {
 	resp := timeoutErrorResponse(id)
 	size := int64(len(resp))
 	var writeErr error
@@ -460,14 +467,12 @@ func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json
 	} else {
 		writeErr = deliverMCPDeniedMessage(writer, resp)
 	}
-	if writeErr != nil {
-		_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", writeErr)
-	}
 	status := "error"
 	if opts.receiptEffects.enabled && writeErr != nil && opts.warnContext().Err() != nil {
 		status = "incomplete"
 	}
 	outcome.settle(logW, opts, status, size, "response_timeout")
+	return writeErr
 }
 
 func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts, reason string) {

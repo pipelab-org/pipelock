@@ -48,12 +48,14 @@ func emitRequestScopedTimeout(
 		if ok {
 			// Use this POST's method for advice. A reused ID can still
 			// carry the first request's method in the tracker.
-			waitForWarning := func() {}
+			waitForWarning := func() bool { return true }
 			if request.Method == methodToolsCall && !opts.auditsReplyFailure() {
 				waitForWarning = startToolWarning(logW)
 			}
-			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
-			waitForWarning()
+			writeErr := emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			if waitForWarning() && writeErr != nil {
+				_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", writeErr)
+			}
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)

@@ -745,3 +745,48 @@ func TestHTTPBridgeDeferredFailureClosesTracking(t *testing.T) {
 		})
 	}
 }
+
+// On a reused-ID POST, another request's reply on the same stream keeps its own
+// method for failed-delivery guidance.
+func TestHTTPBridgeOtherReplyOnReusedStream(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, reused string
+		want                int
+	}{
+		// The listing reuses ID 2. The stream answers the acknowledged call 1.
+		{"call reply on listing stream", methodToolsCall, methodToolsList, 2},
+		// The call reuses ID 2. The stream answers the acknowledged listing 1.
+		{"listing reply on call stream", methodToolsList, methodToolsCall, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := bridgeHeaderOpts(t)
+			var posts atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if posts.Add(1) < 3 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n")
+			}))
+			defer up.Close()
+			params := func(m string) any {
+				if m == methodToolsCall {
+					return map[string]any{"name": "other"}
+				}
+				return map[string]any{}
+			}
+			in := strings.NewReader(
+				makeRequest(1, tc.first, params(tc.first)) + "\n" +
+					makeRequest(2, methodToolsList, params(methodToolsList)) + "\n" +
+					makeRequest(2, tc.reused, params(tc.reused)) + "\n",
+			)
+			var logs syncBuffer
+			_ = RunHTTPProxy(t.Context(), in, &errWriter{}, &logs, up.URL, nil, opts)
+			if got := strings.Count(logs.String(), "Check the destination"); got != tc.want {
+				t.Errorf("warnings = %d, want %d (posts=%d, logs=%q)", got, tc.want, posts.Load(), logs.String())
+			}
+		})
+	}
+}
