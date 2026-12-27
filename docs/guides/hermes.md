@@ -40,6 +40,8 @@ pipelock hermes install --mode mcp-only --pipelock-config ~/.config/pipelock/pip
 pipelock hermes verify
 ```
 
+For MCP-only setup, run the install as the account that runs Hermes. Pass the path saved by `pipelock init` to `--pipelock-config` if it differs from the example. On Unix, `--home` selects the Hermes files. It does not change which account Pipelock trusts as the owner of your config. If the Hermes user owns the config, running the installer as root can cause an ownership refusal.
+
 Both modes are idempotent — re-running wraps only new entries and never duplicates work — and back up `~/.hermes/config.yaml` to a timestamped `.bak` before any change.
 
 ### Terminal coverage is cooperative

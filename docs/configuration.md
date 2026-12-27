@@ -5,9 +5,11 @@ Pipelock uses a single YAML config file. Generate a starter config:
 ```bash
 pipelock presets
 pipelock generate config --list
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml
 ```
+
+Choose a new output path if you already have a config. On Unix, `-o` creates a file with owner-only permissions. Writing to an existing file replaces its contents and keeps its permissions. MCP installers reject files writable by the group or other users.
 
 Or scan your project and get a tailored config:
 
