@@ -1469,14 +1469,21 @@ func TestReservationRefusalPreservesAdmittedDecision(t *testing.T) {
 	if n, h := em.ChainState(); n != seq || h != hash {
 		t.Fatal("refusal changed the chain")
 	}
-	// A best-effort durable decision refused for space while another required
-	// outcome holds space must also leave the emitter healthy and chain intact.
+	// A best-effort durable or buffered decision refused for space while
+	// another required outcome holds space must leave the emitter healthy
+	// and the chain intact.
 	bestEffort := validDecision()
 	if err := em.EmitDurable(bestEffort); !errors.Is(err, recorder.ErrReservation) {
-		t.Fatalf("best-effort decision: %v", err)
+		t.Fatalf("best-effort durable decision: %v", err)
 	}
 	if em.HealthError() != nil {
-		t.Fatalf("best-effort reservation refusal marked emitter unhealthy: %v", em.HealthError())
+		t.Fatalf("best-effort durable reservation refusal marked emitter unhealthy: %v", em.HealthError())
+	}
+	if err := em.Emit(bestEffort); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("best-effort buffered decision: %v", err)
+	}
+	if em.HealthError() != nil {
+		t.Fatalf("best-effort buffered reservation refusal marked emitter unhealthy: %v", em.HealthError())
 	}
 	if n, h := em.ChainState(); n != seq || h != hash {
 		t.Fatal("best-effort refusal changed the chain")
@@ -1525,5 +1532,23 @@ func TestReservationRefusalOfResultLatches(t *testing.T) {
 	}
 	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
 		t.Fatalf("health = %v, want the lost result", em.HealthError())
+	}
+}
+
+type failingReservationRecorder struct{}
+
+func (failingReservationRecorder) Record(recorder.Entry) error {
+	return recorder.ErrReservation
+}
+
+// A recorder that cannot report whether bytes were written before an error
+// counts as post-advance, so even a reservation-shaped error latches unhealthy.
+func TestBufferedPostAdvanceReservationErrorLatches(t *testing.T) {
+	em, _, _ := newTestEmitter(t, failingReservationRecorder{}, nil)
+	if err := em.Emit(validDecision()); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("emit = %v, want ErrReservation", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want latched ErrReservation", em.HealthError())
 	}
 }

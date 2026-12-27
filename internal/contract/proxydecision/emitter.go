@@ -462,18 +462,19 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		return fmt.Errorf("hash proxy_decision receipt: %w", err)
 	}
 	prescan.Storage = d.Storage
-	ticket, recordErr := e.contentStamper().AppendPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
+	advanced := false
+	ticket, recordErr := e.contentStamper().AppendPrescannedPreAdvance(context.Background(), e.recorder, e.session, rcpt, durable, prescan, func() {
+		advanced = true
+	})
 	if errors.Is(recordErr, contractreceipt.ErrNoDurableRecorder) {
 		return errors.New("proxy_decision recorder does not support durable writes")
 	}
 	if err := recordErr; err != nil {
-		// These refusals precede the decision write. A durable append
-		// reports any later maintenance failure through ticket.Wait.
-		// A buffered write can return a maintenance error after append.
-		// Only an admission may be forgotten: a result refused for space
-		// describes an action that was already sent.
+		// Only a pre-write refusal before the recorder advanced may be
+		// forgotten without latching unhealthy. An already-owed outcome or any
+		// post-write/maintenance failure (advanced == true) latches.
 		refused := errors.Is(err, recorder.ErrSerializedEntryTooLarge) || errors.Is(err, receiptcontent.ErrRejected) ||
-			(durable && !d.Storage.Outcome() && errors.Is(err, recorder.ErrReservation))
+			(!advanced && !d.Storage.Outcome() && errors.Is(err, recorder.ErrReservation))
 		if !refused {
 			e.latchLocked(err)
 		}
