@@ -3694,7 +3694,8 @@ responseScanning:
 	// max-body limit and breaks per-event flushing, killing token-by-token
 	// UX for any LLM SSE response (OpenAI, Anthropic, OpenAI-compatible gateways).
 	// httputil.ReverseProxy auto-flushes text/event-stream per write, so
-	// the pipe writer's per-event Write reaches the client immediately.
+	// the pipe writer's per-event Write reaches the client immediately. In
+	// block mode the scanner holds recent events before it writes them.
 	if HasSingleSSEContentType(resp.Header) {
 		// Browser Shield has no SSE pipeline. Preserve streaming when response
 		// scanning is disabled instead of buffering an open-ended response that

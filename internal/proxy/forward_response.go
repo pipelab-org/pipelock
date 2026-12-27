@@ -157,16 +157,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		},
 	}
 	sseLayer := SSEStreamLayer(sseOpts)
-	sseAction := cfg.ResponseScanning.SSEStreaming.Action
-	if isA2A {
-		sseAction = cfg.A2AScanning.Action
-		if cfg.ResponseScanning.Enabled {
-			sseAction = config.StricterAction(cfg.ResponseScanning.Action, sseAction)
-		}
-		if cfg.ResponseScanning.SSEStreaming.Enabled {
-			sseAction = config.StricterAction(cfg.ResponseScanning.SSEStreaming.Action, sseAction)
-		}
-	}
+	sseAction := effectiveSSEAction(cfg, isA2A)
+	sseOpts.A2AHoldback = isA2A && sseAction != config.ActionWarn
 
 	// Fail-closed: compressed SSE streams cannot be scanned.
 	if IsSSECompressed(resp.Header) {
@@ -247,6 +239,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			// in the outcome reason.
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "response_scan_error"
+			abortSSEStream(r.Context(), flusher, err)
 		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			p.logger.LogError(actx, err)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
@@ -266,6 +259,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			})))
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
+			abortSSEStream(r.Context(), flusher, err)
 		}
 	} else {
 		duration := time.Since(start)

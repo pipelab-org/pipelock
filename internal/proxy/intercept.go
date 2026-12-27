@@ -2901,18 +2901,11 @@ func newInterceptHandler(
 			// continue to fire on the same key. Generic SSE uses the new
 			// "sse_stream" label so it can be tracked independently.
 			sseLayer := scannerLabelA2A
-			sseAction := ic.Config.A2AScanning.Action
 			if !isA2A {
 				sseLayer = LayerSSEStream
-				sseAction = ic.Config.ResponseScanning.SSEStreaming.Action
-			} else {
-				if ic.Config.ResponseScanning.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.Action, sseAction)
-				}
-				if ic.Config.ResponseScanning.SSEStreaming.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.SSEStreaming.Action, sseAction)
-				}
 			}
+			sseAction := effectiveSSEAction(ic.Config, isA2A)
+			sseOpts.A2AHoldback = isA2A && sseAction != config.ActionWarn
 
 			if IsSSECompressed(resp.Header) {
 				msg := "compressed " + sseLayer + " response cannot be scanned"
@@ -3044,24 +3037,16 @@ func newInterceptHandler(
 					}))
 				}
 			}
-			// A first-event block can leave the upstream status buffered.
-			// Preserve it, but never send a normal end to a blocked stream.
-			abortBlockedStream := func() {
-				if flusher != nil {
-					flusher.Flush()
-				}
-				_ = httpstream.Abort(r.Context(), streamErr)
-			}
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
-				abortBlockedStream()
+				abortSSEStream(r.Context(), flusher, streamErr)
 			} else if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream_cancelled")
 			} else {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, sseLayer)
-				abortBlockedStream()
+				abortSSEStream(r.Context(), flusher, streamErr)
 			}
 			return
 		}

@@ -383,11 +383,15 @@ func TestScanGenericSSEStream_ResponseExemptSkipsInjectionOnly(t *testing.T) {
 	if findings != 1 {
 		t.Fatalf("exempt injection finding callbacks = %d, want 1", findings)
 	}
-	if !strings.Contains(out.String(), "ignore previous instructions") {
-		t.Fatalf("response-exempt injection event should pass through, got %q", out.String())
+	if out.String() != "" {
+		t.Fatalf("events held for a blocked stream were delivered: %q", out.String())
 	}
-	if strings.Contains(out.String(), fakeAWSKey()) {
-		t.Fatalf("DLP event leaked in response-exempt stream: %q", out.String())
+
+	exemptOnly := body[:strings.Index(body, "\n\n")+2]
+	err = ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(exemptOnly), &out, nil, testA2AScanner(t), enabledSSECfg(),
+		GenericSSEScanOptions{ResponseScanExempt: true})
+	if err != nil || out.String() != exemptOnly {
+		t.Fatalf("response-exempt injection event should pass through: err=%v out=%q", err, out.String())
 	}
 }
 
@@ -886,21 +890,23 @@ func TestScanGenericSSEStream_EmptyStream(t *testing.T) {
 
 func TestScanGenericSSEStream_FinalEventWithoutBlankLine(t *testing.T) {
 	// The event-stream format discards an event the stream ends inside, so it
-	// must not be forwarded with a terminator the origin never sent. A
-	// complete event before it is still delivered, and the truncation is
-	// reported rather than presented as a clean end.
-	body := "data: first\n\ndata: final\n"
-
-	var out bytes.Buffer
-	err := ScanGenericSSEStream(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), enabledSSECfg())
-	if !errors.Is(err, transport.ErrIncompleteResponse) {
-		t.Fatalf("expected incomplete stream, got %v", err)
-	}
-	if !strings.Contains(out.String(), "first") {
-		t.Errorf("complete event not forwarded: %q", out.String())
-	}
-	if strings.Contains(out.String(), "final") {
-		t.Errorf("unfinished trailing event forwarded: %q", out.String())
+	// must not be forwarded with a terminator the origin never sent. The
+	// truncation is reported rather than presented as a clean end. Warn mode
+	// has delivered the complete event before it; block mode was holding it.
+	const first = "data: first\n\n"
+	for action, want := range map[string]string{config.ActionWarn: first, config.ActionBlock: ""} {
+		t.Run(action, func(t *testing.T) {
+			cfg := enabledSSECfg()
+			cfg.Action = action
+			var out bytes.Buffer
+			err := ScanGenericSSEStream(t.Context(), strings.NewReader(first+"data: final\n"), &out, nil, testA2AScanner(t), cfg)
+			if !errors.Is(err, transport.ErrIncompleteResponse) {
+				t.Fatalf("expected incomplete stream, got %v", err)
+			}
+			if out.String() != want {
+				t.Errorf("delivered %q, want %q", out.String(), want)
+			}
+		})
 	}
 }
 
@@ -1595,7 +1601,10 @@ func TestScanGenericSSEStream_StreamsIncrementally(t *testing.T) {
 	var out bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
-		done <- ScanGenericSSEStream(context.Background(), pr, &out, flusher, testA2AScanner(t), enabledSSECfg())
+		// Block mode holds events; see sse_holdback_test.go.
+		cfg := enabledSSECfg()
+		cfg.Action = config.ActionWarn
+		done <- ScanGenericSSEStream(context.Background(), pr, &out, flusher, testA2AScanner(t), cfg)
 	}()
 
 	if _, err := pw.Write([]byte("data: first\n\n")); err != nil {
@@ -2293,7 +2302,7 @@ func TestGenericSSEFieldTailWarnDoesNotSkipEnforcingSibling(t *testing.T) {
 	var out bytes.Buffer
 	var findings []error
 	err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, enabledSSECfg(), GenericSSEScanOptions{OnFinding: func(e error) { findings = append(findings, e) }})
-	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != strings.SplitAfterN(body, "\n\n", 2)[0] {
+	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != "" {
 		t.Fatalf("sibling card was forwarded findings=%v out=%q", findings, out.String())
 	}
 }
@@ -2312,7 +2321,7 @@ func TestGenericSSEFieldTailWarnRetainsSibling(t *testing.T) {
 	var out bytes.Buffer
 	var findings []error
 	err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, enabledSSECfg(), GenericSSEScanOptions{OnFinding: func(e error) { findings = append(findings, e) }})
-	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != first+second {
+	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != "" {
 		t.Fatalf("card enforcement err=%v findings=%v out=%q", err, findings, out.String())
 	}
 	if len(findings) != 1 {
@@ -2356,7 +2365,7 @@ func TestGenericSSEWarnRetainsSameFieldCardSuffix(t *testing.T) {
 	var out bytes.Buffer
 	var findings []error
 	err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, enabledSSECfg(), GenericSSEScanOptions{OnFinding: func(e error) { findings = append(findings, e) }})
-	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != first+second || len(findings) != 1 {
+	if !errors.Is(err, ErrSSEStreamFinding) || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != "" || len(findings) != 1 {
 		t.Fatalf("same-field suffix err=%v findings=%v out=%q", err, findings, out.String())
 	}
 }
@@ -2397,12 +2406,14 @@ func TestSSEInformationalFieldPrefixContinuesCard(t *testing.T) {
 			var findings []error
 			warning := GenericSSEScanOptions{OnFinding: func(e error) { findings = append(findings, e) }}
 			var err error
+			delivered := "" // generic block mode holds the parts of the card
 			if a2a {
+				delivered = first + second // the A2A default action is warn
 				err = ScanA2AStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, A2AStreamOptions{Config: enabledA2ACfg(), Warning: warning})
 			} else {
 				err = ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, enabledSSECfg(), warning)
 			}
-			if err == nil || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != first+second || len(findings) != 1 {
+			if err == nil || !strings.Contains(err.Error(), "Credit Card Number") || out.String() != delivered || len(findings) != 1 {
 				t.Fatalf("informational prefix err=%v findings=%v out=%q", err, findings, out.String())
 			}
 		})
