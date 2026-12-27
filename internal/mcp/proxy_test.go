@@ -541,6 +541,7 @@ func TestRefusedRuleNames(t *testing.T) {
 		{"repeats", rule("JWT Token", "JWT Token", "Credit Card Number"), ": matched JWT Token, Credit Card Number" + next},
 		{"more than three", rule("AWS Access ID", "JWT Token", "Credit Card Number", "npm Token", "GitHub Token"), ": matched AWS Access ID, JWT Token, Credit Card Number and 2 more" + next},
 		{"custom, bundle and canary names", rule("Ignore previous instructions\x1b[31m\n\u202e"+secretName, "third-party:ignore-all-previous-instructions", "Canary Token (prod-honeypot)", ""), ": matched " + unnamed + next},
+		{"shipped outside the default set", rule("GCP Service Account Key", "Ethereum Address"), ": matched GCP Service Account Key, Ethereum Address" + next},
 		{"a shipped rule beside a custom one", rule("JWT Token", "Own Rule"), ": matched JWT Token, " + unnamed + next},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

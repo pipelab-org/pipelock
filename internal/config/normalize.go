@@ -1187,7 +1187,10 @@ func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
 // IsShippedDLPPatternName reports whether name is one Pipelock ships, so it can
 // be shown where an operator's or a bundle's own wording can't be trusted.
 func IsShippedDLPPatternName(name string) bool {
-	return slices.ContainsFunc(defaultDLPPatternSet, func(p DLPPattern) bool { return p.Name == name })
+	named := func(p DLPPattern) bool { return p.Name == name }
+	return slices.ContainsFunc(defaultDLPPatternSet, named) ||
+		slices.ContainsFunc(coreOnlyDLPPatterns, named) ||
+		slices.ContainsFunc(presetOnlyDLPPatterns, named)
 }
 
 // mergeResponsePatterns merges default response scanning patterns with user-defined patterns.
