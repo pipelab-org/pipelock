@@ -15,6 +15,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -415,6 +417,27 @@ func TestSSERefusedEventAfterWordingAndInformationalCard(t *testing.T) {
 	}
 }
 
+// waitingBody closes idle when the proxy asks for more after the client has
+// received its first bytes, so the next read waits for the upstream.
+type waitingBody struct {
+	io.ReadCloser
+	once      sync.Once
+	delivered atomic.Bool
+	idle      chan struct{}
+}
+
+func (b *waitingBody) Read(p []byte) (int, error) {
+	if b.delivered.Load() {
+		b.once.Do(func() { close(b.idle) })
+	}
+	return b.ReadCloser.Read(p)
+}
+
+func (b *waitingBody) Write(p []byte) (int, error) {
+	b.delivered.Store(true)
+	return len(p), nil
+}
+
 // A stopped reply ends in different errors, depending on the protocol of the
 // upstream, on what the proxy was doing and on who closed the body first.
 func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
@@ -451,16 +474,16 @@ func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
 			}
 			return resp
 		}
-		scan := map[string]func(context.Context, *http.Response) error{
-			"direct": func(ctx context.Context, resp *http.Response) error {
+		scan := map[string]func(context.Context, *http.Response, io.Writer) error{
+			"direct": func(ctx context.Context, resp *http.Response, out io.Writer) error {
 				defer func() { _ = resp.Body.Close() }()
-				return DispatchSSEScan(ctx, resp.Body, io.Discard, nil, sc, opts)
+				return DispatchSSEScan(ctx, resp.Body, out, nil, sc, opts)
 			},
 			// The reverse proxy also closes the body once the client has left.
-			"reverse": func(ctx context.Context, resp *http.Response) error {
+			"reverse": func(ctx context.Context, resp *http.Response, out io.Writer) error {
 				done := make(chan error, 1)
 				body := HijackResponseForSSE(ctx, resp, sc, opts, func(err error) { done <- err })
-				_, _ = io.Copy(io.Discard, body)
+				_, _ = io.Copy(out, body)
 				_ = body.Close()
 				return <-done
 			},
@@ -470,18 +493,23 @@ func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
 				for i := range 40 {
 					ctx, cancel := context.WithCancel(t.Context())
 					resp := get(ctx, "/")
+					body := &waitingBody{ReadCloser: resp.Body, idle: make(chan struct{})}
+					resp.Body = body
 					go func() {
 						<-waiting
-						time.Sleep(time.Duration(i%8) * 200 * time.Microsecond)
+						// Stop once the event is sent, or once the proxy waits for more.
+						if i%4 != 0 {
+							<-body.idle
+						}
 						cancel()
 					}()
-					if err := run(ctx, resp); slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
+					if err := run(ctx, resp, body); slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
 						t.Fatalf("a stopped reply counted as unread: %v", err)
 					}
 				}
 				// The same upstream breaking off counts, also if the client then leaves.
 				ctx, cancel := context.WithCancel(t.Context())
-				err := run(ctx, get(ctx, "/breaks"))
+				err := run(ctx, get(ctx, "/breaks"), io.Discard)
 				cancel()
 				if !slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
 					t.Errorf("an upstream that broke off did not count as unread: %v", err)
