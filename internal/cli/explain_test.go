@@ -76,8 +76,8 @@ func assertResponseScanExemptAdvisory(t *testing.T, text string) {
 	if sizeIdx >= broadIdx || patternIdx >= broadIdx {
 		t.Fatalf("narrow knobs must appear before broad exempt_domains warning: %q", text)
 	}
-	if !strings.Contains(text, "responses are fully unscanned for injection") ||
-		!strings.Contains(text, "oversized over-cap responses") {
+	if !strings.Contains(text, "can stream unscanned") ||
+		!strings.Contains(text, "Event streams and declared SVG stay on separate paths") {
 		t.Fatalf("advisory missing full-unscanned over-cap warning: %q", text)
 	}
 }
@@ -200,7 +200,7 @@ response_scanning:
 	if !strings.Contains(notes, "full-trust streaming bypass is inactive") {
 		t.Fatalf("notes missing disabled-mode caveat: %q", notes)
 	}
-	if strings.Contains(notes, "responses are fully unscanned for injection") {
+	if strings.Contains(notes, "can stream unscanned") {
 		t.Fatalf("disabled response-scanning notes must not claim active full-trust streaming bypass: %q", notes)
 	}
 }

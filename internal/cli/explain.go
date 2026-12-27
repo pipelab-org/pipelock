@@ -54,8 +54,8 @@ const (
 
 const (
 	explainResponseScanExemptNarrowAdvice = "response_scanning.exempt_domains configured: prefer narrower knobs first - use `response_scanning.size_exempt_domains` for large-response false positives, or `dlp.patterns[].exempt_domains` for one noisy DLP pattern."
-	explainResponseScanExemptDisabled     = "With `response_scanning.enabled=false`, the full-trust streaming bypass is inactive; immutable core response findings may still be treated as trusted/warn-only for matching hosts."
-	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned."
+	explainResponseScanExemptDisabled     = "With `response_scanning.enabled=false`, the full-trust streaming bypass is inactive; if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts."
+	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: eligible complete forward and TLS-intercepted responses, including oversized downloads, can stream unscanned. Event streams and declared SVG stay on separate paths."
 )
 
 // explainReport is the structured form of an `explain` verdict. It mirrors the
@@ -603,17 +603,17 @@ func explainUnevaluatedContentLayers(cfg *config.Config, host string) []string {
 		return nil
 	}
 	var layers []string
-	// An exempt host narrows what response scanning does; it does not switch it
-	// off. `response_scanning.exempt_domains` skips INJECTION scanning only and
-	// response DLP still applies (internal/config/schema.go on the field, and
-	// internal/mcp/sse_generic.go where the flag gates injection findings
-	// alone). Dropping the whole disclosure here would hide a check that can
-	// still block this request, so the exemption changes the WORDING rather
-	// than removing the entry.
+	// An exempt host changes what response scanning does; it does not switch off
+	// every response check. Eligible complete forward and TLS-intercepted
+	// responses stream unscanned, while event streams keep SSE DLP (see
+	// internal/mcp/sse_generic.go) and declared SVG stays on Browser Shield.
+	// Dropping the whole disclosure here would hide checks that can still block
+	// this request, so the exemption narrows the wording rather than removing
+	// the entry.
 	if cfg.ResponseScanning.Enabled {
 		layer := "response scanning"
 		if _, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-			layer = "response DLP (injection scanning is exempt for this host, DLP is not)"
+			layer = "separate response-path checks (event-stream DLP and declared SVG; eligible complete forward and TLS-intercepted responses from this host can stream unscanned)"
 		}
 		layers = append(layers, layer)
 	}
@@ -654,7 +654,7 @@ func explainResponseScanExemptNotes(cfg *config.Config, host string) []string {
 	}
 	notes := []string{explainResponseScanExemptNarrowAdvice + " " + explainResponseScanExemptBlastRadius}
 	if domain, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s): responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned", domain))
+		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s)", domain))
 	}
 	return notes
 }
