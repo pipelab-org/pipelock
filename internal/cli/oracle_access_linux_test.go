@@ -129,7 +129,7 @@ func checkObservedV3Access(t *testing.T, selected func(index int) bool) {
 	testreceipt.RunObservedAccessOracle(t, testreceipt.AccessOracle{
 		Root:     root,
 		Select:   selected,
-		MustOpen: []string{"posture emit", "verify-receipt", "mcp proxy", "run", "learn observe"},
+		MustOpen: []string{"posture emit", "verify-receipt", "mcp proxy", "run", "learn observe", "conductor fleet compare"},
 		Runtimes: []string{"mcp proxy", "run", "learn observe"},
 		Probes:   receiptCommandProbes(t, root),
 		Inputs: map[string][]string{
