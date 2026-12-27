@@ -136,7 +136,7 @@ func TestDoctorEntryLimitIsInconclusive(t *testing.T) {
 }
 
 func TestDoctorChangedInventoryDiscardsVerdict(t *testing.T) {
-	for _, initial := range []string{"healthy", "damaged", "empty"} {
+	for _, initial := range []string{"healthy", "damaged", "damaged past detail limit", "empty"} {
 		t.Run(initial, func(t *testing.T) {
 			dir := t.TempDir()
 			if initial == "healthy" {
@@ -147,6 +147,14 @@ func TestDoctorChangedInventoryDiscardsVerdict(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if initial == "damaged past detail limit" {
+				for i := range maxEvidenceDoctorFindings + 5 {
+					name := fmt.Sprintf("evidence-proxy-%d.jsonl", i)
+					if err := os.WriteFile(filepath.Join(dir, name), []byte("not-json\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			location, err := recorder.ResolveEvidenceLocation(dir, "")
 			if err != nil {
 				t.Fatal(err)
@@ -154,19 +162,25 @@ func TestDoctorChangedInventoryDiscardsVerdict(t *testing.T) {
 			d := evidenceDoctor{dir: dir, location: location, sidecarFiles: make(map[string]struct{}), receiptRefs: make(map[string][]doctorChainRef), escrowRefs: make(map[string][]doctorEntryRef)}
 			d.scanSnapshot(func() {
 				d.scanFiles()
-				if initial == "damaged" && !d.structuralDamage {
+				if strings.HasPrefix(initial, "damaged") && !d.structuralDamage {
 					t.Fatal("stable malformed positive control")
 				}
-				if initial != "damaged" && (d.structuralDamage || d.readIncomplete) {
+				if initial == "damaged past detail limit" && len(d.omitted) == 0 {
+					t.Fatal("positive control did not populate omitted findings")
+				}
+				if !strings.HasPrefix(initial, "damaged") && (d.structuralDamage || d.readIncomplete) {
 					t.Fatalf("producer control: %+v", d)
 				}
 				if err := os.WriteFile(filepath.Join(dir, "evidence-changing-0.jsonl"), []byte("changed\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			})
-			report := evidenceDoctorReport{Dir: dir, FilesRead: d.filesRead, Findings: d.findings, StructuralDamage: d.structuralDamage, ReadIncomplete: d.readIncomplete}
+			report := evidenceDoctorReport{Dir: dir, FilesRead: d.filesRead, Findings: d.findings, Omitted: d.omitted, StructuralDamage: d.structuralDamage, ReadIncomplete: d.readIncomplete}
 			if report.Damaged() || report.Conclusive() {
 				t.Fatalf("changing evidence supported a verdict: %+v", report)
+			}
+			if len(report.Omitted) != 0 {
+				t.Fatalf("changing evidence kept omitted counts: %+v", report.Omitted)
 			}
 			var out bytes.Buffer
 			cmd := Cmd()
@@ -174,6 +188,9 @@ func TestDoctorChangedInventoryDiscardsVerdict(t *testing.T) {
 			printEvidenceDoctorReport(cmd, report)
 			if !strings.Contains(out.String(), "doctor: inconclusive") {
 				t.Fatalf("verdict output: %s", out.String())
+			}
+			if !strings.Contains(out.String(), "summary: 1 finding(s) across 1 kind(s)") || strings.Contains(out.String(), "output_truncated:") {
+				t.Fatalf("changing evidence leaked omitted findings into summary:\n%s", out.String())
 			}
 		})
 	}

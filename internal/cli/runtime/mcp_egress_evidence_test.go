@@ -28,9 +28,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -962,5 +964,52 @@ func TestMCPEgressWriterFaultReachesOperator(t *testing.T) {
 	}
 	if strings.Contains(got, "reload") || strings.Contains(got, "private") {
 		t.Fatalf("operator output %q offers a reload or leaks storage detail", got)
+	}
+}
+
+// The doctor probes the entire tree, including closing reports and the
+// writer locks left by egress runs that never wrote a shard.
+func TestDoctorTreeBudgetWithMCPEgress(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.Dir = dir
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := metrics.New()
+	const runs = recorder.DefaultEpochMaxShards + 1
+	for range runs {
+		rec, _, err := openRuntimeRecorder(cfg, recorder.Config{Enabled: true, Dir: dir}, sc, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: key, Principal: "local", Actor: "pipelock", Session: session})
+		if err := emitter.EmitSessionOpen(); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := newMCPEgressEvidenceManagerWithRecDir(cfg, key, sc, stats, egressevidence.TransportMCPStdio, "", false, rec.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.ActivateCurrent()
+		if err := errors.Join(mgr.Close(false), emitter.EmitSessionClose("done"), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reports, err := os.ReadDir(filepath.Join(dir, egresswriter.ReportDirName))
+	if err != nil || len(reports) != runs {
+		t.Fatalf("closing reports = %d, want %d: %v", len(reports), runs, err)
+	}
+	if err := receiptinput.RefuseDoctorTree(dir, "evidence doctor", "the evidence doctor", runs); err != nil {
+		t.Fatal(err)
 	}
 }

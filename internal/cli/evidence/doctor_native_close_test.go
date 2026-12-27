@@ -966,7 +966,12 @@ func stripNativeClose(t *testing.T, dir string) {
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("native stream: %v %v", matches, err)
 	}
-	raw, err := os.ReadFile(matches[0])
+	stripNativeStreamClose(t, matches[0])
+}
+
+func stripNativeStreamClose(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -974,7 +979,7 @@ func stripNativeClose(t *testing.T, dir string) {
 	if len(lines) < 2 {
 		t.Fatalf("native lines = %d", len(lines))
 	}
-	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+	if err := os.WriteFile(path, bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1164,4 +1169,83 @@ func TestEvidenceDoctorRefusesMismatchedRunID(t *testing.T) {
 		return
 	}
 	t.Fatal("no session control receipt")
+}
+
+func TestEvidenceDoctorBusyCorpus(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	key := doctorKey(t)
+	// A closed run adds three directories under ael and also contributes
+	// locks, links and native files to the format probe's entry count.
+	const runs = 86
+	for range runs {
+		doctorRunWithKey(t, dir, key)
+	}
+	check := func() (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"doctor", dir})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := check(); err != nil || !strings.Contains(out, fmt.Sprintf("%d JSONL file(s) read", runs)) {
+		t.Fatalf("busy corpus: %v %s", err, out)
+	}
+	removeRunLocks(t, dir)
+	streams, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(streams) != runs {
+		t.Fatalf("native streams: %d, %v", len(streams), err)
+	}
+	stripNativeStreamClose(t, streams[runs-1])
+	writeDoctorEntries(t, dir, "evidence-proxy-0.jsonl", doctorEntryPlan{
+		{session: "proxy", seq: 0, prev: recorder.GenesisHash},
+		{session: "proxy", seq: 2},
+	})
+	if out, err := check(); err == nil || !strings.Contains(out, "evidence doctor: damaged") ||
+		!strings.Contains(out, "\n- native_close_missing: session ") ||
+		!strings.Contains(out, "\n- chain_gap: recorder session=proxy missing seq 1 before seq 2") {
+		t.Fatalf("busy damaged corpus: %v %s", err, out)
+	}
+}
+
+// Native checks run last, so a folder with many receipt-chain findings must
+// not use up the detail limit before a missing native close is reported.
+func TestEvidenceDoctorReportsBothMissingKindsPastDetailLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	doctorRunWithKey(t, dir, doctorKey(t))
+	removeRunLocks(t, dir)
+	stripNativeClose(t, dir)
+	const gaps = maxEvidenceDoctorFindings + 5
+	for i := range gaps {
+		session := fmt.Sprintf("gap%d", i)
+		writeDoctorEntries(t, dir, "evidence-"+session+"-0.jsonl", doctorEntryPlan{
+			{session: session, seq: 0, prev: recorder.GenesisHash},
+			{session: session, seq: 2},
+		})
+	}
+	var out bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"doctor", dir})
+	if err := cmd.Execute(); err == nil {
+		t.Fatalf("damaged folder exited zero: %s", out.String())
+	}
+	for _, want := range []string{
+		fmt.Sprintf("  chain_gap: %d\n", gaps),
+		"  native_close_missing: 1\n",
+		"- native_close_missing: session ",
+		"output_truncated: ",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if details := strings.Count(out.String(), "\n- chain_gap: "); details < 1 || details > maxEvidenceDoctorFindings {
+		t.Errorf("chain_gap details = %d, want 1 to %d", details, maxEvidenceDoctorFindings)
+	}
 }

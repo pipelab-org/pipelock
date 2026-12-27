@@ -22,6 +22,11 @@ func terminalSafe(s string) string { return display.Sanitize(s).Safe }
 func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) {
 	out := cmd.OutOrStdout()
 
+	total := len(report.Findings)
+	for _, count := range report.Omitted {
+		total += count
+	}
+
 	verdict := "healthy"
 	switch {
 	case !report.Conclusive():
@@ -40,7 +45,7 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 	} else if len(report.Findings) == 0 {
 		_, _ = fmt.Fprintln(out, "structure: no damage found")
 	} else {
-		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", len(report.Findings))
+		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", total)
 	}
 	printDoctorContinuity(out, report.Continuity)
 	if len(report.Findings) == 0 {
@@ -58,17 +63,17 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 		counts[finding.Kind]++
 	}
 	sort.Strings(kinds)
-	_, _ = fmt.Fprintf(out, "summary: %d finding(s) across %d kind(s)\n", len(report.Findings), len(kinds))
+	_, _ = fmt.Fprintf(out, "summary: %d finding(s) across %d kind(s)\n", total, len(kinds))
 	for _, kind := range kinds {
-		_, _ = fmt.Fprintf(out, "  %s: %d\n", kind, counts[kind])
+		_, _ = fmt.Fprintf(out, "  %s: %d\n", kind, counts[kind]+report.Omitted[kind])
 	}
 
 	_, _ = fmt.Fprintln(out, "details:")
 	for _, finding := range report.Findings {
 		_, _ = fmt.Fprintf(out, "- %s: %s\n", finding.Kind, terminalSafe(finding.Message))
 	}
-	if report.Truncated {
-		_, _ = fmt.Fprintf(out, "- output_truncated: showing first %d findings; more damage exists\n", maxEvidenceDoctorFindings)
+	if total > len(report.Findings) {
+		_, _ = fmt.Fprintf(out, "- output_truncated: showing %d of %d findings, with at least one of each kind\n", len(report.Findings), total)
 	}
 }
 
