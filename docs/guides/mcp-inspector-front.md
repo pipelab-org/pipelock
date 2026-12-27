@@ -60,7 +60,7 @@ mcp_input_scanning:
   action: block
 
 mcp_tool_scanning:
-  enabled: true       # poisoned descriptions, rug-pull drift
+  enabled: true       # rug-pull drift, lookalike names
   action: warn        # warn during development; promote to block in CI
 
 mcp_session_binding:

@@ -221,11 +221,11 @@ cmd/pipelock/          CLI entry point
 internal/
   cli/                 Cobra commands (run, check, reload, report, tls, mcp, audit, generate, ...)
   config/              YAML config loading, validation, defaults, hot-reload (fsnotify)
-  scanner/             Ordered URL scanning pipeline + response injection detection
+  scanner/             Ordered URL scanning pipeline + response wording rules
   audit/               Structured JSON audit logging (zerolog) + event emission dispatch
   proxy/               HTTP proxy: fetch, forward (CONNECT), WebSocket, TLS interception
   certgen/             ECDSA P-256 CA + leaf certificate generation, cache
-  mcp/                 MCP proxy + bidirectional scanning + tool poisoning + chains
+  mcp/                 MCP proxy + bidirectional scanning + tool drift + chains
   report/              HTML/JSON audit report generation from JSONL event logs
   killswitch/          Emergency deny-all (7 sources) + port-isolated API
   emit/                Event emission (webhook + syslog + OTLP sinks)
