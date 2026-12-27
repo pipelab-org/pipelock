@@ -126,6 +126,7 @@ Examples:
 type wrapperConfig struct {
 	path           string
 	metricsEnabled bool
+	apiListen      bool
 	v3Requested    bool
 }
 
@@ -173,6 +174,7 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 	return wrapperConfig{
 		path:           resolved,
 		metricsEnabled: cfg.MetricsListen != "",
+		apiListen:      cfg.KillSwitch.APIListen != "",
 		v3Requested:    cfg.FlightRecorder.ReceiptFormat == config.ReceiptFormatV3,
 	}, nil
 }
@@ -302,6 +304,9 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			}
 			if policy.metricsEnabled {
 				_, _ = fmt.Fprintln(w, "Warning: metrics_listen opens an unauthenticated listener. Each running proxy needs its own port. Use separate configs or omit metrics_listen in a shared wrapper config.")
+			}
+			if policy.apiListen {
+				_, _ = fmt.Fprintln(w, "Warning: kill_switch.api_listen is one address. A wrapper can fail to start while another Pipelock process holds it. Give each proxy its own port or omit api_listen in a shared wrapper config.")
 			}
 			if policy.v3Requested {
 				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts in a directory at a time. Give each concurrent proxy a separate config with its own flight_recorder.dir.")

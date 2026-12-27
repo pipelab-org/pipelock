@@ -66,6 +66,8 @@ New wrappers use an absolute path so the client can start them from another dire
 
 If the config sets `metrics_listen`, each proxy starts its own unauthenticated metrics listener. A second process using the same address and port cannot start. Use a separate config with a distinct, access-controlled metrics port for each proxy, or leave `metrics_listen` unset in a shared wrapper config.
 
+`kill_switch.api_listen` is also a single address. A wrapper that serves the operator API can fail to start while another proxy, including `pipelock run` with the same file, holds it. Give each proxy its own port, or leave `api_listen` unset in a shared wrapper config.
+
 1. Find the server and client file in the output. Compare **Before** and **After**. Discovery leaves your files alone.
 2. Change only that entry. Keep unrelated settings and supply redacted values from your local file. For an HTTP server, the command replaces the URL and HTTP transport settings. If the client manages sign-in or supplies headers, check how the upstream will authenticate before changing it. The suggestion doesn't transfer that authorization.
 3. Restart your client and try a harmless tool. A working tool alone doesn't prove that Pipelock saw the call. Calls without a request ID won't appear in `pipelock explain event`.

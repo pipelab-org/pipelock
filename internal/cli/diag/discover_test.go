@@ -976,12 +976,13 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 	}
 	policy := writeWrapperPolicy(t)
 	for _, tc := range []struct {
-		yaml        string
-		metrics, v3 int
+		yaml             string
+		metrics, api, v3 int
 	}{
-		{"mode: balanced\n", 0, 0},
-		{"metrics_listen: 127.0.0.1:9091\n", 1, 0},
-		{"flight_recorder:\n  enabled: true\n  receipt_format: v3\n  dir: recorder\n  signing_key_path: signing.key\n", 0, 1},
+		{"mode: balanced\n", 0, 0, 0},
+		{"metrics_listen: 127.0.0.1:9091\n", 1, 0, 0},
+		{"kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n", 0, 1, 0},
+		{"flight_recorder:\n  enabled: true\n  receipt_format: v3\n  dir: recorder\n  signing_key_path: signing.key\n", 0, 0, 1},
 	} {
 		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
 			t.Fatal(err)
@@ -994,7 +995,8 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		err := cmd.Execute()
 		got := out.String()
 		if cliutil.ExitCodeOf(err) != 1 || strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
-			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "flight_recorder.dir") != tc.v3 {
+			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "flight_recorder.dir") != tc.v3 ||
+			strings.Count(got, "kill_switch.api_listen") != tc.api {
 			t.Fatalf("config %q: %v\n%s", tc.yaml, err, got)
 		}
 	}
