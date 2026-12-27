@@ -364,9 +364,23 @@ func logMissingToolReply(logW io.Writer) {
 }
 
 func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
-	if o.Method == methodToolsCall {
-		logMissingToolReply(logW)
+	wait := o.startMissingToolReply(logW)
+	wait()
+}
+
+// startMissingToolReply lets a caller send the client's error before waiting
+// for the warning. Either output can stall.
+func (o TrackedRequestOutcome) startMissingToolReply(logW io.Writer) func() {
+	if o.Method != methodToolsCall {
+		return func() {}
 	}
+	return startLogWrite(logW, missingToolReplyWarning)
+}
+
+// warnMissingToolReply uses the method just sent. A reused ID can still carry
+// the first request's method in the tracker.
+func (f MCPFrame) warnMissingToolReply(logW io.Writer) {
+	TrackedRequestOutcome{Method: f.Method}.warnMissingToolReply(logW)
 }
 
 func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {

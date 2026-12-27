@@ -163,9 +163,18 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 	var logs syncBuffer
 	if p.cell.bridge() && !p.cell.notification {
 		// A client that stopped reading may never let this write finish.
+		// The guidance must not wait for it.
 		out.beforeError = func() {
-			if !strings.Contains(logs.String(), "Check the destination") {
-				t.Error("missing tool guidance before writing the local upstream error")
+			timeout := time.After(testwait.Deadline(5 * time.Second))
+			poll := time.NewTicker(time.Millisecond)
+			defer poll.Stop()
+			for !strings.Contains(logs.String(), "Check the destination") {
+				select {
+				case <-poll.C:
+				case <-timeout:
+					t.Error("tool guidance waited for the local upstream error")
+					return
+				}
 			}
 		}
 	}

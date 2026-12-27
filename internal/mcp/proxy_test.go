@@ -4662,9 +4662,9 @@ func TestPendingToolReplyGuidance(t *testing.T) {
 	})
 	t.Run("bridge scan ended", func(t *testing.T) {
 		id := json.RawMessage(`1`)
-		tracker := NewStrictRequestTrackerFor(id, methodToolsCall)
+		tracker := NewStrictRequestTrackerFor(id, methodToolsList)
 		var logs bytes.Buffer
-		emitTrackedIncompleteOutcome(&logs, tracker, id, MCPProxyOpts{})
+		emitTrackedIncompleteOutcome(&logs, tracker, MCPFrame{ID: id, Method: methodToolsCall}, MCPProxyOpts{})
 		emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, "upstream_closed")
 		if strings.Count(logs.String(), "Check the destination") != 1 {
 			t.Fatalf("want one warning across both cleanup paths, got %q", &logs)
