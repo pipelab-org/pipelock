@@ -108,8 +108,9 @@ type explainEventReport struct {
 	SavedReceipt *savedEventReceipt `json:"saved_receipt,omitempty"`
 
 	// actionID and requestID link the reported event to its signed record.
-	actionID  string
-	requestID string
+	actionID     string
+	requestID    string
+	mcpTransport string
 
 	// Only the proxy's route fields identify which side it blocked. Older
 	// MCP events without a direction must not look like request refusals.
@@ -741,6 +742,9 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	}
 	if eventName == string(audit.EventBlocked) {
 		report.mcpDirection = explainEventMCPDirection(raw, scannerName, matchedField)
+		if raw["protocol"] == "mcp" {
+			report.mcpTransport = eventFieldString(raw, "transport")
+		}
 	}
 	// Refresh only the old built-in hint. Preserve operator-specific advice
 	// and never rewrite the original audit log.
@@ -1298,6 +1302,9 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 			_, _ = fmt.Fprintf(w, "note: %d other recorder session(s) could not be read; this event's own record was found and checked\n", saved.UnreadSessions)
 		}
 		_, _ = fmt.Fprintf(w, "Signed record saved to %s (%s). Its signature was checked.\n", terminalDisplay(saved.Path), terminalDisplay(saved.Verdict))
+		if report.mcpTransport != "" && report.requestID != "" {
+			_, _ = fmt.Fprintf(w, "The audit log links request %s to signed action %s. Look for this action ID when you verify the file.\n", terminalDisplay(report.requestID), terminalDisplay(saved.ActionID))
+		}
 		_, _ = fmt.Fprintln(w, "Anyone with Pipelock can check that file, offline, with:")
 		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", terminalDisplay(cliutil.QuoteCommandArg(saved.Path, runtime.GOOS)), saved.SignerKey)
 		_, _ = fmt.Fprintln(w, "The long value identifies this Pipelock. Give it to them separately from the file.")

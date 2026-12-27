@@ -31,6 +31,11 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("XDG_DATA_HOME", dir); err != nil {
 		panic(err)
 	}
+	// The stubbed user service manager is available even on headless hosts.
+	// Tests of an absent session explicitly clear this variable.
+	if err := os.Setenv("XDG_RUNTIME_DIR", dir); err != nil {
+		panic(err)
+	}
 	// Each init command needs its own auditor directory. Sharing one directory
 	// makes independent test configs look like attempts to replace a durable
 	// auditor target, which is precisely what production must reject.

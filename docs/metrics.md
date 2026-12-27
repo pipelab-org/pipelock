@@ -65,7 +65,10 @@ fallback prevents unsupported input from creating unbounded labels. The per-subj
 discriminator exists only in the audit event because putting it in Prometheus
 would create a new time series for every client. Standalone `pipelock mcp
 proxy` exposes the same registry when `metrics_listen` is configured, even when
-session profiling is disabled.
+session profiling is disabled. If the config includes `containment.metrics_exposure`,
+the standalone proxy refuses to open the listener because it cannot enforce the
+managed source restrictions and expiry. Pass `--metrics-listen=` to start
+without the listener and keep the managed config unchanged.
 
 ## CONNECT Tunnel Metrics
 

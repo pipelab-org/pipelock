@@ -534,3 +534,26 @@ func TestConfigOwnershipSecure_PipelockProxyAcceptedWhenPresent(t *testing.T) {
 		t.Fatalf("pipelock-proxy-owned config should be trusted")
 	}
 }
+
+func TestResolveMCPConfigForInstall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wrapper policy.yaml")
+	t.Setenv("PIPELOCK_CONFIG", path)
+	const managed = "metrics_listen: 127.0.0.1:9091\ncontainment:\n  metrics_exposure:\n    owner: private-owner\n"
+	if err := os.WriteFile(path, []byte(managed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveConfigForInstall(path); err != nil {
+		t.Fatalf("non-MCP installer: %v", err)
+	}
+	for _, selected := range []string{"", path} {
+		if _, err := ResolveMCPConfigForInstall(selected); err == nil || !strings.Contains(err.Error(), "containment.metrics_exposure") || strings.Contains(err.Error(), "private-owner") {
+			t.Fatalf("expected safe wrapper refusal, got %v", err)
+		}
+	}
+	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveMCPConfigForInstall(""); err != nil || got.Path != path || got.Explicit {
+		t.Fatalf("repaired config = %+v, %v", got, err)
+	}
+}

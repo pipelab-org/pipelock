@@ -7,7 +7,7 @@
 
 In a temporary home whose path has spaces: `init`, `discover --generate`, then
 launch the exact command and arguments it printed for a stdio and an HTTP MCP
-server, call one tool through each, and verify the signed decisions with the
+server, exercise allowed and blocked calls, and verify the signed decisions with the
 public key init made. Both servers are local stand-ins and nothing leaves
 the machine.
 
@@ -121,11 +121,16 @@ def call_tool(entry, tool, cwd, env):
             proxy.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
             proxy.stdin.flush()
 
-        def request(number, method, **params):
+        def request(number, method, expect_block=False, **params):
             send(id=number, method=method, params=params)
             for line in proxy.stdout:
                 reply = json.loads(line)
                 if reply.get("id") == number:
+                    if expect_block:
+                        error = reply.get("error", {})
+                        check(error.get("code") == -32001 and error.get("data", {}).get("block_reason") == "dlp_match",
+                              "expected a Pipelock input refusal")
+                        return
                     check("result" in reply, f"{method} was refused", line)
                     return reply["result"]
             raise SmokeError(f"the wrapper closed or timed out before answering {method}")
@@ -136,8 +141,13 @@ def call_tool(entry, tool, cwd, env):
             send(method="notifications/initialized")
             names = [t["name"] for t in request(2, "tools/list")["tools"]]
             check(names == [tool], f"tools/list returned {names}, not {tool}")
-            content = request(3, "tools/call", name=tool, arguments={"value": "hello"})["content"]
-            check(content == [{"type": "text", "text": f"{tool} got hello"}], "unexpected tool result", str(content))
+            for number in (3, 5):
+                content = request(number, "tools/call", name=tool, arguments={"value": "hello"})["content"]
+                check(content == [{"type": "text", "text": f"{tool} got hello"}], "unexpected tool result")
+                if number == 3:
+                    # A synthetic example, never a credential from the runner.
+                    request(4, "tools/call", expect_block=True, name=tool,
+                            arguments={"value": "AKIA" + "IOSFODNN7EXAMPLE"})
             proxy.stdin.close()
             code = proxy.wait()
             check(code == 0, f"the wrapper exited {code} after its input closed")
@@ -200,6 +210,7 @@ def smoke(pipelock, home, url):
     result = run("discover", "--generate")
     check(result.returncode == 1, f"discover --generate exited {result.returncode}, not 1", result.stdout + result.stderr)
     check((claude.read_bytes(), codex.read_bytes()) == before, "a client file changed during the preview")
+    check("pipelock codex install --dry-run" in result.stdout, "missing the Codex preview command")
     found = suggestions(result.stdout)
     entries = found["claude-code"]
     check(set(entries) == set(TOOLS), f"expected wrappers for {list(TOOLS)}", result.stdout)
@@ -209,7 +220,7 @@ def smoke(pipelock, home, url):
         check(entry["args"][:3] == ["mcp", "proxy", "--config"] and same_file(entry["args"][3], config),
               f"{name}: the wrapper does not use {config}", str(entry["args"]))
 
-    # One at a time: a second live proxy must not share this config's recorder.
+    # Close each session cleanly before asking for a sealed chain.
     for name, tool in TOOLS.items():
         call_tool(entries[name], tool, cwd, env)
 
@@ -217,6 +228,24 @@ def smoke(pipelock, home, url):
     result = run("verify-receipt", "--chain", recorder, "--whole-recorder", "--require-seal",
                  "--key", config.parent / "keys" / "flight-recorder-signing.key.pub")
     check(result.returncode == 0, f"verify-receipt exited {result.returncode}", result.stdout + result.stderr)
+    events = run("explain", "event", "--config", config, "--blocked", "--json")
+    check(events.returncode == 0, "cannot list refusals", events.stderr)
+    refusals = json.loads(events.stdout)["events"]
+    check(len(refusals) == len(TOOLS), "expected one refusal per wrapper")
+    targets = set()
+    for index, event in enumerate(refusals):
+        proof = home / f"refusal {index}.json"
+        saved = run("explain", "event", event["id"], "--config", config, "--save-receipt", proof)
+        check(saved.returncode == 0, "cannot save the refusal", saved.stderr)
+        verified = run("verify-receipt", proof, "--key", config.parent / "keys" / "flight-recorder-signing.key.pub")
+        check(verified.returncode == 0, "cannot verify the refusal", verified.stderr)
+        decision = json.loads(proof.read_bytes())["action_record"]
+        check(decision["verdict"] == "block", "saved the wrong decision")
+        check(decision["action_id"] in saved.stdout and event["id"] in saved.stdout,
+              "receipt output did not link the event to the signed action")
+        targets.add((decision["target"], decision["transport"]))
+    check(targets == {(TOOLS["local demo"], "mcp_stdio"), (TOOLS["web demo"], "mcp_http_upstream")},
+          "missing a signed refusal for a tool or transport")
     counts = signed_decisions(recorder)
     for tool in TOOLS.values():
         for kind in ("action_receipt", "evidence_receipt"):

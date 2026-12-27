@@ -39,7 +39,17 @@ func lockEvidenceFileForWrite(_ *os.File) error {
 }
 
 func lockEvidenceAppend(f *os.File) error {
-	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+	return lockByte(f, &windows.Overlapped{})
+}
+
+// Windows byte locks also deny reads and writes through other handles.
+// Reserve a byte beyond the journal data, released when the handle closes.
+func lockDeferredFile(f *os.File) error {
+	return lockByte(f, &windows.Overlapped{OffsetHigh: 0x7fffffff})
+}
+
+func lockByte(f *os.File, offset *windows.Overlapped) error {
+	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, offset)
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return errAppendLockBusy
 	}

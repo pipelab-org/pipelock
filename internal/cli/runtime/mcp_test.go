@@ -2296,3 +2296,65 @@ func TestMCPProxyCmdRejectsBestEffortFlagsInRemoteModes(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPDeferredJournalOwnership(t *testing.T) {
+	cfg := config.Defaults()
+	// Leave room for both competing starts to reach the bounded lock wait.
+	cfg.Defer.TimeoutSeconds = 60
+	cfg.FlightRecorder.Dir = t.TempDir()
+	path := deferJournalPath(cfg)
+	start := func() (func(), error) {
+		return startLegacyDeferJournal(cfg, buildDeferManager(cfg, nil), mcp.MCPProxyOpts{}, io.Discard)
+	}
+	for range 2 {
+		closeJournal, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeJournal)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ordinary wrappers created a journal: %v", err)
+	}
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	cfg.MCPToolPolicy.Rules = nil
+	cfg.FlightRecorder.Enabled = true
+	manager := buildDeferManager(cfg, nil)
+	stop, err := startLegacyDeferJournal(cfg, manager, mcp.MCPProxyOpts{}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
+	defer stop()
+	if err := manager.Hold(deferred.HeldAction{
+		DeferID: "held", ActionID: "live", Target: "echo", Surface: deferred.SurfaceMCPStdio,
+		Method: "tools/call", SizeBytes: 1, Resolve: func(deferred.Resolution) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || len(before) == 0 {
+		t.Fatalf("journal: %v", err)
+	}
+	for _, enabled := range []bool{true, false} {
+		cfg.MCPToolPolicy.Enabled = enabled
+		cfg.Defer.Enabled = enabled
+		if _, err := start(); err == nil || !strings.Contains(err.Error(), "another proxy") {
+			t.Fatalf("competing startup with defer enabled=%v: %v", enabled, err)
+		}
+	}
+	if after, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("competing proxy modified live journal: %v", err)
+	}
+	stop()
+	if err := manager.RecordRestartRecovery(deferred.HeldAction{DeferID: "held"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("callback after journal release: %v", err)
+	}
+	// Once the owner exits we must try to recover, even with recording off.
+	for range 2 {
+		if _, err := start(); !errors.Is(err, mcp.ErrReceiptRequired) {
+			t.Fatalf("startup without a recovery signer: %v", err)
+		}
+	}
+}

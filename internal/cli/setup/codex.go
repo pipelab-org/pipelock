@@ -569,7 +569,7 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 	if err != nil {
 		return err
 	}
-	resolvedConfig, err := cliutil.ResolveConfigForInstall(configFile)
+	resolvedConfig, err := cliutil.ResolveMCPConfigForInstall(configFile)
 	if err != nil {
 		return err
 	}

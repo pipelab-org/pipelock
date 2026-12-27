@@ -102,28 +102,55 @@ func CheckInstallConfigPath(path string) (string, error) {
 // pipelock.yaml files; install-time config must be stable and operator-owned,
 // not dependent on the directory the agent later runs from.
 func ResolveConfigForInstall(path string) (InstallConfigResolution, error) {
-	if path != "" {
-		clean, err := CheckInstallConfigPath(path)
-		if err != nil {
-			return InstallConfigResolution{}, err
-		}
-		if _, err := config.Load(clean); err != nil {
-			return InstallConfigResolution{}, fmt.Errorf("loading config %q: %w", clean, err)
-		}
-		return InstallConfigResolution{Path: clean, Source: "explicit --config", Explicit: true}, nil
-	}
+	return resolveInstallConfig(path, false)
+}
 
-	discovered, err := DiscoverConfigPathStrict()
+// ResolveMCPConfigForInstall also checks that the installed stdio wrapper
+// can use the selected config. Hook installers do not run an MCP proxy.
+func ResolveMCPConfigForInstall(path string) (InstallConfigResolution, error) {
+	return resolveInstallConfig(path, true)
+}
+
+func resolveInstallConfig(path string, wrapper bool) (InstallConfigResolution, error) {
+	var resolved InstallConfigResolution
+	var err error
+	if path != "" {
+		resolved.Path, err = CheckInstallConfigPath(path)
+		resolved.Source, resolved.Explicit = "explicit --config", true
+	} else {
+		resolved.Path, err = DiscoverConfigPathStrict()
+		resolved.Source = "auto-discovered"
+	}
 	if err != nil {
 		return InstallConfigResolution{}, err
 	}
-	if discovered == "" {
+	if resolved.Path == "" {
 		return InstallConfigResolution{Source: "built-in defaults"}, nil
 	}
-	if _, err := config.Load(discovered); err != nil {
-		return InstallConfigResolution{}, fmt.Errorf("loading discovered config %q: %w", discovered, err)
+	cfg, err := config.Load(resolved.Path)
+	if err != nil {
+		if !resolved.Explicit {
+			return InstallConfigResolution{}, fmt.Errorf("loading discovered config %q: %w", resolved.Path, err)
+		}
+		return InstallConfigResolution{}, fmt.Errorf("loading config %q: %w", resolved.Path, err)
 	}
-	return InstallConfigResolution{Path: discovered, Source: "auto-discovered"}, nil
+	if wrapper {
+		if err := CheckMCPWrapperConfig(cfg, resolved.Path); err != nil {
+			return InstallConfigResolution{}, err
+		}
+	}
+	return resolved, nil
+}
+
+// CheckMCPWrapperConfig checks settings a generated stdio wrapper cannot honor.
+func CheckMCPWrapperConfig(cfg *config.Config, path string) error {
+	if cfg.MCPDoor.Enabled {
+		return fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", path)
+	}
+	if cfg.UsesManagedMetrics() {
+		return fmt.Errorf("config %q uses containment.metrics_exposure, which standalone MCP wrappers cannot enforce. Keep the managed config unchanged. Pass --config PATH with a separate wrapper config that keeps your request policy and omits metrics_listen", path)
+	}
+	return nil
 }
 
 // WriteInstallConfigProvenance reports the config an installer embedded. Keep

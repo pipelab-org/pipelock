@@ -26,6 +26,10 @@ var errAppendLockBusy = errors.New("evidence append lock busy")
 var ErrAppendLockTimeout = errors.New("evidence append lock timed out")
 
 func waitAppendLock(f *os.File, wait time.Duration) error {
+	return waitForFileLock(f, wait, lockEvidenceAppend)
+}
+
+func waitForFileLock(f *os.File, wait time.Duration, lock func(*os.File) error) error {
 	if wait <= 0 {
 		wait = defaultAppendLockWait
 	}
@@ -34,7 +38,7 @@ func waitAppendLock(f *os.File, wait time.Duration) error {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		err := lockEvidenceAppend(f)
+		err := lock(f)
 		if !errors.Is(err, errAppendLockBusy) {
 			return err
 		}
@@ -94,4 +98,45 @@ func (r *Recorder) InspectSession(_ string, inspect func() error) error {
 	}
 	defer unlock()
 	return inspect()
+}
+
+// LockDeferredJournal excludes competing restart recovery and new holds.
+// The journal itself is stable across recorder session and epoch changes.
+// A recovery-only caller gets nil if there is no journal to read. It must
+// then skip replay, since another proxy could create the file immediately.
+func LockDeferredJournal(path string, create bool) (*os.File, error) {
+	flag := os.O_RDWR | evidenceReadNoFollowFlag | evidenceReadNonblockFlag
+	if create {
+		flag |= os.O_CREATE
+	}
+	f, err := os.OpenFile(filepath.Clean(path), flag, filePermissions)
+	if err != nil {
+		if !create && errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open deferred journal: %w", err)
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("expected a regular deferred journal")
+	}
+	if err == nil {
+		// Concurrent starts may briefly inspect the same settled journal.
+		err = waitForFileLock(f, defaultAppendLockWait, lockDeferredFile)
+	}
+	if err == nil {
+		var current os.FileInfo
+		current, err = os.Lstat(filepath.Clean(path))
+		if err == nil && (!current.Mode().IsRegular() || !os.SameFile(info, current)) {
+			err = errors.New("deferred journal changed while locking")
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		if errors.Is(err, ErrAppendLockTimeout) {
+			return nil, errors.New("another proxy owns the deferred call journal. Stop it first or use a separate flight_recorder.dir for each proxy")
+		}
+		return nil, fmt.Errorf("lock deferred journal: %w", err)
+	}
+	return f, nil
 }

@@ -164,15 +164,36 @@ func findEventReceipts(dir string, report explainEventReport) (found []receipt.R
 	return found, len(damaged), nil
 }
 
+// MCP can issue an audit request ID after signing a refusal. In that case
+// the action ID and transport link the two records. Never ignore a signed
+// request ID or infer MCP from a caller-supplied method name.
+func (report explainEventReport) matchesDecision(ar *receipt.ActionRecord) bool {
+	if report.actionID != "" && ar.ActionID != report.actionID {
+		return false
+	}
+	if report.requestID == "" {
+		return report.actionID != ""
+	}
+	if ar.RequestID != "" {
+		return ar.RequestID == report.requestID
+	}
+	if report.actionID == "" || ar.Transport != report.mcpTransport {
+		return false
+	}
+	switch ar.Transport {
+	case "mcp_stdio", "mcp_http", "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
+		return true
+	default:
+		return false
+	}
+}
+
 // appendEventReceipts adds the decision receipts that match the event and have
 // not been seen before.
 func appendEventReceipts(found []receipt.Receipt, seen map[string]bool, receipts []receipt.Receipt, report explainEventReport) []receipt.Receipt {
 	for _, rec := range receipts {
 		ar := rec.ActionRecord
-		match := (report.requestID != "" || report.actionID != "") &&
-			(report.requestID == "" || ar.RequestID == report.requestID) &&
-			(report.actionID == "" || ar.ActionID == report.actionID)
-		if !match || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
+		if !report.matchesDecision(&ar) || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
 			continue
 		}
 		seen[ar.ActionID] = true

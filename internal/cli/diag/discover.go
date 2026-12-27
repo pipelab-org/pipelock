@@ -175,24 +175,22 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 		// Parser errors can quote private values from the config.
 		return wrapperConfig{}, fmt.Errorf("invalid or unreadable Pipelock config %q. Check the file and its permissions or pass --config PATH to choose another", resolved)
 	}
-	if cfg.MCPDoor.Enabled {
-		return wrapperConfig{}, fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", resolved)
-	}
-	if cfg.MetricsListen != "" && cfg.Containment.MetricsExposure != nil {
-		return wrapperConfig{}, fmt.Errorf("config %q uses containment.metrics_exposure, which standalone MCP wrappers cannot enforce. Keep the managed config unchanged. Pass --config PATH with a separate wrapper config that keeps your request policy and omits metrics_listen", resolved)
+	if err := cliutil.CheckMCPWrapperConfig(cfg, resolved); err != nil {
+		return wrapperConfig{}, err
 	}
 	return wrapperConfig{
 		path:           resolved,
 		metricsEnabled: cfg.MetricsListen != "",
 		apiListen:      cfg.KillSwitch.APIListen != "" && (cfg.Defer.Enabled || cfg.SessionProfiling.Enabled),
 		relativePaths:  clientRelativePaths(cfg),
-		recorderAdvice: wrapperRecorderAdvice(cfg.FlightRecorder),
+		recorderAdvice: wrapperRecorderAdvice(cfg),
 	}, nil
 }
 
 // Discovery does not open the evidence directory. Describe the startup
 // constraints without assuming that the directory is fresh or idle.
-func wrapperRecorderAdvice(rec config.FlightRecorder) string {
+func wrapperRecorderAdvice(cfg *config.Config) string {
+	rec := cfg.FlightRecorder
 	switch {
 	case rec.Dir == "":
 		return ""
@@ -204,11 +202,14 @@ func wrapperRecorderAdvice(rec config.FlightRecorder) string {
 	case rec.ReceiptFormat == config.ReceiptFormatV3:
 		return "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails."
 	}
-	advice := "Give each running proxy its own flight_recorder.dir in a separate config. A second proxy can close another proxy's pending calls at startup."
-	if rec.ReceiptFormat == "" {
-		advice += " If the directory already uses v3, a second writer cannot start."
+	var advice []string
+	if cfg.HasMCPDeferPolicy() {
+		advice = append(advice, "This policy can hold calls. Give each running proxy its own flight_recorder.dir in a separate config.")
 	}
-	return advice
+	if rec.ReceiptFormat == "" {
+		advice = append(advice, "If the directory already uses v3, a second writer cannot start.")
+	}
+	return strings.Join(advice, " ")
 }
 
 // clientRelativePaths names the settings a stdio wrapper would resolve from the
@@ -335,6 +336,11 @@ func printDiscoverHuman(cmd *cobra.Command, report *discover.Report, generate bo
 		}
 	}
 
+	if safeReport.Summary.Unconfirmed > 0 || (generate && safeReport.Summary.Unprotected > 0) {
+		_, _ = fmt.Fprintln(w, "Restart the client and try a harmless tool. Discovery only reads files, so a working wrapper still appears as unconfirmed.")
+		_, _ = fmt.Fprintln(w, "To test a refusal with a local echo tool, use the fake key from the init test URL. Never use a real key.")
+		_, _ = fmt.Fprintln(w, "For a refusal, run 'pipelock explain event --blocked' with the wrapper's --config path. Allowed calls may be absent from the audit log.")
+	}
 	if !generate && safeReport.Summary.Unprotected > 0 {
 		_, _ = fmt.Fprintln(w)
 		_, _ = fmt.Fprintln(w, "Use --generate to print pipelock wrapper suggestions.")
@@ -348,7 +354,7 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 	w := cmd.OutOrStdout()
 	printed := false
 	if report.Summary.Unconfirmed > 0 {
-		_, _ = fmt.Fprintln(w, "Unconfirmed entries already contain a wrapper. Check project files, profiles, plugins, and launch overrides; another wrapper suggestion cannot confirm what the client launches.")
+		_, _ = fmt.Fprintln(w, "Unconfirmed entries already contain a wrapper. Check project files, profiles, plugins and launch overrides. Adding another wrapper cannot confirm what the client launches.")
 	}
 
 	for _, s := range report.Servers {
@@ -359,8 +365,13 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			_, _ = fmt.Fprintln(w)
 			_, _ = fmt.Fprintln(w, "Wrapper suggestions:")
 			_, _ = fmt.Fprintln(w, "====================")
-			_, _ = fmt.Fprintln(w, "No files changed. Review each change, keep unrelated settings, then restart the client and try a tool.")
+			_, _ = fmt.Fprintln(w, "No files changed. Apply only the entry you need and keep unrelated settings.")
 			if policy.path != "" {
+				if slices.ContainsFunc(report.Servers, func(server discover.MCPServer) bool {
+					return server.Client == "codex" && server.Protection == discover.Unprotected && server.NeedsWrapperConfig()
+				}) {
+					_, _ = fmt.Fprintln(w, "For Codex user settings, preview automatic changes with 'pipelock codex install --dry-run --config PATH' using the same Pipelock config.")
+				}
 				_, _ = fmt.Fprintln(w, "New wrappers read the config at launch. Use a file and folders only trusted people can change.")
 			} else {
 				_, _ = fmt.Fprintln(w, "Existing wrappers only. Keep their arguments and check the config they already name.")

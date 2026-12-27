@@ -222,6 +222,7 @@ type Resolution struct {
 type Manager struct {
 	mu                  sync.Mutex
 	journalMu           sync.Mutex
+	journalClosed       bool
 	cfg                 Config
 	warningf            func(format string, args ...any)
 	holds               map[string]*HeldAction
@@ -1028,6 +1029,14 @@ func releasePendingEntry(held HeldAction, source string) journalEntry {
 	return entry
 }
 
+// CloseJournal waits for any in-flight append and prevents late callbacks
+// from modifying the journal after the proxy gives up its directory lock.
+func (m *Manager) CloseJournal() {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalClosed = true
+}
+
 // appendJournal writes one entry and returns only after it is on stable
 // storage. Recovery trusts the journal's ordering against the receipt chain,
 // whose own writes for these resolutions are fsync-confirmed, so an entry
@@ -1038,6 +1047,9 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 	}
 	m.journalMu.Lock()
 	defer m.journalMu.Unlock()
+	if m.journalClosed {
+		return fmt.Errorf("deferred action journal: %w", os.ErrClosed)
+	}
 
 	write := func() error {
 		path := filepath.Clean(m.cfg.JournalPath)
