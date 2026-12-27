@@ -265,7 +265,37 @@ func validJPEGSegment(marker byte, p []byte) bool {
 	case jpegDRI, jpegDNL:
 		return len(p) == 2
 	case jpegSOS:
-		return len(p) > 0 && p[0] >= 1 && p[0] <= 4 && len(p) == 4+2*int(p[0])
+		return validJPEGScanHeader(p)
 	}
-	return isJPEGFrame(marker) && len(p) >= 6 && p[5] >= 1 && p[5] <= 4 && len(p) == 6+3*int(p[5])
+	return isJPEGFrame(marker) && validJPEGFrameHeader(p)
+}
+
+// validJPEGFrameHeader checks a frame header against T.81 section B.2.2. The
+// height may be zero, because a DNL segment can state it later.
+func validJPEGFrameHeader(p []byte) bool {
+	if len(p) < 6 || p[0] < 2 || p[0] > 16 || p[3] == 0 && p[4] == 0 ||
+		p[5] < 1 || p[5] > 4 || len(p) != 6+3*int(p[5]) {
+		return false
+	}
+	for c := p[6:]; len(c) > 0; c = c[3:] {
+		horizontal, vertical := c[1]>>4, c[1]&0x0F
+		if horizontal < 1 || horizontal > 4 || vertical < 1 || vertical > 4 || c[2] > 3 {
+			return false
+		}
+	}
+	return true
+}
+
+// validJPEGScanHeader checks a scan header against T.81 section B.2.3.
+func validJPEGScanHeader(p []byte) bool {
+	if len(p) == 0 || p[0] < 1 || p[0] > 4 || len(p) != 4+2*int(p[0]) {
+		return false
+	}
+	last := len(p) - 3
+	for c := p[1:last]; len(c) > 0; c = c[2:] {
+		if c[1]>>4 > 3 || c[1]&0x0F > 3 {
+			return false
+		}
+	}
+	return p[last] <= 63 && p[last+1] <= 63
 }

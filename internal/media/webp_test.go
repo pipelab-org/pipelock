@@ -195,6 +195,8 @@ func TestStripWebPRefusesMalformed(t *testing.T) {
 		"two bitstreams, extended":      webpFile(x, image, image),
 		"two alpha planes":              webpFile(x, webpRaw("ALPH", alph), webpRaw("ALPH", alph), image),
 		"alpha after image":             webpFile(x, image, webpRaw("ALPH", alph)),
+		"alpha without its flag":        webpFile(webpRaw("VP8X", edit(vp8x, 0, 0)), webpRaw("ALPH", alph), image),
+		"frame alpha without its flag":  webpFile(webpRaw("VP8X", edit(animVP8X, 0, webpFlagAnimation)), ah, webpRaw("ANMF", append(edit(frame[:16], 6, vp8x[4:10]...), slices.Concat(webpRaw("ALPH", alph), image)...))),
 		"alpha without VP8X":            webpFile(webpRaw("ALPH", alph), image),
 		"empty alpha":                   webpFile(x, webpRaw("ALPH", nil), image),
 		"VP8X not first":                webpFile(image, x),

@@ -127,6 +127,8 @@ hidden in:
 
 - unused palette entries, or unused quantization and Huffman tables
 - leftover bytes inside the compressed image data
+- small numbers that drawing or playback uses, such as pixel density, frame
+  delays, loop counts and an animation's background color
 - the pixels
 
 ### Other formats

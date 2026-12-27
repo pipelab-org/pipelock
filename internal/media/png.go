@@ -67,6 +67,7 @@ type pngStripper struct {
 	controls       uint32 // fcTL chunks seen
 	sequence       uint32 // next expected sequence number
 	frameNeedsData bool
+	frameUsesFDAT  bool // the open frame came after the default image
 }
 
 // stripPNG rebuilds a PNG from the chunks needed to draw it: IHDR, PLTE for
@@ -137,7 +138,7 @@ func stripPNG(data []byte) (*StripResult, error) {
 func (s *pngStripper) filter(name string, payload []byte) ([]byte, error) {
 	previous := s.previous
 	s.previous = name
-	if previous == "" && name != "IHDR" {
+	if s.width == 0 && name != "IHDR" { // no header read yet
 		return nil, fmt.Errorf("%w: first chunk is %s", ErrInvalidPNG, name)
 	}
 	switch name {
@@ -281,7 +282,7 @@ func (s *pngStripper) filterAnimation(name string, p []byte) ([]byte, error) {
 	}
 	s.sequence++
 	if name == "fdAT" {
-		if !s.hasData || s.controls == 0 {
+		if !s.frameUsesFDAT {
 			return nil, fmt.Errorf("%w: fdAT outside a frame", ErrInvalidPNG)
 		}
 		s.frameNeedsData = false
@@ -291,7 +292,7 @@ func (s *pngStripper) filterAnimation(name string, p []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: bad frame control", ErrInvalidPNG)
 	}
 	s.controls++
-	s.frameNeedsData = true
+	s.frameNeedsData, s.frameUsesFDAT = true, s.hasData
 	return p, nil
 }
 

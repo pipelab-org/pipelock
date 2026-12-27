@@ -125,6 +125,9 @@ func stripExtendedWebP(out, header, rest []byte, result *StripResult) ([]byte, e
 		if err != nil {
 			return nil, err
 		}
+		if err := checkWebPAlphaFlag(header[0], img); err != nil {
+			return nil, err
+		}
 		if img.width != width || img.height != height {
 			return nil, fmt.Errorf("%w: image %dx%d on %dx%d canvas", ErrInvalidWebP, img.width, img.height, width, height)
 		}
@@ -154,6 +157,9 @@ func stripExtendedWebP(out, header, rest []byte, result *StripResult) ([]byte, e
 			if err != nil {
 				return nil, err
 			}
+			if err := checkWebPAlphaFlag(header[0], img); err != nil {
+				return nil, err
+			}
 			if img.width != uint24(frame[6:9])+1 || img.height != uint24(frame[9:12])+1 ||
 				2*uint24(frame[0:3])+img.width > width || 2*uint24(frame[3:6])+img.height > height {
 				return nil, fmt.Errorf("%w: frame does not match its header or canvas", ErrInvalidWebP)
@@ -172,6 +178,15 @@ func stripExtendedWebP(out, header, rest []byte, result *StripResult) ([]byte, e
 		return nil, fmt.Errorf("%w: animation has no frames", ErrInvalidWebP)
 	}
 	return out, nil
+}
+
+// checkWebPAlphaFlag refuses an alpha chunk that the header says isn't there.
+// Readers disagree on whether to draw it.
+func checkWebPAlphaFlag(flags byte, img webpImage) error {
+	if img.alpha != nil && flags&webpFlagAlpha == 0 {
+		return fmt.Errorf("%w: alpha chunk without the alpha flag", ErrInvalidWebP)
+	}
+	return nil
 }
 
 // readWebPImage walks chunks that must describe exactly one image, counting

@@ -300,8 +300,9 @@ func TestStripPNGChecksums(t *testing.T) {
 	}
 	text := pngPart{"teXt", plantedMarker}
 	for name, data := range map[string][]byte{
-		"before the header":  damaged(text, pngHeader(8, 2), pngPart{pngIDAT, "pixels"}, pngPart{name: pngIEND}),
-		"between image data": damaged(pngHeader(8, 2), pngPart{pngIDAT, "pix"}, text, pngPart{pngIDAT, "els"}, pngPart{name: pngIEND}),
+		"before the header":     damaged(text, pngHeader(8, 2), pngPart{pngIDAT, "pixels"}, pngPart{name: pngIEND}),
+		"instead of the header": damaged(text, pngPart{pngIDAT, "pixels"}, pngPart{name: pngIEND}),
+		"between image data":    damaged(pngHeader(8, 2), pngPart{pngIDAT, "pix"}, text, pngPart{pngIDAT, "els"}, pngPart{name: pngIEND}),
 	} {
 		if _, err := StripMetadata("image/png", data); !errors.Is(err, ErrInvalidPNG) {
 			t.Errorf("damaged chunk %s: err = %v", name, err)
@@ -383,6 +384,7 @@ func TestStripPNGRefusesMalformed(t *testing.T) {
 		"frame out of sequence":        pngFile(header, acTL(2), first, data, fcTL(2, 1, 1, 0, "\x00\x00"), fdAT(3), end),
 		"frame data out of sequence":   pngFile(header, acTL(2), first, data, fcTL(1, 1, 1, 0, "\x00\x00"), fdAT(9), end),
 		"frame data before still":      pngFile(header, acTL(1), first, fdAT(1), data, end),
+		"frame data beside the still":  pngFile(header, acTL(1), first, data, fdAT(1), end),
 		"frame data without control":   pngFile(header, acTL(1), data, fdAT(0), end),
 		"short frame data":             pngFile(header, acTL(1), first, data, pngPart{"fdAT", "abc"}, end),
 		"long frame control":           pngFile(header, acTL(1), pngPart{"fcTL", first.payload + plantedMarker}, data, end),
