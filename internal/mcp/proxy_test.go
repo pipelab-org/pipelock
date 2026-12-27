@@ -248,6 +248,7 @@ func newReceiptTestHarnessWithObserver(t *testing.T, onReceipt func(*receipt.Rec
 	// first and releases the evidence-proxy-0.jsonl handle. Without it,
 	// Windows cleanup fails ("being used by another process") because it
 	// cannot unlink an open file; Unix tolerates the leak silently.
+	rec.SetReserveForTest(allowTestReservation)
 	t.Cleanup(func() { _ = rec.Close() })
 
 	emitter := receipt.NewEmitter(receipt.EmitterConfig{

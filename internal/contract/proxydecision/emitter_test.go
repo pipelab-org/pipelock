@@ -1439,3 +1439,46 @@ func TestMaintenanceFailureStaysWithItsDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestReservationRefusalPreservesAdmittedDecision(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var full atomic.Bool
+	rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if full.Load() {
+			return errors.ErrUnsupported
+		}
+		return nil
+	})
+	first := validDecision()
+	first.Storage.RequireStorage(nil, "first", true)
+	if err := em.EmitDurable(first); err != nil {
+		t.Fatal(err)
+	}
+	seq, hash := em.ChainState()
+	full.Store(true)
+	second := validDecision()
+	second.Storage.RequireStorage(nil, "second", true)
+	if err := em.EmitDurable(second); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("second admission: %v", err)
+	}
+	if n, h := em.ChainState(); n != seq || h != hash {
+		t.Fatal("refusal changed the chain")
+	}
+	result := validDecision()
+	result.Storage.SettleStorage(nil, "first")
+	if err := em.EmitDurable(result); err != nil {
+		t.Fatalf("reserved result: %v", err)
+	}
+	full.Store(false)
+	if err := em.EmitDurable(second); err != nil {
+		t.Fatalf("after recovery: %v", err)
+	}
+	if n, _ := em.ChainState(); n != seq+2 {
+		t.Fatalf("sequence = %d, want %d", n, seq+2)
+	}
+}

@@ -23,7 +23,12 @@ type earlyCheckpointObserver struct{}
 func (earlyCheckpointObserver) ObserveRecorderEntry(recorder.Entry) {}
 func (earlyCheckpointObserver) CheckpointByteLimit() int            { return 1024 }
 
-func TestEmitter_EarlyCheckpointFailureLeavesReceiptGap(t *testing.T) {
+func TestEmitter_EarlyCheckpointFailure(t *testing.T) {
+	t.Run("already owed", func(t *testing.T) { testEarlyCheckpointFailure(t, false) })
+	t.Run("required before forwarding", func(t *testing.T) { testEarlyCheckpointFailure(t, true) })
+}
+
+func testEarlyCheckpointFailure(t *testing.T, required bool) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows cannot portably rename an active evidence directory")
 	}
@@ -39,16 +44,22 @@ func TestEmitter_EarlyCheckpointFailureLeavesReceiptGap(t *testing.T) {
 	}
 	defer func() { _ = rec.Close() }()
 	rec.SetObserver(earlyCheckpointObserver{})
+	rec.SetReserveForTest(func(*os.File, int64, int64) error { return nil })
 	e := NewEmitter(EmitterConfig{
 		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
 	})
 	emit := func() error {
 		return e.EmitDurable(EmitOpts{
-			ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+			RequireStorage: required, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
 			Transport: testTransport, Method: http.MethodGet,
 		})
 	}
-	if err := emit(); err != nil {
+	if required {
+		if err := e.EmitSessionOpen(); err != nil {
+			t.Fatal(err)
+		}
+		e.nativeAEL.SetReserveForTest(func(*os.File, int64, int64) error { return nil })
+	} else if err := emit(); err != nil {
 		t.Fatal(err)
 	}
 	// Make the first span's closing checkpoint fail before the next
@@ -67,16 +78,34 @@ func TestEmitter_EarlyCheckpointFailureLeavesReceiptGap(t *testing.T) {
 	if err := os.Rename(saved, parent); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(failed, ErrReceiptPostAdvance) || !strings.Contains(failed.Error(), "early checkpoint") {
-		t.Fatalf("want failed early checkpoint after chain advance, got %v", failed)
+	wantErr := ErrReceiptPostAdvance
+	if required {
+		wantErr = ErrReceiptNotAppended
+	}
+	if !errors.Is(failed, wantErr) || !strings.Contains(failed.Error(), "early checkpoint") {
+		t.Fatalf("want early checkpoint failure with %v, got %v", wantErr, failed)
 	}
 	if err := emit(); err != nil {
 		t.Fatal(err)
+	}
+	if required {
+		if err := e.EmitSessionClose("graceful_shutdown"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := rec.Close(); err != nil {
 		t.Fatal(err)
 	}
 	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if required {
+		if len(receipts) != 3 || receipts[0].ActionRecord.ChainSeq != 0 || receipts[1].ActionRecord.ChainSeq != 1 || receipts[2].ActionRecord.ChainSeq != 2 {
+			t.Fatal("refused admission consumed a position")
+		}
+		if result := VerifyChain(receipts, hex.EncodeToString(pub)); !result.Valid {
+			t.Fatalf("after recovery: %s", result.Error)
+		}
+		return
+	}
 	if len(receipts) != 2 || receipts[0].ActionRecord.ChainSeq != 0 || receipts[1].ActionRecord.ChainSeq != 2 {
 		t.Fatal("want only signed positions 0 and 2")
 	}

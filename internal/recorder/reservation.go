@@ -154,12 +154,8 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 	// Count rotation follows a due checkpoint and waits for pending syncs.
 	// Outcomes can land in this file past its entry limit in the meantime.
 	end = min(end, MaxEvidenceReadFileBytes)
-	if end > w.end {
-		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
-			return err
-		}
-		w.end = end
-	}
+	// Allocate disposable spares first. A failed rotation reservation must
+	// not leave new blocks on a segment shared with other writers.
 	previous := len(w.spares)
 	for len(w.spares) < spares {
 		f, err := newSpare(r.cfg.Dir)
@@ -172,6 +168,13 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 			w.trim(previous)
 			return err
 		}
+	}
+	if end > w.end {
+		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
+			w.trim(previous)
+			return err
+		}
+		w.end = end
 	}
 	w.trim(spares)
 	return nil

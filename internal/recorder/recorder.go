@@ -982,7 +982,14 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 			// Size the reference with a token of the same JSON width.
 			e.RawRef = r.escrowName(strings.Repeat("0", hex.EncodedLen(escrowNameTokenBytes)))
 		}
-		data, err = r.fitCheckpointSpanLocked(&e, advance)
+		// A required admission has not attempted its own write yet. A
+		// failed checkpoint refuses it without consuming a receipt position.
+		// Already owed results and ordinary records still leave a visible gap.
+		onFailure := advance
+		if scan != nil && scan.Storage.required {
+			onFailure = nil
+		}
+		data, err = r.fitCheckpointSpanLocked(&e, onFailure)
 		if err != nil {
 			return Entry{}, err
 		}

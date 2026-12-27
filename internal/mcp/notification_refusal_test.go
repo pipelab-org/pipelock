@@ -308,3 +308,43 @@ func TestListenerCancelledEvidenceSettlesAdmission(t *testing.T) {
 		})
 	}
 }
+
+// Compatibility callers have no native lease. Once a notification succeeds,
+// the next one should need space for just one possible failure result.
+func TestNotificationReservationEndsWithRequest(t *testing.T) {
+	h := newMCPDecisionReceiptHarness(t)
+	var end int64
+	h.rec.SetReserveForTest(func(_ *os.File, offset, size int64) error {
+		end = offset + size
+		return nil
+	})
+	opts := MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPHTTP,
+		ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+	}
+	stream, err := opts.admitNativeRequest(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.ReleaseNativeAdmission()
+	var first int64
+	for i := range 3 {
+		child, childErr := stream.ReserveNativeChild(nativeMCPRequestRecords)
+		admission, err := opts.resolveNativeRequest(io.Discard, child, childErr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.nativeAdmission = admission
+		decision := scanHTTPInputDecision([]byte(initializedNotification), io.Discard, "s", "s", opts)
+		admission.ReleaseNativeAdmission()
+		if decision.Blocked != nil || decision.admission.ActionID == "" || admission.NativeLease != nil {
+			t.Fatal("expected a compatibility admission")
+		}
+		if i == 0 {
+			first = end
+		}
+		if first < 2*recorder.MaxEntryLineBytes || end-first >= recorder.MaxEntryLineBytes {
+			t.Fatalf("reserved end grew from %d to %d", first, end)
+		}
+	}
+}

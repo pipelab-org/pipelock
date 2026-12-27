@@ -262,3 +262,39 @@ func TestReservationCoversOutcomesBeforeCountRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestSpareRefusalDoesNotGrowCurrentAllocation(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: 2})
+	defer func() { _ = r.Close() }()
+	var current bool
+	r.SetReserveForTest(func(f *os.File, _, _ int64) error {
+		if f != r.file {
+			return syscall.ENOSPC
+		}
+		current = true
+		return nil
+	})
+	err := recordReserved(r, durableTestSession, nil, "one", false, 1)
+	if !errors.Is(err, syscall.ENOSPC) || current || r.span.storage.end != 0 || len(r.span.storage.spares) != 0 {
+		t.Fatalf("refused append: err=%v current=%t window=%+v", err, current, r.span.storage)
+	}
+}
+
+func TestReleaseReservationRejectsStaleRange(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "reserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	const entry = "recorded\n"
+	if _, err := f.WriteString(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseReservation(f, 0, MaxEntryLineBytes); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("stale release: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Clean(f.Name()))
+	if err != nil || string(data) != entry {
+		t.Fatalf("record changed after stale release: %q, %v", data, err)
+	}
+}

@@ -57,3 +57,78 @@ func TestNativeReservationReleasedAtClose(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeReservationCancelReturnsUnusedBlocks(t *testing.T) {
+	e, _, _ := newIncrementalRun(t)
+	defer func() { _ = e.Abort() }()
+	activity := Activity{Class: "read", Direction: "in", ID: "example"}
+	lease, err := e.Reserve(1024, ActivityRecordLimit(len(activity.Class), len(activity.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	record, err := e.PrepareActivity(activity, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := record.ReserveStorage(); err != nil {
+		t.Fatal(err)
+	}
+	record.Cancel()
+	info, err := e.file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("missing block count")
+	}
+	if excess := stat.Blocks*512 - info.Size(); excess > 64<<10 || e.allocated > e.written {
+		t.Fatalf("cancelled record kept %d unused bytes, allocation end %d, written %d", excess, e.allocated, e.written)
+	}
+}
+
+func TestNativeCancellationPreservesEarlierReservation(t *testing.T) {
+	e, _, _ := newIncrementalRun(t)
+	defer func() { _ = e.Abort() }()
+	activity := Activity{Class: "read", Direction: "in", ID: "example"}
+	prepare := func() *PreparedRecord {
+		t.Helper()
+		lease, err := e.Reserve(1024, ActivityRecordLimit(len(activity.Class), len(activity.ID)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		record, err := e.PrepareActivity(activity, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := record.ReserveStorage(); err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	if err := prepare().Append(true); err != nil {
+		t.Fatal(err)
+	}
+	before := e.allocated
+	second := prepare()
+	if e.allocated <= before {
+		t.Fatal("second reservation did not extend the first")
+	}
+	second.Cancel()
+	if e.allocated != before {
+		t.Fatalf("allocation = %d, want %d", e.allocated, before)
+	}
+	info, err := e.file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("missing block count")
+	}
+	if allocated := stat.Blocks * 512; allocated < before || allocated > before+64<<10 || info.Size() != e.written {
+		t.Fatalf("reserved %d bytes for %d, log size %d, written %d", allocated, before, info.Size(), e.written)
+	}
+}

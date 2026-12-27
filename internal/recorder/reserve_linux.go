@@ -56,3 +56,19 @@ func spareLink(f *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", f.Fd(
 func linkSpare(f *os.File, path string) error {
 	return unix.Linkat(unix.AT_FDCWD, spareLink(f), unix.AT_FDCWD, path, unix.AT_SYMLINK_FOLLOW)
 }
+
+// ReleaseReservation returns unwritten blocks on an exclusively owned file.
+// Never release bytes below the current file size, even on a stale request.
+func ReleaseReservation(f *os.File, start, end int64) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if start < info.Size() || end <= start {
+		return os.ErrInvalid
+	}
+	if start == info.Size() {
+		return f.Truncate(start)
+	}
+	return unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, start, end-start)
+}

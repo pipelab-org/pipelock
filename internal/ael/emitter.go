@@ -331,11 +331,12 @@ func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 
 // PreparedRecord holds the next encoded record until its receipt is persisted.
 type PreparedRecord struct {
-	emitter   *Emitter
-	lease     *Lease
-	kind      string
-	canonical []byte
-	size      int64
+	priorAllocation int64
+	emitter         *Emitter
+	lease           *Lease
+	kind            string
+	canonical       []byte
+	size            int64
 }
 
 func (e *Emitter) prepare(kind string, extra map[string]any, lease *Lease) (*PreparedRecord, error) {
@@ -404,7 +405,7 @@ func (e *Emitter) prepareLocked(kind string, extra map[string]any, lease *Lease)
 	if lease != nil {
 		lease.remaining -= lease.recordLimit
 	}
-	record := &PreparedRecord{emitter: e, lease: lease, kind: kind, canonical: canonical, size: size}
+	record := &PreparedRecord{priorAllocation: e.allocated, emitter: e, lease: lease, kind: kind, canonical: canonical, size: size}
 	e.prepared = record
 	return record, nil
 }
@@ -426,6 +427,14 @@ func (r *PreparedRecord) cancelLocked() {
 		return
 	}
 	e.prepared = nil
+	// The native log has one writer and one prepared record. Release
+	// only this extension, preserving every earlier admission's space.
+	if e.allocated > r.priorAllocation && e.file != nil {
+		start := max(e.written, r.priorAllocation)
+		if recorder.ReleaseReservation(e.file, start, e.allocated) == nil {
+			e.allocated = r.priorAllocation
+		}
+	}
 	if r.lease != nil {
 		if !r.lease.released {
 			r.lease.remaining += r.lease.recordLimit

@@ -54,6 +54,15 @@ type mcpDecisionReceiptHarness struct {
 	kid string
 }
 
+// Transport tests exercise settlement even on hosts without preallocation.
+// Physical allocation and its failure modes have separate recorder tests.
+func allowTestReservation(f *os.File, offset, length int64) error {
+	if runtime.GOOS == "linux" {
+		return recorder.ReserveFileSpace(f, offset, length)
+	}
+	return nil
+}
+
 func newMCPDecisionReceiptHarness(t *testing.T) *mcpDecisionReceiptHarness {
 	t.Helper()
 	dir := t.TempDir()
@@ -67,6 +76,7 @@ func newMCPDecisionReceiptHarness(t *testing.T) *mcpDecisionReceiptHarness {
 	if err != nil {
 		t.Fatalf("recorder.New: %v", err)
 	}
+	rec.SetReserveForTest(allowTestReservation)
 	t.Cleanup(func() { _ = rec.Close() })
 
 	signer := proxydecision.NewKeyedSigner(priv)
@@ -760,6 +770,7 @@ func TestEmitMCPGroupDecision_RequiresBothShardWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			rec.SetReserveForTest(allowTestReservation)
 			t.Cleanup(func() { _ = rec.Close() })
 			shards, err := receipt.OpenInitialReceiptShardSet(receipt.EmitterConfig{
 				Recorder: rec, PrivKey: key, ConfigHash: mcpTestPolicyHash,

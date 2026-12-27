@@ -467,13 +467,12 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		return errors.New("proxy_decision recorder does not support durable writes")
 	}
 	if err := recordErr; err != nil {
-		// The recorder rejects an oversized serialized line, and the content
-		// boundary rejects refused content, before opening or writing a file.
-		// Neither consumed a chain position, and both are deterministic for
-		// their input, so a later clean decision may still be recorded.
-		// Durability and other write failures remain sticky because their
-		// on-disk outcome can be uncertain.
-		if !errors.Is(err, recorder.ErrSerializedEntryTooLarge) && !errors.Is(err, receiptcontent.ErrRejected) {
+		// These refusals precede the decision write. A durable append
+		// reports any later maintenance failure through ticket.Wait.
+		// A buffered write can return a maintenance error after append.
+		refused := errors.Is(err, recorder.ErrSerializedEntryTooLarge) || errors.Is(err, receiptcontent.ErrRejected) ||
+			(durable && errors.Is(err, recorder.ErrReservation))
+		if !refused {
 			e.latchLocked(err)
 		}
 		return fmt.Errorf("record proxy_decision receipt: %w", err)

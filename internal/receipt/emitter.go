@@ -612,6 +612,7 @@ type EmitOpts struct {
 	NativeLease            *aelpkg.Lease
 	NativeTerminalLease    *aelpkg.Lease
 	nativeEmitter          *Emitter
+	resultOwner            *recorder.ReceiptOwner
 	promptInjectionModeSet bool
 	promptInjectionMode    string
 	// ContentScanContext can cancel an ordinary action's content inspection.
@@ -858,6 +859,8 @@ func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
 // ReserveNativeChild admits another unit on the same signed stream.
 func (opts EmitOpts) ReserveNativeChild(records int) (EmitOpts, error) {
 	lease, err := opts.NativeLease.Reserve(records)
+	// A stream and each of its messages finish independently.
+	opts.resultOwner = nil
 	opts.NativeLease = lease
 	opts.NativeTerminalLease = nil
 	return opts, err
@@ -877,10 +880,22 @@ func (opts EmitOpts) ReserveNativeTerminal() (EmitOpts, error) {
 	return opts, nil
 }
 
+// WithResultOwner gives a single-phase admission a lifetime even when an
+// embedded caller has no native lease. Paired replies can outlive the request
+// and continue to use their own settlement path.
+func (opts EmitOpts) WithResultOwner() EmitOpts {
+	if opts.NativeLease == nil && opts.resultOwner == nil {
+		opts.resultOwner = new(recorder.ReceiptOwner)
+		opts.resultOwner.Retain()
+	}
+	return opts
+}
+
 // ReleaseNativeAdmission settles both parts of the unit's reservation.
 func (opts EmitOpts) ReleaseNativeAdmission() {
 	opts.NativeLease.Release()
 	opts.NativeTerminalLease.Release()
+	opts.resultOwner.Release()
 }
 
 // NativeTerminal routes standalone close or outcome evidence to its reserved
@@ -895,6 +910,9 @@ func (opts EmitOpts) NativeTerminal() EmitOpts {
 
 // InheritAdmission routes a receipt to the shard and reservation for its unit.
 func (opts EmitOpts) InheritAdmission(admission EmitOpts) EmitOpts {
+	if admission.resultOwner != nil {
+		opts.resultOwner = admission.resultOwner
+	}
 	if admission.ShardSelected {
 		opts.ShardIndex = admission.ShardIndex
 		opts.ShardSelected = true
@@ -2142,10 +2160,14 @@ func (opts EmitOpts) storageResultFor() string {
 // family. The recorder scopes its accounting to the actual entry type.
 func (opts EmitOpts) StorageRequest() recorder.StorageRequest {
 	var req recorder.StorageRequest
+	owner := opts.NativeLease.ReceiptOwner()
+	if owner == nil && (opts.ReserveResult || opts.SettleResultFor != "") {
+		owner = opts.resultOwner
+	}
 	if action := opts.storageResultFor(); action != "" {
-		req.SettleStorage(opts.NativeLease.ReceiptOwner(), action)
+		req.SettleStorage(owner, action)
 	} else if opts.RequireStorage {
-		req.RequireStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent || opts.ReserveResult)
+		req.RequireStorage(owner, opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent || opts.ReserveResult)
 	}
 	return req
 }

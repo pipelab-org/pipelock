@@ -25,6 +25,7 @@ func TestMCPHTTPGroupAdmissionAndAsyncOutcomeStayOnShard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec.SetReserveForTest(allowTestReservation)
 	t.Cleanup(func() { _ = rec.Close() })
 	shards, err := receipt.OpenInitialReceiptShardSet(receipt.EmitterConfig{
 		Recorder: rec, PrivKey: key, ConfigHash: mcpTestPolicyHash,
