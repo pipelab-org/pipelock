@@ -90,8 +90,8 @@ func TestFinishedSSEFindingKindsKeepsUpstreamFailureAfterClientCancel(t *testing
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	client, peer := net.Pipe()
-	peer.Close()
-	defer client.Close()
+	_ = peer.Close()
+	defer func() { _ = client.Close() }()
 	_, clientWriteErr := (httpstream.Writer{Writer: client}).Write([]byte("client stopped"))
 	if clientWriteErr == nil {
 		t.Fatal("closed client pipe accepted a write")
@@ -503,14 +503,18 @@ func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
 						}
 						cancel()
 					}()
-					if err := run(ctx, resp, body); slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
+					err := run(ctx, resp, body)
+					_ = resp.Body.Close()
+					if slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
 						t.Fatalf("a stopped reply counted as unread: %v", err)
 					}
 				}
 				// The same upstream breaking off counts, also if the client then leaves.
 				ctx, cancel := context.WithCancel(t.Context())
-				err := run(ctx, get(ctx, "/breaks"), io.Discard)
+				resp := get(ctx, "/breaks")
+				err := run(ctx, resp, io.Discard)
 				cancel()
+				_ = resp.Body.Close()
 				if !slices.Contains(finishedSSEFindingKinds(ctx, pair, err), session.FindingInspectionIncomplete) {
 					t.Errorf("an upstream that broke off did not count as unread: %v", err)
 				}
