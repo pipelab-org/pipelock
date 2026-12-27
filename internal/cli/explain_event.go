@@ -129,6 +129,7 @@ type explainEventReport struct {
 	inspectedInside bool
 	mayHaveSent     bool
 	interceptSent   bool
+	httpNote        string
 
 	// Correlation fields are set only when more than one audit event carries
 	// the requested request_id. A single-event report omits all of them.
@@ -261,7 +262,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if redactionNote != "" {
 				report.Notes = append(report.Notes, redactionNote)
 			}
-			report.Summary = explainEventPlainSummary(report)
+			report.Summary = report.withHTTPNote(explainEventPlainSummary(report))
 			report.NotSent = lookup.skippedLines == 0 && explainEventNotSent(report)
 			if receiptOut != "" {
 				report.SavedReceipt, err = saveEventReceipt(cfg, report, receiptOut)
@@ -728,6 +729,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		PatternName:     sanitizer.field(explainEventPatternName(raw)),
 		Reason:          sanitizer.reason(reason),
 		StatusCode:      sanitizer.field(eventFieldString(raw, "status_code")),
+		httpNote:        explainEventHTTPNote(eventName, raw),
 		RemediationHint: sanitizer.field(eventFieldString(raw, "remediation_hint")),
 		actionID:        eventFieldString(raw, "action_id"),
 		requestID:       eventFieldString(raw, explainEventIDRequest),

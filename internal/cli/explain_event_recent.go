@@ -27,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 const (
@@ -201,10 +202,41 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 			Sent:    explainEventSentWithoutDecision(report),
 			Method:  report.Method,
 			Target:  report.Target,
-			Summary: explainEventShortReason(report),
+			Summary: report.withHTTPNote(explainEventShortReason(report)),
 		})
 	}
 	return events, skipped, nil
+}
+
+// Keep timing evidence on its own row. Several requests can share a tunnel ID.
+func explainEventHTTPNote(event string, raw map[string]any) string {
+	intercept := event == string(audit.EventInterceptHTTP)
+	if !intercept && event != string(audit.EventForwardHTTP) {
+		return ""
+	}
+	var notes []string
+	if status, ok := raw["status_code"].(float64); ok && status >= http.StatusBadRequest && status < 600 && status == float64(int(status)) {
+		note := fmt.Sprintf("HTTP %d", int(status))
+		if intercept {
+			// A local response refusal can follow a successful upstream send.
+			note += " (source unknown)"
+		}
+		notes = append(notes, note)
+	}
+	if intercept && raw["request_canceled"] == true {
+		notes = append(notes, "request canceled")
+	}
+	return strings.Join(notes, ", ")
+}
+
+func (report explainEventReport) withHTTPNote(summary string) string {
+	if report.httpNote == "" {
+		return summary
+	}
+	if summary == "" {
+		return report.httpNote
+	}
+	return report.httpNote + ". " + summary
 }
 
 // explainEventSentWithoutDecision reports a recorded upstream send for the
@@ -342,6 +374,10 @@ func explainEventFindingReason(report explainEventReport) string {
 		return explainEventUnfinishedSummary
 	}
 	switch report.Scanner {
+	case scanner.AuditTaintPolicy:
+		if reason, _ := session.TaskApprovalRefusal(); report.Reason == reason {
+			return "the action was outside the granted task and interactive approval was unavailable"
+		}
 	case scanner.ScannerSSRFMetadata:
 		return "cloud credential service address"
 	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:

@@ -629,6 +629,7 @@ func TestExplainEvent_ProducerTimingWithBlockLoggingOff(t *testing.T) {
 
 	report := recentJSON(t, "--log", writeAuditLines(t, log.String()))
 	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown ||
+		!strings.Contains(report.Events[0].Summary, "HTTP 403 (source unknown)") ||
 		!strings.Contains(report.Events[0].Summary, "request sent upstream; no final decision recorded") {
 		t.Fatalf("unexpected recent events: %+v", report.Events)
 	}
@@ -1242,5 +1243,42 @@ func TestExplainEvent_UnfinishedInspectionIsNotCalledASecret(t *testing.T) {
 				t.Errorf("%s: summary = %q", tt.event, got[0].Summary)
 			}
 		}
+	}
+}
+
+func TestExplainEventHTTPAttribution(t *testing.T) {
+	const sent = `{"event":"intercept_http","request_id":"r","upstream_ms":0,"status_code":429}`
+	const denied = `{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable"}`
+	for _, tc := range []struct {
+		name         string
+		lines        []string
+		want, absent string
+	}{
+		{"sent", []string{sent}, "HTTP 429 (source unknown)", "provider returned"},
+		{"normal", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":200}`}, "no final decision", "HTTP 200"},
+		{"canceled", []string{`{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`}, "HTTP 503 (source unknown), request canceled", "sent upstream"},
+		{"ambiguous", []string{`{"event":"intercept_http","request_id":"r","status_code":403}`}, "HTTP 403", "Pipelock stopped"},
+		{"forward", []string{`{"event":"forward_http","request_id":"r","status_code":502}`}, "HTTP 502", "Pipelock stopped"},
+		{"approval", []string{sent, denied}, "outside the granted task", "HTTP 429"},
+		{"different policy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`}, "other policy", "granted task"},
+		{"malformed", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":"429","request_canceled":"true"}`}, "no final decision", "HTTP 429"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeAuditLines(t, tc.lines...)
+			list := recentJSON(t, "--log", path)
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []string{list.Events[0].Summary, report.Summary} {
+				if !strings.Contains(summary, tc.want) || strings.Contains(summary, tc.absent) {
+					t.Errorf("summary = %q, want %q without %q", summary, tc.want, tc.absent)
+				}
+			}
+		})
 	}
 }
