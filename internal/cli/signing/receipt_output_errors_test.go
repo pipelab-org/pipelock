@@ -226,6 +226,8 @@ func TestVerifyReceiptHelpExitCodes(t *testing.T) {
 	for _, tc := range []struct{ name, text string }{
 		{"legacy prefix", "exit 3 = VALID PREFIX, END UNPROVEN"},
 		{"legacy unpinned", "exit 1 unless --allow-unpinned is set, even with --allow-prefix"},
+		{"fleet label", "For a fleet report with a signer label, pass exactly one --key"},
+		{"fleet unpinned", "only when the signer ID is the public key in hex"},
 		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
 		{"v3 prefix trust", "Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set"},
 	} {

@@ -79,8 +79,10 @@ source batches and overlaps within one scoped namespace. Cross-namespace
 sequence overlap is permitted. Batch identity remains globally unique within
 the report by `(orgId, fleetId, instanceId, batchId)` even across namespaces.
 
-All selected batches remain included. Report windows use the existing
-received-at interval and fail on evidence-set truncation. Follower totals
+All selected batches remain included. The producer selects batches by receiver
+arrival in `[start, end)` and refuses bounds that cannot be expressed as whole
+UTC seconds. It fails on evidence-set truncation. This producer check leaves
+the wire format and verification of archived reports unchanged. Follower totals
 aggregate all included namespaces; each summary breakdown and completeness
 fraction retains v1's exact arithmetic checks. A bad source fails the report
 rather than producing an incomplete fleet report.

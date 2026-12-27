@@ -347,16 +347,13 @@ artifact.
 
 ## Evidence and verification
 
-Every follower emits Ed25519-signed, hash-chained evidence (the
-[flight recorder](flight-recorder.md)) and ships it to the audit sink in signed
-batches. Because the batches are signed by the follower and verified against a
-pinned key, an operator with the raw evidence — the follower's own recorder
-output, or the sink's operator-controlled escrow at `--storage-dir` — can verify
-it **offline** with [`pipelock verify-receipt`](receipt-verification.md) or the
-standalone `pipelock-verifier`, without trusting Conductor, the follower, or the
-storage layer. The audit query API surfaces metadata only; the raw evidence
-stays in the escrow. Retention is bounded by `--audit-retention`; older batches
-are pruned at startup.
+The [flight recorder](flight-recorder.md) writes signed evidence locally.
+Keep the original recorder files and independently trusted public keys.
+Use [`pipelock verify-receipt`](receipt-verification.md) to check the local
+recording, including group openings and closes. The receiver database is
+not a recorder directory. The audit query returns metadata for retained
+batches. With a positive `conductor serve --audit-retention`, Conductor
+prunes older batches at startup. The default of zero disables that pruning.
 
 ## Deployment notes
 
@@ -406,3 +403,5 @@ are pruned at startup.
   entitlement map and deny cases.
 - [Receipt verification](receipt-verification.md) — verify follower evidence
   offline.
+- [Compare a recorder run with a signed fleet report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report)
+  after an outage. Current delivery status can't account for earlier records.
