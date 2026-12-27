@@ -145,9 +145,12 @@ type MCPProxyOpts struct {
 	EgressEvidenceDestRedaction *egressevidence.DestinationRedaction
 	egress                      *mcpEgressTracker
 
-	receiptEffects        mcpReceiptEffects
-	v3Session             *mcpV3Session
-	v3POST                *mcpV3POST
+	receiptEffects mcpReceiptEffects
+	v3Session      *mcpV3Session
+	v3POST         *mcpV3POST
+	// A POST without its own registration can still need delivery guidance.
+	// Never use it for scanning, correlation or receipt settlement.
+	untrackedPOST         *MCPFrame
 	onLocalV3ReplyFailure func(error)
 	nativeAdmission       receipt.EmitOpts
 	nativeSSE             bool

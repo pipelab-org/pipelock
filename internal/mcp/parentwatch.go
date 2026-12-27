@@ -370,13 +370,32 @@ func logAsync(logW io.Writer, format string, args ...any) {
 	if logW == nil {
 		return
 	}
+	wait := startLogWrite(func() { _, _ = fmt.Fprintf(logW, format, args...) })
+	wait()
+}
+
+// startLogWrite lets a caller do time-sensitive work before waiting for the
+// diagnostic. The flush budget starts now, not when the caller waits.
+// The returned wait function reports whether the write finished before the
+// flush budget expired.
+func startLogWrite(write func()) func() bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = fmt.Fprintf(logW, format, args...)
+		write()
 	}()
-	select {
-	case <-done:
-	case <-time.After(logFlushGrace):
+	deadline := time.After(logFlushGrace)
+	return func() bool {
+		select {
+		case <-done:
+			return true
+		case <-deadline:
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}
 	}
 }

@@ -189,7 +189,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 
 	events := make([]recentEvent, 0, len(picked))
 	for _, id := range picked {
-		report := chosen[id].finish()
+		report := chosen[id].finish(skipped)
 		outcome := report.Outcome
 		if outcome == "" {
 			outcome = explainEventOutcomeUnknown
@@ -227,6 +227,8 @@ var explainEventDLPReasonRe = regexp.MustCompile(`(?i)DLP match: (.+?)(?: \((?:c
 // before inspection completed.
 const explainEventUnfinishedSummary = "the data being sent could not be fully inspected"
 
+const explainEventGenericSecret = "secret or credential"
+
 // explainEventSecretName names the credential pattern behind a DLP refusal, or
 // returns "" when this event is not one.
 func explainEventSecretName(report explainEventReport) string {
@@ -250,7 +252,7 @@ func explainEventSecretName(report explainEventReport) string {
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
 		return m[1]
 	}
-	return "secret or credential"
+	return explainEventGenericSecret
 }
 
 // explainEventBodyNonSecretReason reports a body_dlp refusal reason whose
@@ -293,6 +295,9 @@ func explainEventSecretLocation(report explainEventReport) string {
 // explainEventShortReason says in a few plain words why the request got its
 // outcome. The scanner's own wording stays in the full report.
 func explainEventShortReason(report explainEventReport) string {
+	if report.mcpDirection != "" {
+		return explainEventMCPBlock(report)
+	}
 	if where := explainEventSecretLocation(report); where != "" && report.Outcome != explainEventOutcomeAllowed {
 		return where + " looks like it contains a secret: " + explainEventSecretName(report)
 	}
@@ -323,7 +328,14 @@ func explainEventShortReason(report explainEventReport) string {
 	default:
 		return report.Outcome
 	}
+	return explainEventFindingReason(report)
+}
+
+func explainEventFindingReason(report explainEventReport) string {
 	if name := explainEventSecretName(report); name != "" {
+		if report.mcpDirection == "input" && name == explainEventGenericSecret {
+			return "the request may contain a secret"
+		}
 		return "looks like it contains a secret: " + name
 	}
 	if report.unfinished {
@@ -340,6 +352,10 @@ func explainEventShortReason(report explainEventReport) string {
 		return "destination is not on the allowlist"
 	case scanner.ScannerRateLimit:
 		return "too many requests in a short time"
+	case scanner.ScannerDataBudget:
+		if report.mcpDirection == "input" {
+			return "data budget exceeded"
+		}
 	case scanner.ScannerEntropy, scanner.ScannerSubdomainEntropy:
 		return "address contains random-looking text"
 	}
@@ -349,12 +365,63 @@ func explainEventShortReason(report explainEventReport) string {
 	return "no reason recorded"
 }
 
+// A response block says what Pipelock withheld. It cannot establish whether
+// the action took effect. Keep the cause in the summary for the recent list.
+func explainEventMCPBlock(report explainEventReport) string {
+	const check = " Check the destination before repeating the action."
+	beforeSend := report.mcpDirection == "input" && explainEventMCPPreForward(report.Scanner)
+	reason := report.Reason
+	if beforeSend && reason != "" {
+		reason = explainEventFindingReason(report)
+	}
+	cause := "."
+	if text := strings.TrimSuffix(reason, "."); text != "" {
+		cause = ": " + text + "."
+	}
+	if beforeSend {
+		return "Pipelock refused the MCP request before forwarding it" + cause
+	}
+	if report.mcpDirection == "response" {
+		switch report.Scanner {
+		case scanner.AuditResponseScan:
+			return "Pipelock withheld the MCP reply" + cause + " The action may have taken effect." + check
+		case scanner.AuditMCPResponseInspection:
+			if report.Reason == "response_timeout" {
+				return "Pipelock timed out waiting for the MCP reply. The outcome is unknown." + check
+			}
+		}
+	}
+	return "Pipelock blocked MCP traffic" + cause + " The record does not show whether the action took effect." + check
+}
+
+// Only include labels that the MCP input path emits before a send. Other
+// input records can describe a redirect handler, a failed deferred release or
+// a refusal that Pipelock could not classify.
+func explainEventMCPPreForward(label string) bool {
+	switch label {
+	case scanner.AuditMCPToolPolicy, scanner.AuditMCPInputDLP, scanner.AuditMCPInputInjection, scanner.AuditMCPInputInspection,
+		scanner.AuditAddressProtection, scanner.AuditMCPSessionBinding, scanner.AuditChainDetection, scanner.AuditSessionAnomaly,
+		scanner.AuditToolScanning, scanner.AuditRedaction, scanner.AuditAdaptiveEnforcement, scanner.AuditA2AScan,
+		scanner.AuditMCPProtocol, scanner.AuditContract, scanner.AuditMediationEnvelope, scanner.AuditAirlock,
+		scanner.AuditRequestPolicy, scanner.AuditFrozenTool, scanner.AuditTaintPolicy, scanner.AuditKillSwitch, scanner.AuditAgentIdentity,
+		scanner.AuditMCPHeaderDLP, scanner.AuditMCPHeaderInjection, scanner.AuditMCPHeaderInspection,
+		scanner.AuditCrossRequestEntropy, scanner.AuditCrossRequestFragment,
+		scanner.AuditCrossRequestFragmentOwnerMismatch, scanner.AuditCrossRequestFragmentCapacity,
+		scanner.ScannerDenialOfWallet, scanner.ScannerParser, scanner.ScannerContext, scanner.ScannerDataBudget:
+		return true
+	}
+	return explainEventURLCheck(label)
+}
+
 func explainEventIsTunnel(report explainEventReport) bool {
 	return report.Event == string(audit.EventTunnelOpen) || report.Event == string(audit.EventWSOpen)
 }
 
-// explainEventPlainSummary is the one-sentence answer at the top of the report.
+// explainEventPlainSummary is the short answer at the top of the report.
 func explainEventPlainSummary(report explainEventReport) string {
+	if report.mcpDirection != "" {
+		return explainEventMCPBlock(report)
+	}
 	where := report.Target
 	if where == "" {
 		where = "an unrecorded destination"
@@ -387,7 +454,7 @@ func explainEventPlainSummary(report explainEventReport) string {
 func explainEventNotSent(report explainEventReport) bool {
 	// Only a request_id lookup reads every line of the request. A match on an
 	// action or event id describes one line and cannot rule out an earlier send.
-	if report.MatchedField != explainEventIDRequest {
+	if report.MatchedField != explainEventIDRequest || report.mcpDirection != "" {
 		return false
 	}
 	if report.Event != string(audit.EventBlocked) || report.mayHaveSent ||
@@ -397,14 +464,19 @@ func explainEventNotSent(report explainEventReport) bool {
 	if !strings.Contains(report.Target, "://") && report.Method != http.MethodConnect {
 		return false
 	}
-	switch report.Scanner {
+	if report.Scanner == scanner.ScannerBodyDLP {
+		// HTTP bodies are held and scanned whole before anything is forwarded.
+		return strings.HasPrefix(report.Target, "http") && strings.HasPrefix(report.Reason, explainEventBodySecretPrefix)
+	}
+	return explainEventURLCheck(report.Scanner)
+}
+
+func explainEventURLCheck(label string) bool {
+	switch label {
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerSSRF, scanner.ScannerSSRFMetadata, scanner.ScannerCoreSSRF,
 		scanner.ScannerAllowlist, scanner.ScannerBlocklist, scanner.ScannerRateLimit, scanner.ScannerEntropy,
 		scanner.ScannerSubdomainEntropy, scanner.ScannerPathTraversal, scanner.ScannerCRLF, scanner.ScannerScheme, scanner.ScannerLength:
 		return true
-	case scanner.ScannerBodyDLP:
-		// HTTP bodies are held and scanned whole before anything is forwarded.
-		return strings.HasPrefix(report.Target, "http") && strings.HasPrefix(report.Reason, explainEventBodySecretPrefix)
 	default:
 		return false
 	}
@@ -477,7 +549,7 @@ func recentEventTime(raw string) string {
 func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookupArg string) {
 	what := "Recent requests"
 	if report.BlockedOnly {
-		what = "Recent stopped requests"
+		what = "Recent blocks"
 	}
 	if len(report.Events) == 0 {
 		found := "none recorded"
@@ -503,12 +575,12 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		}
 		_, _ = fmt.Fprintf(w, "\nExplain one:        pipelock explain event ID%s\n", lookupArg)
 		if !report.BlockedOnly {
-			_, _ = fmt.Fprintf(w, "Only stopped ones:  pipelock explain event --blocked%s\n", lookupArg)
+			_, _ = fmt.Fprintf(w, "Only blocks:        pipelock explain event --blocked%s\n", lookupArg)
 		}
 		if report.AllowedNotLogged {
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests.")
 		}
-		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock. Some MCP tool calls have no id and are not listed.")
+		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock and MCP events with a request ID. Tool calls without an ID are not listed.")
 	}
 	if report.Note != "" {
 		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(report.Note))

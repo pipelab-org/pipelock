@@ -111,6 +111,10 @@ type explainEventReport struct {
 	actionID  string
 	requestID string
 
+	// Only the proxy's route fields identify which side it blocked. Older
+	// MCP events without a direction must not look like request refusals.
+	mcpDirection string
+
 	// secretNames are the pattern names a body refusal's reason starts with,
 	// set only when this config knows every one of them.
 	secretNames string
@@ -168,13 +172,13 @@ func explainEventCmd() *cobra.Command {
 		Short: "Show what Pipelock recently did, or explain one event by id",
 		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
 latest first, with each one's result, reason and id. Add --blocked to list the
-latest refusals instead.
+latest blocks, including withheld replies.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
 and id for adjacent JSONL event streams. For blocks, the report uses the
-audit event's remediation_hint when present and falls back to the same scanner
-remediation table used by pipelock explain.
+recorded remediation hint when available. Missing hints and obsolete MCP
+response retry advice use the current guidance from pipelock explain.
 
 When several events share one request_id, the report describes the first block
 or, if none blocked, the first warning. If neither exists, it selects a request
@@ -279,7 +283,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		},
 	}
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
-	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list only recent requests that were stopped")
+	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies")
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
 	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file")
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
@@ -371,7 +375,7 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 			if errors.Is(err, io.EOF) {
 				switch {
 				case corr.total > 0:
-					out.report = corr.finish()
+					out.report = corr.finish(skipped)
 					out.found = true
 					out.skippedLines = skipped
 				case fallbackFound:
@@ -533,8 +537,6 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	}
 }
 
-// finish returns the primary event's report with the correlation fields added.
-// A lone event comes back exactly as it was built, with no correlation fields.
 // explainEventPromoteDeny labels a blocking deny event that recorded no
 // verdict (kill_switch_deny and the other deny names) as blocked.
 func explainEventPromoteDeny(report explainEventReport, blocking bool) explainEventReport {
@@ -545,13 +547,18 @@ func explainEventPromoteDeny(report explainEventReport, blocking bool) explainEv
 	return report
 }
 
-func (c *explainEventCorrelation) finish() explainEventReport {
+// finish selects the primary event. Only a lone input refusal in a readable
+// log can support a claim about what happened before forwarding.
+func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 	if c.total == 1 {
 		// A lone deny event such as kill_switch_deny carries no action
 		// field. It is the same denial as when it shares a request id, so
 		// it gets the same verdict.
 		report := explainEventPromoteDeny(c.first, c.blocked > 0)
 		report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
+		if skipped > 0 && report.mcpDirection == "input" {
+			report.mcpDirection = explainEventOutcomeUnknown
+		}
 		return report
 	}
 	report := c.first
@@ -567,6 +574,10 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 		report, primary = *c.delivered, c.deliveredSummary
 	}
 	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
+	// An input refusal on a shared ID cannot rule out earlier work.
+	if report.mcpDirection == "input" {
+		report.mcpDirection = explainEventOutcomeUnknown
+	}
 	if c.primaryOnly {
 		return report
 	}
@@ -676,6 +687,26 @@ func matchedExplainEventFallbackID(raw map[string]any, id string) string {
 	return ""
 }
 
+func explainEventMCPDirection(raw map[string]any, scannerName, matchedField string) string {
+	if raw["protocol"] == "mcp" {
+		switch raw["direction"] {
+		case "response":
+			return "response"
+		case "input":
+			if matchedField == explainEventIDRequest {
+				return "input"
+			}
+		}
+		return explainEventOutcomeUnknown
+	}
+	// Older records may identify MCP but lack the proxy-owned direction.
+	// An HTTP method or a resource name alone cannot establish the route.
+	if strings.HasPrefix(scannerName, "mcp_") || (raw["method"] == "MCP" && raw["resource"] != nil && raw["url"] == nil) {
+		return explainEventOutcomeUnknown
+	}
+	return ""
+}
+
 func buildExplainEventReport(raw map[string]any, id, matchedField string, sanitizer explainEventSanitizer) explainEventReport {
 	eventName := eventFieldString(raw, "event")
 	reason := firstEventField(raw, "reason", "pattern")
@@ -708,7 +739,14 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerBodyDLP:
 		report.unfinished = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
 	}
-	if report.RemediationHint == "" && scannerName != "" {
+	if eventName == string(audit.EventBlocked) {
+		report.mcpDirection = explainEventMCPDirection(raw, scannerName, matchedField)
+	}
+	// Refresh only the old built-in hint. Preserve operator-specific advice
+	// and never rewrite the original audit log.
+	const oldMCPHint = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
+	stale := scannerName == scanner.AuditMCPResponseInspection && eventFieldString(raw, "remediation_hint") == oldMCPHint
+	if scannerName != "" && (report.RemediationHint == "" || stale) {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
 		report.RemediationHint = sanitizer.field(guidance.OperatorKnob)
 	}

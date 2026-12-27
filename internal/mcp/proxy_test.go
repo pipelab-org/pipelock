@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
@@ -4632,24 +4633,320 @@ func TestEmitPendingTimeoutResponses_DrainsTracker(t *testing.T) {
 	if got := tracker.DrainPending(); len(got) != 0 {
 		t.Fatalf("tracker still has pending ids after drain: %q", got)
 	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("no pending tool calls, got %q", logBuf.String())
+	}
+}
+
+func TestPendingToolReplyGuidance(t *testing.T) {
+	t.Run("acknowledgement belongs to one registration", func(t *testing.T) {
+		id := json.RawMessage("1")
+		tracker := NewRequestTracker()
+		call := TrackedRequestOutcome{Method: methodToolsCall}
+		first := tracker.trackOutcome(id, call)
+		if !tracker.markToolAcknowledged(id, first) || tracker.markToolAcknowledged(id, first) {
+			t.Fatal("expected one warning for the acknowledged call")
+		}
+		if _, ok := tracker.takeOwnedOutcome(id, first); !ok {
+			t.Fatal("warning consumed the pending call")
+		}
+		tracker.TrackOutcome(id, call)
+		if tracker.markToolAcknowledged(id, first) {
+			t.Fatal("old acknowledgement matched a new call")
+		}
+		var logs bytes.Buffer
+		emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, "upstream_closed")
+		if !strings.Contains(logs.String(), "Check the destination") {
+			t.Fatal("old acknowledgement suppressed the next call's warning")
+		}
+	})
+	t.Run("bridge scan ended", func(t *testing.T) {
+		id := json.RawMessage(`1`)
+		tracker := NewStrictRequestTrackerFor(id, methodToolsList)
+		var logs bytes.Buffer
+		emitTrackedIncompleteOutcome(&logs, tracker, MCPFrame{ID: id, Method: methodToolsCall}, MCPProxyOpts{})
+		emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, "upstream_closed")
+		if strings.Count(logs.String(), "Check the destination") != 1 {
+			t.Fatalf("want one warning across both cleanup paths, got %q", &logs)
+		}
+	})
+	for _, reason := range []string{"response_timeout", "upstream_closed"} {
+		t.Run(reason, func(t *testing.T) {
+			tracker := NewRequestTracker()
+			var logs, out bytes.Buffer
+			drain := func() {
+				if reason == "response_timeout" {
+					emitPendingTimeoutResponses(transport.NewStdioWriter(&out), &logs, tracker, MCPProxyOpts{})
+				} else {
+					emitPendingIncompleteOutcomes(&logs, tracker, MCPProxyOpts{}, reason)
+				}
+			}
+			tracker.TrackRequest(json.RawMessage(`1`), "tools/list")
+			drain()
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected warning for tool listing: %s", &logs)
+			}
+			tracker.TrackRequest(json.RawMessage(`"private-id"`), methodToolsCall)
+			tracker.TrackRequest(json.RawMessage(`3`), methodToolsCall)
+			drain()
+			drain()
+			if strings.Count(logs.String(), "Check the destination") != 1 || strings.Contains(logs.String(), "private-id") {
+				t.Fatalf("want one recovery message without call details, got %q", &logs)
+			}
+		})
+	}
+}
+
+type stalledReplyWriter struct{ release chan struct{} }
+
+func (w stalledReplyWriter) WriteMessage([]byte) error {
+	<-w.release
+	return io.ErrClosedPipe
+}
+
+// A client that stopped reading can hold the timeout reply until teardown.
+// The operator still needs the warning, so it can't wait for that write.
+func TestPendingToolReplyGuidance_StalledClient(t *testing.T) {
+	tracker := NewRequestTracker()
+	tracker.TrackRequest(json.RawMessage(`1`), methodToolsCall)
+	writer := stalledReplyWriter{release: make(chan struct{})}
+	var logs syncBuffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		emitPendingTimeoutResponses(writer, &logs, tracker, MCPProxyOpts{})
+	}()
+	defer func() {
+		close(writer.release)
+		<-done
+	}()
+	testwait.For(t, 5*time.Second, func() bool {
+		return strings.Contains(logs.String(), "Check the destination")
+	}, "warning while the client reply is stalled")
+}
+
+func TestToolWarningReleasesLogAfterStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newGatedLogWriter()
+		defer sink.Release()
+		logs := &syncWriter{w: sink, bridgeWarning: &atomic.Bool{}}
+		logMissingToolReply(logs)
+		synctest.Wait()
+		if _, err := logs.Write([]byte("busy")); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write behind stalled warning: %v", err)
+		}
+		logMissingToolReply(logs)
+		sink.Release()
+		synctest.Wait()
+		if _, err := logs.Write([]byte("resumed")); err != nil {
+			t.Fatal(err)
+		}
+		if got := sink.String(); got != missingToolReplyWarning+"resumed" {
+			t.Fatalf("unexpected queued or missing diagnostics: %q", got)
+		}
+	})
+}
+
+type warningOnlyStallWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	buf     syncBuffer
+}
+
+func (w *warningOnlyStallWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Check the destination")) {
+		w.once.Do(func() { close(w.entered) })
+		<-w.release
+	}
+	return w.buf.Write(p)
+}
+
+// A stalled stderr warning must not prevent pending stdio timeout outcomes from
+// settling when the client timeout reply write fails.
+func TestEmitPendingTimeoutResponses_FailedWriteSettlesWhenWarningStalled(t *testing.T) {
+	for _, stalled := range []bool{true, false} {
+		name := "working_log"
+		if stalled {
+			name = "stalled_warning"
+		}
+		t.Run(name, func(t *testing.T) {
+			var opts MCPProxyOpts
+			h := openReceiptHarness(t, &opts, true)
+			tracker := NewRequestTracker()
+			trackIntent := func(id, method, target string) {
+				t.Helper()
+				actionID := receipt.NewActionID()
+				r := receipt.EmitOpts{
+					ActionID:      actionID,
+					Verdict:       config.ActionAllow,
+					Layer:         "mcp_input",
+					Transport:     transportMCPStdio,
+					MCPMethod:     method,
+					Target:        target,
+					ToolName:      target,
+					PolicyHash:    mcpTestPolicyHash,
+					DecisionPhase: receipt.DecisionPhaseIntent,
+				}
+				if err := h.v1.Emit(r); err != nil {
+					t.Fatal(err)
+				}
+				tracker.TrackOutcome(json.RawMessage(id), TrackedRequestOutcome{
+					Method:  method,
+					Receipt: r,
+				})
+			}
+			trackIntent("1", methodToolsCall, "echo")
+			trackIntent("2", methodToolsList, methodToolsList)
+
+			var workingBuf syncBuffer
+			var logSink *warningOnlyStallWriter
+			var logW io.Writer
+			if stalled {
+				logSink = &warningOnlyStallWriter{
+					entered: make(chan struct{}),
+					release: make(chan struct{}),
+				}
+				defer close(logSink.release)
+				logW = &syncWriter{w: logSink}
+			} else {
+				logW = &syncWriter{w: &workingBuf}
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				emitPendingTimeoutResponses(transport.NewStdioWriter(&errWriter{}), logW, tracker, opts)
+			}()
+			if stalled {
+				select {
+				case <-logSink.entered:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("expected warning write to enter stalled sink")
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("emitPendingTimeoutResponses blocked behind stalled warning")
+			}
+
+			if !stalled {
+				got := workingBuf.String()
+				if strings.Count(got, "Check the destination") != 1 {
+					t.Errorf("working log missing warning: %q", got)
+				}
+				if strings.Count(got, "pipelock: failed to send timeout response") != 2 {
+					t.Errorf("working log missing timeout reply failure lines: %q", got)
+				}
+			}
+			assertBridgeIntentsPaired(t, h.dir)
+		})
+	}
+}
+
+// When a diagnostic finishes before the flush deadline, wait() must still
+// report true even if the caller arrives after the deadline has elapsed.
+func TestStartLogWrite_CompletedBeforeDeadlineWins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for range 32 {
+			wait := startLogWrite(func() {})
+			<-time.After(2 * logFlushGrace)
+			synctest.Wait()
+			if !wait() {
+				t.Fatal("completed log write reported timed out after deadline elapsed")
+			}
+		}
+	})
+}
+
+type shortErrWriter struct{}
+
+func (shortErrWriter) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
+
+// A stalled destination warning emitted during a downstream write failure must
+// not block RunProxy teardown or settlement of other pending requests.
+func TestRunProxy_DownstreamWriteFailureCompletesTeardownWhileWarningStalled(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("shell subprocess test requires unix")
+	}
+	var opts MCPProxyOpts
+	h := openReceiptHarness(t, &opts, true)
+	opts.Scanner = testScannerWithAction(t, config.ActionWarn)
+	opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionWarn}
+	opts.Transport = transportMCPStdio
+
+	// Server reads both requests, answers only request 1, and stays open waiting
+	// for EOF so teardown must actively kill it and drain request 2.
+	cmdArgs := []string{
+		"sh", "-c",
+		`read -r _; read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[]}}'; exec cat >/dev/null`,
+	}
+	in := strings.NewReader(
+		makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]any{}}) + "\n" +
+			makeRequest(2, methodToolsCall, map[string]any{"name": "other", "arguments": map[string]any{}}) + "\n",
+	)
+	logSink := &warningOnlyStallWriter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(logSink.release)
+
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(10*time.Second))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunProxy(ctx, in, shortErrWriter{}, logSink, cmdArgs, opts)
+	}()
+	select {
+	case <-logSink.entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("expected destination warning to enter stalled sink")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected downstream write error from RunProxy")
+		}
+	case <-time.After(testwait.Deadline(8 * time.Second)):
+		t.Fatal("RunProxy teardown blocked behind stalled warning")
+	}
+	assertBridgeIntentsPaired(t, h.dir)
+}
+
+func TestEmitRequestScopedTimeout_StalledLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := json.RawMessage("7")
+		tracker := NewStrictRequestTrackerFor(id, methodToolsCall)
+		logs := newBlockingWriter()
+		defer logs.unblock()
+		var out syncBuffer
+		request := MCPFrame{ID: id, Method: methodToolsCall}
+		go emitRequestScopedTimeout(&closeTrackingReader{}, transport.NewStdioWriter(&out), logs, tracker, request, "request timed out", MCPProxyOpts{})
+		synctest.Wait()
+		assertLocalMCPErrors(t, out.String(), "7")
+	})
 }
 
 func TestEmitRequestScopedTimeout(t *testing.T) {
 	tests := []struct {
 		name    string
 		id      json.RawMessage
-		trackID bool
+		pending string
+		method  string
 		wantOut string
 	}{
-		{name: "tracked request", id: json.RawMessage(`7`), trackID: true, wantOut: `"id":7`},
+		{name: "tracked request", id: json.RawMessage(`7`), pending: methodToolsCall, method: methodToolsCall, wantOut: `"id":7`},
+		{name: "call reuses listing ID", id: json.RawMessage(`7`), pending: methodToolsList, method: methodToolsCall, wantOut: `"id":7`},
+		{name: "listing reuses call ID", id: json.RawMessage(`7`), pending: methodToolsCall, method: methodToolsList, wantOut: `"id":7`},
 		{name: "explicit null id", id: json.RawMessage(jsonrpc.Null), wantOut: `"id":null`},
 		{name: "notification without id", id: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := NewRequestTracker()
-			if tt.trackID {
-				tracker.Track(tt.id)
+			if tt.pending != "" {
+				tracker.TrackRequest(tt.id, tt.pending)
 			}
 			reader := &closeTrackingReader{}
 			var out, logBuf bytes.Buffer
@@ -4659,7 +4956,7 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 				transport.NewStdioWriter(&out),
 				&logBuf,
 				tracker,
-				tt.id,
+				MCPFrame{ID: tt.id, Method: tt.method},
 				"pipelock: upstream response timeout; failed request closed, session continues",
 				MCPProxyOpts{},
 			)
@@ -4680,6 +4977,9 @@ func TestEmitRequestScopedTimeout(t *testing.T) {
 			}
 			if !strings.Contains(logBuf.String(), "upstream response timeout") {
 				t.Fatalf("expected timeout log, got: %s", logBuf.String())
+			}
+			if strings.Contains(logBuf.String(), "Check the destination") != (tt.method == methodToolsCall) {
+				t.Fatalf("expected recovery guidance only for this POST's tool call, got %q", logBuf.String())
 			}
 		})
 	}

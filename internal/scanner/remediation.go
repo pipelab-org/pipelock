@@ -236,7 +236,7 @@ const (
 	mcpHeaderDLPOperatorKnob               = "Remove the matched credential from the MCP listener request header. Header values are checked by text DLP, including Authorization by default and Last-Event-ID, Mcp-Param-*, and Mcp-Session-Id regardless of generic header selection. `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and `ignore_headers` select full DLP on other headers, while forwarded listener headers retain the immutable core DLP floor when header scanning is enabled; `mcp_input_scanning.action` and URL DLP `exempt_domains` do not govern this gate. Supply upstream credentials with the operator's `--header` option instead of client headers."
 	mcpHeaderInjectionOperatorKnob         = "Correct the instruction in the decoded Mcp-Param-* listener request header. Only those decoded parameter values receive response injection scanning; `request_body_scanning` header selection does not disable it. Investigate the matched pattern before changing response scanning globally."
 	mcpHeaderInspectionOperatorKnob        = "The decoded MCP parameter header could not be scanned. Correct its encoding or restore scanner health and retry; suppression cannot make it scannable."
-	mcpResponseInspectionOperatorKnob      = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
+	mcpResponseInspectionOperatorKnob      = "Check the destination before repeating the action. Inspect the MCP response format and scanner health. Pattern suppression cannot repair a failed inspection."
 	mcpProtocolOperatorKnob                = "Send one JSON-RPC request at a time. MCP batch requests are unsupported; no scanner or policy setting enables them."
 	mcpRedirectOperatorKnob                = "Inspect the matched `mcp_tool_policy.rules` redirect rule and its `mcp_tool_policy.redirect_profiles` entry. Use a supported single request and restore the named handler; a missing profile or failed handler blocks locally."
 	mcpRedirectOutputDLPOperatorKnob       = "Remove the matched credential from the redirect handler output. Inspect the configured `mcp_tool_policy.redirect_profiles` handler; request-side MCP input settings do not control its response."
@@ -1094,6 +1094,14 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	// reason so hot-path blocks such as URL length do not allocate a lowercase
 	// copy that no branch will inspect.
 	switch label {
+	case AuditMCPResponseInspection:
+		if reason == "response_timeout" {
+			return RemediationGuidance{
+				OperatorKnob: "Pipelock timed out waiting for the MCP reply. Check the destination for the intended change before repeating the action.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		}
+		return GuidanceFor(label)
 	case ScannerParser:
 		// These prefixes are emitted by request-body inspection when its
 		// configured read ceiling prevents complete scanning.

@@ -828,6 +828,7 @@ func TestGuidanceForResultRemainingReasonRoutes(t *testing.T) {
 		{"reverse allowed paths", AuditReverseSubmit, "path not in allowed_paths", "allowed_paths[].exact"},
 		{"reverse body cap", AuditReverseSubmit, "body exceeds submit limit", "submit gate enforces their minimum"},
 		{"reverse raw path", AuditReverseSubmit, "raw path is not canonical", "encoded traversal"},
+		{"MCP timeout", AuditMCPResponseInspection, "response_timeout", "timed out"},
 		{"response inflight", AuditResponseScan, "size-exempt response scan inflight limit", "size_exempt_scan_max_inflight_bytes"},
 		{"response size-exempt", AuditResponseScan, "size-exempt response too large", "size_exempt_scan_max_bytes"},
 		{"response oversized", AuditResponseScan, "oversized upstream body", "transport response ceiling"},
@@ -1077,6 +1078,7 @@ func TestMCPRemediationReasonPrerequisites(t *testing.T) {
 		immutable           bool
 	}{
 		{AuditContract, "MCP contract evaluation failed", "Restore the active contract loader", false},
+		{AuditMCPResponseInspection, "MCP response scan failed", "Check the destination", false},
 		{AuditA2AScan, "A2A input could not be inspected", "does not override a failed inspection", false},
 		{AuditA2AScan, "A2A input URL check refused", "cloud metadata and core-critical destination blocks remain enforced", false},
 		{AuditA2AScan, "A2A input inspection budget exceeded", "budget-only refusal after fallback scanning", false},

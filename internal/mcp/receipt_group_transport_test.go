@@ -236,7 +236,7 @@ func TestMCPStreamOutcomesKeepAdmissionShard(t *testing.T) {
 			case "tracked_upstream":
 				tracker := NewRequestTracker()
 				tracker.TrackOutcome(json.RawMessage(`1`), TrackedRequestOutcome{Receipt: intent})
-				emitTrackedStreamError(context.Background(), &log, tracker, json.RawMessage(`1`), opts, transport.ErrIncompleteResponse)
+				emitTrackedStreamError(context.Background(), &log, tracker, MCPFrame{ID: json.RawMessage(`1`)}, opts, transport.ErrIncompleteResponse)
 			}
 			if err := rec.Close(); err != nil {
 				t.Fatal(err)
