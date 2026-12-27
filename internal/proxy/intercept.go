@@ -2969,7 +2969,7 @@ func newInterceptHandler(
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, ic.Scanner, sseOpts)
-			responseFindingKinds = finishedSSEFindingKinds(responseFindingKinds, streamErr)
+			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {

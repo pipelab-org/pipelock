@@ -70,7 +70,7 @@ func TestFinishedSSEFindingKindsAddsIncompleteOnlyForUnfinishedExcusedPair(t *te
 		{name: "pair plus enforcing content", recorded: []session.HostileFindingKind{session.FindingWording, session.FindingDLP}, err: readErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := finishedSSEFindingKinds(tc.recorded, tc.err)
+			got := finishedSSEFindingKinds(t.Context(), tc.recorded, tc.err)
 			if has := slices.Contains(got, session.FindingInspectionIncomplete); has != tc.incomplete {
 				t.Fatalf("finished kinds=%v, want incomplete=%t", got, tc.incomplete)
 			}
@@ -96,7 +96,7 @@ func TestFinishedSSEFindingKindsDoesNotTreatA2APolicyStopAsUnreadScan(t *testing
 	if !errors.Is(err, mcp.ErrA2AStreamFinding) || !slices.Contains(recorded, session.FindingDLPInformational) {
 		t.Fatalf("A2A block err=%v findings=%v, want a policy stop after informational card evidence", err, recorded)
 	}
-	kinds := finishedSSEFindingKinds(recorded, err)
+	kinds := finishedSSEFindingKinds(t.Context(), recorded, err)
 	if !slices.Contains(kinds, session.FindingWording) || slices.Contains(kinds, session.FindingInspectionIncomplete) {
 		t.Fatalf("A2A policy stop kinds=%v, want wording without an unread-scan marker", kinds)
 	}

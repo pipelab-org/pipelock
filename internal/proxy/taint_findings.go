@@ -4,9 +4,11 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"slices"
 
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -40,17 +42,16 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 	return nil
 }
 
-// finishedSSEFindingKinds adds how a stream ended to the kinds it recorded. A
-// scan that could not finish says nothing by itself: the unread event was not
-// delivered. But wording is only excused beside evidence that is not a secret
-// when the whole stream was read, so there the unread rest counts.
-func finishedSSEFindingKinds(recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
+// finishedSSEFindingKinds adds how a stream ended to the kinds it recorded. An
+// early end says nothing by itself: no unread event was delivered. But wording
+// is only excused beside evidence that is not a secret when the whole stream
+// was read, so there an unread rest counts, whether the scan could not finish or
+// the upstream broke off. A finding ends a stream on purpose, and a client that
+// goes away, as when a user stops a reply, says nothing about the content.
+func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
 	kinds := session.MergeFindingKinds(recorded, sseTaintFindingKinds(err))
-	// A non-finding error means the stream did not reach clean EOF. This covers
-	// upstream read failures, cancellation and downstream write failures without
-	// changing their transport outcome classification. A finding error is an
-	// intentional policy stop, not evidence of an unread tail.
-	if err != nil && !IsSSEStreamFinding(err) && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
+	unread := err != nil && !IsSSEStreamFinding(err) && (IsSSEStreamScanError(err) || httpstream.Reason(ctx, err) != httpstream.Cancelled)
+	if unread && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	}
 	return kinds
