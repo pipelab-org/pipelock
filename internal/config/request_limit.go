@@ -62,8 +62,14 @@ func (l *RequestLimit) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
 	case "!!int", "!!float":
 		var n int
-		if err := node.Decode(&n); err != nil || n < 0 || node.Value[0] == '-' {
+		if err := node.Decode(&n); err != nil || node.Value[0] == '-' {
 			return fmt.Errorf("line %d: %w", node.Line, errRequestLimit)
+		}
+		// yaml.v3 can convert a positive float at the integer boundary to a
+		// negative int. The previous field took the default in that case.
+		// Keep that numeric compatibility without accepting negative input.
+		if n < 0 {
+			n = 0
 		}
 		*l = RequestLimit(n)
 		return nil

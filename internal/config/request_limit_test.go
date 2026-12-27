@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -93,6 +94,21 @@ func TestShippedRequestLimits(t *testing.T) {
 		if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != limit {
 			t.Errorf("%s limit = %v, want %v", name, got, limit)
 		}
+	}
+}
+
+// yaml.v3 converts this positive float at the int64 boundary to a negative
+// integer. Before RequestLimit, ApplyDefaults replaced that value with 60.
+func TestRequestLimitPreservesPositiveFloatBoundaryDefault(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("the previous integer decoder refused this value on 32-bit systems")
+	}
+	cfg, err := loadRequestLimit(t, requestLimitYAML("    max_requests_per_minute: 9.223372036854775807e18\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != config.DefaultRequestLimit {
+		t.Fatalf("limit = %v, want the previous default %v", got, config.DefaultRequestLimit)
 	}
 }
 
