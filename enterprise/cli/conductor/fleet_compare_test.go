@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -358,16 +359,16 @@ func TestFleetCompareBindsBothReads(t *testing.T) {
 				return err
 			}
 			var r comparisonResult
-			if err := r.verifyHistory(walk, dir, key, batches); !errors.Is(err, tc.want) || reads != 2 {
+			if err := r.verifyHistory(t.Context(), walk, dir, key, batches); !errors.Is(err, tc.want) || reads != 2 {
 				t.Fatalf("read %d times, got %v, want %v", reads, err, tc.want)
 			}
 		})
 	}
 	var r comparisonResult
-	if err := r.verifyHistory(history, dir, key, batches); err != nil {
+	if err := r.verifyHistory(t.Context(), history, dir, key, batches); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.verifyHistory(history, dir, key, batches); !errors.Is(err, recorder.ErrEvidenceRefused) {
+	if err := r.verifyHistory(t.Context(), history, dir, key, batches); !errors.Is(err, recorder.ErrEvidenceRefused) {
 		t.Fatalf("accepted the same run twice: %v", err)
 	}
 }
@@ -1016,6 +1017,27 @@ func TestFleetCompareClosedGroupMember(t *testing.T) {
 		if _, err := wrong.run(t, t.Context()); !errors.Is(err, errComparisonGroup) ||
 			errors.Is(err, recorder.ErrTornTail) || !strings.Contains(err.Error(), "--recorder-key") {
 			t.Fatalf("wrong group key: %v", err)
+		}
+	})
+	t.Run("unreadable sibling", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs enforced file permissions")
+		}
+		if err := os.Chmod(file(0), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(file(0), 0o600) })
+		_, err := f.run(t, t.Context())
+		if !errors.Is(err, fs.ErrPermission) || errors.Is(err, recorder.ErrEvidenceRefused) ||
+			strings.Contains(err.Error(), open.Shards[0].SessionID) {
+			t.Fatalf("unreadable sibling: %v", err)
+		}
+	})
+	t.Run("group read failure after discovery", func(t *testing.T) {
+		wrapped := fmt.Errorf("%w: %w", errComparisonGroup, receipt.ErrReceiptGroupUnavailable)
+		err := comparisonReadError("recorder", wrapped)
+		if !errors.Is(err, receipt.ErrReceiptGroupUnavailable) || errors.Is(err, recorder.ErrEvidenceRefused) {
+			t.Fatalf("read failure reported as failed verification: %v", err)
 		}
 	})
 	t.Run("malformed sibling after a valid close", func(t *testing.T) {

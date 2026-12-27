@@ -178,6 +178,17 @@ func oracleLegacyChain(t *testing.T) []byte {
 	return oracleReadFile(t, filepath.Join(dir, "evidence-proxy-0.jsonl"))
 }
 
+// probeReplacer expands the placeholders shared by both probe runners.
+func probeReplacer(t *testing.T, fixture oracleFixture, args []string, dir, file, config, side string) *strings.Replacer {
+	t.Helper()
+	pubPath := filepath.Join(side, "recorder.pub")
+	if slices.Contains(args, "$pubfile") {
+		oracleWriteFile(t, pubPath, []byte(fixture.key))
+	}
+	return strings.NewReplacer("$dir", dir, "$file", file, "$pubfile", pubPath, "$pub", fixture.key,
+		"$keyfile", fixture.keyFile, "$config", config, "$tmp", side)
+}
+
 func runReceiptProbe(t *testing.T, run func([]string, io.Writer) int, name string, probe ReceiptProbe, fixture oracleFixture, location string) {
 	t.Helper()
 	side := t.TempDir()
@@ -188,12 +199,7 @@ func runReceiptProbe(t *testing.T, run func([]string, io.Writer) int, name strin
 			fixture.dir, fixture.keyFile, filepath.Dir(fixture.dir), fixture.file)
 	}
 	oracleWriteFile(t, configPath, []byte(config))
-	pubPath := filepath.Join(side, "recorder.pub")
-	if slices.Contains(probe.Args, "$pubfile") {
-		oracleWriteFile(t, pubPath, []byte(fixture.key))
-	}
-	replace := strings.NewReplacer("$dir", fixture.dir, "$file", fixture.file, "$pubfile", pubPath, "$pub", fixture.key,
-		"$keyfile", fixture.keyFile, "$config", configPath, "$tmp", side)
+	replace := probeReplacer(t, fixture, probe.Args, fixture.dir, fixture.file, configPath, side)
 	args := strings.Fields(name)
 	for _, arg := range probe.Args {
 		args = append(args, replace.Replace(arg))

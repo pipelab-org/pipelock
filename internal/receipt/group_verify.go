@@ -4,6 +4,7 @@
 package receipt
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -68,18 +69,27 @@ func (r ReceiptGroupResult) predecessorError() error {
 // closed shard with bounded per-shard memory. It returns a verdict rather than
 // making an incomplete group look like a valid single session.
 func VerifyReceiptGroup(dir, groupID string, trusted []string) ReceiptGroupResult {
+	return verifyReceiptGroupUntil(dir, groupID, trusted, nil)
+}
+
+func verifyReceiptGroupUntil(dir, groupID string, trusted []string, canceled func() error) ReceiptGroupResult {
 	if err := recorder.RefuseReceiptDirectory(dir); err != nil {
 		result := ReceiptGroupResult{GroupID: groupID, Verdict: GroupInvalid}
 		result.setReadError(err)
 		return result
 	}
-	return verifyReceiptGroupWithIndex(dir, groupID, trusted, nil)
+	return verifyReceiptGroupScoped(dir, groupID, trusted, groupVerifyScope{canceled: canceled})
 }
+
+// ErrReceiptGroupUnavailable means part of a group could not be read, so
+// verification reached no verdict. It names no file, session or cause.
+var ErrReceiptGroupUnavailable = errors.New("receipt group could not be read")
 
 // VerifyClosedGroupMember checks a session against the complete signed
 // group in dir. The first entry only locates the group. The walk must
-// supply the entire member, including that first entry.
-func VerifyClosedGroupMember(dir string, first recorder.Entry, trusted []string, walk func(func(recorder.Entry) error) error) error {
+// supply the entire member, including that first entry. Cancellation takes
+// effect between shards.
+func VerifyClosedGroupMember(ctx context.Context, dir string, first recorder.Entry, trusted []string, walk func(func(recorder.Entry) error) error) error {
 	if walk == nil {
 		return errors.New("receipt group member is empty")
 	}
@@ -87,8 +97,18 @@ func VerifyClosedGroupMember(dir string, first recorder.Entry, trusted []string,
 	if err != nil || !ok {
 		return errors.New("invalid receipt group gate")
 	}
-	result := VerifyReceiptGroup(dir, gate.GroupID, trusted)
+	result := verifyReceiptGroupUntil(dir, gate.GroupID, trusted, ctx.Err)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if result.Verdict != GroupValid {
+		// Unreadable evidence is not a failed verification.
+		if result.readIncomplete {
+			if result.cause == nil || errors.Is(result.cause, recorder.ErrEvidenceChanged) {
+				return recorder.ErrEvidenceChanged
+			}
+			return ErrReceiptGroupUnavailable
+		}
 		// A torn line can be in any member. Keep only the reason, never
 		// a path or byte offset from a different recording.
 		if errors.Is(result.cause, recorder.ErrTornTail) {
@@ -169,6 +189,22 @@ type groupVerifyScope struct {
 	index    groupAELBatchIndex
 	ceremony *startupGroupVerification
 	excluded map[string]bool
+	// canceled, when set, stops the work between shards without a verdict.
+	canceled func() error
+}
+
+func (scope groupVerifyScope) stop(result *ReceiptGroupResult) bool {
+	if scope.canceled == nil {
+		return false
+	}
+	err := scope.canceled()
+	if err == nil {
+		return false
+	}
+	result.setReadError(err)
+	result.Verdict = GroupIncomplete
+	result.readIncomplete = true
+	return true
 }
 
 func (scope groupVerifyScope) read(dir, name string) ([]byte, error) {
@@ -294,6 +330,9 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 	closeSum := sha256.Sum256(closeBytes)
 	result.CloseManifestSHA = hex.EncodeToString(closeSum[:])
 	for i, claimed := range closed.Shards {
+		if scope.stop(&result) {
+			return result
+		}
 		actual, err := scope.head(dir, open, result.OpenManifestSHA, i)
 		if err != nil {
 			result.setReadError(fmt.Errorf("receipt group shard %d: %w", i, err))
@@ -318,6 +357,9 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 	}
 	if err := verifyGroupTransitionInventoryLinksScoped(dir, result.OpenManifestSHA, result.CloseManifestSHA, trusted, true, scope); err != nil {
 		result.setReadError(err)
+		return result
+	}
+	if scope.stop(&result) {
 		return result
 	}
 	aelErr := verifyGroupAELUsing(dir, open, trusted, false, index, ceremony)

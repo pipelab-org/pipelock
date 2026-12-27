@@ -45,6 +45,10 @@ func comparisonReadError(source string, err error) error {
 	if errors.Is(err, recorder.ErrTornTail) {
 		return fmt.Errorf("%s: %w: %w (missing final newline, keep the original files unchanged)", source, recorder.ErrEvidenceRefused, recorder.ErrTornTail)
 	}
+	// Check this before the group refusal that wraps it.
+	if errors.Is(err, receipt.ErrReceiptGroupUnavailable) {
+		return fmt.Errorf("%s: %w (check file access and storage, keep the complete group and try again)", source, receipt.ErrReceiptGroupUnavailable)
+	}
 	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged, errComparisonRecorder, errComparisonGroup} {
 		if errors.Is(err, reason) {
 			return fmt.Errorf("%s: %w", source, reason)
@@ -81,7 +85,7 @@ func (result *comparisonResult) readHistory(ctx context.Context, opts fleetCompa
 			return err
 		}
 		err := recorder.WithSessionHistorySnapshot(loc, opts.session, func() error {
-			return result.verifyHistory(comparisonHistory(ctx, loc, opts.session), loc.Dir, key, batches)
+			return result.verifyHistory(ctx, comparisonHistory(ctx, loc, opts.session), loc.Dir, key, batches)
 		})
 		if err != nil {
 			return comparisonReadError("recorder", err)
@@ -101,7 +105,7 @@ func (walk comparisonWalk) hashing(h hash.Hash) comparisonWalk {
 	}
 }
 
-func (result *comparisonResult) verifyHistory(walk comparisonWalk, dir string, key ed25519.PublicKey, batches []fleetreceipt.SourceBatch) error {
+func (result *comparisonResult) verifyHistory(ctx context.Context, walk comparisonWalk, dir string, key ed25519.PublicKey, batches []fleetreceipt.SourceBatch) error {
 	lookahead, actual := sha256.New(), sha256.New()
 	next, stop := iter.Pull2(walk.hashing(lookahead).boundaries)
 	defer stop()
@@ -134,7 +138,7 @@ func (result *comparisonResult) verifyHistory(walk comparisonWalk, dir string, k
 		return walkErr
 	}
 	if first.Type == recorder.GroupGateEntryType {
-		err = receipt.VerifyClosedGroupMember(dir, first, trusted, verify)
+		err = receipt.VerifyClosedGroupMember(ctx, dir, first, trusted, verify)
 		result.LocalEndProven = err == nil
 	} else {
 		result.LocalEndProven, err = clisigning.VerifyRecorderEndStream(trusted, verify)
