@@ -128,7 +128,7 @@ Examples:
 	cmd.Flags().BoolVar(&inPlace, "in-place", false, "modify input file in-place (atomic write)")
 	cmd.Flags().BoolVar(&backup, "backup", false, "create .bak before in-place modification")
 	cmd.Flags().StringVar(&pipelockBin, "pipelock-bin", defaultPipelockBin, "path to pipelock binary in output")
-	cmd.Flags().StringVarP(&configPath, "config", "c", "pipelock.yaml", "path to pipelock config in output")
+	cmd.Flags().StringVarP(&configPath, "config", "c", "pipelock.yaml", "target config path written to output (checked by the proxy at launch, not by this generator)")
 	return cmd
 }
 

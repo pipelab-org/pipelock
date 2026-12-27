@@ -1379,7 +1379,7 @@ func TestZedRemove_MalformedMetadata(t *testing.T) {
 func TestZedInstall_ConfigFlagPassthrough(t *testing.T) {
 	path := writeZedFile(t, testZedStdioConfig)
 	cfgFile := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(cfgFile, []byte("mode: enforce\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgFile, []byte("mode: balanced\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

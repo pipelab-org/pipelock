@@ -254,7 +254,10 @@ func installMCPOnly(cmd *cobra.Command, opts *installOptions) error {
 			opts.PluginRoot)
 	}
 
-	configFile := mcpProxyConfigForWrap(cmd, opts.PipelockConfig)
+	configFile, err := cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), opts.PipelockConfig, "--pipelock-config")
+	if err != nil {
+		return err
+	}
 
 	wrapped := 0
 	skipped := 0
@@ -326,24 +329,6 @@ func installMCPOnly(cmd *cobra.Command, opts *installOptions) error {
 	_, _ = fmt.Fprintln(out, "pipelock: coverage = partial (MCP server traffic only; terminal/file/browser/gateway NOT scanned)")
 	_, _ = fmt.Fprintln(out, "pipelock: use --mode full to also scan non-MCP tool events via the plugin")
 	return nil
-}
-
-// mcpProxyConfigForWrap returns the config path embedded into wrapped MCP
-// proxy invocations. Explicit --pipelock-config wins; otherwise mirror the
-// setup installers and discover the standard pipelock config path so a wrap
-// does not silently spawn proxies that ignore the operator's settings and
-// record no receipts.
-func mcpProxyConfigForWrap(cmd *cobra.Command, explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	if discovered := cliutil.DiscoverConfigPath(); discovered != "" {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: using config %s for wrapped MCP proxy\n", discovered)
-		return discovered
-	}
-	_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
-		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --pipelock-config explicitly or place a config at one of the standard locations to use your own settings.")
-	return ""
 }
 
 // resolvePipelockExe resolves the absolute pipelock binary path to embed in the

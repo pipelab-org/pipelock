@@ -557,3 +557,38 @@ func TestResolveMCPConfigForInstall(t *testing.T) {
 		t.Fatalf("repaired config = %+v, %v", got, err)
 	}
 }
+
+// With no config anywhere, an installer must not tell the operator that MCP
+// scanning is off: the wrapped proxy turns it on. It must say what is missing.
+func TestMCPDefaultsWarning(t *testing.T) {
+	var stderr bytes.Buffer
+	warnMCPDefaults(&stderr, "--config")
+	for _, want := range []string{
+		"no pipelock config found",
+		"MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded.",
+		"Pass --config",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("warning %q does not contain %q", stderr.String(), want)
+		}
+	}
+}
+
+func TestResolveMCPWrapperPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var w bytes.Buffer
+	const name = "policy file.yaml"
+	got, err := ResolveMCPWrapperPath(&w, name, "--config")
+	if err != nil || !filepath.IsAbs(got) || filepath.Base(got) != name || !strings.Contains(w.String(), "cannot start until") {
+		t.Fatalf("future file = %q, %v, warning %q", got, err, w.String())
+	}
+	if err := os.WriteFile(name, []byte("mode: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", got)
+	for _, path := range []string{name, ""} {
+		if _, err := ResolveMCPWrapperPath(&w, path, "--config"); err == nil {
+			t.Fatalf("invalid config %q accepted", path)
+		}
+	}
+}
