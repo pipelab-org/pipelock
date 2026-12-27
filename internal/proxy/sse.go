@@ -50,6 +50,35 @@ func IsSSECompressed(h http.Header) bool {
 	return responseencoding.HasNonIdentityContentEncoding(h)
 }
 
+// abortSSEStream preserves the upstream status even if no event was
+// delivered, but prevents a clean end of body after a failed stream.
+func abortSSEStream(ctx context.Context, flusher http.Flusher, err error) {
+	if flusher != nil {
+		flusher.Flush()
+	}
+	_ = httpstream.Abort(ctx, err)
+}
+
+// effectiveSSEAction resolves the SSE default before comparing policies.
+// An omitted YAML action means block, but StricterAction ignores empty values.
+func effectiveSSEAction(cfg *config.Config, isA2A bool) string {
+	sse := cfg.ResponseScanning.SSEStreaming
+	if sse.Action == "" {
+		sse.Action = config.ActionBlock
+	}
+	if !isA2A {
+		return sse.Action
+	}
+	action := cfg.A2AScanning.Action
+	if cfg.ResponseScanning.Enabled {
+		action = config.StricterAction(cfg.ResponseScanning.Action, action)
+	}
+	if sse.Enabled {
+		action = config.StricterAction(sse.Action, action)
+	}
+	return action
+}
+
 // SSEDispatchOptions selects which streaming scanner runs for an SSE
 // response. Exactly one of A2A and Generic is consulted at a time:
 // IsA2A=true picks the A2A field-aware scanner, otherwise the generic
@@ -61,6 +90,9 @@ type SSEDispatchOptions struct {
 	A2A             *config.A2AScanning
 	GenericSSE      *config.GenericSSEScanning
 	Generic         mcp.GenericSSEScanOptions
+	// A2AHoldback holds A2A events because the stream's effective action, the
+	// strictest of the A2A, response and event-stream actions, is not warn.
+	A2AHoldback bool
 	// OnDelivery, when set, runs before and after client writes and flushes
 	// on whichever scanner runs (A2A, generic, or pass-through). Transports
 	// use it to record exposure under the task current at each check. It runs
@@ -200,7 +232,7 @@ func DispatchSSEScan(
 	}
 	var err error
 	if opts.IsA2A {
-		err = mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic})
+		err = mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic, Holdback: opts.A2AHoldback})
 	} else {
 		err = mcp.ScanGenericSSEStreamWithOptions(ctx, body, w, flusher, sc, opts.GenericSSE, opts.Generic)
 	}

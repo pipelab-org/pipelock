@@ -231,6 +231,7 @@ type httpTaskPermissionRecorder struct {
 	checks    int
 	expireAt  int
 	expired   atomic.Bool
+	onCheck   func(int)
 }
 
 func (r *httpTaskPermissionRecorder) BindTaskSubject(subject string) {
@@ -251,6 +252,9 @@ func (r *httpTaskPermissionRecorder) TaskPolicySnapshot(subject string, action s
 	r.checks++
 	checks := r.checks
 	r.subjectMu.Unlock()
+	if r.onCheck != nil {
+		r.onCheck(checks)
+	}
 	matched := subject != "" && subject == bound && action == r.action && !r.rotated.Load() && !r.expired.Load()
 	if r.expireAt > 0 && checks >= r.expireAt {
 		matched = false
@@ -1355,5 +1359,51 @@ func TestMCPAfterHostileOverrideExcludesSecretExecAndRedirectBelowHostile(t *tes
 	}
 	if reason := mcpTaskReleaseRefusal(cleanOpts, writeFrame, cleanAdmitted, true); reason != "" {
 		t.Fatalf("clean-session redirected release = %q, want allow", reason)
+	}
+}
+
+// A call cancelled after it was registered and before it was written never
+// reached the server, so teardown must not tell the operator to go check it.
+func TestWSCancelBeforeSendOmitsUnknownOutcomeWarning(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	rec := &httpTaskPermissionRecorder{}
+	rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
+	opts := MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), TaintCfg: &cfg.Taint, Rec: rec,
+		Store: taskPermissionTestStore{rec: rec}, ServerBinding: "test-server", taskSubject: "verified-worker",
+	}
+	msg := []byte(deferKillTestCall)
+	rec.BindTaskSubject(opts.taskSubject)
+	rec.action = mcpTaskAction(opts, ParseMCPFrame(msg))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The last task-permission check is the recheck that follows registration.
+	const afterRegistration = 4
+	rec.onCheck = func(check int) {
+		if check == afterRegistration {
+			cancel()
+		}
+	}
+	var sent atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, err := gobwasutil.ReadClientData(conn); err == nil {
+			sent.Store(true)
+		}
+	}))
+	defer upstream.Close()
+	var logs syncBuffer
+	err := RunWSProxy(ctx, bytes.NewReader(append(msg, '\n')), io.Discard, &logs,
+		"ws"+strings.TrimPrefix(upstream.URL, "http"), opts)
+	if rec.checks != afterRegistration || sent.Load() {
+		t.Fatalf("checks=%d sent=%t err=%v logs=%q, want cancellation before the send", rec.checks, sent.Load(), err, logs.String())
+	}
+	if strings.Contains(logs.String(), "Check the destination") {
+		t.Errorf("missing-reply warning for an unsent call: %s", logs.String())
 	}
 }

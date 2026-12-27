@@ -5,7 +5,8 @@
 # SSE streaming scan verification for examples/sse-streaming-scan/
 #
 # Starts a local SSE upstream + pipelock reverse_proxy. Asserts clean events
-# pass and injection truncates the stream so "never reached" is absent.
+# pass, and that an injection ends the stream without delivering the held
+# event before it, the injection, or anything after it.
 #
 # Usage:
 #   ./verify.sh
@@ -186,10 +187,11 @@ fi
 # -- Test 4: injection truncates ----------------------------------------------
 step "Test 4: injection event terminates stream"
 # Truncation closes the connection mid-transfer; curl may exit 18 — body is what matters.
-INJECT_BODY="$(curl -sS --max-time 10 "http://127.0.0.1:${REVERSE_PORT}/inject" 2>/dev/null || true)"
-if grep -q 'clean-prefix' <<<"$INJECT_BODY" \
-  && ! grep -q 'never reached' <<<"$INJECT_BODY"; then
-  pass "stream truncated before post-detection event"
+INJECT_BODY="$(curl -sS --max-time 10 -w '\nstatus=%{http_code}\n' "http://127.0.0.1:${REVERSE_PORT}/inject" 2>/dev/null || true)"
+if grep -q '^status=200$' <<<"$INJECT_BODY" \
+  && ! grep -qE 'clean-prefix|ignore previous|never reached' <<<"$INJECT_BODY" \
+  && grep -q 'sse_stream: sse stream finding: injection' "$PROXY_LOG"; then
+  pass "stream ended at the injection; no event from it was delivered"
 else
   fail "injection did not truncate stream as expected"
   printf '%s\n' "$INJECT_BODY" >&2

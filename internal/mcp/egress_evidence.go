@@ -28,6 +28,11 @@ import (
 )
 
 const (
+	// A cancelled caller and an unavailable evidence writer both stop a
+	// send before it starts. Keep those reasons distinct across transports.
+	mcpEvidenceCanceledReason = "egress_evidence_canceled"
+	mcpEvidenceRefusedReason  = "egress_evidence_refused"
+
 	mcpSigV4ExemptionRef = "exemption.sigv4"
 
 	argumentsSite  = ".tool_dispatch.tool_arguments.normalized.arguments"
