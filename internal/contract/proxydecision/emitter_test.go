@@ -1469,6 +1469,18 @@ func TestReservationRefusalPreservesAdmittedDecision(t *testing.T) {
 	if n, h := em.ChainState(); n != seq || h != hash {
 		t.Fatal("refusal changed the chain")
 	}
+	// A best-effort durable decision refused for space while another required
+	// outcome holds space must also leave the emitter healthy and chain intact.
+	bestEffort := validDecision()
+	if err := em.EmitDurable(bestEffort); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("best-effort decision: %v", err)
+	}
+	if em.HealthError() != nil {
+		t.Fatalf("best-effort reservation refusal marked emitter unhealthy: %v", em.HealthError())
+	}
+	if n, h := em.ChainState(); n != seq || h != hash {
+		t.Fatal("best-effort refusal changed the chain")
+	}
 	result := validDecision()
 	result.Storage.SettleStorage(nil, "first")
 	if err := em.EmitDurable(result); err != nil {

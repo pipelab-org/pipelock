@@ -403,3 +403,172 @@ func TestEmitter_ReservationRefusalLeavesNoEscrow(t *testing.T) {
 		t.Fatal(result.Error)
 	}
 }
+
+func TestEmitter_BestEffortReservationRefusalLeavesNoGap(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, SignCheckpoints: true, CheckpointInterval: 1000,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emitSessionOpenForTest(t, e)
+	allow := func(*os.File, int64, int64) error { return nil }
+	e.nativeAEL.SetReserveForTest(allow)
+	rec.SetReserveForTest(allow)
+
+	pending, err := e.AdmitNative(EmitOpts{
+		RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+		Transport: testTransport, Method: http.MethodGet, DecisionPhase: DecisionPhaseIntent,
+	}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.ReleaseNativeAdmission()
+	pending.RequireStorage = true
+	pending.DecisionPhase = DecisionPhaseIntent
+	if err := e.EmitDurable(pending); err != nil {
+		t.Fatal(err)
+	}
+
+	// With Conductor disabled and no checkpoint due, refuse new reservations
+	// while the admitted outcome holds space. Best-effort receipts and heartbeats
+	// sharing this chain must fail before advancing the signed sequence.
+	rec.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	bestEffort := EmitOpts{
+		RequireStorage: false, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionBlock,
+		Transport: testTransport, Method: http.MethodGet,
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "best-effort emit", fn: func() error { return e.Emit(bestEffort) }},
+		{name: "best-effort durable", fn: func() error { return e.EmitDurable(bestEffort) }},
+		{name: "best-effort heartbeat", fn: e.EmitHeartbeat},
+	} {
+		err := tc.fn()
+		if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, ErrReceiptNotAppended) || errors.Is(err, ErrReceiptPostAdvance) {
+			t.Fatalf("%s = %v, want pre-advance ENOSPC reservation refusal", tc.name, err)
+		}
+		if e.HealthError() != nil {
+			t.Fatalf("%s marked writer unhealthy: %v", tc.name, e.HealthError())
+		}
+	}
+
+	// The admitted outcome still records with its reserved space and extends
+	// the chain with no missing sequence position.
+	pending.DecisionPhase = DecisionPhaseOutcome
+	if err := e.Emit(pending); err != nil {
+		t.Fatalf("pending outcome: %v", err)
+	}
+	rec.SetReserveForTest(allow)
+	if err := e.EmitSessionClose("graceful_shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.VerifyChain(readAllEntriesFromDir(t, dir), pub); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 4 {
+		t.Fatalf("got %d receipts, want 4", len(receipts))
+	}
+	for i, r := range receipts {
+		if r.ActionRecord.ChainSeq != uint64(i) {
+			t.Fatalf("receipt %d chain_seq = %d, want %d", i, r.ActionRecord.ChainSeq, i)
+		}
+	}
+	if result := VerifyChain(receipts, hex.EncodeToString(pub)); !result.Valid {
+		t.Fatalf("shared chain should remain unbroken: %s", result.Error)
+	}
+}
+
+func TestEmitter_PostReservationEscrowFailureLeavesGap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot portably rename an active evidence directory")
+	}
+	recipient, _, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	parent := filepath.Join(root, "active")
+	dir := filepath.Join(parent, "evidence")
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, SignCheckpoints: true, CheckpointInterval: 1000,
+		RawEscrow: true, EscrowPublicKey: hex.EncodeToString(recipient[:]),
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emitSessionOpenForTest(t, e)
+	allow := func(*os.File, int64, int64) error { return nil }
+	e.nativeAEL.SetReserveForTest(allow)
+
+	emit := func() error {
+		return e.EmitDurable(EmitOpts{
+			RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+			Transport: testTransport, Method: http.MethodGet,
+		})
+	}
+	// Permit reservation on the open file, then replace the evidence parent
+	// before attachEscrow opens the directory to write the sidecar.
+	saved := filepath.Join(root, "saved")
+	swapped := false
+	rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if !swapped {
+			swapped = true
+			if err := os.Rename(parent, saved); err != nil {
+				return err
+			}
+			if err := os.WriteFile(parent, nil, 0o600); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	err = emit()
+	if renameErr := os.Rename(parent, filepath.Join(root, "blocker")); renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	if renameErr := os.Rename(saved, parent); renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	if !swapped {
+		t.Fatal("reservation hook did not run")
+	}
+	if !errors.Is(err, ErrReceiptPostAdvance) || errors.Is(err, ErrReceiptNotAppended) || errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("post-reservation escrow failure = %v, want ErrReceiptPostAdvance", err)
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "*.raw.enc"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("got %d sidecars after failed escrow write, want 1: %v", len(paths), err)
+	}
+	rec.SetReserveForTest(allow)
+	if err := emit(); err != nil {
+		t.Fatalf("recovery emit: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 2 || receipts[0].ActionRecord.ChainSeq != 0 || receipts[1].ActionRecord.ChainSeq != 2 {
+		t.Fatalf("got %d receipts, want seqs [0, 2]", len(receipts))
+	}
+	if result := VerifyChain(receipts, hex.EncodeToString(pub)); result.Valid || !strings.Contains(result.Error, "seq gap") {
+		t.Fatalf("expected detectable seq gap after post-reservation escrow failure, got valid=%t err=%q", result.Valid, result.Error)
+	}
+}

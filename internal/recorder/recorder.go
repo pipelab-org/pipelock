@@ -975,6 +975,11 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 		}
 	}
 
+	var req StorageRequest
+	if scan != nil {
+		req = scan.Storage
+		req.key.family = e.Type
+	}
 	var data []byte
 	var err error
 	if r.checkpointByteLimit > 0 && r.span.observedBytes > 0 {
@@ -984,20 +989,16 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 		}
 		// A required admission or heartbeat has not attempted its own write.
 		// A failed checkpoint refuses it without consuming a receipt position.
-		// Already owed results and ordinary records still leave a visible gap.
+		// Already owed results and ordinary records still leave a visible gap
+		// on real storage errors, while non-outcome reservation refusals do not.
 		onFailure := advance
-		if scan != nil && scan.Storage.advancesAfterReservation() {
+		if req.advancesAfterReservation() {
 			onFailure = nil
 		}
-		data, err = r.fitCheckpointSpanLocked(&e, onFailure)
+		data, err = r.fitCheckpointSpanLocked(&e, onFailure, !req.outcome)
 		if err != nil {
 			return Entry{}, err
 		}
-	}
-	var req StorageRequest
-	if scan != nil {
-		req = scan.Storage
-		req.key.family = e.Type
 	}
 	if rawJSON != nil {
 		// A split may have changed the sequence. Size the final name before
@@ -1496,7 +1497,7 @@ func (r *Recorder) ensureCheckpointBound() error {
 // fitCheckpointSpanLocked runs only for a nonempty observed span. Keep an
 // entry that cannot fit even by itself on disk, isolated from its neighbors.
 // Reuse the encoded line on the common path without escrow or a split.
-func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func()) ([]byte, error) {
+func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func(), preserveOnReservation bool) ([]byte, error) {
 	entry.Hash = ComputeHash(*entry)
 	data, err := marshalBoundedEntry(*entry)
 	if err != nil {
@@ -1535,8 +1536,10 @@ func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func()) ([]byte
 	if err != nil {
 		// The entry fits a line, so this is a storage failure. Consume the
 		// emitter's position to keep the lost entry detectable. An inherited
-		// sync failure already refuses the stream until a new run.
-		if advance != nil && !errors.Is(err, ErrDurabilityInherited) {
+		// sync failure already refuses the stream until a new run, and a
+		// pre-write reservation refusal for a non-outcome entry attempted no
+		// write and must not introduce a gap into a shared chain.
+		if advance != nil && !errors.Is(err, ErrDurabilityInherited) && (!preserveOnReservation || !errors.Is(err, ErrReservation)) {
 			advance()
 		}
 		return nil, fmt.Errorf("writing early checkpoint: %w", err)
@@ -2030,17 +2033,22 @@ func marshalBoundedEntry(e Entry) ([]byte, error) {
 
 func (r *Recorder) writeEncodedEntryLocked(data []byte, e *Entry, notify bool, advance func(), req StorageRequest, rawJSON []byte) error {
 	// A deterministic reservation refusal has not attempted a signed write.
-	// Preserve advance-before-persist for all other storage failures.
-	deferAdvance := req.advancesAfterReservation()
-	if advance != nil && !deferAdvance {
-		advance()
+	// Preserve advance-before-persist for other storage failures and for
+	// already-owed outcomes whose loss must remain visible in the chain.
+	advanceOnStorageErr := func() {
+		if advance != nil && !req.advancesAfterReservation() {
+			advance()
+			advance = nil
+		}
 	}
 	lineBytes := int64(len(data)) + int64(len("\n"))
 	if err := r.ensureFile(e.SessionID, e.Sequence); err != nil {
+		advanceOnStorageErr()
 		return fmt.Errorf("opening evidence file: %w", err)
 	}
 	unlock, err := acquireAppendLock(r.cfg.Dir, r.cfg.AppendLockWait)
 	if err != nil {
+		advanceOnStorageErr()
 		return err
 	}
 	defer unlock()
@@ -2054,16 +2062,21 @@ func (r *Recorder) writeEncodedEntryLocked(data []byte, e *Entry, notify bool, a
 				sink.RecordEvidenceTornTail(torn.Path, torn.Offset)
 			}
 		}
+		advanceOnStorageErr()
 		return err
 	}
 	if err := r.ensureEntryCapacityLocked(e.SessionID, e.Sequence, lineBytes); err != nil {
+		advanceOnStorageErr()
 		return err
 	}
 	checkpoint := e.Type == checkpointType
 	if err := r.reserveAppendLocked(req, checkpoint, lineBytes); err != nil {
+		if req.outcome {
+			advanceOnStorageErr()
+		}
 		return fmt.Errorf("%w: %w", ErrReservation, err)
 	}
-	if deferAdvance && advance != nil {
+	if advance != nil {
 		advance()
 	}
 	if rawJSON != nil {

@@ -62,6 +62,10 @@ func (s *StorageRequest) RequireStorage(owner *ReceiptOwner, action string, pair
 // Required reports whether this is an admission, refused before any send.
 func (s StorageRequest) Required() bool { return s.required }
 
+// Outcome reports whether this request records an already-owed result for an
+// action that was already sent.
+func (s StorageRequest) Outcome() bool { return s.outcome }
+
 // advancesAfterReservation reports whether a refusal before this record's
 // own write must leave the caller's chain position unused.
 func (s StorageRequest) advancesAfterReservation() bool { return s.required || s.heartbeat }

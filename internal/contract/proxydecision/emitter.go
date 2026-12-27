@@ -473,7 +473,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		// Only an admission may be forgotten: a result refused for space
 		// describes an action that was already sent.
 		refused := errors.Is(err, recorder.ErrSerializedEntryTooLarge) || errors.Is(err, receiptcontent.ErrRejected) ||
-			(durable && d.Storage.Required() && errors.Is(err, recorder.ErrReservation))
+			(durable && !d.Storage.Outcome() && errors.Is(err, recorder.ErrReservation))
 		if !refused {
 			e.latchLocked(err)
 		}
