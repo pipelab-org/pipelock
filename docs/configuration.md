@@ -4069,7 +4069,6 @@ Optional signed rule bundles that extend built-in detection patterns. See [docs/
 ```yaml pipelock-fragment
 # pipelock-fragment-id: trusted-rule-key
 rules:
-  rules_dir: ~/.local/share/pipelock/rules  # default ($XDG_DATA_HOME/pipelock/rules)
   min_confidence: medium          # skip low-confidence (experimental) rules
   include_experimental: false     # only load stable rules by default
   allow_degraded: false           # emergency strict-mode degraded startup/reload override
@@ -4082,7 +4081,7 @@ rules:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `rules_dir` | `~/.local/share/pipelock/rules` | Directory for installed bundles (`$XDG_DATA_HOME/pipelock/rules`) |
+| `rules_dir` | `$XDG_DATA_HOME/pipelock/rules` when `XDG_DATA_HOME` is absolute, otherwise `.local/share/pipelock/rules` under your home directory | Omit this setting to use the default. For a custom directory, use an absolute path. Pipelock reads `~` literally in YAML. |
 | `min_confidence` | `"medium"` | Skip rules below this confidence level. An omitted or empty value resolves to `medium`. |
 | `include_experimental` | `false` | Include experimental rules from bundles |
 | `allow_degraded` | `false` | Explicit emergency override that lets strict mode start or reload with degraded rule-bundle integrity/coverage after emitting warnings and audit events |
