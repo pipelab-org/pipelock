@@ -8135,7 +8135,9 @@ func publicSuffixLookupBlock() Result {
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
 // IP addresses are returned in canonical form, and single-label hosts as-is.
+// A trailing root dot names the same site, so it is dropped first.
 func baseDomain(hostname string) string {
+	hostname = strings.TrimSuffix(hostname, ".")
 	if ip := net.ParseIP(hostname); ip != nil {
 		return ip.String()
 	}
