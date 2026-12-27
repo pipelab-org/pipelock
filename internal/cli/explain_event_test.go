@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,9 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -193,6 +197,97 @@ func TestExplainEventCmd_ExplainsRecordedResponseOutcomes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Only the server can confirm an edit. Check what crossed the proxy and
+// explain its own audit log, without treating a request ID as a tool result.
+func TestExplainEventCmd_MCPToolReplies(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	logger, err := audit.New("json", "file", logPath, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Action = config.ActionBlock
+	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
+		Name: "May notes", Regex: `Successfully wrote to May[.]txt`,
+	})
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	opts := mcp.MCPProxyOpts{Scanner: sc, AuditLogger: logger, PolicyCfg: policy.New(config.MCPToolPolicy{
+		Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{{
+			Name: "April notes", ToolPattern: "^write_file$", ArgKey: "^path$", ArgPattern: `April[.]txt$`, Action: config.ActionBlock,
+		}},
+	})}
+	for _, file := range []string{"March.txt", "April.txt", "May.txt"} {
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":%q,"content":"Agenda"}}}`, file)
+		tracker := mcp.NewRequestTracker()
+		var sent, received bytes.Buffer
+		mcp.ForwardScannedInput(transport.NewStdioReader(strings.NewReader(request+"\n")), transport.NewStdioWriter(&sent),
+			io.Discard, config.ActionWarn, config.ActionBlock, make(chan mcp.BlockedRequest, 1), nil, tracker, opts)
+		if file == "April.txt" {
+			if sent.Len() != 0 {
+				t.Fatal("refused request reached the server")
+			}
+			continue
+		}
+		if strings.TrimSpace(sent.String()) != request {
+			t.Fatalf("unexpected server input %q", sent.String())
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("Agenda"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Successfully wrote to %s"}]}}`, file)
+		_, err := mcp.ForwardScanned(transport.NewStdioReader(strings.NewReader(reply+"\n")), transport.NewStdioWriter(&received), io.Discard, tracker, opts)
+		if err != nil || strings.Contains(received.String(), "Successfully wrote") != (file == "March.txt") {
+			t.Fatalf("client reply to %s = %q, %v", file, received.String(), err)
+		}
+		if file == "May.txt" && !strings.Contains(received.String(), `"code":-32000`) {
+			t.Fatalf("expected a refusal in place of the May reply, got %q", &received)
+		}
+	}
+	may := filepath.Join(dir, "May.txt")
+	if got, err := os.ReadFile(filepath.Clean(may)); err != nil || string(got) != "Agenda" {
+		t.Fatalf("withheld reply lost the server edit: %q, %v", got, err)
+	}
+	ctx, err := audit.NewMCPLogContext("MCP", "mcp_response", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = ctx.WithMCPProtocolMarker().WithMCPRoute("mcp_stdio", "response").WithRequestID("req-timeout")
+	logger.LogMCPBlocked(ctx, scanner.AuditMCPResponseInspection, "response_timeout", audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
+	logger.Close()
+
+	recent := recentJSON(t, "--blocked", "--log", logPath)
+	if len(recent.Events) != 3 {
+		t.Fatalf("want timeout, withheld reply and input refusal, got %+v", recent.Events)
+	}
+	list, err := runExplainCmd(t, "event", "--blocked", "--log", logPath)
+	if err != nil || !strings.Contains(list, "Recent blocks") || !strings.Contains(list, "MCP events with a request ID") {
+		t.Fatalf("recent blocks: %v, %s", err, list)
+	}
+	for i, want := range []string{"timed out", "withheld the MCP reply", "before forwarding"} {
+		ev := recent.Events[i]
+		if !strings.Contains(list, ev.Summary) {
+			t.Errorf("text list omitted %q: %s", ev.Summary, list)
+		}
+		for _, args := range [][]string{{}, {"--json"}} {
+			out, err := runExplainCmd(t, append([]string{"event", ev.ID, "--log", logPath}, args...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []string{ev.Summary, out} {
+				if !strings.Contains(got, want) || strings.Contains(got, "stopped a request") || strings.Contains(got, "and retry") {
+					t.Errorf("want %q, got %s", want, got)
+				}
+				if i < 2 && !strings.Contains(got, "Check the destination") {
+					t.Errorf("missing recovery guidance for %s", got)
+				}
+			}
+		}
 	}
 }
 

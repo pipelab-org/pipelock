@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -32,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -288,6 +290,26 @@ func TestMCPV3ForwardedDecisionAttribution(t *testing.T) {
 	}
 }
 
+// The sandbox can finish its input drain with less time to deliver timeout
+// replies than the warning's flush grace. Neither reply may wait for stderr.
+func TestMCPV3TimeoutRepliesWithStalledLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts, _, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportMCPStdio)
+		tracker := NewStrictRequestTrackerFor(json.RawMessage("1"), methodToolsCall)
+		tracker.TrackRequest(json.RawMessage("2"), methodToolsList)
+		logs := newBlockingWriter()
+		defer logs.unblock()
+		go emitPendingTimeoutResponses(transport.NewStdioWriter(client), logs, tracker, opts)
+		synctest.Wait()
+		select {
+		case <-logs.entered:
+		default:
+			t.Fatal("no attempt to warn about the pending call")
+		}
+		assertLocalMCPErrors(t, client.output.String(), "1", "2")
+	})
+}
+
 func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 	const input = jsonToolsCallEcho + "\n" + `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}` + "\n"
 	for _, surface := range []string{transportMCPStdio, "mcp_http_upstream"} {
@@ -300,13 +322,18 @@ func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 				defer cancel()
 				opts, writer, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: mode.required}, surface)
 				opts.InputCfg = &InputScanConfig{ResponseTimeoutSeconds: 1}
+				var logs syncBuffer
+				var events *lockedHTTPBuffer
+				if mode.required {
+					opts.AuditLogger, events = newListenerEventLogger(t)
+				}
 				var err error
 				if surface == transportMCPStdio {
 					in, feed := io.Pipe()
 					defer func() { _ = in.Close(); _ = feed.Close() }()
 					go func() { _, _ = io.WriteString(feed, input) }()
 					cmd := []string{"sh", "-c", "read -r first && read -r second && read -r keep_open"}
-					err = RunProxy(ctx, in, client, io.Discard, cmd, opts)
+					err = RunProxy(ctx, in, client, &logs, cmd, opts)
 				} else {
 					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set("Content-Type", "application/json")
@@ -314,10 +341,16 @@ func TestMCPV3LocalTimeoutReplies(t *testing.T) {
 						<-r.Context().Done()
 					}))
 					defer upstream.Close()
-					err = RunHTTPProxy(ctx, strings.NewReader(input), client, io.Discard, upstream.URL, nil, opts)
+					err = RunHTTPProxy(ctx, strings.NewReader(input), client, &logs, upstream.URL, nil, opts)
 				}
 				if !errors.Is(err, transport.ErrResponseTimeout) {
 					t.Fatalf("expected response timeout, got %v", err)
+				}
+				if events != nil && strings.Count(events.String(), "Check the destination") != 2 {
+					t.Errorf("expected recovery guidance on each timeout event: %s", events.String())
+				}
+				if strings.Contains(logs.String(), "Check the destination") != (events == nil) {
+					t.Errorf("expected a local warning only without an audit event: %s", logs.String())
 				}
 				assertLocalMCPErrors(t, client.output.String(), "1", "2")
 				if !client.intent {
@@ -347,6 +380,79 @@ func TestMCPV3UnpairedReplyRemainsWithheld(t *testing.T) {
 				t.Fatalf("expected a block and local denial delivery: %+v", actions)
 			}
 			assertLocalMCPDeliveries(t, actions, "")
+		})
+	}
+}
+
+// An upstream can accept a call without answering it. V3 then retires the
+// request ID, so the shutdown drain has nothing left to report.
+func TestMCPV3AcknowledgedCallWithoutReplyGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, request string
+		want          int
+	}{
+		{methodToolsCall, jsonToolsCallEcho, 1},
+		{methodToolsList, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer upstream.Close()
+			opts, _, client := localMCPReceiptFixture(t, v3MCPMatrixRow{}, transportMCPHTTP)
+			var logs syncBuffer
+			if err := RunHTTPProxy(t.Context(), strings.NewReader(tc.request+"\n"), client, &logs, upstream.URL, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := client.output.String(); got != "" {
+				t.Fatalf("unexpected client reply %q", got)
+			}
+			if got := strings.Count(logs.String(), "Check the destination"); got != tc.want {
+				t.Fatalf("want %d recovery warnings, got %d: %s", tc.want, got, logs.String())
+			}
+		})
+	}
+}
+
+// V3 consumes the request ID before it writes an early refusal, so a client
+// that has gone away leaves nothing for the pending-request drain to report.
+func TestMCPV3EarlyDenialWriteFailureGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		audit  bool
+	}{
+		{methodToolsCall, false},
+		{methodToolsCall, true},
+		{methodToolsList, false},
+		{methodToolsList, true},
+	} {
+		t.Run(fmt.Sprintf("%s/audit=%t", tc.method, tc.audit), func(t *testing.T) {
+			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{}, transportMCPStdio)
+			var events *lockedHTTPBuffer
+			if tc.audit {
+				opts.AuditLogger, events = newListenerEventLogger(t)
+			}
+			cfg := config.Defaults()
+			cfg.KillSwitch.Enabled = true
+			opts.KillSwitch = killswitch.New(cfg)
+			tracker := NewStrictRequestTrackerFor(json.RawMessage(`42`), tc.method)
+			reply := strings.NewReader(`{"jsonrpc":"2.0","id":42,"result":{}}` + "\n")
+			var logs syncBuffer
+			_, err := ForwardScanned(transport.NewStdioReader(reply), transport.NewStdioWriter(&errWriter{}), &logs, tracker, opts)
+			if err == nil {
+				t.Fatal("expected the client write to fail")
+			}
+			emitPendingIncompleteOutcomes(&logs, tracker, opts, "upstream_closed")
+			want := 0
+			if events != nil && !strings.Contains(events.String(), `"event":"blocked"`) {
+				t.Errorf("missing blocked event: %s", events.String())
+			}
+			if tc.method == methodToolsCall {
+				want = 1
+			}
+			if got := strings.Count(logs.String(), "Check the destination"); got != want {
+				t.Fatalf("want %d recovery warnings, got %d: %s", want, got, logs.String())
+			}
 		})
 	}
 }
