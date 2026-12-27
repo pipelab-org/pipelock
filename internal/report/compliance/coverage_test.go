@@ -88,22 +88,6 @@ func TestCoverageSummaries(t *testing.T) {
 	}
 }
 
-func TestSortControls(t *testing.T) {
-	controls := []ControlMapping{
-		{ID: "C"},
-		{ID: "A"},
-		{ID: "B"},
-	}
-	sorted := SortControls(controls)
-	if sorted[0].ID != "A" || sorted[1].ID != "B" || sorted[2].ID != "C" {
-		t.Errorf("expected A,B,C order, got %s,%s,%s", sorted[0].ID, sorted[1].ID, sorted[2].ID)
-	}
-	// Original must not be mutated.
-	if controls[0].ID != "C" {
-		t.Error("SortControls must not mutate input")
-	}
-}
-
 func TestCatalog(t *testing.T) {
 	catalog := Catalog()
 	// 7 frameworks: 5 original (OWASP MCP + Agentic, MITRE ATLAS, EU AI

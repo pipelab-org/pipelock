@@ -62,7 +62,6 @@ func assessFuncMap() template.FuncMap {
 		"scenarioResult":  scenarioResult,
 		"scenarioColor":   scenarioColor,
 		"checkColor":      checkStatusColor,
-		"execSummary":     execSummary,
 		"truncHash":       truncHash,
 		"addInts":         addInts,
 		"add1":            func(i int) int { return i + 1 },
@@ -71,7 +70,6 @@ func assessFuncMap() template.FuncMap {
 		"findingCounts":   findingCounts,
 		"toplineStory":    toplineStory,
 		"summaryTopline":  summaryTopline,
-		"serverStatColor": serverStatColor,
 		"join":            strings.Join,
 		"coverageColor":   coverageColor,
 		"coverageLabel":   coverageLabel,
@@ -255,48 +253,6 @@ func checkStatusColor(status string) string {
 	}
 }
 
-// execSummary builds a 3-4 sentence plain-English executive summary from assessment data.
-func execSummary(a *Assessment) string {
-	var parts []string
-
-	parts = append(parts, fmt.Sprintf(
-		"This assessment evaluated a pipelock deployment across %d security dimensions on %s.",
-		len(a.Sections), a.Manifest.Platform))
-
-	if a.Sources.Simulate != nil {
-		applicable := a.Sources.Simulate.Total - a.Sources.Simulate.KnownLimits
-		parts = append(parts, fmt.Sprintf(
-			"The scanner detected %d of %d simulated attack scenarios (%d%% coverage).",
-			a.Sources.Simulate.Passed, applicable, a.Sources.Simulate.Percentage))
-		if off := a.Sources.Simulate.OptionalOff; off != "" {
-			parts = append(parts, off+".")
-		}
-	}
-
-	if a.Sources.Discover != nil {
-		s := a.Sources.Discover.Summary
-		total := s.TotalServers
-		protected := s.ProtectedPipelock + s.ProtectedOther
-		if total > 0 {
-			parts = append(parts, fmt.Sprintf(
-				"%d of %d MCP servers are protected (%d unprotected, %d unconfirmed).",
-				protected, total, s.Unprotected, s.Unconfirmed))
-		}
-	}
-
-	if a.GradeCap != "" {
-		parts = append(parts, fmt.Sprintf(
-			"The overall score of %d/100 was capped at grade %s due to critical exposure.",
-			a.OverallScore, a.GradeCap))
-	} else {
-		parts = append(parts, fmt.Sprintf(
-			"Overall security posture: grade %s (%d/100).",
-			a.OverallGrade, a.OverallScore))
-	}
-
-	return strings.Join(parts, " ")
-}
-
 // truncHash returns the first truncHashLen characters of a hash string followed
 // by "...", or the full string if it is shorter than the threshold.
 func truncHash(h string) string {
@@ -432,15 +388,6 @@ func summaryTopline(s *Summary) string {
 	}
 	return fmt.Sprintf("Scored %d/100. Overall security posture: %s.",
 		s.OverallScore, s.OverallGrade)
-}
-
-// serverStatColor returns green when all servers are protected and red when
-// any are unprotected. Used by the SERVERS PROTECTED stat tile in the header.
-func serverStatColor(protected, total int) string {
-	if protected < total {
-		return colorRed
-	}
-	return colorGreen
 }
 
 // coverageColor returns a color for compliance status badges.
