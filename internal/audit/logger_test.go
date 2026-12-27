@@ -3949,8 +3949,8 @@ func TestEmit_LogResponseScanExemptFullTrust(t *testing.T) {
 		t.Errorf("type = %q, want %s", ev.Type, EventResponseScanExempt)
 	}
 	effect, _ := ev.Fields["effect"].(string)
-	if !strings.Contains(effect, "injection scanning is disabled for ALL responses") ||
-		!strings.Contains(effect, "oversized over-cap responses that stream unscanned") {
+	if !strings.Contains(effect, "including oversized downloads, stream unscanned") ||
+		!strings.Contains(effect, "Event streams and declared SVG stay on separate paths") {
 		t.Errorf("fields[effect] = %q, want full-trust over-cap warning", effect)
 	}
 }
@@ -3978,8 +3978,8 @@ func TestEmit_LogResponseScanExemptOverCapUnscanned(t *testing.T) {
 		t.Errorf("fields[transport] = %v, want forward", ev.Fields["transport"])
 	}
 	effect, _ := ev.Fields["effect"].(string)
-	if !strings.Contains(effect, "injection scanning is disabled for ALL responses") ||
-		!strings.Contains(effect, "oversized over-cap responses that stream unscanned") {
+	if !strings.Contains(effect, "including oversized downloads, stream unscanned") ||
+		!strings.Contains(effect, "Event streams and declared SVG stay on separate paths") {
 		t.Errorf("fields[effect] = %q, want full-trust over-cap warning", effect)
 	}
 }

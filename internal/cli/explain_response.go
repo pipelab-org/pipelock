@@ -72,7 +72,7 @@ func explainResponseCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "response",
-		Short: "Explain an HTTP response-body prompt-injection block",
+		Short: "Explain an HTTP response-body wording-rule block",
 		Long: `Read a saved HTTP response body from stdin and run ScanResponseBodyWithSuppress, the raw-body scanner used by intercept, forward, reverse, and non-HTML fetch. The report names every matching pattern and gives the matching scanner view, byte offset, length, and fingerprints for the body and match.
 
 This is not a replay of a live fetch HTML block. Fetch HTML is scanned after hidden-content extraction and readability, using the final response URL for destination-scoped suppress entries. Piping a saved HTML document can therefore disagree with a live fetch verdict. Reconstruct the extracted scan input when diagnosing a fetch HTML block.
