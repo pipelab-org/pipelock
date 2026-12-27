@@ -1648,7 +1648,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				// The injection stripper has no lossless DLP rewrite for arbitrary
 				// JSON-RPC result shapes. Never forward an unredacted credential.
 				effectiveAction = config.ActionBlock
-				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
+				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped"+refusedRuleNames(verdict.DLPMatches))
 				writeContext = "writing block response"
 			} else {
 				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)

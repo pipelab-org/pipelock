@@ -1680,7 +1680,7 @@ func TestForwardScanned_StripBlocksInboundDLP(t *testing.T) {
 	if !found || strings.Contains(out.String(), accessKey) {
 		t.Fatalf("strip forwarded an unredacted inbound credential: found=%v output=%q", found, out.String())
 	}
-	if !strings.Contains(out.String(), "inbound DLP finding cannot be safely stripped") {
+	if !strings.Contains(out.String(), "inbound DLP finding cannot be safely stripped: matched AWS Access ID.") {
 		t.Fatalf("strip must block inbound DLP without a redactor: %s", out.String())
 	}
 }
