@@ -427,13 +427,10 @@ func (r *PreparedRecord) cancelLocked() {
 		return
 	}
 	e.prepared = nil
-	// The native log has one writer and one prepared record. Release
-	// only this extension, preserving every earlier admission's space.
-	if e.allocated > r.priorAllocation && e.file != nil {
-		start := max(e.written, r.priorAllocation)
-		if recorder.ReleaseReservation(e.file, start, e.allocated) == nil {
-			e.allocated = r.priorAllocation
-		}
+	// Trim to EOF only when no earlier admission owns the tail. Otherwise
+	// keep the extension accounted for and reuse it until normal close.
+	if e.file != nil && r.priorAllocation <= e.written && e.allocated > e.written && recorder.ReleaseFileSpace(e.file) {
+		e.allocated = r.priorAllocation
 	}
 	if r.lease != nil {
 		if !r.lease.released {

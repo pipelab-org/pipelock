@@ -251,3 +251,37 @@ func TestEmitter_RefusedHeartbeatKeepsPendingOutcome(t *testing.T) {
 		t.Fatalf("pending outcome: %v", err)
 	}
 }
+
+func TestEmitter_RefusedNativeResultMarksLoss(t *testing.T) {
+	e, rec := newDeferredTestEmitter(t, nil)
+	emitSessionOpenForTest(t, e)
+	allow := func(*os.File, int64, int64) error { return nil }
+	rec.SetReserveForTest(allow)
+	e.nativeAEL.SetReserveForTest(allow)
+
+	// A compatibility caller recorded its intent without a native lease.
+	first := deferredTestOpts("https://api.vendor.example/first")
+	first.DecisionPhase, first.RequireStorage = DecisionPhaseIntent, true
+	if err := e.EmitDurable(first); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := e.AdmitNative(deferredTestOpts("https://api.vendor.example/pending"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.ReleaseNativeAdmission()
+	pending.DecisionPhase, pending.RequireStorage = DecisionPhaseIntent, true
+	if err := e.EmitDurable(pending); err != nil {
+		t.Fatal(err)
+	}
+
+	// The result needs room beyond the other action's reserved space.
+	e.nativeAEL.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	first.DecisionPhase, first.RequireStorage = DecisionPhaseOutcome, false
+	if err := e.EmitDurable(first); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("result = %v, want storage refusal", err)
+	}
+	if !errors.Is(e.HealthError(), syscall.ENOSPC) {
+		t.Fatalf("lost required result left writer health = %v", e.HealthError())
+	}
+}

@@ -280,7 +280,7 @@ func TestSpareRefusalDoesNotGrowCurrentAllocation(t *testing.T) {
 	}
 }
 
-func TestReleaseReservationRejectsStaleRange(t *testing.T) {
+func TestReleaseFileSpacePreservesWrittenRecords(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "reserved")
 	if err != nil {
 		t.Fatal(err)
@@ -290,11 +290,14 @@ func TestReleaseReservationRejectsStaleRange(t *testing.T) {
 	if _, err := f.WriteString(entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := ReleaseReservation(f, 0, MaxEntryLineBytes); !errors.Is(err, os.ErrInvalid) {
-		t.Fatalf("stale release: %v", err)
+	if err := ReserveFileSpace(f, int64(len(entry)), MaxEntryLineBytes); err != nil {
+		t.Fatal(err)
+	}
+	if !ReleaseFileSpace(f) {
+		t.Fatal("release failed")
 	}
 	data, err := os.ReadFile(filepath.Clean(f.Name()))
 	if err != nil || string(data) != entry {
-		t.Fatalf("record changed after stale release: %q, %v", data, err)
+		t.Fatalf("record changed after release: %q, %v", data, err)
 	}
 }

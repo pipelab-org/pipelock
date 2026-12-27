@@ -116,9 +116,10 @@ func TestNativeCancellationPreservesEarlierReservation(t *testing.T) {
 	if e.allocated <= before {
 		t.Fatal("second reservation did not extend the first")
 	}
+	extended := e.allocated
 	second.Cancel()
-	if e.allocated != before {
-		t.Fatalf("allocation = %d, want %d", e.allocated, before)
+	if e.allocated != extended {
+		t.Fatalf("allocation = %d, want %d", e.allocated, extended)
 	}
 	info, err := e.file.Stat()
 	if err != nil {
@@ -128,7 +129,14 @@ func TestNativeCancellationPreservesEarlierReservation(t *testing.T) {
 	if !ok {
 		t.Fatal("missing block count")
 	}
-	if allocated := stat.Blocks * 512; allocated < before || allocated > before+64<<10 || info.Size() != e.written {
-		t.Fatalf("reserved %d bytes for %d, log size %d, written %d", allocated, before, info.Size(), e.written)
+	if allocated := stat.Blocks * 512; allocated < extended || info.Size() != e.written {
+		t.Fatalf("reserved %d bytes for %d, log size %d, written %d", allocated, extended, info.Size(), e.written)
+	}
+
+	// A new admission of the same size can reuse the entire canceled tail.
+	second.lease.Release()
+	e.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	if err := prepare().Append(true); err != nil {
+		t.Fatalf("reuse after cancellation: %v", err)
 	}
 }

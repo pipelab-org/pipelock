@@ -249,10 +249,9 @@ func (r *Recorder) releaseUnusedLocked() {
 	}
 }
 
-// ReleaseFileSpace drops blocks reserved past the end of f. The caller must be
-// the only writer. Failure costs disk space, not evidence.
-func ReleaseFileSpace(f *os.File) {
-	if info, err := f.Stat(); err == nil {
-		_ = f.Truncate(info.Size())
-	}
+// ReleaseFileSpace reports whether trimming the file to its current length
+// succeeded. The caller must be the only writer and own all unused space.
+func ReleaseFileSpace(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && f.Truncate(info.Size()) == nil
 }

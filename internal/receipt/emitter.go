@@ -1141,7 +1141,13 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	native, prepareErr := e.prepareNativeAEL(ar, sessionControl, opts.NativeLease)
 	if errors.Is(prepareErr, recorder.ErrReservation) || errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
 		e.recordFailure(FailReasonAEL)
-		return fmt.Errorf("emitting native AEL record: %w", prepareErr)
+		emitErr := fmt.Errorf("emitting native AEL record: %w", prepareErr)
+		// A refused admission can recover. A required result is already
+		// owed and this refusal leaves no gap in the signed sequence.
+		if durable && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
+			e.MarkUnhealthy(emitErr)
+		}
+		return emitErr
 	}
 	defer native.Cancel()
 	scan.Storage = opts.StorageRequest()
