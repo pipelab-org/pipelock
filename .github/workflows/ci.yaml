@@ -2665,7 +2665,8 @@ jobs:
             count=$((count + 1))
           done
           test "$count" -gt 0
-          echo "frozen $GOOS_WANT/$GOARCH_WANT bytes ran: version, verifier and $count shipped configs"
+          "$py" scripts/first_run_smoke.py "$pipelock"
+          echo "frozen $GOOS_WANT/$GOARCH_WANT bytes ran: version, verifier, $count shipped configs and first-run MCP wrappers"
 
   # The /review caller calls a reusable workflow in pipelab-org/agent-review,
   # so without this job nothing here notices the caller drifting: inherited or
