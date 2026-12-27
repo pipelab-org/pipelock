@@ -100,12 +100,12 @@ func covDispStaleUnixSocket(t *testing.T) string {
 }
 
 // covDispHoldOpenDoorway starts a unix listener that accepts exactly one
-// connection, reads a single byte from it onto received, and otherwise holds
-// the connection open (no echo, no close). Used to force proxyOneNetnsConn
-// into its ctx.Done() select branch instead of its io.Copy-finished branch:
-// the test only cancels once a byte has round-tripped end to end, which
-// proves the upstream dial and both copy goroutines are already live.
-func covDispHoldOpenDoorway(t *testing.T) (path string, received <-chan byte) {
+// connection, reads a single byte from it onto received, and then holds the
+// connection open (no echo, no close) until the peer ends it, reporting that
+// second read's error on closed. Receiving the byte proves the upstream dial
+// finished and the client-to-doorway copy is live. It says nothing about how
+// far the forwarder's own goroutine has progressed.
+func covDispHoldOpenDoorway(t *testing.T) (path string, received <-chan byte, closed <-chan error) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "cvho")
 	if err != nil {
@@ -119,6 +119,7 @@ func covDispHoldOpenDoorway(t *testing.T) (path string, received <-chan byte) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	recv := make(chan byte, 1)
+	peerClosed := make(chan error, 1)
 	go func() {
 		conn, acceptErr := ln.Accept()
 		if acceptErr != nil {
@@ -128,9 +129,11 @@ func covDispHoldOpenDoorway(t *testing.T) (path string, received <-chan byte) {
 		buf := make([]byte, 1)
 		if _, readErr := conn.Read(buf); readErr == nil {
 			recv <- buf[0]
+			_, readErr = conn.Read(buf)
+			peerClosed <- readErr
 		}
 	}()
-	return path, recv
+	return path, recv, peerClosed
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,11 +1558,11 @@ func waitForNetnsForwardListen(out *lockedBuffer, done <-chan error) error {
 
 // ---------------------------------------------------------------------------
 // netns_forward.go: proxyOneNetnsConn returns cleanly on context cancel while
-// a copy is still idle (the select's ctx.Done() branch, not the done branch).
+// both copies are idle, and leaves neither peer connected.
 // ---------------------------------------------------------------------------
 
 func TestCovDispProxyOneNetnsConnReturnsOnContextCancel(t *testing.T) {
-	doorway, received := covDispHoldOpenDoorway(t)
+	doorway, received, doorwayClosed := covDispHoldOpenDoorway(t)
 
 	agent, forwarded := net.Pipe()
 	t.Cleanup(func() { _ = agent.Close() })
@@ -1576,9 +1579,8 @@ func TestCovDispProxyOneNetnsConnReturnsOnContextCancel(t *testing.T) {
 	}
 	select {
 	case <-received:
-		// The byte reached the doorway, so the upstream dial completed and
-		// both copy goroutines are live: cancelling now is guaranteed to hit
-		// the select's ctx.Done() branch rather than racing dial setup.
+		// The dial completed, so cancelling now cannot turn into a dial
+		// failure. The result must be nil however the goroutines are scheduled.
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("doorway never received the forwarded probe byte")
 	}
@@ -1591,6 +1593,17 @@ func TestCovDispProxyOneNetnsConnReturnsOnContextCancel(t *testing.T) {
 		}
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("proxyOneNetnsConn did not return after context cancellation")
+	}
+	if _, err := agent.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("downstream remained open after cancel: %v", err)
+	}
+	select {
+	case err := <-doorwayClosed:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("doorway read after cancel = %v, want EOF", err)
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("upstream remained open after cancel")
 	}
 }
 
