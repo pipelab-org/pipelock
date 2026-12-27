@@ -928,7 +928,7 @@ type ResponseScanning struct {
 	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // deprecated no-op retained for backward-compatible config loading
 	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // with the built-in wording rules on, nil/true adds the standard ones to these patterns and false doesn't
 	Patterns                       []ResponseScanPattern         `yaml:"patterns"`
-	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // trusted hosts: eligible forward and TLS-intercepted responses stream unscanned; elsewhere, A2A aside, wording matches only warn
+	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // trusted hosts: eligible forward and TLS-intercepted responses stream unscanned; on fetch, reverse and WebSocket, wording matches only warn
 	SizeExemptDomains              []string                      `yaml:"size_exempt_domains"`                                 // trusted hosts whose oversized responses get a larger bounded whole-buffer scan
 	SizeExemptScanMaxBytes         int                           `yaml:"size_exempt_scan_max_bytes"`                          // per-response in-memory ceiling for over-cap size-exempt responses
 	SizeExemptScanLimits           []ResponseSizeScanLimit       `yaml:"size_exempt_scan_limits,omitempty" json:",omitempty"` // expiring exact-host ceilings; all response scans still run
