@@ -385,7 +385,7 @@ func Defaults() *Config {
 				MaxURLLength:              DefaultMaxURLLength,
 				EntropyThreshold:          4.5,
 				SubdomainEntropyThreshold: 4.0,
-				MaxReqPerMinute:           60,
+				MaxReqPerMinute:           DefaultRequestLimit,
 				Blocklist: []string{
 					"*.pastebin.com",
 					"*.hastebin.com",

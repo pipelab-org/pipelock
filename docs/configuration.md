@@ -190,7 +190,7 @@ fetch_proxy:
 | `user_agent` | `Pipelock Fetch/1.0` | User-Agent header sent upstream |
 | `monitoring.max_url_length` | `8000` | URLs longer than this many bytes are blocked before parsing; the default follows [RFC 9110 §4.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-4.1). The entire admitted URL is scanned. Explicit smaller limits remain supported. `/ws` counts the supplied ws/wss target before handshake normalization. |
 | `monitoring.entropy_threshold` | `4.5` | Shannon entropy threshold for path segments. A configured value must be greater than 0; omit the field to take the default. No upper bound is enforced. |
-| `monitoring.max_requests_per_minute` | `60` | Per-base-domain rate limit; every subdomain shares one budget. Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
+| `monitoring.max_requests_per_minute` | `60` | Requests a minute to one site, or `unlimited`. All subdomains share one limit. Omitted, blank and `0` mean `60`; a negative number is refused. See [What the request limit counts](#what-the-request-limit-counts). Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
 | `monitoring.max_data_per_minute` | `0` | Per-base-domain byte budget (0 = disabled); every subdomain shares one budget. Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
 | `monitoring.blocklist` | 6 domains | Blocked exfiltration targets. Omit the field to keep the shipped list; override to replace it, or set an empty list to disable it. Removing entries on hot reload is a security downgrade: strict mode and required-contract modes refuse it, so apply it with a restart |
 | `monitoring.subdomain_entropy_exclusions` | `files.pythonhosted.org`, `pypi.org`, `objects.githubusercontent.com` | Domains excluded from subdomain and path entropy checks; override to replace defaults, or set an empty list to disable exclusions entirely (query entropy still checked) |
@@ -201,7 +201,25 @@ fetch_proxy:
 | `monitoring.path_entropy_exclusions` | 6 vendor routes | Host and route exemptions for the URL-path entropy gate only. The shipped Google rules exempt one ID segment. Operator entries use literal path prefixes by default. Subdomain entropy, query entropy, DLP and SSRF still apply. An omitted scheme matches HTTPS. An explicit `http` entry matches that cleartext route only, and the path is visible on the network. The two schemes do not exempt each other. Optional `expires` is temporary and capped at 180 days. Ships with Google Docs, Sheets, Slides, Forms and Drive file routes and the Cloudflare challenge route; your own entries are added to the shipped routes, and an empty list disables them |
 | `monitoring.query_entropy_param_exclusions` | `[]` | Exact HTTPS endpoint+parameter query-value entropy exclusions; DLP, SSRF, query-key entropy, adjacent parameters, path/subdomain entropy, rate limits, and data budgets still apply. Optional `expires` is temporary and capped at 180 days |
 
-For TLS-intercepted CONNECT, the CONNECT scan consumes a request slot. One eligible inner HTTP request may use that same committed slot; each later inner request consumes another slot. Pages whose logical requests exceed `monitoring.max_requests_per_minute` for a base domain still reach the configured ceiling.
+#### What the request limit counts
+
+`monitoring.max_requests_per_minute` limits openings, not data. Within the last 60 seconds it counts, for one site and everyone who shares the same settings:
+
+| Traffic | What counts as one |
+|---|---|
+| HTTPS without TLS interception | Each connection, however many requests go through it |
+| HTTPS with TLS interception | Each request; the first one uses the connection's own slot |
+| Plain HTTP and `/fetch` | Each request, and each redirect that `/fetch` follows |
+| Reverse proxy | Nothing, unless `reverse_proxy.profile` is `submit`; then each request |
+| WebSocket | The opening request, not the messages |
+
+Ordinary MCP tool calls aren't counted, except calls to an HTTP upstream while a [live-lock contract](#live-lock-runtime-active-set) is active, which count toward the upstream's site. Use `agents.<name>.budget` (Pro) to limit tool calls. MCP resource addresses, A2A URLs and URLs sent to the Scan API, alone or inside text, use the same count.
+
+There is no pacing: the whole allowance can be used at once, and the next request is refused with HTTP 429 until an earlier one is a minute old. A redirect to a site over its limit, or a refused reverse-proxy request, gets HTTP 403. The Scan API answers HTTP 200 with `decision: "deny"` and a finding that names the limit. An accepted configuration reload starts the count again. An inspected HTTPS connection that is already open keeps the settings it opened with, including its limit, until it closes. With TLS interception on, one large web page or package install can need several hundred requests, so set a number that fits that work. The limit is not a control against leaking secrets; scanning does that.
+
+`unlimited` turns the limit off. A stuck agent can then send as many otherwise allowed requests as it likes. Strict mode refuses to start while this setting is `unlimited`. A strict agent profile that would inherit `unlimited` is refused too, unless it sets its own `rate_limit.max_requests_per_minute`. A profile's `rate_limit` block replaces both limits, so one that leaves that number out has no request limit, even in strict mode. If a Conductor bundle turns strict mode on where the local setting is `unlimited`, the default of 60 applies. Versions that don't know `unlimited` refuse the file.
+
+Raising or removing either per-minute limit on hot reload logs a warning. In strict mode the reload is refused, so apply it with a restart. `pipelock doctor` lists the limits in effect.
 
 Native OAuth clients can generate random `state` and `nonce` values and register an HTTP loopback callback whose port changes between logins (RFC 6749 sections 4.1.1 and 10.12, RFC 8252 sections 7.3 and 8.3, OpenID Connect Core section 3.1.2.1). For an authorization endpoint you trust to handle these parameters as protocol data, configure an exact endpoint grant:
 
@@ -3493,7 +3511,7 @@ Use this preset for:
 What it enables beyond `strict`:
 - **Every defense layer active:** forward proxy, request body scanning, WebSocket scanning, MCP input/tool/policy scanning, session binding, session profiling, adaptive enforcement, tool chain detection
 - **Aggressive entropy threshold (3.0):** catches more encoded secrets at the cost of higher false-positive rates
-- **Lower rate limit (15/min):** constrains exfiltration bandwidth
+- **Lower rate limit (15/min):** allows fewer requests a minute to each site
 - **Shorter URL limit (300 bytes):** reduces data budget per request
 - **All MCP tool policy rules enabled:** blocks shell obfuscation, writes to protected paths such as shell startup files, credentials and persistence directories, and network access patterns
 - **TLS interception pre-configured** (disabled by default; enable and generate a CA to activate)

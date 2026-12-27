@@ -199,6 +199,8 @@ func ValidateAgents(cfg *config.Config) error {
 			if profile.RateLimit.MaxDataPerMinute < 0 {
 				return fmt.Errorf("agent %q: rate_limit.max_data_per_minute must be >= 0", name)
 			}
+		} else if profile.Mode == config.ModeStrict && cfg.FetchProxy.Monitoring.MaxReqPerMinute == config.NoRequestLimit {
+			return fmt.Errorf("agent %q: strict mode needs a request limit: set rate_limit.max_requests_per_minute, because the base setting is unlimited", name)
 		}
 
 		// Validate trusted_domains in agent profile (same rules as top-level).
@@ -456,7 +458,7 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 	if profile.RateLimit != nil {
 		// Wholesale replacement: setting rate_limit on an agent replaces
 		// both fields, so explicit zero means "unlimited" (no inherited limit).
-		merged.FetchProxy.Monitoring.MaxReqPerMinute = profile.RateLimit.MaxRequestsPerMinute
+		merged.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(profile.RateLimit.MaxRequestsPerMinute)
 		merged.FetchProxy.Monitoring.MaxDataPerMinute = profile.RateLimit.MaxDataPerMinute
 	}
 	if profile.DLP != nil {
@@ -556,6 +558,9 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 	}
 	if cfg.Mode == config.ModeStrict && len(cfg.APIAllowlist) == 0 {
 		return fmt.Errorf("agent %q: strict mode requires at least one domain in api_allowlist", name)
+	}
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
 	}
 	if cfg.SessionProfiling.Enabled && cfg.SessionProfiling.AnomalyAction != "" {
 		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true}

@@ -11300,7 +11300,7 @@ func TestValidateGlobalNegativeReqRate(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected validation error for negative global max_requests_per_minute")
 	}
-	if !strings.Contains(err.Error(), "max_requests_per_minute must be >= 0") {
+	if !strings.Contains(err.Error(), "max_requests_per_minute must be a whole number") {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
