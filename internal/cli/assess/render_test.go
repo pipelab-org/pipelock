@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/diag"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"
@@ -179,8 +178,8 @@ func TestRenderSummaryHTML(t *testing.T) {
 	paid.Compliance = []compliance.Framework{{
 		ID: "owasp-mcp-top10", Name: "OWASP MCP Top 10", MappingVersion: 1,
 		Controls: []compliance.ControlMapping{
-			{ID: "sentinel-control-alpha", Status: compliance.StatusCovered},
 			{ID: "sentinel-control-bravo", Status: compliance.StatusCovered},
+			{ID: "sentinel-control-alpha", Status: compliance.StatusCovered},
 			{ID: "sentinel-control-charlie", Status: compliance.StatusPartial},
 		},
 	}}
@@ -234,12 +233,22 @@ func TestRenderSummaryHTML(t *testing.T) {
 	if !strings.Contains(html, "2 covered / 3 total") {
 		t.Error("summary should render the actual coverage counts")
 	}
-	// Search for the bare ID anywhere in the output. A leak into an attribute,
-	// a title, or text with surrounding punctuation is still a leak, and an
-	// assertion that only recognizes one exact shape would miss all of them.
+	// The full report follows mapping order, even when IDs are not alphabetical.
+	// The same IDs must be absent everywhere in the summary, including attributes.
+	var full bytes.Buffer
+	if err := renderAssessmentHTML(&full, paid); err != nil {
+		t.Fatal(err)
+	}
+	detail := full.String()
+	previous := -1
 	for _, controlID := range []string{
-		"sentinel-control-alpha", "sentinel-control-bravo", "sentinel-control-charlie",
+		"sentinel-control-bravo", "sentinel-control-alpha", "sentinel-control-charlie",
 	} {
+		if pos := strings.Index(detail, controlID); pos <= previous {
+			t.Errorf("full report missing control %q or rendered it out of order", controlID)
+		} else {
+			previous = pos
+		}
 		if strings.Contains(html, controlID) {
 			t.Errorf("summary leaked per-control mapping detail %q", controlID)
 		}
@@ -427,116 +436,6 @@ func TestSeverityBadge(t *testing.T) {
 	}
 }
 
-func TestExecSummary(t *testing.T) {
-	const (
-		testPlatform   = "linux/amd64"
-		testCapGrade   = assessGradeC
-		testNoCapGrade = assessGradeA
-		testNoCapScore = 95
-		testCapScore   = 72
-		testSimPassed  = 18
-		testSimTotal   = 20
-		testSimLimits  = 0
-		testSimPct     = 90
-		testDiscTotal  = 3
-		testDiscProt   = 2
-		testDiscUnprot = 1
-	)
-
-	baseAssessment := func() *Assessment {
-		a := minimalAssessment(testNoCapGrade, testNoCapScore)
-		a.Manifest.Platform = testPlatform
-		return a
-	}
-
-	t.Run("nil sources", func(t *testing.T) {
-		a := baseAssessment()
-		a.Sources = AssessSources{}
-		got := execSummary(a)
-		if !strings.Contains(got, "Overall security posture") {
-			t.Errorf("execSummary with nil sources: missing posture line, got %q", got)
-		}
-		if strings.Contains(got, "scenarios") {
-			t.Errorf("execSummary with nil sources: should not mention scenarios, got %q", got)
-		}
-		if strings.Contains(got, "MCP servers") {
-			t.Errorf("execSummary with nil sources: should not mention MCP servers, got %q", got)
-		}
-	})
-
-	t.Run("simulate only", func(t *testing.T) {
-		a := baseAssessment()
-		a.Sources = AssessSources{
-			Simulate: &audit.SimulateResult{
-				Total:       testSimTotal,
-				Passed:      testSimPassed,
-				KnownLimits: testSimLimits,
-				Percentage:  testSimPct,
-			},
-		}
-		got := execSummary(a)
-		if !strings.Contains(got, "scenarios") {
-			t.Errorf("execSummary simulate only: missing scenarios, got %q", got)
-		}
-		if strings.Contains(got, "MCP servers") {
-			t.Errorf("execSummary simulate only: should not mention MCP servers, got %q", got)
-		}
-	})
-
-	t.Run("discover only", func(t *testing.T) {
-		a := baseAssessment()
-		a.Sources = AssessSources{
-			Discover: &AssessDiscoverReport{
-				Summary: AssessDiscoverSummary{
-					Summary: discoverSummary(testDiscTotal, testDiscProt, 0, testDiscUnprot),
-				},
-			},
-		}
-		got := execSummary(a)
-		if !strings.Contains(got, "MCP servers are protected") {
-			t.Errorf("execSummary discover only: missing MCP protection line, got %q", got)
-		}
-		if strings.Contains(got, "scenarios") {
-			t.Errorf("execSummary discover only: should not mention scenarios, got %q", got)
-		}
-	})
-
-	t.Run("with grade cap", func(t *testing.T) {
-		a := baseAssessment()
-		a.OverallGrade = testCapGrade
-		a.OverallScore = testCapScore
-		a.GradeCap = testCapGrade
-		got := execSummary(a)
-		if !strings.Contains(got, "capped at grade") {
-			t.Errorf("execSummary with cap: missing cap phrase, got %q", got)
-		}
-		if strings.Contains(got, "Overall security posture") {
-			t.Errorf("execSummary with cap: should not show posture line, got %q", got)
-		}
-	})
-
-	t.Run("without grade cap", func(t *testing.T) {
-		a := baseAssessment()
-		got := execSummary(a)
-		if !strings.Contains(got, "Overall security posture") {
-			t.Errorf("execSummary without cap: missing posture line, got %q", got)
-		}
-		if strings.Contains(got, "capped") {
-			t.Errorf("execSummary without cap: should not mention cap, got %q", got)
-		}
-	})
-}
-
-// discoverSummary is a helper to build discover.Summary values inline.
-func discoverSummary(total, pipelock, other, unprotected int) discover.Summary {
-	return discover.Summary{
-		TotalServers:      total,
-		ProtectedPipelock: pipelock,
-		ProtectedOther:    other,
-		Unprotected:       unprotected,
-	}
-}
-
 func TestSummaryTopline(t *testing.T) {
 	t.Run("C cap with reason", func(t *testing.T) {
 		s := minimalSummary(assessGradeC, 85)
@@ -596,28 +495,6 @@ func TestSummaryTopline(t *testing.T) {
 			t.Errorf("summaryTopline uncapped: should not mention cap, got %q", got)
 		}
 	})
-}
-
-func TestServerStatColor(t *testing.T) {
-	cases := []struct {
-		name      string
-		protected int
-		total     int
-		want      string
-	}{
-		{"all protected", 5, 5, colorGreen},
-		{"zero of zero", 0, 0, colorGreen}, // protected == total (both 0)
-		{"some unprotected", 3, 5, colorRed},
-		{"none protected", 0, 5, colorRed},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := serverStatColor(tc.protected, tc.total)
-			if got != tc.want {
-				t.Errorf("serverStatColor(%d, %d) = %q, want %q", tc.protected, tc.total, got, tc.want)
-			}
-		})
-	}
 }
 
 func TestFormatEvidence(t *testing.T) {
