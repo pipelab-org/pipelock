@@ -773,12 +773,13 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 			}
 			const want = "No Prompt Injection or Tool Poisoning scenarios in the recorded results"
 			detail := scoreDetectionCoverage(sources.Simulate).Detail
-			summary := execSummary(&Assessment{Sources: sources})
-			if strings.Contains(detail, want) != tt.off || strings.Contains(summary, want) != tt.off {
-				t.Errorf("omission disclosed: detail %q, summary %q, want %v", detail, summary, tt.off)
+			assessment := synthesizeAssessment(AssessManifest{}, sources)
+			var full bytes.Buffer
+			if err := renderAssessmentHTML(&full, &assessment); err != nil {
+				t.Fatal(err)
 			}
 			// The free summary drops section details but keeps the percentage.
-			free := projectToSummary(Assessment{Sources: sources})
+			free := projectToSummary(assessment)
 			raw, err := json.Marshal(free)
 			if err != nil {
 				t.Fatal(err)
@@ -787,8 +788,15 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 			if err := renderSummaryHTML(&page, &free); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(raw), want) != tt.off || strings.Contains(page.String(), want) != tt.off {
-				t.Errorf("free summary disclosure, want %v: %s", tt.off, raw)
+			for name, output := range map[string]string{
+				"scored detail": detail,
+				"full HTML":     full.String(),
+				"free JSON":     string(raw),
+				"free HTML":     page.String(),
+			} {
+				if got := strings.Contains(output, want); got != tt.off {
+					t.Errorf("%s omission disclosure = %t, want %t", name, got, tt.off)
+				}
 			}
 		})
 	}
