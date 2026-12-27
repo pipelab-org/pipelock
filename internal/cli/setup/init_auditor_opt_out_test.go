@@ -8,12 +8,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 // runInitForAuditorTest runs `pipelock init` with an isolated scan-home and
@@ -514,5 +517,28 @@ func TestInitAuditorUnreadableExistingConfigIsReportedAsSuch(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "configures no flight_recorder.dir") {
 		t.Fatalf("an unreadable config was misreported as having no recorder dir\noutput:\n%s", out.String())
+	}
+}
+
+// The auditor runs the evidence doctor, so init must not skip it for a folder
+// the doctor can check.
+func TestInitAuditorInstallsForBusyRecorder(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the auditor is installed only on linux")
+	}
+	dir := t.TempDir()
+	recorderDir := filepath.Join(dir, "recorder")
+	for i := range recorder.MaxEvidenceReadDirectoryEntries + 1 {
+		if err := os.MkdirAll(filepath.Join(recorderDir, "ael", fmt.Sprintf("run-%d", i)), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configPath := filepath.Join(dir, "pipelock.yaml")
+	if err := os.WriteFile(configPath, fmt.Appendf(nil, "flight_recorder:\n  enabled: true\n  dir: %q\n", recorderDir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runInitForAuditorTest(t, "--output", configPath)
+	if err != nil || !strings.Contains(out, "Evidence auditor:   installed") {
+		t.Fatalf("busy recorder: %v\n%s", err, out)
 	}
 }
