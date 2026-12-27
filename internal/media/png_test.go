@@ -292,6 +292,21 @@ func TestStripPNGChecksums(t *testing.T) {
 	if err != nil || slices.Contains(pngNames(got.Data), "gAMA") {
 		t.Fatalf("damaged optional chunk kept, err = %v", err)
 	}
+	// A damaged optional chunk is dropped, and must not hide a bad chunk order.
+	damaged := func(parts ...pngPart) []byte {
+		data := pngFile(parts...)
+		data[bytes.Index(data, []byte("teXt"))+4] ^= 1
+		return data
+	}
+	text := pngPart{"teXt", plantedMarker}
+	for name, data := range map[string][]byte{
+		"before the header":  damaged(text, pngHeader(8, 2), pngPart{pngIDAT, "pixels"}, pngPart{name: pngIEND}),
+		"between image data": damaged(pngHeader(8, 2), pngPart{pngIDAT, "pix"}, text, pngPart{pngIDAT, "els"}, pngPart{name: pngIEND}),
+	} {
+		if _, err := StripMetadata("image/png", data); !errors.Is(err, ErrInvalidPNG) {
+			t.Errorf("damaged chunk %s: err = %v", name, err)
+		}
+	}
 	for _, name := range []string{"IHDR", "tRNS", pngIDAT, pngIEND} {
 		if _, err := StripMetadata("image/png", flip(name)); !errors.Is(err, ErrInvalidPNG) {
 			t.Errorf("damaged %s: err = %v", name, err)

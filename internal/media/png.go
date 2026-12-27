@@ -106,6 +106,7 @@ func stripPNG(data []byte) (*StripResult, error) {
 
 		if crc32.ChecksumIEEE(chunk[4:end-4]) != binary.BigEndian.Uint32(chunk[end-4:]) {
 			if !pngChunkDraws(name) {
+				state.previous = name // a dropped chunk still has a place in the order
 				result.SegmentsRemoved++
 				continue
 			}
