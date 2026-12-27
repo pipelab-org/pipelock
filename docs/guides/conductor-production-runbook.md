@@ -1142,16 +1142,18 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
      [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
   3. Stop new agent traffic and shut the follower down normally while Conductor
      is reachable. Don't overwrite `flight_recorder.signing_key_path` before
-     stopping the follower. Confirm that `pending/` and `inflight/` are empty
-     and that the log has no `final conductor audit delivery incomplete`
-     entry. Before retiring the old signer at the receiver, also check
-     `pipelock_conductor_audit_deliveries_total{outcome="drop"}` and
-     `pipelock_conductor_audit_queue_errors_total`, and reconcile the old
-     signer's closing interval against retained batches at the receiver
-     (`pipelock conductor audit query` or `pipelock conductor fleet report`)
-     and the follower's local recorder files. An empty queue and a clean
+     stopping the follower. Confirm that `pending/` and `inflight/` are empty,
+     check `dead/` for refused old-key batches, and check that the log has no
+     `final conductor audit delivery incomplete` entry. Before retiring the
+     old signer at the receiver, reconcile the old signer's closing interval
+     between retained batches at the receiver (`pipelock conductor audit query`
+     or `pipelock conductor fleet report`) and the follower's local recorder
+     files. Check `pipelock_conductor_audit_deliveries_total{outcome="drop"}`
+     from scrapes taken before shutdown, since closing-checkpoint enqueue
+     failures happen after metrics listeners stop and don't appear in
+     `pipelock_conductor_audit_queue_errors_total`. An empty queue and a clean
      drain show only that queued files drained; they don't prove every
-     closing checkpoint entered the queue if enqueue failed before shutdown.
+     closing checkpoint entered the queue.
   4. With the follower stopped, install the new private key at
      `flight_recorder.signing_key_path` and set the new `audit_signing_key_id`
      in the follower config, then coordinate the key change with each receiver.

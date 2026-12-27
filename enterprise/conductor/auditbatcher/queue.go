@@ -116,6 +116,7 @@ type Queue struct {
 	keyring         *Keyring
 	now             func() time.Time
 	writeFile       func(path string, data []byte) error
+	removeFile      func(path string) error
 	mu              sync.Mutex
 	closed          bool
 	claim           *recordMove // renamed but no lease issued yet
@@ -381,8 +382,15 @@ func (q *Queue) Ack(id string) error {
 	if err := q.checkOpenLocked(); err != nil {
 		return err
 	}
-	removeErr := os.Remove(filepath.Join(q.inflightDir, id))
+	removeErr := q.removeRecordFile(filepath.Join(q.inflightDir, id))
 	return q.finishAckLocked(id, removeErr)
+}
+
+func (q *Queue) removeRecordFile(path string) error {
+	if q.removeFile != nil {
+		return q.removeFile(path)
+	}
+	return os.Remove(path)
 }
 
 func (q *Queue) finishAckLocked(id string, removeErr error) error {

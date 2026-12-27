@@ -23,12 +23,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -971,4 +973,207 @@ func TestTransportNoSpaceEmptyPendingAndNonSpaceBlock(t *testing.T) {
 			t.Fatalf("expected dead-letter %s: %v", firstID, err)
 		}
 	})
+
+	t.Run("non-space error behind out-of-space blocks further claims", func(t *testing.T) {
+		q := openTestQueue(t, Config{})
+		at := time.Now()
+		q.now = func() time.Time { return at }
+		firstID := enqueueForRecovery(t, q, "enospc-head")
+		at = at.Add(time.Second)
+		secondID := enqueueForRecovery(t, q, "eio-second")
+		at = at.Add(time.Second)
+		enqueueForRecovery(t, q, "third-must-wait")
+
+		q.writeFile = func(path string, _ []byte) error {
+			if filepath.Base(path) == firstID {
+				return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+			}
+			return &os.PathError{Op: "write", Path: path, Err: syscall.EIO}
+		}
+		calls := 0
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			calls++
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		})}
+		tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("first deliver = %v, want ENOSPC", err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("second deliver = %v, want EIO", err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("third deliver = %v, want ENOSPC without claiming third batch", err)
+		}
+		if calls != 2 {
+			t.Fatalf("EIO behind ENOSPC did not stop claiming: calls=%d (secondID=%s)", calls, secondID)
+		}
+		assertStats(t, q, Stats{Pending: 1, Inflight: 2})
+	})
+
+	t.Run("failed ack with ENOSPC does not defer to next claim", func(t *testing.T) {
+		q := openTestQueue(t, Config{})
+		at := time.Now()
+		q.now = func() time.Time { return at }
+		firstID := enqueueForRecovery(t, q, "ack-enospc")
+		at = at.Add(time.Second)
+		enqueueForRecovery(t, q, "waiting")
+
+		q.removeFile = func(path string) error {
+			return &os.PathError{Op: "remove", Path: path, Err: syscall.ENOSPC}
+		}
+		calls := 0
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			calls++
+			record, err := q.readRecord(filepath.Join(q.inflightDir, firstID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ack := auditAckBody(t, record.Envelope, "accepted", false)
+			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
+		})}
+		tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("first deliver = %v, want ENOSPC", err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("second deliver = %v, want ENOSPC", err)
+		}
+		if calls != 1 {
+			t.Fatalf("failed Ack deferred to second batch: calls=%d", calls)
+		}
+		assertStats(t, q, Stats{Pending: 1, Inflight: 1})
+	})
+
+	t.Run("post-rename sync failure blocks space deferral", func(t *testing.T) {
+		s := &settlement{
+			change:  leaseChange{id: "moved.json", move: recordMove{renamed: true}},
+			result:  deliveryResult{outcome: deliveryOutcomeRetry},
+			noSpace: true,
+		}
+		if allSpaceDeferred([]*settlement{s}) {
+			t.Fatal("renamed settlement must not allow space-deferred claims")
+		}
+		s.change.move.renamed = false
+		if !allSpaceDeferred([]*settlement{s}) {
+			t.Fatal("unrenamed no-space retry settlement should allow space-deferred claims")
+		}
+	})
+
+	t.Run("Run advances past aged 422 drops under ENOSPC without RetryDelay", func(t *testing.T) {
+		q := openTestQueue(t, Config{})
+		_, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(-5 * time.Minute)
+		q.now = func() time.Time { return at }
+		for _, name := range []string{"stale-1", "stale-2", "stale-3"} {
+			b := signedTestBatch(t, name, priv)
+			b.Envelope.EmittedAt = at.UTC()
+			if _, err := q.Enqueue(b); err != nil {
+				t.Fatal(err)
+			}
+			at = at.Add(time.Second)
+		}
+		q.now = func() time.Time { return time.Now().UTC() }
+		fresh := signedTestBatch(t, "fresh-frees-space", priv)
+		freshID, err := q.Enqueue(fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Volume full at 4 files; once the fresh batch is Acked (3 files left),
+		// all 3 aged drops can write their annotations and move to dead/.
+		q.writeFile = func(path string, data []byte) error {
+			pending, err := listRecordFiles(q.pendingDir)
+			if err != nil {
+				return err
+			}
+			inflight, err := listRecordFiles(q.inflightDir)
+			if err != nil {
+				return err
+			}
+			dead, err := listRecordFiles(q.deadDir)
+			if err != nil {
+				return err
+			}
+			if len(pending)+len(inflight)+len(dead) >= 4 {
+				return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+			}
+			return durableWrite(path, data)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls atomic.Int32
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			var upload batchUpload
+			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Body.Close()
+			calls.Add(1)
+			if upload.Envelope.BatchID != fresh.Envelope.BatchID {
+				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Body: http.NoBody}, nil
+			}
+			ack := auditAckBody(t, upload.Envelope, "accepted", false)
+			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
+		})}
+		m := &recoveryMetrics{}
+		drained := make(chan struct{})
+		var closeDrained sync.Once
+		tr, err := NewTransport(TransportConfig{
+			Queue:   q,
+			Client:  client,
+			BaseURL: "https://collector.example",
+			Metrics: &signalQueueMetrics{recoveryMetrics: m, onStats: func(stats Stats) {
+				if stats.Pending == 0 && stats.Inflight == 0 && stats.Dead == 3 {
+					closeDrained.Do(func() { close(drained) })
+				}
+			}},
+			RetryDelay: time.Hour,
+			EmptyDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- tr.Run(ctx) }()
+
+		select {
+		case <-drained:
+			cancel()
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			cancel()
+			t.Fatalf("Run stalled instead of advancing past aged 422 drops under ENOSPC (calls=%d)", calls.Load())
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run exit = %v, want context.Canceled (freshID=%s)", err, freshID)
+		}
+		assertStats(t, q, Stats{Dead: 3})
+		if calls.Load() != 4 || m.delivery["success:success"] != 1 || m.delivery["drop:http_client_error"] != 3 {
+			t.Fatalf("calls=%d delivery=%v", calls.Load(), m.delivery)
+		}
+	})
+}
+
+type signalQueueMetrics struct {
+	*recoveryMetrics
+	onStats func(Stats)
+}
+
+func (s *signalQueueMetrics) RecordConductorAuditQueue(stats Stats) {
+	s.recoveryMetrics.RecordConductorAuditQueue(stats)
+	if s.onStats != nil {
+		s.onStats(stats)
+	}
 }

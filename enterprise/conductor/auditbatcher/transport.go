@@ -164,7 +164,7 @@ func (t *Transport) Run(ctx context.Context) error {
 		}
 		result := t.deliverOnce(ctx)
 		switch {
-		case result.err == nil || (result.outcome == deliveryOutcomeDrop && result.agedRejection):
+		case result.err == nil || (result.outcome == deliveryOutcomeDrop && result.agedRejection) || (result.spaceDeferred && result.agedRejection):
 			continue
 		case errors.Is(result.err, ErrQueueEmpty):
 			if !t.sleep(ctx, t.emptyDelay) {
@@ -313,8 +313,21 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 // Only unfinished local dispositions are retained. A storage retry must
 // not perform the HTTP upload again or charge a second delivery attempt.
 type settlement struct {
-	change leaseChange
-	result deliveryResult
+	change  leaseChange
+	result  deliveryResult
+	noSpace bool
+}
+
+func allSpaceDeferred(unfinished []*settlement) bool {
+	if len(unfinished) == 0 {
+		return false
+	}
+	for _, s := range unfinished {
+		if s.result.outcome == deliveryOutcomeSuccess || !s.noSpace || s.change.move.renamed {
+			return false
+		}
+	}
+	return true
 }
 
 // finish commits one outcome, or retries the oldest unfinished one when
@@ -338,6 +351,8 @@ func (t *Transport) finish(s *settlement) (deliveryResult, bool) {
 	}
 	if err != nil {
 		setAside := errors.Is(err, errRecordSetAside)
+		noSpace := isNoSpaceError(err)
+		s.noSpace = noSpace
 		switch {
 		case resuming && setAside:
 			t.unfinished[0] = nil
@@ -349,10 +364,16 @@ func (t *Transport) finish(s *settlement) (deliveryResult, bool) {
 				t.unfinished = append(t.unfinished, s)
 			}
 		}
+		canSpaceDefer := noSpace && allSpaceDeferred(t.unfinished)
 		t.settleMu.Unlock()
 		res := t.queueError(err)
-		if resuming && !setAside && s.result.outcome != deliveryOutcomeSuccess && isNoSpaceError(err) {
-			res.spaceDeferred = true
+		if canSpaceDefer {
+			if resuming {
+				res.spaceDeferred = true
+			} else if s.result.outcome == deliveryOutcomeDrop && s.result.agedRejection {
+				res.spaceDeferred = true
+				res.agedRejection = true
+			}
 		}
 		return res, true
 	}

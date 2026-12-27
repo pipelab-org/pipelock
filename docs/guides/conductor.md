@@ -213,11 +213,15 @@ files in place.
 
 Later batches wait until that operation succeeds, except when saving a
 retry or refusal runs out of space (`ENOSPC` or `EDQUOT`). In that case,
-the worker keeps the unsaved disposition in `inflight/` and still claims
-later pending batches so a confirmed upload can delete its file and free
-space. A read-only volume, or a full volume whose remaining batches can't
-be confirmed, still stops uploads while the unresolved gauge stays at zero.
-Make the volume writable or add space.
+the worker leaves the batch file in `inflight/` and holds the unsaved
+retry or drop decision in memory while claiming later pending batches so
+a confirmed upload can delete its file and free space. Restarting before
+those decisions are saved drops the unsaved in-memory retry or drop
+accounting and returns those `inflight/` files to `pending/` for another
+upload attempt. A read-only volume, a non-space queue error, or a full
+volume whose remaining batches can't be confirmed still stops uploads
+while the unresolved gauge stays at zero. Make the volume writable or add
+space.
 
 If the worker gets an I/O error while reading a record, it retries that
 record. Later batches can wait indefinitely if the error persists.
