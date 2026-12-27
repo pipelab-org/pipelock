@@ -11,8 +11,10 @@ import (
 	"image"
 	"image/color/palette"
 	"image/gif"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
@@ -151,6 +153,70 @@ func TestScanResponseBodyReadsMostlyTextDrawingDataAsText(t *testing.T) {
 				t.Fatalf("ordinary text refused: %+v", result)
 			}
 		})
+	}
+}
+
+// wideTextGIF is a GIF whose drawing data is text in big-endian UTF-16. Every
+// zero byte has an even offset, so the whole body reads as UTF-16.
+func wideTextGIF(text string) []byte {
+	body := []byte("GIF89a\x01\x01\x01\x01\x00\x01\x00\x2c\x01\x01\x01\x01\x01\x01\x01\x01\x00\x02")
+	start := len(body)
+	for _, unit := range utf16.Encode([]rune("x" + text)) {
+		body = binary.BigEndian.AppendUint16(body, unit)
+	}
+	// Each block length replaces the zero byte that falls on its offset.
+	for at := start; at < len(body); at += 256 {
+		body[at] = byte(min(255, len(body)-at-1)) //nolint:gosec // at most 255
+	}
+	return append(body, 0, 0x3b)
+}
+
+// A picture that is mostly UTF-16 text reads as text, as any other body does.
+func TestScanResponseBodyReadsWideTextInDrawingData(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	s := MustNew(cfg)
+	prose := strings.Repeat("the harbor was calm at noon. ", 3)
+	body := wideTextGIF(prose + imageInstruction + ". " + strings.Repeat(prose, 4))
+	if !verifiedDrawingData(body) {
+		t.Fatal("fixture does not parse as drawing data")
+	}
+	if result := s.ScanResponseBodyWithSuppress(t.Context(), body, "", nil); result.Clean || result.Failed() {
+		t.Fatalf("instruction not found: %+v", result)
+	}
+	if result := s.ScanResponseBodyWithSuppress(t.Context(), wideTextGIF(strings.Repeat(prose, 5)), "", nil); !result.Clean {
+		t.Fatalf("ordinary text refused: %+v", result)
+	}
+}
+
+// One small image must not unpack into gigabytes of metadata.
+func TestResponseImageMetadataBoundsUnpackedText(t *testing.T) {
+	chunks := func(name string, sizes ...int) []byte {
+		body := pngWithMetadata(t, "tIME", nil)
+		for _, size := range sizes {
+			one := pngWithMetadata(t, name, append([]byte("Name\x00\x00"), zlibText(t, make([]byte, size))...))
+			at := bytes.Index(one, []byte(name)) - 4
+			end := at + 12 + int(binary.BigEndian.Uint32(one[at:]))
+			body = slices.Concat(body[:at], one[at:end], body[at:])
+		}
+		return body
+	}
+	if _, _, err := responseImageMetadata(chunks("iCCP", 100, 100)); err == nil {
+		t.Error("second color profile accepted")
+	}
+	small := chunks("zTXt", 100, 100, 100)
+	if _, _, err := responseImageMetadata(small); err != nil {
+		t.Errorf("ordinary compressed text refused: %v", err)
+	}
+	half := maxICCProfileBytes/2 + 1
+	big := chunks("zTXt", half, half)
+	pad := bytes.Index(big, []byte("tIME")) - 4
+	filler := pngWithMetadata(t, "prVt", make([]byte, half+1024))
+	at := bytes.Index(filler, []byte("prVt")) - 4
+	end := at + 12 + int(binary.BigEndian.Uint32(filler[at:]))
+	big = slices.Concat(big[:pad], filler[at:end], big[pad:])
+	if _, _, err := responseImageMetadata(big); !errors.Is(err, errDecompressedTextTooLarge) {
+		t.Errorf("err = %v, want errDecompressedTextTooLarge", err)
 	}
 }
 

@@ -18,7 +18,8 @@ import (
 )
 
 // maxICCProfileBytes bounds a decompressed color profile. Printer profiles, the
-// largest in use, are a few megabytes.
+// largest in use, are a few megabytes. The same amount bounds all the
+// compressed text of one image together.
 const maxICCProfileBytes = 8 << 20
 
 var errDecompressedTextTooLarge = errors.New("decompressed text exceeds its size limit")
@@ -93,6 +94,7 @@ func hasResponseImageSignature(body []byte) bool {
 
 func pngResponseMetadata(body []byte) ([]byte, error) {
 	var metadata bytes.Buffer
+	sawProfile, textLeft := false, maxICCProfileBytes
 	for pos := 8; pos < len(body); {
 		length := int(binary.BigEndian.Uint32(body[pos : pos+4]))
 		chunkType := string(body[pos+4 : pos+8])
@@ -102,19 +104,25 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 		case "tEXt", "eXIf":
 			appendImageMetadata(&metadata, payload)
 		case "zTXt":
-			decoded, err := decodePNGCompressedText(payload, len(body))
+			decoded, err := decodePNGCompressedText(payload, min(len(body), textLeft))
 			if err != nil {
 				return nil, fmt.Errorf("PNG zTXt metadata: %w", err)
 			}
+			textLeft = max(0, textLeft-len(decoded))
 			appendImageMetadata(&metadata, decoded)
 		case "iTXt":
-			decoded, err := decodePNGInternationalText(payload, len(body))
+			decoded, err := decodePNGInternationalText(payload, min(len(body), textLeft))
 			if err != nil {
 				return nil, fmt.Errorf("PNG iTXt metadata: %w", err)
 			}
+			textLeft = max(0, textLeft-len(decoded))
 			appendImageMetadata(&metadata, decoded)
 		case "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "acTL", "fcTL", "fdAT":
 		case "iCCP":
+			if sawProfile {
+				return nil, errors.New("PNG has more than one iCCP chunk")
+			}
+			sawProfile = true
 			// Decoders ignore a damaged profile, so read that one as it stands.
 			// A profile too large to read in full fails the scan.
 			decoded, err := decodePNGCompressedText(payload, maxICCProfileBytes)
