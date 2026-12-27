@@ -216,7 +216,7 @@ Ordinary MCP tool calls aren't counted; use `agents.<name>.budget` (Pro) for tho
 
 There is no pacing: the whole allowance can be used at once, and the next request is refused with HTTP 429 until an earlier one is a minute old. An accepted configuration reload starts the count again. With TLS interception on, one large web page or package install can need several hundred requests, so set a number that fits that work. The limit is not a control against leaking secrets; scanning does that.
 
-`unlimited` turns the limit off. A stuck agent can then send as many otherwise allowed requests as it likes. Strict mode refuses to start without a number: if the default is `unlimited`, a strict agent profile must set its own `rate_limit.max_requests_per_minute`. If a Conductor bundle turns strict mode on where the local setting is `unlimited`, the default of 60 applies. Versions that don't know `unlimited` refuse the file.
+`unlimited` turns the limit off. A stuck agent can then send as many otherwise allowed requests as it likes. Strict mode refuses to start while this setting is `unlimited`. A strict agent profile that would inherit `unlimited` is refused too, unless it sets its own `rate_limit.max_requests_per_minute`. A profile's `rate_limit` block replaces both limits, so one that leaves that number out has no request limit, even in strict mode. If a Conductor bundle turns strict mode on where the local setting is `unlimited`, the default of 60 applies. Versions that don't know `unlimited` refuse the file.
 
 Raising or removing either per-minute limit on hot reload logs a warning. In strict mode the reload is refused, so apply it with a restart. `pipelock doctor` lists the limits in effect.
 
