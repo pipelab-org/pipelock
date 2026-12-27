@@ -19,9 +19,9 @@ Zed's agent workflows touch high-value targets:
 | Project search | Workspace files | Sensitive data echoed back into the model |
 
 Zed itself does not inspect the content crossing the MCP boundary. Pipelock
-adds that layer: DLP on tool arguments, injection scanning on tool results,
-poisoning detection on tool descriptions, and policy enforcement on tool
-sequences.
+adds that layer: DLP on tool arguments, secret checks on tool results, drift
+detection on tool descriptions, and policy enforcement on tool sequences.
+Built-in [wording rules](upgrading-wording-rules.md) are opt-in.
 
 ## Quick Start
 
@@ -124,9 +124,9 @@ values never appear in `/proc/<pid>/cmdline`.
 
 | Direction | What | Scanning |
 |-----------|------|----------|
-| Zed → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), injection patterns |
-| MCP server → Zed | Tool results, descriptions | Prompt injection (default response patterns, 6-pass normalization) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
+| Zed → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), wording rules that are on |
+| MCP server → Zed | Tool results, error messages | DLP (secrets), wording rules that are on |
+| Tool definitions | `tools/list` responses | Rug-pull detection, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (read-then-exfil, persist-then-callback) |
 
 ## End-to-End: a Real DLP Block
