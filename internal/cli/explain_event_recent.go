@@ -355,6 +355,9 @@ func explainEventShortReason(report explainEventReport) string {
 			return "request recorded inside the connection; no final decision recorded"
 		}
 		if report.Scanner == explainEventScannerTLSIntercept {
+			if report.httpNote != "" {
+				return "no final decision recorded"
+			}
 			return "encrypted connection opened, but no request was recorded inside it; the program may not trust Pipelock's certificate (start it with pipelock exec)"
 		}
 		if report.Reason != "" {

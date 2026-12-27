@@ -442,8 +442,9 @@ type explainEventCorrelation struct {
 	truncated     bool
 	omittedBlocks int
 
-	inspectedInside bool
-	mayHaveSent     bool
+	inspectedInside        bool
+	mayHaveSent            bool
+	sawRequestCancellation bool
 
 	// warned is the first flagged event and delivered the first intercepted
 	// request that reached its destination. Either describes the request better
@@ -475,6 +476,8 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 		// suppress an assertion that nothing was sent.
 		_, timingPresent := raw["upstream_ms"]
 		c.mayHaveSent = c.mayHaveSent || timingPresent
+	case string(audit.EventRequestCanceled):
+		c.sawRequestCancellation = true
 	case string(audit.EventRedirect), string(audit.EventAllowed), string(audit.EventForwardHTTP), string(audit.EventWSOpen), string(audit.EventResponseScan):
 		c.mayHaveSent = true
 	}
@@ -581,6 +584,11 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		report, primary = *c.warned, c.warnedSummary
 	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
+	}
+	// Without timing, a cancellation can describe the handshake or an inner
+	// request. Report it without attributing it to either phase.
+	if c.sawRequestCancellation && !c.inspectedInside && report.Event == string(audit.EventAnomaly) && report.Scanner == explainEventScannerTLSIntercept {
+		report.httpNote = "request canceled"
 	}
 	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
 	// An input refusal on a shared ID cannot rule out earlier work.
