@@ -157,17 +157,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		},
 	}
 	sseLayer := SSEStreamLayer(sseOpts)
-	sseAction := cfg.ResponseScanning.SSEStreaming.Action
-	if isA2A {
-		sseAction = cfg.A2AScanning.Action
-		if cfg.ResponseScanning.Enabled {
-			sseAction = config.StricterAction(cfg.ResponseScanning.Action, sseAction)
-		}
-		if cfg.ResponseScanning.SSEStreaming.Enabled {
-			sseAction = config.StricterAction(cfg.ResponseScanning.SSEStreaming.Action, sseAction)
-		}
-		sseOpts.A2AHoldback = sseAction != config.ActionWarn
-	}
+	sseAction := effectiveSSEAction(cfg, isA2A)
+	sseOpts.A2AHoldback = isA2A && sseAction != config.ActionWarn
 
 	// Fail-closed: compressed SSE streams cannot be scanned.
 	if IsSSECompressed(resp.Header) {

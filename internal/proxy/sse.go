@@ -50,6 +50,26 @@ func IsSSECompressed(h http.Header) bool {
 	return responseencoding.HasNonIdentityContentEncoding(h)
 }
 
+// effectiveSSEAction resolves the SSE default before comparing policies.
+// An omitted YAML action means block, but StricterAction ignores empty values.
+func effectiveSSEAction(cfg *config.Config, isA2A bool) string {
+	sse := cfg.ResponseScanning.SSEStreaming
+	if sse.Action == "" {
+		sse.Action = config.ActionBlock
+	}
+	if !isA2A {
+		return sse.Action
+	}
+	action := cfg.A2AScanning.Action
+	if cfg.ResponseScanning.Enabled {
+		action = config.StricterAction(cfg.ResponseScanning.Action, action)
+	}
+	if sse.Enabled {
+		action = config.StricterAction(sse.Action, action)
+	}
+	return action
+}
+
 // SSEDispatchOptions selects which streaming scanner runs for an SSE
 // response. Exactly one of A2A and Generic is consulted at a time:
 // IsA2A=true picks the A2A field-aware scanner, otherwise the generic

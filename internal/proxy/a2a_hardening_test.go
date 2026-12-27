@@ -254,6 +254,55 @@ func TestProxyA2AStreamHoldbackFollowsStricterAction(t *testing.T) {
 	}
 }
 
+func TestProxyA2AStreamYAMLAction(t *testing.T) {
+	const base = "version: 1\na2a_scanning: {enabled: true}\n"
+	const first = "data: {\"text\":\"catalogue\"}\n\n"
+	const stream = first + "data: {\"url\":\"https://blocked.example/message\"}\n\n"
+	for _, tc := range []struct {
+		name, section string
+		block         bool
+	}{
+		{"omitted", "", true},
+		{"enabled only", "{enabled: true}", true},
+		{"null", "{action: null}", true},
+		{"empty", "{action: ''}", true},
+		{"block", "{action: block}", true},
+		{"warn", "{action: warn}", false},
+		{"disabled", "{enabled: false}", false},
+	} {
+		for _, transport := range []string{"forward", "intercept"} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				raw := base
+				if tc.section != "" {
+					raw += "response_scanning:\n  sse_streaming: " + tc.section + "\n"
+				}
+				cfg, err := config.LoadBytes([]byte(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Internal = nil
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.example"}
+				w, hits, met := driveProxyA2AHardening(t, transport, `{"text":"hello"}`, stream, "text/event-stream", cfg)
+				wantBody, wantBlocks := first, 0.0
+				if tc.block {
+					wantBody, wantBlocks = "", 1
+				}
+				if hits != 1 || w.Code != http.StatusOK || w.Body.String() != wantBody {
+					t.Errorf("hits=%d status=%d body=%q, want one upstream call, 200 and %q", hits, w.Code, w.Body.String(), wantBody)
+				}
+				metric, label, layer := "pipelock_scanner_hits_total", "scanner", LayerA2AStream
+				if transport == "intercept" {
+					metric, label, layer = "pipelock_tls_response_blocked_total", "reason", scannerLabelA2A
+				}
+				if blocks := attackCounter(t, met, metric, label, layer); blocks != wantBlocks {
+					t.Errorf("stream blocks=%g, want %g", blocks, wantBlocks)
+				}
+			})
+		}
+	}
+}
+
 func TestProxyA2ADepthIndependentOfNodeBudget(t *testing.T) {
 	for _, transport := range []string{"forward", "intercept"} {
 		for _, direction := range []string{"request", "response", "stream"} {

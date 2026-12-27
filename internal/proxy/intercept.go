@@ -2901,19 +2901,11 @@ func newInterceptHandler(
 			// continue to fire on the same key. Generic SSE uses the new
 			// "sse_stream" label so it can be tracked independently.
 			sseLayer := scannerLabelA2A
-			sseAction := ic.Config.A2AScanning.Action
 			if !isA2A {
 				sseLayer = LayerSSEStream
-				sseAction = ic.Config.ResponseScanning.SSEStreaming.Action
-			} else {
-				if ic.Config.ResponseScanning.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.Action, sseAction)
-				}
-				if ic.Config.ResponseScanning.SSEStreaming.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.SSEStreaming.Action, sseAction)
-				}
-				sseOpts.A2AHoldback = sseAction != config.ActionWarn
 			}
+			sseAction := effectiveSSEAction(ic.Config, isA2A)
+			sseOpts.A2AHoldback = isA2A && sseAction != config.ActionWarn
 
 			if IsSSECompressed(resp.Header) {
 				msg := "compressed " + sseLayer + " response cannot be scanned"
