@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/termsafe"
 )
 
 // defaultHookTimeout caps an individual hook invocation. Hermes' default
@@ -441,14 +442,20 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	partialEncoded := false
 	var recorded []string
 	defer func() {
+		// A masked result is scanned again, so its warnings may already be here.
+		add := func(text string) {
+			if text = "pipelock: warning: " + text + " (action=warn)"; !slices.Contains(decision.warnings, text) {
+				decision.warnings = append(decision.warnings, text)
+			}
+		}
 		for _, name := range recorded {
-			decision.warnings = append(decision.warnings, "pipelock: warning: "+name+" (action=warn)")
+			add(termsafe.Escape(name))
 		}
 		if numberOnly {
-			decision.warnings = append(decision.warnings, "pipelock: warning: informational JSON card run detected (action=warn)")
+			add("informational JSON card run detected")
 		}
 		if partialEncoded {
-			decision.warnings = append(decision.warnings, "pipelock: warning: "+scanner.PartialEncodedContentPattern+" (action=warn)")
+			add(scanner.PartialEncodedContentPattern)
 		}
 	}()
 	text, cards := views.text, views.cards

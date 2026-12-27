@@ -90,6 +90,62 @@ func TestHookEncodedHostRecordedOnlyWhenReceived(t *testing.T) {
 	}
 }
 
+func TestHookRecordedWarningEscapesControlCharsAndDeduplicatesTransform(t *testing.T) {
+	t.Parallel()
+	cfg := configtest.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "Own\x1b[31m\nRule\u202e",
+		Regex:    `WARN_SENTINEL_[0-9]{6}`,
+		Severity: config.SeverityMedium,
+		Action:   config.ActionWarn,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	raw, err := json.Marshal(map[string]string{"text": "marker WARN_SENTINEL_123456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := evaluate(t.Context(), sc, &HookEvent{HookEventName: HookTransformToolResult, ToolName: "report", ToolInput: raw})
+	if got.Decision == DecisionBlock || len(got.warnings) != 1 {
+		t.Fatalf("warn rule: %+v, want delivery with one warning", got)
+	}
+	if strings.ContainsAny(got.warnings[0], "\x1b\n\r") || strings.Contains(got.warnings[0], "\u202e") {
+		t.Errorf("warning leaked raw terminal control/bidi chars: %q", got.warnings[0])
+	}
+	if !strings.Contains(got.warnings[0], `\x1b[31m\nRule\u202E`) {
+		t.Errorf("warning did not preserve escaped rule name: %q", got.warnings[0])
+	}
+
+	// Transform masking re-scans the masked result; recorded hostname warnings
+	// must not be emitted twice.
+	key := "AKIA" + "Z7QX3M9KP2WR8TVN"
+	host := "https://" + strings.Repeat("0a1b2c3d", 4) + ".frame.vendor.example/a.html"
+	rawTransform, err := json.Marshal(key + " " + host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transformed := evaluate(t.Context(), sc, &HookEvent{
+		HookEventName: HookTransformToolResult,
+		ToolName:      "report",
+		ToolInput:     rawTransform,
+		Capabilities:  []string{DecisionTransform},
+	})
+	if transformed.Decision != DecisionTransform {
+		t.Fatalf("expected transform decision, got %+v", transformed)
+	}
+	hostWarnings := 0
+	for _, w := range transformed.warnings {
+		if strings.Contains(w, "Hostname Exfiltration") {
+			hostWarnings++
+		}
+	}
+	if hostWarnings != 1 {
+		t.Errorf("expected 1 Hostname Exfiltration warning after transform, got %d: %+v", hostWarnings, transformed.warnings)
+	}
+}
+
 func TestHookAWSContiguousTokensRemainEnforceable(t *testing.T) {
 	t.Parallel()
 	key := "AKIA" + "IOSFODNN7EXAMPLE"

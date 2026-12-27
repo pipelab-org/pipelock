@@ -2187,15 +2187,19 @@ func blockResponseForFinding(verdict jsonrpc.ScanVerdict) []byte {
 }
 
 // refusedRuleNames tells the agent which rules refused a result and what it can
-// do about it. It names rules only, as HTTP refusals do, never what matched.
+// do about it, never what matched. Only names Pipelock ships are shown: a rule
+// from a config or bundle can hold any text, and a canary's label is private.
 func refusedRuleNames(matches []scanner.TextDLPMatch) string {
-	const maxNames, maxNameRunes = 3, 64
+	const maxNames = 3
 	var names []string
 	for _, m := range matches {
-		if m.IsInformational() || slices.Contains(names, m.PatternName) {
-			continue
+		name := m.PatternName
+		if !config.IsShippedDLPPatternName(name) {
+			name = "a rule named in Pipelock's log"
 		}
-		names = append(names, m.PatternName)
+		if !m.IsInformational() && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
 	}
 	if len(names) == 0 {
 		return ""
@@ -2203,11 +2207,6 @@ func refusedRuleNames(matches []scanner.TextDLPMatch) string {
 	more := ""
 	if n := len(names) - maxNames; n > 0 {
 		more, names = fmt.Sprintf(" and %d more", n), names[:maxNames]
-	}
-	for i, name := range names {
-		if r := []rune(name); len(r) > maxNameRunes {
-			names[i] = string(r[:maxNameRunes]) + "..."
-		}
 	}
 	return fmt.Sprintf(": matched %s%s. The whole result was withheld. If you don't need that value, ask the tool for a smaller part or a filtered list", strings.Join(names, ", "), more)
 }
