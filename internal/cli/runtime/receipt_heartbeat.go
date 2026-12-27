@@ -18,35 +18,65 @@ import (
 
 const sessionCloseReasonGracefulShutdown = "graceful_shutdown"
 
-type receiptHeartbeatEmitter func() *receipt.Emitter
+type receiptHeartbeatSource struct {
+	emitter  func() *receipt.Emitter
+	required func() bool
+	reload   sync.Locker
+}
+
+func fixedHeartbeatSource(e *receipt.Emitter, required bool) receiptHeartbeatSource {
+	return receiptHeartbeatSource{
+		emitter:  func() *receipt.Emitter { return e },
+		required: func() bool { return required },
+	}
+}
+
+func (s *Server) heartbeatSource(emitter func() *receipt.Emitter) receiptHeartbeatSource {
+	return receiptHeartbeatSource{
+		emitter:  emitter,
+		required: func() bool { return s.proxy.CurrentConfig().FlightRecorder.RequireReceipts },
+		reload:   s.proxy.ReloadLock().RLocker(),
+	}
+}
+
+// Hold the same read lock as request snapshots until the beat is written.
+// Rotation retires the old signer before publishing its replacement.
+func (src receiptHeartbeatSource) emit() (*receipt.Emitter, bool, error) {
+	if src.reload != nil {
+		src.reload.Lock()
+		defer src.reload.Unlock()
+	}
+	e := src.emitter()
+	if src.required() {
+		return e, true, e.EmitRequiredHeartbeat()
+	}
+	return e, false, e.EmitHeartbeat()
+}
 
 func startReceiptHeartbeat(
 	ctx context.Context,
 	wg *sync.WaitGroup,
 	interval time.Duration,
-	emitterFn receiptHeartbeatEmitter,
+	src receiptHeartbeatSource,
 	logW io.Writer,
-	requireReceipts bool,
 	onRequiredFailure func(error),
 ) {
-	if wg == nil || emitterFn == nil {
+	if wg == nil || src.emitter == nil {
 		return
 	}
 	if interval <= 0 {
 		interval = time.Minute
 	}
 	emitHeartbeat := func() bool {
-		// receipt.Emitter.EmitHeartbeat is nil-safe, so this needs no nil guard of
-		// its own and adding one would create a branch nothing can exercise.
-		e := emitterFn()
-		if err := e.EmitHeartbeat(); err != nil && !errors.Is(err, receipt.ErrChainSealed) {
+		e, required, err := src.emit()
+		if err != nil && !errors.Is(err, receipt.ErrChainSealed) {
 			if logW != nil {
 				_, _ = fmt.Fprintf(logW, "pipelock: receipt heartbeat emit failed: %v\n", err)
 			}
 			if errors.Is(err, ael.ErrCapacity) {
 				return false
 			}
-			if requireReceipts {
+			if required {
 				e.MarkUnhealthy(err)
 				if onRequiredFailure != nil {
 					onRequiredFailure(err)
@@ -61,9 +91,8 @@ func startReceiptHeartbeat(
 	// Every production caller starts this only after its durable session_open
 	// succeeds, so the paired native AEL stream is necessarily open first. This
 	// makes hmax truthful even for a run that ends before one full interval.
-	// Failures retain the existing heartbeat failure direction: optional
-	// recording logs and continues; required recording marks the emitter
-	// unhealthy and asks the owning runtime to stop.
+	// Capacity stops drain leases. Other required failures quarantine the
+	// writer immediately. Optional failures log and continue.
 	if ctx.Err() != nil {
 		return
 	}
@@ -111,7 +140,7 @@ func startStandaloneReceiptLifecycle(
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
-	startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, requireReceipts, onRequiredFailure)
+	startReceiptHeartbeat(ctx, &wg, interval, fixedHeartbeatSource(e, requireReceipts), logW, onRequiredFailure)
 	return func(drainErr error) {
 		cancel()
 		wg.Wait()
@@ -144,7 +173,7 @@ func startStandaloneReceiptGroupLifecycle(
 	var wg sync.WaitGroup
 	for _, shard := range shards.Emitters() {
 		e := shard
-		startReceiptHeartbeat(ctx, &wg, interval, func() *receipt.Emitter { return e }, logW, requireReceipts, func(err error) {
+		startReceiptHeartbeat(ctx, &wg, interval, fixedHeartbeatSource(e, requireReceipts), logW, func(err error) {
 			shards.MarkUnhealthy(err)
 			if onRequiredFailure != nil {
 				onRequiredFailure(err)

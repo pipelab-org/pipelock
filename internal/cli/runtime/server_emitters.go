@@ -200,7 +200,7 @@ func watchNativeCapacity(ctx context.Context, wg *sync.WaitGroup, capacity *ael.
 			return
 		}
 		if logW != nil {
-			_, _ = fmt.Fprintf(logW, "pipelock: %v; draining admitted work and closing receipts\n", ael.ErrCapacity)
+			_, _ = fmt.Fprintf(logW, "pipelock: %v; draining admitted work and closing receipts\n", capacity.StopError())
 		}
 		select {
 		case <-capacity.Drained():
@@ -213,7 +213,7 @@ func watchNativeCapacity(ctx context.Context, wg *sync.WaitGroup, capacity *ael.
 func (s *Server) receiptRestartError(capacity *ael.Capacity) error {
 	select {
 	case <-capacity.Stopped():
-		return ael.ErrCapacity
+		return capacity.StopError()
 	default:
 	}
 	if s.receiptRotationRequested.Load() {

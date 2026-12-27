@@ -2565,8 +2565,8 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 				}
 				if strings.Contains(r.Pattern, "status=") {
 					terminals[r.ActionID]++
-					if !strings.Contains(r.Pattern, "status=cancelled") || !strings.Contains(r.Pattern, "reason="+wsEvidenceCanceledReason) {
-						t.Fatalf("action %s terminal result %q, want status=cancelled and reason=%s", r.ActionID, r.Pattern, wsEvidenceCanceledReason)
+					if !strings.Contains(r.Pattern, "status=cancelled") || !strings.Contains(r.Pattern, "reason="+mcpEvidenceCanceledReason) {
+						t.Fatalf("action %s terminal result %q, want status=cancelled and reason=%s", r.ActionID, r.Pattern, mcpEvidenceCanceledReason)
 					}
 				}
 			}
@@ -3089,4 +3089,69 @@ type mcpTestLookupFunc func(ctx context.Context, host string) ([]string, error)
 
 func (fn mcpTestLookupFunc) LookupHost(ctx context.Context, host string) ([]string, error) {
 	return fn(ctx, host)
+}
+
+func TestMCPEgressEvidenceListenerRefusalSettlesAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, body string
+		paired             bool
+	}{
+		{"get", http.MethodGet, "", false},
+		{"delete", http.MethodDelete, "", false},
+		{"notification", http.MethodPost, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, false},
+		{"tool", http.MethodPost, makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": "hello"}}), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				hits.Add(1)
+			}))
+			defer upstream.Close()
+			h := newMCPDecisionReceiptHarness(t)
+			f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, upstream.URL)
+			// The independent egress writer is offline. Legacy receipts can
+			// still record admission and explain why the send was withheld.
+			f.opts.EgressEvidenceRun.Store(nil)
+			f.opts.ReceiptEmitter, f.opts.V2ReceiptEmitter = h.v1, h.v2
+			base, _ := startListenerProxyWithOpts(t, upstream.URL, f.opts)
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, base+"/", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable || hits.Load() != 0 {
+				t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
+			}
+			if tc.paired {
+				// Tool settlement is deferred until the listener returns.
+				h.waitForListenerOutcome(t)
+			}
+			v2 := mcpV2Receipts(t, h)
+			v1 := readActionReceipts(t, h.dir)
+			if len(v1) != 2 || len(v2) != 2 {
+				t.Fatalf("status=%d hits=%d v1=%d v2=%d", resp.StatusCode, hits.Load(), len(v1), len(v2))
+			}
+			opening, result := v1[0].ActionRecord, v1[1].ActionRecord
+			wantVerdict, wantPhase, wantStatus := config.ActionWarn, "", "status=error"
+			if tc.paired {
+				if opening.DecisionPhase != receipt.DecisionPhaseIntent {
+					t.Fatal("missing tool intent")
+				}
+				wantVerdict, wantPhase, wantStatus = config.ActionBlock, receipt.DecisionPhaseOutcome, "status=blocked"
+			} else if opening.Verdict != config.ActionForward || opening.DecisionPhase != "" {
+				t.Fatalf("unexpected admission: %s", opening.Verdict)
+			}
+			if result.Verdict != wantVerdict || result.ActionID != opening.ActionID || result.DecisionPhase != wantPhase ||
+				!strings.Contains(result.Pattern, wantStatus) || !strings.Contains(result.Pattern, "reason=egress_evidence_refused") {
+				t.Fatalf("unexpected admission result: %s %s", result.Verdict, result.Pattern)
+			}
+		})
+	}
 }

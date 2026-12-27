@@ -27,7 +27,8 @@ import (
 )
 
 // A cancelled upstream can finish its chunked body while the proxy is reading.
-// The completed event stays delivered, but EOF must not hide the cancellation.
+// EOF must not hide the cancellation. Passthrough has delivered the completed
+// event by then; a blocking scan was still holding it and delivers nothing.
 func TestSSEStreamIntegrityCancelledEOF(t *testing.T) {
 	sc := testScannerForHTTP(t)
 	payload := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"status\":{\"state\":\"working\"}}}\n\n"
@@ -57,8 +58,12 @@ func TestSSEStreamIntegrityCancelledEOF(t *testing.T) {
 				} else if err != nil {
 					t.Fatalf("complete stream returned %v", err)
 				}
-				if out.String() != payload {
-					t.Fatalf("delivered event = %q, want %q", out.String(), payload)
+				want := payload
+				if cancelled && mode != "passthrough" {
+					want = ""
+				}
+				if out.String() != want {
+					t.Fatalf("delivered event = %q, want %q", out.String(), want)
 				}
 			})
 		}

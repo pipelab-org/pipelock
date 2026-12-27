@@ -268,7 +268,7 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 	}
 	select {
 	case <-capacity.Stopped():
-		return ael.ErrCapacity
+		return capacity.StopError()
 	default:
 		return launchErr
 	}

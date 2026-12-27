@@ -621,6 +621,9 @@ func (opts mcpToolReceiptOpts) receiptOptions() receipt.EmitOpts {
 		ResolutionSource:  opts.ResolutionSource,
 		SessionID:         opts.SessionID,
 		SessionIDOriginal: opts.SessionIDOriginal,
+		// A forwarded notification has no paired outcome, but a failed send
+		// records a result on the same action.
+		ReserveResult: opts.RequireReceipts && opts.Verdict == config.ActionForward,
 	}
 	emitOpts = emitOpts.InheritAdmission(opts.Shard)
 	if opts.ContractGate != nil {

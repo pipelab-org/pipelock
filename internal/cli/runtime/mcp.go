@@ -28,7 +28,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
@@ -1712,7 +1711,7 @@ Key-free evidence capture:
 			defer func() {
 				select {
 				case <-capacity.Stopped():
-					runErr = errors.Join(runErr, ael.ErrCapacity)
+					runErr = errors.Join(runErr, capacity.StopError())
 				default:
 				}
 				stopReceiptLifecycle(runErr)

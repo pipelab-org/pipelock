@@ -289,6 +289,17 @@ func TestServer_GracefulShutdownSealsTranscriptRoot(t *testing.T) {
 		t.Fatalf("seed Emit: %v", err)
 	}
 
+	// A rotation can retire the live signer before publishing its replacement.
+	// Shutdown must exclude reloads before the first durable close write.
+	waitForServerOutput(t, buf, "Listen:")
+	var sawClose atomic.Bool
+	s.recorder.SetSyncForTest(func(f *os.File) error {
+		if !s.shuttingDown.Load() {
+			t.Error("receipt seal started while a signer reload could still publish")
+		}
+		sawClose.Store(true)
+		return f.Sync()
+	})
 	if err := s.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
@@ -301,6 +312,9 @@ func TestServer_GracefulShutdownSealsTranscriptRoot(t *testing.T) {
 		t.Fatal("Start did not return within 5s of Shutdown")
 	}
 
+	if !sawClose.Load() {
+		t.Fatal("no durable receipt close observed")
+	}
 	if !evidenceDirContains(t, recorderDir, "transcript_root") {
 		t.Fatalf("graceful shutdown did not seal a transcript_root in %s", recorderDir)
 	}

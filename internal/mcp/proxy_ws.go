@@ -23,16 +23,6 @@ import (
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 )
 
-// Reasons recorded when required egress evidence stops a WebSocket session
-// from sending before any handshake or write is attempted.
-const (
-	// The session ended during evidence admission: the caller's
-	// shutdown, not an evidence failure.
-	wsEvidenceCanceledReason = "egress_evidence_canceled"
-	// The evidence could not be recorded, so nothing was sent.
-	wsEvidenceRefusedReason = "egress_evidence_refused"
-)
-
 // wsPreDialResult reports that the upstream dial admission ended before any
 // handshake was attempted, and whether the caller cancelled it.
 type wsPreDialResult struct{ cancelled bool }
@@ -274,7 +264,7 @@ func RunWSProxy(
 				// The session ended during evidence admission. That is
 				// the caller's shutdown, not an evidence failure, so report the
 				// cancellation and let the session exit path treat it as one.
-				recordTransportAdmissionResult(safeLogW, transportReceiptOpts, transportAdmission, "cancelled", wsEvidenceCanceledReason)
+				recordTransportAdmissionResult(safeLogW, transportReceiptOpts, transportAdmission, "cancelled", mcpEvidenceCanceledReason)
 				if err := innerCtx.Err(); err != nil {
 					return &wsPreDialResult{cancelled: true}, err
 				}
@@ -282,7 +272,7 @@ func RunWSProxy(
 			}
 			// The admission above already wrote a forward record. No dial follows,
 			// so no teardown or dial-error path will settle it; close it here.
-			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, wsEvidenceRefusedReason)
+			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, mcpEvidenceRefusedReason)
 			return &wsPreDialResult{}, ErrReceiptRequired
 		}
 		wsClient, err = transport.NewWSClientWithDialer(innerCtx, upstreamURL, opts.DialContext)
@@ -340,8 +330,8 @@ func RunWSProxy(
 	// because the session ended during evidence admission. That is the
 	// caller's shutdown, not a receipt failure.
 	settleCancelledBeforeSend := func(decision httpInputDecision) {
-		recordTransportAdmissionResult(safeLogW, wsOpts, decision.admission, "cancelled", wsEvidenceCanceledReason)
-		decision.Outcome.settle(safeLogW, wsOpts, "cancelled", -1, wsEvidenceCanceledReason)
+		recordTransportAdmissionResult(safeLogW, wsOpts, decision.admission, "cancelled", mcpEvidenceCanceledReason)
+		decision.Outcome.settle(safeLogW, wsOpts, "cancelled", -1, mcpEvidenceCanceledReason)
 	}
 
 	// settleDialFailure closes the request that waited for the connection. A
@@ -356,8 +346,8 @@ func RunWSProxy(
 		case preDial.cancelled:
 			settleCancelledBeforeSend(decision)
 		default:
-			warnTransportAdmission(safeLogW, wsOpts, decision.admission, wsEvidenceRefusedReason)
-			decision.Outcome.settle(safeLogW, wsOpts, mcpOutcomeStatusBlocked, -1, wsEvidenceRefusedReason)
+			warnTransportAdmission(safeLogW, wsOpts, decision.admission, mcpEvidenceRefusedReason)
+			decision.Outcome.settle(safeLogW, wsOpts, mcpOutcomeStatusBlocked, -1, mcpEvidenceRefusedReason)
 		}
 	}
 
@@ -550,6 +540,7 @@ func RunWSProxy(
 		}
 		if err != nil {
 			tracker.removeOwnedOutcome(frame.ID, registration)
+			settleWithheldAdmission(safeLogW, inputOpts, decision.admission)
 			decision.Outcome.settle(safeLogW, inputOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
 			logMCPV3Error(safeLogW, err)
 			_ = inputOpts.writeV3SendDenial(safeLogW, transport.NewStdioWriter(safeClientOut), frame, effect, err)
@@ -557,6 +548,8 @@ func RunWSProxy(
 		}
 		if innerCtx.Err() != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
+			// A notification isn't tracked, so session cleanup can't close it.
+			recordTransportAdmissionResult(safeLogW, inputOpts, decision.admission, "cancelled", httpstream.Cancelled)
 			// Leave settlement to the drain, but exclude this unsent request
 			// from the warning. Earlier calls may still be awaiting replies.
 			if registration != nil {
@@ -590,6 +583,7 @@ func RunWSProxy(
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
 			if effect == nil {
 				tracker.removeOwnedOutcome(frame.ID, registration)
+				recordTransportAdmissionResult(safeLogW, inputOpts, decision.admission, "cancelled", httpstream.Cancelled)
 				continue
 			}
 			outcome, tracked := tracker.takeOwnedOutcome(frame.ID, registration)

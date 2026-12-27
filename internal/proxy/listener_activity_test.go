@@ -447,11 +447,14 @@ func TestListenerActivityUpstreamReasonHeader(t *testing.T) {
 // required outcome receipt.
 func TestListenerActivityCutStream(t *testing.T) {
 	const event = "data: catalogue entry\n\n"
+	// Fill the 4096-byte rolling tail so block mode releases the first
+	// event before the cut. The incomplete stream must drop the last one.
+	stream := event + "data: " + strings.Repeat("x", 4096) + "\n\n"
 	for _, tc := range []struct {
 		name, contentType, body string
 		exempt, recorderFull    bool
 	}{
-		{"event stream", "text/event-stream", event, false, false},
+		{"event stream", "text/event-stream", stream, false, false},
 		{"exempt download", "text/plain", "partial catalogue", true, false},
 		{"recorder full", "text/plain", "partial catalogue", true, true},
 	} {
@@ -506,7 +509,11 @@ func TestListenerActivityCutStream(t *testing.T) {
 					defer cancel(nil)
 					w := httptest.NewRecorder()
 					h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
-					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "catalogue") {
+					want := tc.body
+					if tc.body == stream {
+						want = event
+					}
+					if w.Code != http.StatusOK || w.Body.String() != want {
 						t.Fatalf("response not released before the cut: status=%d body=%q", w.Code, w.Body.String())
 					}
 					got := a.Snapshot()

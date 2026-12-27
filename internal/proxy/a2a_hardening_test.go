@@ -212,6 +212,97 @@ func TestProxyA2AStreamFollowsEventStreamAction(t *testing.T) {
 	}
 }
 
+// The holdback follows the same effective action as the block record, so a
+// stricter response action must also keep the first part of a split value back.
+func TestProxyA2AStreamHoldbackFollowsStricterAction(t *testing.T) {
+	const first = "first part "
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
+	stream := "data: " + `{"text":"` + first + key[:10] + `"}` + "\n\n" + "data: " + `{"text":"` + key[10:] + `"}` + "\n\n"
+	for _, transport := range []string{"forward", "intercept"} {
+		for _, tc := range []struct {
+			name                string
+			a2a, response, sse  string
+			responseOff, sseOff bool
+			held                bool
+		}{
+			{name: "defaults", a2a: config.ActionWarn, response: config.ActionWarn, sse: config.ActionBlock, held: true},
+			{name: "response action", a2a: config.ActionWarn, response: config.ActionBlock, sse: config.ActionWarn, held: true},
+			{name: "a2a action", a2a: config.ActionBlock, response: config.ActionWarn, sse: config.ActionWarn, held: true},
+			{name: "all warn", a2a: config.ActionWarn, response: config.ActionWarn, sse: config.ActionWarn},
+			{name: "stricter sections disabled", a2a: config.ActionWarn, response: config.ActionBlock, sse: config.ActionBlock, responseOff: true, sseOff: true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				cfg := config.Defaults()
+				cfg.Internal = nil
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.A2AScanning.Enabled = true
+				cfg.A2AScanning.Action = tc.a2a
+				cfg.ResponseScanning.Enabled = !tc.responseOff
+				cfg.ResponseScanning.Action = tc.response
+				cfg.ResponseScanning.SSEStreaming.Enabled = !tc.sseOff
+				cfg.ResponseScanning.SSEStreaming.Action = tc.sse
+				w, hits, _ := driveProxyA2AHardening(t, transport, `{"text":"hello"}`, stream, "text/event-stream", cfg)
+				got := w.Body.String()
+				if hits != 1 || strings.Contains(got, key[10:]) {
+					t.Fatalf("hits=%d body=%q, want the completing event stopped", hits, got)
+				}
+				if strings.Contains(got, first) == tc.held {
+					t.Fatalf("held=%v but body=%q", tc.held, got)
+				}
+			})
+		}
+	}
+}
+
+func TestProxyA2AStreamYAMLAction(t *testing.T) {
+	const base = "version: 1\na2a_scanning: {enabled: true}\n"
+	const first = "data: {\"text\":\"catalogue\"}\n\n"
+	const stream = first + "data: {\"url\":\"https://blocked.example/message\"}\n\n"
+	for _, tc := range []struct {
+		name, section string
+		block         bool
+	}{
+		{"omitted", "", true},
+		{"enabled only", "{enabled: true}", true},
+		{"null", "{action: null}", true},
+		{"empty", "{action: ''}", true},
+		{"block", "{action: block}", true},
+		{"warn", "{action: warn}", false},
+		{"disabled", "{enabled: false}", false},
+	} {
+		for _, transport := range []string{"forward", "intercept"} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				raw := base
+				if tc.section != "" {
+					raw += "response_scanning:\n  sse_streaming: " + tc.section + "\n"
+				}
+				cfg, err := config.LoadBytes([]byte(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Internal = nil
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.example"}
+				w, hits, met := driveProxyA2AHardening(t, transport, `{"text":"hello"}`, stream, "text/event-stream", cfg)
+				wantBody, wantBlocks := first, 0.0
+				if tc.block {
+					wantBody, wantBlocks = "", 1
+				}
+				if hits != 1 || w.Code != http.StatusOK || w.Body.String() != wantBody {
+					t.Errorf("hits=%d status=%d body=%q, want one upstream call, 200 and %q", hits, w.Code, w.Body.String(), wantBody)
+				}
+				metric, label, layer := "pipelock_scanner_hits_total", "scanner", LayerA2AStream
+				if transport == "intercept" {
+					metric, label, layer = "pipelock_tls_response_blocked_total", "reason", scannerLabelA2A
+				}
+				if blocks := attackCounter(t, met, metric, label, layer); blocks != wantBlocks {
+					t.Errorf("stream blocks=%g, want %g", blocks, wantBlocks)
+				}
+			})
+		}
+	}
+}
+
 func TestProxyA2ADepthIndependentOfNodeBudget(t *testing.T) {
 	for _, transport := range []string{"forward", "intercept"} {
 		for _, direction := range []string{"request", "response", "stream"} {

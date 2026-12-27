@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,8 +23,12 @@ import (
 const withheldFieldEvent = "withheld-field-event"
 
 func fieldLimitSSEBody() string {
+	return "data: {\"text\":\"first-event\"}\n\n" + "data: {\"filler\":\"" + strings.Repeat("steady filler text ", 230) + "\"}\n\n" + overLimitSSEEvent()
+}
+
+func overLimitSSEEvent() string {
 	var body strings.Builder
-	body.WriteString("data: {\"text\":\"first-event\"}\n\ndata: {\"text\":\"" + withheldFieldEvent + "\"")
+	body.WriteString("data: {\"text\":\"" + withheldFieldEvent + "\"")
 	for i := range extract.FieldTailFrameMaxLeaves {
 		_, _ = fmt.Fprintf(&body, ",\"f%d\":\"value\"", i)
 	}
@@ -91,8 +96,11 @@ func TestInterceptSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 						req.Header.Set("Content-Type", "application/a2a+json")
 					}
 					resp := interceptWithRT(t, cache, pool, cfg, sc, logger, m, rt, &InterceptContext{Proxy: p, TargetHost: testLoopbackIP, TargetPort: "9999"}, req)
-					body, _ := io.ReadAll(resp.Body)
+					body, readErr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
+					if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+						t.Errorf("read error = %v, want interrupted response", readErr)
+					}
 					if !strings.Contains(string(body), "first-event") || strings.Contains(string(body), withheldFieldEvent) {
 						t.Errorf("stream delivery = %q", body)
 					}
@@ -100,6 +108,53 @@ func TestInterceptSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestForwardProxy_SSE_AbortsBlockedResponse(t *testing.T) {
+	const first = "data: {\"text\":\"pending\"}\n\n"
+	const match = "data: orchard-marker\n\n"
+	t.Run("incomplete scan", func(t *testing.T) {
+		checkForwardSSEAbort(t, first+overLimitSSEEvent(), "")
+	})
+	t.Run("finding before release", func(t *testing.T) {
+		checkForwardSSEAbort(t, first+match, "")
+	})
+	t.Run("finding after release", func(t *testing.T) {
+		filler := "data: " + strings.Repeat("steady filler text ", 230) + "\n\n"
+		checkForwardSSEAbort(t, first+filler+match, first)
+	})
+}
+
+func checkForwardSSEAbort(t *testing.T, stream, want string) {
+	t.Helper()
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	defer backend.Close()
+
+	addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name: "stream test marker", Regex: "orchard-marker", Severity: config.SeverityHigh, Action: config.ActionBlock,
+		})
+		cfg.ResponseScanning.SSEStreaming.Enabled = true
+		cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+	})
+	defer cleanup()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := proxyClient(addr).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != want || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("status=%d bytes=%d err=%v, want 200 with %d bytes and interrupted response", resp.StatusCode, len(body), err, len(want))
 	}
 }
 
@@ -161,8 +216,11 @@ func TestForwardAndReverseSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					body, _ := io.ReadAll(resp.Body)
+					body, readErr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
+					if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+						t.Errorf("read error = %v, want interrupted response", readErr)
+					}
 					if !strings.Contains(string(body), "first-event") || strings.Contains(string(body), withheldFieldEvent) {
 						t.Errorf("stream delivery = %q", body)
 					}

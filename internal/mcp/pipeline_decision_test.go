@@ -9,8 +9,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -50,6 +54,15 @@ type mcpDecisionReceiptHarness struct {
 	kid string
 }
 
+// Transport tests exercise settlement even on hosts without preallocation.
+// Physical allocation and its failure modes have separate recorder tests.
+func allowTestReservation(f *os.File, offset, length int64) error {
+	if runtime.GOOS == "linux" {
+		return recorder.ReserveFileSpace(f, offset, length)
+	}
+	return nil
+}
+
 func newMCPDecisionReceiptHarness(t *testing.T) *mcpDecisionReceiptHarness {
 	t.Helper()
 	dir := t.TempDir()
@@ -63,6 +76,7 @@ func newMCPDecisionReceiptHarness(t *testing.T) *mcpDecisionReceiptHarness {
 	if err != nil {
 		t.Fatalf("recorder.New: %v", err)
 	}
+	rec.SetReserveForTest(allowTestReservation)
 	t.Cleanup(func() { _ = rec.Close() })
 
 	signer := proxydecision.NewKeyedSigner(priv)
@@ -756,6 +770,7 @@ func TestEmitMCPGroupDecision_RequiresBothShardWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			rec.SetReserveForTest(allowTestReservation)
 			t.Cleanup(func() { _ = rec.Close() })
 			shards, err := receipt.OpenInitialReceiptShardSet(receipt.EmitterConfig{
 				Recorder: rec, PrivKey: key, ConfigHash: mcpTestPolicyHash,
@@ -1132,5 +1147,125 @@ func TestEmitMCPDecision_RequiredResolutionAllowKeepsResolutionPhase(t *testing.
 	}
 	if phase := receipts[0].ActionRecord.DecisionPhase; phase != receipt.DecisionPhaseResolution {
 		t.Fatalf("decision_phase = %q, want %q (resolution phase overwritten to intent)", phase, receipt.DecisionPhaseResolution)
+	}
+}
+
+// Required mode can be turned off while its last reservation is still held.
+// A best-effort call must still pass when its own receipt finds no space.
+func TestEmitMCPDecision_BestEffortSurvivesReservationFailure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	h := newMCPDecisionReceiptHarness(t)
+	decision := func(required bool) error {
+		_, err := EmitMCPDecision(h.v1, nil, nil, MCPDecision{
+			Receipt: receipt.EmitOpts{
+				ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: transportMCPStdio,
+				Target: "fetch", PolicyHash: mcpTestPolicyHash,
+			},
+			RequireReceipt: required,
+		})
+		return err
+	}
+	if err := decision(true); err != nil {
+		t.Fatal(err)
+	}
+	h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+	if err := decision(true); !errors.Is(err, ErrReceiptRequired) || !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("required call = %v, want a reservation refusal", err)
+	}
+	if err := decision(false); errors.Is(err, ErrReceiptRequired) {
+		t.Fatalf("best-effort call refused: %v", err)
+	}
+}
+
+func TestTransportAdmissionReservesResult(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	for _, status := range []string{"completed", "error", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			h := newMCPDecisionReceiptHarness(t)
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPHTTP,
+				ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+			}
+			var log bytes.Buffer
+			native, err := opts.admitNativeRequest(&log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer native.ReleaseNativeAdmission()
+			opts.nativeAdmission = native
+			admission, err := admitDurableTransport(opts, http.MethodGet, "https://api.vendor.example/events")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+			recordTransportAdmissionResult(&log, opts, admission, status, "stream_end")
+			v2 := mcpV2Receipts(t, h)
+			v1 := decisionReceiptLogFor(t, h.dir)
+			if len(v1) != 2 || len(v2) != 2 || log.Len() != 0 {
+				t.Fatalf("v1=%d v2=%d log=%s", len(v1), len(v2), log.String())
+			}
+			for _, r := range v1 {
+				if r.ActionRecord.ActionID != admission.ActionID || r.ActionRecord.DecisionPhase != "" {
+					t.Fatal("transport result must stay on the same single-phase action")
+				}
+			}
+		})
+	}
+}
+
+type failingUpstream struct{ onWrite func() }
+
+func (w failingUpstream) WriteMessage([]byte) error {
+	w.onWrite()
+	return io.ErrClosedPipe
+}
+
+// The initialized notification has no reply, but a failed send still owes a
+// terminal record on the action that was admitted.
+func TestForwardedNotificationReservesResult(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	const frame = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	for _, tc := range []struct {
+		name string
+		send func(io.Writer, MCPProxyOpts, func())
+	}{
+		{"stdio", func(log io.Writer, opts MCPProxyOpts, full func()) {
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(frame+"\n")), failingUpstream{full}, log,
+				config.ActionBlock, config.ActionBlock, make(chan BlockedRequest, 1), nil, NewRequestTracker(), opts)
+		}},
+		{"http", func(log io.Writer, opts MCPProxyOpts, full func()) {
+			decision := scanHTTPInputDecision([]byte(frame), log, "s", "s", opts)
+			full()
+			warnTransportAdmission(log, opts, decision.admission, "upstream_error")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMCPDecisionReceiptHarness(t)
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPStdio,
+				ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+			}
+			var log bytes.Buffer
+			sent := false
+			tc.send(&log, opts, func() {
+				sent = true
+				h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+			})
+			v2 := mcpV2Receipts(t, h)
+			v1 := decisionReceiptLogFor(t, h.dir)
+			if !sent || len(v1) != 2 || len(v2) != 2 {
+				t.Fatalf("sent=%t v1=%d v2=%d log=%s", sent, len(v1), len(v2), log.String())
+			}
+			opening, result := v1[0].ActionRecord, v1[1].ActionRecord
+			if opening.Verdict != config.ActionForward || result.Verdict != config.ActionWarn || result.ActionID != opening.ActionID {
+				t.Fatalf("opening=%s result=%s", opening.Verdict, result.Verdict)
+			}
+		})
 	}
 }
