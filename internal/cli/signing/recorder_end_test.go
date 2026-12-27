@@ -5,6 +5,7 @@ package signing
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,9 @@ import (
 )
 
 func TestVerifyRecorderEnd(t *testing.T) {
+	if proven, err := VerifyRecorderEndStream(nil, nil); proven || err == nil {
+		t.Fatal("expected a missing history error")
+	}
 	const fixtures = "../../../sdk/conformance/testdata/end-proof"
 	for _, tc := range []struct {
 		name   string
@@ -48,6 +52,17 @@ func TestVerifyRecorderEnd(t *testing.T) {
 				t.Fatalf("wrong failure stage: %v", err)
 			}
 			if tc.proven {
+				end, err := VerifyRecorderEndStream([]string{manifest.Key}, func(consume func(recorder.Entry) error) error {
+					for _, e := range entries {
+						if err := consume(e); err != nil {
+							return err
+						}
+					}
+					return recorder.ErrEvidenceChanged
+				})
+				if end || !errors.Is(err, recorder.ErrEvidenceChanged) {
+					t.Fatalf("late read failure: proven=%v err=%v", end, err)
+				}
 				if unpinned, err := VerifyRecorderEnd(entries, nil); err != nil || !unpinned {
 					t.Fatalf("structural mode must still authenticate the recorder against its declared signer: proven=%v err=%v", unpinned, err)
 				}

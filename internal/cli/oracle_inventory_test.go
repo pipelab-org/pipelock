@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -74,13 +75,44 @@ func receiptCommandProbes(t *testing.T, root *cobra.Command) map[string][]testre
 		"transcript-root":                        {file, chain},
 		"verify-receipt":                         {file, chain},
 	}
-	if cmd, _, err := root.Find([]string{"dashboard", "serve"}); err == nil && cmd.Name() == "serve" {
-		tokenPath := prepareOracleDashboard(t)
+	dashboard, _, dashboardErr := root.Find([]string{"dashboard", "serve"})
+	compare, _, compareErr := root.Find([]string{"conductor", "fleet", "compare"})
+	hasDashboard := dashboardErr == nil && dashboard.Name() == "serve"
+	hasCompare := compareErr == nil && compare.Name() == "compare"
+	if !hasDashboard && !hasCompare {
+		return plans
+	}
+	tokenPath := prepareOracleEnterprise(t)
+	if hasDashboard {
 		plans["dashboard coverage-cert generate"] = []testreceipt.ReceiptProbe{
 			dir("--receipt-dir", "$dir", "--agent", "example", "--signing-key", "$keyfile", "--window-start", "2026-01-01T00:00:00Z", "--window-end", "2026-01-02T00:00:00Z", "--out", "$tmp/cert.json"),
 		}
 		plans["dashboard rebuild-read-model"] = []testreceipt.ReceiptProbe{dir("--receipt-dir", "$dir", "--output", "$tmp/index.json")}
 		plans["dashboard serve"] = []testreceipt.ReceiptProbe{dir("--receipt-dir", "$dir", "--listen", "127.0.0.1:0", "--auth-token-file", tokenPath)}
+	}
+	if hasCompare {
+		// Use an independently signed report so the command reaches each
+		// recorder directory through the ordinary fleet and report checks.
+		const corpus = "../../sdk/conformance/testdata/"
+		data, err := os.ReadFile(corpus + "fleet-receipt-v1/test-key.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var key struct {
+			PublicKey string `json:"public_key_hex"`
+		}
+		if err := json.Unmarshal(data, &key); err != nil {
+			t.Fatal(err)
+		}
+		pin := filepath.Join(t.TempDir(), "report.pub")
+		if err := os.WriteFile(pin, []byte(key.PublicKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plans["conductor fleet compare"] = []testreceipt.ReceiptProbe{dir(
+			"--report", corpus+"fleet-receipt-v2/valid-l1.dsse.json", "--report-key", pin,
+			"--org-id", "org-example", "--fleet-id", "fleet-example", "--instance-id", "follower-1",
+			"--recorder-dir", "$dir", "--recorder-key", "$pubfile", "--session", "run-a",
+		)}
 	}
 	return plans
 }
@@ -93,6 +125,13 @@ func executeReceiptProbe(t *testing.T, args []string, out io.Writer, deadline ti
 	cmd.SetErr(out)
 	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(deadline))
 	defer cancel()
+	// Enterprise subcommands are registered once. Cobra only inherits the
+	// root context when the leaf has none, so a previous probe can leave
+	// the next one with a canceled deadline.
+	if leaf, _, err := cmd.Find(args); err == nil {
+		defer leaf.SetContext(leaf.Context())
+		leaf.SetContext(ctx)
+	}
 	err := cmd.ExecuteContext(ctx)
 	if err == nil {
 		return 0
@@ -101,7 +140,7 @@ func executeReceiptProbe(t *testing.T, args []string, out io.Writer, deadline ti
 	return cliutil.ExitCodeOf(err)
 }
 
-func prepareOracleDashboard(t *testing.T) string {
+func prepareOracleEnterprise(t *testing.T) string {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -110,7 +149,7 @@ func prepareOracleDashboard(t *testing.T) string {
 	now := time.Now()
 	token, err := license.Issue(license.License{
 		ID: "lic_receipt_oracle", Email: "reader@example.com",
-		Features: []string{license.FeatureAgents}, IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
+		Features: []string{license.FeatureAgents, license.FeatureFleet}, IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
 	}, priv)
 	if err != nil {
 		t.Fatal(err)
