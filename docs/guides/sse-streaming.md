@@ -120,6 +120,13 @@ WebSocket frames and stdio messages do not use this SSE holdback.
 
 ## Known limitations
 
+- **HTTP/1.0 clients can miss an interrupted stream.** The forward proxy
+  removes the upstream `Content-Length` because scanning can change the
+  size of an event or drop comment lines. HTTP/1.0 uses the connection
+  close to mark the end of that response. A blocked stream can therefore
+  look complete even when the proxy discarded pending events. If your
+  client needs the full reply, check for the provider's completion event
+  before treating the reply as complete.
 - **The holdback is limited, so part of a split value can still be delivered.**
   Pipelock can't take back an event it has delivered. Block mode stops the event
   that completes a blocking match. An earlier event can already have been

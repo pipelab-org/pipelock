@@ -96,8 +96,11 @@ func TestInterceptSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 						req.Header.Set("Content-Type", "application/a2a+json")
 					}
 					resp := interceptWithRT(t, cache, pool, cfg, sc, logger, m, rt, &InterceptContext{Proxy: p, TargetHost: testLoopbackIP, TargetPort: "9999"}, req)
-					body, _ := io.ReadAll(resp.Body)
+					body, readErr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
+					if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+						t.Errorf("read error = %v, want interrupted response", readErr)
+					}
 					if !strings.Contains(string(body), "first-event") || strings.Contains(string(body), withheldFieldEvent) {
 						t.Errorf("stream delivery = %q", body)
 					}
@@ -108,15 +111,33 @@ func TestInterceptSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 	}
 }
 
-func TestForwardProxy_SSE_IncompleteScanAbortsPendingResponse(t *testing.T) {
+func TestForwardProxy_SSE_AbortsBlockedResponse(t *testing.T) {
+	const first = "data: {\"text\":\"pending\"}\n\n"
+	const match = "data: orchard-marker\n\n"
+	t.Run("incomplete scan", func(t *testing.T) {
+		checkForwardSSEAbort(t, first+overLimitSSEEvent(), "")
+	})
+	t.Run("finding before release", func(t *testing.T) {
+		checkForwardSSEAbort(t, first+match, "")
+	})
+	t.Run("finding after release", func(t *testing.T) {
+		filler := "data: " + strings.Repeat("steady filler text ", 230) + "\n\n"
+		checkForwardSSEAbort(t, first+filler+match, first)
+	})
+}
+
+func checkForwardSSEAbort(t *testing.T, stream, want string) {
+	t.Helper()
 	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		// The first event is still pending when inspection of the next fails.
-		_, _ = io.WriteString(w, "data: {\"text\":\"pending\"}\n\n"+overLimitSSEEvent())
+		_, _ = io.WriteString(w, stream)
 	}))
 	defer backend.Close()
 
 	addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name: "stream test marker", Regex: "orchard-marker", Severity: config.SeverityHigh, Action: config.ActionBlock,
+		})
 		cfg.ResponseScanning.SSEStreaming.Enabled = true
 		cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
 	})
@@ -132,8 +153,8 @@ func TestForwardProxy_SSE_IncompleteScanAbortsPendingResponse(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || len(body) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("status=%d bytes=%d err=%v, want 200 with an interrupted empty body", resp.StatusCode, len(body), err)
+	if resp.StatusCode != http.StatusOK || string(body) != want || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("status=%d bytes=%d err=%v, want 200 with %d bytes and interrupted response", resp.StatusCode, len(body), err, len(want))
 	}
 }
 
@@ -197,7 +218,7 @@ func TestForwardAndReverseSSEFieldLimitRecordsIncompleteOutcome(t *testing.T) {
 					}
 					body, readErr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
-					if transport == TransportForward && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					if !errors.Is(readErr, io.ErrUnexpectedEOF) {
 						t.Errorf("read error = %v, want interrupted response", readErr)
 					}
 					if !strings.Contains(string(body), "first-event") || strings.Contains(string(body), withheldFieldEvent) {

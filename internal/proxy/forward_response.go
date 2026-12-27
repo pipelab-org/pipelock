@@ -259,6 +259,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			})))
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
+			abortSSEStream(r.Context(), flusher, err)
 		}
 	} else {
 		duration := time.Since(start)

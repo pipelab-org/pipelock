@@ -238,10 +238,10 @@ func TestA2AStreamPipelineMatchesBaselineOracle(t *testing.T) {
 			if tc.name == shortSplit && !got.finding {
 				t.Fatal("expected a finding on the short split stream")
 			}
-			// No short case can fill the holdback window before a finding.
+			// No short case can fill the holdback window before a block.
 			// A strict prefix is only valid for the evicting stream above.
-			if got.finding && tc.cfg().A2AScanning.Action == config.ActionBlock && got.written != "" {
-				t.Fatalf("delivered %d bytes before a blocking finding", len(got.written))
+			if (got.finding || got.scanError) && tc.cfg().A2AScanning.Action == config.ActionBlock && got.written != "" {
+				t.Fatalf("delivered %d bytes before a stream block", len(got.written))
 			}
 		})
 	}
