@@ -557,7 +557,7 @@ func runEvidenceAuditorPhase(cmd *cobra.Command, opts initOptions, cfg *config.C
 		if flightRecorder.EffectiveReceiptFormat() == config.ReceiptFormatV3 {
 			return &initAuditorResult{Status: auditorStatusSkippedReceiptProfile, Detail: profileGuidance}, nil
 		}
-		switch err := receiptinput.RefuseTree(auditorRecorderDir, "init", "the evidence corpus auditor"); {
+		switch err := receiptinput.RefuseDoctorTree(auditorRecorderDir, "init", "the evidence corpus auditor", receiptinput.MaxDoctorFiles); {
 		case errors.Is(err, receiptinput.ErrUnsupported):
 			return &initAuditorResult{Status: auditorStatusSkippedReceiptProfile, Detail: profileGuidance}, nil
 		case err != nil && !errors.Is(err, os.ErrNotExist):

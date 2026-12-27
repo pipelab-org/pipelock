@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,8 @@ import (
 )
 
 const (
+	// maxEvidenceDoctorFindings bounds the details kept per location. The first
+	// finding of each kind is always kept, so many of one kind can't hide another.
 	maxEvidenceDoctorFindings = 40
 
 	// maxEvidenceDoctorFiles bounds the doctor's own read. It is deliberately
@@ -51,7 +54,7 @@ const (
 	// under the bounded per-file limits. This budget still needs to exceed the
 	// ceiling so the doctor stays useful on the over-cap directories that
 	// motivated it.
-	maxEvidenceDoctorFiles = 16 * recorder.MaxEvidenceReadDirectoryEntries
+	maxEvidenceDoctorFiles = receiptinput.MaxDoctorFiles
 
 	// maxDoctorRefsPerFinding bounds per-finding detail. A directory with
 	// thousands of conflicts would otherwise emit megabytes of references and
@@ -63,7 +66,7 @@ type evidenceDoctorReport struct {
 	Dir              string
 	FilesRead        int
 	Findings         []evidenceDoctorFinding
-	Truncated        bool
+	Omitted          map[string]int // findings past the detail limit, by kind
 	ScanTruncated    bool
 	ReadIncomplete   bool
 	StructuralDamage bool
@@ -202,7 +205,7 @@ type evidenceDoctor struct {
 	findings         []evidenceDoctorFinding
 	nativeRuns       map[string]doctorNativeClaim
 	nativeRead       map[string]nativeSight // paths VerifyRun consumed, as first seen
-	truncated        bool
+	omitted          map[string]int
 	scanTruncated    bool
 	readIncomplete   bool
 	structuralDamage bool
@@ -326,12 +329,12 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 		return evidenceDoctorReport{}, fmt.Errorf("%q is not a directory", dir)
 	}
 
-	switch err := receiptinput.RefuseTree(cleanDir, "evidence doctor", "the evidence doctor"); {
+	switch err := receiptinput.RefuseDoctorTree(cleanDir, "evidence doctor", "the evidence doctor", maxEvidenceDoctorFiles); {
 	case errors.Is(err, receiptinput.ErrUnsupported):
 		return evidenceDoctorReport{}, err
 	case errors.Is(err, recorder.ErrEvidenceReadLimitExceeded):
 		return evidenceDoctorReport{
-			Dir: cleanDir, ReadIncomplete: true, ScanTruncated: true, FilesSkipped: 1,
+			Dir: cleanDir, ReadIncomplete: true,
 			Findings: []evidenceDoctorFinding{{Kind: "directory_read_error", Message: err.Error()}},
 		}, nil
 	}
@@ -389,7 +392,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
 	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
-	report := evidenceDoctorReport{Dir: cleanDir}
+	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int)}
 	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
 		epochDirs = append(epochDirs, location.Dir)
@@ -411,7 +414,9 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 		report.Continuity = append(report.Continuity, d.continuity...)
 		report.FilesRead += d.filesRead
 		report.Findings = append(report.Findings, d.findings...)
-		report.Truncated = report.Truncated || d.truncated
+		for kind, count := range d.omitted {
+			report.Omitted[kind] += count
+		}
 		report.ScanTruncated = report.ScanTruncated || d.scanTruncated
 		report.ReadIncomplete = report.ReadIncomplete || d.readIncomplete
 		report.StructuralDamage = report.StructuralDamage || d.structuralDamage
@@ -457,6 +462,7 @@ func (d *evidenceDoctor) scanSnapshot(scan func()) {
 		// Neither damage nor health is established by an unstable corpus. Do
 		// not publish findings assembled from different versions of its files.
 		d.findings = nil
+		d.omitted = nil
 		d.structuralDamage = false
 		d.readIncomplete = true
 		d.continuity = []doctorContinuity{{Dir: d.dir, Err: err.Error()}}
@@ -1103,8 +1109,12 @@ func (d *evidenceDoctor) addFinding(kind, message string) {
 	if doctorFindingDamaged(kind) {
 		d.structuralDamage = true
 	}
-	if len(d.findings) >= maxEvidenceDoctorFindings {
-		d.truncated = true
+	if len(d.findings) >= maxEvidenceDoctorFindings &&
+		slices.ContainsFunc(d.findings, func(f evidenceDoctorFinding) bool { return f.Kind == kind }) {
+		if d.omitted == nil {
+			d.omitted = make(map[string]int)
+		}
+		d.omitted[kind]++
 		return
 	}
 	d.findings = append(d.findings, evidenceDoctorFinding{Kind: kind, Message: message})
