@@ -636,7 +636,7 @@ func TestParseClaudeSettings_Malformed(t *testing.T) {
 
 func TestMergeClaudeHooks_Fresh(t *testing.T) {
 	settings := &claudeSettings{Hooks: make(map[string][]claudeMatcherGroup)}
-	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "")
+	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "", "")
 
 	groups := merged.Hooks["PreToolUse"]
 	if len(groups) != 1 {
@@ -649,7 +649,7 @@ func TestMergeClaudeHooks_Fresh(t *testing.T) {
 
 func TestMergeClaudeHooks_WithConfig(t *testing.T) {
 	settings := &claudeSettings{Hooks: make(map[string][]claudeMatcherGroup)}
-	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "/tmp/pipelock config.yaml")
+	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "/tmp/pipelock config.yaml", "")
 
 	groups := merged.Hooks["PreToolUse"]
 	if len(groups) != 1 || len(groups[0].Hooks) != 1 {
@@ -675,7 +675,7 @@ func TestMergeClaudeHooks_PreservesOtherHooks(t *testing.T) {
 			},
 		},
 	}
-	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "")
+	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "", "")
 
 	// SessionStart untouched.
 	if len(merged.Hooks["SessionStart"]) != 1 {
@@ -699,8 +699,8 @@ func TestMergeClaudeHooks_PreservesOtherHooks(t *testing.T) {
 
 func TestMergeClaudeHooks_Idempotent(t *testing.T) {
 	settings := &claudeSettings{Hooks: make(map[string][]claudeMatcherGroup)}
-	first := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "")
-	second := mergeClaudeHooks(first, "/usr/local/bin/pipelock", "")
+	first := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "", "")
+	second := mergeClaudeHooks(first, "/usr/local/bin/pipelock", "", "")
 
 	// Count pipelock groups (should be same after second merge).
 	count := 0
@@ -719,7 +719,7 @@ func TestMergeClaudeHooks_Idempotent(t *testing.T) {
 
 func TestRemoveClaudeHooks(t *testing.T) {
 	settings := &claudeSettings{Hooks: make(map[string][]claudeMatcherGroup)}
-	installed := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "")
+	installed := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "", "")
 	removed := removeClaudeHooks(installed)
 
 	if len(removed.Hooks["PreToolUse"]) != 0 {
@@ -738,7 +738,7 @@ func TestMergeClaudeHooks_PreservesSharedGroupHooks(t *testing.T) {
 			},
 		},
 	}
-	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "")
+	merged := mergeClaudeHooks(settings, "/usr/local/bin/pipelock", "", "")
 
 	found := false
 	for _, g := range merged.Hooks["PreToolUse"] {

@@ -300,6 +300,30 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 	}
 }
 
+func TestClaudeHookArgumentBoundaries(t *testing.T) {
+	setClaudeManagedSettings(t)
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	const prefix = "pipelock claude hook --config "
+	first := prefix + shellQuote("policy --settings-dir "+dir)
+	second := prefix + "policy --settings-dir " + shellQuote(dir)
+	data, err := json.Marshal(claudeSettings{Hooks: map[string][]claudeMatcherGroup{
+		claudeHookEventPreToolUse: {{Hooks: []claudeHookEntry{
+			{Type: "command", Command: first},
+			{Type: "command", Command: second},
+		}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, repair, installed, err := ClaudeHookFailurePolicy(false); !installed || repair != "" || err == nil || !strings.Contains(err.Error(), "hooks differ") {
+		t.Fatalf("expected conflicting policies, got installed=%v repair=%q err=%v", installed, repair, err)
+	}
+}
+
 // setClaudeManagedSettings points managed settings away from the real machine.
 func setClaudeManagedSettings(t *testing.T) string {
 	t.Helper()
@@ -405,5 +429,584 @@ func TestClaudeHookFailurePolicyMovedConfig(t *testing.T) {
 		if !installed || repair != "" || (err != nil) != wantErr || wantErr && !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
 			t.Fatalf("CLAUDE_CONFIG_DIR %q: installed %t, repair %q, err %v", configDir, installed, repair, err)
 		}
+	}
+}
+
+func TestClaudeCustomSettingsDir(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	setClaudeManagedSettings(t)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := ClaudeCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	custom := filepath.Join(home, "other profile")
+	active := filepath.Join(custom, "settings.json")
+	legacy := filepath.Join(home, ".claude", "settings.json")
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	run("setup", "--global")
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("unexpected default settings: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Clean(active))
+	if err != nil || !bytes.Contains(data, []byte("claude hook")) {
+		t.Fatalf("custom settings: %s, %v", data, err)
+	}
+	const hook = `{"theme":"dark","hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook","onFailure":"block"}]}]}}`
+	for _, path := range []string{active, legacy} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(hook), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if path, repair, installed, err := ClaudeHookFailurePolicy(false); path != active || repair != "" || !installed || err != nil {
+		t.Fatalf("doctor: %s %s %t %v", path, repair, installed, err)
+	}
+	out := run("remove", "--dry-run")
+	if !strings.Contains(out, active) || !strings.Contains(out, legacy) {
+		t.Fatal(out)
+	}
+	run("remove", "--global")
+	for _, path := range []string{active, legacy} {
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil || bytes.Contains(data, []byte("claude hook")) || !bytes.Contains(data, []byte("dark")) {
+			t.Fatalf("%s: %s, %v", path, data, err)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "relative")
+	for _, action := range []string{"setup", "remove"} {
+		cmd := ClaudeCmd()
+		cmd.SetArgs([]string{action})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
+			t.Fatalf("%s: %v", action, err)
+		}
+		run(action, "--project")
+	}
+}
+
+// An install made before CLAUDE_CONFIG_DIR was honored must still be reported,
+// against its own file, with a remedy that keeps its policy file.
+func TestClaudeHookFailurePolicyOldInstall(t *testing.T) {
+	setClaudeManagedSettings(t)
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	custom := filepath.Join(home, "profile")
+	legacy := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook --config /srv/strict.yaml","onFailure":"block"}]}]}}`
+	for _, tc := range []struct {
+		name, env, contents, want string
+		installed                 bool
+	}{
+		{"absolute", custom, hook, "pipelock claude setup --global --config " + shellQuote("/srv/strict.yaml"), true},
+		{"relative", "profile", hook, "CLAUDE_CONFIG_DIR must be an absolute path", true},
+		{"unparseable", custom, "{", "parsing settings", false},
+		{"relative unparseable", "profile", "{", "CLAUDE_CONFIG_DIR", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CLAUDE_CONFIG_DIR", tc.env)
+			if err := os.WriteFile(legacy, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path, repair, installed, err := ClaudeHookFailurePolicy(false)
+			if path != legacy || repair != "" || installed != tc.installed || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("path %q, repair %q, installed %t, err %v", path, repair, installed, err)
+			}
+		})
+	}
+}
+
+// Without a home directory there is no earlier install to look for, so an
+// absolute CLAUDE_CONFIG_DIR must still work on its own.
+func TestClaudeCustomSettingsDirWithoutHome(t *testing.T) {
+	setClaudeManagedSettings(t)
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Chdir(t.TempDir())
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	if _, _, installed, err := ClaudeHookFailurePolicy(false); installed || err != nil {
+		t.Fatalf("doctor: installed %t, err %v", installed, err)
+	}
+	cmd := ClaudeCmd()
+	cmd.SetArgs([]string{"remove"})
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	link := filepath.Join(custom, "settings.json")
+	if err := os.Symlink("missing.json", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	cmd = ClaudeCmd()
+	cmd.SetArgs([]string{"setup", "--global"})
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "repair the link") {
+		t.Fatalf("expected refusal for a dangling link without a home, got %v", err)
+	}
+	if dest, err := os.Readlink(link); err != nil || dest != "missing.json" {
+		t.Fatalf("link changed: %q, %v", dest, err)
+	}
+}
+
+// remove must not rewrite a file it has nothing to take out of, and must treat
+// two names for one directory as one.
+func TestClaudeRemoveLeavesUnaffectedFiles(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "settings.json")
+	remove := func(args ...string) string {
+		t.Helper()
+		cmd := ClaudeCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(append([]string{"remove"}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+
+	const other = `{"theme":"dark"}`
+	if err := os.WriteFile(path, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	remove()
+	if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != other {
+		t.Fatalf("rewritten: %s, %v", data, err)
+	}
+	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected backup: %v", err)
+	}
+
+	link := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`
+	if err := os.WriteFile(path, []byte(hook), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", link)
+	if out := remove("--dry-run"); strings.Count(out, "Would write to") != 1 || strings.Contains(out, "No Pipelock hooks") {
+		t.Fatal(out)
+	}
+
+	// An atomic rewrite of one hard link leaves the other name unchanged.
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	otherPath := filepath.Join(custom, "settings.json")
+	if err := os.Link(path, otherPath); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	remove("--global")
+	for _, file := range []string{path, otherPath} {
+		if bytes.Contains(readHookSettingsTestFile(t, file), []byte("claude hook")) {
+			t.Fatalf("hook remains in %s", file)
+		}
+	}
+}
+
+func TestClaudeRemoveSharedSettingsFile(t *testing.T) {
+	for _, customIsLink := range []bool{true, false} {
+		home := isolateHome(t)
+		t.Setenv("USERPROFILE", home)
+		custom := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", custom)
+		def := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(def, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		link, target := filepath.Join(custom, "settings.json"), filepath.Join(def, "settings.json")
+		if !customIsLink {
+			link, target = target, link
+		}
+		const hook = `{"theme":"dark","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`
+		if err := os.WriteFile(target, []byte(hook), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		for _, args := range [][]string{{"remove", "--dry-run"}, {"remove", "--global"}, {"setup", "--global"}, {"remove", "--global"}} {
+			cmd := ClaudeCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if dest, err := os.Readlink(link); err != nil || dest != target {
+				t.Fatalf("shared settings link changed: %q, %v", dest, err)
+			}
+			if args[1] == "--dry-run" && (strings.Count(out.String(), "Would write") != 1 || !strings.Contains(out.String(), target)) {
+				t.Fatalf("expected one target: %s", out.String())
+			}
+		}
+		data, err := os.ReadFile(filepath.Clean(target))
+		if err != nil || bytes.Contains(data, []byte("claude hook")) || !bytes.Contains(data, []byte("dark")) {
+			t.Fatalf("shared settings: %s, %v", data, err)
+		}
+	}
+}
+
+// A link can be created before the settings file it shares. Setup must create
+// that file, not replace the link and split the two profiles.
+func TestClaudeSetupSharedSettingsNotCreatedYet(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		defaultIsLink, relative    bool
+		customDirIsLink, noDefault bool
+	}{
+		{name: "custom links to default"},
+		{name: "no default directory", noDefault: true},
+		{name: "relative link", relative: true},
+		{name: "relative link in linked directory", relative: true, customDirIsLink: true},
+		{name: "default links to custom", defaultIsLink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			t.Setenv("USERPROFILE", home)
+			def := filepath.Join(home, ".claude")
+			custom := filepath.Join(home, "nested", "profile")
+			dirs := []string{custom}
+			if !tc.noDefault {
+				dirs = append(dirs, def)
+			}
+			for _, dir := range dirs {
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link, target := filepath.Join(custom, "settings.json"), filepath.Join(def, "settings.json")
+			if tc.defaultIsLink {
+				link, target = target, link
+			}
+			dest := target
+			if tc.relative {
+				dest = filepath.Join("..", "..", ".claude", "settings.json")
+			}
+			if err := os.Symlink(dest, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if tc.customDirIsLink {
+				alias := filepath.Join(home, "alias")
+				if err := os.Symlink(custom, alias); err != nil {
+					t.Fatal(err)
+				}
+				custom = alias
+			}
+			t.Setenv("CLAUDE_CONFIG_DIR", custom)
+			for _, action := range []string{"setup", "remove"} {
+				cmd := ClaudeCmd()
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetArgs([]string{action, "--global"})
+				if err := cmd.Execute(); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.Readlink(link); err != nil || got != dest {
+					t.Fatalf("%s changed the link: %q, %v", action, got, err)
+				}
+				data, err := os.ReadFile(filepath.Clean(target))
+				if err != nil || bytes.Contains(data, []byte("claude hook")) != (action == "setup") {
+					t.Fatalf("%s: shared settings: %s, %v", action, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeCustomProfileControlFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	for _, tc := range []struct{ tool, path, want string }{
+		{"Write", "settings.json", decisionDeny},
+		{"Edit", "settings.json", decisionDeny},
+		{"Write", "settings.local.json", decisionDeny},
+		{"Write", "hooks/pre", decisionDeny},
+		{"Write", "settings.json.example", decisionAllow},
+		{"Write", "other/settings.json", decisionAllow},
+	} {
+		payload, err := json.Marshal(map[string]any{
+			"tool_name": tc.tool, "hook_event_name": "PreToolUse",
+			"tool_input": map[string]string{"file_path": filepath.Join(dir, tc.path), "content": "test", "old_string": "one", "new_string": "two"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := runClaudeHookDecision(t, string(payload))
+		if err != nil || got != tc.want {
+			t.Errorf("%s %s: got %s, %v, want %s", tc.tool, tc.path, got, err, tc.want)
+		}
+	}
+}
+
+func TestClaudeSharedExternalSettings(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	target := filepath.Join(t.TempDir(), "shared.json")
+	const contents = `{"theme":"dark"}`
+	if err := os.WriteFile(target, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{custom, filepath.Join(home, ".claude")} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "settings.json")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	for _, action := range []string{"setup", "remove"} {
+		cmd := ClaudeCmd()
+		cmd.SetArgs([]string{action})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "shared settings") {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Clean(target)); err != nil || string(data) != contents {
+		t.Fatalf("unexpected shared settings: %s, %v", data, err)
+	}
+}
+
+func TestClaudeRemoveReportsEachBrokenProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		badCustom, badDefault bool
+	}{
+		{"custom", true, false},
+		{"default", false, true},
+		{"both", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			t.Setenv("USERPROFILE", home)
+			custom := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", custom)
+			legacy := filepath.Join(home, ".claude")
+			if err := os.MkdirAll(legacy, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]bool{
+				filepath.Join(custom, "settings.json"): tc.badCustom,
+				filepath.Join(legacy, "settings.json"): tc.badDefault,
+			}
+			for path, broken := range files {
+				content := `{"theme":"dark","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`
+				if broken {
+					content = "{"
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := ClaudeCmd()
+			cmd.SetArgs([]string{"remove", "--global"})
+			cmd.SetOut(&bytes.Buffer{})
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("expected a settings error")
+			}
+			for path, broken := range files {
+				if strings.Contains(err.Error(), path) != broken {
+					t.Errorf("unexpected path reporting for %s: %v", path, err)
+				}
+				data, readErr := os.ReadFile(filepath.Clean(path))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if broken {
+					if string(data) != "{" {
+						t.Errorf("overwrote malformed settings in %s", path)
+					}
+				} else if bytes.Contains(data, []byte("claude hook")) || !bytes.Contains(data, []byte("dark")) {
+					t.Errorf("unexpected settings in %s: %s", path, data)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeHookFailurePolicyProfileFallback(t *testing.T) {
+	managed := setClaudeManagedSettings(t)
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	custom := t.TempDir()
+	active := filepath.Join(custom, "settings.json")
+	legacy := filepath.Join(home, ".claude", "settings.json")
+	check := func(wantPath string, wantInstalled bool, warning string) {
+		t.Helper()
+		path, repair, installed, err := ClaudeHookFailurePolicy(false)
+		if path != wantPath || installed != wantInstalled || repair != "" ||
+			(err != nil) != (warning != "") || err != nil && !strings.Contains(err.Error(), warning) {
+			t.Fatalf("path %q, repair %q, installed %t, error %v, want %q, %t, %q", path, repair, installed, err, wantPath, wantInstalled, warning)
+		}
+	}
+
+	t.Setenv("CLAUDE_CONFIG_DIR", "relative")
+	check("", false, "CLAUDE_CONFIG_DIR")
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	check(active, false, "")
+
+	// Doctor must not select one of two different policies on the user's behalf.
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const first = `{"type":"command","command":"/usr/bin/pipelock claude hook --config /one.yaml","onFailure":"block"}`
+	const second = `{"type":"command","command":"/usr/bin/pipelock claude hook --config /two.yaml","onFailure":"block"}`
+	const prefix = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[`
+	const suffix = `]}]}}`
+	if err := os.WriteFile(legacy, []byte(prefix+first+","+second+suffix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(legacy, true, "with the --config you want")
+
+	if err := os.WriteFile(active, []byte(prefix+first+suffix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managed, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(active, true, managed)
+
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	check("", false, "home directory")
+}
+
+func TestClaudeSetupAmbiguousSettingsLink(t *testing.T) {
+	for _, relative := range []bool{false, true} {
+		home := isolateHome(t)
+		t.Setenv("USERPROFILE", home)
+		custom, other := filepath.Join(home, "custom"), t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", custom)
+		for _, dir := range []string{custom, filepath.Join(home, ".claude"), filepath.Join(other, "child"), filepath.Join(other, ".claude")} {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(other, "child"), filepath.Join(home, "alias")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		start := home
+		if relative {
+			start = ".."
+		}
+		dest := start + filepath.FromSlash("/alias/../.claude/settings.json")
+		link := filepath.Join(custom, "settings.json")
+		if err := os.Symlink(dest, link); err != nil {
+			t.Fatal(err)
+		}
+		cmd := ClaudeCmd()
+		cmd.SetArgs([]string{"setup", "--global"})
+		cmd.SetOut(&bytes.Buffer{})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "settings.json") {
+			t.Errorf("expected an error for the ambiguous link, got %v", err)
+		}
+		if got, err := os.Readlink(link); err != nil || got != dest {
+			t.Fatalf("link changed: %q, %v", got, err)
+		}
+		for _, root := range []string{home, other} {
+			if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected write under %s: %v", root, err)
+			}
+		}
+	}
+}
+
+func TestClaudeInstalledProfileWithoutEnvironment(t *testing.T) {
+	preset, err := filepath.Abs("../../../configs/claude-code.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", preset)
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	setClaudeManagedSettings(t)
+	dir := filepath.Join(home, "team's profile")
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	runHookSettingsCommand(t, ClaudeCmd(), "setup", "--global")
+	runHookSettingsCommand(t, ClaudeCmd(), "setup", "--global")
+	path := filepath.Join(dir, "settings.json")
+	settings, err := readClaudeSettings(path)
+	if err != nil || settings == nil {
+		t.Fatalf("reading settings: %v", err)
+	}
+	group := settings.Hooks[claudeHookEventPreToolUse][0]
+	if len(group.Hooks) != 1 || !isClaudePipelockHook(group.Hooks[0]) {
+		t.Fatalf("unexpected hooks: %+v", group.Hooks)
+	}
+	args, ok := splitHookCommandFields(group.Hooks[0].Command)
+	if !ok || len(args) < 3 {
+		t.Fatalf("invalid command: %v", args)
+	}
+	if repair := claudeHookRepairCommand(false, group.Hooks[0].Command); repair != "pipelock claude setup --global --config "+shellQuote(preset) {
+		t.Fatalf("lost policy path: %s", repair)
+	}
+	for _, env := range []string{"", t.TempDir()} {
+		t.Setenv("CLAUDE_CONFIG_DIR", env)
+		payload, err := json.Marshal(map[string]any{"tool_name": "Write", "tool_input": map[string]string{"file_path": path, "content": "test"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := ClaudeCmd()
+		cmd.SetIn(bytes.NewReader(payload))
+		out := runHookSettingsCommand(t, cmd, args[2:]...)
+		var resp claudeCodeResponse
+		if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.HookSpecificOutput.PermissionDecision != decisionDeny {
+			t.Fatalf("installed hook with profile %q: %s, %v", env, out, err)
+		}
+	}
+}
+
+func TestClaudeHookSettingsDirArgument(t *testing.T) {
+	dir := t.TempDir()
+	command := "pipelock claude hook --settings-dir " + shellQuote(dir)
+	for _, op := range []string{"&&", "||", ";", "|", ">", "<", "&", "\n"} {
+		user := claudeHookEntry{Type: "command", Command: command + op + "notify-hook"}
+		if isClaudePipelockHook(user) {
+			t.Errorf("claimed a user command with operator %q", op)
+		}
+		user.Command = "pipelock claude hook --settings-dir " + shellQuote(dir+op+"profile")
+		if !isClaudePipelockHook(user) {
+			t.Errorf("missed a quoted directory containing %q", op)
+		}
+	}
+	if !isClaudePipelockHook(claudeHookEntry{Type: "command", Command: command}) || claudeHookRepairCommand(false, command) != "pipelock claude setup --global" {
+		t.Fatal("expected a managed hook with no explicit policy")
+	}
+	for _, extra := range []string{"relative", shellQuote(dir) + " --extra"} {
+		if isClaudePipelockHook(claudeHookEntry{Type: "command", Command: "pipelock claude hook --settings-dir " + extra}) {
+			t.Fatalf("unexpected ownership of hook with %s", extra)
+		}
+	}
+	cmd := ClaudeCmd()
+	cmd.SetIn(strings.NewReader(`{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"notes.txt","content":"test"}}`))
+	out := runHookSettingsCommand(t, cmd, "hook", "--settings-dir", "relative")
+	if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "--settings-dir must be an absolute path") {
+		t.Fatalf("expected a denial for a relative directory: %s", out)
 	}
 }

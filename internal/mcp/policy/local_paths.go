@@ -98,6 +98,8 @@ type localPathIdentity struct {
 	homes []string
 	// zdotdir is where zsh reads its startup files when ZDOTDIR is set.
 	zdotdir string
+	// claudeDirs includes the inherited profile and any recorded at setup.
+	claudeDirs []string
 	// bases are the directories a relative value may be resolved against:
 	// Pipelock's own working directory and each directory the writer is known
 	// to resolve relative names in.
@@ -115,8 +117,21 @@ func (pc *Config) EnableLocalPathIdentity(bases ...string) {
 	}
 	cwd, _ := os.Getwd()
 	pc.localPaths = newLocalPathIdentity(CredentialHomes(nil), append([]string{cwd}, bases...)...)
+	pc.AddClaudeConfigDir(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if zdotdir := os.Getenv("ZDOTDIR"); filepath.IsAbs(zdotdir) {
 		pc.localPaths.zdotdir = filepath.Clean(zdotdir)
+	}
+}
+
+// AddClaudeConfigDir includes a hook's installation directory in local
+// control-file checks. Call before sharing the policy.
+func (pc *Config) AddClaudeConfigDir(dir string) {
+	if pc == nil || pc.localPaths == nil || !filepath.IsAbs(dir) {
+		return
+	}
+	dir = filepath.Clean(dir)
+	if !slices.Contains(pc.localPaths.claudeDirs, dir) {
+		pc.localPaths.claudeDirs = append(pc.localPaths.claudeDirs, dir)
 	}
 }
 
@@ -242,6 +257,35 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 		seen[s] = struct{}{}
 		extra = append(extra, s)
 	}
+	// Resolve the profile on each decision. A new hooks tree or settings
+	// file has no identity yet, but its parent directory already does.
+	profiles := l.claudeDirs
+	for _, dir := range l.claudeDirs {
+		if resolved, ok := resolveLocalPath(dir); ok && !slices.Contains(profiles, resolved) {
+			profiles = append(slices.Clip(profiles), resolved)
+		}
+	}
+	addClaudeAlias := func(name string) {
+		for _, dir := range profiles {
+			rel := claudeProfileRelative(dir, name)
+			// Match the built-in rule's case folding even before the file
+			// exists. Keep the original spelling for configured rules.
+			first, _, _ := strings.Cut(rel, "/")
+			if strings.EqualFold(rel, "settings.json") || strings.EqualFold(rel, "settings.local.json") || strings.EqualFold(first, "hooks") {
+				add(".claude/" + rel)
+			}
+		}
+	}
+	profileBase := func(name string) bool {
+		for _, dir := range profiles {
+			rel := claudeProfileRelative(dir, name)
+			first, _, _ := strings.Cut(rel, "/")
+			if rel == "." || strings.EqualFold(first, "hooks") {
+				return true
+			}
+		}
+		return false
+	}
 	loadCandidates := func() []localProtectedCandidate {
 		if !candidatesLoaded {
 			candidates = l.protectedCandidates()
@@ -257,17 +301,23 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 			protectedBases = make(map[string]bool, len(l.bases))
 			for _, b := range l.bases {
 				resolved, ok := resolveLocalPath(b)
-				protectedBases[b] = ok && len(protectedAliases(resolved, loadCandidates(), links)) > 0
+				protectedBases[b] = profileBase(b) ||
+					ok && (profileBase(resolved) || len(protectedAliases(resolved, loadCandidates(), links)) > 0)
 			}
 		}
 		return protectedBases[base]
 	}
 	for _, value := range values {
 		for _, path := range l.paths(value, baseIsProtected) {
+			if len(profiles) != 0 {
+				addClaudeAlias(filepath.Clean(path))
+			}
 			for _, resolved := range resolveLocalPathViews(path) {
+				addClaudeAlias(resolved)
 				add(resolved)
 				for _, alias := range protectedAliases(resolved, loadCandidates(), links) {
 					add(alias)
+					addClaudeAlias(alias)
 				}
 			}
 		}
@@ -332,6 +382,34 @@ func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 func readersMayExpand(path string) bool {
 	return strings.ContainsAny(path, "*?[{$%`") ||
 		strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "~/")
+}
+
+// claudeProfileRelative takes clean absolute paths. A new file may not
+// exist yet, so check the profile directory itself for a case variant.
+// Different directories named Profile and PROFILE must stay distinct.
+func claudeProfileRelative(dir, name string) string {
+	if rel, err := filepath.Rel(dir, name); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	prefix, rest := name, "."
+	for i, c := range name {
+		if c == filepath.Separator && strings.EqualFold(dir, name[:i]) {
+			prefix, rest = name[:i], name[i+1:]
+			break
+		}
+	}
+	if !strings.EqualFold(dir, prefix) {
+		return ""
+	}
+	a, err := os.Stat(dir)
+	if err != nil {
+		return ""
+	}
+	b, err := os.Stat(prefix)
+	if err != nil || !os.SameFile(a, b) {
+		return ""
+	}
+	return filepath.ToSlash(rest)
 }
 
 // paths returns the absolute spellings value may name, or none when it is not
@@ -494,6 +572,11 @@ func (l *localPathIdentity) protectedCandidates() []localProtectedCandidate {
 	for _, home := range l.homes {
 		for _, rel := range localProtectedHomePaths {
 			paths = append(paths, filepath.Join(home, rel))
+		}
+	}
+	for _, dir := range l.claudeDirs {
+		for _, name := range []string{"settings.json", "settings.local.json", "hooks"} {
+			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
 	if l.zdotdir != "" {
