@@ -46,7 +46,11 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 // when the whole stream was read, so there the unread rest counts.
 func finishedSSEFindingKinds(recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
 	kinds := session.MergeFindingKinds(recorded, sseTaintFindingKinds(err))
-	if IsSSEStreamScanError(err) && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
+	// A non-finding error means the stream did not reach clean EOF. This covers
+	// upstream read failures, cancellation and downstream write failures without
+	// changing their transport outcome classification. A finding error is an
+	// intentional policy stop, not evidence of an unread tail.
+	if err != nil && !IsSSEStreamFinding(err) && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	}
 	return kinds
