@@ -914,7 +914,7 @@ func TestClaudeInstalledProfileWithoutEnvironment(t *testing.T) {
 	runHookSettingsCommand(t, ClaudeCmd(), "setup", "--global")
 	runHookSettingsCommand(t, ClaudeCmd(), "setup", "--global")
 	path := filepath.Join(dir, "settings.json")
-	settings, _, err := readClaudeSettings(path)
+	settings, err := readClaudeSettings(path)
 	if err != nil || settings == nil {
 		t.Fatalf("reading settings: %v", err)
 	}

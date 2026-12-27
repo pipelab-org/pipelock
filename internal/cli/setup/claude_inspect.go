@@ -60,7 +60,7 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 // that keeps the installed hook's --config; it is empty when hooks differ.
 func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall string, installed bool, err error) {
 	path = filepath.Join(dir, "settings.json")
-	settings, _, err := readClaudeSettings(path)
+	settings, err := readClaudeSettings(path)
 	if settings == nil || err != nil {
 		return path, "", "", false, err
 	}
@@ -104,16 +104,16 @@ func sameFile(a, b string) bool {
 
 // readClaudeSettings returns nil settings for a missing or empty file, which
 // setup treats as fresh.
-func readClaudeSettings(path string) (*claudeSettings, map[string]json.RawMessage, error) {
+func readClaudeSettings(path string) (*claudeSettings, error) {
 	data, err := readClaudeSettingsFile(path)
 	if err != nil || len(data) == 0 {
-		return nil, nil, err
+		return nil, err
 	}
-	settings, raw, err := parseClaudeSettingsRaw(data)
+	settings, _, err := parseClaudeSettingsRaw(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parsing settings: %w", err)
+		return nil, fmt.Errorf("parsing settings: %w", err)
 	}
-	return settings, raw, nil
+	return settings, nil
 }
 
 // readClaudeSettingsFile returns no data for a missing file.
