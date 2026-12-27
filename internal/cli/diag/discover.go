@@ -125,11 +125,12 @@ Examples:
 }
 
 type wrapperConfig struct {
-	path                  string
-	metricsEnabled        bool
-	apiListen             bool
-	relativeRecorderPaths bool
-	v3Requested           bool
+	path           string
+	metricsEnabled bool
+	apiListen      bool
+	relativePaths  []string // Setting names that depend on the client's working directory.
+	receiptGroup   bool
+	v3Requested    bool
 }
 
 // Only the path goes into the client settings. The proxy loads it on each launch.
@@ -177,14 +178,42 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 		return wrapperConfig{}, fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", resolved)
 	}
 	rec := cfg.FlightRecorder
-	relative := func(path string) bool { return path != "" && !filepath.IsAbs(path) }
 	return wrapperConfig{
-		path:                  resolved,
-		metricsEnabled:        cfg.MetricsListen != "",
-		apiListen:             cfg.KillSwitch.APIListen != "",
-		relativeRecorderPaths: rec.Enabled && (relative(rec.Dir) || relative(rec.SigningKeyPath)),
-		v3Requested:           rec.ReceiptFormat == config.ReceiptFormatV3,
+		path:           resolved,
+		metricsEnabled: cfg.MetricsListen != "",
+		apiListen:      cfg.KillSwitch.APIListen != "",
+		relativePaths:  clientRelativePaths(cfg),
+		receiptGroup:   rec.Enabled && rec.Dir != "" && rec.ReceiptChainCount() > 1,
+		v3Requested:    rec.ReceiptFormat == config.ReceiptFormatV3,
 	}, nil
+}
+
+// clientRelativePaths names the settings a stdio wrapper would resolve from the
+// client's working directory. config.Load already makes other relative paths,
+// such as dlp.secrets_file, absolute from the config file's directory.
+func clientRelativePaths(cfg *config.Config) []string {
+	rec, integrity := cfg.FlightRecorder, cfg.MCPBinaryIntegrity
+	var names []string
+	for _, setting := range []struct {
+		name, path string
+		used       bool
+	}{
+		{"flight_recorder.dir", rec.Dir, rec.Enabled},
+		{"flight_recorder.signing_key_path", rec.SigningKeyPath, rec.Enabled},
+		{"kill_switch.sentinel_file", cfg.KillSwitch.SentinelFile, true},
+		{"rules.rules_dir", cfg.Rules.RulesDir, true},
+		{"mcp_binary_integrity.manifest_path", integrity.ManifestPath, integrity.Enabled},
+		{"mcp_binary_integrity.signature_path", integrity.SignaturePath, integrity.Enabled && integrity.RequireSignature},
+		{"mcp_binary_integrity.keystore", integrity.Keystore, integrity.Enabled && integrity.RequireSignature},
+		{"behavioral_baseline.profile_dir", cfg.BehavioralBaseline.ProfileDir, cfg.BehavioralBaseline.Enabled},
+		{"mcp_tool_policy.quarantine_dir", cfg.MCPToolPolicy.QuarantineDir, true},
+		{"sandbox.workspace", cfg.Sandbox.Workspace, cfg.Sandbox.Enabled},
+	} {
+		if setting.used && setting.path != "" && !filepath.IsAbs(setting.path) {
+			names = append(names, setting.name)
+		}
+	}
+	return names
 }
 
 func printDiscoverJSON(cmd *cobra.Command, report *discover.Report) error {
@@ -316,8 +345,11 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 			if policy.apiListen {
 				_, _ = fmt.Fprintln(w, "Warning: a wrapper can fail to start while another proxy holds the kill_switch.api_listen port. Give each proxy its own port in a separate config.")
 			}
-			if policy.relativeRecorderPaths {
-				_, _ = fmt.Fprintln(w, "Warning: relative recorder paths use the client's working directory. Use absolute paths for flight_recorder.dir and flight_recorder.signing_key_path.")
+			if len(policy.relativePaths) > 0 {
+				_, _ = fmt.Fprintf(w, "Warning: some relative paths in this config use the client's working directory, so a wrapper can miss the intended files. Use absolute paths for %s.\n", strings.Join(policy.relativePaths, ", "))
+			}
+			if policy.receiptGroup {
+				_, _ = fmt.Fprintln(w, "Warning: with flight_recorder.receipt_chains above 1, a recorder directory accepts one running proxy at a time. Give each proxy its own flight_recorder.dir in a separate config.")
 			}
 			if policy.v3Requested {
 				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails.")

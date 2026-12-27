@@ -1010,8 +1010,8 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		return fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", dir, key)
 	}
 	for _, tc := range []struct {
-		yaml                       string
-		metrics, api, v3, relative int
+		yaml                               string
+		metrics, api, v3, chains, relative int
 	}{
 		{yaml: "mode: balanced\n"},
 		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
@@ -1020,6 +1020,8 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		{yaml: recorder("recorder", key), relative: 1},
 		{yaml: recorder(dir, "signing.key"), relative: 1},
 		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
+		{yaml: recorder(dir, key) + "  receipt_chains: 1\n"},
+		{yaml: recorder(dir, key) + "  receipt_chains: 2\n", chains: 1},
 	} {
 		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
 			t.Fatal(err)
@@ -1034,8 +1036,62 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		if cliutil.ExitCodeOf(err) != 1 || strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
 			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
 			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
-			strings.Count(got, "kill_switch.api_listen") != tc.api {
+			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
 			t.Fatalf("config %q: %v\n%s", tc.yaml, err, got)
+		}
+	}
+}
+
+func TestDiscoverGenerateNamesRelativePaths(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"demo":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	for _, tc := range []struct {
+		name, yaml string // %s is the directory prefix for each path.
+		settings   []string
+	}{
+		{"recorder", "flight_recorder:\n  dir: '%[1]srec'\n  signing_key_path: '%[1]skey'\n", []string{"flight_recorder.dir", "flight_recorder.signing_key_path"}},
+		{"recorder off", "flight_recorder:\n  enabled: false\n  dir: '%[1]srec'\n", nil},
+		{"kill switch", "kill_switch:\n  sentinel_file: '%[1]skill'\n", []string{"kill_switch.sentinel_file"}},
+		{"rules", "rules:\n  rules_dir: '%[1]srules'\n", []string{"rules.rules_dir"}},
+		{"integrity", "mcp_binary_integrity:\n  enabled: true\n  manifest_path: '%[1]sm.json'\n  signature_path: '%[1]sm.sig'\n", []string{"mcp_binary_integrity.manifest_path"}},
+		{"signed integrity", "mcp_binary_integrity:\n  enabled: true\n  require_signature: true\n  trusted_signer: ops\n  manifest_path: '%[1]sm.json'\n  signature_path: '%[1]sm.sig'\n  keystore: '%[1]skeys'\n", []string{"mcp_binary_integrity.manifest_path", "mcp_binary_integrity.signature_path", "mcp_binary_integrity.keystore"}},
+		{"baseline", "session_profiling:\n  enabled: true\nbehavioral_baseline:\n  enabled: true\n  profile_dir: '%[1]sprofiles'\n", []string{"behavioral_baseline.profile_dir"}},
+		{"quarantine", "mcp_tool_policy:\n  quarantine_dir: '%[1]squarantine'\n", []string{"mcp_tool_policy.quarantine_dir"}},
+		{"sandbox", "sandbox:\n  enabled: true\n  workspace: '%[1]swork'\n", []string{"sandbox.workspace"}},
+		{"beside config", "dlp:\n  secrets_file: '%[1]ssecrets.txt'\n", nil}, // Load resolves this one.
+	} {
+		for _, prefix := range []string{"", home + string(filepath.Separator)} {
+			t.Run(fmt.Sprintf("%s/absolute=%t", tc.name, prefix != ""), func(t *testing.T) {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(policy), "secrets.txt"), []byte("fixture-value\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(home, "secrets.txt"), []byte("fixture-value\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(policy, []byte(fmt.Sprintf(tc.yaml, prefix)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				cmd := DiscoverCmd()
+				cmd.SetOut(&out)
+				cmd.SilenceErrors, cmd.SilenceUsage = true, true
+				cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+				if err := cmd.Execute(); cliutil.ExitCodeOf(err) != 1 || !strings.Contains(out.String(), "After:") {
+					t.Fatalf("expected a preview, got %v\n%s", err, &out)
+				}
+				if prefix != "" || tc.settings == nil {
+					if strings.Contains(out.String(), "working directory") {
+						t.Fatalf("unexpected relative path warning:\n%s", &out)
+					}
+					return
+				}
+				if !strings.Contains(out.String(), "Use absolute paths for "+strings.Join(tc.settings, ", ")+".\n") {
+					t.Fatalf("warning does not name %v:\n%s", tc.settings, &out)
+				}
+			})
 		}
 	}
 }
