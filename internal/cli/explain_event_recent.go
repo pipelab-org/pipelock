@@ -395,14 +395,18 @@ func explainEventMCPBlock(report explainEventReport) string {
 }
 
 // Only include labels that the MCP input path emits before a send. Other
-// input records can describe a redirect handler or a failed deferred release.
+// input records can describe a redirect handler, a failed deferred release or
+// a refusal that Pipelock could not classify.
 func explainEventMCPPreForward(label string) bool {
 	switch label {
 	case scanner.AuditMCPToolPolicy, scanner.AuditMCPInputDLP, scanner.AuditMCPInputInjection, scanner.AuditMCPInputInspection,
 		scanner.AuditAddressProtection, scanner.AuditMCPSessionBinding, scanner.AuditChainDetection, scanner.AuditSessionAnomaly,
 		scanner.AuditToolScanning, scanner.AuditRedaction, scanner.AuditAdaptiveEnforcement, scanner.AuditA2AScan,
 		scanner.AuditMCPProtocol, scanner.AuditContract, scanner.AuditMediationEnvelope, scanner.AuditAirlock,
-		scanner.AuditRequestPolicy, scanner.AuditFrozenTool,
+		scanner.AuditRequestPolicy, scanner.AuditFrozenTool, scanner.AuditTaintPolicy, scanner.AuditKillSwitch, scanner.AuditAgentIdentity,
+		scanner.AuditMCPHeaderDLP, scanner.AuditMCPHeaderInjection, scanner.AuditMCPHeaderInspection,
+		scanner.AuditCrossRequestEntropy, scanner.AuditCrossRequestFragment,
+		scanner.AuditCrossRequestFragmentOwnerMismatch, scanner.AuditCrossRequestFragmentCapacity,
 		scanner.ScannerDenialOfWallet, scanner.ScannerParser, scanner.ScannerContext, scanner.ScannerDataBudget:
 		return true
 	}
