@@ -101,13 +101,18 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 				}
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, requestURL, nil)
 				w := httptest.NewRecorder()
-				// A mid-stream refusal aborts the connection by panicking.
+				// Only a real server context triggers net/http's abort sentinel.
+				if tc.stream {
+					req = req.WithContext(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{ReadHeaderTimeout: time.Second}))
+				}
+				aborted := false
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
 							if err, ok := r.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
 								panic(r)
 							}
+							aborted = true
 						}
 					}()
 					switch transport {
@@ -133,8 +138,17 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 				got := w.Body.String()
 				switch {
 				case tc.stream:
-					if got != before {
-						t.Fatalf("client got %d %q, want only the event before the secret", w.Code, got)
+					// Block mode still holds the event before the secret.
+					if w.Code != http.StatusOK || got != "" {
+						t.Fatalf("client got %d and %d bytes, want 200 with no events", w.Code, len(got))
+					}
+					if transport == TransportForward {
+						// Forward records the block and returns after sending headers.
+						if hits := attackCounter(t, p.metrics, "pipelock_scanner_hits_total", "scanner", LayerSSEStream); hits != 1 {
+							t.Fatalf("SSE blocks = %g, want 1", hits)
+						}
+					} else if !aborted {
+						t.Fatal("expected the server to abort the stream")
 					}
 				case tc.delivered:
 					if w.Code != http.StatusOK || !strings.Contains(got, tc.body) {

@@ -1628,7 +1628,7 @@ Use `unscannable_passthrough` only for opaque-by-construction artifact downloads
 
 ### Generic SSE streaming (`response_scanning.sse_streaming`)
 
-Inline body scanning of `text/event-stream` responses for non-A2A LLM traffic (OpenAI chat completions, Anthropic messages, OpenAI-compatible gateways, generic LLM SSE). Without this, streaming responses fall back to the buffered scan path, which caps the body at the proxy's max-body limit and breaks per-event flushing — the agent waits for the whole response before seeing any tokens.
+Inline body scanning of `text/event-stream` responses for non-A2A LLM traffic (OpenAI chat completions, Anthropic messages, OpenAI-compatible gateways, generic LLM SSE). When this is off, generic SSE responses stream through without a body scan.
 
 ```yaml
 response_scanning:
@@ -1641,13 +1641,13 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Run per-event plus rolling cross-event DLP and wording-rule scanning on non-A2A SSE responses. When `false`, SSE responses still stream with per-read flushing — they are NOT silently downgraded to the buffered path. |
-| `action` | `block` | `block` holds recent events back briefly and terminates the stream on detection, dropping what is held. `warn` logs an anomaly and forwards every event at once. |
+| `action` | `block` | `block` holds recent events briefly. A blocking finding ends the stream and drops pending events. `warn` holds nothing back, logs an anomaly and continues, except for the events described under `max_event_bytes`. |
 | `max_event_bytes` | `65536` | Per-event data-payload ceiling. Measures only the bytes inside the SSE `data:` field(s) — `event:`, `id:`, and `retry:` metadata are not counted. With `block`, an oversized event ends the stream; with `warn`, Pipelock drops that event and continues. Invalid UTF-8 events are also dropped. Neither rejected event reaches the client or by itself raises hostile session taint. Set higher only for providers with genuinely large single events. Independently, the SSE reader bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling to prevent unbounded buffering, so values above 10 MB do not take effect. |
 
 **Behavior:**
 - Each event's canonical SSE text (`data:` plus `event:`, `id:`, and `retry:` metadata) is checked for secrets, and by the wording rules used for buffered responses. Built-in phrase rules run only when the config asks for them.
 - A bounded rolling tail catches secrets, and phrases from wording rules that are on, split across sequential events.
-- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends cleanly. A detection terminates the stream; the detected event, held events and later events are not forwarded. Held events are also dropped when the upstream connection breaks. In warn mode, clean events are forwarded at once, findings are logged and forwarding continues. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
+- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends cleanly. If pending event data and metadata would exceed 10 MiB, Pipelock ends the stream with a scan error and drops the pending events. A blocking finding ends the stream before Pipelock delivers the matching event or any pending events. A broken connection also drops pending events. Warn mode logs findings and forwards well-formed events within the size limit as soon as inspection completes. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
 - `response_scanning.exempt_domains` still pins prompt-injection findings to visibility-only for trusted hosts. DLP findings are not exempted.
 - Global `suppress` rules apply before SSE action selection.
 - Compressed SSE (`gzip`, `br`, `zstd`) is fail-closed-blocked on every transport. The streaming scanner is never given compressed bytes.

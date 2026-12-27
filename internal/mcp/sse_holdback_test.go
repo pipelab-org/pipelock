@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -180,7 +181,7 @@ func TestSSEHoldback_ScanTimeDoesNotReleaseEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newSSEHoldback(t.Context(), transport.NewSSEReader(strings.NewReader(sseEvents("second"))), true)
 		delivered := 0
-		if err := h.add(1, 1, "", func() error { delivered++; return nil }); err != nil {
+		if err := h.add(1, 1, "", func(string) error { delivered++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		// The next event has already arrived, but the scan before it was slow.
@@ -423,19 +424,36 @@ func TestSSEHoldback_HeldEventFlushesHeadersOnce(t *testing.T) {
 }
 
 func TestSSEHoldback_HeldBytesAreBounded(t *testing.T) {
-	h := newSSEHoldback(t.Context(), nil, true)
-	const size = maxHeldSSEBytes/2 + 1
-	delivered := 0
-	for i := range 4 {
-		if err := h.add(1, size, "", func() error { delivered++; return nil }); err != nil {
-			t.Fatal(err)
-		}
-		if h.bytes > maxHeldSSEBytes || delivered != i {
-			t.Fatalf("after event %d: held %d bytes, delivered %d", i+1, h.bytes, delivered)
-		}
-	}
-	if err := h.releaseAll(); err != nil || delivered != 4 || h.bytes != 0 {
-		t.Fatalf("err=%v delivered=%d held=%d", err, delivered, h.bytes)
+	for _, tc := range []struct {
+		name      string
+		block     bool
+		laterText int
+		wantError bool
+		wantSent  int
+	}{
+		{"still held", true, 1, true, 0},
+		{"first event due", true, rollingTailSize, false, 1},
+		{"warn", false, 1, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSSEHoldback(t.Context(), nil, tc.block)
+			delivered := 0
+			send := func(string) error { delivered++; return nil }
+			if err := h.add(1, maxHeldSSEBytes, "", send); err != nil {
+				t.Fatalf("at limit: %v", err)
+			}
+			err := h.add(tc.laterText, tc.laterText, "", send)
+			if tc.wantError {
+				if !errors.Is(err, ErrSSEStreamScanError) {
+					t.Fatalf("over limit: got %v, want incomplete scan", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if delivered != tc.wantSent || h.bytes > maxHeldSSEBytes {
+				t.Fatalf("delivered=%d, want %d, held bytes=%d", delivered, tc.wantSent, h.bytes)
+			}
+		})
 	}
 }
 
@@ -444,7 +462,7 @@ func TestSSEHoldback_PersistedIDCountedOncePerRun(t *testing.T) {
 	id := strings.Repeat("x", maxHeldSSEBytes/2)
 	delivered := 0
 	for range 3 {
-		if err := h.add(1, 10, id, func() error { delivered++; return nil }); err != nil {
+		if err := h.add(1, 10, id, func(string) error { delivered++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -455,4 +473,86 @@ func TestSSEHoldback_PersistedIDCountedOncePerRun(t *testing.T) {
 	if err := h.releaseAll(); err != nil || delivered != 3 || h.bytes != 0 {
 		t.Fatalf("err=%v delivered=%d held=%d", err, delivered, h.bytes)
 	}
+}
+
+// The upstream can repeat the id field, and the reader then returns a new equal
+// string for each event. Only one of them may stay in memory.
+func TestSSEHoldback_RepeatedIDIsHeldOnce(t *testing.T) {
+	id := strings.Repeat("x", 1024)
+	stream := strings.Repeat("id: "+id+"\ndata: a\n\n", 3)
+	reader := transport.NewSSEReader(strings.NewReader(stream))
+	h := newSSEHoldback(t.Context(), reader, true)
+	// Keep the strings live and compare their backing storage, not their contents.
+	data := func(s string) uintptr { return reflect.ValueOf(s).Pointer() }
+	var parsed, delivered []string
+	for range 3 {
+		event, readErr, deliverErr := h.next()
+		if readErr != nil || deliverErr != nil {
+			t.Fatalf("read=%v deliver=%v", readErr, deliverErr)
+		}
+		parsed = append(parsed, reader.LastEventID())
+		if err := h.add(1, len(event), reader.LastEventID(), func(got string) error {
+			if got != id {
+				t.Errorf("delivered id %q", got)
+			}
+			delivered = append(delivered, got)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data(parsed[0]) == data(parsed[1]) {
+		t.Fatal("the reader reused the id string, so this test proves nothing")
+	}
+	if want := len(id) + 3; h.bytes != want {
+		t.Fatalf("held=%d, want %d", h.bytes, want)
+	}
+	if err := h.releaseAll(); err != nil || h.bytes != 0 || len(delivered) != 3 {
+		t.Fatalf("err=%v held=%d delivered=%d", err, h.bytes, len(delivered))
+	}
+	if data(delivered[1]) != data(delivered[0]) || data(delivered[2]) != data(delivered[0]) {
+		t.Fatal("equal ids were kept as separate strings")
+	}
+}
+
+// select picks at random when both channels are ready, so one try can pass by
+// luck.
+func TestSSEHoldback_FinishedReadBeatsTimeout(t *testing.T) {
+	for range 100 {
+		reads := make(chan sseRead, 1)
+		reads <- sseRead{err: io.ErrUnexpectedEOF}
+		timeout := make(chan time.Time, 1)
+		timeout <- time.Time{}
+		if read, ok := awaitSSERead(reads, timeout); !ok || !errors.Is(read.err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ok=%t err=%v, want the finished read", ok, read.err)
+		}
+	}
+}
+
+func TestSSEHoldback_ReadDuringDeliveryStopsLaterEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pr, pw := io.Pipe()
+		h := newSSEHoldback(t.Context(), transport.NewSSEReader(pr), true)
+		var delivered []string
+		for _, name := range []string{"first", "second"} {
+			if err := h.add(1, 1, "", func(string) error {
+				delivered = append(delivered, name)
+				if len(delivered) == 1 {
+					// The next event arrives while the client is still reading.
+					_, _ = io.WriteString(pw, sseEvents("completes a match"))
+					synctest.Wait()
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		event, readErr, deliverErr := h.next()
+		if string(event) != "completes a match" || readErr != nil || deliverErr != nil {
+			t.Fatalf("event=%q read=%v deliver=%v", event, readErr, deliverErr)
+		}
+		if len(delivered) != 1 || delivered[0] != "first" {
+			t.Fatalf("delivered %q, want only the first event", delivered)
+		}
+	})
 }

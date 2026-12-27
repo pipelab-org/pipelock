@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Block mode holds streamed text briefly before delivering it.** When a response streams over SSE or A2A, Pipelock now keeps each scanned event until about 4 KiB of later text has followed, it has waited 2 seconds for more upstream data, or the stream ends cleanly. A stream that breaks off drops the events still held. A value split across events can then be stopped before its first part is delivered; before, only the event that completed it was stopped. Warn mode still forwards events as soon as they are scanned. See [Block-mode holdback](docs/guides/sse-streaming.md#block-mode-holdback)
 - **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory. The check runs when init writes or replaces a config, so `--dry-run` and an existing config that init leaves in place don't report it.
 
 ### Fixed

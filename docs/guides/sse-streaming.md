@@ -65,7 +65,7 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable generic SSE streaming scan. When disabled, `text/event-stream` responses stream through with flushing but are not body-scanned (CONNECT-level visibility preserved). |
-| `action` | `block` | `block` holds recent events back briefly, terminates the stream on a finding, drops what is held and emits a block receipt. `warn` logs the anomaly and forwards every event at once. |
+| `action` | `block` | `block` holds recent events back briefly, terminates the stream on a finding, drops what is held and emits a block receipt. `warn` holds nothing back, logs findings and continues. It still drops an event that is over the size limit or isn't valid UTF-8. |
 | `max_event_bytes` | `65536` | Per-event `data:`-payload ceiling. It measures only the bytes from joined `data:` lines; `event:`, `id:`, and `retry:` metadata are excluded. Exceeding this is treated as a finding. LLM token events are typically small; 64 KiB is a conservative default for most streaming providers. Raise it if a provider emits larger single events (batched deltas, full response chunks). The SSE reader also hard-bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling, so values above 10 MB do not take effect. |
 
 ## Block-mode holdback
@@ -77,10 +77,12 @@ until one of these happens:
 - Pipelock has spent 2 seconds waiting for more data from the upstream since
   the event was held. Time spent scanning does not count.
 - The stream ends cleanly. Pipelock then delivers everything it still holds.
-- The held events add up to more than 10 MB. The oldest are then delivered
-  early.
 
-If a later event completes a match first, Pipelock terminates the stream and
+If the pending data and metadata would exceed 10 MiB, Pipelock ends the stream
+with a scan error and drops the pending events. A repeated event ID counts
+once for consecutive events that share it.
+
+If a later event completes a blocking match first, Pipelock terminates the stream and
 the held events are never delivered. The same happens when an event exceeds a
 size limit, the request is canceled, the upstream connection breaks, or the
 stream ends inside an event that has no closing blank line. An upstream that
@@ -92,13 +94,13 @@ the provider sends event text and how long scanning and delivery take. If the
 upstream waits for a client reply before proceeding, the holdback can add a
 wait at each such step.
 
-To deliver every event at once, set `action: warn`. Findings from the
-configured patterns are then logged instead of stopping the stream. The same
-holdback applies to A2A streams on the forward and TLS-intercepted HTTP proxy
+To turn the holdback off, set `action: warn`. Events are then delivered as soon
+as they are scanned, and findings from the configured patterns are logged
+instead of stopping the stream. An event that is over the size limit or isn't
+valid UTF-8 is still dropped. The same holdback applies to A2A streams on the forward and TLS-intercepted HTTP proxy
 unless `a2a_scanning.action`, `response_scanning.action` and
 `response_scanning.sse_streaming.action` are all `warn`. A response section that
-is disabled does not count. With the default actions, A2A streams are held. The
-reverse proxy uses the generic SSE scanner and
+is disabled does not count. With the default actions, A2A streams are held. For A2A, most findings still stop delivery of the matching event and end the stream even in `warn` mode. The reverse proxy uses the generic SSE scanner and
 `response_scanning.sse_streaming.action`.
 
 ## Transport coverage
@@ -117,11 +119,10 @@ WebSocket frames and stdio messages do not use this SSE holdback.
 ## Known limitations
 
 - **The holdback is limited, so part of a split value can still be delivered.**
-  Pipelock can't take back an event it has delivered. Block mode always stops
-  the event that completes a match. An earlier event can already have been
-  delivered after 2 seconds of total upstream wait across one or more reads,
-  or after about 4 KiB of later event text. Providers that wrap
-  every token in a large JSON event reach 4 KiB after a few dozen tokens, so
+  Pipelock can't take back an event it has delivered. Block mode stops the event
+  that completes a blocking match. An earlier event can already have been
+  delivered after 2 seconds of total upstream wait across one or more reads
+  or after about 4 KiB of later event text. Providers that wrap every token in a large JSON event reach 4 KiB after a few dozen tokens, so
   the start of a long value can be delivered. Similarly, per-field JSON
   scanning tracks each JSON path separately, so unrelated text in other fields
   can age an earlier event past the 4 KiB aggregate holdback window before a

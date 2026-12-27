@@ -19,13 +19,13 @@ import (
 const sseHoldbackWait = 2 * time.Second
 
 // maxHeldSSEBytes bounds the memory of held events. An event can carry far more
-// metadata or non-text payload than the text that ages it out, so past this the
-// oldest events are released early. It is the most one event may hold.
+// metadata or non-text payload than the text that ages it out. Use the
+// transport's single-event ceiling for all pending events together.
 const maxHeldSSEBytes = transport.MaxLineSize
 
 // heldSSEEvent is a scanned event not yet delivered to the client.
 type heldSSEEvent struct {
-	deliver func() error
+	deliver func(id string) error
 	// end is the holdback's aggregate text count just after this event.
 	end int
 	// size is the event's payload and non-persisted metadata in bytes.
@@ -95,20 +95,37 @@ func (h *sseHoldback) next() (event []byte, readErr, deliverErr error) {
 	for len(h.held) > 0 {
 		started := time.Now()
 		timer := time.NewTimer(h.held[0].queued + sseHoldbackWait - h.waited)
-		select {
-		case read := <-reads:
-			timer.Stop()
-			h.waited += time.Since(started)
+		read, ok := awaitSSERead(reads, timer.C)
+		timer.Stop()
+		h.waited += time.Since(started)
+		if ok {
 			return read.event, read.err, nil
-		case <-timer.C:
-			h.waited += time.Since(started)
-			if err := h.release(func(ev heldSSEEvent) bool { return h.waited-ev.queued >= sseHoldbackWait }); err != nil {
-				return nil, nil, err
-			}
+		}
+		// One event per pass, so a read that finishes during a slow delivery
+		// is seen before the next event goes out.
+		if err := h.deliverOldest(); err != nil {
+			return nil, nil, err
 		}
 	}
 	read := <-reads
 	return read.event, read.err, nil
+}
+
+// awaitSSERead waits for a read or the timeout and reports whether it got a
+// read. When both are ready the read wins: it may be an event that completes a
+// match or a failure, and either one must stop the held events going out.
+func awaitSSERead(reads <-chan sseRead, timeout <-chan time.Time) (sseRead, bool) {
+	select {
+	case read := <-reads:
+		return read, true
+	case <-timeout:
+	}
+	select {
+	case read := <-reads:
+		return read, true
+	default:
+		return sseRead{}, false
+	}
 }
 
 // add holds a scanned event and delivers the events that its text pushed out
@@ -117,24 +134,37 @@ func (h *sseHoldback) next() (event []byte, readErr, deliverErr error) {
 // aggregate window), size is the event's payload and non-persisted metadata
 // bytes, and id is the persisted SSE event ID (counted once per contiguous run
 // of held events sharing the same ID). Every event counts for at least one byte
-// of text, which bounds how many are held.
-func (h *sseHoldback) add(text, size int, id string, deliver func() error) error {
+// of text, which bounds how many are held. deliver gets the ID as an argument
+// and must not capture its own copy, which would keep uncounted memory alive.
+func (h *sseHoldback) add(text, size int, id string, deliver func(id string) error) error {
 	if !h.block {
-		return deliver()
+		return deliver(id)
 	}
 	h.text += max(text, 1)
-	h.bytes += size
-	if id != "" && (len(h.held) == 0 || h.held[len(h.held)-1].id != id) {
-		h.bytes += len(id)
+	// Make space only by delivering events already outside the text window.
+	if err := h.release(func(ev heldSSEEvent) bool {
+		return h.text-ev.end >= rollingTailSize
+	}); err != nil {
+		return err
 	}
+	charge := size
+	if len(h.held) > 0 && h.held[len(h.held)-1].id == id {
+		// An upstream that repeats the id field allocates an equal string for
+		// every event. Keep only the one already counted.
+		id = h.held[len(h.held)-1].id
+	} else {
+		charge += len(id)
+	}
+	if charge > maxHeldSSEBytes-h.bytes {
+		return fmt.Errorf("%w: pending event data and metadata exceed %d bytes", ErrSSEStreamScanError, maxHeldSSEBytes)
+	}
+	h.bytes += charge
 	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, size: size, id: id, queued: h.waited})
 	if h.headers != nil {
 		h.headers.Flush()
 		h.headers = nil
 	}
-	return h.release(func(ev heldSSEEvent) bool {
-		return h.text-ev.end >= rollingTailSize || h.bytes > maxHeldSSEBytes
-	})
+	return nil
 }
 
 // releaseAll delivers everything held. It is for the end of the stream, when
@@ -146,19 +176,24 @@ func (h *sseHoldback) releaseAll() error {
 // release delivers held events in order while due reports true.
 func (h *sseHoldback) release(due func(heldSSEEvent) bool) error {
 	for len(h.held) > 0 && due(h.held[0]) {
-		if err := h.ctx.Err(); err != nil {
-			return err
-		}
-		ev := h.held[0]
-		h.held[0] = heldSSEEvent{}
-		h.held = h.held[1:]
-		h.bytes -= ev.size
-		if ev.id != "" && (len(h.held) == 0 || h.held[0].id != ev.id) {
-			h.bytes -= len(ev.id)
-		}
-		if err := ev.deliver(); err != nil {
+		if err := h.deliverOldest(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// deliverOldest delivers the first held event unless the stream is canceled.
+func (h *sseHoldback) deliverOldest() error {
+	if err := h.ctx.Err(); err != nil {
+		return err
+	}
+	ev := h.held[0]
+	h.held[0] = heldSSEEvent{}
+	h.held = h.held[1:]
+	h.bytes -= ev.size
+	if len(h.held) == 0 || h.held[0].id != ev.id {
+		h.bytes -= len(ev.id)
+	}
+	return ev.deliver(ev.id)
 }
