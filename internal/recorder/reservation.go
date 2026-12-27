@@ -111,13 +111,17 @@ func (w *storageWindow) consume(k outcomeKey) {
 	}
 }
 
+func (w *storageWindow) needsReservation(req StorageRequest) bool {
+	return req.required || w.held != 0 || w.checkpoint
+}
+
 // reserveAppendLocked runs under the same lock and on the same descriptor
 // as the append. Interleaved decisions cannot spend another action's space.
 // An ordinary record leaves room for the checkpoint that closes its span.
 // An early checkpoint consumes that room before a new span starts.
 func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line int64) error {
 	w := &r.span.storage
-	if w.held == 0 && !req.required && !w.checkpoint {
+	if !w.needsReservation(req) {
 		return nil
 	}
 	w.reap()

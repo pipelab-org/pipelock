@@ -4,6 +4,7 @@
 package receipt
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/crypto/nacl/box"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -287,5 +290,116 @@ func TestEmitter_RefusedNativeResultMarksLoss(t *testing.T) {
 	}
 	if !errors.Is(e.HealthError(), syscall.ENOSPC) {
 		t.Fatalf("lost required result left writer health = %v", e.HealthError())
+	}
+}
+
+func TestEmitter_ReservationRefusalLeavesNoEscrow(t *testing.T) {
+	recipient, recipientPriv, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, SignCheckpoints: true, CheckpointInterval: 1000,
+		RawEscrow: true, EscrowPublicKey: hex.EncodeToString(recipient[:]),
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	rec.SetObserver(earlyCheckpointObserver{})
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emitSessionOpenForTest(t, e)
+	allow := func(*os.File, int64, int64) error { return nil }
+	e.nativeAEL.SetReserveForTest(allow)
+	emit := func() error {
+		return e.EmitDurable(EmitOpts{
+			RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+			Transport: testTransport, Method: http.MethodGet,
+		})
+	}
+	check := func(want int) {
+		t.Helper()
+		paths, err := filepath.Glob(filepath.Join(dir, "*.raw.enc"))
+		if err != nil || len(paths) != want {
+			t.Fatalf("got %d sidecars, want %d: %v", len(paths), want, err)
+		}
+	}
+	check(1)
+	for _, failure := range []error{syscall.ENOSPC, errors.ErrUnsupported} {
+		rec.SetReserveForTest(func(*os.File, int64, int64) error { return failure })
+		if err := emit(); !errors.Is(err, failure) || !errors.Is(err, ErrReceiptNotAppended) {
+			t.Fatalf("expected refusal before recording: %v", err)
+		}
+	}
+	check(1)
+	rec.SetReserveForTest(allow)
+	pending, err := e.AdmitNative(EmitOpts{
+		RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+		Transport: testTransport, Method: http.MethodGet, DecisionPhase: DecisionPhaseIntent,
+	}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.ReleaseNativeAdmission()
+	pending.RequireStorage = true
+	pending.DecisionPhase = DecisionPhaseIntent
+	if err := e.EmitDurable(pending); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	// A refused required heartbeat while an outcome hold is active must leave no sidecar.
+	rec.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	if err := e.EmitRequiredHeartbeat(); !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("required heartbeat = %v, want ENOSPC reservation refusal", err)
+	}
+	check(2)
+	// The admitted outcome still records with its reserved space and writes its sidecar.
+	pending.DecisionPhase = DecisionPhaseOutcome
+	if err := e.Emit(pending); err != nil {
+		t.Fatalf("pending outcome: %v", err)
+	}
+	check(3)
+	rec.SetReserveForTest(allow)
+	if err := e.EmitSessionClose("graceful_shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(4)
+	entries := readAllEntriesFromDir(t, dir)
+	if err := recorder.VerifyChain(entries, pub); err != nil {
+		t.Fatal(err)
+	}
+	placeholderToken := strings.Repeat("0", 32)
+	for _, entry := range entries {
+		if entry.Type == "checkpoint" {
+			continue
+		}
+		if strings.Contains(entry.RawRef, placeholderToken) {
+			t.Fatalf("entry %d kept placeholder raw_ref %q", entry.Sequence, entry.RawRef)
+		}
+		sidecarPath := filepath.Clean(filepath.Join(dir, entry.RawRef))
+		payload, err := os.ReadFile(sidecarPath)
+		if err != nil {
+			t.Fatalf("missing sidecar for entry %d: %v", entry.Sequence, err)
+		}
+		if len(payload) < 32+24+box.Overhead {
+			t.Fatalf("sidecar for entry %d too short: %d bytes", entry.Sequence, len(payload))
+		}
+		var ephPub [32]byte
+		copy(ephPub[:], payload[:32])
+		var nonce [24]byte
+		copy(nonce[:], payload[32:56])
+		if _, ok := box.Open(nil, payload[56:], &nonce, &ephPub, recipientPriv); !ok {
+			t.Fatalf("failed to decrypt sidecar for entry %d", entry.Sequence)
+		}
+	}
+	if result := VerifyChain(readAllReceiptsFromDir(t, dir, pub), hex.EncodeToString(pub)); !result.Valid {
+		t.Fatal(result.Error)
 	}
 }

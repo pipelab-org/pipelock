@@ -994,18 +994,25 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 			return Entry{}, err
 		}
 	}
+	var req StorageRequest
+	if scan != nil {
+		req = scan.Storage
+		req.key.family = e.Type
+	}
 	if rawJSON != nil {
-		escrowPath, err := r.writeEscrow(rawJSON)
-		if err != nil {
-			// A storage failure here is not a deterministic input reject.
-			// Consume the signed chain position so a later retry cannot
-			// present a clean chain after uncertain escrow persistence.
-			if advance != nil {
-				advance()
+		// A split may have changed the sequence. Size the final name before
+		// admission, but create no sidecar until storage is reserved.
+		if r.span.storage.needsReservation(req) {
+			e.RawRef = r.escrowName(strings.Repeat("0", hex.EncodedLen(escrowNameTokenBytes)))
+		} else {
+			if err := r.attachEscrow(&e, rawJSON); err != nil {
+				if advance != nil {
+					advance()
+				}
+				return Entry{}, err
 			}
-			return Entry{}, fmt.Errorf("write raw escrow: %w", err)
+			rawJSON = nil
 		}
-		e.RawRef = filepath.Base(escrowPath)
 		data = nil
 	}
 	if data == nil {
@@ -1020,12 +1027,7 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 			return Entry{}, err
 		}
 	}
-	var req StorageRequest
-	if scan != nil {
-		req = scan.Storage
-		req.key.family = e.Type
-	}
-	if err := r.writeEncodedEntryLocked(data, e, notify, advance, req); err != nil {
+	if err := r.writeEncodedEntryLocked(data, &e, notify, advance, req, rawJSON); err != nil {
 		return Entry{}, fmt.Errorf("writing entry: %w", err)
 	}
 	if r.checkpointByteLimit > 0 {
@@ -1588,6 +1590,15 @@ func (r *Recorder) redactDetail(detail any) any {
 	}
 }
 
+func (r *Recorder) attachEscrow(e *Entry, rawJSON []byte) error {
+	path, err := r.writeEscrow(rawJSON)
+	if err != nil {
+		return fmt.Errorf("write raw escrow: %w", err)
+	}
+	e.RawRef = filepath.Base(path)
+	return nil
+}
+
 // writeEscrow encrypts raw detail JSON with X25519 NaCl box and writes to sidecar.
 func (r *Recorder) writeEscrow(rawJSON []byte) (string, error) {
 	if r.escrowPub == nil {
@@ -2003,7 +2014,7 @@ func (r *Recorder) writeEntryBounded(e Entry, notify bool, advance func()) error
 	if err != nil {
 		return err
 	}
-	return r.writeEncodedEntryLocked(data, e, notify, advance, StorageRequest{})
+	return r.writeEncodedEntryLocked(data, &e, notify, advance, StorageRequest{}, nil)
 }
 
 func marshalBoundedEntry(e Entry) ([]byte, error) {
@@ -2017,7 +2028,7 @@ func marshalBoundedEntry(e Entry) ([]byte, error) {
 	return data, nil
 }
 
-func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, advance func(), req StorageRequest) error {
+func (r *Recorder) writeEncodedEntryLocked(data []byte, e *Entry, notify bool, advance func(), req StorageRequest, rawJSON []byte) error {
 	// A deterministic reservation refusal has not attempted a signed write.
 	// Preserve advance-before-persist for all other storage failures.
 	deferAdvance := req.advancesAfterReservation()
@@ -2055,7 +2066,23 @@ func (r *Recorder) writeEncodedEntryLocked(data []byte, e Entry, notify bool, ad
 	if deferAdvance && advance != nil {
 		advance()
 	}
-	if err := r.writeEntryData(data, e, notify); err != nil {
+	if rawJSON != nil {
+		// Escrow failures after admission leave the same detectable gap as
+		// other attempted writes. The real token and hash have fixed widths.
+		if err := r.attachEscrow(e, rawJSON); err != nil {
+			return err
+		}
+		e.Hash = ComputeHash(*e)
+		encoded, err := marshalBoundedEntry(*e)
+		if err != nil {
+			return err
+		}
+		if len(encoded) != len(data) {
+			return errors.New("escrow entry size changed after reservation")
+		}
+		data = encoded
+	}
+	if err := r.writeEntryData(data, *e, notify); err != nil {
 		return err
 	}
 	r.span.storage.appended(req, checkpoint)
