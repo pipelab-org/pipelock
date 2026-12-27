@@ -69,7 +69,7 @@ func buildPNG(chunks [][2]any) []byte {
 		typ := ch[0].(string)
 		data, _ := ch[1].([]byte)
 		n := len(data)
-		if n < 0 || n > math.MaxUint32 {
+		if n < 0 || int64(n) > math.MaxUint32 {
 			panic("buildPNG: chunk data length out of uint32 range")
 		}
 		lenBytes := make([]byte, 4)

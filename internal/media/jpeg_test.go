@@ -225,11 +225,8 @@ func TestStripJPEGRefusesMalformed(t *testing.T) {
 		"longer arithmetic text":       slices.Concat(soi, jpegSegment(jpegDAC, plantedMarker+"x"), frame, scan, eoi),
 		"empty arithmetic table":       slices.Concat(soi, jpegSegment(jpegDAC, ""), frame, scan, eoi),
 		"arithmetic table class":       slices.Concat(soi, jpegSegment(jpegDAC, "\x20\x05"), frame, scan, eoi),
-		"arithmetic table slot":        slices.Concat(soi, jpegSegment(jpegDAC, "\x14\x05"), frame, scan, eoi),
 		"arithmetic DC bounds":         slices.Concat(soi, jpegSegment(jpegDAC, "\x00\x01"), frame, scan, eoi),
-		"arithmetic AC zero":           slices.Concat(soi, jpegSegment(jpegDAC, "\x10\x00"), frame, scan, eoi),
 		"arithmetic AC too large":      slices.Concat(soi, jpegSegment(jpegDAC, "\x10\x40"), frame, scan, eoi),
-		"repeated arithmetic tables":   slices.Concat(soi, jpegSegment(jpegDAC, strings.Repeat("\x10\x05", 9)), frame, scan, eoi),
 		"text after frame header":      slices.Concat(soi, jpegSegment(jpegSOF0, string(frame[4:])+plantedMarker), scan, eoi),
 		"text after scan header":       slices.Concat(soi, frame, jpegSegment(jpegSOS, string(scan[4:10])+plantedMarker), scan[10:], eoi),
 		"text in frame precision":      slices.Concat(soi, jpegSegment(jpegSOF0, "PLANT\x01\x01\x11\x00"), scan, eoi),
@@ -257,4 +254,40 @@ func FuzzStripJPEG(f *testing.F) {
 		f.Add(plantJPEG(f, data))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { checkStripInvariants(t, "image/jpeg", data) })
+}
+
+// This 24x16 RGB image was encoded with libjpeg's arithmetic coder, with
+// dc_tbl_no and ac_tbl_no set to 15 and arith_ac_K[15] set to zero. Both djpeg
+// and ImageMagick decode it. Arithmetic selectors have a wider range than
+// Huffman selectors, and zero is a valid AC conditioning value (T.81 B.2.4.3).
+func TestStripJPEGArithmeticTableRange(t *testing.T) {
+	const encoded = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/yQARCAAQABgDASIAAhEBAxEB/8wABg8QHwD/2gAMAwH/Av8D/wA/AP27vywqYkGX5KRGB+BTWdSAy5Pp8qh1fokDAM0WE/Rx+2cx1dn6PjSZIfrlBajdaqG9F4GCCojg4IX5CqQFm46X68ZGAuhiEuDrMSeEUdSzxXdt/BUYYqT5NcbSo+PWt+kaHqvYubN+I4wXfXUXnN0lECO5m38qVK9aeNOW+7mDTXzNI/PcIJvpxfgrDD5E7OqPG1wZ7sotYnCd/lILA5u3rPzbyJn6qghqRZa+/Vltjr4F4P/Z"
+	original := imageFixture(t, encoded)
+	got, err := StripMetadata("image/jpeg", original)
+	if err != nil {
+		t.Fatalf("encoder-produced arithmetic JPEG refused: %v", err)
+	}
+	if got.Changed() || !bytes.Equal(got.Data, original) {
+		t.Fatal("clean arithmetic JPEG changed")
+	}
+	dirty := append(append(bytes.Clone(original[:2]), jpegSegment(jpegCOM, plantedMarker)...), original[2:]...)
+	got, err = StripMetadata("image/jpeg", dirty)
+	if err != nil || !bytes.Equal(got.Data, original) {
+		t.Fatalf("arithmetic JPEG metadata removal: %v", err)
+	}
+	repeated := jpegSegment(jpegDAC, strings.Repeat("\x0f\x10\x1f\x00", 33))
+	repeated = append(append(bytes.Clone(original[:2]), repeated...), original[2:]...)
+	got, err = StripMetadata("image/jpeg", repeated)
+	if err != nil || got.Changed() {
+		t.Fatalf("repeated arithmetic definitions refused: %v", err)
+	}
+	huffman := bytes.Clone(original)
+	frame := bytes.Index(huffman, []byte{0xff, 0xc9})
+	if frame < 0 {
+		t.Fatal("arithmetic fixture has no SOF9")
+	}
+	huffman[frame+1] = jpegSOF0
+	if _, err = StripMetadata("image/jpeg", huffman); !errors.Is(err, ErrInvalidJPEG) {
+		t.Fatalf("Huffman scan accepted arithmetic selectors: %v", err)
+	}
 }

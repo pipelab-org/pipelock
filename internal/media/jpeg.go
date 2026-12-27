@@ -61,7 +61,7 @@ func stripJPEG(data []byte) (*StripResult, error) {
 	result := &StripResult{Format: "jpeg"}
 	out := append(make([]byte, 0, len(data)), 0xFF, jpegSOI)
 
-	var sawFrame, sawScan, sawJFIF bool
+	var sawFrame, sawScan, sawJFIF, arithmetic bool
 	var adobe []byte
 	for i := 2; ; {
 		marker, next, err := nextJPEGMarker(data, i)
@@ -115,13 +115,14 @@ func stripJPEG(data []byte) (*StripResult, error) {
 		case marker > jpegAPP0 && marker <= jpegAPP15 || marker == jpegCOM:
 			result.SegmentsRemoved++
 			continue
-		case !validJPEGSegment(marker, payload):
+		case !validJPEGSegment(marker, payload, arithmetic):
 			return nil, fmt.Errorf("%w: unsupported or malformed segment %02X", ErrInvalidJPEG, marker)
 		case isJPEGFrame(marker):
 			if sawFrame {
 				return nil, fmt.Errorf("%w: more than one frame", ErrInvalidJPEG)
 			}
 			sawFrame = true
+			arithmetic = marker >= 0xC9
 		case marker == jpegSOS && !sawFrame:
 			return nil, fmt.Errorf("%w: scan before frame header", ErrInvalidJPEG)
 		}
@@ -211,16 +212,17 @@ func adobeTransform(p []byte) []byte {
 }
 
 // validArithmeticConditioning checks each table selector and value against
-// T.81 section B.2.4.3. There are eight tables, so a longer segment repeats one.
+// T.81 section B.2.4.3. Each class has sixteen tables. Repeated definitions are
+// allowed, just as they are for Huffman and quantization tables.
 func validArithmeticConditioning(p []byte) bool {
-	if len(p) == 0 || len(p)%2 != 0 || len(p) > 2*8 {
+	if len(p) == 0 || len(p)%2 != 0 {
 		return false
 	}
 	for ; len(p) > 0; p = p[2:] {
-		class, table, value := p[0]>>4, p[0]&0x0F, p[1]
-		if class > 1 || table > 3 ||
+		class, value := p[0]>>4, p[1]
+		if class > 1 ||
 			class == 0 && value&0x0F > value>>4 ||
-			class == 1 && (value < 1 || value > 63) {
+			class == 1 && value > 63 {
 			return false
 		}
 	}
@@ -234,7 +236,7 @@ func isJPEGFrame(marker byte) bool {
 // validJPEGSegment reports whether marker names a segment that baseline,
 // progressive, lossless or arithmetic images use, and the payload has the size
 // that its fields imply (T.81 sections B.2.2 to B.2.5).
-func validJPEGSegment(marker byte, p []byte) bool {
+func validJPEGSegment(marker byte, p []byte, arithmetic bool) bool {
 	switch marker {
 	case jpegDQT:
 		for len(p) > 0 {
@@ -265,7 +267,7 @@ func validJPEGSegment(marker byte, p []byte) bool {
 	case jpegDRI, jpegDNL:
 		return len(p) == 2
 	case jpegSOS:
-		return validJPEGScanHeader(p)
+		return validJPEGScanHeader(p, arithmetic)
 	}
 	return isJPEGFrame(marker) && validJPEGFrameHeader(p)
 }
@@ -287,13 +289,17 @@ func validJPEGFrameHeader(p []byte) bool {
 }
 
 // validJPEGScanHeader checks a scan header against T.81 section B.2.3.
-func validJPEGScanHeader(p []byte) bool {
+func validJPEGScanHeader(p []byte, arithmetic bool) bool {
 	if len(p) == 0 || p[0] < 1 || p[0] > 4 || len(p) != 4+2*int(p[0]) {
 		return false
 	}
 	last := len(p) - 3
+	maxTable := byte(3)
+	if arithmetic {
+		maxTable = 15
+	}
 	for c := p[1:last]; len(c) > 0; c = c[2:] {
-		if c[1]>>4 > 3 || c[1]&0x0F > 3 {
+		if c[1]>>4 > maxTable || c[1]&0x0F > maxTable {
 			return false
 		}
 	}

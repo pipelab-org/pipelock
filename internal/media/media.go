@@ -38,7 +38,7 @@ type StripResult struct {
 	Data []byte
 
 	// SegmentsRemoved counts metadata segments/chunks elided from the
-	// stream. Zero means no changes were made.
+	// stream. Zero does not imply unchanged bytes; use Changed for that.
 	SegmentsRemoved int
 
 	// BytesRemoved is the total number of payload bytes removed, including any
