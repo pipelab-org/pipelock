@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -76,6 +78,11 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	}
 	switch len(found) {
 	case 0:
+		// A blocked MCP response is signed under the client's request ID, and
+		// its audit event names no action. Finding no match proves nothing.
+		if report.mcpTransport != "" && report.actionID == "" {
+			return nil, fmt.Errorf("the audit log does not say which signed action belongs to %s, so nothing was saved. A signed record may still exist. To look for it, take SESSION from an evidence-SESSION-0.jsonl file name and run: pipelock evidence view --receipt-dir %s --session SESSION", report.ID, cliutil.QuoteCommandArg(fr.Dir, runtime.GOOS))
+		}
 		return nil, fmt.Errorf("no signed record for %s in %s; the audit log entry alone is not signed", report.ID, fr.Dir)
 	case 1:
 	default:

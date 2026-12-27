@@ -501,6 +501,7 @@ func TestExplainEvent_SaveReceiptRefusals(t *testing.T) {
 		{name: "several decisions share the id", emits: []receipt.EmitOpts{block, {ActionID: "act-2", RequestID: "req-no", Verdict: config.ActionBlock}}, line: noAction, want: "2 signed decisions"},
 		{name: "record disagrees with the log", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionAllow}}, line: recentBlockedLine, want: "nothing was saved"},
 		{name: "signed action belongs to a different request", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-other", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
+		{name: "blocked MCP response names no action", emits: []receipt.EmitOpts{{ActionID: "act-response", RequestID: "3", Verdict: config.ActionBlock}}, line: `{"event":"blocked","method":"MCP","scanner":"response_scan","reason":"inbound DLP","request_id":"req-no","protocol":"mcp","transport":"mcp_stdio","direction":"response"}`, want: "A signed record may still exist"},
 		{name: "timing is not a verdict", emits: []receipt.EmitOpts{{ActionID: "act-yes", RequestID: "req-no", Verdict: config.ActionAllow}}, line: `{"event":"intercept_http","url":"https://a.vendor.example","request_id":"req-no","upstream_ms":0}`, want: "no final audit decision"},
 		{name: "different signer", emits: []receipt.EmitOpts{block}, line: recentBlockedLine, want: "does not verify", setup: func(t *testing.T, fx receiptFixture) {
 			_, priv, err := signing.GenerateKeyPair()
