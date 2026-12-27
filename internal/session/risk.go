@@ -138,7 +138,7 @@ func (sr *SessionRisk) Observe(observation RiskObservation) {
 	if observation.PromptHit && len(kinds) == 0 {
 		kinds = []HostileFindingKind{FindingUnattributed}
 	}
-	if observation.contentWarningsOnly && OnlyContentFindings(kinds) {
+	if observation.contentWarningsOnly && onlyWarningFindings(kinds) {
 		observation.PromptHit = false
 	} else {
 		observation.PromptHit = observation.PromptHit || (len(kinds) > 0 && !OnlyWordingFindings(kinds))
@@ -361,13 +361,15 @@ type RiskObservation struct {
 // hostile. Such a finding says what a response carried,
 // not that anything acting on it was compromised, so it cannot restrict later
 // permitted work on its own. The scan action on the response is unaffected.
+// Prompt-injection wording beside informational DLP evidence stays a warning
+// too, because that evidence is not a secret.
 //
 // The observation is returned unchanged when any finding is outside that set,
-// including prompt-injection wording mixed with those findings, tool integrity, provenance, agent-card, incomplete-inspection,
+// including prompt-injection wording mixed with any other content finding, tool integrity, provenance, agent-card, incomplete-inspection,
 // stream-framing and unattributed findings, or when a PromptHit has no
 // attributed cause. Those keep raising the session to hostile.
 func (o RiskObservation) WithContentFindingsAsWarnings() RiskObservation {
-	if !OnlyContentFindings(o.FindingKinds) {
+	if !onlyWarningFindings(o.FindingKinds) {
 		return o
 	}
 	o.contentWarningsOnly = true

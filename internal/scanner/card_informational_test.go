@@ -6,6 +6,7 @@ package scanner
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,6 +72,30 @@ func TestInformationalDeduplicationDominance(t *testing.T) {
 	gate.close([]TextDLPMatch{enforce})
 	if !gate.done() {
 		t.Fatal("enforcing match did not close its gate")
+	}
+
+	nonSecret := TextDLPMatch{PatternName: "card fixture", informational: true, nonSecretEvidence: true}
+	warnMode := TextDLPMatch{PatternName: nonSecret.PatternName, Warn: true, informational: true}
+	if !nonSecret.IsNonSecretEvidence() || !OnlyNonSecretEvidence([]TextDLPMatch{nonSecret}) || warnMode.IsNonSecretEvidence() || OnlyNonSecretEvidence(nil) {
+		t.Fatal("only a match the detector classed as not a secret counts as non-secret evidence")
+	}
+	merged := deduplicateMatches([]TextDLPMatch{nonSecret, warnMode})
+	if len(merged) != 2 || OnlyNonSecretEvidence(merged) {
+		t.Fatalf("warn-mode evidence merged into non-secret evidence: %+v", merged)
+	}
+	// Beside an enforcing match of the rule, the harmless one is not repeated.
+	enforcing := TextDLPMatch{PatternName: nonSecret.PatternName}
+	otherRule := TextDLPMatch{PatternName: "other fixture", informational: true, nonSecretEvidence: true}
+	for _, matches := range [][]TextDLPMatch{{nonSecret, enforcing, otherRule}, {otherRule, enforcing, nonSecret}, {enforcing, nonSecret, otherRule}} {
+		got := deduplicateMatches(matches)
+		if len(got) != 2 || OnlyInformational(got) || !slices.ContainsFunc(got, func(m TextDLPMatch) bool { return m.PatternName == otherRule.PatternName }) {
+			t.Errorf("%+v deduplicated to %+v, want the enforcing match and the other rule", matches, got)
+		}
+	}
+	decoded := nonSecret
+	decoded.Encoded = "base64"
+	if got := deduplicateMatches([]TextDLPMatch{enforcing, decoded}); len(got) != 2 {
+		t.Errorf("a match in another encoding was dropped: %+v", got)
 	}
 }
 

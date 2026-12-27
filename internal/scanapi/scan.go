@@ -744,13 +744,14 @@ func appendNewDLPMatches(existing, incoming []scanner.TextDLPMatch) []scanner.Te
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
 	}
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	for _, match := range existing {
-		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}] = struct{}{}
+		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}] = struct{}{}
 	}
 	for _, match := range incoming {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}

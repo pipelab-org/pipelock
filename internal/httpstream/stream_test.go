@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,30 @@ func TestStreamErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := Reason(tt.ctx, tt.err); got != tt.want {
 				t.Fatalf("reason=%s, want=%s", got, tt.want)
+			}
+		})
+	}
+}
+
+type flushFunc func() error
+
+func (f flushFunc) FlushError() error { return f() }
+
+func TestFlushTagsClientFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		client bool
+	}{
+		{"flushed", nil, false},
+		{"client_closed", io.ErrClosedPipe, true},
+		{"write_deadline", os.ErrDeadlineExceeded, true},
+		{"unsupported", http.ErrNotSupported, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Flush(flushFunc(func() error { return tt.err }))
+			if !errors.Is(err, tt.err) || ClientWriteFailed(err) != tt.client {
+				t.Fatalf("flush error = %v, client failure = %t", err, ClientWriteFailed(err))
 			}
 		})
 	}
