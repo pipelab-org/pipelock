@@ -81,12 +81,12 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 		// A blocked MCP response is signed under the client's request ID, and
 		// its audit event names no action. Finding no match proves nothing.
 		if report.mcpTransport != "" && report.actionID == "" {
-			return nil, fmt.Errorf("the audit log does not say which signed action belongs to %s, so nothing was saved. A signed record may still exist. To look for it, take SESSION from an evidence-SESSION-0.jsonl file name and run: pipelock evidence view --receipt-dir %s --session SESSION", report.ID, cliutil.QuoteCommandArg(fr.Dir, runtime.GOOS))
+			return nil, fmt.Errorf("the audit log does not say which signed action belongs to %s, so nothing was saved. A signed record may still exist. %s", report.ID, evidenceSessionHint(fr.Dir))
 		}
 		return nil, fmt.Errorf("no signed record for %s in %s; the audit log entry alone is not signed", report.ID, fr.Dir)
 	case 1:
 	default:
-		return nil, fmt.Errorf("%d signed decisions share %s, so one file cannot stand for it; review them with 'pipelock evidence view --receipt-dir %s'", len(found), report.ID, fr.Dir)
+		return nil, fmt.Errorf("%d signed decisions share %s, so one file cannot stand for it. %s", len(found), report.ID, evidenceSessionHint(fr.Dir))
 	}
 	rec := found[0]
 	if err := receipt.VerifyWithKey(rec, keyHex); err != nil {
@@ -107,6 +107,11 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 		clean = "." + string(filepath.Separator) + clean // not a flag in the printed command
 	}
 	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex, UnreadSessions: unread}, nil
+}
+
+// Without --session, evidence view can select an unrelated session.
+func evidenceSessionHint(dir string) string {
+	return fmt.Sprintf("To inspect a session, take SESSION from an evidence-SESSION-0.jsonl file name and run: pipelock evidence view --receipt-dir %s --session SESSION", cliutil.QuoteCommandArg(dir, runtime.GOOS))
 }
 
 // findEventReceipts returns the distinct decision receipts for one audit event.

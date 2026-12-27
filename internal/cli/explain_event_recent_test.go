@@ -422,7 +422,7 @@ func newReceiptFixture(t *testing.T, emits []receipt.EmitOpts, auditLines ...str
 	if err := signing.SavePublicKeyHexFromPrivateKey(priv, keyPath+".pub", 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, "recorder")
+	dir := filepath.Join(root, "recorder with spaces")
 	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, priv)
 	if err != nil {
 		t.Fatal(err)
@@ -490,18 +490,19 @@ func TestExplainEvent_SaveReceiptRefusals(t *testing.T) {
 	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
 	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
 	for _, tc := range []struct {
-		name  string
-		emits []receipt.EmitOpts
-		line  string
-		setup func(*testing.T, receiptFixture)
-		want  string
+		name        string
+		emits       []receipt.EmitOpts
+		line        string
+		setup       func(*testing.T, receiptFixture)
+		want        string
+		sessionHint bool
 	}{
 		{name: "no signed record", emits: []receipt.EmitOpts{{ActionID: "act-x", RequestID: "req-x", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
 		{name: "action id never falls back to request id", emits: []receipt.EmitOpts{{ActionID: "act-x", RequestID: "req-no", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
-		{name: "several decisions share the id", emits: []receipt.EmitOpts{block, {ActionID: "act-2", RequestID: "req-no", Verdict: config.ActionBlock}}, line: noAction, want: "2 signed decisions"},
+		{name: "several decisions share the id", emits: []receipt.EmitOpts{block, {ActionID: "act-2", RequestID: "req-no", Verdict: config.ActionBlock}}, line: noAction, want: "2 signed decisions", sessionHint: true},
 		{name: "record disagrees with the log", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionAllow}}, line: recentBlockedLine, want: "nothing was saved"},
 		{name: "signed action belongs to a different request", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-other", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
-		{name: "blocked MCP response names no action", emits: []receipt.EmitOpts{{ActionID: "act-response", RequestID: "3", Verdict: config.ActionBlock}}, line: `{"event":"blocked","method":"MCP","scanner":"response_scan","reason":"inbound DLP","request_id":"req-no","protocol":"mcp","transport":"mcp_stdio","direction":"response"}`, want: "A signed record may still exist"},
+		{name: "blocked MCP response names no action", emits: []receipt.EmitOpts{{ActionID: "act-response", RequestID: "3", Verdict: config.ActionBlock}}, line: `{"event":"blocked","method":"MCP","scanner":"response_scan","reason":"inbound DLP","request_id":"req-no","protocol":"mcp","transport":"mcp_stdio","direction":"response"}`, want: "A signed record may still exist", sessionHint: true},
 		{name: "timing is not a verdict", emits: []receipt.EmitOpts{{ActionID: "act-yes", RequestID: "req-no", Verdict: config.ActionAllow}}, line: `{"event":"intercept_http","url":"https://a.vendor.example","request_id":"req-no","upstream_ms":0}`, want: "no final audit decision"},
 		{name: "different signer", emits: []receipt.EmitOpts{block}, line: recentBlockedLine, want: "does not verify", setup: func(t *testing.T, fx receiptFixture) {
 			_, priv, err := signing.GenerateKeyPair()
@@ -531,6 +532,12 @@ func TestExplainEvent_SaveReceiptRefusals(t *testing.T) {
 			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if tc.sessionHint {
+				want := "pipelock evidence view --receipt-dir " + cliutil.QuoteCommandArg(fx.dir, runtime.GOOS) + " --session SESSION"
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("expected session hint %q in %v", want, err)
+				}
 			}
 			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("a refused export left a file: %v", statErr)
