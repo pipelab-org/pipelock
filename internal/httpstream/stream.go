@@ -52,6 +52,14 @@ func Reason(ctx context.Context, err error) string {
 	return Incomplete
 }
 
+// ClientWriteFailed reports whether err came from writing to the downstream
+// client. Callers that also inspect upstream read errors can preserve this
+// origin instead of inferring it from a context that may have canceled later.
+func ClientWriteFailed(err error) bool {
+	var writeErr clientWriteError
+	return errors.As(err, &writeErr)
+}
+
 // Abort prevents net/http from emitting a clean end of body after a failed
 // stream. Callers must record their outcome before calling Abort. Under an HTTP
 // server, the sentinel panic closes HTTP/1 connections or resets HTTP/2 streams,

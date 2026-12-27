@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"slices"
 	"strings"
 
@@ -67,11 +68,16 @@ func finishedSSEFindingKinds(ctx context.Context, recorded []session.HostileFind
 // does an upstream that broke off first: a stream cut by the client ends in a
 // canceled or closed read, never in an unexpected end.
 func stoppedByClient(ctx context.Context, err error) bool {
+	if httpstream.ClientWriteFailed(err) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
 	if httpstream.Reason(ctx, err) != httpstream.Cancelled || errors.Is(err, io.ErrUnexpectedEOF) {
 		return false
 	}
-	return !IsSSEStreamScanError(err) || errors.Is(err, context.Canceled) || errors.Is(err, scanner.ErrTextDLPIncomplete) ||
-		strings.HasSuffix(err.Error(), context.Canceled.Error())
+	if !IsSSEStreamScanError(err) {
+		return errors.Is(err, context.Canceled)
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, scanner.ErrTextDLPIncomplete) || strings.HasSuffix(err.Error(), context.Canceled.Error())
 }
 
 // sseFramingRejected reports whether an event was refused before it was read,

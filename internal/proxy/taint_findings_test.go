@@ -4,20 +4,24 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -73,6 +77,41 @@ func TestFinishedSSEFindingKindsAddsIncompleteOnlyForUnfinishedExcusedPair(t *te
 			got := finishedSSEFindingKinds(t.Context(), tc.recorded, tc.err)
 			if has := slices.Contains(got, session.FindingInspectionIncomplete); has != tc.incomplete {
 				t.Fatalf("finished kinds=%v, want incomplete=%t", got, tc.incomplete)
+			}
+		})
+	}
+}
+
+func TestFinishedSSEFindingKindsKeepsUpstreamFailureAfterClientCancel(t *testing.T) {
+	pair := []session.HostileFindingKind{session.FindingWording, session.FindingDLPInformational}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client, peer := net.Pipe()
+	peer.Close()
+	defer client.Close()
+	_, clientWriteErr := (httpstream.Writer{Writer: client}).Write([]byte("client stopped"))
+	if clientWriteErr == nil {
+		t.Fatal("closed client pipe accepted a write")
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "connection reset", err: syscall.ECONNRESET, want: true},
+		{name: "idle timeout", err: errors.New("upstream read timed out"), want: true},
+		{name: "HTTP/2 stream reset", err: errors.New("stream error: stream ID 1; INTERNAL_ERROR"), want: true},
+		{name: "upstream error text imitates cancellation", err: errors.New("upstream failure: context canceled"), want: true},
+		{name: "TLS close without notify", err: io.ErrUnexpectedEOF, want: true},
+		{name: "local close after client cancel", err: net.ErrClosed, want: false},
+		{name: "client cancellation", err: context.Canceled, want: false},
+		{name: "wrapped client cancellation", err: errors.Join(errors.New("sse stream read"), context.Canceled), want: false},
+		{name: "client write failure", err: clientWriteErr, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := finishedSSEFindingKinds(ctx, pair, tc.err)
+			if has := slices.Contains(got, session.FindingInspectionIncomplete); has != tc.want {
+				t.Fatalf("finished kinds=%v, want incomplete=%t for %v", got, tc.want, tc.err)
 			}
 		})
 	}
