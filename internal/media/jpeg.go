@@ -220,7 +220,7 @@ func validArithmeticConditioning(p []byte) bool {
 	if len(p) == 0 || len(p)%2 != 0 {
 		return false
 	}
-	for ; len(p) > 0; p = p[2:] {
+	for ; len(p) >= 2; p = p[2:] {
 		class, value := p[0]>>4, p[1]
 		if class > 1 ||
 			class == 0 && value&0x0F > value>>4 ||
@@ -281,7 +281,7 @@ func validJPEGFrameHeader(p []byte) bool {
 		p[5] < 1 || p[5] > 4 || len(p) != 6+3*int(p[5]) {
 		return false
 	}
-	for c := p[6:]; len(c) > 0; c = c[3:] {
+	for c := p[6:]; len(c) >= 3; c = c[3:] {
 		horizontal, vertical := c[1]>>4, c[1]&0x0F
 		if horizontal < 1 || horizontal > 4 || vertical < 1 || vertical > 4 || c[2] > 3 {
 			return false
@@ -300,7 +300,7 @@ func validJPEGScanHeader(p []byte, arithmetic bool) bool {
 	if arithmetic {
 		maxTable = 15
 	}
-	for c := p[1:last]; len(c) > 0; c = c[2:] {
+	for c := p[1:last]; len(c) >= 2; c = c[2:] {
 		if c[1]>>4 > maxTable || c[1]&0x0F > maxTable {
 			return false
 		}
