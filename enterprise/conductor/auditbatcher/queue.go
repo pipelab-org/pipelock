@@ -115,6 +115,7 @@ type Queue struct {
 	maxPayloadBytes uint64
 	keyring         *Keyring
 	now             func() time.Time
+	writeFile       func(path string, data []byte) error
 	mu              sync.Mutex
 	closed          bool
 	claim           *recordMove // renamed but no lease issued yet
@@ -282,7 +283,7 @@ func (q *Queue) Enqueue(batch Batch) (string, error) {
 		return "", fmt.Errorf("auditbatcher: marshal record: %w", err)
 	}
 	path := filepath.Join(q.pendingDir, id)
-	if err := durableWrite(path, data); err != nil {
+	if err := q.writeRecordFile(path, data); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -1125,10 +1126,17 @@ func (q *Queue) annotateLocked(c *leaseChange) error {
 	if err != nil {
 		return fmt.Errorf("auditbatcher: marshal annotated record %s: %w", c.id, err)
 	}
-	if err := durableWrite(path, data); err != nil {
+	if err := q.writeRecordFile(path, data); err != nil {
 		return fmt.Errorf("auditbatcher: write annotated record %s: %w", c.id, err)
 	}
 	return nil
+}
+
+func (q *Queue) writeRecordFile(path string, data []byte) error {
+	if q.writeFile != nil {
+		return q.writeFile(path, data)
+	}
+	return durableWrite(path, data)
 }
 
 func marshalQueueRecord(record diskRecord, keyring *Keyring) ([]byte, error) {

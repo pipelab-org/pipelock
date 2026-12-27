@@ -105,6 +105,7 @@ type deliveryResult struct {
 	err           error
 	agedRejection bool
 	resumed       bool // an earlier attempt, finished by this call
+	spaceDeferred bool // unfinished retry/drop hit out-of-space; claiming another batch may free space
 }
 
 func NewTransport(cfg TransportConfig) (*Transport, error) {
@@ -233,13 +234,24 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 	if ctx == nil {
 		return deliveryResult{err: errors.New("auditbatcher: nil context")}
 	}
+	var spaceBlocked deliveryResult
 	for {
 		result, ok := t.finish(nil)
 		if !ok {
 			break
 		}
 		t.queue.recordQueue(t.metrics)
-		if result.err != nil || result.outcome != "" {
+		if result.err != nil {
+			if result.spaceDeferred {
+				if ctx.Err() != nil {
+					return result
+				}
+				spaceBlocked = result
+				break
+			}
+			return result
+		}
+		if result.outcome != "" {
 			return result
 		}
 		// A prior cancellation just returned the lease. Only a fresh
@@ -253,6 +265,15 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 	// otherwise looks pending until it has already left the queue.
 	t.queue.recordQueue(t.metrics)
 	if err != nil {
+		if spaceBlocked.err != nil {
+			if errors.Is(err, ErrQueueEmpty) {
+				return spaceBlocked
+			}
+			if errors.Is(err, errOnlySetAside) {
+				spaceBlocked.err = errors.Join(spaceBlocked.err, err)
+				return spaceBlocked
+			}
+		}
 		return t.queueError(err)
 	}
 
@@ -322,10 +343,18 @@ func (t *Transport) finish(s *settlement) (deliveryResult, bool) {
 			t.unfinished[0] = nil
 			t.unfinished = t.unfinished[1:]
 		case !resuming && !setAside:
-			t.unfinished = append(t.unfinished, s)
+			if s.result.outcome == deliveryOutcomeSuccess {
+				t.unfinished = append([]*settlement{s}, t.unfinished...)
+			} else {
+				t.unfinished = append(t.unfinished, s)
+			}
 		}
 		t.settleMu.Unlock()
-		return t.queueError(err), true
+		res := t.queueError(err)
+		if resuming && !setAside && s.result.outcome != deliveryOutcomeSuccess && isNoSpaceError(err) {
+			res.spaceDeferred = true
+		}
+		return res, true
 	}
 	if resuming {
 		t.unfinished[0] = nil

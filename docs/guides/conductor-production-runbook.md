@@ -425,12 +425,18 @@ If `pipelock_conductor_audit_queue_errors_total` keeps rising, check
 storage even if the file counts are current. An I/O failure can leave a
 record unreadable. The worker keeps retrying that record in order, so a
 permanent read failure can block later uploads. The unresolved gauge can
-stay at zero. Startup requires readable active records. Preserve the queue
-and its keys and restore storage access before restarting. An I/O error
-alone doesn't establish that a file is damaged.
+stay at zero. Startup requires readable active records, so an unreadable
+`pending/` or `inflight/` file stops the follower proxy from starting
+until storage recovers or you preserve and remove that file. An unreadable
+file already in `dead/` doesn't stop startup. Preserve the queue and its
+keys and restore storage access before restarting. An I/O error alone
+doesn't establish that a file is damaged.
 
-A retry or refusal that can't be saved holds later uploads the same way.
-Check that the queue volume is writable and has free space.
+A retry or refusal that can't be saved holds later uploads the same way,
+unless the write ran out of space (`ENOSPC` or `EDQUOT`). On out-of-space
+errors, the worker still tries later pending batches so confirmed uploads
+can remove files and free space. Check that the queue volume is writable
+and has free space.
 
 Fleet entitlement revocation cancels delivery immediately. Conductor still
 refuses an audit envelope outside its 60-second freshness window during
@@ -1135,9 +1141,17 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
   2. Save the old public key, its ID, and the dates it was in use for
      [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
   3. Stop new agent traffic and shut the follower down normally while Conductor
-     is reachable. Confirm that `pending/` and `inflight/` are empty and that
-     the log has no `final conductor audit delivery incomplete` entry. Do not
-     overwrite `flight_recorder.signing_key_path` before stopping the follower.
+     is reachable. Don't overwrite `flight_recorder.signing_key_path` before
+     stopping the follower. Confirm that `pending/` and `inflight/` are empty
+     and that the log has no `final conductor audit delivery incomplete`
+     entry. Before retiring the old signer at the receiver, also check
+     `pipelock_conductor_audit_deliveries_total{outcome="drop"}` and
+     `pipelock_conductor_audit_queue_errors_total`, and reconcile the old
+     signer's closing interval against retained batches at the receiver
+     (`pipelock conductor audit query` or `pipelock conductor fleet report`)
+     and the follower's local recorder files. An empty queue and a clean
+     drain show only that queued files drained; they don't prove every
+     closing checkpoint entered the queue if enqueue failed before shutdown.
   4. With the follower stopped, install the new private key at
      `flight_recorder.signing_key_path` and set the new `audit_signing_key_id`
      in the follower config, then coordinate the key change with each receiver.

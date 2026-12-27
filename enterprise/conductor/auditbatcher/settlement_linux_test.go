@@ -92,3 +92,12 @@ func TestQueueUnreadableRecordDuringRestartAndInspection(t *testing.T) {
 		})
 	}
 }
+
+func TestIsNoSpaceErrorUnix(t *testing.T) {
+	if !isNoSpaceError(unix.ENOSPC) || !isNoSpaceError(unix.EDQUOT) {
+		t.Fatal("expected ENOSPC and EDQUOT to classify as no-space errors")
+	}
+	if isNoSpaceError(unix.EIO) || isNoSpaceError(os.ErrPermission) {
+		t.Fatal("unexpected non-space error classified as no-space")
+	}
+}

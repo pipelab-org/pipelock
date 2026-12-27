@@ -211,16 +211,22 @@ local operation succeeds. A file can remain in `inflight/` during recovery.
 Restore access to the original queue directory and its keys. Leave the
 files in place.
 
-Later batches wait until that operation succeeds. Saving a retry or a
-refusal writes to the queue, so a full or read-only volume can stop all
-uploads while the unresolved gauge stays at zero. Make the volume writable
-or add space.
+Later batches wait until that operation succeeds, except when saving a
+retry or refusal runs out of space (`ENOSPC` or `EDQUOT`). In that case,
+the worker keeps the unsaved disposition in `inflight/` and still claims
+later pending batches so a confirmed upload can delete its file and free
+space. A read-only volume, or a full volume whose remaining batches can't
+be confirmed, still stops uploads while the unresolved gauge stays at zero.
+Make the volume writable or add space.
 
 If the worker gets an I/O error while reading a record, it retries that
 record. Later batches can wait indefinitely if the error persists.
 Check `pipelock_conductor_audit_queue_errors_total` even if the worker is
 running and the directory counts are current. An I/O error reading a
-pending or in-flight record prevents the queue from opening on restart.
+pending or in-flight record prevents the queue from opening on restart and
+stops the follower proxy from starting until storage recovers or you
+preserve and remove the unreadable file. An unreadable file already in
+`dead/` doesn't stop startup.
 
 If the worker cannot read an unfinished record because it is damaged,
 fails authentication or is missing, it can set that record aside and
