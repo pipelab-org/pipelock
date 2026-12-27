@@ -1123,9 +1123,11 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
 - **Recorder and audit signing keys.** This is the key at
   `flight_recorder.signing_key_path`: it signs both the local receipt chain and
   the follower's Conductor audit batches. A local key transition does not
-  authorize the new signer at the receiver, and Conductor refuses batches signed
-  with a retired key with HTTP 401 (moving them to `dead/`). Send pending
-  uploads signed under the old key before switching:
+  authorize the new signer at the receiver. Conductor refuses a fresh batch
+  signed with a retired key with HTTP 401 (batches already older than the
+  60-second freshness window fail freshness first with HTTP 422), and the
+  follower moves terminally refused batches to `dead/`. Send pending uploads
+  signed under the old key before switching:
 
   1. Pick a new `audit_signing_key_id`. It defaults to `instance_id`, so a new
      key otherwise reuses the old ID; `conductor fleet report` cannot cover both
@@ -1134,17 +1136,21 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
      [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
   3. Stop new agent traffic and shut the follower down normally while Conductor
      is reachable. Confirm that `pending/` and `inflight/` are empty and that
-     the log has no `final conductor audit delivery incomplete` entry.
-  4. Coordinate the key change with each receiver. For an enrolled follower,
-     [remove the enrollment and enroll again](#troubleshooting-re-enrolling-after-an-aborted-attempt)
+     the log has no `final conductor audit delivery incomplete` entry. Do not
+     overwrite `flight_recorder.signing_key_path` before stopping the follower.
+  4. With the follower stopped, install the new private key at
+     `flight_recorder.signing_key_path` and set the new `audit_signing_key_id`
+     in the follower config, then coordinate the key change with each receiver.
+     For an enrolled follower, [remove the enrollment and enroll again](#troubleshooting-re-enrolling-after-an-aborted-attempt)
      with the new key and ID: Conductor keeps one audit key per enrolled
      follower, and `--trusted-audit-key` does not add a second one. A matching
      local enrollment marker checks the org, fleet, instance and audit key ID
      (not the public key), so replacing the private key under the old ID can
      skip enrollment on restart, and a second enrollment for an active identity
      can return 409. For a follower that never enrolled and is trusted only
-     through `--trusted-audit-key`, list both keys during the change and remove
-     the old one afterwards.
+     through `--trusted-audit-key`, list both keys and restart the receiver to
+     load the updated flags during the change, then remove the old key and
+     restart it again afterwards.
   5. Start the follower, send a test request, and confirm a fresh signed batch
      arrives under the new ID.
 

@@ -617,3 +617,49 @@ func TestTransportDrainSendsAfterResumedRetry(t *testing.T) {
 	}
 	assertStats(t, q, Stats{})
 }
+
+// A terminally refused record placed back into pending/ while the queue is
+// open must be quarantined to dead/ instead of leased for delivery again.
+func TestQueueClaimQuarantinesDroppedRecordInPending(t *testing.T) {
+	q := openTestQueue(t, Config{})
+	at := time.Now()
+	q.now = func() time.Time { return at }
+
+	droppedID := enqueueForRecovery(t, q, "dropped")
+	lease, err := q.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Drop(lease.ID, "terminal refusal"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadFiles, err := listRecordFiles(q.deadDir)
+	if err != nil || len(deadFiles) != 1 {
+		t.Fatalf("dead files = %v, err = %v", deadFiles, err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(q.deadDir, deadFiles[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Copy the dropped record back into pending/ using an earlier filename
+	// so Claim inspects it ahead of the fresh batch.
+	if err := os.WriteFile(filepath.Join(q.pendingDir, droppedID), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at = at.Add(time.Second)
+	liveID := enqueueForRecovery(t, q, "live")
+
+	next, err := q.Claim()
+	if err != nil {
+		t.Fatalf("Claim after dropped record in pending/: %v", err)
+	}
+	if next.ID != liveID {
+		t.Fatalf("Claim returned %s, want live batch %s (dropped record should be quarantined)", next.ID, liveID)
+	}
+	assertStats(t, q, Stats{Inflight: 1, Dead: 2})
+	if err := q.Ack(next.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertStats(t, q, Stats{Dead: 2})
+}
