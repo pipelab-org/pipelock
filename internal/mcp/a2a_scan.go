@@ -740,6 +740,10 @@ func appendUniqueA2ADLPFindings(existing, incoming []scanner.TextDLPMatch) []sca
 		informational bool
 		nonSecret     bool
 	}
+	type ruleKey struct {
+		name    string
+		encoded string
+	}
 
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	result := make([]scanner.TextDLPMatch, 0, len(existing)+len(incoming))
@@ -751,7 +755,24 @@ func appendUniqueA2ADLPFindings(existing, incoming []scanner.TextDLPMatch) []sca
 		seen[key] = struct{}{}
 		result = append(result, match)
 	}
-	return result
+	// Keep one enforcing result when the same rule also found a public example.
+	// The A2A pass merge spans several scanner calls, so scanner-local
+	// deduplication cannot apply this dominance rule on its own.
+	enforcing := make(map[ruleKey]struct{}, len(result))
+	for _, match := range result {
+		if !match.IsInformational() {
+			enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}] = struct{}{}
+		}
+	}
+	kept := result[:0]
+	for _, match := range result {
+		_, beside := enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}]
+		if beside && match.IsInformational() && match.IsNonSecretEvidence() {
+			continue
+		}
+		kept = append(kept, match)
+	}
+	return kept
 }
 
 // a2aURLResultForcesBlock reports whether a blocked URL-leaf scan result must

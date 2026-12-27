@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
@@ -261,6 +262,26 @@ func TestScanA2ARequestBody_DLPInTextPart(t *testing.T) {
 	result := ScanA2ARequestBody(context.Background(), body, testA2AScanner(t), enabledA2ACfg())
 	if result.Clean {
 		t.Error("expected DLP detection for AWS key, got clean")
+	}
+}
+
+func TestA2ACrossPassDedupDropsNonSecretBesideEnforcingMatch(t *testing.T) {
+	pan := cardtest.Issuer("4019", 16)
+	body := []byte(`{"message":{"parts":[{"text":"public test number 4242424242424242"},{"text":"synthetic card ` + pan + `"}]}}`)
+	result := ScanA2AResponseBody(t.Context(), body, testA2AScanner(t), enabledA2ACfg())
+	var enforcing, nonSecret int
+	for _, match := range result.DLPFindings {
+		if match.PatternName != "Credit Card Number" || match.Encoded != "" {
+			continue
+		}
+		if match.IsNonSecretEvidence() {
+			nonSecret++
+		} else if !match.IsInformational() {
+			enforcing++
+		}
+	}
+	if enforcing != 1 || nonSecret != 0 {
+		t.Fatalf("A2A cross-pass DLP findings = %+v; want one enforcing credit-card finding and no duplicate public-test finding", result.DLPFindings)
 	}
 }
 
