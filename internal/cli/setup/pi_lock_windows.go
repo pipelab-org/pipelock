@@ -6,22 +6,31 @@
 package setup
 
 import (
-	"path/filepath"
+	"errors"
 
 	"golang.org/x/sys/windows"
 )
 
-// Create an exclusive, empty marker for the duration of this command. CREATE_NEW
-// never opens an existing file. Only the new file gets delete-on-close.
-func lockPiDirectory(dir string) (func(), error) {
-	path, err := windows.UTF16PtrFromString(filepath.Join(dir, ".pipelock-pi.lock"))
+// Share mode zero makes the open handle exclusive. OPEN_ALWAYS reuses
+// an idle marker without truncating it, including after an interruption.
+func lockPiFile(name string) (func(), error) {
+	path, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateFile(path, windows.GENERIC_WRITE|windows.DELETE, 0, nil, windows.CREATE_NEW,
-		windows.FILE_ATTRIBUTE_TEMPORARY|windows.FILE_FLAG_DELETE_ON_CLOSE|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	handle, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+		windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 || info.FileSizeHigh != 0 || info.FileSizeLow != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("expected an empty regular lock file")
 	}
 	return func() { _ = windows.CloseHandle(handle) }, nil
 }

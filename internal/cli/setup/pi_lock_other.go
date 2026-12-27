@@ -7,6 +7,6 @@ package setup
 
 import "errors"
 
-func lockPiDirectory(string) (func(), error) {
+func lockPiFile(string) (func(), error) {
 	return nil, errors.ErrUnsupported
 }

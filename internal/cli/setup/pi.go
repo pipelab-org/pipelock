@@ -28,6 +28,7 @@ const (
 	piHTTPProxyKey       = "httpProxy"
 	piDefaultProfile     = "pi"
 	piStateSuffix        = ".pipelock-pi-state.json"
+	piLockFilename       = ".pipelock-pi.lock"
 	piStateVersion       = 1
 	piStatePhasePrepared = "prepared"
 	piStatePhaseActive   = "active"
@@ -107,17 +108,31 @@ func piSettingsPath() (string, error) {
 	return filepath.Join(home, piConfigDirname, piSettingsFilename), nil
 }
 
-// Serialize the two-file update before reading either file. Previews do
-// not change files and must work without creating the settings directory.
-func beginPiUpdate(settingsPath string, dryRun bool) (func(), error) {
+type piUpdate struct {
+	cmd    *cobra.Command
+	unlock func()
+}
+
+// Both files can be replaced. Keep a stable, empty lock file beside them
+// so a later opener cannot lock a different file while an update is active.
+// Previews must work without creating files or the settings directory.
+func beginPiUpdate(cmd *cobra.Command, settingsPath string, dryRun bool) (*piUpdate, error) {
 	if dryRun {
-		return func() {}, nil
+		return &piUpdate{cmd: cmd}, nil
 	}
-	unlock, err := lockPiDirectory(filepath.Dir(settingsPath))
+	path := filepath.Join(filepath.Dir(settingsPath), piLockFilename)
+	unlock, err := lockPiFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot lock Pi settings at %s. Check directory permissions and wait for any other Pi setup command to finish: %w", settingsPath, err)
+		return nil, fmt.Errorf("cannot lock Pi settings using %s. Check permissions and wait for any other Pi setup command to finish: %w", path, err)
 	}
-	return unlock, nil
+	return &piUpdate{cmd: cmd, unlock: unlock}, nil
+}
+
+func (u *piUpdate) close() {
+	if u.unlock != nil {
+		u.unlock()
+		u.unlock = nil
+	}
 }
 
 func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryRun bool) error {
@@ -133,11 +148,11 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 			return fmt.Errorf("creating Pi config directory: %w", err)
 		}
 	}
-	unlock, err := beginPiUpdate(settingsPath, dryRun)
+	update, err := beginPiUpdate(cmd, settingsPath, dryRun)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer update.close()
 	settings, existingData, err := readPiSettings(settingsPath)
 	if err != nil {
 		return err
@@ -159,21 +174,21 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 				if !piHTTPProxyMatches(settings, state.Proxy) && !piSettingsMatchPrior(settings, state) {
 					return errors.New("the Pi settings changed during an interrupted install; refusing to overwrite the current setting")
 				}
-				return writePiReport(cmd, "Would recover interrupted Pi installation at %s through %s\n", settingsPath, proxyURL)
+				return update.report("Would recover interrupted Pi installation at %s through %s\n", settingsPath, proxyURL)
 			}
 			recovered, err := recoverPreparedPiInstall(statePath, state, settings)
 			if err != nil {
 				return err
 			}
 			if recovered {
-				return writePiReport(cmd, "Recovered Pi integration at %s through %s using profile %q\n", settingsPath, proxyURL, profile)
+				return update.report("Recovered Pi integration at %s through %s using profile %q\n", settingsPath, proxyURL, profile)
 			}
 			found = false
 		}
 	}
 	if found {
 		if state.Phase == piStatePhaseActive && state.Proxy == proxyURL && piHTTPProxyMatches(settings, proxyURL) {
-			return writePiReport(cmd, "Pi is already configured to use %s for profile %q\n", proxyURL, profile)
+			return update.report("Pi is already configured to use %s for profile %q\n", proxyURL, profile)
 		}
 		return fmt.Errorf("the Pi integration state at %s is %q or does not match settings; refusing to overwrite it", statePath, state.Phase)
 	}
@@ -188,7 +203,7 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 		return err
 	}
 	if dryRun {
-		return writePiReport(cmd, "Would set %s in %s to %q for Pipelock profile %q:\n%s", piHTTPProxyKey, settingsPath, proxyURL, profile, output)
+		return update.report("Would set %s in %s to %q for Pipelock profile %q:\n%s", piHTTPProxyKey, settingsPath, proxyURL, profile, output)
 	}
 	state = piState{Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: proxyURL, SettingsExisted: existingData != nil, HadHTTPProxy: hadPrior, PriorHTTPProxy: prior}
 	if err := writePiState(statePath, state); err != nil {
@@ -201,7 +216,7 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 	if err := writePiState(statePath, state); err != nil {
 		return fmt.Errorf("recording active Pi integration state: %w", err)
 	}
-	return writePiReport(cmd, "Configured Pi in %s to use Pipelock profile %q at %s. Confirm Pipelock opened the listener before restarting Pi.\n", settingsPath, profile, proxyURL)
+	return update.report("Configured Pi in %s to use Pipelock profile %q at %s. Confirm Pipelock opened the listener before restarting Pi.\n", settingsPath, profile, proxyURL)
 }
 
 // recoverPreparedPiInstall handles the two unambiguous outcomes of an
@@ -239,14 +254,14 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	noState := func() error {
 		return fmt.Errorf("no Pi integration state found at %s; refusing to guess the previous proxy setting", statePath)
 	}
-	unlock, err := beginPiUpdate(settingsPath, dryRun)
+	update, err := beginPiUpdate(cmd, settingsPath, dryRun)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return noState()
 		}
 		return err
 	}
-	defer unlock()
+	defer update.close()
 	state, found, err := readPiState(statePath)
 	if err != nil {
 		return err
@@ -263,12 +278,12 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	// A saved target still takes the normal restoration path.
 	if (state.Phase == piStatePhasePrepared || state.Phase == piStatePhaseRemoving) && piSettingsMatchPrior(settings, state) {
 		if dryRun {
-			return writePiReport(cmd, "Would clear the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
+			return update.report("Would clear the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
 		}
 		if err := clearInterruptedPiState(statePath); err != nil {
 			return err
 		}
-		return writePiReport(cmd, "Cleared the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
+		return update.report("Cleared the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
 	}
 	if !piHTTPProxyMatches(settings, state.Proxy) {
 		return errors.New("the Pi httpProxy changed after installation; refusing to overwrite the current setting")
@@ -286,11 +301,11 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	if dryRun {
 		switch {
 		case removeFile:
-			return writePiReport(cmd, "Would remove %s, which pipelock pi install created.\n", settingsPath)
+			return update.report("Would remove %s, which pipelock pi install created.\n", settingsPath)
 		case state.HadHTTPProxy:
-			return writePiReport(cmd, "Would restore Pi's previous %s in %s:\n%s", piHTTPProxyKey, settingsPath, output)
+			return update.report("Would restore Pi's previous %s in %s:\n%s", piHTTPProxyKey, settingsPath, output)
 		default:
-			return writePiReport(cmd, "Would remove %s from %s (Pi had no proxy setting before install):\n%s", piHTTPProxyKey, settingsPath, output)
+			return update.report("Would remove %s from %s (Pi had no proxy setting before install):\n%s", piHTTPProxyKey, settingsPath, output)
 		}
 	}
 	state.Phase = piStatePhaseRemoving
@@ -309,17 +324,21 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	}
 	switch {
 	case removeFile:
-		return writePiReport(cmd, "Removed %s, which pipelock pi install created. Restart Pi to apply it.\n", settingsPath)
+		return update.report("Removed %s, which pipelock pi install created. Restart Pi to apply it.\n", settingsPath)
 	case state.HadHTTPProxy:
-		return writePiReport(cmd, "Restored Pi's previous HTTP proxy setting in %s. Restart Pi to apply it.\n", settingsPath)
+		return update.report("Restored Pi's previous HTTP proxy setting in %s. Restart Pi to apply it.\n", settingsPath)
 	default:
-		return writePiReport(cmd, "Removed the Pipelock HTTP proxy setting from %s; Pi had none before install. Restart Pi to apply it.\n", settingsPath)
+		return update.report("Removed the Pipelock HTTP proxy setting from %s; Pi had none before install. Restart Pi to apply it.\n", settingsPath)
 	}
 }
 
-// Reporting is the last step. A failed write cannot undo an install or removal.
-func writePiReport(cmd *cobra.Command, format string, args ...any) error {
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), format, args...); err != nil {
+// The update is complete. A stalled output stream must not delay rollback.
+func (u *piUpdate) report(format string, args ...any) error {
+	if u.unlock == nil {
+		format = "Preview only. Concurrent updates can change the result before you apply it.\n" + format
+	}
+	u.close()
+	if _, err := fmt.Fprintf(u.cmd.OutOrStdout(), format, args...); err != nil {
 		return fmt.Errorf("the Pi command completed but could not write its report: %w", err)
 	}
 	return nil

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/secperm"
 )
 
 const piTestProxyURL = "http://127.0.0.1:18889"
@@ -73,8 +75,12 @@ func TestPiInstallAndRemovePreserveSettings(t *testing.T) {
 	if err := json.Unmarshal(settings["future"], &future); err != nil || !future["enabled"] {
 		t.Fatalf("future setting was not preserved: %s, %v", settings["future"], err)
 	}
-	if info, err := os.Stat(piStatePath(settingsPath)); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("state permissions = %v, %v; want 0600", info, err)
+	info, err := os.Lstat(piStatePath(settingsPath))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("expected regular state file, got %v, %v", info, err)
+	}
+	if got := info.Mode().Perm(); secperm.Enforced && got != 0o600 {
+		t.Fatalf("state permissions = %#o, want 0600", got)
 	}
 
 	settings["theme"] = json.RawMessage(`"light"`)
@@ -181,6 +187,9 @@ func TestPiDryRunDoesNotWriteSettingsOrState(t *testing.T) {
 	}
 	if _, err := os.Stat(piStatePath(settingsPath)); !os.IsNotExist(err) {
 		t.Fatalf("state written by dry run: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(settingsPath), piLockFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock created by dry run: %v", err)
 	}
 }
 
@@ -440,8 +449,7 @@ func TestPiRemoveRefusesDrift(t *testing.T) {
 	}
 }
 
-// Reenter through the command while its final report is in progress.
-// An independent open must contend even when both calls share a process.
+// A competing writer must wait only for the update, never for its report.
 type piOverlapWriter struct {
 	t      *testing.T
 	args   []string
@@ -450,13 +458,36 @@ type piOverlapWriter struct {
 
 func (w *piOverlapWriter) Write(p []byte) (int, error) {
 	w.called = true
-	if _, _, err := runPiCommand(w.t, w.args...); err == nil || !strings.Contains(err.Error(), "lock Pi settings") {
-		w.t.Errorf("overlapping %s: expected lock refusal, got %v", w.args[0], err)
+	if _, _, err := runPiCommand(w.t, w.args...); err != nil {
+		w.t.Errorf("%s blocked by prior report: %v", w.args[0], err)
 	}
 	return len(p), nil
 }
 
 func TestPiSerializesSettingsUpdates(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(piConfigDirEnv, dir)
+	install := []string{"install", "--config", writePiPipelockConfig(t, piTestProxyURL), "--proxy", piTestProxyURL}
+	if _, _, err := runPiCommand(t, install...); err != nil {
+		t.Fatal(err)
+	}
+	release, err := lockPiFile(filepath.Join(dir, piLockFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, args := range [][]string{install, {"remove"}} {
+		if _, _, err := runPiCommand(t, args...); err == nil || !strings.Contains(err.Error(), "lock Pi settings") {
+			t.Fatalf("%s: expected lock refusal, got %v", args[0], err)
+		}
+		out, _, err := runPiCommand(t, append(args, "--dry-run")...)
+		if err != nil || !strings.Contains(out, "Concurrent updates") {
+			t.Fatalf("%s preview: %q, %v", args[0], out, err)
+		}
+	}
+}
+
+func TestPiUnlocksBeforeReporting(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(piConfigDirEnv, dir)
 	settings := filepath.Join(dir, piSettingsFilename)
@@ -470,9 +501,14 @@ func TestPiSerializesSettingsUpdates(t *testing.T) {
 		first, second []string
 		want          string
 	}{
-		{install, remove, piTestProxyURL},
-		{remove, install, prior},
+		{install, remove, prior},
+		{remove, install, piTestProxyURL},
 	} {
+		if step.first[0] == "remove" {
+			if _, _, err := runPiCommand(t, install...); err != nil {
+				t.Fatal(err)
+			}
+		}
 		writer := &piOverlapWriter{t: t, args: step.second}
 		cmd := PiCmd()
 		cmd.SetArgs(step.first)
@@ -481,7 +517,7 @@ func TestPiSerializesSettingsUpdates(t *testing.T) {
 			t.Fatalf("%s: no report or failed: %v", step.first[0], err)
 		}
 		if got := stringValue(t, readPiSettingsForTest(t, settings)[piHTTPProxyKey]); got != step.want {
-			t.Fatalf("overlap changed proxy: %q, want %q", got, step.want)
+			t.Fatalf("proxy after second update: %q, want %q", got, step.want)
 		}
 	}
 }
@@ -842,6 +878,53 @@ func TestPiSettingsAndStateFailurePaths(t *testing.T) {
 }
 
 func TestPiCommandFailurePaths(t *testing.T) {
+	t.Run("file in place of settings directory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "file")
+		t.Setenv(piConfigDirEnv, path)
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runPiCommand(t, "install", "--config", writePiPipelockConfig(t, piTestProxyURL), "--proxy", piTestProxyURL)
+		if err == nil || !strings.Contains(err.Error(), "creating Pi config directory") {
+			t.Fatalf("expected directory error, got %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != "keep" {
+			t.Fatalf("file changed: %v", err)
+		}
+	})
+	t.Run("retry cleanup after settings were restored", func(t *testing.T) {
+		if !secperm.Enforced || os.Geteuid() == 0 {
+			t.Skip("requires directory write restrictions from Unix mode bits")
+		}
+		dir := t.TempDir()
+		t.Setenv(piConfigDirEnv, dir)
+		settings := filepath.Join(dir, piSettingsFilename)
+		path := piStatePath(settings)
+		state := piState{Version: piStateVersion, Phase: piStatePhaseRemoving, Proxy: piTestProxyURL}
+		if err := writePiState(path, state); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, piLockFilename), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, os.ModeDir|0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { restoreDirPerms(dir) })
+		_, _, err := runPiCommand(t, "remove")
+		restoreDirPerms(dir)
+		if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "removing stale Pi integration state") {
+			t.Fatalf("expected cleanup refusal, got %v", err)
+		}
+		if _, _, err := runPiCommand(t, "remove"); err != nil {
+			t.Fatalf("retry after cleanup refusal: %v", err)
+		}
+		for _, file := range []string{settings, path} {
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s to be absent: %v", file, err)
+			}
+		}
+	})
 	t.Run("install rejects invalid config", func(t *testing.T) {
 		t.Setenv(piConfigDirEnv, t.TempDir())
 		configPath := filepath.Join(t.TempDir(), "invalid.yaml")
