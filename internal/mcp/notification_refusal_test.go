@@ -348,3 +348,50 @@ func TestNotificationReservationEndsWithRequest(t *testing.T) {
 		}
 	}
 }
+
+// The WebSocket bridge reports a failed send through its stream options. The
+// result must still use the space held for that message, even on a full disk.
+func TestNotificationResultKeepsItsOwnReservation(t *testing.T) {
+	h := newMCPDecisionReceiptHarness(t)
+	var full atomic.Bool
+	h.rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if full.Load() {
+			return syscall.ENOSPC
+		}
+		return nil
+	})
+	opts := MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPHTTP,
+		ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+	}
+	stream, err := opts.admitNativeRequest(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.ReleaseNativeAdmission()
+	opts.nativeAdmission = stream
+	child, childErr := stream.ReserveNativeChild(nativeMCPRequestRecords)
+	admission, err := opts.resolveNativeRequest(io.Discard, child, childErr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admission.ReleaseNativeAdmission()
+	input := opts
+	input.nativeAdmission = admission
+	decision := scanHTTPInputDecision([]byte(initializedNotification), io.Discard, "s", "s", input)
+	if decision.Blocked != nil {
+		t.Fatal("notification was refused")
+	}
+	full.Store(true)
+	warnTransportAdmission(io.Discard, opts, decision.admission, mcpUpstreamWriteFailed)
+	if err := errors.Join(h.v1.HealthError(), h.v2.HealthError()); err != nil {
+		t.Fatalf("writer health: %v", err)
+	}
+	if err := h.rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v1, v2 := readActionReceipts(t, h.dir), mcpV2Receipts(t, h)
+	if len(v1) != 2 || len(v2) != 2 {
+		t.Fatalf("v1=%d v2=%d records, want the admission and its result in both", len(v1), len(v2))
+	}
+}

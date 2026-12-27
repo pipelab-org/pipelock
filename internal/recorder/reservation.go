@@ -52,6 +52,9 @@ func (s *StorageRequest) RequireStorage(owner *ReceiptOwner, action string, pair
 	*s = StorageRequest{required: true, intent: paired, key: outcomeKey{owner: owner, action: action}}
 }
 
+// Required reports whether this is an admission, refused before any send.
+func (s StorageRequest) Required() bool { return s.required }
+
 // SettleStorage spends only the matching intent's outcome allowance.
 func (s *StorageRequest) SettleStorage(owner *ReceiptOwner, action string) {
 	*s = StorageRequest{outcome: true, key: outcomeKey{owner: owner, action: action}}

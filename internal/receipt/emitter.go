@@ -910,7 +910,9 @@ func (opts EmitOpts) NativeTerminal() EmitOpts {
 
 // InheritAdmission routes a receipt to the shard and reservation for its unit.
 func (opts EmitOpts) InheritAdmission(admission EmitOpts) EmitOpts {
-	if admission.resultOwner != nil {
+	// A result can be reported through its stream's options. Keep the owner
+	// of the message that reserved it.
+	if opts.resultOwner == nil {
 		opts.resultOwner = admission.resultOwner
 	}
 	if admission.ShardSelected {

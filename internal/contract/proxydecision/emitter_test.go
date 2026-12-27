@@ -1482,3 +1482,36 @@ func TestReservationRefusalPreservesAdmittedDecision(t *testing.T) {
 		t.Fatalf("sequence = %d, want %d", n, seq+2)
 	}
 }
+
+// A refused admission is safe to forget, because nothing was sent. A result
+// that finds no space is a lost record and must still stop the writer.
+func TestReservationRefusalOfResultLatches(t *testing.T) {
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	var full atomic.Bool
+	rec.SetReserveForTest(func(*os.File, int64, int64) error {
+		if full.Load() {
+			return errors.ErrUnsupported
+		}
+		return nil
+	})
+	admitted := validDecision()
+	admitted.Storage.RequireStorage(nil, "admitted", true)
+	if err := em.EmitDurable(admitted); err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	// This result has no space of its own and may not spend the other hold.
+	result := validDecision()
+	result.Storage.SettleStorage(nil, "sent")
+	if err := em.EmitDurable(result); !errors.Is(err, recorder.ErrReservation) {
+		t.Fatalf("result = %v, want a storage refusal", err)
+	}
+	if !errors.Is(em.HealthError(), recorder.ErrReservation) {
+		t.Fatalf("health = %v, want the lost result", em.HealthError())
+	}
+}
