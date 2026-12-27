@@ -115,6 +115,22 @@
     {
       "package": "./internal/shield",
       "target": "FuzzStyleValueHidesCSS"
+    },
+    {
+      "package": "./internal/media",
+      "target": "FuzzStripGIF"
+    },
+    {
+      "package": "./internal/media",
+      "target": "FuzzStripJPEG"
+    },
+    {
+      "package": "./internal/media",
+      "target": "FuzzStripPNG"
+    },
+    {
+      "package": "./internal/media",
+      "target": "FuzzStripWebP"
     }
   ]
 }
