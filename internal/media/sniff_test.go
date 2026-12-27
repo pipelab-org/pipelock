@@ -16,6 +16,7 @@ func TestDetectType(t *testing.T) {
 		{"png", []byte("\x89PNG\r\n\x1a\n"), "image/png"},
 		{"gif", append([]byte("GIF89a"), 1, 0, 1, 0, 0, 0, 0, 0x3b), "image/gif"},
 		{"bmp", []byte{'B', 'M', 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0}, "image/bmp"},
+		{"gif_zero_screen", []byte("GIF89a\x00\x00\x00\x00\x00\x00\x00\x2c"), "image/gif"},
 		{"gif_color_table_prefix", []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x10\x20\x30"), "image/gif"},
 		{"gif_color_table", []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x10\x20\x30\x40\x50\x60\x2c"), "image/gif"},
 		{"gif_color_table_then_junk", []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x10\x20\x30\x40\x50\x60<"), ""},

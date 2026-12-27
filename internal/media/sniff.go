@@ -61,13 +61,12 @@ func DetectType(body []byte) string {
 	return ""
 }
 
-// validGIFHeader checks the screen size and the first block that follows the
-// header. When a global color table sits between them, a bounded prefix may end
+// validGIFHeader checks the first block that follows the header. The screen size
+// may be zero, because decoders then use the size of the frame. When a global color table sits between them, a bounded prefix may end
 // before that block; the table flag is then the evidence, because ASCII text
 // after the signature cannot set it.
 func validGIFHeader(body []byte) bool {
-	if len(body) < gifHeaderSize+1 || (!bytes.Equal(body[:6], []byte("GIF87a")) && !bytes.Equal(body[:6], []byte("GIF89a"))) ||
-		binary.LittleEndian.Uint16(body[6:8]) == 0 || binary.LittleEndian.Uint16(body[8:10]) == 0 {
+	if len(body) < gifHeaderSize+1 || (!bytes.Equal(body[:6], []byte("GIF87a")) && !bytes.Equal(body[:6], []byte("GIF89a"))) {
 		return false
 	}
 	first := gifHeaderSize + gifColorTableSize(body[10])
