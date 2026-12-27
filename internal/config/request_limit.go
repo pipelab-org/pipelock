@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 
@@ -108,8 +107,8 @@ func (l *RequestLimit) UnmarshalJSON(data []byte) error {
 		*l = NoRequestLimit
 		return nil
 	}
-	n, err := strconv.ParseInt(string(trimmed), 10, 64)
-	if err != nil || n < 0 || n > int64(math.MaxInt) {
+	n, err := strconv.Atoi(string(trimmed))
+	if err != nil || n < 0 {
 		return errRequestLimit
 	}
 	*l = RequestLimit(n)
