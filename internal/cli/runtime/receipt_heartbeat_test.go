@@ -66,11 +66,22 @@ func TestReceiptHeartbeatTickerStopsBeforeSeal(t *testing.T) {
 	}
 	defer func() { _ = rec.Close() }()
 
+	s, _ := newTestServer(t, nil)
+	rotation := s.proxy.ReloadLock()
+	checkRotation := func(stage string) {
+		if rotation.TryLock() {
+			rotation.Unlock()
+			t.Errorf("signer could retire during heartbeat %s", stage)
+		}
+	}
 	seen := make(chan receipt.Receipt, 8)
 	e := receipt.NewEmitter(receipt.EmitterConfig{
 		Recorder: rec,
 		PrivKey:  priv,
 		OnReceipt: func(rcpt *receipt.Receipt) {
+			if ctrl := rcpt.ActionRecord.SessionControl; ctrl != nil && ctrl.Heartbeat != nil {
+				checkRotation("write")
+			}
 			select {
 			case seen <- *rcpt:
 			default:
@@ -86,7 +97,15 @@ func TestReceiptHeartbeatTickerStopsBeforeSeal(t *testing.T) {
 	var log bytes.Buffer
 	// A one-hour cadence proves this is the immediate startup beat, not a
 	// ticker event. The durable session_open above must still be first.
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysFalse, nil)
+	src := s.heartbeatSource(func() *receipt.Emitter {
+		checkRotation("selection")
+		return e
+	})
+	startReceiptHeartbeat(ctx, &wg, time.Hour, src, &log, nil)
+	if !rotation.TryLock() {
+		t.Fatal("heartbeat blocked subsequent rotation")
+	}
+	rotation.Unlock()
 	waitForHeartbeatReceipt(t, seen)
 	cancel()
 	wg.Wait()
@@ -161,7 +180,7 @@ func TestReceiptHeartbeatCadenceStillBeatsAfterTheFirst(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysFalse, nil)
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, fixedHeartbeatSource(e, false), &log, nil)
 
 	// Two beats: the immediate one, then at least one from the ticker. Waiting for
 	// the second is what proves the cadence loop ran.
@@ -191,7 +210,8 @@ func TestReceiptHeartbeatWithoutAnEmitterStaysQuiet(t *testing.T) {
 	failures := make(chan error, 1)
 	observedCadence := make(chan struct{}, 1)
 	var calls atomic.Int32
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter {
+	src := fixedHeartbeatSource(nil, true)
+	src.emitter = func() *receipt.Emitter {
 		if calls.Add(1) >= 3 {
 			select {
 			case observedCadence <- struct{}{}:
@@ -199,7 +219,8 @@ func TestReceiptHeartbeatWithoutAnEmitterStaysQuiet(t *testing.T) {
 			}
 		}
 		return nil
-	}, &log, alwaysTrue, func(err error) {
+	}
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, src, &log, func(err error) {
 		select {
 		case failures <- err:
 		default:
@@ -239,7 +260,7 @@ func TestReceiptHeartbeatPreCanceledContextDoesNotEmit(t *testing.T) {
 	cancel()
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Hour, fixedHeartbeatSource(e, true), &log, func(err error) {
 		t.Fatalf("pre-canceled heartbeat reported required failure: %v", err)
 	})
 	wg.Wait()
@@ -274,7 +295,7 @@ func TestReceiptHeartbeatSealedChainIsQuiet(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	var log bytes.Buffer
-	startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Hour, fixedHeartbeatSource(e, true), &log, func(err error) {
 		t.Fatalf("sealed chain reported required failure: %v", err)
 	})
 	cancel()
@@ -317,7 +338,7 @@ func TestRequiredReceiptHeartbeatFailureMarksEmitterUnhealthy(t *testing.T) {
 	var wg sync.WaitGroup
 	var log bytes.Buffer
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, fixedHeartbeatSource(e, true), &log, func(err error) {
 		requiredFailure <- err
 		cancel()
 	})
@@ -388,7 +409,7 @@ func TestRequiredCadenceHeartbeatFailureAfterAHealthyStartFailsClosed(t *testing
 	var wg sync.WaitGroup
 	var log bytes.Buffer
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, &log, alwaysTrue, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, fixedHeartbeatSource(e, true), &log, func(err error) {
 		select {
 		case requiredFailure <- err:
 		default:
@@ -453,7 +474,7 @@ func TestOptionalReceiptHeartbeatFailureKeepsEmitterHealthy(t *testing.T) {
 	var wg sync.WaitGroup
 	log := newHeartbeatFailureLog()
 	requiredFailure := make(chan error, 1)
-	startReceiptHeartbeat(ctx, &wg, time.Millisecond, func() *receipt.Emitter { return e }, log, alwaysFalse, func(err error) {
+	startReceiptHeartbeat(ctx, &wg, time.Millisecond, fixedHeartbeatSource(e, false), log, func(err error) {
 		requiredFailure <- err
 	})
 	defer wg.Wait()
@@ -558,9 +579,6 @@ func readRuntimeTranscriptRoot(t *testing.T, dir string) receipt.TranscriptRoot 
 	return receipt.TranscriptRoot{}
 }
 
-func alwaysTrue() bool  { return true }
-func alwaysFalse() bool { return false }
-
 // oneEntrySpan asks for a checkpoint before every later entry.
 type oneEntrySpan struct{}
 
@@ -637,7 +655,7 @@ func TestRequiredHeartbeatReservationDrains(t *testing.T) {
 			capacity := e.NativeCapacity()
 			watchNativeCapacity(ctx, &wg, capacity, cancel, nil)
 			var failed atomic.Bool
-			startReceiptHeartbeat(ctx, &wg, time.Hour, func() *receipt.Emitter { return e }, nil, alwaysTrue, func(error) { failed.Store(true) })
+			startReceiptHeartbeat(ctx, &wg, time.Hour, fixedHeartbeatSource(e, true), nil, func(error) { failed.Store(true) })
 			if site == "failed sync" {
 				if !failed.Load() || !errors.Is(e.HealthError(), recorder.ErrDurabilityInherited) {
 					t.Fatalf("failed sync must stop the writer immediately: %v", e.HealthError())
@@ -739,8 +757,8 @@ func TestRequiredHeartbeatFollowsReload(t *testing.T) {
 	opts.ReleaseNativeAdmission()
 	select {
 	case err := <-run:
-		if !errors.Is(err, ael.ErrCapacity) {
-			t.Fatalf("server exit = %v", err)
+		if !errors.Is(err, ael.ErrCapacity) || !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("server exit missing reservation cause: %v", err)
 		}
 	case <-ctx.Done():
 		t.Fatal("server did not stop after the outcome")

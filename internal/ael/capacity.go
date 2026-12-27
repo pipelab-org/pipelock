@@ -35,6 +35,7 @@ type Capacity struct {
 	stopped   chan struct{}
 	drained   chan struct{}
 	stopping  bool
+	stopCause error
 	stoppedAt time.Time
 	active    int
 }
@@ -60,10 +61,24 @@ func (c *Capacity) Stopped() <-chan struct{} {
 func (c *Capacity) Drained() <-chan struct{} { return c.drained }
 
 // Stop closes admission across the run while existing leases drain.
-func (c *Capacity) Stop() {
+func (c *Capacity) Stop(cause error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.stopping {
+		c.stopCause = cause
+	}
 	c.stopLocked()
+}
+
+// StopError preserves the first storage refusal for operators. A normal
+// stream limit still reports ErrCapacity alone.
+func (c *Capacity) StopError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopCause != nil {
+		return fmt.Errorf("%w: %w", ErrCapacity, c.stopCause)
+	}
+	return ErrCapacity
 }
 
 func (c *Capacity) stopLocked() {

@@ -788,12 +788,12 @@ func (e *Emitter) emitHeartbeat(required bool) error {
 	})
 }
 
-// Only the two pre-append reservation checks can request a drain. A write
+// Only a pre-append reservation refusal can request a drain. A write
 // or sync failure must still take the runtime's immediate failure path.
 func (e *Emitter) heartbeatReservationError(opts EmitOpts, err error) error {
 	if opts.requiredHeartbeat && errors.Is(err, recorder.ErrReservation) && !errors.Is(err, recorder.ErrDurabilityInherited) {
 		if capacity := e.NativeCapacity(); capacity != nil {
-			capacity.Stop()
+			capacity.Stop(err)
 			return errors.Join(aelpkg.ErrCapacity, err)
 		}
 	}
