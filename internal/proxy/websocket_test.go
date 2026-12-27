@@ -384,6 +384,32 @@ func setupWSProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func(*con
 	return proxyAddr, p, stop
 }
 
+func TestWSProxyStopDrainsScanner(t *testing.T) {
+	backendAddr, stopBackend := wsEchoServer(t)
+	defer stopBackend()
+	done := make(chan struct{})
+	proxyAddr, p, stop := setupWSProxyWithHandlerDone(t, nil, nil, func() { close(done) })
+	sc := p.scannerPtr.Load()
+
+	conn := dialWS(t, proxyAddr, backendAddr)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("WebSocket handler did not exit")
+	}
+
+	if sc.Drained() {
+		t.Fatal("scanner drained before proxy shutdown")
+	}
+	stop()
+	if !sc.Drained() {
+		t.Fatal("scanner still active after proxy shutdown")
+	}
+}
+
 // dialWSConn connects to the proxy /ws endpoint and returns the raw connection.
 // Compression is disabled to avoid "compressed frames not supported" errors
 // when the proxy relays frames without per-message deflate negotiation.
