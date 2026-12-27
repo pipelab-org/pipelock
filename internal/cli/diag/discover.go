@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -124,10 +125,11 @@ Examples:
 }
 
 type wrapperConfig struct {
-	path           string
-	metricsEnabled bool
-	apiListen      bool
-	v3Requested    bool
+	path                  string
+	metricsEnabled        bool
+	apiListen             bool
+	relativeRecorderPaths bool
+	v3Requested           bool
 }
 
 // Only the path goes into the client settings. The proxy loads it on each launch.
@@ -171,11 +173,17 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 		// Parser errors can quote private values from the config.
 		return wrapperConfig{}, fmt.Errorf("invalid or unreadable Pipelock config %q. Check the file and its permissions or pass --config PATH to choose another", resolved)
 	}
+	if cfg.MCPDoor.Enabled {
+		return wrapperConfig{}, fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass --config PATH with a config for stdio wrappers", resolved)
+	}
+	rec := cfg.FlightRecorder
+	relative := func(path string) bool { return path != "" && !filepath.IsAbs(path) }
 	return wrapperConfig{
-		path:           resolved,
-		metricsEnabled: cfg.MetricsListen != "",
-		apiListen:      cfg.KillSwitch.APIListen != "",
-		v3Requested:    cfg.FlightRecorder.ReceiptFormat == config.ReceiptFormatV3,
+		path:                  resolved,
+		metricsEnabled:        cfg.MetricsListen != "",
+		apiListen:             cfg.KillSwitch.APIListen != "",
+		relativeRecorderPaths: rec.Enabled && (relative(rec.Dir) || relative(rec.SigningKeyPath)),
+		v3Requested:           rec.ReceiptFormat == config.ReceiptFormatV3,
 	}, nil
 }
 
@@ -306,10 +314,13 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 				_, _ = fmt.Fprintln(w, "Warning: metrics_listen opens an unauthenticated listener. Each running proxy needs its own port. Use separate configs or omit metrics_listen in a shared wrapper config.")
 			}
 			if policy.apiListen {
-				_, _ = fmt.Fprintln(w, "Warning: kill_switch.api_listen is one address. A wrapper can fail to start while another Pipelock process holds it. Give each proxy its own port or omit api_listen in a shared wrapper config.")
+				_, _ = fmt.Fprintln(w, "Warning: a wrapper can fail to start while another proxy holds the kill_switch.api_listen port. Give each proxy its own port in a separate config.")
+			}
+			if policy.relativeRecorderPaths {
+				_, _ = fmt.Fprintln(w, "Warning: relative recorder paths use the client's working directory. Use absolute paths for flight_recorder.dir and flight_recorder.signing_key_path.")
 			}
 			if policy.v3Requested {
-				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts in a directory at a time. Give each concurrent proxy a separate config with its own flight_recorder.dir.")
+				_, _ = fmt.Fprintln(w, "Warning: only one proxy can write v3 receipts per directory. Give each proxy a fresh flight_recorder.dir in a separate config. Launching can switch a legacy directory to v3 even if startup fails.")
 			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true

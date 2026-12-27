@@ -62,11 +62,7 @@ Some entries previously reported as protected now report **unconfirmed**. This c
 
 After `pipelock init`, run the preview command it prints. It names the saved config and includes `--project` when the working directory contributed an unprotected project server. If you chose a custom file with `init --output`, you can also pass that file with `discover --generate --config`.
 
-New wrappers use an absolute path so the client can start them from another directory. Discovery checks the file when it prints the preview. Each launch reads whatever is at that path then. Choose a file and parent directories that only trusted users can change. If the file moves, regenerate the preview with the new path.
-
-If the config sets `metrics_listen`, each proxy starts its own unauthenticated metrics listener. A second process using the same address and port cannot start. Use a separate config with a distinct, access-controlled metrics port for each proxy, or leave `metrics_listen` unset in a shared wrapper config.
-
-`kill_switch.api_listen` is also a single address. A wrapper that serves the operator API can fail to start while another proxy, including `pipelock run` with the same file, holds it. Give each proxy its own port, or leave `api_listen` unset in a shared wrapper config.
+New wrappers name the config by absolute path. Discovery checks that file during preview. The proxy reads it again at launch. Choose a file and parent directories that only trusted users can change. If the file moves, regenerate the preview with the new path.
 
 1. Find the server and client file in the output. Compare **Before** and **After**. Discovery leaves your files alone.
 2. Change only that entry. Keep unrelated settings and supply redacted values from your local file. For an HTTP server, the command replaces the URL and HTTP transport settings. If the client manages sign-in or supplies headers, check how the upstream will authenticate before changing it. The suggestion doesn't transfer that authorization.
@@ -74,7 +70,14 @@ If the config sets `metrics_listen`, each proxy starts its own unauthenticated m
 
 With recording enabled, check the decision in the relevant session. For legacy receipts, run `pipelock evidence view --receipt-dir DIR --session ID --out report.html`. For `flight_recorder.receipt_format: v3` or a directory already switched to v3, follow the [receipt v3 verification steps](verify-receipt.md#receipt-v3).
 
-Only one process can write v3 receipts to a directory at a time. Give each concurrent proxy its own config with a separate `flight_recorder.dir`. If your client starts the same wrapper twice, the second launch can still fail until the first exits. The preview warns when the config requests v3. It doesn't inspect the recorder directory for a previous switch.
+### If your config needs special handling
+
+- **Listener only.** With `mcp_door.enabled: true`, the proxy requires `--listen`. Generated wrappers use stdio on the client side even for HTTP servers, so discovery stops before suggesting replacements. Connect to the configured listener or pass `--config PATH` with a config intended for stdio.
+- **Relative paths.** The client chooses the proxy's working directory. Use absolute paths for `flight_recorder.dir` and `flight_recorder.signing_key_path` so the proxy finds the intended recorder and key.
+- **Shared ports.** A second proxy can't bind an address already in use. Give each proxy a separate config with distinct ports for `kill_switch.api_listen` and `metrics_listen` if set. Check for a running `pipelock run` using those ports too. The metrics listener is unauthenticated, so restrict access to it.
+- **Receipt v3.** Give each proxy a fresh `flight_recorder.dir`. Launching can switch a legacy directory to v3 even if startup later fails. To resume legacy writing, use a new empty directory and [keep the switched directory for verification](../receipts/versioning.md#receipt-v3). Only one process can write v3 receipts to a directory at a time. A second launch of the same wrapper can fail until the first exits. The preview warns about explicit v3 settings without inspecting the directory for a previous switch.
+
+### Config selection and existing wrappers
 
 Without `--config`, new wrappers use `PIPELOCK_CONFIG` if set, then the standard user and system config search when it is unset. A missing override stops generation. With `--home`, pass `--config` explicitly so you choose the policy for that client. If there is no saved config, run `pipelock init` first. A file named `local.yaml` or a file in the current project needs an explicit path.
 

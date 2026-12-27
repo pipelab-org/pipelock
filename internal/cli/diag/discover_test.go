@@ -969,20 +969,57 @@ func TestDiscoverGenerateWithoutSavedConfig(t *testing.T) {
 	}
 }
 
+func TestDiscoverGenerateRejectsListenerOnlyConfig(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"local":{"command":"demo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("[mcp_servers.remote]\nurl = \"https://tools.example/mcp\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	door := fmt.Sprintf("mcp_door:\n  enabled: true\n  issuer: https://issuer.example\n  audience: https://resource.example/mcp\n  mode: jwt\n  jwks_file: %q\n", filepath.Join(home, "keys.json"))
+	if err := os.WriteFile(policy, []byte(door), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := DiscoverCmd()
+	cmd.SetOut(&out)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate", "--home", home, "--config", policy})
+	err := cmd.Execute()
+	if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), "mcp_door") ||
+		!strings.Contains(err.Error(), "--listen") || !strings.Contains(err.Error(), "--config PATH") ||
+		!strings.Contains(out.String(), "MCP Servers: 2 total") || strings.Contains(out.String(), "After:") {
+		t.Fatalf("expected inventory and guidance without replacements, got %v\n%s", err, out.String())
+	}
+}
+
 func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"mcpServers":{"one":{"command":"demo"},"two":{"command":"demo"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	policy := writeWrapperPolicy(t)
+	dir := filepath.Join(home, "recorder")
+	key := filepath.Join(home, "signing.key")
+	recorder := func(dir, key string) string {
+		return fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", dir, key)
+	}
 	for _, tc := range []struct {
-		yaml             string
-		metrics, api, v3 int
+		yaml                       string
+		metrics, api, v3, relative int
 	}{
-		{"mode: balanced\n", 0, 0, 0},
-		{"metrics_listen: 127.0.0.1:9091\n", 1, 0, 0},
-		{"kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n", 0, 1, 0},
-		{"flight_recorder:\n  enabled: true\n  receipt_format: v3\n  dir: recorder\n  signing_key_path: signing.key\n", 0, 0, 1},
+		{yaml: "mode: balanced\n"},
+		{yaml: "metrics_listen: 127.0.0.1:9091\n", metrics: 1},
+		{yaml: "kill_switch:\n  api_listen: 127.0.0.1:9090\n  api_token: fixture\n", api: 1},
+		{yaml: recorder(dir, key)},
+		{yaml: recorder("recorder", key), relative: 1},
+		{yaml: recorder(dir, "signing.key"), relative: 1},
+		{yaml: recorder("recorder", "signing.key") + "  receipt_format: v3\n", v3: 1, relative: 1},
 	} {
 		if err := os.WriteFile(policy, []byte(tc.yaml), 0o600); err != nil {
 			t.Fatal(err)
@@ -995,7 +1032,8 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 		err := cmd.Execute()
 		got := out.String()
 		if cliutil.ExitCodeOf(err) != 1 || strings.Count(got, "After:") != 2 || !strings.Contains(got, "read the config at launch") ||
-			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "flight_recorder.dir") != tc.v3 ||
+			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
+			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
 			strings.Count(got, "kill_switch.api_listen") != tc.api {
 			t.Fatalf("config %q: %v\n%s", tc.yaml, err, got)
 		}
