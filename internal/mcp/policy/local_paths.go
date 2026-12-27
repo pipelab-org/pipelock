@@ -272,10 +272,10 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 				continue
 			}
 			rel = filepath.ToSlash(rel)
-			if filepath.Separator == '\\' {
-				rel = strings.ToLower(rel)
-			}
-			if rel == "settings.json" || rel == "settings.local.json" || rel == "hooks" || strings.HasPrefix(rel, "hooks/") {
+			// Match the built-in rule's case folding even before the file
+			// exists. Keep the original spelling for configured rules.
+			first, _, _ := strings.Cut(rel, "/")
+			if strings.EqualFold(rel, "settings.json") || strings.EqualFold(rel, "settings.local.json") || strings.EqualFold(first, "hooks") {
 				add(".claude/" + rel)
 			}
 		}
