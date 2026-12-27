@@ -160,33 +160,6 @@ func TestFramework_CoverageSummary_FieldMapping(t *testing.T) {
 	}
 }
 
-func TestSortControls_AlreadySorted(t *testing.T) {
-	controls := []ControlMapping{
-		{ID: "A"},
-		{ID: "B"},
-		{ID: "C"},
-	}
-	sorted := SortControls(controls)
-	if sorted[0].ID != "A" || sorted[1].ID != "B" || sorted[2].ID != "C" {
-		t.Error("already sorted input should remain sorted")
-	}
-}
-
-func TestSortControls_Empty(t *testing.T) {
-	sorted := SortControls(nil)
-	if len(sorted) != 0 {
-		t.Errorf("SortControls(nil) returned %d elements, want 0", len(sorted))
-	}
-}
-
-func TestSortControls_Single(t *testing.T) {
-	controls := []ControlMapping{{ID: "Z"}}
-	sorted := SortControls(controls)
-	if len(sorted) != 1 || sorted[0].ID != "Z" {
-		t.Error("single element sort failed")
-	}
-}
-
 func TestCoverageSummaries_Empty(t *testing.T) {
 	summaries := CoverageSummaries(nil)
 	if len(summaries) != 0 {

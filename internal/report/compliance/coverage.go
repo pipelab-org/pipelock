@@ -3,8 +3,6 @@
 
 package compliance
 
-import "sort"
-
 // Catalog returns the built-in compliance frameworks in a stable order.
 // The order is the order frameworks render in the free-tier summary grid
 // and in the paid-tier annex list. Adjacent frameworks are topically
@@ -32,14 +30,4 @@ func CoverageSummaries(frameworks []Framework) []CoverageSummary {
 		summaries = append(summaries, f.CoverageSummary())
 	}
 	return summaries
-}
-
-// SortControls returns a copy of controls sorted by control ID.
-func SortControls(controls []ControlMapping) []ControlMapping {
-	out := make([]ControlMapping, len(controls))
-	copy(out, controls)
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
-	})
-	return out
 }
