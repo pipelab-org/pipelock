@@ -572,3 +572,171 @@ func TestEmitter_PostReservationEscrowFailureLeavesGap(t *testing.T) {
 		t.Fatalf("expected detectable seq gap after post-reservation escrow failure, got valid=%t err=%q", result.Valid, result.Error)
 	}
 }
+
+func TestEmitter_RequiredAdmissionFailsClosedOnBrokenNativeWriter(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, CheckpointInterval: 1000, SignCheckpoints: true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	rec.SetReserveForTest(func(*os.File, int64, int64) error { return nil })
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emitSessionOpenForTest(t, e)
+	if err := e.nativeAEL.Abort(); err != nil {
+		t.Fatalf("abort native AEL: %v", err)
+	}
+
+	err = e.EmitDurable(EmitOpts{
+		RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+		Transport: testTransport, Method: http.MethodGet,
+	})
+	if err == nil || !strings.Contains(err.Error(), "preparing required native evidence") {
+		t.Fatalf("broken native writer emit = %v, want preparing required native evidence", err)
+	}
+	if e.HealthError() == nil {
+		t.Fatal("broken native writer did not latch emitter unhealthy")
+	}
+	if err := e.EmitDurable(EmitOpts{
+		RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+		Transport: testTransport, Method: http.MethodGet,
+	}); !errors.Is(err, ErrEmitterUnhealthy) {
+		t.Fatalf("subsequent emit = %v, want ErrEmitterUnhealthy", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 1 {
+		t.Fatalf("got %d receipts after broken native writer refusal, want only session_open (1)", len(receipts))
+	}
+}
+
+func TestEmitter_RequiredAdmissionNativeReserveStorageFailureRecovers(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, CheckpointInterval: 1000, SignCheckpoints: true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	allow := func(*os.File, int64, int64) error { return nil }
+	rec.SetReserveForTest(allow)
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emitSessionOpenForTest(t, e)
+	e.SetNativeReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+
+	opts := EmitOpts{
+		RequireStorage: true, ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+		Transport: testTransport, Method: http.MethodGet,
+	}
+	err = e.EmitDurable(opts)
+	if !errors.Is(err, ErrReceiptNotAppended) || !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("native ReserveStorage refusal = %v, want ErrReceiptNotAppended/ErrReservation/ENOSPC", err)
+	}
+	if e.HealthError() != nil {
+		t.Fatalf("recoverable native reservation refusal latched emitter unhealthy: %v", e.HealthError())
+	}
+
+	e.SetNativeReserveForTest(allow)
+	if err := e.EmitDurable(opts); err != nil {
+		t.Fatalf("emit after native space returned: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 2 || receipts[0].ActionRecord.ChainSeq != 0 || receipts[1].ActionRecord.ChainSeq != 1 {
+		t.Fatalf("got %d receipts after native recovery, want seqs [0, 1]", len(receipts))
+	}
+	if result := VerifyChain(receipts, hex.EncodeToString(pub)); !result.Valid {
+		t.Fatalf("chain invalid after native reservation recovery: %s", result.Error)
+	}
+}
+
+func TestEmitOpts_WithResultOwnerAndStorageRequest(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, CheckpointInterval: 1000, SignCheckpoints: true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	allow := func(*os.File, int64, int64) error { return nil }
+	rec.SetReserveForTest(allow)
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	e.SetNativeReserveForTest(allow)
+	emitSessionOpenForTest(t, e)
+
+	actionID := NewActionID()
+	admission := EmitOpts{
+		RequireStorage: true,
+		ReserveResult:  true,
+		ActionID:       actionID,
+		Target:         testTarget,
+		Verdict:        config.ActionAllow,
+		Transport:      testTransport,
+		Method:         http.MethodPost,
+	}.WithResultOwner()
+	defer admission.ReleaseNativeAdmission()
+	if admission.resultOwner == nil {
+		t.Fatal("WithResultOwner did not allocate resultOwner")
+	}
+	if same := admission.WithResultOwner(); same.resultOwner != admission.resultOwner {
+		t.Fatal("repeated WithResultOwner replaced existing owner")
+	}
+	if !admission.StorageRequest().Required() || admission.StorageRequest().Outcome() {
+		t.Fatalf("unexpected admission StorageRequest: %+v", admission.StorageRequest())
+	}
+
+	if err := e.EmitDurable(admission); err != nil {
+		t.Fatalf("admit paired single-phase receipt: %v", err)
+	}
+	// Refuse any fresh space allocation so the paired settlement must use
+	// the reservation held by admission.resultOwner.
+	rec.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	e.SetNativeReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+
+	settlement := EmitOpts{
+		SettleResultFor: actionID,
+		ActionID:        NewActionID(),
+		Target:          testTarget,
+		Verdict:         config.ActionAllow,
+		Transport:       testTransport,
+		Method:          http.MethodPost,
+	}.InheritAdmission(admission)
+	if settlement.resultOwner != admission.resultOwner {
+		t.Fatal("InheritAdmission did not propagate resultOwner")
+	}
+	if !settlement.StorageRequest().Outcome() {
+		t.Fatalf("unexpected settlement StorageRequest: %+v", settlement.StorageRequest())
+	}
+	if err := e.Emit(settlement); err != nil {
+		t.Fatalf("settle paired result under ENOSPC: %v", err)
+	}
+	admission.ReleaseNativeAdmission()
+
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 3 {
+		t.Fatalf("got %d receipts, want 3", len(receipts))
+	}
+	if result := VerifyChain(receipts, hex.EncodeToString(pub)); !result.Valid {
+		t.Fatalf("paired result chain invalid: %s", result.Error)
+	}
+}

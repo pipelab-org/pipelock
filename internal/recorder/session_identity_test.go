@@ -5,6 +5,8 @@ package recorder
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -294,4 +296,121 @@ func TestAcquireRunSession_RealRecorderMintsAndBinds(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected Record under the bare base literal to be refused after run-session acquisition, got nil")
 	}
+}
+
+type retiredSessionObserver struct {
+	panicOnRetire bool
+	retired       []string
+}
+
+func (o *retiredSessionObserver) ObserveRecorderEntry(Entry) {}
+
+func (o *retiredSessionObserver) ObserveRetiredSession(session string) {
+	o.retired = append(o.retired, session)
+	if o.panicOnRetire {
+		panic("observer panic on retired session")
+	}
+}
+
+type abandonedOnlyObserver struct {
+	abandoned []string
+}
+
+func (o *abandonedOnlyObserver) ObserveRecorderEntry(Entry) {}
+
+func (o *abandonedOnlyObserver) ObserveAbandonedSpan(session string) {
+	o.abandoned = append(o.abandoned, session)
+}
+
+func tearActiveRecorderFileForTest(t *testing.T, rec *Recorder) {
+	t.Helper()
+	path := rec.file.Name()
+	f, err := os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\x00\x00"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoverTornRunSession_NotifiesRetiredObserverAndRecoversPanic(t *testing.T) {
+	t.Run("notifies_retired_observer", func(t *testing.T) {
+		rec := newTestRecorderForAcquire(t)
+		obs := &retiredSessionObserver{}
+		rec.SetObserver(obs)
+		predecessor, err := AcquireRunSession(rec, "proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Record(Entry{SessionID: predecessor, Type: "request", Transport: "fetch"}); err != nil {
+			t.Fatal(err)
+		}
+		tearActiveRecorderFileForTest(t, rec)
+
+		next, err := rec.RecoverTornRunSession("proxy")
+		if err != nil {
+			t.Fatalf("RecoverTornRunSession: %v", err)
+		}
+		if next == predecessor {
+			t.Fatal("reused torn predecessor session")
+		}
+		if len(obs.retired) != 1 || obs.retired[0] != predecessor {
+			t.Fatalf("retired notifications = %v, want [%q]", obs.retired, predecessor)
+		}
+	})
+
+	t.Run("recovers_observer_panic", func(t *testing.T) {
+		rec := newTestRecorderForAcquire(t)
+		obs := &retiredSessionObserver{panicOnRetire: true}
+		rec.SetObserver(obs)
+		predecessor, err := AcquireRunSession(rec, "proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Record(Entry{SessionID: predecessor, Type: "request", Transport: "fetch"}); err != nil {
+			t.Fatal(err)
+		}
+		tearActiveRecorderFileForTest(t, rec)
+
+		next, err := rec.RecoverTornRunSession("proxy")
+		if err != nil {
+			t.Fatalf("RecoverTornRunSession with panicking observer: %v", err)
+		}
+		if next == predecessor {
+			t.Fatal("reused torn predecessor session")
+		}
+		if len(obs.retired) != 1 || obs.retired[0] != predecessor {
+			t.Fatalf("retired notifications = %v, want [%q]", obs.retired, predecessor)
+		}
+	})
+
+	t.Run("falls_back_to_abandoned_observer", func(t *testing.T) {
+		rec := newTestRecorderForAcquire(t)
+		obs := &abandonedOnlyObserver{}
+		rec.SetObserver(obs)
+		predecessor, err := AcquireRunSession(rec, "proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Record(Entry{SessionID: predecessor, Type: "request", Transport: "fetch"}); err != nil {
+			t.Fatal(err)
+		}
+		tearActiveRecorderFileForTest(t, rec)
+
+		next, err := rec.RecoverTornRunSession("proxy")
+		if err != nil {
+			t.Fatalf("RecoverTornRunSession fallback: %v", err)
+		}
+		if next == predecessor {
+			t.Fatal("reused torn predecessor session")
+		}
+		if len(obs.abandoned) != 1 || obs.abandoned[0] != predecessor {
+			t.Fatalf("abandoned notifications = %v, want [%q]", obs.abandoned, predecessor)
+		}
+	})
 }
