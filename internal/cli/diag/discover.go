@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -207,7 +208,7 @@ func wrapperRecorderAdvice(cfg *config.Config) string {
 		advice = append(advice, "This policy can hold calls. Give each running proxy its own flight_recorder.dir in a separate config.")
 	}
 	if rec.ReceiptFormat == "" {
-		advice = append(advice, "If the directory already uses v3, a second writer cannot start.")
+		advice = append(advice, "If flight_recorder.dir already uses v3, a second writer cannot start.")
 	}
 	return strings.Join(advice, " ")
 }
@@ -336,10 +337,8 @@ func printDiscoverHuman(cmd *cobra.Command, report *discover.Report, generate bo
 		}
 	}
 
-	if safeReport.Summary.Unconfirmed > 0 || (generate && safeReport.Summary.Unprotected > 0) {
-		_, _ = fmt.Fprintln(w, "Restart the client and try a harmless tool. Discovery only reads files, so a working wrapper still appears as unconfirmed.")
-		_, _ = fmt.Fprintln(w, "To test a refusal with a local echo tool, use the fake key from the init test URL. Never use a real key.")
-		_, _ = fmt.Fprintln(w, "For a refusal, run 'pipelock explain event --blocked' with the wrapper's --config path. Allowed calls may be absent from the audit log.")
+	if safeReport.Summary.Unconfirmed > 0 {
+		printWrapperNextSteps(w)
 	}
 	if !generate && safeReport.Summary.Unprotected > 0 {
 		_, _ = fmt.Fprintln(w)
@@ -389,6 +388,9 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 				_, _ = fmt.Fprintln(w, policy.recorderAdvice)
 			}
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
+			if report.Summary.Unconfirmed == 0 {
+				printWrapperNextSteps(w)
+			}
 			printed = true
 		}
 		_, _ = fmt.Fprintln(w)
@@ -402,6 +404,14 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, policy w
 		_, _ = fmt.Fprintf(w, "Config: %s\n", safeServer.ConfigPath)
 		_, _ = fmt.Fprintln(w, suggestion)
 	}
+}
+
+// printWrapperNextSteps applies once a client uses a wrapper. Print it before
+// the suggestions so the last one stays easy to copy.
+func printWrapperNextSteps(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Once a wrapper is in place, restart the client and try a harmless tool. Discovery only reads files, so a working wrapper still appears as unconfirmed.")
+	_, _ = fmt.Fprintln(w, "To test a refusal with a local echo tool, use the fake key from the init test URL. Never use a real key.")
+	_, _ = fmt.Fprintln(w, "For a refusal, run 'pipelock explain event --blocked' with the wrapper's --config path. Allowed calls may be absent from the audit log.")
 }
 
 func serverDescription(s discover.MCPServer) string {

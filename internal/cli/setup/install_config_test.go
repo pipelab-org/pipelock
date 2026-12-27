@@ -5,9 +5,13 @@ package setup
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 func TestMain(m *testing.M) {
@@ -47,4 +51,42 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+func TestMCPInstallersRefuseManagedMetrics(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	policy := filepath.Join(t.TempDir(), "managed.yaml")
+	if err := os.WriteFile(policy, []byte("metrics_listen: 127.0.0.1:9091\ncontainment:\n  metrics_exposure:\n    owner: private-owner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(".junie", "mcp", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const original = `{"mcpServers":{"demo":{"command":"demo"}}}`
+	if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cmd  *cobra.Command
+		args []string
+	}{
+		// The refusal comes before Codex runs, so this only has to exist.
+		{"codex", CodexCmd(), []string{"install", "--dry-run", "--codex-path", policy}},
+		{"jetbrains", JetbrainsCmd(), []string{"install", "--project"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cmd.SetOut(io.Discard)
+			tc.cmd.SetErr(io.Discard)
+			tc.cmd.SetArgs(append(tc.args, "--config", policy))
+			if err := tc.cmd.Execute(); err == nil || !strings.Contains(err.Error(), "standalone MCP wrappers cannot enforce") {
+				t.Fatalf("expected the managed metrics refusal, got %v", err)
+			}
+		})
+	}
+	if got, err := os.ReadFile(filepath.Clean(target)); err != nil || string(got) != original {
+		t.Fatalf("refused install changed the client file: %q, %v", got, err)
+	}
 }

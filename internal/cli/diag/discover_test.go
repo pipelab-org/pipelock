@@ -931,7 +931,7 @@ func TestDiscoverGenerateConfigChoice(t *testing.T) {
 				t.Fatal("expected nonzero exit for unprotected server")
 			}
 			if tc.wantError != "" {
-				if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(out.String(), "After:") || strings.Contains(out.String()+err.Error(), "do-not-print-this") {
+				if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(out.String(), "After:") || strings.Contains(out.String(), "Once a wrapper is in place") || strings.Contains(out.String()+err.Error(), "do-not-print-this") {
 					t.Fatalf("unexpected generation error: %v\n%s", err, &out)
 				}
 				return
@@ -1136,6 +1136,7 @@ func TestDiscoverGenerateSharedConfigWarnings(t *testing.T) {
 			strings.Count(got, "original recorder and signing key") != tc.recovery ||
 			strings.Count(got, "unauthenticated listener") != tc.metrics || strings.Count(got, "only one proxy") != tc.v3 ||
 			strings.Count(got, "even if startup fails") != tc.v3 || strings.Count(got, "working directory") != tc.relative ||
+			strings.Count(got, "Once a wrapper is in place") != 1 ||
 			strings.Count(got, "kill_switch.api_listen") != tc.api || strings.Count(got, "flight_recorder.receipt_chains") != tc.chains {
 			t.Fatalf("config %q:\n%s", tc.yaml, got)
 		}

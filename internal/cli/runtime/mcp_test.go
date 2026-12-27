@@ -2358,3 +2358,37 @@ func TestMCPDeferredJournalOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPProxyRefusesUnsupportedDeferBeforeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		surface string
+		args    []string
+	}{
+		{deferred.SurfaceMCPWS, []string{"--upstream", "ws://" + testport.Addr(t)}},
+		{deferred.SurfaceMCPHTTPListener, []string{"--listen", testport.Addr(t), "--upstream", "http://" + testport.Addr(t)}},
+	} {
+		t.Run(tc.surface, func(t *testing.T) {
+			dir := t.TempDir()
+			evidence := filepath.Join(dir, "recorder")
+			path := filepath.Join(dir, "policy.yaml")
+			policy := fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n", evidence) +
+				"mcp_tool_policy:\n  enabled: true\n  action: defer\n  defer_resolver_profiles:\n    approve:\n      exec: [\"unused\"]\n" +
+				"  rules:\n    - name: hold\n      tool_pattern: ^echo$\n      resolution_policy:\n        resolver_profile: approve\n        allow_on:\n          approval: true\n"
+			if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := mcpProxyCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetIn(strings.NewReader(""))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"--config", path}, tc.args...))
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "defer is not yet supported on "+tc.surface) {
+				t.Fatalf("expected the unsupported surface refusal, got %v", err)
+			}
+			if _, err := os.Stat(evidence); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused launch opened evidence: %v", err)
+			}
+		})
+	}
+}
