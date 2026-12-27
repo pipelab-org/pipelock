@@ -4675,6 +4675,34 @@ func TestPendingToolReplyGuidance(t *testing.T) {
 	}
 }
 
+type stalledReplyWriter struct{ release chan struct{} }
+
+func (w stalledReplyWriter) WriteMessage([]byte) error {
+	<-w.release
+	return io.ErrClosedPipe
+}
+
+// A client that stopped reading can hold the timeout reply until teardown.
+// The operator still needs the warning, so it can't wait for that write.
+func TestPendingToolReplyGuidance_StalledClient(t *testing.T) {
+	tracker := NewRequestTracker()
+	tracker.TrackRequest(json.RawMessage(`1`), methodToolsCall)
+	writer := stalledReplyWriter{release: make(chan struct{})}
+	var logs syncBuffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		emitPendingTimeoutResponses(writer, &logs, tracker, MCPProxyOpts{})
+	}()
+	defer func() {
+		close(writer.release)
+		<-done
+	}()
+	testwait.For(t, 5*time.Second, func() bool {
+		return strings.Contains(logs.String(), "Check the destination")
+	}, "warning while the client reply is stalled")
+}
+
 func TestEmitRequestScopedTimeout(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -401,18 +401,19 @@ func (p *settlementProbe) runStdio(t *testing.T, ctx context.Context, cancel con
 		if p.cell.fault == settlementTimeout && strings.Contains(logs.String(), "timeout") {
 			p.fault.Add(1)
 		}
-		if !p.cell.deferred && !p.cell.notification {
-			// For a held reply the probe already observed the send. A timeout
-			// or shutdown cannot tell the client whether the tool took effect.
-			switch p.cell.fault {
-			case settlementTimeout, settlementShutdown:
-				if strings.Count(logs.String(), "Check the destination") != 1 {
-					t.Error("missing or repeated pending tool guidance")
+		if !p.cell.notification {
+			// Losing the reply cannot tell the client whether the tool took
+			// effect, whether the call went out directly or after a hold.
+			// An HTTP send error can also follow a request the server acted on.
+			warnings := strings.Count(logs.String(), "Check the destination")
+			switch fault := p.cell.fault; {
+			case fault == settlementTimeout, fault == settlementShutdown, fault == settlementReadEmpty,
+				fault == settlementReadPartial, fault == settlementReadSSE, fault == settlementWriteUpstream && p.cell.bridge():
+				if warnings != 1 {
+					t.Errorf("want one pending tool warning, got %d", warnings)
 				}
-			case settlementSuccess:
-				if strings.Contains(logs.String(), "Check the destination") {
-					t.Error("unexpected pending tool guidance after a complete reply")
-				}
+			case fault == settlementSuccess && warnings != 0:
+				t.Error("unexpected pending tool guidance after a complete reply")
 			}
 		}
 	case <-time.After(testwait.Deadline(settlementBound)):

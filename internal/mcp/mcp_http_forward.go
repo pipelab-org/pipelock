@@ -46,10 +46,10 @@ func emitRequestScopedTimeout(
 	if len(id) != 0 {
 		outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 		if ok {
-			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
 			if !opts.auditsReplyFailure() {
 				outcome.warnMissingToolReply(logW)
 			}
+			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)
@@ -678,6 +678,7 @@ func RunHTTPProxy(
 							}
 							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
 								pending.settle(safeLogW, heldOpts, "incomplete", -1, "upstream_no_response")
+								pending.warnMissingToolReply(safeLogW)
 							}
 						}()
 						if reason := mcpTaskReleaseRefusal(heldOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
@@ -758,10 +759,14 @@ func RunHTTPProxy(
 								settleBridgeCapacityOutcome(releaseCtx, safeLogW, tracker, deferredReq.ID, releaseOpts, releaseOutcome)
 								return
 							}
-							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
+							pending, tracked := tracker.takeOwnedOutcome(deferredReq.ID, registration)
+							if tracked {
 								releaseOutcome = pending
 							}
 							releaseOutcome.settle(safeLogW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
+							if tracked {
+								pending.warnMissingToolReply(safeLogW)
+							}
 							if !v3Hold {
 								refuse(mcpUpstreamWriteFailed)
 							}
@@ -823,6 +828,7 @@ func RunHTTPProxy(
 									status, reason, size = "incomplete", streamReason, -1
 								}
 								outcome.settle(safeLogW, releaseOpts, status, size, reason)
+								outcome.warnMissingToolReply(safeLogW)
 							}
 						} else {
 							if deferredReq.IsNotification {

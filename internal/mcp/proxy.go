@@ -380,12 +380,13 @@ func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer,
 		return
 	}
 	requests := tracker.DrainPendingOutcomes()
+	// Warn first. A client that stopped reading can stall the replies past exit.
+	if !opts.auditsReplyFailure() {
+		warnPendingTools(logW, requests)
+	}
 	for _, pending := range requests {
 		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
 		emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts)
-	}
-	if !opts.auditsReplyFailure() {
-		warnPendingTools(logW, requests)
 	}
 }
 

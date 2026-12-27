@@ -355,25 +355,30 @@ func explainEventShortReason(report explainEventReport) string {
 // A response block says what Pipelock withheld. It cannot establish whether
 // the action took effect. Some input decisions also follow local processing
 // (for example a redirect), so only identify known pre-forward checks.
+// Keep the recorded cause: the recent list shows nothing else about why.
 func explainEventMCPBlock(report explainEventReport) string {
 	const check = " Check the destination before repeating the action."
+	cause := "."
+	if reason := strings.TrimSuffix(report.Reason, "."); reason != "" {
+		cause = ": " + reason + "."
+	}
 	switch report.mcpDirection {
 	case "input":
 		switch report.Scanner {
 		case scanner.AuditMCPToolPolicy, scanner.AuditMCPInputDLP, scanner.AuditMCPInputInjection, scanner.AuditMCPInputInspection:
-			return "Pipelock refused the MCP request before forwarding it."
+			return "Pipelock refused the MCP request before forwarding it" + cause
 		}
 	case "response":
 		switch report.Scanner {
 		case scanner.AuditResponseScan:
-			return "Pipelock withheld the MCP reply. The action may have taken effect." + check
+			return "Pipelock withheld the MCP reply" + cause + " The action may have taken effect." + check
 		case scanner.AuditMCPResponseInspection:
 			if report.Reason == "response_timeout" {
 				return "Pipelock timed out waiting for the MCP reply. The outcome is unknown." + check
 			}
 		}
 	}
-	return "The MCP record does not show whether the action took effect." + check
+	return "Pipelock blocked MCP traffic" + cause + " The record does not show whether the action took effect." + check
 }
 
 func explainEventIsTunnel(report explainEventReport) bool {

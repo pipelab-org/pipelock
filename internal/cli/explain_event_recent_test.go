@@ -858,6 +858,26 @@ func TestExplainEvent_MCPIncompleteEvidence(t *testing.T) {
 	}
 }
 
+// The recent list has one line for the reason, so guidance about the outcome
+// must not replace the recorded cause.
+func TestExplainEvent_MCPBlockKeepsCause(t *testing.T) {
+	for _, tc := range []struct{ direction, scanner, reason, want string }{
+		{"input", scanner.AuditMCPToolPolicy, "MCP tool policy blocked", "before forwarding it: MCP tool policy blocked."},
+		{"input", scanner.AuditKillSwitch, "MCP kill switch active", "MCP traffic: MCP kill switch active. The record does not show"},
+		{"response", scanner.AuditResponseScan, "prompt injection detected", "reply: prompt injection detected. The action may have"},
+		{"response", scanner.AuditToolScanning, "tool definition changed", "MCP traffic: tool definition changed. The record does not show"},
+	} {
+		t.Run(tc.scanner, func(t *testing.T) {
+			log := writeAuditLines(t, fmt.Sprintf(`{"event":"blocked","protocol":"mcp","direction":%q,"method":"MCP","scanner":%q,"reason":%q,"request_id":"r"}`,
+				tc.direction, tc.scanner, tc.reason))
+			recent := recentJSON(t, "--log", log)
+			if len(recent.Events) != 1 || !strings.Contains(recent.Events[0].Summary, tc.want) {
+				t.Fatalf("want %q, got %+v", tc.want, recent.Events)
+			}
+		})
+	}
+}
+
 // An action id lookup reads one line, so it must not claim nothing was sent,
 // whether or not the request had already been delivered.
 func TestExplainEvent_ActionIDLookupMakesNoSendClaim(t *testing.T) {
