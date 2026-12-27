@@ -95,8 +95,8 @@ func inspectClaudeHooks(dir string, project bool) (path, repair, reinstall strin
 	return path, repair, reinstall, installed, nil
 }
 
-// sameDir also matches two paths that reach one folder through a link.
-func sameDir(a, b string) bool {
+// sameFile compares files or directories, following symbolic links.
+func sameFile(a, b string) bool {
 	infoA, errA := os.Stat(a)
 	infoB, errB := os.Stat(b)
 	return errA == nil && errB == nil && os.SameFile(infoA, infoB)

@@ -233,9 +233,16 @@ that directory and `~/.claude` for Pipelock hooks from earlier installs.
 It removes every Pipelock hook in `~/.claude`, including one that sessions
 started without the variable still use.
 
-The built-in rule that stops an agent from editing its own settings matches
-`.claude/settings.json`. It does not cover `settings.json` in a custom
-directory with another name.
+If one profile's `settings.json` links to the other, setup and removal
+update the shared file and keep the link. If both link to the same third
+file, edit that file directly.
+
+When the hook inherits an absolute `CLAUDE_CONFIG_DIR`, the built-in
+[tool policy](tool-policy.md) also checks recognized file writes and edits to
+`settings.json`, `settings.local.json` and `hooks/` in that directory.
+The default hook and the Claude Code preset block those changes. If you
+supply a config, it must enable the tool policy and include the control-file
+rule to get that protection. The rule does not restrict arbitrary shell commands.
 
 Add `--project` to either command to use only `.claude/settings.json` in
 the current project. Preview the same scope before

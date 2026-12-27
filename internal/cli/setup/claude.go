@@ -757,7 +757,7 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 	cliutil.WriteInstallConfigProvenance(cmd.ErrOrStderr(), "claude setup", resolvedConfig, quiet)
 
 	// Determine target path.
-	targetDir, err := claudeSettingsDir(project)
+	targetDir, _, err := claudeWriteDirs(project)
 	if err != nil {
 		return err
 	}
@@ -850,11 +850,10 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("--global and --project are mutually exclusive")
 	}
 
-	targetDir, err := claudeSettingsDir(project)
+	targetDir, legacy, err := claudeWriteDirs(project)
 	if err != nil {
 		return err
 	}
-	legacy := legacyClaudeDir(project, targetDir)
 	err = removeClaudeHooksAt(cmd, targetDir, dryRun)
 	if legacy != "" {
 		err = errors.Join(err, removeClaudeHooksAt(cmd, legacy, dryRun))
@@ -928,6 +927,41 @@ func claudeSettingsDir(project bool) (string, error) {
 	return defaultClaudeDir()
 }
 
+// claudeWriteDirs returns the setup target and any additional removal
+// target. If one profile links to the other's settings file, rename only
+// the backing file so both profiles keep sharing it.
+func claudeWriteDirs(project bool) (string, string, error) {
+	dir, err := claudeSettingsDir(project)
+	if err != nil {
+		return "", "", err
+	}
+	legacy := legacyClaudeDir(project, dir)
+	activePath := filepath.Join(dir, "settings.json")
+	oldPath := filepath.Join(legacy, "settings.json")
+	if legacy == "" || !sameFile(activePath, oldPath) {
+		return dir, legacy, nil
+	}
+	active, err := os.Lstat(activePath)
+	if err != nil {
+		return "", "", fmt.Errorf("checking active settings: %w", err)
+	}
+	old, err := os.Lstat(oldPath)
+	if err != nil {
+		return "", "", fmt.Errorf("checking default settings: %w", err)
+	}
+	switch {
+	case active.Mode().IsRegular() && old.Mode().IsRegular():
+		// Hard links are separate directory entries. Remove from both.
+		return dir, legacy, nil
+	case active.Mode().IsRegular():
+		return dir, "", nil
+	case old.Mode().IsRegular():
+		return legacy, "", nil
+	default:
+		return "", "", errors.New("both profiles link to a shared settings file outside the two paths; edit that file directly")
+	}
+}
+
 // Older versions always installed global hooks under the home directory.
 // Without a home directory there is no such location to check.
 func legacyClaudeDir(project bool, active string) string {
@@ -935,7 +969,7 @@ func legacyClaudeDir(project bool, active string) string {
 		return ""
 	}
 	dir, err := defaultClaudeDir()
-	if err != nil || dir == active || sameDir(dir, active) {
+	if err != nil || dir == active || sameFile(dir, active) {
 		return ""
 	}
 	return dir

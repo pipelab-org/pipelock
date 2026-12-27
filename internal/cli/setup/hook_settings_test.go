@@ -573,3 +573,101 @@ func TestClaudeRemoveLeavesUnaffectedFiles(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestClaudeRemoveSharedSettingsFile(t *testing.T) {
+	for _, customIsLink := range []bool{true, false} {
+		home := isolateHome(t)
+		t.Setenv("USERPROFILE", home)
+		custom := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", custom)
+		def := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(def, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		link, target := filepath.Join(custom, "settings.json"), filepath.Join(def, "settings.json")
+		if !customIsLink {
+			link, target = target, link
+		}
+		const hook = `{"theme":"dark","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`
+		if err := os.WriteFile(target, []byte(hook), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		for _, args := range [][]string{{"remove", "--dry-run"}, {"remove", "--global"}, {"setup", "--global"}, {"remove", "--global"}} {
+			cmd := ClaudeCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if dest, err := os.Readlink(link); err != nil || dest != target {
+				t.Fatalf("shared settings link changed: %q, %v", dest, err)
+			}
+			if args[1] == "--dry-run" && (strings.Count(out.String(), "Would write") != 1 || !strings.Contains(out.String(), target)) {
+				t.Fatalf("expected one target: %s", out.String())
+			}
+		}
+		data, err := os.ReadFile(filepath.Clean(target))
+		if err != nil || bytes.Contains(data, []byte("claude hook")) || !bytes.Contains(data, []byte("dark")) {
+			t.Fatalf("shared settings: %s, %v", data, err)
+		}
+	}
+}
+
+func TestClaudeCustomProfileControlFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	for _, tc := range []struct{ tool, path, want string }{
+		{"Write", "settings.json", decisionDeny},
+		{"Edit", "settings.json", decisionDeny},
+		{"Write", "settings.local.json", decisionDeny},
+		{"Write", "hooks/pre", decisionDeny},
+		{"Write", "settings.json.example", decisionAllow},
+		{"Write", "other/settings.json", decisionAllow},
+	} {
+		payload, err := json.Marshal(map[string]any{
+			"tool_name": tc.tool, "hook_event_name": "PreToolUse",
+			"tool_input": map[string]string{"file_path": filepath.Join(dir, tc.path), "content": "test", "old_string": "one", "new_string": "two"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := runClaudeHookDecision(t, string(payload))
+		if err != nil || got != tc.want {
+			t.Errorf("%s %s: got %s, %v, want %s", tc.tool, tc.path, got, err, tc.want)
+		}
+	}
+}
+
+func TestClaudeSharedExternalSettings(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	target := filepath.Join(t.TempDir(), "shared.json")
+	const contents = `{"theme":"dark"}`
+	if err := os.WriteFile(target, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{custom, filepath.Join(home, ".claude")} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "settings.json")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	for _, action := range []string{"setup", "remove"} {
+		cmd := ClaudeCmd()
+		cmd.SetArgs([]string{action})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "shared settings") {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Clean(target)); err != nil || string(data) != contents {
+		t.Fatalf("unexpected shared settings: %s, %v", data, err)
+	}
+}

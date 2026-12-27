@@ -656,3 +656,26 @@ func TestLocalPathIdentity_HardLinkScanFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalPathIdentityClaudeProfile(t *testing.T) {
+	f := newLocalPathFixture(t)
+	dir := filepath.Join(f.home, "profile")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	backing := filepath.Join(f.ws, "shared")
+	f.write(t, backing)
+	f.link(t, backing, filepath.Join(dir, "settings.json"))
+	hook := filepath.Join(dir, "hooks", "pre")
+	f.write(t, hook)
+	link := filepath.Join(f.ws, "linked")
+	f.link(t, hook, link)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	pc := f.policy(false)
+	pc.EnableLocalPathIdentity(dir)
+	for _, path := range []string{backing, link, "settings.local.json", filepath.Join(dir, "settings.json")} {
+		if v := checkPath(pc, testWriteTool, "path", path); !slices.Contains(v.Rules, agentControlFileWriteRule) {
+			t.Errorf("missing control-file rule for %s: %+v", path, v)
+		}
+	}
+}
