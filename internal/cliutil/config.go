@@ -136,9 +136,8 @@ func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, er
 	}
 	cfg, err := config.Load(resolved.Path)
 	if err != nil {
-		// Parser errors can include private values from the selected policy.
 		if wrapperFlag != "" {
-			return refuse(fmt.Errorf("invalid or unreadable Pipelock config %q", resolved.Path))
+			return InstallConfigResolution{}, MCPConfigLoadError(resolved.Path, wrapperFlag)
 		}
 		if !resolved.Explicit {
 			return refuse(fmt.Errorf("loading discovered config %q: %w", resolved.Path, err))
@@ -151,6 +150,13 @@ func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, er
 		}
 	}
 	return resolved, nil
+}
+
+// MCPConfigLoadError reports a config that failed to load without the parser
+// error, which can include private policy values. It names the command that
+// shows the reason, since the cause may be another file the config refers to.
+func MCPConfigLoadError(path, flag string) error {
+	return fmt.Errorf("invalid or unreadable Pipelock config %q. Fix the config or pass %s PATH to choose another. To see the problem, run: pipelock check --config %s", path, flag, QuoteCommandArg(path, runtime.GOOS))
 }
 
 // CheckMCPWrapperConfig checks settings a generated stdio wrapper cannot honor.

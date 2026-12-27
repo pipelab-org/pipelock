@@ -173,8 +173,7 @@ func wrapperConfigForPreview(report *discover.Report, path string, alternateHome
 	}
 	cfg, err := config.Load(resolved)
 	if err != nil {
-		// Parser errors can quote private values from the config.
-		return wrapperConfig{}, fmt.Errorf("invalid or unreadable Pipelock config %q. Check the file and its permissions or pass --config PATH to choose another", resolved)
+		return wrapperConfig{}, cliutil.MCPConfigLoadError(resolved, "--config")
 	}
 	if err := cliutil.CheckMCPWrapperConfig(cfg, resolved); err != nil {
 		return wrapperConfig{}, err

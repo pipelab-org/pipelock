@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -603,6 +604,10 @@ func TestResolveMCPWrapperPath(t *testing.T) {
 		}
 		if strings.Contains(err.Error()+w.String(), "private-fixture-value") {
 			t.Errorf("installer disclosed config contents for %q", path)
+		}
+		// The hidden reason must still be reachable.
+		if want := "run: pipelock check --config " + QuoteCommandArg(got, runtime.GOOS); !strings.Contains(err.Error(), want) {
+			t.Errorf("expected %q in %v", want, err)
 		}
 	}
 }
