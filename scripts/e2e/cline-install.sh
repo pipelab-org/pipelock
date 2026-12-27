@@ -402,8 +402,8 @@ echo "[5] idempotence: re-run install on already-installed config (no double-wra
 
 # Re-run install on the (restored) config; should wrap both servers exactly
 # once. Then re-run on the wrapped config; should skip both.
-HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >/dev/null 2>&1
-HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >"$WORKDIR/install2.stdout" 2>&1
+PIPELOCK_CONFIG="" XDG_CONFIG_HOME="$WORKDIR/empty-xdg" HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >/dev/null 2>&1
+PIPELOCK_CONFIG="" XDG_CONFIG_HOME="$WORKDIR/empty-xdg" HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >"$WORKDIR/install2.stdout" 2>&1
 assert "second install skipped both servers" grep -q "Wrapped 0 server(s).*(2 already wrapped)" "$WORKDIR/install2.stdout"
 
 echo ""
