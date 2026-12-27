@@ -150,12 +150,13 @@ func admitDurableTransport(opts MCPProxyOpts, method, target string) (receipt.Em
 		return receipt.EmitOpts{}, nil
 	}
 	admission := opts.withReceiptPolicyHash(receipt.EmitOpts{
-		ActionID:  receipt.NewActionID(),
-		Verdict:   config.ActionForward,
-		Transport: opts.Transport,
-		Method:    method,
-		Target:    target,
-		Layer:     mcpTransportAdmissionLayer,
+		ActionID:      receipt.NewActionID(),
+		Verdict:       config.ActionForward,
+		Transport:     opts.Transport,
+		Method:        method,
+		Target:        target,
+		Layer:         mcpTransportAdmissionLayer,
+		ReserveResult: true,
 	})
 	if group := opts.ReceiptGroup; group != nil && group.Shards != nil && !admission.ShardSelected {
 		admission = group.Shards.Admit(admission)
@@ -189,6 +190,10 @@ func transportAdmissionResult(admission receipt.EmitOpts, status, reason string)
 	// Transport admissions are single-phase. Keep the result on the same
 	// action without opening an intent pair.
 	result.DecisionPhase = ""
+	if admission.ReserveResult {
+		result.ReserveResult = false
+		result.SettleResultFor = admission.ActionID
+	}
 	result.Verdict, result.Layer = config.ActionWarn, mcpOutcomeLayer
 	if status == "completed" {
 		result.Verdict = config.ActionForward

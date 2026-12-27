@@ -603,7 +603,12 @@ func (e *Emitter) SignerKeyHex() string {
 // EmitOpts holds the per-decision context for emitting a receipt.
 type EmitOpts struct {
 	// RequireStorage applies only to required pre-forward decisions.
-	RequireStorage         bool `json:"-"`
+	RequireStorage bool `json:"-"`
+	// A stream opening can reserve its result without signing an intent.
+	// A terminal record can use the allowance for its own opening or
+	// for the parent action that was refused before forwarding.
+	ReserveResult          bool   `json:"-"`
+	SettleResultFor        string `json:"-"`
 	NativeLease            *aelpkg.Lease
 	NativeTerminalLease    *aelpkg.Lease
 	nativeEmitter          *Emitter
@@ -1120,7 +1125,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	}
 	defer native.Cancel()
 	scan.Storage = opts.StorageRequest()
-	if opts.RequireStorage && durable && opts.DecisionPhase != DecisionPhaseOutcome {
+	if opts.RequireStorage && durable && opts.storageResultFor() == "" {
 		if prepareErr != nil {
 			// The native writer itself is broken, not short of space. Stop
 			// admission as an append failure would, before v1 advances.
@@ -2126,14 +2131,21 @@ func isGroupSessionShards(shards []indexedRecorderShard) bool {
 	return false
 }
 
+func (opts EmitOpts) storageResultFor() string {
+	if opts.DecisionPhase == DecisionPhaseOutcome {
+		return opts.ActionID
+	}
+	return opts.SettleResultFor
+}
+
 // StorageRequest carries the same admission to each configured receipt
 // family. The recorder scopes its accounting to the actual entry type.
 func (opts EmitOpts) StorageRequest() recorder.StorageRequest {
 	var req recorder.StorageRequest
-	if opts.DecisionPhase == DecisionPhaseOutcome {
-		req.SettleStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID)
+	if action := opts.storageResultFor(); action != "" {
+		req.SettleStorage(opts.NativeLease.ReceiptOwner(), action)
 	} else if opts.RequireStorage {
-		req.RequireStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent)
+		req.RequireStorage(opts.NativeLease.ReceiptOwner(), opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent || opts.ReserveResult)
 	}
 	return req
 }

@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
@@ -76,5 +78,47 @@ func TestFetchReservesOutcomeBeforeSend(t *testing.T) {
 				t.Fatal("no upstream observation")
 			}
 		})
+	}
+}
+
+// When v2 cannot reserve its own outcome the request is withheld. Its
+// refusal marker must fit in the space held for the unused v1 outcome.
+func TestFetchV2RefusalUsesReservedMarker(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.Internal = nil
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+	cfg.TrustedDomains = []string{"api.vendor.example"}
+	f := newDualEmitFixtureWithConfig(t, false, cfg)
+	var allocations atomic.Int32
+	f.rec.SetReserveForTest(func(file *os.File, offset, length int64) error {
+		if allocations.Add(1) > 1 {
+			return syscall.ENOSPC
+		}
+		return recorder.ReserveFileSpace(file, offset, length)
+	})
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	defer upstream.Close()
+	_, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	f.p.handleFetch(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("http://api.vendor.example:"+port+"/"), nil))
+	if response.Code != http.StatusForbidden || hits.Load() != 0 {
+		t.Fatalf("status=%d upstream=%d", response.Code, hits.Load())
+	}
+	closeTestReceiptRecorder(t, f.rec)
+	records := extractReceiptsFromDir(t, f.dir)
+	if len(records) != 2 {
+		t.Fatalf("v1 records=%d, want intent and refusal marker", len(records))
+	}
+	intent, marker := records[0].ActionRecord, records[1].ActionRecord
+	if intent.DecisionPhase != receipt.DecisionPhaseIntent || marker.Layer != receiptEmissionFailedLayer ||
+		marker.DecisionPhase != "" || marker.ParentActionID != intent.ActionID || marker.Verdict != config.ActionBlock {
+		t.Fatal("expected a block marker linked to the unused intent")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1162,5 +1163,43 @@ func TestEmitMCPDecision_BestEffortSurvivesReservationFailure(t *testing.T) {
 	}
 	if err := decision(false); errors.Is(err, ErrReceiptRequired) {
 		t.Fatalf("best-effort call refused: %v", err)
+	}
+}
+
+func TestTransportAdmissionReservesResult(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	for _, status := range []string{"completed", "error", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			h := newMCPDecisionReceiptHarness(t)
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPHTTP,
+				ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+			}
+			var log bytes.Buffer
+			native, err := opts.admitNativeRequest(&log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer native.ReleaseNativeAdmission()
+			opts.nativeAdmission = native
+			admission, err := admitDurableTransport(opts, http.MethodGet, "https://api.vendor.example/events")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+			recordTransportAdmissionResult(&log, opts, admission, status, "stream_end")
+			v2 := mcpV2Receipts(t, h)
+			v1 := decisionReceiptLogFor(t, h.dir)
+			if len(v1) != 2 || len(v2) != 2 || log.Len() != 0 {
+				t.Fatalf("v1=%d v2=%d log=%s", len(v1), len(v2), log.String())
+			}
+			for _, r := range v1 {
+				if r.ActionRecord.ActionID != admission.ActionID || r.ActionRecord.DecisionPhase != "" {
+					t.Fatal("transport result must stay on the same single-phase action")
+				}
+			}
+		})
 	}
 }

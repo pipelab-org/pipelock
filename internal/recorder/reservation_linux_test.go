@@ -184,3 +184,30 @@ func TestGroupCloseReleasesSpares(t *testing.T) {
 		t.Fatalf("spare still open after group close: %v", err)
 	}
 }
+
+func TestReservationAccountsForCheckpointSize(t *testing.T) {
+	r := newDurableTestRecorder(t, Config{})
+	defer func() { _ = r.Close() }()
+	owner := heldOwner()
+	defer owner.Release()
+	const pending = 14
+	for i := range pending {
+		if err := recordReserved(r, durableTestSession, owner, fmt.Sprint(i), false, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Fourteen maximum lines and their checkpoints fit across two
+	// eight-MiB files even with a partial line of space lost at rotation.
+	if n := len(r.span.storage.spares); n != 1 {
+		t.Errorf("reserved %d extra files, want one", n)
+	}
+	r.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+	for i := range pending {
+		if err := recordReserved(r, durableTestSession, owner, fmt.Sprint(i), true, MaxEntryLineBytes-1024); err != nil {
+			t.Fatalf("outcome %d: %v", i, err)
+		}
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

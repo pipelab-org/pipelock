@@ -138,7 +138,14 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 	remaining := max(0, r.cfg.MaxEntriesPerFile-r.fileEntryCount-1)
 	end := after + future
 	spares := 0
-	if end > MaxEvidenceReadFileBytes || records > remaining {
+	if records <= remaining && end > MaxEvidenceReadFileBytes {
+		// Only byte limits can rotate this window. Each rotation wastes
+		// at most maxLine-1 bytes, since the next line did not fit.
+		// Charge actual checkpoint bounds instead of full outcome lines.
+		const usable = MaxEvidenceReadFileBytes - maxLine + 1
+		spares = int((end - MaxEvidenceReadFileBytes + usable - 1) / usable)
+		end = MaxEvidenceReadFileBytes
+	} else if records > remaining {
 		// At rollover the order and exact sizes are unknown. Count only
 		// whole worst-case lines guaranteed to fit on this and future shards.
 		slots := min(remaining, int((MaxEvidenceReadFileBytes-after)/maxLine))

@@ -2083,6 +2083,10 @@ func receiptEmissionFailureMarkerOpts(opts receipt.EmitOpts, pattern, verdict st
 	marker := opts
 	marker.ActionID = receipt.NewActionID()
 	marker.ParentActionID = opts.ActionID
+	if opts.RequireStorage && opts.DecisionPhase == receipt.DecisionPhaseIntent && verdict == config.ActionBlock {
+		// v2 refused before egress. No outcome will use the v1 hold.
+		marker.SettleResultFor = opts.ActionID
+	}
 	marker.Verdict = verdict
 	marker.Layer = receiptEmissionFailedLayer
 	marker.Pattern = pattern
