@@ -629,6 +629,7 @@ func TestExplainEvent_ProducerTimingWithBlockLoggingOff(t *testing.T) {
 
 	report := recentJSON(t, "--log", writeAuditLines(t, log.String()))
 	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown ||
+		!strings.Contains(report.Events[0].Summary, "HTTP 403 (source unknown)") ||
 		!strings.Contains(report.Events[0].Summary, "request sent upstream; no final decision recorded") {
 		t.Fatalf("unexpected recent events: %+v", report.Events)
 	}
@@ -1242,5 +1243,220 @@ func TestExplainEvent_UnfinishedInspectionIsNotCalledASecret(t *testing.T) {
 				t.Errorf("%s: summary = %q", tt.event, got[0].Summary)
 			}
 		}
+	}
+}
+
+func TestExplainEventHTTPAttribution(t *testing.T) {
+	const sent = `{"event":"intercept_http","request_id":"r","upstream_ms":0,"status_code":429}`
+	const denied = `{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable"}`
+	const blockedAfterCancellation = "block after cancellation"
+	for _, tc := range []struct {
+		name         string
+		lines        []string
+		want, absent string
+	}{
+		{"sent", []string{sent}, "HTTP 429 (source unknown)", "provider returned"},
+		{"normal", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":200}`}, "no final decision", "HTTP 200"},
+		{"canceled", []string{`{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`}, "HTTP 503 (source unknown), request canceled", "sent upstream"},
+		{"ambiguous", []string{`{"event":"intercept_http","request_id":"r","status_code":403}`}, "HTTP 403", "Pipelock stopped"},
+		{"forward", []string{`{"event":"forward_http","request_id":"r","status_code":502}`}, "HTTP 502", "Pipelock stopped"},
+		{"approval", []string{sent, denied}, "outside the granted task", "HTTP 429"},
+		{"later send", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`, sent}, "HTTP 429", "request canceled"},
+		{"tunnel opener", []string{`{"event":"tunnel_open","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "First request inside the connection: HTTP 502 (source unknown)", "sent upstream"},
+		{"first request succeeded", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":200}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "", "HTTP 502"},
+		{"approval with remedy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired; additional detail)"}`}, "outside the granted task", "additional detail"},
+		{"different policy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`}, "other policy", "granted task"},
+		{blockedAfterCancellation, []string{
+			`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`,
+			`{"event":"request_canceled","request_id":"r","reason":"context canceled"}`,
+			`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`,
+		}, "other policy", "request canceled"},
+		{"malformed", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":"429","request_canceled":"true"}`}, "no final decision", "HTTP 429"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeAuditLines(t, tc.lines...)
+			list := recentJSON(t, "--log", path)
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []string{list.Events[0].Summary, report.Summary} {
+				if !strings.Contains(summary, tc.want) || strings.Contains(summary, tc.absent) {
+					t.Errorf("summary = %q, want %q without %q", summary, tc.want, tc.absent)
+				}
+			}
+			if tc.name == blockedAfterCancellation {
+				if recent := list.Events[0]; recent.Outcome != explainEventOutcomeBlocked || report.Outcome != explainEventOutcomeBlocked {
+					t.Errorf("outcomes = %q and %q, want blocked in both reports", recent.Outcome, report.Outcome)
+				}
+			}
+		})
+	}
+}
+
+func TestExplainEventInterceptedRefusalAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		denied     bool
+	}{
+		{"canceled", "First request inside the connection: HTTP 503 (source unknown), request canceled", false},
+		{"task refusal", "outside the granted task", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			connect, err := audit.NewConnectLogContext("api.vendor.example:443", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := audit.NewHTTPLogContext(http.MethodPost, "https://api.vendor.example", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger.LogAnomaly(connect, "tls_intercept", "TLS MITM interception active", 0)
+			if tc.denied {
+				logger.LogTaintDecision(request, audit.TaintDecision{Decision: "ask", Reason: "task_permission_required"})
+				logger.LogBlocked(request, scanner.AuditTaintPolicy, "task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired)")
+				logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusForbidden})
+			} else {
+				logger.LogRequestCanceled(request, "context canceled")
+				logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusServiceUnavailable, RequestCanceled: true})
+			}
+			path := writeAuditLines(t, buf.String())
+			recent := recentJSON(t, "--log", path).Events[0]
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []string{recent.Summary, report.Summary} {
+				if !strings.Contains(summary, tc.want) || strings.Contains(summary, "retired") || strings.Contains(summary, "HTTP 403") {
+					t.Errorf("unexpected summary %q", summary)
+				}
+			}
+			if recent.Sent || report.NotSent || (tc.denied && report.Event != "blocked") || (!tc.denied && (report.Event != "anomaly" || recent.Outcome != explainEventOutcomeUnknown)) {
+				t.Errorf("unexpected primary event %s or outcome %s", report.Event, recent.Outcome)
+			}
+		})
+	}
+}
+
+func TestExplainEventFetchStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		note   string
+	}{
+		{http.StatusOK, ""},
+		{http.StatusTooManyRequests, "HTTP 429"},
+		{http.StatusInternalServerError, "HTTP 500"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			var buf bytes.Buffer
+			logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "r", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger.LogAllowed(request, tc.status, 0, 0)
+			path := writeAuditLines(t, buf.String())
+			recent := recentJSON(t, "--log", path).Events[0]
+			out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			if recent.Outcome != explainEventOutcomeAllowed || report.Outcome != explainEventOutcomeAllowed {
+				t.Errorf("outcomes = %q and %q, want allowed", recent.Outcome, report.Outcome)
+			}
+			for _, summary := range []string{recent.Summary, report.Summary} {
+				if strings.Contains(summary, "source unknown") || strings.Contains(summary, "HTTP ") != (tc.note != "") || !strings.HasPrefix(summary, tc.note) {
+					t.Errorf("summary = %q, want note %q", summary, tc.note)
+				}
+			}
+		})
+	}
+}
+
+func TestExplainEventStandaloneCancellation(t *testing.T) {
+	var buf bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "r", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogRequestCanceled(request, "context canceled")
+	path := writeAuditLines(t, buf.String())
+	recent := recentJSON(t, "--log", path).Events[0]
+	out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report explainEventReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range []string{recent.Summary, report.Summary} {
+		if !strings.HasPrefix(summary, "request canceled") {
+			t.Errorf("summary = %q, want the cancellation", summary)
+		}
+	}
+	if recent.Outcome != explainEventOutcomeUnknown || recent.Sent || report.Outcome != "" || report.NotSent {
+		t.Errorf("cancellation changed the verdict: %+v, outcome %q, not sent %t", recent, report.Outcome, report.NotSent)
+	}
+}
+
+func TestExplainEventInterceptedCancellationWithoutTiming(t *testing.T) {
+	var buf bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", false, true, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect, err := audit.NewConnectLogContext("api.vendor.example:443", "192.0.2.1", "r", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "r", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogAnomaly(connect, "tls_intercept", "TLS MITM interception active", 0)
+	logger.LogRequestCanceled(request, "context canceled")
+	logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusServiceUnavailable, RequestCanceled: true})
+	path := writeAuditLines(t, buf.String())
+	recent := recentJSON(t, "--log", path).Events[0]
+	out, err := runExplainCmd(t, "event", "r", "--log", path, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report explainEventReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range []string{recent.Summary, report.Summary} {
+		if summary != "request canceled" && summary != "request canceled — no final decision recorded" {
+			t.Errorf("summary = %q, want cancellation without a claim about which phase canceled", summary)
+		}
+	}
+	if recent.Outcome != explainEventOutcomeUnknown || recent.Sent || report.Event != "anomaly" || report.Outcome != "" || report.NotSent {
+		t.Errorf("unexpected recent event %+v or detailed report %+v", recent, report)
 	}
 }
