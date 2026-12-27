@@ -72,6 +72,8 @@ type initDiscoverResult struct {
 	Unprotected  int `json:"unprotected"`
 	Unconfirmed  int `json:"unconfirmed"`
 	Unknown      int `json:"unknown"`
+
+	scanHome string // Explicit --scan-home for the follow-up command only.
 }
 
 type initSetupResult struct {
@@ -236,6 +238,12 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		}
 		home = h
 		discoverOpts = discover.AmbientOptions(os.Getenv)
+	} else {
+		abs, err := filepath.Abs(home)
+		if err != nil {
+			return cliutil.ExitCodeError(initExitError, fmt.Errorf("resolving scan home: %w", err))
+		}
+		home = abs
 	}
 
 	presetCfg, err := presets.Config(opts.preset)
@@ -269,6 +277,9 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		Unknown:      report.Summary.Unknown,
 	}
 
+	if opts.scanHome != "" {
+		result.Discover.scanHome = home
+	}
 	if !opts.jsonOutput {
 		printDiscoverPhase(w, report)
 	}
@@ -645,7 +656,6 @@ func printDiscoverPhase(w io.Writer, report *discover.Report) {
 
 	if report.Summary.Unprotected > 0 {
 		_, _ = fmt.Fprintf(w, "  %d server(s) are not wrapped through pipelock.\n", report.Summary.Unprotected)
-		_, _ = fmt.Fprintln(w, "  Run 'pipelock discover --generate' for wrapper suggestions.")
 	}
 	if report.Summary.Unconfirmed > 0 {
 		_, _ = fmt.Fprintf(w, "  %d server(s) have wrappers in checked files; actual client launches are unconfirmed.\n", report.Summary.Unconfirmed)

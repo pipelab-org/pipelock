@@ -99,7 +99,7 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	p("What is not protected:")
 	p("  Traffic that goes around this proxy, including from programs that ignore proxy settings.")
 	if result.Discover != nil && result.Discover.Unprotected > 0 {
-		p("  %d MCP tool server(s) found on this computer. To see how to wrap them: pipelock discover --generate", result.Discover.Unprotected)
+		p("  %d MCP tool server(s) need a Pipelock wrapper or a change to the existing one.", result.Discover.Unprotected)
 	}
 	p("")
 }
@@ -172,6 +172,15 @@ func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {
 	}
 	if runtime.GOOS == "windows" {
 		p("  Commands below use PowerShell quoting.")
+	}
+	if result.Discover != nil && result.Discover.Unprotected > 0 && (result.Setup.Written || result.Setup.SkippedExsting) {
+		p("  To route MCP tool calls through Pipelock, preview the changes for your client:")
+		command := "pipelock discover --generate --config " + pathArg
+		if result.Discover.scanHome != "" {
+			command += " --home " + initCommandQuote(result.Discover.scanHome, runtime.GOOS)
+		}
+		p("       %s", command)
+		p("  The following steps cover web requests:")
 	}
 	p("  1. Start Pipelock and leave it running (Ctrl+C stops it):")
 	p("       pipelock run --config %s", pathArg)

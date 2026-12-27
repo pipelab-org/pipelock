@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cli/setup"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 )
@@ -297,7 +299,7 @@ func TestDiscoverCmd_HumanAndGenerateRedactSensitiveValues(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SilenceUsage = true
 	cmd.SilenceErrors = true
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 
 	err := cmd.Execute()
 	var exitErr *cliutil.ExitError
@@ -362,6 +364,16 @@ func TestDiscoverCmd_ExitCodeOneUnconfirmed(t *testing.T) {
 	if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 		t.Fatalf("expected exit 1, got %v", err)
 	}
+
+	// A server with an existing wrapper needs no policy selection.
+	buf.Reset()
+	cmd = DiscoverCmd()
+	cmd.SetOut(&buf)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--home", home, "--generate"})
+	if err := cmd.Execute(); !errors.As(err, &exitErr) || exitErr.Code != 1 || !strings.Contains(buf.String(), "already contain a wrapper") || strings.Contains(buf.String(), "After:") {
+		t.Fatalf("expected unconfirmed wrapper guidance, got %v\n%s", err, &buf)
+	}
 }
 
 func protectedDiscoveryConfig(t *testing.T) string {
@@ -407,7 +419,7 @@ func TestDiscoverCmd_GenerateFlag(t *testing.T) {
 	cmd := DiscoverCmd()
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 	_ = cmd.Execute() // exit 1 expected
 
 	output := buf.String()
@@ -507,7 +519,7 @@ func TestDiscoverCmd_ProjectPathInGenerate(t *testing.T) {
 	cmd := DiscoverCmd()
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--generate", "--home", home})
+	cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home})
 	_ = cmd.Execute() // exit 1 expected
 
 	output := buf.String()
@@ -552,7 +564,7 @@ func TestDiscoverCmd_GenerateNamesCommandConfig(t *testing.T) {
 			cmd := DiscoverCmd()
 			cmd.SetOut(&output)
 			cmd.SetErr(&errOutput)
-			cmd.SetArgs([]string{"--generate", "--home", home, "--project", nested})
+			cmd.SetArgs([]string{"--generate", "--config", writeWrapperPolicy(t), "--home", home, "--project", nested})
 			var exitErr *cliutil.ExitError
 			if err := cmd.Execute(); !errors.As(err, &exitErr) || exitErr.Code != 1 {
 				t.Fatalf("discover error = %v, want exit 1", err)
@@ -786,5 +798,133 @@ func TestDiscoverCmd_CodexHomeSource(t *testing.T) {
 	}
 	if got := run("--home", t.TempDir()); got.Summary.TotalServers != 0 {
 		t.Fatalf("--home inspected the ambient CODEX_HOME: %+v", got.Summary)
+	}
+}
+
+func writeWrapperPolicy(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "my policy.yaml")
+	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDiscoverGenerateAfterInit(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Fresh home")
+	if err := os.Mkdir(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE"} {
+		t.Setenv(key, home)
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "AppData", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+	t.Setenv("PIPELOCK_CONFIG", "")
+	client := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(client, []byte(`{"mcpServers":{"demo":{"command":"demo","args":["two words"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(configDir, "pipelock", "pipelock.yaml")
+	var buf bytes.Buffer
+	initCmd := setup.InitCmd()
+	initCmd.SetOut(&buf)
+	initCmd.SetErr(&buf)
+	initCmd.SetArgs([]string{"--no-auditor"})
+	if err := initCmd.Execute(); err != nil {
+		t.Fatalf("init: %v\n%s", err, &buf)
+	}
+	if got := buf.String(); strings.Count(got, "pipelock discover --generate") != 1 || !strings.Contains(got, "pipelock discover --generate --config ") {
+		t.Errorf("expected one follow-up naming the saved file:\n%s", got)
+	}
+	buf.Reset()
+	cmd := DiscoverCmd()
+	cmd.SetOut(&buf)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"--generate"})
+	if err := cmd.Execute(); err == nil || cliutil.ExitCodeOf(err) != 1 {
+		t.Fatalf("discover: %v\n%s", err, &buf)
+	}
+	_, after, ok := strings.Cut(buf.String(), "  After:\n")
+	if !ok {
+		t.Fatalf("missing suggestion:\n%s", &buf)
+	}
+	var entry struct{ Args []string }
+	if err := json.Unmarshal([]byte("{"+after+"}"), &entry); err != nil {
+		t.Fatalf("decode generated entry: %v\n%s", err, after)
+	}
+	if want := []string{"mcp", "proxy", "--config", path, "--", "demo", "two words"}; !slices.Equal(entry.Args, want) {
+		t.Errorf("args = %q, want %q", entry.Args, want)
+	}
+}
+
+func TestDiscoverGenerateConfigChoice(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	if err := os.WriteFile(".claude.json", []byte(`{"mcpServers":{"demo":{"url":"https://api.vendor.example/mcp"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeWrapperPolicy(t)
+	// A missing override must not silently select this valid fallback.
+	if err := os.Mkdir("pipelock", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("pipelock", "pipelock.yaml"), []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("chosen policy.yaml", []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("invalid.yaml", []byte("mode: do-not-print-this\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, env           string
+		args                []string
+		wantPath, wantError string
+	}{
+		{name: "environment", env: policy, wantPath: policy},
+		{name: "relative overrides environment", env: "missing", args: []string{"--config", "chosen policy.yaml"}, wantPath: filepath.Join(home, "chosen policy.yaml")},
+		{name: "missing override", env: "missing", wantError: "missing"},
+		{name: "alternate home", env: policy, args: []string{"--home", home}, wantError: "--config"},
+		{name: "missing explicit", env: policy, args: []string{"--config", "missing"}, wantError: "missing"},
+		{name: "empty explicit", env: policy, args: []string{"--config="}, wantError: "--config"},
+		{name: "directory", env: policy, args: []string{"--config", home}, wantError: "permissions"},
+		{name: "invalid", env: policy, args: []string{"--config", "invalid.yaml"}, wantError: "invalid.yaml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIPELOCK_CONFIG", tc.env)
+			var out bytes.Buffer
+			cmd := DiscoverCmd()
+			cmd.SetOut(&out)
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs(append([]string{"--generate"}, tc.args...))
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("expected nonzero exit for unprotected server")
+			}
+			if tc.wantError != "" {
+				if cliutil.ExitCodeOf(err) != 2 || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(out.String(), "After:") || strings.Contains(out.String()+err.Error(), "do-not-print-this") {
+					t.Fatalf("unexpected generation error: %v\n%s", err, &out)
+				}
+				return
+			}
+			_, after, ok := strings.Cut(out.String(), "  After:\n")
+			var entry struct{ Args []string }
+			if cliutil.ExitCodeOf(err) != 1 || !ok || json.Unmarshal([]byte("{"+after+"}"), &entry) != nil || !slices.Equal(entry.Args, []string{"mcp", "proxy", "--config", tc.wantPath, "--upstream", "https://api.vendor.example/mcp"}) {
+				t.Fatalf("unexpected HTTP wrapper: %v\n%s", err, &out)
+			}
+		})
 	}
 }

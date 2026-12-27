@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -19,6 +21,7 @@ import (
 func DiscoverCmd() *cobra.Command {
 	var jsonOutput bool
 	var generate bool
+	var configPath string
 	var homeDir string
 	var claudeConfigDirs []string
 	var projectDirs []string
@@ -41,6 +44,9 @@ working directory; without --home, the current directory is included too.
 Wrapper detection is a file observation: unchecked client launch settings
 leave wrapped entries unconfirmed. See docs/cli/discover.md for coverage.
 
+--generate previews changes without editing client files. New wrappers use
+your saved Pipelock config. With --home, also pass --config to choose it.
+
 Exit codes:
   0  No servers found, or every server has confirmed protection evidence
   1  Unprotected, unconfirmed, unknown, or unparseable configs found
@@ -50,6 +56,7 @@ Examples:
   pipelock discover
   pipelock discover --json
   pipelock discover --generate
+  pipelock discover --generate --config ./pipelock.yaml
   pipelock discover --home /home/otheruser
   pipelock discover --claude-config-dir /home/me/.claude-work`,
 		Args: cobra.NoArgs,
@@ -73,14 +80,21 @@ Examples:
 				return cliutil.ExitCodeError(2, fmt.Errorf("discovery failed: %w", err))
 			}
 
+			if cmd.Flags().Changed("config") && (!generate || jsonOutput || configPath == "") {
+				return cliutil.ExitCodeError(2, errors.New("use --config PATH with 'pipelock discover --generate' and omit --json"))
+			}
 			if jsonOutput {
 				return printDiscoverJSON(cmd, report)
 			}
 
-			printDiscoverHuman(cmd, report)
+			printDiscoverHuman(cmd, report, generate)
 
 			if generate {
-				printDiscoverGenerate(cmd, report)
+				path, err := wrapperConfigPath(report, configPath, cmd.Flags().Changed("home"))
+				if err != nil {
+					return cliutil.ExitCodeError(2, err)
+				}
+				printDiscoverGenerate(cmd, report, path)
 			}
 
 			if report.Summary.Unprotected > 0 || report.Summary.Unknown > 0 || report.Summary.Unconfirmed > 0 || report.Summary.ParseErrors > 0 {
@@ -97,10 +111,43 @@ Examples:
 	cmd.Flags().StringArrayVar(&projectDirs, "project", nil, "Inspect Codex/Grok project files for this working directory (repeatable; absolute path)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output machine-readable JSON")
 	cmd.Flags().BoolVar(&generate, "generate", false, "Print pipelock wrapper suggestions for unprotected servers")
+	cmd.Flags().StringVarP(&configPath, "config", "c", "", "Pipelock config for new wrappers (with --generate)")
 	cmd.Flags().StringVar(&homeDir, "home", "", "Override home directory (default: $HOME)")
 	cmd.Flags().StringArrayVar(&claudeConfigDirs, "claude-config-dir", nil, "Also inspect <dir>/.claude.json for a Claude Code CLAUDE_CONFIG_DIR (repeatable; absolute path)")
 
 	return cmd
+}
+
+// wrapperConfigPath pins the operator's choice now. A client may later launch
+// from another directory with a different environment.
+func wrapperConfigPath(report *discover.Report, path string, alternateHome bool) (string, error) {
+	if !slices.ContainsFunc(report.Servers, func(s discover.MCPServer) bool {
+		return s.Protection == discover.Unprotected && s.NeedsWrapperConfig()
+	}) {
+		return "", nil
+	}
+	if path == "" && alternateHome {
+		return "", errors.New("with --home, add --config PATH to choose the Pipelock config for that client")
+	}
+	if path == "" {
+		// An override is a choice, even when that file has disappeared.
+		path = os.Getenv("PIPELOCK_CONFIG")
+	}
+	resolved, err := cliutil.ResolveConfigForInstall(path)
+	if err != nil {
+		// Parser errors can quote private values from the config.
+		if path != "" {
+			return "", fmt.Errorf("cannot use Pipelock config %q for new wrappers. Check the file and its permissions or pass --config PATH to choose another", path)
+		}
+		return "", errors.New("cannot use the saved Pipelock config for new wrappers. Check the file and its permissions or pass --config PATH")
+	}
+	if resolved.Path == "" {
+		return "", errors.New("no Pipelock config found. Run 'pipelock init' first or use 'pipelock discover --generate --config PATH' with an existing file")
+	}
+	if !utf8.ValidString(resolved.Path) {
+		return "", errors.New("the Pipelock config path cannot be represented in the client settings. Use --config with a UTF-8 path")
+	}
+	return resolved.Path, nil
 }
 
 func printDiscoverJSON(cmd *cobra.Command, report *discover.Report) error {
@@ -132,7 +179,7 @@ func printDiscoverJSON(cmd *cobra.Command, report *discover.Report) error {
 	return nil
 }
 
-func printDiscoverHuman(cmd *cobra.Command, report *discover.Report) {
+func printDiscoverHuman(cmd *cobra.Command, report *discover.Report, generate bool) {
 	w := cmd.OutOrStdout()
 	safeReport := discover.RedactReportForOutput(report)
 
@@ -198,16 +245,16 @@ func printDiscoverHuman(cmd *cobra.Command, report *discover.Report) {
 		}
 	}
 
-	if unprotected {
+	if !generate && safeReport.Summary.Unprotected > 0 {
 		_, _ = fmt.Fprintln(w)
 		_, _ = fmt.Fprintln(w, "Use --generate to print pipelock wrapper suggestions.")
-	} else if safeReport.Summary.TotalServers > 0 {
+	} else if !unprotected && safeReport.Summary.TotalServers > 0 {
 		_, _ = fmt.Fprintln(w, "All servers are protected.")
 	}
 	_, _ = fmt.Fprintln(w, "Use --json for machine-readable output.")
 }
 
-func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report) {
+func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report, configPath string) {
 	w := cmd.OutOrStdout()
 	printed := false
 	if report.Summary.Unconfirmed > 0 {
@@ -222,6 +269,7 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report) {
 			_, _ = fmt.Fprintln(w)
 			_, _ = fmt.Fprintln(w, "Wrapper suggestions:")
 			_, _ = fmt.Fprintln(w, "====================")
+			_, _ = fmt.Fprintln(w, "No files changed. Review each change, keep unrelated settings, then restart the client and try a tool.")
 			_, _ = fmt.Fprintln(w, "Sensitive argument and URL values are redacted; copy real values from the local config when applying.")
 			printed = true
 		}
@@ -232,7 +280,7 @@ func printDiscoverGenerate(cmd *cobra.Command, report *discover.Report) {
 		} else {
 			_, _ = fmt.Fprintf(w, "Server: %s (%s)\n", s.ServerName, s.Client)
 		}
-		suggestion := discover.GenerateWrapper(safeServer)
+		suggestion := discover.GenerateWrapper(safeServer, configPath)
 		_, _ = fmt.Fprintf(w, "Config: %s\n", safeServer.ConfigPath)
 		_, _ = fmt.Fprintln(w, suggestion)
 	}

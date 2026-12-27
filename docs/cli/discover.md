@@ -6,6 +6,7 @@
 pipelock discover
 pipelock discover --json
 pipelock discover --generate
+pipelock discover --generate --config "./my settings/pipelock.yaml"
 pipelock discover --home /home/example --project /home/example/project
 ```
 
@@ -57,7 +58,17 @@ Even though the config file wraps `demo` with `/usr/local/bin/pipelock mcp proxy
 
 Some entries previously reported as protected now report **unconfirmed**. This corrects the scope of the evidence: a wrapped home-level definition can differ from the server a client launches. Human output explains the limitation for each wrapped entry. JSON uses `protection_state: "unconfirmed"`, an `evidence` explanation, and the `summary.unconfirmed` count. Unconfirmed entries are excluded from protected counts. Assessment retains the status, gives it the same partial credit as `unknown`, and includes a finding asking for verification of the effective launch settings. Signed posture capsules include these entries in their existing `unknown` count, which reduces discovery cleanliness and fails strict policy.
 
-`--generate` suggests wrappers for unprotected entries. For unconfirmed entries, it explains that adding another wrapper cannot confirm the launch. It does not nest another wrapper around an existing one. Codex entries marked `enabled = false` remain listed and counted because another configuration layer can enable them.
+## Preview a change for one server
+
+After `pipelock init`, run `pipelock discover --generate`. If you chose a custom file with `init --output`, use the command printed by `init` or pass that file with `--config`. A new wrapper uses the absolute path to the config so the client can start it from another directory.
+
+1. Find the server and client file in the output. Compare **Before** and **After**. Discovery leaves your files alone.
+2. Change only that entry. Keep unrelated settings and supply redacted values from your local file. For an HTTP server, the command replaces the URL and HTTP transport settings. If the client manages sign-in or supplies headers, check how the upstream will authenticate before changing it. The suggestion doesn't transfer that authorization.
+3. Restart your client and try a harmless tool. A working tool alone doesn't prove that Pipelock saw the call. With recording enabled, use `pipelock evidence view --receipt-dir DIR --session ID --out report.html` to check the tool decision in the relevant session. The web request list in `pipelock explain event` can be empty after a tool call.
+
+Without `--config`, new wrappers use `PIPELOCK_CONFIG` if set, then the standard user and system config search when it is unset. A missing override stops generation. With `--home`, pass `--config` explicitly so you choose the policy for that client. If there is no saved config, run `pipelock init` first. A file named `local.yaml` or a file in the current project needs an explicit path.
+
+For unconfirmed entries, `--generate` explains that adding another wrapper cannot confirm the launch. It does not nest another wrapper around an existing one. A suggestion to correct the executable keeps the existing arguments, including any config path. Codex entries marked `enabled = false` remain listed and counted because another configuration layer can enable them.
 
 `pipelock init` also shows unconfirmed discovery counts in its human and JSON summaries. Its exit status still describes the local setup checks; it does not verify client routing.
 

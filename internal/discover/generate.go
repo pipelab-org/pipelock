@@ -4,6 +4,7 @@
 package discover
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -13,31 +14,34 @@ import (
 )
 
 // GenerateWrapper returns a human-readable wrapper suggestion for an unprotected server.
-func GenerateWrapper(s MCPServer) string {
+func GenerateWrapper(s MCPServer, configPath string) string {
 	if s.Protection == Unconfirmed {
 		return evidenceLaunchUnconfirmed + " Check project files, profiles, plugins, and launch overrides; another wrapper cannot confirm the launch."
 	}
-	return generateWrapperForCurrent(s, os.Executable)
+	return generateWrapperForCurrent(s, configPath, os.Executable)
 }
 
-func generateWrapperForCurrent(s MCPServer, executable func() (string, error)) string {
+func generateWrapperForCurrent(s MCPServer, configPath string, executable func() (string, error)) string {
 	self, err := executable()
 	if err != nil {
 		self = ""
 	}
-	return generateWrapper(s, self)
+	return generateWrapper(s, self, configPath)
 }
 
-func generateWrapper(s MCPServer, pipelockBin string) string {
+func generateWrapper(s MCPServer, pipelockBin, configPath string) string {
 	var b strings.Builder
 	if pipelockBin == "" {
 		return "  (cannot suggest a verified wrapper because the current pipelock executable path is unavailable)"
 	}
+	if s.NeedsWrapperConfig() && configPath == "" {
+		return "  (choose a config with --config before generating a wrapper)"
+	}
 	if s.Client == clientCodex || s.Client == clientGrok {
-		return generateTOMLWrapper(s, pipelockBin)
+		return generateTOMLWrapper(s, pipelockBin, configPath)
 	}
 
-	if s.Transport == TransportStdio && s.Command != "" && isProxyShaped(s.Args) {
+	if s.repointWrapper() {
 		// Already an mcp proxy wrapper whose executable is not this one
 		// (missing, relative, or a different file). Wrapping it again would
 		// launch the same broken command as the child, so point the command
@@ -45,9 +49,9 @@ func generateWrapper(s MCPServer, pipelockBin string) string {
 		_, _ = fmt.Fprintf(&b, "  This entry already runs mcp proxy, but not through this pipelock executable.\n")
 		_, _ = fmt.Fprintf(&b, "  Point its command at this executable in your %s config:\n\n", s.Client)
 		_, _ = fmt.Fprintf(&b, "  Before:\n")
-		_, _ = fmt.Fprintf(&b, "    \"command\": %q,\n\n", s.Command)
+		_, _ = fmt.Fprintf(&b, "    \"command\": %s,\n\n", jsonString(s.Command))
 		_, _ = fmt.Fprintf(&b, "  After:\n")
-		_, _ = fmt.Fprintf(&b, "    \"command\": %q,\n", pipelockBin)
+		_, _ = fmt.Fprintf(&b, "    \"command\": %s,\n", jsonString(pipelockBin))
 		_, _ = fmt.Fprintf(&b, "    (keep \"args\" unchanged; check that any --config file it names exists)\n")
 		return b.String()
 	}
@@ -57,50 +61,52 @@ func generateWrapper(s MCPServer, pipelockBin string) string {
 
 		// Before
 		_, _ = fmt.Fprintf(&b, "  Before:\n")
-		_, _ = fmt.Fprintf(&b, "    \"command\": %q,\n", s.Command)
+		_, _ = fmt.Fprintf(&b, "    \"command\": %s,\n", jsonString(s.Command))
 		_, _ = fmt.Fprintf(&b, "    \"args\": %s\n\n", formatArgs(s.Args))
-
-		// After: include --env flags for each env var so they are passed through
-		_, _ = fmt.Fprintf(&b, "  After:\n")
-		_, _ = fmt.Fprintf(&b, "    \"command\": %q,\n", pipelockBin)
-
-		afterArgs := []string{wrapperArgMCP, wrapperArgProxy, flagConfig, "~/.config/pipelock/local.yaml"}
-		for _, k := range sortedEnvKeys(s.Env) {
-			afterArgs = append(afterArgs, "--env", k)
-		}
-		afterArgs = append(afterArgs, "--", s.Command)
-		afterArgs = append(afterArgs, s.Args...)
-		_, _ = fmt.Fprintf(&b, "    \"args\": %s\n", formatArgs(afterArgs))
-
-		return b.String()
-	}
-
-	if s.URL != "" {
+	} else if s.URL != "" {
 		_, _ = fmt.Fprintf(&b, "  Replace in your %s config:\n\n", s.Client)
-
 		_, _ = fmt.Fprintf(&b, "  Before:\n")
-		_, _ = fmt.Fprintf(&b, "    \"url\": %q\n\n", s.URL)
-
-		_, _ = fmt.Fprintf(&b, "  After:\n")
-		_, _ = fmt.Fprintf(&b, "    \"command\": %q,\n", pipelockBin)
-		_, _ = fmt.Fprintf(&b, "    \"args\": [\"mcp\", \"proxy\", \"--config\", \"~/.config/pipelock/local.yaml\", \"--upstream\", %q]\n", s.URL)
-
-		return b.String()
+		_, _ = fmt.Fprintf(&b, "    \"url\": %s\n\n", jsonString(s.URL))
+	} else {
+		return "  (no suggestion available for this transport type)"
 	}
 
-	return "  (no suggestion available for this transport type)"
+	_, _ = fmt.Fprintf(&b, "  After:\n")
+	_, _ = fmt.Fprintf(&b, "    \"command\": %s,\n", jsonString(pipelockBin))
+	_, _ = fmt.Fprintf(&b, "    \"args\": %s\n", formatArgs(s.wrapperArgs(configPath)))
+	return b.String()
+}
+
+// NeedsWrapperConfig distinguishes a new proxy from a command-only repair.
+func (s MCPServer) NeedsWrapperConfig() bool {
+	return !s.repointWrapper() && ((s.Transport == TransportStdio && s.Command != "") || s.URL != "")
+}
+
+func (s MCPServer) repointWrapper() bool {
+	return s.Transport == TransportStdio && s.Command != "" && isProxyShaped(s.Args)
+}
+
+func (s MCPServer) wrapperArgs(configPath string) []string {
+	args := []string{wrapperArgMCP, wrapperArgProxy, flagConfig, configPath}
+	if s.Transport != TransportStdio || s.Command == "" {
+		return append(args, "--upstream", s.URL)
+	}
+	for _, key := range sortedEnvKeys(s.Env) {
+		args = append(args, "--env", key)
+	}
+	return append(append(args, "--", s.Command), s.Args...)
 }
 
 // Codex and Grok publish [mcp_servers.<name>] tables in config.toml:
 // https://developers.openai.com/codex/config-reference
 // https://docs.x.ai/build/features/mcp-servers
 // Marshal the whole table so quoted names, arguments, and URLs remain TOML.
-func generateTOMLWrapper(s MCPServer, pipelockBin string) string {
+func generateTOMLWrapper(s MCPServer, pipelockBin, configPath string) string {
 	before := map[string]any{}
 	after := map[string]any{"command": pipelockBin}
 	var lead string
 	switch {
-	case s.Transport == TransportStdio && s.Command != "" && isProxyShaped(s.Args):
+	case s.repointWrapper():
 		lead = "  Point the existing mcp proxy command at this executable; keep args unchanged."
 		before["command"] = s.Command
 		before["args"] = s.Args
@@ -109,15 +115,11 @@ func generateTOMLWrapper(s MCPServer, pipelockBin string) string {
 		lead = "  Replace this stdio entry:"
 		before["command"] = s.Command
 		before["args"] = s.Args
-		args := []string{wrapperArgMCP, wrapperArgProxy, flagConfig, "~/.config/pipelock/local.yaml"}
-		for _, key := range sortedEnvKeys(s.Env) {
-			args = append(args, "--env", key)
-		}
-		after["args"] = append(append(args, "--", s.Command), s.Args...)
+		after["args"] = s.wrapperArgs(configPath)
 	case s.URL != "":
 		lead = "  Replace this HTTP entry:"
 		before["url"] = s.URL
-		after["args"] = []string{wrapperArgMCP, wrapperArgProxy, flagConfig, "~/.config/pipelock/local.yaml", "--upstream", s.URL}
+		after["args"] = s.wrapperArgs(configPath)
 	default:
 		return "  (no suggestion available for this transport type)"
 	}
@@ -178,13 +180,19 @@ func sortedEnvKeys(env map[string]string) []string {
 	return keys
 }
 
+// Go's %q can emit escapes such as \x1f that JSON clients cannot parse.
+func jsonString(value string) string {
+	data, _ := json.Marshal(value) // A string always marshals.
+	return string(data)
+}
+
 func formatArgs(args []string) string {
 	if len(args) == 0 {
 		return "[]"
 	}
 	quoted := make([]string, len(args))
 	for i, a := range args {
-		quoted[i] = fmt.Sprintf("%q", a)
+		quoted[i] = jsonString(a)
 	}
 	return "[" + strings.Join(quoted, ", ") + "]"
 }

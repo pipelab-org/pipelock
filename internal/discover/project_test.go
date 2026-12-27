@@ -225,7 +225,7 @@ func TestDiscoverEveryClientWrapperUnconfirmed(t *testing.T) {
 			if server.Protection != Unconfirmed || !strings.Contains(server.Evidence, "whether the client actually launches it is unconfirmed") || len(server.ParseWarnings) == 0 {
 				t.Fatalf("server=%+v", server)
 			}
-			if got := GenerateWrapper(server); !strings.Contains(got, "another wrapper cannot confirm") {
+			if got := GenerateWrapper(server, ""); !strings.Contains(got, "another wrapper cannot confirm") {
 				t.Errorf("suggestion=%s", got)
 			}
 			data, err := json.Marshal(report)
