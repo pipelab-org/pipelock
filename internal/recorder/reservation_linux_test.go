@@ -211,3 +211,54 @@ func TestReservationAccountsForCheckpointSize(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Count rotation waits for pending syncs without holding back other
+// writers, so settled outcomes can land past the entry limit first.
+func TestReservationCoversOutcomesBeforeCountRotation(t *testing.T) {
+	for _, limit := range []int{4, 9} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			r := newDurableTestRecorder(t, Config{MaxEntriesPerFile: limit})
+			t.Cleanup(func() { _ = r.Close() })
+			owner := heldOwner()
+			defer owner.Release()
+			var tickets []*DurableTicket
+			// Close waits for every issued ticket.
+			defer func() {
+				for _, ticket := range tickets {
+					_ = ticket.Wait()
+				}
+			}()
+			add := func(action string, outcome bool, size int) {
+				t.Helper()
+				var scan ReceiptScan
+				if outcome {
+					scan.Storage.SettleStorage(owner, action)
+				} else {
+					scan.Storage.RequireStorage(owner, action, true)
+				}
+				ticket, err := r.appendDurableLegacy(Entry{
+					SessionID: durableTestSession, Type: "test", Detail: strings.Repeat("x", size),
+				}, &scan, nil)
+				if err != nil {
+					t.Fatalf("action %s outcome=%t entries=%d: %v", action, outcome, r.fileEntryCount, err)
+				}
+				tickets = append(tickets, ticket)
+			}
+			for i := range limit {
+				add(fmt.Sprint(i), false, 1)
+			}
+			r.SetReserveForTest(func(*os.File, int64, int64) error { return syscall.ENOSPC })
+			for i := range limit {
+				add(fmt.Sprint(i), true, MaxEntryLineBytes-1024)
+			}
+			for _, ticket := range tickets {
+				if err := ticket.Wait(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

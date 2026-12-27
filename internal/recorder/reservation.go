@@ -144,21 +144,16 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 		// Charge actual checkpoint bounds instead of full outcome lines.
 		const usable = MaxEvidenceReadFileBytes - maxLine + 1
 		spares = int((end - MaxEvidenceReadFileBytes + usable - 1) / usable)
-		end = MaxEvidenceReadFileBytes
 	} else if records > remaining {
 		// At rollover the order and exact sizes are unknown. Count only
 		// whole worst-case lines guaranteed to fit on this and future shards.
 		slots := min(remaining, int((MaxEvidenceReadFileBytes-after)/maxLine))
 		perFile := min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine))
 		spares = (records - slots + perFile - 1) / perFile
-		// A checkpoint due with the last counted entry goes into this file
-		// before the count rotates it, so it needs room beyond the entries.
-		here := int64(remaining)*maxLine + cp
-		if checkpoint && remaining == 0 {
-			here = 0
-		}
-		end = min(MaxEvidenceReadFileBytes, after+min(future, here))
 	}
+	// Count rotation follows a due checkpoint and waits for pending syncs.
+	// Outcomes can land in this file past its entry limit in the meantime.
+	end = min(end, MaxEvidenceReadFileBytes)
 	if end > w.end {
 		if err := r.reserveSpace(r.file, max(start, w.end), end-max(start, w.end)); err != nil {
 			return err
@@ -173,8 +168,7 @@ func (r *Recorder) reserveAppendLocked(req StorageRequest, checkpoint bool, line
 			return fmt.Errorf("reserve rotation: %w", err)
 		}
 		w.spares = append(w.spares, f)
-		size := r.spareBytes()
-		if err := r.reserveSpace(f, 0, size); err != nil {
+		if err := r.reserveSpace(f, 0, MaxEvidenceReadFileBytes); err != nil {
 			w.trim(previous)
 			return err
 		}
@@ -232,14 +226,8 @@ func (r *Recorder) openSegment(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, errors.Join(errors.New("reserved evidence file changed"), err)
 	}
-	w.end = r.spareBytes()
+	w.end = MaxEvidenceReadFileBytes
 	return f, nil
-}
-
-func (r *Recorder) spareBytes() int64 {
-	const maxLine = int64(MaxEntryLineBytes + 1)
-	entries := int64(min(r.cfg.MaxEntriesPerFile, int(MaxEvidenceReadFileBytes/maxLine)+1))
-	return min(MaxEvidenceReadFileBytes, entries*maxLine+int64(r.span.maxCheckpointBytes))
 }
 
 // releaseUnusedLocked returns blocks a closing segment never used. Another
