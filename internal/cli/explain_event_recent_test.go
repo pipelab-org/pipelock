@@ -1261,6 +1261,8 @@ func TestExplainEventHTTPAttribution(t *testing.T) {
 		{"forward", []string{`{"event":"forward_http","request_id":"r","status_code":502}`}, "HTTP 502", "Pipelock stopped"},
 		{"approval", []string{sent, denied}, "outside the granted task", "HTTP 429"},
 		{"later send", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`, sent}, "HTTP 429", "request canceled"},
+		{"tunnel opener", []string{`{"event":"tunnel_open","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "First request inside the connection: HTTP 502 (source unknown)", "sent upstream"},
+		{"first request succeeded", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":200}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "", "HTTP 502"},
 		{"approval with remedy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired; additional detail)"}`}, "outside the granted task", "additional detail"},
 		{"different policy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`}, "other policy", "granted task"},
 		{"malformed", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":1,"status_code":"429","request_canceled":"true"}`}, "no final decision", "HTTP 429"},
