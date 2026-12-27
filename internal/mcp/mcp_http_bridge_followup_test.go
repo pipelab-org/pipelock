@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -595,6 +597,73 @@ func TestHTTPBridgeFailedCallRepliesWhileGuidanceStalled(t *testing.T) {
 			}
 			assertBridgeIntentsPaired(t, h.dir)
 		})
+	}
+}
+
+// A failed call owns its ID until the client has the error. An approved held
+// call with the same ID must not go upstream before then.
+func TestHTTPBridgeFailedCallKeepsIDUntilReply(t *testing.T) {
+	opts, manager := bridgeFollowupDeferOpts(t)
+	h := openReceiptHarness(t, &opts, true)
+	var heldPosts atomic.Int32
+	up := bridgeHeaderUpstream(t, nil, func(w http.ResponseWriter, _ *http.Request, f MCPFrame) {
+		if f.ToolCallName == "echo" {
+			heldPosts.Add(1)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	call := func(tool string) string {
+		return makeRequest(2, methodToolsCall, map[string]any{"name": tool, "arguments": map[string]any{}})
+	}
+	resolved := make(chan struct{})
+	in := &bridgeStepReader{lines: []string{call("echo"), call("other"), ""}, beforeLast: func() { <-resolved }}
+	client := newBlockingWriter()
+	var logs syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- RunHTTPProxy(t.Context(), in, client, &logs, up.URL, nil, opts) }()
+	select {
+	case <-client.entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("no client error for the failed call")
+	}
+	go func() {
+		defer close(resolved)
+		held := manager.Snapshot()
+		if len(held) != 1 {
+			t.Errorf("held calls = %d, want 1", len(held))
+			return
+		}
+		if err := manager.Resolve(held[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+			t.Error(err)
+		}
+	}()
+	// The refusal is recorded before its reply waits for the client.
+	testwait.For(t, 5*time.Second, func() bool {
+		if heldPosts.Load() != 0 {
+			return true
+		}
+		files, err := filepath.Glob(filepath.Join(h.dir, "*"))
+		if err != nil {
+			t.Error(err)
+			return true
+		}
+		for _, file := range files {
+			data, readErr := os.ReadFile(filepath.Clean(file))
+			if readErr == nil && bytes.Contains(data, []byte("request_tracking_failed")) {
+				return true
+			}
+		}
+		return false
+	}, "decision on the approved call")
+	client.unblock()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if got := heldPosts.Load(); got != 0 {
+		t.Errorf("held call sent %d times before the first error was written", got)
+	}
+	if got := strings.Count(logs.String(), "Check the destination"); got != 1 {
+		t.Errorf("want one warning for the failed call, got %d", got)
 	}
 }
 

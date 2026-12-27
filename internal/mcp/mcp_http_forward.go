@@ -1134,10 +1134,6 @@ func RunHTTPProxy(
 				}
 				continue
 			}
-			outcome := decision.Outcome
-			if pending, tracked := tracker.takeOwnedOutcome(frame.ID, registration); tracked {
-				outcome = pending
-			}
 			// A failed POST can have reached the service even when this
 			// request reused a pending ID and has no registration of its own.
 			waitForWarning := func() {}
@@ -1158,6 +1154,12 @@ func RunHTTPProxy(
 				}
 			} else {
 				writeErr = wireClientOut.WriteMessage(errResp)
+			}
+			// Keep the ID owned until its error is written, so an approved
+			// held call can't reuse it first.
+			outcome := decision.Outcome
+			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
+				outcome = pending
 			}
 			waitForWarning()
 			if writeErr != nil {
