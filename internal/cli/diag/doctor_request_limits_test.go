@@ -44,6 +44,21 @@ func TestDoctorRequestLimits(t *testing.T) {
 			absent: []string{`agent "c"`},
 		},
 		{
+			name: "inherited limit with observing profile",
+			mutate: func(c *config.Config) {
+				c.Agents = map[string]config.AgentProfile{"a": {Enforce: &off}}
+			},
+			want: []string{`agent "a": 60 requests a minute per site (this profile sets enforce=false)`},
+		},
+		{
+			name: "inherited limit with enforcing profile",
+			mutate: func(c *config.Config) {
+				c.Enforce = &off
+				c.Agents = map[string]config.AgentProfile{"a": {Enforce: &on}}
+			},
+			want: []string{`agent "a": 60 requests a minute per site (this profile sets enforce=true)`},
+		},
+		{
 			name: "profile enforces over an observing default",
 			mutate: func(c *config.Config) {
 				c.Enforce = &off
