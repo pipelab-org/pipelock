@@ -50,7 +50,7 @@ func emitRequestScopedTimeout(
 			// carry the first request's method in the tracker.
 			waitForWarning := func() {}
 			if request.Method == methodToolsCall && !opts.auditsReplyFailure() {
-				waitForWarning = startLogWrite(logW, missingToolReplyWarning)
+				waitForWarning = startToolWarning(logW)
 			}
 			emitMCPTimeoutReply(writer, logW, id, outcome, opts)
 			waitForWarning()
@@ -185,7 +185,7 @@ func RunHTTPProxy(
 	// syscall race; that needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	wireClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics, bridgeWarning: &atomic.Bool{}}
 	defer safeLogW.flushReceiptFailures()
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
@@ -1183,7 +1183,11 @@ func RunHTTPProxy(
 			fwdOpts.WarnContext = ctx
 		}
 		fwdOpts = fwdOpts.withV3POST(effect, registration)
-		foundInjection, scanErr := ForwardScanned(fwdOpts.withResponseTimeout(respReader), wireClientOut, safeLogW, tracker, fwdOpts)
+		scanOpts := fwdOpts
+		if awaitReply && registration == nil {
+			scanOpts.untrackedPOST = &MCPFrame{ID: frame.ID, Method: frame.Method}
+		}
+		foundInjection, scanErr := ForwardScanned(fwdOpts.withResponseTimeout(respReader), wireClientOut, safeLogW, tracker, scanOpts)
 		if awaitReply && !acknowledged {
 			fwdOpts.finishV3Send(ctx, safeLogW, effect, true)
 		}

@@ -367,20 +367,20 @@ const logFlushGrace = time.Second
 // always lands for a working writer, and a wedged writer delays teardown by at
 // most logFlushGrace instead of forever.
 func logAsync(logW io.Writer, format string, args ...any) {
-	wait := startLogWrite(logW, format, args...)
+	if logW == nil {
+		return
+	}
+	wait := startLogWrite(func() { _, _ = fmt.Fprintf(logW, format, args...) })
 	wait()
 }
 
 // startLogWrite lets a caller do time-sensitive work before waiting for the
 // diagnostic. The flush budget starts now, not when the caller waits.
-func startLogWrite(logW io.Writer, format string, args ...any) func() {
-	if logW == nil {
-		return func() {}
-	}
+func startLogWrite(write func()) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = fmt.Fprintf(logW, format, args...)
+		write()
 	}()
 	deadline := time.After(logFlushGrace)
 	return func() {

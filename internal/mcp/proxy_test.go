@@ -4725,6 +4725,28 @@ func TestPendingToolReplyGuidance_StalledClient(t *testing.T) {
 	}, "warning while the client reply is stalled")
 }
 
+func TestToolWarningReleasesLogAfterStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newGatedLogWriter()
+		defer sink.Release()
+		logs := &syncWriter{w: sink, bridgeWarning: &atomic.Bool{}}
+		logMissingToolReply(logs)
+		synctest.Wait()
+		if _, err := logs.Write([]byte("busy")); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write behind stalled warning: %v", err)
+		}
+		logMissingToolReply(logs)
+		sink.Release()
+		synctest.Wait()
+		if _, err := logs.Write([]byte("resumed")); err != nil {
+			t.Fatal(err)
+		}
+		if got := sink.String(); got != missingToolReplyWarning+"resumed" {
+			t.Fatalf("unexpected queued or missing diagnostics: %q", got)
+		}
+	})
+}
+
 func TestEmitRequestScopedTimeout_StalledLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := json.RawMessage("7")

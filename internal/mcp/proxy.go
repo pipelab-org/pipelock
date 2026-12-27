@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
@@ -67,6 +68,9 @@ type syncWriter struct {
 	w                  io.Writer
 	requireFullMessage bool
 	retired            bool
+	// Only the HTTP bridge diagnostic sink can have a tool warning still
+	// writing after the flush budget. Client and subprocess writers stay synchronous.
+	bridgeWarning *atomic.Bool
 	// beforeWriteLockForTest, when set, runs after a write passes the first
 	// retirement check and before it waits for mu. Production leaves it nil.
 	beforeWriteLockForTest func()
@@ -119,6 +123,9 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 		return 0, errMCPWriterRetired
 	}
 	defer sw.mu.Unlock()
+	if sw.bridgeWarning != nil && sw.bridgeWarning.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	return sw.w.Write(p)
 }
 
@@ -360,7 +367,37 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 const missingToolReplyWarning = "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n"
 
 func logMissingToolReply(logW io.Writer) {
-	logAsync(logW, missingToolReplyWarning)
+	wait := startToolWarning(logW)
+	wait()
+}
+
+func startToolWarning(logW io.Writer) func() {
+	if logW == nil {
+		return func() {}
+	}
+	if sw, ok := logW.(*syncWriter); ok && sw.bridgeWarning != nil {
+		return startLogWrite(sw.writeBridgeWarning)
+	}
+	return startLogWrite(func() { _, _ = logW.Write([]byte(missingToolReplyWarning)) })
+}
+
+// Bound ownership of the log lock as well as the caller's wait. The next
+// request may need that lock to report an error. A stalled Write cannot be
+// cancelled, so don't touch the sink again until that one write completes.
+func (sw *syncWriter) writeBridgeWarning() {
+	if !sw.beginWrite() {
+		return
+	}
+	defer sw.mu.Unlock()
+	if sw.bridgeWarning.Load() {
+		return
+	}
+	sw.bridgeWarning.Store(true)
+	wait := startLogWrite(func() {
+		defer sw.bridgeWarning.Store(false)
+		_, _ = sw.w.Write([]byte(missingToolReplyWarning))
+	})
+	wait()
 }
 
 func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
@@ -374,7 +411,7 @@ func (o TrackedRequestOutcome) startMissingToolReply(logW io.Writer) func() {
 	if o.Method != methodToolsCall {
 		return func() {}
 	}
-	return startLogWrite(logW, missingToolReplyWarning)
+	return startToolWarning(logW)
 }
 
 // warnMissingToolReply uses the method just sent. A reused ID can still carry
@@ -393,7 +430,7 @@ func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer,
 	if !opts.auditsReplyFailure() {
 		for _, pending := range requests {
 			if pending.Outcome.Method == methodToolsCall {
-				wait := startLogWrite(logW, missingToolReplyWarning)
+				wait := startToolWarning(logW)
 				defer wait()
 				break
 			}
@@ -545,6 +582,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	var eventAdmission receipt.EmitOpts
 	var trackedOutcome TrackedRequestOutcome
 	responsePending := false
+	var warnIfUndelivered bool
 	var outcomeStatus, outcomeReason string
 	var outcomeSize int64
 	var cardDelivery *mcpV3EffectToken
@@ -569,14 +607,15 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			trackedOutcome.settle(logW, opts, outcomeStatus, outcomeSize, outcomeReason)
 			// The reply consumed the request ID before the client write.
 			// A failed delivery won't appear in the pending-request drain.
-			if scanErr != nil && outcomeStatus == "incomplete" {
-				trackedOutcome.warnMissingToolReply(logW)
+			if scanErr != nil && outcomeStatus == "incomplete" && warnIfUndelivered {
+				logMissingToolReply(logW)
 			}
 		}
 		eventAdmission.ReleaseNativeAdmission()
 		eventAdmission = receipt.EmitOpts{}
 		trackedOutcome = TrackedRequestOutcome{}
 		responsePending = false
+		warnIfUndelivered = false
 		outcomeStatus = ""
 	}
 	defer finishMessage()
@@ -864,6 +903,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					continue
 				}
 				responsePending = !opts.listenerOwnsResponseOutcome
+				// A reused ID can carry an earlier method. Other replies on
+				// this stream still belong to their own tracked requests.
+				warnIfUndelivered = trackedMethod == methodToolsCall
+				if post := opts.untrackedPOST; post != nil && bytes.Equal(post.ID, rpcID) {
+					warnIfUndelivered = post.Method == methodToolsCall
+				}
 			}
 		}
 

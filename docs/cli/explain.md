@@ -120,7 +120,9 @@ If a tool saves a note and Pipelock withholds the reply, the note can still be t
 
 The recent list and the individual report use the direction recorded in the audit log. An older entry may lack that detail. When an old MCP inspection hint recommends an unconditional retry, `explain event` displays current guidance and leaves the log intact.
 
-If the connection closes during a tool call or the reply can't reach the client, there may be no blocked event to look up. With a stdio client, check the proxy's standard error for `MCP tool outcome unknown`. That warning is best effort and doesn't apply to the HTTP listener. If a reply goes missing, check the destination even if you see no warning.
+If the connection closes during a tool call or the reply can't reach the client, there may be no blocked event to look up. With a stdio client, check the proxy's standard error for `MCP tool outcome unknown`. That warning is best effort and doesn't apply to the HTTP listener.
+
+If standard error stalls while the stdio-to-HTTP bridge writes this warning, the bridge can skip later diagnostic messages until the write finishes. Check the destination even if you see no warning.
 
 ### Why the MCP HTTP listener refused a request
 
