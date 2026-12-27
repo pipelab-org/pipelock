@@ -738,19 +738,41 @@ func appendUniqueA2ADLPFindings(existing, incoming []scanner.TextDLPMatch) []sca
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
+	}
+	type ruleKey struct {
+		name    string
+		encoded string
 	}
 
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	result := make([]scanner.TextDLPMatch, 0, len(existing)+len(incoming))
 	for _, match := range append(existing, incoming...) {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}
 		seen[key] = struct{}{}
 		result = append(result, match)
 	}
-	return result
+	// Keep one enforcing result when the same rule also found a public example.
+	// The A2A pass merge spans several scanner calls, so scanner-local
+	// deduplication cannot apply this dominance rule on its own.
+	enforcing := make(map[ruleKey]struct{}, len(result))
+	for _, match := range result {
+		if !match.IsInformational() {
+			enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}] = struct{}{}
+		}
+	}
+	kept := result[:0]
+	for _, match := range result {
+		_, beside := enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}]
+		if beside && match.IsInformational() && match.IsNonSecretEvidence() {
+			continue
+		}
+		kept = append(kept, match)
+	}
+	return kept
 }
 
 // a2aURLResultForcesBlock reports whether a blocked URL-leaf scan result must
@@ -1619,9 +1641,9 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			matches = fresh.Findings()
 			if len(matches) > 0 {
 				warnedMatches = append(warnedMatches, matches...)
-				findingErr := fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP))
+				findingErr := fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)))
 				if !scanner.OnlyNumberOnlyCardRuns(matches) {
-					findingErr = fmt.Errorf("%w: dlp (action=warn): %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(matches))
+					findingErr = fmt.Errorf("%w: dlp (action=warn): %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)), sseDLPMatchNames(matches))
 				}
 				warnedFinding = errors.Join(warnedFinding, findingErr)
 				sc.EmitTextDLPWarnMatches(ctx, matches)
@@ -1664,7 +1686,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if !dlpResult.Clean {
-				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			}
 			if len(dlpResult.Findings()) == 0 && !dlpResult.Incomplete && ctx.Err() == nil {
 				leafCache.markCleanDLP(sc, metadata)
@@ -1683,7 +1705,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		if len(dlpResult.Findings()) > 0 && !recordNumberOnly(dlpResult.Findings()) {
 			return fmt.Errorf("%w: dlp in sse metadata: %s",
-				sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+				sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 		}
 
 		// Rolling injection tails inspect both word-separated and adjacent
@@ -1733,7 +1755,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 					return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
 				}
 				return fmt.Errorf("%w: cross-event dlp detected: %s",
-					sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+					sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			}
 		}
 		// A2A status and part wrappers put string metadata before each numeric
@@ -1759,7 +1781,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 				if scanner.HasInspectionLimit(result.Matches) {
 					return sseDLPFindingError(result.Findings(), "cross-event dlp")
 				}
-				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(result.Findings()))
+				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(result.Findings())), sseDLPMatchNames(result.Findings()))
 			}
 		}
 		if numberText == "" {
@@ -1794,7 +1816,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			if recordNumberOnly(dlpResult.Findings()) {
 				continue
 			}
-			findingErr := fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+			findingErr := fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			if scanner.HasInspectionLimit(dlpResult.Findings()) {
 				return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
 			}

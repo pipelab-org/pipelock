@@ -11,6 +11,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Global hook tests must never edit the caller's Claude settings.
+	if err := os.Unsetenv("CLAUDE_CONFIG_DIR"); err != nil {
+		panic(err)
+	}
 	dir, err := os.MkdirTemp("", "pipelock-setup-test-config-*")
 	if err != nil {
 		panic(err)

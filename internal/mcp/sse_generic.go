@@ -197,8 +197,10 @@ func ScanGenericSSEStreamWithOptions(
 	onFinding := func(err error) {
 		err = tails.mark(err, ErrSSEStreamFinding)
 		// Independent retained views can report the same rule on one event. Keep
-		// scanning every view, but deliver that identical warning only once.
-		key := err.Error()
+		// scanning every view, but deliver that identical warning only once. The
+		// text doesn't say what kind of finding it is, and a match that is not a
+		// secret must not hide one that is.
+		key := fmt.Sprint(SSETaintFindingKinds(err), err)
 		if _, ok := reportedWarnings[key]; ok {
 			return
 		}
@@ -747,7 +749,7 @@ func flushSSEEvent(flusher http.Flusher, observe bool) (bool, error) {
 		return false, nil
 	}
 	if f, ok := flusher.(interface{ FlushError() error }); observe && ok {
-		err := f.FlushError()
+		err := httpstream.Flush(f)
 		return err == nil && httpstream.CanObserveFlush(flusher), err
 	}
 	flusher.Flush()
@@ -951,6 +953,7 @@ func keepNewSSEDLPFindings(result scanner.TextDLPResult, current, prior []scanne
 	type rule struct {
 		name, bundle, version string
 		informational         bool
+		nonSecret             bool
 	}
 	type key struct {
 		rule  rule
@@ -961,7 +964,7 @@ func keepNewSSEDLPFindings(result scanner.TextDLPResult, current, prior []scanne
 		start int
 	}
 	ruleOf := func(m scanner.TextDLPMatch) rule {
-		return rule{m.PatternName, m.Bundle, m.BundleVersion, m.IsInformational()}
+		return rule{m.PatternName, m.Bundle, m.BundleVersion, m.IsInformational(), m.IsNonSecretEvidence()}
 	}
 	identity := func(m scanner.TextDLPMatch) (key, bool) {
 		value, ok := m.ValueIdentity()
@@ -1253,7 +1256,7 @@ func sseDLPFindingError(matches []scanner.TextDLPMatch, phase string) error {
 	if scanner.HasInspectionLimit(matches) {
 		return fmt.Errorf("%w: %s: %s", ErrSSEStreamScanError, phase, scanner.WithCompressionInspectionDetail(sseDLPMatchNames(matches), matches))
 	}
-	return fmt.Errorf("%w: %s: %s", sseFindingCause(ErrSSEStreamFinding, session.FindingDLP), phase, sseDLPMatchNames(matches))
+	return fmt.Errorf("%w: %s: %s", sseFindingCause(ErrSSEStreamFinding, dlpFindingKind(matches)), phase, sseDLPMatchNames(matches))
 }
 
 // keepUnsuppressedDLP removes suppressed DLP matches and recomputes Clean.

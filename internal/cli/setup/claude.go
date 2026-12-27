@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -117,8 +118,9 @@ The remove subcommand removes pipelock hooks from settings.json.`,
 
 func claudeHookCmd() *cobra.Command {
 	var (
-		configFile string
-		exitCode   bool
+		configFile  string
+		settingsDir string
+		exitCode    bool
 	)
 
 	cmd := &cobra.Command{
@@ -137,11 +139,12 @@ With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons 
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runClaudeHook(cmd, configFile, exitCode)
+			return runClaudeHook(cmd, configFile, settingsDir, exitCode)
 		},
 	}
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file")
+	cmd.Flags().StringVar(&settingsDir, "settings-dir", "", "also protect control files in this absolute Claude Code settings directory")
 	cmd.Flags().BoolVar(&exitCode, "exit-code", false, "use exit code 2 for deny instead of structured JSON")
 
 	return cmd
@@ -150,7 +153,7 @@ With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons 
 // runClaudeHook is the core hook logic for Claude Code.
 // In default mode, it guarantees valid JSON on stdout and exit 0 in all paths.
 // In exit-code mode, it exits 0 for allow and returns ExitCodeError(2) for deny.
-func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (retErr error) {
+func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeMode bool) (retErr error) {
 	stdout := cmd.OutOrStdout()
 
 	// Panic recovery: fail-closed in both modes.
@@ -238,6 +241,12 @@ func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (re
 	// The agent's file tools act on this host, so a submitted path is also
 	// matched by the file it resolves to here.
 	pc.EnableLocalPathIdentity()
+	if settingsDir != "" {
+		if !filepath.IsAbs(settingsDir) {
+			return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, "pipelock: --settings-dir must be an absolute path")
+		}
+		pc.AddClaudeConfigDir(settingsDir)
+	}
 	// A relative path in tool_input is relative to the session's directory,
 	// which is the payload's cwd and not necessarily this process's.
 	if filepath.IsAbs(payload.Cwd) {
@@ -616,20 +625,20 @@ func parseClaudeSettings(data []byte) (*claudeSettings, error) {
 }
 
 // isClaudePipelockHook returns true if a hook entry was installed by pipelock.
-// mergeClaudeHooks only ever produces "<binary> claude hook" (bare) or
-// "<binary> claude hook --config <path>". Match exactly those two forms so an
-// unrelated user hook that merely contains "claude hook" mid-command is never
-// clobbered. Mirrors cursor.go's isPipelockHook detection pattern.
+// Match the exact generated forms so removal leaves user commands alone.
 func isClaudePipelockHook(h claudeHookEntry) bool {
 	return h.Type == "command" && isGeneratedPipelockHookCommand(h.Command, "claude")
 }
 
 // mergeClaudeHooks updates the first installed catch-all hook in place,
 // removing duplicates. A hook in a narrower group is moved to a catch-all.
-func mergeClaudeHooks(settings *claudeSettings, exe, configFile string) *claudeSettings {
+func mergeClaudeHooks(settings *claudeSettings, exe, configFile, settingsDir string) *claudeSettings {
 	command := shellQuote(exe) + " claude hook"
 	if configFile != "" {
 		command += " --config " + shellQuote(configFile)
+	}
+	if settingsDir != "" {
+		command += " --settings-dir " + shellQuote(settingsDir)
 	}
 	hook := claudeHookEntry{
 		Type: "command", Command: command, Timeout: claudeHookTimeout, OnFailure: claudeHookFailureBlock,
@@ -720,7 +729,8 @@ func claudeSetupCmd() *cobra.Command {
 PreToolUse hook for security-relevant tools (Bash, WebFetch, Write, Edit,
 and all MCP tools).
 
-By default writes to ~/.claude/settings.json (user-level). Use --project
+User settings are in ~/.claude/settings.json unless CLAUDE_CONFIG_DIR
+sets an absolute directory for settings.json. Use --project
 to write to .claude/settings.json in the current directory.
 
 If settings.json already exists, pipelock entries are merged without
@@ -734,7 +744,7 @@ modification. Runs are idempotent: running twice produces the same result.`,
 		},
 	}
 
-	cmd.Flags().BoolVar(&global, "global", false, "install to ~/.claude/settings.json (default)")
+	cmd.Flags().BoolVar(&global, "global", false, "install to user settings (default)")
 	cmd.Flags().BoolVar(&project, "project", false, "install to .claude/settings.json in current directory")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for installed hooks")
@@ -755,11 +765,11 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 	cliutil.WriteInstallConfigProvenance(cmd.ErrOrStderr(), "claude setup", resolvedConfig, quiet)
 
 	// Determine target path.
-	targetDir, err := claudeSettingsDir(project)
+	targetPath, err := ClaudeSetupTarget(project)
 	if err != nil {
 		return err
 	}
-	targetPath := filepath.Join(targetDir, "settings.json")
+	targetDir := filepath.Dir(targetPath)
 
 	// Find pipelock binary path.
 	exe, err := os.Executable()
@@ -787,8 +797,13 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 		return fmt.Errorf("parsing existing %s: %w", targetPath, err)
 	}
 
-	// Merge pipelock hooks.
-	merged := mergeClaudeHooks(settings, exe, resolvedConfig.Path)
+	// Keep the selected profile protected even when the hook is launched
+	// without the setup environment. Project commands never use the override.
+	var settingsDir string
+	if !project {
+		settingsDir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+	merged := mergeClaudeHooks(settings, exe, resolvedConfig.Path, settingsDir)
 
 	// Serialize with raw field preservation.
 	output, err := marshalClaudeSettings(merged, rawMap)
@@ -823,6 +838,8 @@ func claudeRemoveCmd() *cobra.Command {
 		Use:   "remove",
 		Short: "Remove pipelock hooks from Claude Code",
 		Long: `Removes all pipelock-managed hooks from Claude Code's settings.json.
+Global removal checks both the absolute CLAUDE_CONFIG_DIR, when set,
+and ~/.claude for hooks installed before the directory changed.
 Non-pipelock hooks and all other settings are preserved.
 
 A .bak backup is created before modification.`,
@@ -834,7 +851,7 @@ A .bak backup is created before modification.`,
 		},
 	}
 
-	cmd.Flags().BoolVar(&global, "global", false, "remove from ~/.claude/settings.json (default)")
+	cmd.Flags().BoolVar(&global, "global", false, "remove from user settings and ~/.claude/settings.json (default)")
 	cmd.Flags().BoolVar(&project, "project", false, "remove from .claude/settings.json in current directory")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 
@@ -846,10 +863,18 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("--global and --project are mutually exclusive")
 	}
 
-	targetDir, err := claudeSettingsDir(project)
+	targetDir, legacy, err := claudeWriteDirs(project)
 	if err != nil {
 		return err
 	}
+	err = removeClaudeHooksAt(cmd, targetDir, dryRun)
+	if legacy != "" {
+		err = errors.Join(err, removeClaudeHooksAt(cmd, legacy, dryRun))
+	}
+	return err
+}
+
+func removeClaudeHooksAt(cmd *cobra.Command, targetDir string, dryRun bool) error {
 	targetPath := filepath.Join(targetDir, "settings.json")
 
 	// Read existing settings.json.
@@ -867,6 +892,10 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("parsing %s: %w", targetPath, err)
 	}
 
+	if !hasClaudeHooks(settings) {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No Pipelock hooks in %s, nothing to remove\n", targetPath)
+		return nil
+	}
 	removed := removeClaudeHooks(settings)
 
 	output, err := marshalClaudeSettings(removed, rawMap)
@@ -886,11 +915,115 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 // Shared helpers for setup/remove
 // ---------------------------------------------------------------------------
 
+func hasClaudeHooks(settings *claudeSettings) bool {
+	for _, groups := range settings.Hooks {
+		for _, group := range groups {
+			if slices.ContainsFunc(group.Hooks, isClaudePipelockHook) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // claudeSettingsDir returns the directory for settings.json.
 func claudeSettingsDir(project bool) (string, error) {
 	if project {
 		return filepath.Join(".", ".claude"), nil
 	}
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		if !filepath.IsAbs(dir) {
+			return "", errors.New("CLAUDE_CONFIG_DIR must be an absolute path")
+		}
+		return filepath.Clean(dir), nil
+	}
+	return defaultClaudeDir()
+}
+
+// claudeWriteDirs returns the setup target and any additional removal
+// target. If one profile links to the other's settings file, rename only
+// the backing file so both profiles keep sharing it.
+func claudeWriteDirs(project bool) (string, string, error) {
+	dir, err := claudeSettingsDir(project)
+	if err != nil {
+		return "", "", err
+	}
+	legacy := legacyClaudeDir(project, dir)
+	activePath := filepath.Join(dir, "settings.json")
+	oldPath := filepath.Join(legacy, "settings.json")
+	if legacy == "" {
+		return dir, "", nil
+	}
+	if !sameFile(activePath, oldPath) {
+		return dir, legacy, nil
+	}
+	active, err := os.Lstat(activePath)
+	if err != nil {
+		return "", "", fmt.Errorf("checking active settings: %w", err)
+	}
+	old, err := os.Lstat(oldPath)
+	if err != nil {
+		return "", "", fmt.Errorf("checking default settings: %w", err)
+	}
+	switch {
+	case active.Mode().IsRegular() && old.Mode().IsRegular():
+		// Hard links are separate directory entries. Remove from both.
+		return dir, legacy, nil
+	case active.Mode().IsRegular():
+		return dir, "", nil
+	case old.Mode().IsRegular():
+		return legacy, "", nil
+	default:
+		return "", "", errors.New("both profiles link to a shared settings file outside the two paths; edit that file directly")
+	}
+}
+
+// ClaudeSetupTarget returns the settings file that setup writes, or the reason
+// setup refuses to write one.
+func ClaudeSetupTarget(project bool) (string, error) {
+	dir, legacy, err := claudeWriteDirs(project)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "settings.json")
+	// Only setup creates a missing settings file. Removal can skip a
+	// dangling link and still clean the other profile.
+	dest, err := os.Readlink(path)
+	if err != nil {
+		return path, nil
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	// Preserve .. for the filesystem to resolve after any intermediate
+	// symlink. Join and Dir would collapse those components too early.
+	if !filepath.IsAbs(dest) {
+		dest = dir + string(filepath.Separator) + dest
+	}
+	parent, name := filepath.Split(dest)
+	target := filepath.Join(legacy, "settings.json")
+	if legacy != "" && (dest == target || name == filepath.Base(target) && sameFile(parent, legacy)) {
+		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("cannot verify the missing target of %s; repair the link before setup", path)
+}
+
+// Older versions always installed global hooks under the home directory.
+// Without a home directory there is no such location to check.
+func legacyClaudeDir(project bool, active string) string {
+	if project || os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+		return ""
+	}
+	dir, err := defaultClaudeDir()
+	if err != nil || dir == active || sameFile(dir, active) {
+		return ""
+	}
+	return dir
+}
+
+func defaultClaudeDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("finding home directory: %w", err)
@@ -987,7 +1120,7 @@ func writeClaudeSettingsFile(cmd *cobra.Command, targetPath, targetDir string, e
 		return fmt.Errorf("renaming temp file to %s: %w", targetPath, err)
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote pipelock hooks to %s\n", targetPath)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated hook settings in %s\n", targetPath)
 	return nil
 }
 

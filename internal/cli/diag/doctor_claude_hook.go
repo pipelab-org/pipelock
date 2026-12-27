@@ -15,15 +15,17 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 	var checks []doctorReportCheck
 	for _, project := range []bool{false, true} {
 		path, repair, installed, err := setup.ClaudeHookFailurePolicy(project)
-		if path == "" || err == nil && !installed {
-			// No path means the account has no home directory, so it has no
-			// user-level settings.
+		if path == "" && os.Getenv("CLAUDE_CONFIG_DIR") == "" || err == nil && !installed {
+			// No home or override means there are no user settings to inspect.
 			continue
 		}
 		check := doctorReportCheck{
 			Name: "claude_hook_failure_policy", Surface: doctorSurfaceConfig, Configured: installed,
 		}
 		switch {
+		case path == "" && err != nil:
+			check.Status = doctorStatusWarn
+			check.Detail = err.Error()
 		case err != nil:
 			check.Status = doctorStatusWarn
 			check.Detail = fmt.Sprintf("Claude hook settings %s: %v", path, err)
@@ -36,10 +38,20 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 			if !strings.Contains(repair, " --config ") {
 				check.Detail += "; the hook uses built-in defaults, and setup will use a Pipelock config file if it finds one"
 			}
-			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-				check.Detail += "; this path is a link, and setup replaces it with a separate file, so change the linked file yourself to keep sharing it"
-			}
 			check.Next = repair
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				target, targetErr := setup.ClaudeSetupTarget(project)
+				switch {
+				case targetErr != nil:
+					// Setup refuses here, so it can't be the next step.
+					check.Detail += "; setup can't change it: " + targetErr.Error()
+					check.Next = ""
+				case target != path:
+					check.Detail += "; this path links to the other profile's file, and setup updates " + target + " and keeps the link"
+				default:
+					check.Detail += "; this path is a link, and setup replaces it with a separate file, so change the linked file yourself to keep sharing it"
+				}
+			}
 		}
 		checks = append(checks, check)
 	}

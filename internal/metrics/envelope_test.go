@@ -43,10 +43,8 @@ func TestRecordEnvelopeVerify_DropsNonCanonical(t *testing.T) {
 	m.RecordEnvelopeVerify(EnvelopeVerifyResult("signature_error_with_user_input"))
 	m.RecordEnvelopeVerify(EnvelopeVerifyResult(""))
 
-	for _, result := range []string{"disabled", "verified", "missing", "failed"} {
-		if got := testutil.ToFloat64(m.envelopeVerifyTotal.WithLabelValues(result)); got != 0 {
-			t.Errorf("result=%s counter = %v, want 0 after non-canonical inputs", result, got)
-		}
+	if got := testutil.CollectAndCount(m.envelopeVerifyTotal); got != 0 {
+		t.Errorf("envelopeVerifyTotal collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 

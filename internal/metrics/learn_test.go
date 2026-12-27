@@ -164,6 +164,9 @@ func TestSetUnclassifiedRate_OverwritesPreviousValue(t *testing.T) {
 	m := New()
 
 	m.SetUnclassifiedRate(0.5)
+	if got := testutil.ToFloat64(m.learnUnclassifiedRate); got != 0.5 {
+		t.Errorf("unclassified rate before overwrite = %v, want 0.5", got)
+	}
 	m.SetUnclassifiedRate(0.05)
 
 	if got := testutil.ToFloat64(m.learnUnclassifiedRate); got != 0.05 {
@@ -274,18 +277,8 @@ func TestRecordInferenceClassification_DropsNonCanonical(t *testing.T) {
 	m.RecordInferenceClassification(InferenceOutcome(""))
 	m.RecordInferenceClassification(InferenceOutcome("STABLE")) // case-sensitive
 
-	if got := testutil.ToFloat64(m.learnInferenceClassifications.WithLabelValues("malicious_label")); got != 0 {
-		t.Errorf("non-canonical label leaked into counter: got %v", got)
-	}
-	if got := testutil.ToFloat64(m.learnInferenceClassifications.WithLabelValues("STABLE")); got != 0 {
-		t.Errorf("case-variant label leaked into counter: got %v", got)
-	}
-	// All canonical labels must remain at zero too: the helper dropped
-	// every input above.
-	for _, canonical := range []string{"never_confirmed", "brittle", "stable"} {
-		if got := testutil.ToFloat64(m.learnInferenceClassifications.WithLabelValues(canonical)); got != 0 {
-			t.Errorf("canonical %q counter = %v, want 0 after non-canonical-only inputs", canonical, got)
-		}
+	if got := testutil.CollectAndCount(m.learnInferenceClassifications); got != 0 {
+		t.Errorf("learnInferenceClassifications collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 
@@ -299,13 +292,8 @@ func TestRecordInferenceFloorFailure_DropsNonCanonical(t *testing.T) {
 	m.RecordInferenceFloorFailure(FloorFailure(""))
 	m.RecordInferenceFloorFailure(FloorFailure("Sessions")) // case-sensitive
 
-	if got := testutil.ToFloat64(m.learnInferenceFloorFailures.WithLabelValues("requests")); got != 0 {
-		t.Errorf("non-canonical floor leaked into counter: got %v", got)
-	}
-	for _, canonical := range []string{"sessions", "events", "windows"} {
-		if got := testutil.ToFloat64(m.learnInferenceFloorFailures.WithLabelValues(canonical)); got != 0 {
-			t.Errorf("canonical %q counter = %v, want 0 after non-canonical-only inputs", canonical, got)
-		}
+	if got := testutil.CollectAndCount(m.learnInferenceFloorFailures); got != 0 {
+		t.Errorf("learnInferenceFloorFailures collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 
@@ -344,19 +332,8 @@ func TestRecordObservationEvent_DropsNonCanonical(t *testing.T) {
 	m.RecordObservationEvent(ActionClass(""))
 	m.RecordObservationEvent(ActionClass("READ")) // case-sensitive
 
-	if got := testutil.ToFloat64(m.learnObservationEvents.WithLabelValues("malicious_action")); got != 0 {
-		t.Errorf("non-canonical action leaked into counter: got %v", got)
-	}
-	if got := testutil.ToFloat64(m.learnObservationEvents.WithLabelValues("READ")); got != 0 {
-		t.Errorf("case-variant action leaked into counter: got %v", got)
-	}
-	for _, canonical := range []string{
-		"read", "derive", "write", "delegate", "authorize",
-		"spend", "commit", "actuate", "unclassified",
-	} {
-		if got := testutil.ToFloat64(m.learnObservationEvents.WithLabelValues(canonical)); got != 0 {
-			t.Errorf("canonical %q counter = %v, want 0 after non-canonical-only inputs", canonical, got)
-		}
+	if got := testutil.CollectAndCount(m.learnObservationEvents); got != 0 {
+		t.Errorf("learnObservationEvents collected %d series after non-canonical inputs, want 0", got)
 	}
 	// The unclassified total must also stay 0: a non-canonical input
 	// that LOOKS like the unclassified branch (e.g. uppercase "READ")
@@ -376,18 +353,8 @@ func TestRecordRegulatedDataBlocked_DropsNonCanonical(t *testing.T) {
 	m.RecordRegulatedDataBlocked(BlockReason(""))
 	m.RecordRegulatedDataBlocked(BlockReason("Field_Class_Regulated")) // case-sensitive
 
-	if got := testutil.ToFloat64(m.learnRegulatedDataBlocked.WithLabelValues("evil_reason")); got != 0 {
-		t.Errorf("non-canonical reason leaked into counter: got %v", got)
-	}
-	if got := testutil.ToFloat64(m.learnRegulatedDataBlocked.WithLabelValues("Field_Class_Regulated")); got != 0 {
-		t.Errorf("case-variant reason leaked into counter: got %v", got)
-	}
-	for _, canonical := range []string{
-		"field_class_regulated", "root_class_regulated", "explicit_block",
-	} {
-		if got := testutil.ToFloat64(m.learnRegulatedDataBlocked.WithLabelValues(canonical)); got != 0 {
-			t.Errorf("canonical %q counter = %v, want 0 after non-canonical-only inputs", canonical, got)
-		}
+	if got := testutil.CollectAndCount(m.learnRegulatedDataBlocked); got != 0 {
+		t.Errorf("learnRegulatedDataBlocked collected %d series after non-canonical inputs, want 0", got)
 	}
 }
 

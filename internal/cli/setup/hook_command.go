@@ -11,16 +11,19 @@ import (
 
 func isGeneratedPipelockHookCommand(command, tool string) bool {
 	fields, ok := splitHookCommandFields(command)
-	if !ok || len(fields) != 3 && len(fields) != 5 {
+	if !ok || len(fields) < 3 {
 		return false
 	}
 	if !isPipelockHookBinary(fields[0]) || fields[1] != tool || fields[2] != "hook" {
 		return false
 	}
+	if tool == "claude" && len(fields) >= 5 && fields[len(fields)-2] == "--settings-dir" && filepath.IsAbs(fields[len(fields)-1]) {
+		fields = fields[:len(fields)-2]
+	}
 	if len(fields) == 3 {
 		return true
 	}
-	return fields[3] == "--config" && fields[4] != "" && !strings.HasPrefix(fields[4], "-")
+	return len(fields) == 5 && fields[3] == "--config" && fields[4] != "" && !strings.HasPrefix(fields[4], "-")
 }
 
 func isPipelockHookBinary(binary string) bool {
@@ -60,7 +63,11 @@ func splitHookCommandFields(command string) ([]string, bool) {
 			i++
 			b.WriteByte(command[i])
 			inField = true
-		case !inSingle && (c == ' ' || c == '\t' || c == '\n' || c == '\r'):
+		case !inSingle && strings.ContainsRune(";&|<>()\n\r`$\"", rune(c)):
+			// Generated commands quote these characters. Outside quotes
+			// they can change the command or start another one.
+			return nil, false
+		case !inSingle && (c == ' ' || c == '\t'):
 			if inField {
 				fields = append(fields, b.String())
 				b.Reset()

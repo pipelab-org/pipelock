@@ -96,7 +96,7 @@ pass "settings kept theme and set httpProxy"
 # -- Test 3 -------------------------------------------------------------------
 step "Test 3: second install is idempotent"
 AGAIN_OUT="$(run_pi install --config "$YAML" --profile pi --proxy "$PROXY" 2>&1)"
-if grep -q 'already routes' <<<"$AGAIN_OUT"; then
+if grep -q 'already configured' <<<"$AGAIN_OUT"; then
   pass "second install reported already configured"
 else
   fail "second install was not idempotent"
