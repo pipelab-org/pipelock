@@ -462,6 +462,7 @@ func (d *evidenceDoctor) scanSnapshot(scan func()) {
 		// Neither damage nor health is established by an unstable corpus. Do
 		// not publish findings assembled from different versions of its files.
 		d.findings = nil
+		d.omitted = nil
 		d.structuralDamage = false
 		d.readIncomplete = true
 		d.continuity = []doctorContinuity{{Dir: d.dir, Err: err.Error()}}
