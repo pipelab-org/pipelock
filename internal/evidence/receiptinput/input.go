@@ -99,18 +99,47 @@ func RefuseLocation(dir, command, reader string) error {
 // directory holds v3 evidence. A reader can supply additional filenames it
 // treats as evidence even when the standard directory probe does not.
 func RefuseTree(dir, command, reader string, extraCandidates ...func(string) bool) error {
-	return refuseTree(dir, command, reader, nil, extraCandidates)
+	return refuseTree(dir, command, reader, nil, extraCandidates, legacyTreeLimits())
 }
 
 // RefuseTreeLinks is RefuseTree for a reader that has to know whether it saw
 // everything. The walk never follows symlinks, so linked reports whether it
 // passed one, up to the point it stopped.
 func RefuseTreeLinks(dir, command, reader string) (linked bool, err error) {
-	err = refuseTree(dir, command, reader, &linked, nil)
+	err = refuseTree(dir, command, reader, &linked, nil, legacyTreeLimits())
 	return linked, err
 }
 
-func refuseTree(dir, command, reader string, linked *bool, extraCandidates []func(string) bool) error {
+type treeLimits struct {
+	directories, entries int
+}
+
+func legacyTreeLimits() treeLimits {
+	return treeLimits{
+		directories: recorder.MaxEvidenceReadDirectoryEntries,
+		entries:     16 * recorder.MaxEvidenceReadDirectoryEntries,
+	}
+}
+
+// MaxDoctorFiles is how many evidence files one evidence doctor audit reads.
+const MaxDoctorFiles = 16 * recorder.MaxEvidenceReadDirectoryEntries
+
+// RefuseDoctorTree gives the doctor and its scheduled audit the same budget.
+// A run adds three native directories, a manifest, key, stream, shard, lock
+// and link. Allow three more entries for the proxy listener locks, or an MCP
+// egress lock and its per-process closing report.
+func RefuseDoctorTree(dir, command, reader string, maxFiles int) error {
+	// Each location needs room for its directory, ael and .append.lock.
+	// Also allow the epochs directory and its two markers, and the egress
+	// report directory with up to three shared listener reports.
+	locations := 1 + maxFiles/recorder.DefaultEpochMaxShards
+	return refuseTree(dir, command, reader, nil, nil, treeLimits{
+		directories: 2 + 2*locations + 3*maxFiles,
+		entries:     7 + 3*locations + 12*maxFiles,
+	})
+}
+
+func refuseTree(dir, command, reader string, linked *bool, extraCandidates []func(string) bool, limits treeLimits) error {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return err
@@ -123,15 +152,11 @@ func refuseTree(dir, command, reader string, linked *bool, extraCandidates []fun
 		return err
 	}
 
-	// Match the recorder's directory read ceiling and the evidence doctor's
-	// corpus file budget. This is a preflight for legacy readers, not a census.
-	const maxDirectories = recorder.MaxEvidenceReadDirectoryEntries
-	const maxEntries = 16 * recorder.MaxEvidenceReadDirectoryEntries
-	remainingEntries := maxEntries
+	remainingEntries := limits.entries
 	pending := []string{root}
 	for visited := 0; len(pending) != 0; visited++ {
-		if visited == maxDirectories {
-			return treeLimit(command, reader, maxDirectories, "directories")
+		if visited == limits.directories {
+			return treeLimit(command, reader, limits.directories, "directories")
 		}
 		path := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -140,7 +165,7 @@ func refuseTree(dir, command, reader string, linked *bool, extraCandidates []fun
 			return err
 		}
 		if len(entries) > remainingEntries {
-			return treeLimit(command, reader, maxEntries, "entries")
+			return treeLimit(command, reader, limits.entries, "entries")
 		}
 		remainingEntries -= len(entries)
 		claimed, err := ClaimsDirectory(path, entries)
