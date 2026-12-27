@@ -579,6 +579,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if err := writeMCPDenial(opts, descriptor, denialWriter, outbound); err != nil {
 			if correlated {
 				outcome.settle(logW, opts, "incomplete", -1, "response_not_delivered")
+				outcome.warnMissingToolReply(logW)
 			}
 			return err
 		}

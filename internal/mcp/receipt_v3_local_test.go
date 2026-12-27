@@ -32,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -358,6 +359,34 @@ func TestMCPV3UnpairedReplyRemainsWithheld(t *testing.T) {
 				t.Fatalf("expected a block and local denial delivery: %+v", actions)
 			}
 			assertLocalMCPDeliveries(t, actions, "")
+		})
+	}
+}
+
+// V3 consumes the request ID before it writes an early refusal, so a client
+// that has gone away leaves nothing for the pending-request drain to report.
+func TestMCPV3EarlyDenialWriteFailureGuidance(t *testing.T) {
+	for _, method := range []string{methodToolsCall, methodToolsList} {
+		t.Run(method, func(t *testing.T) {
+			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{}, transportMCPStdio)
+			cfg := config.Defaults()
+			cfg.KillSwitch.Enabled = true
+			opts.KillSwitch = killswitch.New(cfg)
+			tracker := NewStrictRequestTrackerFor(json.RawMessage(`42`), method)
+			reply := strings.NewReader(`{"jsonrpc":"2.0","id":42,"result":{}}` + "\n")
+			var logs syncBuffer
+			_, err := ForwardScanned(transport.NewStdioReader(reply), transport.NewStdioWriter(&errWriter{}), &logs, tracker, opts)
+			if err == nil {
+				t.Fatal("expected the client write to fail")
+			}
+			emitPendingIncompleteOutcomes(&logs, tracker, opts, "upstream_closed")
+			want := 0
+			if method == methodToolsCall {
+				want = 1
+			}
+			if got := strings.Count(logs.String(), "Check the destination"); got != want {
+				t.Fatalf("want %d recovery warnings, got %d: %s", want, got, logs.String())
+			}
 		})
 	}
 }
