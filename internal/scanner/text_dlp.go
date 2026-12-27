@@ -2614,7 +2614,17 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 		index[k] = len(result)
 		result = append(result, m)
 	}
-	return result
+	// A match that is no secret adds nothing beside an enforcing one of its rule.
+	enforcing := make(map[key]struct{})
+	for _, m := range result {
+		if !m.IsInformational() {
+			enforcing[key{name: m.PatternName, encoded: m.Encoded}] = struct{}{}
+		}
+	}
+	return slices.DeleteFunc(result, func(m TextDLPMatch) bool {
+		_, beside := enforcing[key{name: m.PatternName, encoded: m.Encoded}]
+		return beside && m.nonSecretEvidence && m.IsInformational()
+	})
 }
 
 // hasEnforcedMatch reports whether any match in the slice is non-warn (enforced).
