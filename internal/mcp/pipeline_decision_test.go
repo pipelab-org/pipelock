@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -1199,6 +1201,59 @@ func TestTransportAdmissionReservesResult(t *testing.T) {
 				if r.ActionRecord.ActionID != admission.ActionID || r.ActionRecord.DecisionPhase != "" {
 					t.Fatal("transport result must stay on the same single-phase action")
 				}
+			}
+		})
+	}
+}
+
+type failingUpstream struct{ onWrite func() }
+
+func (w failingUpstream) WriteMessage([]byte) error {
+	w.onWrite()
+	return io.ErrClosedPipe
+}
+
+// The initialized notification has no reply, but a failed send still owes a
+// terminal record on the action that was admitted.
+func TestForwardedNotificationReservesResult(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires physical allocation")
+	}
+	const frame = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	for _, tc := range []struct {
+		name string
+		send func(io.Writer, MCPProxyOpts, func())
+	}{
+		{"stdio", func(log io.Writer, opts MCPProxyOpts, full func()) {
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(frame+"\n")), failingUpstream{full}, log,
+				config.ActionBlock, config.ActionBlock, make(chan BlockedRequest, 1), nil, NewRequestTracker(), opts)
+		}},
+		{"http", func(log io.Writer, opts MCPProxyOpts, full func()) {
+			decision := scanHTTPInputDecision([]byte(frame), log, "s", "s", opts)
+			full()
+			warnTransportAdmission(log, opts, decision.admission, "upstream_error")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMCPDecisionReceiptHarness(t)
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), PolicyHash: mcpTestPolicyHash, Transport: transportMCPStdio,
+				ReceiptEmitter: h.v1, V2ReceiptEmitter: h.v2, RequireReceipts: true,
+			}
+			var log bytes.Buffer
+			sent := false
+			tc.send(&log, opts, func() {
+				sent = true
+				h.rec.SetReserveForTest(func(*os.File, int64, int64) error { return errors.ErrUnsupported })
+			})
+			v2 := mcpV2Receipts(t, h)
+			v1 := decisionReceiptLogFor(t, h.dir)
+			if !sent || len(v1) != 2 || len(v2) != 2 {
+				t.Fatalf("sent=%t v1=%d v2=%d log=%s", sent, len(v1), len(v2), log.String())
+			}
+			opening, result := v1[0].ActionRecord, v1[1].ActionRecord
+			if opening.Verdict != config.ActionForward || result.Verdict != config.ActionWarn || result.ActionID != opening.ActionID {
+				t.Fatalf("opening=%s result=%s", opening.Verdict, result.Verdict)
 			}
 		})
 	}
