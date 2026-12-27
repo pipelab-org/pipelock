@@ -213,7 +213,7 @@ fetch_proxy:
 | Reverse proxy | Nothing, unless `reverse_proxy.profile` is `submit`; then each request |
 | WebSocket | The opening request, not the messages |
 
-Ordinary MCP tool calls aren't counted; use `agents.<name>.budget` (Pro) for those. MCP resource addresses, A2A URLs and URLs sent to the Scan API, alone or inside text, use the same count.
+Ordinary MCP tool calls aren't counted, except calls to an HTTP upstream while a [live-lock contract](#live-lock-runtime-active-set) is active, which count toward the upstream's site. Use `agents.<name>.budget` (Pro) to limit tool calls. MCP resource addresses, A2A URLs and URLs sent to the Scan API, alone or inside text, use the same count.
 
 There is no pacing: the whole allowance can be used at once, and the next request is refused with HTTP 429 until an earlier one is a minute old. A redirect to a site over its limit, or a refused reverse-proxy request, gets HTTP 403. The Scan API answers HTTP 200 with `decision: "deny"` and a finding that names the limit. An accepted configuration reload starts the count again. An inspected HTTPS connection that is already open keeps the settings it opened with, including its limit, until it closes. With TLS interception on, one large web page or package install can need several hundred requests, so set a number that fits that work. The limit is not a control against leaking secrets; scanning does that.
 
