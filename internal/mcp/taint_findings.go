@@ -37,10 +37,20 @@ func (e *sseFindingCauseError) Unwrap() []error { return e.causes }
 var sseFindingMarkers = map[session.HostileFindingKind]error{
 	session.FindingWording:              errors.New(string(session.FindingWording)),
 	session.FindingDLP:                  errors.New(string(session.FindingDLP)),
+	session.FindingDLPInformational:     errors.New(string(session.FindingDLPInformational)),
 	session.FindingURL:                  errors.New(string(session.FindingURL)),
 	session.FindingEntropy:              errors.New(string(session.FindingEntropy)),
 	session.FindingInspectionIncomplete: errors.New(string(session.FindingInspectionIncomplete)),
 	session.FindingUnattributed:         errors.New(string(session.FindingUnattributed)),
+}
+
+// dlpFindingKind keeps matches that are not a secret apart from the rest, so
+// they never count as independent evidence beside prompt-injection wording.
+func dlpFindingKind(matches []scanner.TextDLPMatch) session.HostileFindingKind {
+	if scanner.OnlyNonSecretEvidence(matches) {
+		return session.FindingDLPInformational
+	}
+	return session.FindingDLP
 }
 
 // SSETaintFindingKinds reads structured causes from stream findings, including
@@ -71,7 +81,7 @@ func ResponseTaintFindingKinds(verdict jsonrpc.ScanVerdict) []session.HostileFin
 		kinds = append(kinds, session.FindingWording)
 	}
 	if len(verdict.DLPMatches) > 0 {
-		kinds = append(kinds, session.FindingDLP)
+		kinds = append(kinds, dlpFindingKind(verdict.DLPMatches))
 	}
 	// A DLP pass that hit an inspection limit did not read all of the
 	// content. Carry that as its own cause so a DLP-only warning never
@@ -101,7 +111,7 @@ func A2ATaintFindingKinds(result A2AScanResult) []session.HostileFindingKind {
 		kinds = append(kinds, session.FindingWording)
 	}
 	if len(result.DLPFindings) > 0 {
-		kinds = append(kinds, session.FindingDLP)
+		kinds = append(kinds, dlpFindingKind(result.DLPFindings))
 	}
 	if len(result.URLFindings) > 0 {
 		kinds = append(kinds, session.FindingURL)
@@ -185,7 +195,7 @@ func mcpResponseIsWordingOnly(verdict jsonrpc.ScanVerdict) bool {
 	// drop their DLP kind so explicit A2A kinds classify like generic ones.
 	var kinds []session.HostileFindingKind
 	for _, kind := range ResponseTaintFindingKinds(verdict) {
-		if kind == session.FindingDLP && scanner.OnlyInformational(verdict.DLPMatches) {
+		if (kind == session.FindingDLP || kind == session.FindingDLPInformational) && scanner.OnlyInformational(verdict.DLPMatches) {
 			continue
 		}
 		kinds = append(kinds, kind)

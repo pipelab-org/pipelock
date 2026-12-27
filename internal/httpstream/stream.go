@@ -35,6 +35,17 @@ func (w Writer) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Flush sends what f has buffered and tags a failure like a failed write, since
+// a write can succeed into a buffer and only fail here. A writer that cannot
+// flush says nothing about the client, so that error stays untagged.
+func Flush(f interface{ FlushError() error }) error {
+	err := f.FlushError()
+	if err == nil || errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return clientWriteError{err}
+}
+
 // Copy preserves the origin of an error while streaming a response body.
 func Copy(w io.Writer, r io.Reader) (int64, error) {
 	return io.Copy(Writer{w}, r)
@@ -50,6 +61,14 @@ func Reason(ctx context.Context, err error) string {
 		return Cancelled
 	}
 	return Incomplete
+}
+
+// ClientWriteFailed reports whether err came from writing to the downstream
+// client. Callers that also inspect upstream read errors can preserve this
+// origin instead of inferring it from a context that may have canceled later.
+func ClientWriteFailed(err error) bool {
+	var writeErr clientWriteError
+	return errors.As(err, &writeErr)
 }
 
 // Abort prevents net/http from emitting a clean end of body after a failed

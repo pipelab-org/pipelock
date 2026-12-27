@@ -4,6 +4,7 @@
 package diag
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,7 +51,16 @@ Examples:
   pipelock check --config pipelock.yaml --url https://example.com
   pipelock check --url https://pastebin.com/raw/abc123`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (retErr error) {
+			// A warning is advisory. Losing the report is an error, but
+			// preserve an existing validation failure or blocked verdict.
+			out := bufio.NewWriter(cmd.OutOrStdout())
+			defer func() {
+				if err := out.Flush(); err != nil && retErr == nil {
+					retErr = fmt.Errorf("write check report: %w", err)
+				}
+			}()
+
 			if cmd.Flags().Changed("service") {
 				if configFile == "" || configFile == "-" || scanURL != "" {
 					return errors.New("--service requires a config file and cannot be combined with --url")
@@ -66,7 +76,7 @@ Examples:
 				if err := validate(cmd.Context(), serviceenv.CheckOptions{Binary: binary, ConfigFile: path, Service: service, RequireBuildCompatibility: requireBuildCompatibility}); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
-				cmd.Println("Config validation: OK (valid for pipelock.service configuration environment)")
+				_, _ = fmt.Fprintln(out, "Config validation: OK (valid for pipelock.service configuration environment)")
 				return nil
 			}
 			// Load and validate config
@@ -88,30 +98,30 @@ Examples:
 						return err
 					}
 				}
-				cmd.Println("Config validation: OK")
+				_, _ = fmt.Fprintln(out, "Config validation: OK")
 				if cfg.KillSwitch.APITokenFile != "" && !resolveRuntimeCredentials {
-					cmd.Println("  Runtime credential file not checked; use --service pipelock to validate it in the service environment")
+					_, _ = fmt.Fprintln(out, "  Runtime credential file not checked; use --service pipelock to validate it in the service environment")
 				}
-				cmd.Printf("  Mode:           %s\n", cfg.Mode)
-				cmd.Printf("  Listen:         %s\n", cfg.FetchProxy.Listen)
-				cmd.Printf("  API allowlist:  %d domains\n", len(cfg.APIAllowlist))
-				cmd.Printf("  Blocklist:      %d patterns\n", len(cfg.FetchProxy.Monitoring.Blocklist))
-				cmd.Printf("  DLP patterns:   %d rules\n", len(cfg.DLP.Patterns))
-				cmd.Printf("  Entropy thresh: %.1f bits\n", cfg.FetchProxy.Monitoring.EntropyThreshold)
-				cmd.Printf("  Max URL length: %d bytes\n", cfg.FetchProxy.Monitoring.MaxURLLength)
+				_, _ = fmt.Fprintf(out, "  Mode:           %s\n", cfg.Mode)
+				_, _ = fmt.Fprintf(out, "  Listen:         %s\n", cfg.FetchProxy.Listen)
+				_, _ = fmt.Fprintf(out, "  API allowlist:  %d domains\n", len(cfg.APIAllowlist))
+				_, _ = fmt.Fprintf(out, "  Blocklist:      %d patterns\n", len(cfg.FetchProxy.Monitoring.Blocklist))
+				_, _ = fmt.Fprintf(out, "  DLP patterns:   %d rules\n", len(cfg.DLP.Patterns))
+				_, _ = fmt.Fprintf(out, "  Entropy thresh: %.1f bits\n", cfg.FetchProxy.Monitoring.EntropyThreshold)
+				_, _ = fmt.Fprintf(out, "  Max URL length: %d bytes\n", cfg.FetchProxy.Monitoring.MaxURLLength)
 				if cfg.MCPDoor.Enabled {
 					switch cfg.MCPDoor.Mode {
 					case config.MCPDoorJWT:
-						cmd.Println("  MCP door: local JWT verification with operator-pinned public JWKS")
+						_, _ = fmt.Fprintln(out, "  MCP door: local JWT verification with operator-pinned public JWKS")
 					case config.MCPDoorIntrospection:
-						cmd.Println("  MCP door: online introspection with a client secret")
+						_, _ = fmt.Fprintln(out, "  MCP door: online introspection with a client secret")
 					}
-					cmd.Println("  Verifier material: checked locally with the listener's own startup check")
-					cmd.Println("  Issuer acceptance of that material, OAuth discovery, issuer reachability and end-to-end calls: not tested")
+					_, _ = fmt.Fprintln(out, "  Verifier material: checked locally with the listener's own startup check")
+					_, _ = fmt.Fprintln(out, "  Issuer acceptance of that material, OAuth discovery, issuer reachability and end-to-end calls: not tested")
 				}
 			} else {
 				cfg = config.Defaults()
-				cmd.Println("Using default config (no --config specified)")
+				_, _ = fmt.Fprintln(out, "Using default config (no --config specified)")
 			}
 
 			// Surface the validator's own advisory warnings. Load()
@@ -129,7 +139,7 @@ Examples:
 			if cfg != nil {
 				if validationWarnings, _ := cfg.ValidateWithWarnings(); len(validationWarnings) > 0 {
 					for _, w := range validationWarnings {
-						cmd.Printf("\n  [WARNING] %s: %s\n", w.Field, w.Message)
+						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s: %s\n", w.Field, w.Message)
 					}
 				}
 			}
@@ -137,15 +147,18 @@ Examples:
 			// Surface semantic advisories (same checks as doctor,
 			// non-fatal so exit 0 is preserved unless already failing).
 			for _, advisory := range checkConfigAdvisories(cfg) {
-				cmd.Printf("\n  [ADVISORY] %s\n", advisory)
+				_, _ = fmt.Fprintf(out, "\n  [ADVISORY] %s\n", advisory)
 			}
 			if advisory := availableUnconfiguredAdvisory(cfg); advisory != "" {
-				cmd.Printf("\n  [INFO] %s\n", advisory)
+				_, _ = fmt.Fprintf(out, "\n  [INFO] %s\n", advisory)
 			}
 
 			// Optionally scan a URL
 			if scanURL != "" {
-				cmd.Printf("\nScanning URL: %s\n", scanURL)
+				_, _ = fmt.Fprintf(out, "\nScanning URL: %s\n", scanURL)
+				// Show progress before the scan. The writer retains any
+				// error for the final flush even if this one fails.
+				_ = out.Flush()
 				bundleResult := rules.MergeIntoConfig(cfg, cliutil.Version)
 				for _, e := range bundleResult.Errors {
 					cmd.PrintErrf("pipelock: warning: bundle %s: %s\n", e.Name, e.Reason)
@@ -160,13 +173,13 @@ Examples:
 				defer sc.Close()
 				result := sc.Scan(cmd.Context(), scanURL)
 				if result.Allowed {
-					cmd.Println("  Result:  ALLOWED")
+					_, _ = fmt.Fprintln(out, "  Result:  ALLOWED")
 				} else {
-					cmd.Println("  Result:  BLOCKED")
-					cmd.Printf("  Scanner: %s\n", result.Scanner)
-					cmd.Printf("  Reason:  %s\n", result.Reason)
+					_, _ = fmt.Fprintln(out, "  Result:  BLOCKED")
+					_, _ = fmt.Fprintf(out, "  Scanner: %s\n", result.Scanner)
+					_, _ = fmt.Fprintf(out, "  Reason:  %s\n", result.Reason)
 				}
-				cmd.Printf("  Score:   %.2f\n", result.Score)
+				_, _ = fmt.Fprintf(out, "  Score:   %.2f\n", result.Score)
 
 				if !result.Allowed {
 					return ErrURLBlocked
@@ -218,6 +231,10 @@ func checkConfigAdvisories(cfg *config.Config) []string {
 		advisories = append(advisories, "this build cannot apply named agent profiles or open their listeners. Use a build with profile support and check the service account's license.")
 	} else if config.ValidateAgentsFunc == nil && len(cfg.Agents["_default"].Listeners) != 0 {
 		advisories = append(advisories, "this build cannot open listeners declared by agent profiles, including _default. Use a build with profile support.")
+	}
+
+	for _, other := range cliutil.ProfileConflictSummary(cfg) {
+		advisories = append(advisories, "a declared profile listener conflicts with "+other+". Choose distinct addresses in the configuration.")
 	}
 
 	// Inert suppress entries (mirrors checkDoctorSuppressEntries).

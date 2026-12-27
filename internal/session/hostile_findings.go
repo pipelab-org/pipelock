@@ -18,6 +18,9 @@ const (
 	FindingWording HostileFindingKind = "prompt_injection_wording"
 	// FindingDLP comes from jsonrpc.ScanVerdict.DLPMatches or A2A DLPFindings.
 	FindingDLP HostileFindingKind = "dlp"
+	// FindingDLPInformational comes from DLP matches the detector classed as not
+	// a secret; see scanner.OnlyNonSecretEvidence.
+	FindingDLPInformational HostileFindingKind = "dlp_informational"
 	// FindingToolPoisoning comes from the MCP tools/list scanner for a structural
 	// fact, such as a confusable name collision. Phrase matches in a listing are
 	// FindingWording.
@@ -56,7 +59,7 @@ func MergeFindingKinds(sets ...[]HostileFindingKind) []HostileFindingKind {
 	for _, set := range sets {
 		for _, kind := range set {
 			switch kind {
-			case FindingWording, FindingDLP, FindingToolPoisoning, FindingToolDrift, FindingToolAcknowledgment,
+			case FindingWording, FindingDLP, FindingDLPInformational, FindingToolPoisoning, FindingToolDrift, FindingToolAcknowledgment,
 				FindingURL, FindingEntropy, FindingToolProvenance, FindingAgentCard,
 				FindingInspectionIncomplete, FindingScanError, FindingSSEEventTooLarge, FindingSSEInvalidUTF8, FindingUnattributed:
 			default:
@@ -98,12 +101,25 @@ func OnlyContentFindings(kinds []HostileFindingKind) bool {
 	}
 	for _, kind := range kinds {
 		switch kind {
-		case FindingDLP, FindingURL, FindingEntropy:
+		case FindingDLP, FindingDLPInformational, FindingURL, FindingEntropy:
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+// onlyWarningFindings reports whether kinds are warnings under the balanced
+// policy: content findings alone, or wording with nothing beside it but
+// informational DLP evidence. That evidence cannot enforce anything, so it does
+// not turn wording into a mixed event.
+func onlyWarningFindings(kinds []HostileFindingKind) bool {
+	if OnlyContentFindings(kinds) {
+		return true
+	}
+	return slices.Contains(kinds, FindingDLPInformational) && OnlyWordingFindings(slices.DeleteFunc(slices.Clone(kinds), func(kind HostileFindingKind) bool {
+		return kind == FindingDLPInformational
+	}))
 }
 
 // HostileFindingKinds returns recorded findings, including conservative recovery
@@ -132,6 +148,8 @@ func DescribeFindingKinds(kinds []HostileFindingKind) string {
 			labels = append(labels, "prompt-injection wording")
 		case FindingDLP:
 			labels = append(labels, "DLP")
+		case FindingDLPInformational:
+			labels = append(labels, "informational DLP")
 		case FindingSSEEventTooLarge:
 			labels = append(labels, "oversize streaming event")
 		case FindingSSEInvalidUTF8:
