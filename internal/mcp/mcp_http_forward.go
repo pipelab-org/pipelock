@@ -1162,7 +1162,10 @@ func RunHTTPProxy(
 		acknowledged := transport.IsHTTPAcknowledgement(respReader)
 		if acknowledged && effect != nil && awaitReply {
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
-		} else if acknowledged && tracker.markToolAcknowledged(frame.ID, registration) {
+		} else if acknowledged && awaitReply && frame.Method == methodToolsCall &&
+			(registration == nil || tracker.markToolAcknowledged(frame.ID, registration)) {
+			// A reused outstanding ID has no registration of its own, so the
+			// shutdown drain can't report this call.
 			logMissingToolReply(safeLogW)
 		}
 		if transport.IsStreamingResponse(respReader) {

@@ -380,6 +380,48 @@ func TestHTTPBridgeAcknowledgedToolGuidance(t *testing.T) {
 	}
 }
 
+// A client can reuse an ID while its first request is still outstanding. The
+// second call has no registration, but its acknowledgement still needs advice.
+func TestHTTPBridgeAcknowledgedToolGuidanceReusedID(t *testing.T) {
+	for _, tc := range []struct {
+		first string
+		want  int
+	}{
+		{methodToolsCall, 2},
+		{methodToolsList, 1},
+	} {
+		t.Run(tc.first, func(t *testing.T) {
+			opts, _ := bridgeFollowupDeferOpts(t)
+			call := map[string]any{"name": "other"}
+			var params any
+			if tc.first == methodToolsCall {
+				params = call
+			}
+			var posts atomic.Int32
+			accept := func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
+				posts.Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}
+			up := bridgeHeaderUpstream(t, accept, accept)
+			var out, logs syncBuffer
+			check := func(stage string) {
+				t.Helper()
+				if got := strings.Count(logs.String(), "Check the destination"); got != tc.want || posts.Load() != 2 {
+					t.Errorf("%s: want %d warnings for 2 requests, got %d for %d", stage, tc.want, got, posts.Load())
+				}
+			}
+			in := &bridgeStepReader{
+				lines:      []string{makeRequest(2, tc.first, params), makeRequest(2, methodToolsCall, call), ""},
+				beforeLast: func() { check("acknowledged") },
+			}
+			if err := RunHTTPProxy(t.Context(), in, &out, &logs, up.URL, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			check("closed")
+		})
+	}
+}
+
 func TestHTTPBridgeDeferredFailureClosesTracking(t *testing.T) {
 	for _, failure := range []string{"send", "scan", "scan_after_reply"} {
 		t.Run(failure, func(t *testing.T) {
