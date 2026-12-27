@@ -53,6 +53,7 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 		advisory            string
 		posixOnly           bool
 		redundantPath       bool
+		externalLink        bool
 	}{
 		{name: "disabled", content: marker, perm: 0o600},
 		{name: "jwt usable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600},
@@ -60,6 +61,8 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 		{name: "jwt usable world-readable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o644},
 		{name: "jwt missing", mode: config.MCPDoorJWT, perm: missing, advisory: unreadable},
 		{name: "jwt not a key set", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable},
+		{name: "jwt unusable with redundant path segment", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable, redundantPath: true},
+		{name: "introspection link outside directory", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600, advisory: unusable, externalLink: true, posixOnly: true},
 		{name: "jwt group-writable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o660, advisory: unusable, posixOnly: true},
 		{name: "introspection usable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600},
 		{name: "introspection usable with redundant path segment", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600, redundantPath: true},
@@ -80,6 +83,13 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 				if err := os.Chmod(file, tc.perm); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.externalLink {
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(file, link); err != nil {
+					t.Fatal(err)
+				}
+				file = link
 			}
 			raw := "mcp_door:\n  enabled: false\n"
 			if tc.mode != "" {
@@ -134,6 +144,17 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 			for _, advisory := range []string{unreadable, unusable} {
 				if strings.Contains(got, advisory) != (advisory == tc.advisory) {
 					t.Errorf("advisory %q present = %t, want %t: %s", advisory, advisory != tc.advisory, advisory == tc.advisory, got)
+				}
+			}
+			if tc.advisory == unusable {
+				hints := []string{"non-empty", "one-line", "8192 bytes", "owner-only"}
+				if tc.mode == config.MCPDoorJWT {
+					hints = []string{"2048 bits", "distinct key IDs", "alg must be RS256", "use must be sig", "public RSA"}
+				}
+				for _, hint := range append(hints, "symlink", "within its directory") {
+					if !strings.Contains(got, hint) {
+						t.Errorf("missing verifier guidance %q", hint)
+					}
 				}
 			}
 			if tc.advisory != "" && !strings.Contains(got, file) {

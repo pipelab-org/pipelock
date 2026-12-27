@@ -339,10 +339,11 @@ func conductorSigningKeyAdvisories(cfg *config.Config) []string {
 // listener from starting. It never contacts the issuer.
 func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
 	field, path := "jwks_file", cfg.JWKSFile
-	needs := "a pinned set of public RSA signing keys that group and other users can't write"
+	needs := "Use a non-empty JWKS of public RSA signing keys of at least 2048 bits with distinct key IDs. " +
+		"If specified, alg must be RS256 and use must be sig. Group and other users must not have write access."
 	if cfg.Mode == config.MCPDoorIntrospection {
 		field, path = "client_secret_file", cfg.ClientSecretFile
-		needs = "a one-line secret of at most 8192 bytes with owner-only permissions"
+		needs = "Use a non-empty one-line secret of at most 8192 bytes with owner-only permissions."
 	}
 	// Use the listener's constructor so check and startup can't disagree about
 	// permissions or contents. It reads the file and makes no connection; the
@@ -366,7 +367,7 @@ func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
 		)}
 	}
 	return []string{fmt.Sprintf(
-		"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start (it needs %s)",
+		"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start. %s A symlink must resolve within its directory.",
 		field, path, needs,
 	)}
 }
