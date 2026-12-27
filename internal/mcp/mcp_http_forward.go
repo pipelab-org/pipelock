@@ -139,6 +139,8 @@ func (o MCPProxyOpts) finishV3HTTPAcknowledgement(ctx context.Context, logW io.W
 	o.finishV3Send(ctx, logW, effect, true)
 	if pending, ok := tracker.takeOwnedOutcome(id, registration); ok {
 		pending.settle(logW, o, "forwarded", -1, "upstream_acknowledged")
+		// A later reply can no longer be matched to this call.
+		pending.warnMissingToolReply(logW)
 	}
 }
 

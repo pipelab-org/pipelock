@@ -363,6 +363,36 @@ func TestMCPV3UnpairedReplyRemainsWithheld(t *testing.T) {
 	}
 }
 
+// An upstream can accept a call without answering it. V3 then retires the
+// request ID, so the shutdown drain has nothing left to report.
+func TestMCPV3AcknowledgedCallWithoutReplyGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, request string
+		want          int
+	}{
+		{methodToolsCall, jsonToolsCallEcho, 1},
+		{methodToolsList, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer upstream.Close()
+			opts, _, client := localMCPReceiptFixture(t, v3MCPMatrixRow{}, transportMCPHTTP)
+			var logs syncBuffer
+			if err := RunHTTPProxy(t.Context(), strings.NewReader(tc.request+"\n"), client, &logs, upstream.URL, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := client.output.String(); got != "" {
+				t.Fatalf("unexpected client reply %q", got)
+			}
+			if got := strings.Count(logs.String(), "Check the destination"); got != tc.want {
+				t.Fatalf("want %d recovery warnings, got %d: %s", tc.want, got, logs.String())
+			}
+		})
+	}
+}
+
 // V3 consumes the request ID before it writes an early refusal, so a client
 // that has gone away leaves nothing for the pending-request drain to report.
 func TestMCPV3EarlyDenialWriteFailureGuidance(t *testing.T) {
