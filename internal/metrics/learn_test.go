@@ -164,6 +164,9 @@ func TestSetUnclassifiedRate_OverwritesPreviousValue(t *testing.T) {
 	m := New()
 
 	m.SetUnclassifiedRate(0.5)
+	if got := testutil.ToFloat64(m.learnUnclassifiedRate); got != 0.5 {
+		t.Errorf("unclassified rate before overwrite = %v, want 0.5", got)
+	}
 	m.SetUnclassifiedRate(0.05)
 
 	if got := testutil.ToFloat64(m.learnUnclassifiedRate); got != 0.05 {

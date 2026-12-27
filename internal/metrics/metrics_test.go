@@ -148,9 +148,7 @@ func TestPrometheusHandler(t *testing.T) {
 	if !strings.Contains(text, `result="blocked"`) {
 		t.Error("expected blocked label in /metrics output")
 	}
-	if !strings.Contains(text, "pipelock_request_duration_seconds") {
-		t.Error("expected pipelock_request_duration_seconds in /metrics output")
-	}
+	checkExportedSample(t, text, "pipelock_request_duration_seconds_count 2")
 	if !strings.Contains(text, "pipelock_scanner_hits_total") {
 		t.Error("expected pipelock_scanner_hits_total in /metrics output")
 	}
@@ -549,16 +547,7 @@ func TestRecordTunnelBlocked(t *testing.T) {
 	m.RecordTunnelBlocked(testAgent)
 	m.RecordTunnelBlocked(testAgent)
 
-	// Verify the Prometheus counter was incremented (check via /metrics)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-	if !strings.Contains(text, `pipelock_tunnels_total{agent="test-agent",result="blocked"}`) {
-		t.Error("expected pipelock_tunnels_total with blocked and agent labels in /metrics output")
-	}
+	checkExportedSample(t, scrapeMetrics(t, m), `pipelock_tunnels_total{agent="test-agent",result="blocked"} 2`)
 }
 
 func TestIncrDecrActiveTunnels(t *testing.T) {
@@ -593,25 +582,11 @@ func TestPrometheusHandler_TunnelMetrics(t *testing.T) {
 	m.RecordTunnel(5*time.Second, 4096, testAgent)
 	m.IncrActiveTunnels()
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-
-	if !strings.Contains(text, "pipelock_tunnels_total") {
-		t.Error("expected pipelock_tunnels_total in /metrics output")
-	}
-	if !strings.Contains(text, "pipelock_tunnel_duration_seconds") {
-		t.Error("expected pipelock_tunnel_duration_seconds in /metrics output")
-	}
-	if !strings.Contains(text, "pipelock_tunnel_bytes_total") {
-		t.Error("expected pipelock_tunnel_bytes_total in /metrics output")
-	}
-	if !strings.Contains(text, "pipelock_active_tunnels") {
-		t.Error("expected pipelock_active_tunnels in /metrics output")
-	}
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, `pipelock_tunnels_total{agent="test-agent",result="completed"} 1`)
+	checkExportedSample(t, body, "pipelock_tunnel_duration_seconds_sum 5")
+	checkExportedSample(t, body, "pipelock_tunnel_bytes_total 4096")
+	checkExportedSample(t, body, "pipelock_active_tunnels 1")
 }
 
 func TestConcurrentTunnelAccess(t *testing.T) {
@@ -639,6 +614,7 @@ func TestConcurrentTunnelAccess(t *testing.T) {
 		t.Errorf("expected 50 tunnels, got %d", m.tunnelCount)
 	}
 	m.mu.Unlock()
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_active_tunnels 0")
 }
 
 func TestStatsHandler_IncludesSessionData(t *testing.T) {
@@ -741,15 +717,9 @@ func TestRecordWSStats(t *testing.T) {
 	m.PrometheusHandler().ServeHTTP(w, req)
 	body, _ := io.ReadAll(w.Body)
 	text := string(body)
-	if !strings.Contains(text, "pipelock_ws_duration_seconds") {
-		t.Error("expected pipelock_ws_duration_seconds in /metrics")
-	}
-	if !strings.Contains(text, `pipelock_ws_bytes_total{direction="client_to_server"}`) {
-		t.Error("expected ws_bytes_total client_to_server")
-	}
-	if !strings.Contains(text, `pipelock_ws_bytes_total{direction="server_to_client"}`) {
-		t.Error("expected ws_bytes_total server_to_client")
-	}
+	checkExportedSample(t, text, "pipelock_ws_duration_seconds_sum 5")
+	checkExportedSample(t, text, `pipelock_ws_bytes_total{direction="client_to_server"} 1024`)
+	checkExportedSample(t, text, `pipelock_ws_bytes_total{direction="server_to_client"} 2048`)
 }
 
 func TestIncrDecrActiveWS(t *testing.T) {
@@ -766,17 +736,9 @@ func TestRecordWSFrame(t *testing.T) {
 	m.RecordWSFrame("binary")
 	m.RecordWSFrame("text")
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	w := httptest.NewRecorder()
-	m.PrometheusHandler().ServeHTTP(w, req)
-	body, _ := io.ReadAll(w.Body)
-	text := string(body)
-	if !strings.Contains(text, `pipelock_ws_frames_total{type="text"}`) {
-		t.Error("expected ws_frames_total with text type")
-	}
-	if !strings.Contains(text, `pipelock_ws_frames_total{type="binary"}`) {
-		t.Error("expected ws_frames_total with binary type")
-	}
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, `pipelock_ws_frames_total{type="text"} 2`)
+	checkExportedSample(t, body, `pipelock_ws_frames_total{type="binary"} 1`)
 }
 
 func TestRecordWSScanHit(t *testing.T) {
@@ -872,6 +834,7 @@ func TestConcurrentSessionMetrics(t *testing.T) {
 		t.Errorf("expected 50 escalations, got %d", m.sessionEscalationCount)
 	}
 	m.mu.Unlock()
+	checkExportedSample(t, scrapeMetrics(t, m), "pipelock_sessions_active 10")
 }
 
 func TestRecordKillSwitchDenial(t *testing.T) {
@@ -955,6 +918,11 @@ func TestConcurrentWSMetrics(t *testing.T) {
 		t.Errorf("expected 50 WS completions, got %d", m.wsConnectionCount)
 	}
 	m.mu.Unlock()
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, "pipelock_ws_active_connections 0")
+	checkExportedSample(t, body, "pipelock_ws_duration_seconds_count 50")
+	checkExportedSample(t, body, `pipelock_ws_bytes_total{direction="client_to_server"} 5000`)
+	checkExportedSample(t, body, `pipelock_ws_bytes_total{direction="server_to_client"} 10000`)
 }
 
 func TestRegisterKillSwitchState(t *testing.T) {
@@ -1272,21 +1240,12 @@ func TestConcurrentTLSMetrics(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Verify counters via /metrics (no panics, correct registration).
-	handler := m.PrometheusHandler()
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	body := rec.Body.String()
-
-	if !strings.Contains(body, "pipelock_tls_intercept_total") {
-		t.Error("expected pipelock_tls_intercept_total in /metrics after concurrent writes")
-	}
-	if !strings.Contains(body, "pipelock_tls_request_blocked_total") {
-		t.Error("expected pipelock_tls_request_blocked_total in /metrics after concurrent writes")
-	}
-	if !strings.Contains(body, "pipelock_tls_response_blocked_total") {
-		t.Error("expected pipelock_tls_response_blocked_total in /metrics after concurrent writes")
-	}
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, `pipelock_tls_intercept_total{outcome="success"} 50`)
+	checkExportedSample(t, body, "pipelock_tls_cert_cache_size 10")
+	checkExportedSample(t, body, `pipelock_tls_handshake_duration_seconds_count{side="client"} 50`)
+	checkExportedSample(t, body, `pipelock_tls_request_blocked_total{reason="dlp"} 50`)
+	checkExportedSample(t, body, `pipelock_tls_response_blocked_total{reason="injection"} 50`)
 }
 
 func TestPrometheusHandler_TLSMetrics(t *testing.T) {
@@ -1297,21 +1256,15 @@ func TestPrometheusHandler_TLSMetrics(t *testing.T) {
 	m.RecordTLSRequestBlocked("dlp")
 	m.RecordTLSResponseBlocked("injection")
 
-	handler := m.PrometheusHandler()
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	body := rec.Body.String()
-
-	for _, metric := range []string{
-		"pipelock_tls_intercept_total",
-		"pipelock_tls_cert_cache_size",
-		"pipelock_tls_handshake_duration_seconds",
-		"pipelock_tls_request_blocked_total",
-		"pipelock_tls_response_blocked_total",
+	body := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`pipelock_tls_intercept_total{outcome="success"} 1`,
+		"pipelock_tls_cert_cache_size 5",
+		`pipelock_tls_handshake_duration_seconds_count{side="client"} 1`,
+		`pipelock_tls_request_blocked_total{reason="dlp"} 1`,
+		`pipelock_tls_response_blocked_total{reason="injection"} 1`,
 	} {
-		if !strings.Contains(body, metric) {
-			t.Errorf("expected %s in /metrics output", metric)
-		}
+		checkExportedSample(t, body, want)
 	}
 }
 
@@ -1320,25 +1273,9 @@ func TestRequestsTotalAgentLabel(t *testing.T) {
 	m.RecordAllowed(time.Millisecond, testAgentAlt)
 	m.RecordBlocked("evil.com", "dlp", time.Millisecond, testAgent)
 
-	gathering, err := m.Registry().Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, mf := range gathering {
-		if mf.GetName() == "pipelock_requests_total" {
-			for _, metric := range mf.GetMetric() {
-				for _, label := range metric.GetLabel() {
-					if label.GetName() == "agent" {
-						found = true
-					}
-				}
-			}
-		}
-	}
-	if !found {
-		t.Error("expected agent label on pipelock_requests_total")
-	}
+	body := scrapeMetrics(t, m)
+	checkExportedSample(t, body, fmt.Sprintf(`pipelock_requests_total{agent=%q,result="allowed"} 1`, testAgentAlt))
+	checkExportedSample(t, body, fmt.Sprintf(`pipelock_requests_total{agent=%q,result="blocked"} 1`, testAgent))
 }
 
 func TestStatsHandler_PerAgentBreakdown(t *testing.T) {
@@ -1709,6 +1646,8 @@ func TestConcurrentScanAPIMetrics(t *testing.T) {
 			t.Errorf("expected %s in /metrics after concurrent writes", metric)
 		}
 	}
+	// The inflight gauge is exported even at zero, so check its balanced value.
+	checkExportedSample(t, body, "pipelock_scan_api_inflight_requests 0")
 }
 
 func TestSetCEEStatsFunc_NilReceiver(t *testing.T) {
