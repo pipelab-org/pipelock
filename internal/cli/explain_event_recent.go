@@ -24,6 +24,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -500,7 +501,11 @@ func explainEventShortReason(report explainEventReport) string {
 			return "encrypted connection allowed; contents not covered by this record"
 		}
 		return "no blocking finding"
-	case explainEventOutcomeBlocked, explainEventOutcomeWarned:
+	case explainEventOutcomeBlocked:
+		if reason := explainEventResponseRefusalReason(report); reason != "" {
+			return "response withheld: " + reason
+		}
+	case explainEventOutcomeWarned:
 	case "":
 		if explainEventSentWithoutDecision(report) {
 			return "request sent upstream; no final decision recorded"
@@ -534,6 +539,9 @@ func explainEventFindingReason(report explainEventReport) string {
 	if report.unfinished {
 		return explainEventUnfinishedSummary
 	}
+	if summary, ok := explainEventQueryDestinationReason(report); ok {
+		return summary
+	}
 	switch report.Scanner {
 	case scanner.AuditTaintPolicy:
 		// Intercepted requests include the standard detail in parentheses.
@@ -545,12 +553,18 @@ func explainEventFindingReason(report explainEventReport) string {
 	case scanner.ScannerSSRFMetadata:
 		return "cloud credential service address"
 	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+		if report.destinationUnverified {
+			return "destination could not be verified"
+		}
 		return "private or internal network address"
 	case scanner.ScannerBlocklist:
 		return "destination is on the blocklist"
 	case scanner.ScannerAllowlist:
 		return "destination is not on the allowlist"
 	case scanner.ScannerRateLimit:
+		if report.Reason == scanner.WebSocketCapacityReason {
+			return report.Reason
+		}
 		return "too many requests in a short time"
 	case scanner.ScannerDataBudget:
 		if report.mcpDirection == "input" {
@@ -563,6 +577,38 @@ func explainEventFindingReason(report explainEventReport) string {
 		return report.Reason
 	}
 	return "no reason recorded"
+}
+
+func explainEventQueryDestinationReason(report explainEventReport) (string, bool) {
+	origin, databaseURI, ok := scanner.URLQueryDestinationOrigin(report.Reason)
+	if !ok {
+		return "", false
+	}
+	if databaseURI {
+		switch report.Scanner {
+		case scanner.ScannerSSRFMetadata:
+			return origin + "a cloud credential service address", true
+		case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+			return origin + "a restricted destination", true
+		default:
+			return "", false
+		}
+	}
+	switch report.Scanner {
+	case scanner.ScannerSSRFMetadata:
+		return origin + ": cloud credential service address", true
+	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+		if report.destinationUnverified {
+			return origin + ": destination could not be verified", true
+		}
+		return origin + ": restricted destination address", true
+	case scanner.ScannerBlocklist:
+		return origin + " is on the blocklist", true
+	case scanner.ScannerAllowlist:
+		return origin + " is not on the allowlist", true
+	default:
+		return "", false
+	}
 }
 
 // A response block says what Pipelock withheld. It cannot establish whether
@@ -617,6 +663,23 @@ func explainEventIsTunnel(report explainEventReport) bool {
 	return report.Event == string(audit.EventTunnelOpen) || report.Event == string(audit.EventWSOpen)
 }
 
+// The browser-cache check also refuses some requests before sending them, and
+// its action records use the same response_incomplete pattern for both.
+func explainEventResponseRefusalReason(report explainEventReport) string {
+	switch {
+	case report.Scanner == scanner.AuditA2AResponse:
+		return explainEventFindingReason(report)
+	case report.Event != string(audit.EventBlocked) || report.Scanner != "browser_cache":
+		return ""
+	case report.Reason == string(blockreason.ResponseIncomplete):
+		return "upstream response was incomplete"
+	case report.Reason == scanner.UnboundPartialResponseReason, report.Reason == scanner.UnboundNotModifiedResponseReason:
+		return report.Reason
+	default:
+		return ""
+	}
+}
+
 // explainEventPlainSummary is the short answer at the top of the report.
 func explainEventPlainSummary(report explainEventReport) string {
 	if report.hook {
@@ -631,6 +694,9 @@ func explainEventPlainSummary(report explainEventReport) string {
 	}
 	switch report.Outcome {
 	case explainEventOutcomeBlocked:
+		if reason := explainEventResponseRefusalReason(report); reason != "" {
+			return fmt.Sprintf("Pipelock withheld a response from %s: %s.", where, reason)
+		}
 		return fmt.Sprintf("Pipelock stopped a request to %s: %s.", where, explainEventShortReason(report))
 	case explainEventOutcomeWarned:
 		return fmt.Sprintf("Pipelock recorded a warning for a request to %s: %s.", where, explainEventShortReason(report))

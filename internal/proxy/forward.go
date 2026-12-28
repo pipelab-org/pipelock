@@ -227,6 +227,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected CONNECT: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportConnect, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitConnectReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -261,6 +262,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		// enforcement timeline from receipts sees the request resolved
 		// to a verdict rather than vanishing.
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportConnect, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, detail: audit.BlockDetail{Class: audit.BlockClassInfrastructureError}, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitConnectReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -653,6 +655,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			return
 		}
 		info, status := sr.blockResponse()
+		logSessionProfilingRefusal(r.Context(), p.logger, earlyRefusal{reason: sr.Detail, clientIP: clientIP, requestID: requestID, agent: agent})
 		writeBlockedError(w,
 			info.WithRequestID(requestID), sr.Detail, status)
 		return
@@ -837,6 +840,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// Check tunnel capacity
 	sem := getTunnelSemaphore()
 	if !sem.TryAcquire() {
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scanner.AuditTunnelCapacity, reason: "too many active tunnels", detail: audit.BlockDetail{Class: audit.BlockClassProtective}, clientIP: clientIP, requestID: requestID, agent: agent})
 		writeBlockedError(w,
 			blockInfoFor(blockreason.RateLimit, "tunnel_capacity").WithRequestID(requestID),
 			"too many active tunnels", http.StatusServiceUnavailable)
@@ -1496,6 +1500,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected forward: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportForward, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitForwardReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -1522,6 +1527,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	r, _ = attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportForward, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, detail: audit.BlockDetail{Class: audit.BlockClassInfrastructureError}, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitForwardReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -1606,6 +1612,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		evidence.sentURLResult(httpTarget, sc, targetURL, withoutAgentHint(r.URL), result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
 	p.metrics.RecordURLDecisions(TransportForward, result.Decisions)
+	checkedURL := ""
+	if result.Allowed {
+		checkedURL = targetURL
+	}
 	if replayUsed && result.Allowed {
 		shard := selectedReceiptShard
 		shard.Transport = TransportForward
@@ -1653,8 +1663,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if reason == "" {
 				reason = "a2a: header finding"
 			}
-			p.logger.LogAnomaly(actx, "a2a_header", reason, 0)
 			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
+				logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: "a2a_header", reason: reason, clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
 				// Taint fields omitted: forwardTaint is computed after A2A header scanning.
 				emitForwardReceipt(receipt.EmitOpts{
@@ -1673,6 +1683,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					"blocked: "+reason, http.StatusForbidden)
 				return
 			}
+			p.logger.LogAnomaly(actx, "a2a_header", reason, 0)
 		}
 	}
 
@@ -1840,6 +1851,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			denyForwardCapacity()
 		} else {
 			info, status := sr.blockResponse()
+			logSessionProfilingRefusal(r.Context(), p.logger, earlyRefusal{reason: sr.Detail, clientIP: clientIP, requestID: requestID, agent: agent})
 			writeBlockedError(w,
 				info.WithRequestID(requestID), sr.Detail, status)
 		}
@@ -1935,6 +1947,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				break // Match once the complete outbound request is available.
 			}
 			blockReason := taintAskRefusalReason(forwardTaint.Result.Reason)
+			// The taint_decision line records only that approval was needed.
+			logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scanner.AuditTaintPolicy, reason: blockReason, clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent})
 			emitForwardReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
@@ -2919,6 +2933,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				blockReason := taintAskRefusalReason(taskTaint.Result.Reason)
 				if forwardDeferredBodyOverride {
+					p.logger.LogBlocked(actx, scanner.AuditTaintPolicy, blockReason)
 					forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: blockReason}
 					emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 						ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
@@ -3945,8 +3960,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if a2aReason == "" {
 					a2aReason = "a2a: response finding"
 				}
-				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
 				if a2aBlocked {
+					p.logger.LogBlocked(actx, "a2a_response", a2aReason)
 					p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_response", time.Since(start), agentLabel)
 					emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 						ActionID:            actionID,
@@ -3976,6 +3991,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					outcomeReason = "a2a_response"
 					return
 				}
+				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
 				evidence := withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: a2aAction, Layer: "a2a_response", Pattern: a2aReason, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {

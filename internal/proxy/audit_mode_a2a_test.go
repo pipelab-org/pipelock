@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -19,17 +22,17 @@ import (
 // is the subject. A core credential and an incomplete nested body stay
 // refused. A blocklisted URL inside the A2A body or extension header is
 // delivered. On the forward path a refusal increments pipelock_requests_total
-// and writes a block receipt. The forward response and header refusals log
-// anomaly. On the intercept path the same refusals log blocked and
-// intercept_http, increment the TLS block counter, and write a block receipt.
+// and writes a block receipt and a blocked event. On the intercept path
+// the same refusals log blocked and intercept_http, increment the TLS
+// block counter, and write a block receipt.
 func TestAuditModeA2ARefusals(t *testing.T) {
 	core := auditFloorValue("core")
 	benign := `{"text":"hello"}`
 	deep := nestedAuditPayload(70)
 	policy := `{"url":"https://blocked.example/message"}`
 	forwardRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
-	forwardResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "anomaly", blockMetrics: "pipelock_requests_total", blockReceipt: true}
-	forwardHeaderRefused := auditModeObservation{status: http.StatusForbidden, events: "anomaly", blockMetrics: "pipelock_requests_total", blockReceipt: true}
+	forwardResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
+	forwardHeaderRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
 	forwardReleased := auditModeObservation{status: http.StatusOK, delivered: true, upstream: 1, events: "anomaly,forward_http"}
 	interceptRequestRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked,intercept_http", blockMetrics: "pipelock_tls_request_blocked_total", blockReceipt: true}
 	interceptResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "blocked,intercept_http", blockMetrics: "pipelock_tls_response_blocked_total", blockReceipt: true}
@@ -85,7 +88,15 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 				if tc.header != "" {
 					req.Header.Set("A2A-Extensions", tc.header)
 				}
+				if tc.name == "forward header core" {
+					req.URL.RawQuery = "token=" + core
+					req.Header.Set(AgentHeader, "review-agent-marker")
+				}
 				rig.proxy.handleForwardHTTP(w, req)
+				if tc.name == "forward header core" {
+					assertA2AHeaderRefusalContext(t, rig.logs.String(), w.Header().Get(blockreason.HeaderRequestID), core)
+					requireNoCallerLabel(t, rig.logs, "review-agent-marker")
+				}
 			} else {
 				handler := newInterceptHandler(&InterceptContext{
 					TargetHost: "peer.example", TargetPort: "443", Config: rig.proxy.cfgPtr.Load(),
@@ -109,6 +120,37 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 			delivered := w.Code == http.StatusOK && !strings.Contains(w.Body.String(), `"blocked":true`)
 			assertAuditMode(t, rig.observation(t, w.Code, delivered, hits.Load()), tc.want)
 		})
+	}
+}
+
+func assertA2AHeaderRefusalContext(t *testing.T, logs, requestID, credential string) {
+	t.Helper()
+	if requestID == "" {
+		t.Fatal("refusal did not return a request ID")
+	}
+	if strings.Contains(logs, credential) {
+		t.Fatal("audit log contains the test credential")
+	}
+	blocked := 0
+	for line := range strings.Lines(logs) {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode audit line: %v", err)
+		}
+		if entry["event"] != string(audit.EventBlocked) || entry["scanner"] != "a2a_header" || entry["request_id"] != requestID {
+			continue
+		}
+		blocked++
+		if entry["client_ip"] == nil || entry["reason"] != "a2a: A2A-Extensions header contains blocked URI" {
+			t.Errorf("refusal lost diagnostic context: ip=%v reason=%v", entry["client_ip"], entry["reason"])
+		}
+		// The address failed its own check, so the line leaves it out.
+		if entry["method"] != "" || entry["url"] != nil || entry["agent"] != nil {
+			t.Errorf("refusal logged unchecked request fields: method=%v url=%v agent=%v", entry["method"], entry["url"], entry["agent"])
+		}
+	}
+	if blocked != 1 {
+		t.Errorf("A2A header block events for the response request ID = %d, want 1", blocked)
 	}
 }
 

@@ -219,6 +219,8 @@ func TestRemediationGuidanceCoversAllLabels(t *testing.T) {
 		AuditBudgetTruncated,
 		AuditTLSResponseBlocked,
 		AuditSessionDeny,
+		AuditRequestScanCapacity,
+		AuditTunnelCapacity,
 		AuditTLSHandshakeError,
 		AuditTLSAuthorityMismatch,
 		DecideInjectionLabel,
@@ -1264,5 +1266,24 @@ func TestGuidanceForResultUserinfoEntropy(t *testing.T) {
 	defer relaxed.Close()
 	if got := relaxed.Scan(t.Context(), "https://reader:"+credential+"@api.vendor.example/"); !got.Allowed {
 		t.Fatalf("documented threshold control did not take effect: %+v", got)
+	}
+}
+
+// These refusals are capacity limits with their own settings. Advice about the
+// per-minute ceilings that share their label would send a person to a setting
+// that changes nothing.
+func TestCapacityRefusalsNameTheirOwnSetting(t *testing.T) {
+	for _, tc := range []struct{ label, reason, want string }{
+		{ScannerDataBudget, RequestBodyTooLargePrefix + "5000 exceeds max_body_bytes (1024)", "request_body_scanning.max_body_bytes"},
+		{ScannerDataBudget, "per-minute data limit", "max_data_per_minute"},
+		{ScannerRateLimit, WebSocketCapacityReason, "websocket_proxy.max_concurrent_connections` and restart Pipelock"},
+		{ScannerRateLimit, "rate limit exceeded", "max_requests_per_minute"},
+		{AuditRequestScanCapacity, "", "reverse_proxy.max_inflight_scan_bytes"},
+		{AuditTunnelCapacity, "", "no setting changes it"},
+	} {
+		guidance, ok := GuidanceForResult(tc.label, tc.reason)
+		if !ok || !strings.Contains(guidance.OperatorKnob, tc.want) || (tc.want != "max_data_per_minute" && strings.Contains(guidance.OperatorKnob, "max_data_per_minute") && tc.label == ScannerDataBudget) {
+			t.Errorf("%s %q: %t %q", tc.label, tc.reason, ok, guidance.OperatorKnob)
+		}
 	}
 }
