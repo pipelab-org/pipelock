@@ -1079,7 +1079,17 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(append(data, '\n')); err != nil {
+		data = append(data, '\n')
+		if m.journalFile != nil {
+			unterminated, err := lacksFinalNewline(f)
+			if err != nil {
+				return err
+			}
+			if unterminated {
+				data = append([]byte{'\n'}, data...)
+			}
+		}
+		if _, err := f.Write(data); err != nil {
 			return err
 		}
 		if err := m.syncFile(f); err != nil {
@@ -1097,6 +1107,24 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 		return m.cfg.JournalWriteGuard(write)
 	}
 	return write()
+}
+
+// lacksFinalNewline reports whether an interrupted write left the last row
+// without its newline. Replay accepts that row, but appending straight after it
+// would join two rows and make every later start refuse the journal.
+func lacksFinalNewline(f *os.File) (bool, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat defer journal: %w", err)
+	}
+	if info.Size() == 0 {
+		return false, nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return false, fmt.Errorf("read end of defer journal: %w", err)
+	}
+	return last[0] != '\n', nil
 }
 
 // syncDir makes the journal's directory entry durable.

@@ -1797,3 +1797,37 @@ func TestManagerUsesLockedJournal(t *testing.T) {
 		t.Fatalf("closed handle: %v", err)
 	}
 }
+
+func TestLockedJournalAppendsAfterUnterminatedRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	const rows = `{"defer_id":"one","action_id":"a","state":"deferred_held"}` + "\n" +
+		`{"defer_id":"two","action_id":"b","state":"deferred_held"}`
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	pending, err := ReadPendingJournal(file)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending=%d, err=%v", len(pending), err)
+	}
+	for _, held := range pending {
+		if err := RecordRestartRecoveryJournal(file, held); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The next start must still be able to read every row.
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+		t.Fatalf("after recovery pending=%d, err=%v", len(pending), err)
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(data), rows+"\n") || strings.Count(string(data), "\n") != 4 {
+		t.Fatalf("journal = %q", data)
+	}
+}
