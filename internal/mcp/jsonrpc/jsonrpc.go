@@ -128,7 +128,11 @@ type ScanVerdict struct {
 	Assessment scanner.InjectionAssessment `json:"-"`
 	// TaintFindingKinds preserves causes behind synthetic response matches.
 	// Runtime metadata only; it does not extend scan output or signed receipts.
-	TaintFindingKinds []string        `json:"-"`
+	TaintFindingKinds []string `json:"-"`
+	// WordingIncomplete reports that the wording scan stopped at a limit without
+	// a finding. Runtime metadata only: it decides whether a refused result may
+	// be rewritten and delivered.
+	WordingIncomplete bool            `json:"-"`
 	Line              int             `json:"line"`
 	ID                json.RawMessage `json:"id"`
 	Clean             bool            `json:"clean"`

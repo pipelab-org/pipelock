@@ -2399,7 +2399,7 @@ func stripResponseWithOptions(line []byte, sc *scanner.Scanner, ctx context.Cont
 // rests on DLP findings alone qualifies, and the rewritten message must pass the
 // same scan that refused the original.
 func maskReceivedURLValues(line []byte, verdict jsonrpc.ScanVerdict, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) []byte {
-	if len(verdict.Matches) > 0 || scanner.HasInspectionLimit(verdict.DLPMatches) || !scanner.HasEnforcingMatch(verdict.DLPMatches) || !singleTextResult(line) {
+	if len(verdict.Matches) > 0 || verdict.WordingIncomplete || scanner.HasInspectionLimit(verdict.DLPMatches) || !scanner.HasEnforcingMatch(verdict.DLPMatches) || !singleTextResult(line) {
 		return nil
 	}
 	var rules []string
@@ -2416,7 +2416,7 @@ func maskReceivedURLValues(line []byte, verdict jsonrpc.ScanVerdict, sc *scanner
 	opts.OnDroppedDLP = nil
 	// With no masked-rule credit, coverage requires a complete replacement
 	// with no enforcing finding, including no partial-inspection notice.
-	if checked := ScanResponseOpts(out, sc, opts); checked.Error != "" || len(checked.Matches) > 0 || !scanner.MaskCovers(checked.DLPMatches, nil) {
+	if checked := ScanResponseOpts(out, sc, opts); checked.Error != "" || checked.WordingIncomplete || len(checked.Matches) > 0 || !scanner.MaskCovers(checked.DLPMatches, nil) {
 		return nil
 	}
 	return out

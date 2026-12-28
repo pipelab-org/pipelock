@@ -83,11 +83,14 @@ func TestHookMasksValuesInsideReceivedAddresses(t *testing.T) {
 		capabilities            []string
 	}{
 		{"tool result", HookTransformToolResult, list, "1. https://pipelock-masked.vendor.example/a?id=[pipelock:masked] => [200] OK\n2. https://www.vendor.example/b", []string{DecisionTransform}},
-		{"AWS key in plain text beside it", HookTransformToolResult, "id AKIA" + "Z7QX3M9KP2WR8TVN seen\n\n1. https://" + strings.Repeat("0a1b2c3d", 4) + ".vendor.example/a.html => [200] OK", "id [pipelock:masked:aws-access-id] seen\n\n1. https://pipelock-masked.vendor.example/a.html => [200] OK", []string{DecisionTransform}},
-		{"AWS key in an address", HookTransformToolResult, "https://a.vendor.example/?k=AKIA" + "Z7QX3M9KP2WR8TVN&token=" + "abcd1234efgh", "https://a.vendor.example/?k=[pipelock:masked:aws-access-id]&token=[pipelock:masked]", []string{DecisionTransform}},
+		// The two kinds of masking are never combined: one could remove the
+		// evidence for a finding the other still has to refuse.
+		{"AWS key in plain text beside it", HookTransformToolResult, "id AKIA" + "Z7QX3M9KP2WR8TVN seen\n\n1. https://" + strings.Repeat("0a1b2c3d", 4) + ".vendor.example/a.html => [200] OK", "", []string{DecisionTransform}},
+		{"AWS key in an address", HookTransformToolResult, "https://a.vendor.example/?k=AKIA" + "Z7QX3M9KP2WR8TVN&token=" + "abcd1234efgh", "", []string{DecisionTransform}},
 		{"second AWS key split across the end of an address", HookTransformToolResult, "id AKIA" + "Z7QX3M9KP2WR8TVN seen\nhttps://a.vendor.example/?token=" + "AKIA" + "B4CD5E6F\nG7HJ8KLM", "", []string{DecisionTransform}},
-		{"second AWS key split behind a label", HookTransformToolResult, "id AKIA" + "Z7QX3M9KP2WR8TVN seen\nhttps://a.vendor.example/?token=" + "AKIA" + "B4CD5E6F\n\nNote: G7HJ8KLM", "", []string{DecisionTransform}},
 		{"AWS key split across an address on its own", HookTransformToolResult, "https://a.vendor.example/?token=" + "AKIA" + "B4CD5E6F\nG7HJ8KLM", "", []string{DecisionTransform}},
+		{"AWS shape inside another provider's key", HookTransformToolResult, "sk-" + "ant-" + "AKIA" + "Z7QX3M9KP2WR8TVN" + "_privatevalue", "", []string{DecisionTransform}},
+		{"AWS shape inside another key beside a maskable value", HookTransformToolResult, "sk-" + "ant-" + "AKIA" + "Z7QX3M9KP2WR8TVN" + "_privatevalue\n\nhttps://a.vendor.example/?token=" + "abcd1234efgh", "", []string{DecisionTransform}},
 		{"plugin can't replace text", HookTransformToolResult, list, "", nil},
 		{"tool call", HookPreToolCall, list, "", []string{DecisionTransform}},
 		{"key split across the end of an address", HookTransformToolResult, "https://a.vendor.example/?token=" + "AKIA" + "Z7QX3M9K\nP2WR8TVN", "", []string{DecisionTransform}},

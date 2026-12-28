@@ -5,10 +5,12 @@ package mcp
 
 import (
 	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -117,5 +119,43 @@ func TestForwardScanned_MaskInElevatedSession(t *testing.T) {
 				t.Fatalf("got %s, want masked=%v", out.String(), tc.masked)
 			}
 		})
+	}
+}
+
+// A result is rewritten only when its wording was read to the end, before and
+// after masking.
+func TestMaskNeedsCompleteWordingScan(t *testing.T) {
+	sc := testScannerWithAction(t, config.ActionBlock)
+	address := "https://b.example/?token=" + "abcdefgh1234"
+	line := []byte(makeResponse(9, address))
+	verdict := ScanResponse(line, sc)
+	if verdict.Clean || verdict.WordingIncomplete || maskReceivedURLValues(line, verdict, sc, t.Context(), ResponseScanOptions{}) == nil {
+		t.Fatalf("complete scan: verdict=%+v, want the address masked", verdict)
+	}
+	verdict.WordingIncomplete = true
+	if out := maskReceivedURLValues(line, verdict, sc, t.Context(), ResponseScanOptions{}); out != nil {
+		t.Fatalf("masked after an incomplete wording scan: %s", out)
+	}
+	// Compressed text no scan can read, as a page could carry it.
+	unread := "note=" + base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd"))
+	for name, text := range map[string]string{"clean": unread, "beside a maskable value": unread + "\n\n" + address} {
+		if verdict := ScanResponse([]byte(makeResponse(9, text)), sc); !verdict.WordingIncomplete {
+			t.Errorf("%s: incomplete wording scan was not reported: %+v", name, verdict)
+		}
+	}
+	for _, verdict := range []jsonrpc.ScanVerdict{
+		mergeA2AResponseVerdicts(jsonrpc.ScanVerdict{Clean: true}, jsonrpc.ScanVerdict{WordingIncomplete: true}),
+		mergeA2AResponseVerdicts(jsonrpc.ScanVerdict{WordingIncomplete: true}, jsonrpc.ScanVerdict{Clean: true}),
+	} {
+		if !verdict.WordingIncomplete {
+			t.Error("merging verdicts dropped the incomplete wording scan")
+		}
+	}
+	var out, log bytes.Buffer
+	if _, err := fwdScanned(strings.NewReader(makeResponse(9, unread+"\n\n"+address)+"\n"), &out, &log, sc, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("delivered %s", out.String())
 	}
 }

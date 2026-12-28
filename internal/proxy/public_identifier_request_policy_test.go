@@ -124,3 +124,23 @@ func TestPublicIdentifierPolicyKeepsOtherWarnings(t *testing.T) {
 		t.Fatal("ordinary warning promoted")
 	}
 }
+
+// In audit mode an explicit block refuses nothing, so the logged identifier
+// must not escalate into a refusal either.
+func TestPublicIdentifierAuditModeDoesNotEscalate(t *testing.T) {
+	id := "123456789012-" + strings.Repeat("a1b2", 8) + ".apps.googleusercontent.com"
+	block, audited := config.ActionBlock, false
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.Enforce = &audited
+	cfg.RequestBodyScanning.PatternActions = map[string]string{"Google OAuth Client ID": config.ActionBlock}
+	cfg.AdaptiveEnforcement = config.AdaptiveEnforcement{Enabled: true, Levels: config.EscalationLevels{Elevated: config.EscalationActions{UpgradeWarn: &block}}}
+	r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
+	r.rec = &interceptMockRecorder{level: 1}
+	if r.scanClientText(t.Context(), audit.NewNop(), []byte(id)) || r.scanClientCrossMessageText(t.Context(), audit.NewNop(), []byte(id[:30]), []byte(id[30:])) {
+		t.Error("a logged client ID escalated into a refusal in audit mode")
+	}
+	if !r.scanClientText(t.Context(), audit.NewNop(), []byte("https://b.example/?token="+"abcdefgh1234")) {
+		t.Error("another finding no longer escalates")
+	}
+}

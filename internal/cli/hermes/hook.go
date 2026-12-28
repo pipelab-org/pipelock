@@ -617,32 +617,15 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		// JSON card scan, injection scan and scan errors, even if removing a
 		// URL value would make the replacement scan clean.
 		if masking && urlMaskable && !partialEncoded && !resp.InspectionIncomplete {
-			var masked string
-			keys := len(spans) > 0
-			if keys {
-				// Mask complete AWS keys first and judge what is left on its own.
-				// One may hide another that is split across the end of an
-				// address, and masking the address would then deliver the rest.
-				if rawSpansHideSplitAWSKey(ctx, sc, text, spans) {
-					return blockDecision(strings.Join(reasons, "; "))
+			if masked, rules := sc.MaskReceivedURLValues(ctx, text); len(rules) > 0 && scanner.MaskCovers(enforced, rules) {
+				raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
+				checked := scanCombinedViews(ctx, sc, hookScanViews{
+					text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true,
+				}, surface, dir)
+				if checked.Decision == "" && ctx.Err() == nil {
+					reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
+					return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
 				}
-				masked = maskInboundSpans(text, spans)
-			} else {
-				var rules []string
-				if masked, rules = sc.MaskReceivedURLValues(ctx, text); len(rules) == 0 || !scanner.MaskCovers(enforced, rules) {
-					return blockDecision(strings.Join(reasons, "; "))
-				}
-			}
-			raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
-			checked := scanCombinedViews(ctx, sc, hookScanViews{
-				text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true, transform: keys,
-			}, surface, dir)
-			if checked.Decision == DecisionTransform {
-				masked = checked.Result
-			}
-			if checked.Decision != DecisionBlock && ctx.Err() == nil {
-				reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
-				return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
 			}
 		}
 		return blockDecision(strings.Join(reasons, "; "))
