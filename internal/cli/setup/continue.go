@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 	"github.com/spf13/cobra"
@@ -109,7 +110,12 @@ func runContinue(cmd *cobra.Command, path, mcpDir string, dryRun bool, configFil
 	if err != nil {
 		return err
 	}
-	configFile = discoverConfigForWrap(cmd, configFile)
+	if !remove {
+		configFile, err = cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), configFile, "--config")
+		if err != nil {
+			return err
+		}
+	}
 	targets := []string{configPath}
 	entries, err := os.ReadDir(filepath.Clean(blocksDir))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

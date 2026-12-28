@@ -18,35 +18,6 @@ import (
 	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
-// discoverConfigForWrap returns the configFile to pass into the wrapped MCP
-// proxy invocation. If the operator already supplied --config, that wins.
-// Otherwise we look for the standard pipelock config locations and embed the
-// first match in the wrapped argv. Without this auto-discovery the spawned
-// subprocess would run on built-in defaults: MCP scanning turns itself on, but
-// the operator's settings are ignored and no receipts are recorded.
-func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
-	return discoverConfigForWrapWith(cmd, configFile, cliutil.DiscoverConfigPath)
-}
-
-// discoverConfigForWrapWith takes the config lookup so tests don't depend on
-// what is installed on the machine running them.
-func discoverConfigForWrapWith(cmd *cobra.Command, configFile string, discover func() string) string {
-	if configFile != "" {
-		clean, err := filepath.Abs(filepath.Clean(configFile))
-		if err != nil {
-			return filepath.Clean(configFile)
-		}
-		return clean
-	}
-	if discovered := discover(); discovered != "" {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Using config %s for the wrapped MCP proxy.\n", discovered)
-		return discovered
-	}
-	_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
-		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config explicitly or place a config at one of the standard locations to use your own settings.")
-	return ""
-}
-
 // vscodeMCPConfig represents the VS Code .vscode/mcp.json file structure.
 // Top-level key is "servers" (not "mcpServers" like Cursor).
 // Inputs and other unknown fields are preserved via rawFields.
@@ -277,11 +248,10 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 		return err
 	}
 
-	// Auto-discover the operator's pipelock.yaml when --config was not passed.
-	// Without this, the spawned MCP proxy loads config.Defaults() with MCP
-	// scanning and the flight recorder disabled - the wrap would look correct
-	// while silently providing no scanning. See discoverConfigForWrap below.
-	configFile = discoverConfigForWrap(cmd, configFile)
+	configFile, err = cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), configFile, "--config")
+	if err != nil {
+		return err
+	}
 
 	// Find pipelock binary path.
 	exe, err := os.Executable()

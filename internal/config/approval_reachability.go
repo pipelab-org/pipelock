@@ -84,7 +84,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	baselineAsk := c.SessionProfiling.Enabled && c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk
 	a2aAsk := c.A2AScanning.Enabled && c.A2AScanning.Action == ActionAsk
 	mcpInputAsk := c.MCPInputScanning.Enabled && c.MCPInputScanning.Action == ActionAsk
-	deferActive := c.hasMCPDeferPolicy()
+	deferActive := c.HasMCPDeferPolicy()
 
 	proxyAdminAPI := c.proxySessionAPIReady(ctx)
 	mcpTaskAPI := c.mcpTaskAPIReady(ctx)
@@ -646,7 +646,8 @@ func (c *Config) assessMCPDeferSurface(surface string, adminAPI bool) ApprovalSu
 	}
 }
 
-func (c *Config) hasMCPDeferPolicy() bool {
+// HasMCPDeferPolicy reports whether an enabled MCP tool policy can hold a call.
+func (c *Config) HasMCPDeferPolicy() bool {
 	if !c.MCPToolPolicy.Enabled {
 		return false
 	}

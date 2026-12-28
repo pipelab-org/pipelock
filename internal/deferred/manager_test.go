@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1385,6 +1386,18 @@ func TestResolveAllKillSwitchBlocksHeldActions(t *testing.T) {
 	}
 }
 
+func TestCloseJournalPreventsLateRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deferred-actions.jsonl")
+	m := NewManager(Config{Enabled: true, JournalPath: path})
+	m.CloseJournal()
+	if err := m.RecordRestartRecovery(HeldAction{DeferID: "late"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("late recovery after close: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late recovery created a journal: %v", err)
+	}
+}
+
 func TestRecordRestartRecoveryClearsPendingJournal(t *testing.T) {
 	path := t.TempDir() + "/deferred-actions.jsonl"
 	m := NewManager(Config{Enabled: true, Timeout: time.Hour, JournalPath: path})
@@ -1754,6 +1767,236 @@ func TestResolveApprovalResultReportsAppliedDecision(t *testing.T) {
 			}
 			if got.ResolutionSource != tt.wantSource {
 				t.Fatalf("resolution source = %q, want %q", got.ResolutionSource, tt.wantSource)
+			}
+		})
+	}
+}
+
+func TestManagerUsesLockedJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	m := NewManager(Config{JournalPath: path})
+	m.UseLockedJournal(file)
+	m.fileSync = func(got *os.File) error {
+		if got != file {
+			t.Fatal("reopened the journal instead of using its locked handle")
+		}
+		return got.Sync()
+	}
+	if err := m.RecordRestartRecovery(HeldAction{DeferID: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	// A failed handle must never cause a second open by pathname.
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordRestartRecoveryJournal(file, HeldAction{DeferID: "two"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed handle: %v", err)
+	}
+}
+
+func TestLockedJournalAppendsAfterUnterminatedRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	const rows = `{"defer_id":"one","action_id":"a","state":"deferred_held"}` + "\n" +
+		`{"defer_id":"two","action_id":"b","state":"deferred_held"}`
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	pending, err := ReadPendingJournal(file)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending=%d, err=%v", len(pending), err)
+	}
+	for _, held := range pending {
+		if err := RecordRestartRecoveryJournal(file, held); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The next start must still be able to read every row.
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+		t.Fatalf("after recovery pending=%d, err=%v", len(pending), err)
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(data), rows+" \n") || strings.Count(string(data), "\n") != 4 {
+		t.Fatalf("journal = %q", data)
+	}
+}
+
+func TestJournalPartialWriteStopsFurtherAppends(t *testing.T) {
+	for _, tc := range []struct {
+		name, row string
+		n         int
+		wantErr   error
+	}{
+		{"fragment", "{}\n", 1, os.ErrClosed},
+		{"part of delimiter", " \n{}\n", 1, nil},
+		{"delimiter only", " \n{}\n", 2, nil},
+		{"delimiter and fragment", " \n{}\n", 3, os.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal")
+			file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			m := NewManager(Config{JournalPath: path})
+			m.UseLockedJournal(file)
+			held := HeldAction{DeferID: "late", ActionID: "call"}
+			if tc.row[0] == ' ' {
+				// The previous append lost only its final newline.
+				if _, err := file.WriteString(`{"state":"deferred_held","defer_id":"late","action_id":"call"}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.writeJournalRow(shortJournalWriter{file, tc.n}, []byte(tc.row)); !errors.Is(err, io.ErrShortWrite) {
+				t.Fatalf("partial write: %v", err)
+			}
+			if err := m.RecordRestartRecovery(held); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("append after partial write: %v", err)
+			}
+			if tc.wantErr == nil {
+				if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+					t.Fatalf("pending=%d after correction: %v", len(pending), err)
+				}
+			}
+		})
+	}
+}
+
+type shortJournalWriter struct {
+	file *os.File
+	n    int
+}
+
+func (w shortJournalWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p[:w.n])
+	return n, errors.Join(err, io.ErrShortWrite)
+}
+
+// A failed allow can still leave a complete row. The refusal must be able to
+// reopen it, or a restart would treat the blocked call as already released.
+func TestJournalMissingNewlineKeepsRefusedReleasePending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	m := NewManager(Config{JournalPath: path})
+	m.UseLockedJournal(file)
+	held := HeldAction{DeferID: "one", ActionID: "call", AfterJournal: func(Resolution) error {
+		return errors.New("corrective receipt failed")
+	}}
+	if err := m.appendJournal(journalEntryFromHeld(held, StateHeld, "")); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal(journalEntryFromHeld(held, StateResolvedAllow, SourceApproval))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeJournalRow(shortJournalWriter{file, len(row)}, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v", err)
+	}
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 1 {
+		t.Fatalf("read an unconfirmed allow as released: pending=%d, err=%v", len(pending), err)
+	}
+	if res := m.blockLateRelease(&held, Resolution{FinalDecision: config.ActionAllow}, ReasonReleaseNotJournaled); res.FinalDecision != config.ActionBlock {
+		t.Fatalf("resolution = %+v", res)
+	}
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 1 {
+		t.Fatalf("after refusal pending=%d, err=%v", len(pending), err)
+	}
+}
+
+// An allow row that lost its newline never released its call. Whatever part of
+// the later writes reaches the disk, a restart must still find the hold.
+func TestJournalUnconfirmedAllowStaysPending(t *testing.T) {
+	refused := HeldAction{DeferID: "one", ActionID: "call"}
+	other := HeldAction{DeferID: "two", ActionID: "other"}
+	var rows []byte
+	for _, entry := range []journalEntry{
+		journalEntryFromHeld(refused, StateHeld, ""),
+		journalEntryFromHeld(other, StateHeld, ""),
+		journalEntryFromHeld(refused, StateResolvedAllow, SourceApproval),
+	} {
+		row, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(append(rows, row...), '\n')
+	}
+	unterminated := string(rows[:len(rows)-1])
+	refusal := journalEntryFromHeld(refused, StateAdmissionRejected, SourceCancel)
+	refusal.RefusalPending = true
+	refusalRow, err := json.Marshal(refusal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockRow, err := json.Marshal(journalEntryFromHeld(refused, StateResolvedBlock, SourceCancel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, journal string
+		closeOther    bool // another hold's row lands first
+		want          int
+	}{
+		{"confirmed", string(rows), false, 1},
+		{"CRLF confirmed", strings.ReplaceAll(string(rows), "\n", "\r\n"), false, 1},
+		{"no newline", unterminated, false, 2},
+		{"part of the correction's delimiter", unterminated + " ", false, 2},
+		{"correction's delimiter only", unterminated + lateDelimiter, false, 2},
+		{"CRLF late delimiter", strings.ReplaceAll(unterminated+lateDelimiter, "\n", "\r\n"), false, 2},
+		{"another row after it", unterminated, true, 1},
+		{"refusal without its newline", unterminated + lateDelimiter + string(refusalRow), true, 1},
+		{"block without its newline", unterminated + lateDelimiter + string(blockRow), true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal")
+			if err := os.WriteFile(path, []byte(tc.journal), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			if tc.closeOther {
+				if err := RecordRestartRecoveryJournal(file, other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending, err := PendingJournal(path)
+			if err != nil || len(pending) != tc.want {
+				t.Fatalf("pending=%d, err=%v, want %d", len(pending), err, tc.want)
+			}
+			data, err := os.ReadFile(filepath.Clean(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := InspectJournalCutover(strings.NewReader(string(data)))
+			if err != nil || state.Pending != tc.want || state.NeedsDelimiter {
+				t.Fatalf("cutover state=%+v, err=%v, want %d pending and no repair", state, err, tc.want)
+			}
+			for _, held := range pending {
+				if err := RecordRestartRecoveryJournal(file, held); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+				t.Fatalf("after recovery pending=%d, err=%v", len(pending), err)
 			}
 		})
 	}

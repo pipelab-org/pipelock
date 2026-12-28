@@ -179,6 +179,7 @@ func TestStreamWriterCutoverCommitsAtFirstStream(t *testing.T) {
 
 func TestStreamWriterRepairsInterruptedJournal(t *testing.T) {
 	const held = "{\"defer_id\":\"example\",\"state\":\"deferred_held\"}\n"
+	const unconfirmedAllow = "{\"defer_id\":\"example\",\"state\":\"resolved_allow\"}"
 	const damaged = "{\"defer_id\":"
 	const invalid = `{"defer_id":"example","state":123}`
 	for _, tc := range []struct {
@@ -189,6 +190,8 @@ func TestStreamWriterRepairsInterruptedJournal(t *testing.T) {
 	}{
 		{name: "pending with torn tail", data: held + damaged, want: held, err: "unresolved legacy holds"},
 		{name: "pending without delimiter", data: strings.TrimSuffix(held, "\n"), want: held, err: "unresolved legacy holds"},
+		{name: "unconfirmed allow without delimiter", data: held + unconfirmedAllow, want: held + unconfirmedAllow, err: "unresolved legacy holds"},
+		{name: "unconfirmed allow with torn tail", data: held + unconfirmedAllow + " \n" + damaged, want: held + unconfirmedAllow + " \n", err: "unresolved legacy holds"},
 		{name: "malformed complete entry", data: held + damaged + "\n", want: held + damaged + "\n", err: "parse defer journal"},
 		{name: "complete invalid entry without newline", data: invalid, want: invalid, err: "parse defer journal"},
 	} {

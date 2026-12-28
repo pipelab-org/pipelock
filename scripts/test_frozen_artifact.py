@@ -821,6 +821,27 @@ class Workflow(unittest.TestCase):
         matrix = self.jobs["artifact-smoke"]["strategy"]["matrix"]["include"]
         self.assertEqual({(m["goos"], m["goarch"]) for m in matrix}, set(fa.TARGETS))
 
+    def test_both_smokes_run_the_first_run_wrappers_after_the_digest_check(self):
+        import yaml
+        frozen = yaml.safe_load((ROOT / ".github" / "workflows" / "frozen-build.yaml").read_text())["jobs"]
+        for jobs in (self.jobs, frozen):
+            run = next(s for s in jobs["artifact-smoke"]["steps"] if s.get("name") == "Check and run the frozen bytes")["run"]
+            lines = [line.strip() for line in run.splitlines()]
+            smoke = lines.index('"$py" scripts/first_run_smoke.py "$pipelock"')
+            self.assertLess(next(i for i, line in enumerate(lines) if "frozen_artifact.py verify" in line), smoke)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a shell script")
+    def test_first_run_smoke_rejects_a_cli_that_only_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "pipelock"
+            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.chmod(0o700)
+            result = subprocess.run([sys.executable, str(ROOT / "scripts" / "first_run_smoke.py"), str(fake)],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("first-run smoke failed: init saved no config", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_snapshot_version_comes_from_git_version(self):
         import yaml
         config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())

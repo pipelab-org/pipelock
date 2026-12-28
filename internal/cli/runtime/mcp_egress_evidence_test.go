@@ -1013,3 +1013,41 @@ func TestDoctorTreeBudgetWithMCPEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMCPProxyManagedMetricsBeforeCredentials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "managed.yaml")
+	addr := testport.Addr(t)
+	policy := "containment:\n  metrics_exposure:\n    owner: private-owner\nkill_switch:\n  api_token_file: missing-operator-token\n"
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+		refuse       bool
+	}{
+		{"stdio", "metrics_listen: " + addr, []string{"--", "unused"}, true},
+		{"override", "", []string{"--metrics-listen", addr, "--upstream", "https://tools.example/mcp"}, true},
+		{"listener", "metrics_listen: " + addr, []string{"--listen", testport.Addr(t), "--upstream", "http://tools.example/mcp"}, true},
+		{"disable", "metrics_listen: " + addr, []string{"--metrics-listen=", "--", "unused"}, false},
+		{"no listener", "", []string{"--", "unused"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(policy+tc.config+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := mcpProxyCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs(append([]string{"--config", path}, tc.args...))
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("expected refusal before launch")
+			}
+			if tc.refuse {
+				if !strings.Contains(err.Error(), "containment.metrics_exposure") || !strings.Contains(err.Error(), "--metrics-listen=") || strings.Contains(err.Error(), "private-owner") {
+					t.Fatalf("expected safe metrics guidance, got %v", err)
+				}
+			} else if !strings.Contains(err.Error(), "api_token_file") {
+				t.Fatalf("expected normal credential validation, got %v", err)
+			}
+		})
+	}
+}

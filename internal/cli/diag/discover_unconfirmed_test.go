@@ -52,7 +52,10 @@ func TestDiscoverUnconfirmedOutputs(t *testing.T) {
 			if !strings.Contains(out.String(), "Unconfirmed:           1") || !strings.Contains(out.String(), "Wrapper found in this file") || strings.Contains(out.String(), "All servers are protected") {
 				t.Fatalf("output=%s", out.String())
 			}
-			if mode == "generate" && (!strings.Contains(out.String(), "another wrapper suggestion cannot confirm") || strings.Contains(out.String(), "Wrapper suggestions:")) {
+			if !strings.Contains(out.String(), "still appears as unconfirmed") || !strings.Contains(out.String(), "pipelock explain event --blocked") || !strings.Contains(out.String(), "Allowed calls may be absent") {
+				t.Fatalf("missing next step: %s", out.String())
+			}
+			if mode == "generate" && (!strings.Contains(out.String(), "another wrapper cannot confirm") || strings.Contains(out.String(), "Wrapper suggestions:")) {
 				t.Fatalf("generate=%s", out.String())
 			}
 		})

@@ -564,8 +564,10 @@ Generate a config from a built-in preset, or let `pipelock audit` tailor one to 
 ```bash
 pipelock presets
 pipelock generate config --list
-pipelock generate config --preset balanced > pipelock.yaml
-pipelock audit ./my-project -o pipelock.yaml
+# Choose a new file so you keep any existing settings.
+pipelock generate config --preset balanced -o pipelock.yaml
+# Or generate a project-specific config instead.
+# pipelock audit ./my-project -o pipelock.yaml
 ```
 
 | CLI Preset | Mode | Action | Best For |

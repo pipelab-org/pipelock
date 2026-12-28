@@ -12,7 +12,7 @@ git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Generate a config (or copy a preset)
-pipelock generate config --preset generic-agent > pipelock.yaml
+pipelock generate config --preset generic-agent -o pipelock.yaml
 
 # 3. Verify
 pipelock version
@@ -266,7 +266,7 @@ For scanning HTTP traffic from CrewAI agents (web searches, API calls), run
 Pipelock as a fetch proxy:
 
 ```bash
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml
 ```
 

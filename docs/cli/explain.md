@@ -75,6 +75,7 @@ Choose a new file on a filesystem that supports hard links. This lets Pipelock p
 Nothing is saved when:
 
 - no signed record matches the event, or several decisions share its request ID
+- the event is a blocked MCP response, whose audit entry doesn't name the signed action
 - the signature doesn't match the recorder's public key
 - the signed verdict disagrees with the audit log
 - the output file already exists

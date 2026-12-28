@@ -128,7 +128,7 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 	if global && project {
 		return fmt.Errorf("--global and --project are mutually exclusive")
 	}
-	resolvedConfig, err := cliutil.ResolveConfigForInstall(configFile)
+	resolvedConfig, err := cliutil.ResolveMCPConfigForInstall(configFile)
 	if err != nil {
 		return err
 	}

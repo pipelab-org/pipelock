@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestWindowsExpiryLockNeverClaimsAcquired guards a fail-open.
@@ -39,5 +41,14 @@ func TestWindowsExpiryLockNeverClaimsAcquired(t *testing.T) {
 	}
 	if locked {
 		t.Fatal("tryLockEvidenceFileForExpiry returned true on Windows: expiry would delete files with no writer coordination")
+	}
+}
+
+func TestWindowsDeferredJournalWriteProtection(t *testing.T) {
+	if !isWriteProtected(&os.PathError{Op: "open", Path: "journal", Err: windows.ERROR_WRITE_PROTECT}) {
+		t.Fatal("write-protected media should allow read-only inspection")
+	}
+	if isWriteProtected(windows.ERROR_SHARING_VIOLATION) {
+		t.Fatal("sharing violation is not write protection")
 	}
 }

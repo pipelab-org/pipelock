@@ -69,6 +69,19 @@ func htmlLinksAndBase(body []byte, limit int) (links []string, base string, base
 // When origin is supplied, only distinct cross-origin HTTPS paths spend the
 // resource limit, after applying the document's existing base restrictions.
 func htmlLinkScan(body []byte, limit, resourceLimit int, origin *url.URL) (links, resources []string, base string, baseKnown bool) {
+	if origin == nil {
+		return htmlLinkScanFiltered(body, limit, resourceLimit, nil)
+	}
+	return htmlLinkScanFiltered(body, limit, resourceLimit, func(base string, known bool) func(string) bool {
+		docBase, usable := sameOriginBase(origin, base)
+		return crossOriginResourceFilter(origin, docBase, known && usable)
+	})
+}
+
+// htmlLinkScanFiltered is htmlLinkScan with the caller's choice of which
+// resource references spend the resource limit. The filter is built once the
+// document's effective base is known.
+func htmlLinkScanFiltered(body []byte, limit, resourceLimit int, filter func(base string, known bool) func(string) bool) (links, resources []string, base string, baseKnown bool) {
 	if (limit <= 0 && resourceLimit <= 0) || len(body) == 0 {
 		return nil, nil, "", true
 	}
@@ -93,9 +106,8 @@ func htmlLinkScan(body []byte, limit, resourceLimit int, origin *url.URL) (links
 		known = false
 	}
 	var acceptResource func(string) bool
-	if origin != nil && resourceLimit > 0 {
-		docBase, usable := sameOriginBase(origin, base)
-		acceptResource = crossOriginResourceFilter(origin, docBase, known && usable)
+	if filter != nil && resourceLimit > 0 {
+		acceptResource = filter(base, known)
 	}
 	var out []string
 	// pictureDepth counts open <picture> elements, so a <source> is read as
@@ -123,6 +135,10 @@ func htmlLinkScan(body []byte, limit, resourceLimit int, origin *url.URL) (links
 			continue
 		}
 		linksFull := len(out) >= limit
+		if linksFull && len(resources) >= resourceLimit {
+			// The base is already known, so nothing left can change the answer.
+			break
+		}
 		collect := resourceLimit > 0 && len(resources) < resourceLimit && htmlResourceTag(string(tag))
 		if resourceLimit > 0 && string(tag) == "picture" && tt == html.StartTagToken {
 			pictureDepth++
