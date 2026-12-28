@@ -495,9 +495,11 @@ func resolvedMCPDoWAgentName(requested, resolved string, found bool) string {
 // can hold calls needs lifetime ownership. Other launches still have to
 // recover abandoned calls before serving, even when recording is now off.
 type legacyDeferJournal struct {
+	path    string
 	file    *os.File
 	manager *deferred.Manager
 	owner   bool
+	pending bool
 }
 
 func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*legacyDeferJournal, error) {
@@ -510,45 +512,56 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 	if err != nil {
 		return nil, err
 	}
-	if readOnly {
-		// Only a fully settled journal is safe without write access.
-		// Never emit a recovery receipt we already know we cannot journal.
-		state, readErr := deferred.InspectJournalCutover(file)
-		closeErr := file.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("reading deferred action journal: %w", readErr)
-		}
-		if state.Torn {
-			return nil, fmt.Errorf("deferred action journal %q ends with an incomplete entry", path)
-		}
-		if state.Pending != 0 {
-			return nil, fmt.Errorf("pending deferred calls need recovery: restore write access to journal %q and restart with signed recording enabled", path)
-		}
-		return &legacyDeferJournal{}, closeErr
+	journal := &legacyDeferJournal{path: path, file: file, manager: manager, owner: owner}
+	if owner || file == nil {
+		return journal, nil
 	}
-	return &legacyDeferJournal{file: file, manager: manager, owner: owner}, nil
+	// Opening a signed session can outlast the lock wait. A launch that cannot
+	// hold calls must not make its siblings wait, so it locks again to replay.
+	journal.file = nil
+	state, readErr := deferred.InspectJournalCutover(file)
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("reading deferred action journal: %w", readErr)
+	}
+	if state.Torn {
+		return nil, fmt.Errorf("deferred action journal %q ends with an incomplete entry", path)
+	}
+	journal.pending = state.Pending != 0
+	if journal.pending && readOnly {
+		return nil, readOnlyDeferJournalError(path)
+	}
+	return journal, closeErr
+}
+
+// Never emit a recovery receipt we already know we cannot journal.
+func readOnlyDeferJournalError(path string) error {
+	return fmt.Errorf("pending deferred calls need recovery: restore write access to journal %q and restart with signed recording enabled", path)
 }
 
 func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) error {
-	if j.file == nil {
-		return nil
-	}
-	if err := recoverDeferredActions(j.manager, j.file.Name(), opts, logW); err != nil {
-		return err
-	}
 	if !j.owner {
-		return j.close()
+		if !j.pending {
+			return nil
+		}
+		// Replay reads the journal again, so a sibling's recovery is not repeated.
+		file, readOnly, err := recorder.LockDeferredJournal(j.path, false)
+		if err != nil || file == nil {
+			return err
+		}
+		defer func() { _ = file.Close() }()
+		if readOnly {
+			return readOnlyDeferJournalError(j.path)
+		}
 	}
-	return nil
+	return recoverDeferredActions(j.manager, j.path, opts, logW)
 }
 
 func (j *legacyDeferJournal) close() error {
 	if j.file == nil {
 		return nil
 	}
-	if j.owner {
-		j.manager.CloseJournal()
-	}
+	j.manager.CloseJournal()
 	file := j.file
 	j.file = nil
 	return file.Close()

@@ -2442,6 +2442,54 @@ func TestMCPProxyRefusesUnsupportedDeferBeforeEvidence(t *testing.T) {
 	}
 }
 
+// Clients start several wrappers at once. One that cannot hold calls must not
+// keep the journal lock while it opens its signed session.
+func TestMCPDeferredJournalOwnershipParallelStarts(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
+	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
+	for name, content := range map[string]string{"settled": settled, "pending": held} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var launches []*legacyDeferJournal
+			for range 2 {
+				journal, err := lockLegacyDeferJournal(cfg, nil)
+				if err != nil {
+					t.Fatalf("parallel start: %v", err)
+				}
+				defer func() { _ = journal.close() }()
+				launches = append(launches, journal)
+			}
+			if name == "settled" {
+				return
+			}
+			// A new owner may take over before replay. Its holds are off limits.
+			owner, _, err := recorder.LockDeferredJournal(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = launches[0].recover(mcp.MCPProxyOpts{}, io.Discard)
+			if closeErr := owner.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err == nil || !strings.Contains(err.Error(), "another proxy") {
+				t.Fatalf("replay ignored a live owner: %v", err)
+			}
+			// A sibling that already closed the call leaves nothing to replay.
+			if err := os.WriteFile(path, []byte(settled), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := launches[1].recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+				t.Fatalf("replayed a call a sibling had closed: %v", err)
+			}
+		})
+	}
+}
+
 func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
 	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
@@ -2478,7 +2526,17 @@ func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 			journal, err := lockLegacyDeferJournal(cfg, nil)
 			if err == nil {
 				defer func() { _ = journal.close() }()
+				if tc.wantErr != "" {
+					t.Fatal("must refuse before a signed session can open")
+				}
 				err = journal.recover(mcp.MCPProxyOpts{}, io.Discard)
+			}
+			if tc.name == "pending" {
+				// Write access can also disappear between the check and replay.
+				late := &legacyDeferJournal{path: path, pending: true}
+				if err := late.recover(mcp.MCPProxyOpts{}, io.Discard); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("replay without write access: %v", err)
+				}
 			}
 			if tc.wantErr == "" {
 				if err != nil {
