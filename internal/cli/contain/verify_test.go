@@ -3904,11 +3904,13 @@ func TestMutatingSubcommandsRequireRoot(t *testing.T) {
 			if code := cliutil.ExitCodeOf(err); code != cliutil.ExitConfig {
 				t.Errorf("%s exit code: got %d, want %d (ExitConfig)", tc.subcmd, code, cliutil.ExitConfig)
 			}
-			// The gate refuses for a different reason per platform: Windows
-			// has no containment implementation at all, so it fails on the
-			// platform check before privilege is ever considered.
-			want := "must be run as root"
-			if runtime.GOOS == "windows" {
+			// The gate refuses for a different reason per platform. Elsewhere
+			// than Linux it names the platform, because root can't help there.
+			want := "requires Linux"
+			switch runtime.GOOS {
+			case "linux":
+				want = "must be run as root"
+			case "windows":
 				want = "not supported on Windows"
 			}
 			if !strings.Contains(err.Error(), want) {

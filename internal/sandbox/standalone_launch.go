@@ -145,11 +145,10 @@ func LaunchStandalone(cfg StandaloneLaunchConfig) (returnErr error) {
 	}
 
 	// Probe namespace support before forking.
-	// Only CLONE_NEWUSER is probed because CLONE_NEWNET requires CLONE_NEWUSER
-	// on unprivileged processes - if user namespaces work, network namespaces
-	// will too (created inside the user namespace with CAP_SYS_ADMIN).
+	// Only a missing user namespace permits an authorized fallback. Once
+	// we try to set up a private network, any failure stops the launch.
 	hasNamespaces := probeUserNamespace()
-	if !hasNamespaces && (cfg.RequireNetNS || !cfg.BestEffort) {
+	if !hasNamespaces && cfg.requiresNetworkNamespace() {
 		return fmt.Errorf("%w: user namespaces unavailable (blocked by seccomp or sysctl? use --best-effort for degraded mode)", ErrUnavailable)
 	}
 
@@ -247,31 +246,7 @@ func LaunchStandalone(cfg StandaloneLaunchConfig) (returnErr error) {
 		ReadinessFD: readinessFD,
 	})
 
-	if hasNamespaces {
-		cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET)
-		if cfg.Strict {
-			cloneFlags |= syscall.CLONE_NEWNS // mount namespace for private /dev/shm
-		}
-		uid := os.Getuid()
-		gid := os.Getgid()
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags: cloneFlags,
-			UidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: uid, Size: 1},
-			},
-			GidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: gid, Size: 1},
-			},
-			Pdeathsig: syscall.SIGTERM,
-			Setpgid:   true,
-		}
-	} else {
-		// Best-effort: no namespace isolation. Tell child to skip loopback setup.
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Pdeathsig: syscall.SIGTERM,
-			Setpgid:   true,
-		}
-	}
+	cmd.SysProcAttr = sandboxProcessAttrs(hasNamespaces, cfg.Strict)
 
 	// Strict mode: become subreaper so orphaned grandchildren are
 	// adopted by us instead of PID 1. This lets us reap them after
@@ -407,6 +382,9 @@ func readGuardExecutionProof(r io.Reader) ([]byte, error) {
 	decoder := json.NewDecoder(io.LimitReader(r, 1<<20))
 	var proof json.RawMessage
 	if err := decoder.Decode(&proof); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("no confirmation of file restrictions. Check the sandbox startup messages")
+		}
 		return nil, fmt.Errorf("reading enforced record: %w", err)
 	}
 	var status struct {

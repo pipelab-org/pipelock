@@ -24,11 +24,40 @@ import (
 	guardruntime "github.com/luckyPipewrench/pipelock/internal/guard"
 )
 
+// checkPrivateLoopback refuses to touch the parent network. The only extra
+// descriptor passed by the probe is the parent's network namespace at fd 3.
+func checkPrivateLoopback() error {
+	parent, err := os.Readlink("/proc/self/fd/3")
+	if err != nil || !strings.HasPrefix(parent, "net:[") {
+		return errors.New("missing parent network namespace")
+	}
+	child, err := os.Readlink(selfNetNS)
+	if err != nil || child == parent {
+		return errors.New("couldn't verify a separate network namespace")
+	}
+	if err := bringUpLoopback(); err != nil {
+		return fmt.Errorf("couldn't enable loopback: %w", err)
+	}
+	return nil
+}
+
 // RunStandaloneInit is the entry point for standalone sandbox-init mode.
 // Unlike MCP's RunInit (which execs the command), this stays alive to run
 // a bridge proxy that routes the agent's HTTP traffic through pipelock's
 // scanner via a Unix domain socket.
 func RunStandaloneInit() {
+	if len(os.Args) == 2 && os.Args[1] == networkProbeArg {
+		if err := checkPrivateLoopback(); err != nil {
+			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+				_, _ = fmt.Fprint(os.Stdout, networkProbeDenied)
+			}
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			exitSandboxProcess(1)
+		}
+		_, _ = fmt.Fprint(os.Stdout, networkProbeOK)
+		return
+	}
+
 	workspace := os.Getenv("__PIPELOCK_SANDBOX_WORKSPACE")
 	commandStr := os.Getenv("__PIPELOCK_SANDBOX_COMMAND")
 	commandJSON := os.Getenv(standaloneCommandJSONEnv)
@@ -184,13 +213,7 @@ func RunStandaloneInit() {
 			"[sandbox] WARNING: best-effort network mode relies on HTTP(S)_PROXY env; a child process that clears those can bypass pipelock. "+
 				"For kernel-enforced isolation, run under a user namespace (CLONE_NEWUSER) or use the companion-proxy topology from `pipelock init sidecar`.\n")
 	} else {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] network: ACTIVE (isolated namespace)\n")
-		// Bring up loopback only in a new network namespace.
-		// In best-effort mode without netns, loopback is already up.
-		if err := bringUpLoopback(); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "[sandbox] loopback: %v\n", err)
-			exitSandboxProcess(1)
-		}
+		activatePrivateNetwork(true)
 	}
 	if err := waitForParentHardening(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] FATAL: parent hardening gate: %v\n", err)

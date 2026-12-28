@@ -8,6 +8,7 @@ package contain
 import (
 	"fmt"
 	"os"
+	"runtime"
 )
 
 // requireContainPrivilege reports why a privileged contain subcommand cannot
@@ -19,7 +20,15 @@ import (
 // says plainly that containment is unavailable instead.
 func requireContainPrivilege(action string) error {
 	if os.Geteuid() != 0 {
-		return fmt.Errorf("%s must be run as root (use sudo)", action)
+		return missingContainPrivilegeError(action, runtime.GOOS)
 	}
 	return nil
+}
+
+// missingContainPrivilegeError suggests sudo only where root would help.
+func missingContainPrivilegeError(action, goos string) error {
+	if goos != "linux" {
+		return fmt.Errorf("%s requires Linux with nftables and systemd; run `pipelock run` for a local proxy instead", action)
+	}
+	return fmt.Errorf("%s must be run as root (use sudo)", action)
 }

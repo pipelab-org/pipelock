@@ -21,6 +21,25 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+func TestCredentialValidatorInstallPreview(t *testing.T) {
+	opts := fixtureOptions()
+	opts.credential = &credentialSource{Property: "LoadCredential", Name: "admin-token", Path: "/etc/credstore/admin-token"}
+	opts.ConfigFile = "/home/operator/private/candidate.yaml"
+	opts.AllowMissing = true
+	opts.PlannedConfigDir = "/etc/pipelock"
+	args, err := credentialValidatorArgs(opts, nil, identity{UID: 1234, GID: 1234}, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(args, "--property=WorkingDirectory=/etc/pipelock") || strings.Contains(strings.Join(args, "\n"), "/home/operator") {
+		t.Fatal("preview must use the managed config directory for credential validation")
+	}
+	opts.PlannedConfigDir = "/path with spaces"
+	if _, err := credentialValidatorArgs(opts, nil, identity{UID: 1234, GID: 1234}, 9); err == nil {
+		t.Fatal("unsafe planned working directory accepted")
+	}
+}
+
 func TestCredentialValidatorArguments(t *testing.T) {
 	opts := fixtureOptions()
 	opts.credential = &credentialSource{Property: "LoadCredentialEncrypted", Name: "admin-token", Path: "/etc/credstore.encrypted/admin-token"}

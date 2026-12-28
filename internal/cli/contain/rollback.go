@@ -32,12 +32,15 @@ func rollbackCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "rollback",
-		Short: "Roll back the containment model (undoes install idempotently)",
+		Short: "Remove host containment and the deployed Pipelock executable",
 		Long: `Reverse the changes made by ` + "`pipelock contain install`" + `.
 
 Always tries every cleanup action — a partial uninstall left from a prior
 crashed run is still safe to call rollback on. Per-action failures are
 accumulated and reported, but the chain does not stop.
+
+Rollback removes ` + defaultPipelockTarget + ` even with --keep-data.
+Keep a separate copy if you plan to use Pipelock after rollback.
 
 By default, /etc/pipelock, /var/lib/pipelock, and /var/lib/pipelock-contain
 are preserved (--keep-data defaults true). Users are removed by default; pass --keep-users to keep
@@ -86,6 +89,7 @@ func runRollback(ctx context.Context, env *installEnv, opts rollbackOpts) error 
 
 	if opts.dryRun {
 		printPlan(env.out, "pipelock contain rollback — planned actions:", actions)
+		_, _ = fmt.Fprintf(env.out, "Rollback removes %s even with --keep-data. Keep a separate copy if you plan to use Pipelock after rollback.\n", env.pipelockTarget)
 		return nil
 	}
 

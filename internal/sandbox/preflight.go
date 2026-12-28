@@ -48,14 +48,21 @@ type LayerProbe struct {
 	Detail    string    `json:"detail,omitempty"` // e.g. "ABI v7"
 }
 
-// Preflight runs the legacy strict-or-best-effort readiness check. New callers
-// that need independently required layers should use PreflightWithRequirements.
+// Preflight preserves the legacy strict-or-best-effort readiness check.
+// Use StandaloneLaunchConfig.Preflight when an override is explicit.
 func Preflight(workspace string, argv []string, policy *Policy, strict bool) PreflightResult {
-	return preflight(workspace, argv, policy, PreflightRequirements{
-		RequireNetNS:    strict,
+	return StandaloneLaunchConfig{
+		Workspace: workspace, Command: argv, Policy: policy, Strict: strict, BestEffort: !strict,
+	}.Preflight()
+}
+
+// Preflight checks the same network requirement as the requested launch.
+func (cfg StandaloneLaunchConfig) Preflight() PreflightResult {
+	return preflight(cfg.Workspace, cfg.Command, cfg.Policy, PreflightRequirements{
+		RequireNetNS:    cfg.requiresNetworkNamespace(),
 		RequireLandlock: true,
-		RequireSeccomp:  strict,
-	}, strict, false)
+		RequireSeccomp:  cfg.Strict,
+	}, cfg.Strict, false)
 }
 
 // PreflightWithRequirements runs a sandbox readiness check with independently
@@ -114,12 +121,17 @@ func preflight(workspace string, argv []string, policy *Policy, requirements Pre
 		}
 	}
 
-	// Probe capabilities.
 	caps := Detect()
+	var networkErr error
+	if caps.UserNamespaces {
+		networkErr = probePrivateNetwork(strict)
+	}
+	result.applyCapabilities(caps, requirements, strict, networkErr)
+	return result
+}
 
-	// NOTE: These are capability probes, not launch guarantees.
-	// User namespaces may probe as available while loopback setup or
-	// /dev/shm mount fails under AppArmor/container restrictions.
+// The probe doesn't run the target, apply its policy, or mount /dev/shm.
+func (result *PreflightResult) applyCapabilities(caps Capabilities, requirements PreflightRequirements, strict bool, networkErr error) {
 	landlockAvailable := landlockMeetsRequirement(caps.LandlockABI, requirements.MinimumLandlockABI)
 	result.Layers = []LayerProbe{
 		{
@@ -130,9 +142,8 @@ func preflight(workspace string, argv []string, policy *Policy, requirements Pre
 		},
 		{
 			Name:      LayerNetNS,
-			Available: caps.UserNamespaces,
+			Available: caps.UserNamespaces && networkErr == nil,
 			Required:  requirements.RequireNetNS,
-			Detail:    "capability probe only — launch may still fail under AppArmor",
 		},
 		{
 			Name:      LayerSeccomp,
@@ -146,8 +157,17 @@ func preflight(workspace string, argv []string, policy *Policy, requirements Pre
 	} else if requirements.MinimumLandlockABI > 0 && caps.LandlockABI < requirements.MinimumLandlockABI {
 		result.Layers[0].Reason = fmt.Sprintf("Landlock ABI v%d is below required ABI v%d", caps.LandlockABI, requirements.MinimumLandlockABI)
 	}
-	if !caps.UserNamespaces {
+	switch {
+	case !caps.UserNamespaces:
 		result.Layers[1].Reason = "user namespaces unavailable"
+	case networkErr != nil:
+		result.Layers[1].Reason = networkErr.Error()
+		if !requirements.RequireNetNS {
+			// A best-effort override covers missing user namespaces only.
+			result.Errors = append(result.Errors, "private network setup failed after user namespace creation; the command would not start")
+		}
+	default:
+		result.Layers[1].Detail = "private network and loopback setup succeeded"
 	}
 	if !caps.Seccomp {
 		result.Layers[2].Reason = "seccomp unavailable"
@@ -155,22 +175,21 @@ func preflight(workspace string, argv []string, policy *Policy, requirements Pre
 
 	// Private /dev/shm requires strict mode AND user namespace support
 	// (for CLONE_NEWNS mount namespace).
-	result.PrivateShm = strict && caps.UserNamespaces
+	result.PrivateShm = strict && result.Layers[1].Available
 
 	// Determine status.
 	activeCount := 0
-	for _, l := range result.Layers {
-		if l.Available {
-			activeCount++
-		} else {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %s", l.Name, l.Reason))
-		}
-	}
-
 	missingRequired := make([]LayerProbe, 0, len(result.Layers))
 	for _, layer := range result.Layers {
-		if layer.Required && !layer.Available {
+		switch {
+		case layer.Available:
+			activeCount++
+		case layer.Required:
 			missingRequired = append(missingRequired, layer)
+		case layer.Name == LayerNetNS && networkErr != nil:
+			// The setup error above already explains why launch must stop.
+		default:
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %s", layer.Name, layer.Reason))
 		}
 	}
 
@@ -185,13 +204,11 @@ func preflight(workspace string, argv []string, policy *Policy, requirements Pre
 	case len(missingRequired) > 0:
 		result.Status = StatusError
 		for _, layer := range missingRequired {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s is required but unavailable: %s", layer.Name, layer.Reason))
+			result.Errors = append(result.Errors, fmt.Sprintf("%s is required but unavailable", layer.Name))
 		}
 	default:
 		result.Status = StatusDegraded
 	}
-
-	return result
 }
 
 func landlockMeetsRequirement(observedABI, minimumABI int) bool {

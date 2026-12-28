@@ -24,6 +24,18 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/processexec"
 )
 
+// activatePrivateNetwork reports success only after the bridge can use loopback.
+func activatePrivateNetwork(needLoopback bool) {
+	if needLoopback {
+		if err := bringUpLoopback(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[sandbox] loopback: %v\n", err)
+			_, _ = fmt.Fprintln(os.Stderr, "[sandbox] network: REFUSED (couldn't start the private network, command not run)")
+			exitSandboxProcess(1)
+		}
+	}
+	_, _ = fmt.Fprintln(os.Stderr, "[sandbox] network: ACTIVE (isolated namespace)")
+}
+
 // RunInit is the entry point for the MCP sandbox-init child process.
 // It applies all containment layers, then execs the real command.
 // This function does not return on success (syscall.Exec replaces the process).
@@ -131,15 +143,8 @@ func RunInit() {
 			"[sandbox] WARNING: best-effort network mode relies on HTTP(S)_PROXY env; a child process that clears those can bypass pipelock. "+
 				"For kernel-enforced isolation, run under a user namespace (CLONE_NEWUSER) or use the companion-proxy topology from `pipelock init sidecar`.\n")
 	} else {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] network: ACTIVE (isolated namespace)\n")
-		if socketPath != "" {
-			// MCP stdio servers only need loopback when the bridge is wired.
-			// Keeping it down otherwise preserves the empty-netns posture.
-			if err := bringUpLoopback(); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "[sandbox] loopback: %v\n", err)
-				exitSandboxProcess(1)
-			}
-		}
+		// Stdio servers without a bridge keep the empty network namespace.
+		activatePrivateNetwork(socketPath != "")
 	}
 
 	// Report summary.

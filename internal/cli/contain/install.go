@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +101,10 @@ Exit codes:
 				if err := requireContainInstallPrivilege("install"); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
+			}
+			// Linux previews can print a plan without controlling the host.
+			// Elsewhere, an operator name or elevated privileges cannot help.
+			if !opts.dryRun || runtime.GOOS != "linux" {
 				if err := requireContainInstallHost(); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
@@ -166,7 +171,13 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("lookup operator user %s: %w", env.operatorUser, err))
 	}
 	if opts.configSource != "" {
-		opts.configSource = filepath.Clean(opts.configSource)
+		// Both preview and staging resolve config-relative paths against this
+		// directory before comparing them with the operator's absolute home.
+		source, err := filepath.Abs(opts.configSource)
+		if err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve --config %q: %w", opts.configSource, err))
+		}
+		opts.configSource = source
 		if info, err := env.stat(opts.configSource); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("--config %q: %w", opts.configSource, err))
 		} else if info.IsDir() {
@@ -193,6 +204,13 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	steps := installSteps(opts)
+	// The write-path check below reports unreadable data as deferred for
+	// an unprivileged preview. The shared host checks cover the config path.
+	if opts.dryRun {
+		if _, err := inspectInstallDir(env, env.dataDir); err != nil && (installEnvIsRoot(env) || !errors.Is(err, fs.ErrPermission)) {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed data directory: %w", err))
+		}
+	}
 	// Check the source before users, directories, or migration artifacts can
 	// change. The staged candidate is checked again before promotion.
 	target, err := pipelockConfigPreflightTargetFor(env, opts, true)
@@ -1442,7 +1460,17 @@ func stepPreflight(opts installOpts) step {
 // so a dry run can defer one it cannot resolve and still run the rest; the
 // install itself stops at the first failure.
 func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
-	var checks []func() error
+	// Config promotion checks every parent, even for an existing directory.
+	// Refuse the same layout before account setup and before a preview can
+	// defer service validation. Only an unprivileged preview can defer EACCES.
+	checks := []func() error{
+		func() error {
+			if err := ensureSafeDirectory(env, env.configDir); err != nil {
+				return fmt.Errorf("check managed config directory: %w", err)
+			}
+			return nil
+		},
+	}
 	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
 		checks = append(checks, func() error {
 			if err := expectExec(b); err != nil {
@@ -1552,8 +1580,27 @@ func stepCreateUser(proxyUser bool) step {
 }
 
 // ---------------------------------------------------------------------------
-// Step 4/5: create system dirs
+// Create system directories
 // ---------------------------------------------------------------------------
+
+// inspectInstallDir reports whether the directory already exists. Only a
+// missing directory needs the parent checks for creation.
+func inspectInstallDir(env *installEnv, path string) (bool, error) {
+	info, err := env.lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, rejectSymlinkParents(env, path)
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s exists and is not a directory", path)
+	}
+	return true, nil
+}
 
 func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMode) step {
 	return step{
@@ -1561,25 +1608,16 @@ func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMo
 		desc: "create " + label + " directory",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
 			path := pathFn(env)
-			info, err := env.lstat(path)
-			if err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					return false, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
-				}
-				if !info.IsDir() {
-					return false, fmt.Errorf("%s exists and is not a directory", path)
-				}
+			exists, err := inspectInstallDir(env, path)
+			if err != nil {
+				return false, err
+			}
+			if exists {
 				// Even if dir exists, ensure mode matches.
 				if err := env.chmod(path, mode); err != nil {
 					return false, fmt.Errorf("chmod %s: %w", path, err)
 				}
 				return false, nil
-			}
-			if !errors.Is(err, os.ErrNotExist) {
-				return false, fmt.Errorf("stat %s: %w", path, err)
-			}
-			if err := rejectSymlinkParents(env, path); err != nil {
-				return false, err
 			}
 			if err := env.mkdirAll(path, mode); err != nil {
 				return false, fmt.Errorf("mkdir %s: %w", path, err)
@@ -1919,8 +1957,9 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if target.drySource {
 		pathCheckOpts.configSource = opts.configSource
 		_, _ = fmt.Fprintf(env.out,
-			"  [INFO] dry-run config preflight: validating --config %s before it would be installed as %s\n",
-			target.checkPath, target.unitPath)
+			"  [INFO] dry-run config preflight: reading --config %s for %s\n"+
+				"  [INFO] The service check looks for relative files in %s. A dry run does not copy license or key files from your home. It can check an older copy or fail if the file is missing.\n",
+			target.checkPath, target.unitPath, filepath.Dir(target.unitPath))
 	}
 	binaryHashBefore, err := env.hashFile(env.pipelockBinary)
 	if err != nil {
@@ -1946,13 +1985,20 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if err != nil {
 		return errors.New("cannot resolve service candidate configuration path")
 	}
-	if err := env.checkServiceConfig(ctx, serviceenv.CheckOptions{
+	check := serviceenv.CheckOptions{
 		Binary: validatorPath, ConfigFile: candidatePath, Service: serviceenv.Unit,
 		RequireBuildCompatibility: true, AllowMissing: true, PlannedUser: env.proxyUserName,
 		PlannedEnvironment: managedServiceEnvironment(env),
-	}); err != nil {
+	}
+	if dryRun {
+		// Install sets this directory's mode before validating, with or without
+		// --config. No staged file exists yet, so keep the operator's source
+		// private and check relative companions beside the managed config.
+		check.PlannedConfigDir = filepath.Dir(target.unitPath)
+	}
+	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
-			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and again before service start.")
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must set up the service account and config directory access, validate the staged configuration, then validate again before service start.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
@@ -1960,7 +2006,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
-			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules; fix the config and rerun install",
+			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules. Resolve the reported error and rerun install",
 			target.unitPath, env.pipelockBinary, err)
 	}
 	binaryHashAfter, err := env.hashFile(env.pipelockBinary)
