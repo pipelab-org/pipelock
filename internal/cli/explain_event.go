@@ -124,6 +124,9 @@ type explainEventReport struct {
 	// infrastructure error: inspection stopped and no finding was recorded.
 	unfinished bool
 
+	// An infrastructure failure gives no verified address classification.
+	destinationUnverified bool
+
 	// inspectedInside is set when requests inside an encrypted connection were
 	// inspected. mayHaveSent is set when another event under the same id shows
 	// traffic reached a destination or a redirect was followed.
@@ -757,6 +760,9 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	switch scannerName {
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerBodyDLP:
 		report.unfinished = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
+	}
+	if scannerName == scanner.ScannerSSRF {
+		report.destinationUnverified = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
 	}
 	if eventName == string(audit.EventBlocked) {
 		report.mcpDirection = explainEventMCPDirection(raw, scannerName, matchedField)
