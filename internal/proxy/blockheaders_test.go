@@ -6,12 +6,14 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -53,10 +55,42 @@ func TestBodySizeResultHint(t *testing.T) {
 	}
 }
 
+func TestStrictDomainRefusalHeaders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, target string
+	}{
+		{TransportFetch, http.MethodGet, "/fetch?url=" + url.QueryEscape("https://catalogue.example/gallery")},
+		{TransportForward, http.MethodGet, "http://catalogue.example/gallery"},
+		{TransportConnect, http.MethodConnect, "catalogue.example:443"},
+		{TransportWS, http.MethodGet, "/ws?url=" + url.QueryEscape("ws://catalogue.example/gallery")},
+		{"nested", http.MethodGet, "http://api.vendor.example/link?url=" + url.QueryEscape("https://catalogue.example/gallery")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Mode = config.ModeStrict
+			cfg.APIAllowlist = []string{"api.vendor.example"}
+			cfg.ForwardProxy.Enabled = true
+			cfg.WebSocketProxy.Enabled = true
+			p := newTestProxyWithConfig(t, cfg)
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, nil)
+			w := httptest.NewRecorder()
+			p.Handler().ServeHTTP(w, req)
+			assertBlockRequestIDWithoutLookup(t, w.Header())
+			info, ok := blockreason.FromHeader(w.Header())
+			if w.Code != http.StatusForbidden || !ok || info.Reason != "domain_not_allowed" ||
+				info.Layer != scanner.ScannerAllowlist || info.Severity != blockreason.SeverityCritical || info.Retry != blockreason.RetryPolicy {
+				t.Fatalf("status %d, block info %+v, want strict domain policy refusal", w.Code, info)
+			}
+		})
+	}
+}
+
 func TestReasonFromScanner_AllMappedLayers(t *testing.T) {
 	t.Parallel()
 	cases := map[string]blockreason.Reason{
 		scanner.ScannerScheme:           blockreason.SchemeBlocked,
+		scanner.ScannerAllowlist:        blockreason.DomainNotAllowed,
 		scanner.ScannerBlocklist:        blockreason.DomainBlocklist,
 		scanner.ScannerSSRF:             blockreason.SSRFPrivateIP,
 		scanner.ScannerCoreSSRF:         blockreason.SSRFPrivateIP,

@@ -2283,6 +2283,13 @@ func TestA2AHeaderBlockReason(t *testing.T) {
 			want: blockreason.PromptInjection,
 		},
 		{
+			name: "allowlist",
+			in: A2AScanResult{
+				URLFindings: []scanner.Result{{Scanner: scanner.ScannerAllowlist}},
+			},
+			want: blockreason.DomainNotAllowed,
+		},
+		{
 			name: "ssrf",
 			in: A2AScanResult{
 				URLFindings: []scanner.Result{{Scanner: scanner.ScannerSSRF}},

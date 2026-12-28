@@ -31,6 +31,7 @@ The optional `X-Pipelock-Block-Reason-Layer` header reuses `internal/scanner/` `
 | Layer label (header) | Source constant | Approximate reason mapping |
 |---|---|---|
 | `scheme` | `scanner.ScannerScheme` | `scheme_blocked` |
+| `allowlist` | `scanner.ScannerAllowlist` | `domain_not_allowed` |
 | `blocklist` | `scanner.ScannerBlocklist` | `domain_blocklist` |
 | `dlp` | `scanner.ScannerDLP` | `dlp_match`, `redaction_failure` |
 | `entropy` | `scanner.ScannerEntropy` | `path_entropy`, `query_entropy` |
@@ -49,13 +50,14 @@ Layers without a `Scanner*` constant (MCP layer, posture layer) leave the layer 
 
 ## Reason vocabulary (v1)
 
-Reason codes are lowercase snake_case. The v1 set is derived from existing pipelock block paths — every code below maps to an existing block path that the follow-up transport PR will wire to emit this header.
+Reason codes use lowercase snake_case. The production-path matrix test checks for callers of these codes and lists the documented exceptions.
 
 ### Egress / network layer
 
 | Code | When | Severity | Retry |
 |---|---|---|---|
 | `scheme_blocked` | URL scheme other than http/https. | `warn` | `none` |
+| `domain_not_allowed` | Strict mode refused a destination outside the configured allowlist, including a destination in a query parameter. | `critical` | `policy` |
 | `domain_blocklist` | Hostname matched the configured blocklist. | `critical` | `policy` |
 | `connect_port_not_allowed` | A CONNECT tunnel asked for a port outside `forward_proxy.connect_ports`. Refused before DNS, scanning or dial. | `critical` | `policy` |
 | `ssrf_private_ip` | Resolved IP is in private/loopback/link-local range. Also emitted when DNS resolution fails, including when nested query-parameter destinations exceed their shared resolution budget; that case is resolver availability and a retry may succeed even though this reports `none`. | `critical` | `none` |
@@ -191,7 +193,7 @@ The diagnostic threshold is the configured initial threshold, rather than the ne
 
 ## Transport coverage
 
-HTTP-capable block paths emit the same v1 schema; only the framing differs (HTTP headers vs WebSocket close-frame JSON). MCP JSON-RPC-only blocks preserve the same reason vocabulary in error metadata where there is no HTTP response surface.
+HTTP refusals use the v1 headers. WebSocket closes and MCP JSON-RPC errors can carry the reason in the message. An HTTP success status alone cannot establish that the requested operation succeeded.
 
 | Transport | Mechanism |
 |---|---|
@@ -199,7 +201,7 @@ HTTP-capable block paths emit the same v1 schema; only the framing differs (HTTP
 | TLS-intercept (MITM) | HTTP response headers on the synthetic block response. |
 | Fetch endpoint (`/fetch?url=...`) | HTTP response headers on the 403 JSON body. |
 | Reverse proxy (`pipelock run --reverse-listen`) | HTTP response headers on request-side blocks and on buffered response-side blocks (prompt injection, media policy, a compressed or unscannable body, a scan error, Browser Shield `browser_shield_uninspectable`). The JSON body's `block_reason` field describes the reason in prose, except the full-response policy uses the canonical `response_incomplete` code. A streaming (SSE) response block happens after the upstream headers are sent, so it carries neither the headers nor the JSON body. |
-| MCP HTTP / SSE | HTTP response headers on the 403. |
+| MCP HTTP / SSE | HTTP response headers for HTTP-level refusals. A JSON-RPC refusal can arrive with HTTP 200 or as an event. For a refused `resources/read` URL, check `error.data.block_reason` on the matching response. |
 | WebSocket | HTTP response headers when the handshake is refused before the client is upgraded; after the upgrade, the close-frame reason payload as a JSON document carrying the same fields (see below). |
 
 ### WebSocket close-frame payload
@@ -221,7 +223,7 @@ Adaptive closes use the same block category and request ID fields. Scores, thres
 
 Per RFC 6455 the close-frame reason payload is limited to 123 bytes. A block payload also carries `request_id` when its recorded ID matches the shared shape and fits alongside `block_reason`. If the JSON exceeds the limit, fields drop in this order: `receipt`, `layer`, `retry`, `severity`, `version`, `request_id`. The reason is never dropped to make room for optional metadata. The request ID locates the full explanation in the audit log. After upgrade there are no HTTP headers; when blocked events are appended to a JSON audit file, the operator can run `pipelock explain event <request_id>` with that file using the surviving ID.
 
-MCP stdio is not covered. There is no HTTP layer to attach headers to; MCP-stdio errors flow through the JSON-RPC error envelope. Block-reason taxonomy in JSON-RPC errors is tracked separately.
+MCP stdio carries refusals in the JSON-RPC error envelope. For example, an allowlist refusal for a `resources/read` URL can return `-32001` with `error.data.block_reason` set to `domain_not_allowed`. There are no HTTP headers on stdio.
 
 ## Compatibility
 

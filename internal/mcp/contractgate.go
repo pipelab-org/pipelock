@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -435,41 +436,11 @@ func mcpScannerBlockReason(verdict InputVerdict, policyVerdict policy.Verdict, c
 	case len(verdict.Inject) > 0:
 		return blockreason.PromptInjection
 	case len(verdict.URLFindings) > 0:
-		return mcpURLBlockReason(verdict.URLFindings[0])
+		return decide.URLBlockReason(verdict.URLFindings[0])
 	case policyVerdict.Matched:
 		return blockreason.ToolPolicyDeny
 	case chainMatched:
 		return blockreason.ToolChainBlocked
-	default:
-		return blockreason.ParseError
-	}
-}
-
-func mcpURLBlockReason(result scanner.Result) blockreason.Reason {
-	if scanner.IsQueryEntropyResult(result) {
-		return blockreason.QueryEntropy
-	}
-	switch result.Scanner {
-	case scanner.ScannerScheme:
-		return blockreason.SchemeBlocked
-	case scanner.ScannerBlocklist:
-		return blockreason.DomainBlocklist
-	case scanner.ScannerSSRFMetadata:
-		return blockreason.SSRFMetadata
-	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
-		return blockreason.SSRFPrivateIP
-	case scanner.ScannerEntropy:
-		return blockreason.PathEntropy
-	case scanner.ScannerSubdomainEntropy:
-		return blockreason.SubdomainEntropy
-	case scanner.ScannerLength:
-		return blockreason.URLLength
-	case scanner.ScannerRateLimit:
-		return blockreason.RateLimit
-	case scanner.ScannerDataBudget:
-		return blockreason.DataBudget
-	case scanner.ScannerDLP, scanner.ScannerCoreDLP:
-		return blockreason.DLPMatch
 	default:
 		return blockreason.ParseError
 	}

@@ -51,7 +51,7 @@ function routeOf(url) {
 const fixtureRoutes=new Set(['/','/app','/account','/login','/session','/bundle.js','/delayed.js','/api/data',
   '/health','/response-marker','/report.csv','/operator','/operator-event','/favicon.ico','other-origin','unknown']);
 const blockReasons=new Set([
-  'scheme_blocked','domain_blocklist','connect_port_not_allowed',
+  'scheme_blocked','domain_not_allowed','domain_blocklist','connect_port_not_allowed',
   'ssrf_private_ip','ssrf_metadata','ssrf_dns_rebind',
   'path_entropy','query_entropy','body_entropy','subdomain_entropy','url_length',
   'rate_limit','data_budget','response_size','response_incomplete',

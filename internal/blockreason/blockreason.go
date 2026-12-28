@@ -71,6 +71,7 @@ type Reason string
 const (
 	// Egress / network layer.
 	SchemeBlocked      Reason = "scheme_blocked"
+	DomainNotAllowed   Reason = "domain_not_allowed"
 	DomainBlocklist    Reason = "domain_blocklist"
 	SSRFPrivateIP      Reason = "ssrf_private_ip"
 	SSRFMetadata       Reason = "ssrf_metadata"
@@ -156,6 +157,7 @@ const (
 // validReasons is the fixed v1 allowlist enforced at construction.
 var validReasons = map[Reason]struct{}{
 	SchemeBlocked:              {},
+	DomainNotAllowed:           {},
 	DomainBlocklist:            {},
 	ConnectPortNotAllowed:      {},
 	SSRFPrivateIP:              {},
@@ -700,7 +702,8 @@ func RetryFor(reason Reason) Retry {
 		SessionAnomaly,
 		BlockReasonOverflow:
 		return RetryTransient
-	case DomainBlocklist,
+	case DomainNotAllowed,
+		DomainBlocklist,
 		ConnectPortNotAllowed,
 		PathEntropy,
 		QueryEntropy,

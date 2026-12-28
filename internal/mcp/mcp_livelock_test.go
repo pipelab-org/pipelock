@@ -284,31 +284,6 @@ func TestMCPContractBlockReasonHelpers(t *testing.T) {
 	if got := mcpScannerBlockReason(InputVerdict{}, policy.Verdict{}, false); got != blockreason.ParseError {
 		t.Fatalf("default scanner reason = %s", got)
 	}
-	for _, tt := range []struct {
-		result scanner.Result
-		want   blockreason.Reason
-	}{
-		{scanner.Result{Scanner: scanner.ScannerScheme}, blockreason.SchemeBlocked},
-		{scanner.Result{Scanner: scanner.ScannerBlocklist}, blockreason.DomainBlocklist},
-		{scanner.Result{Scanner: scanner.ScannerSSRFMetadata}, blockreason.SSRFMetadata},
-		{scanner.Result{Scanner: scanner.ScannerSSRF}, blockreason.SSRFPrivateIP},
-		{scanner.Result{Scanner: scanner.ScannerCoreSSRF}, blockreason.SSRFPrivateIP},
-		{scanner.Result{Scanner: scanner.ScannerEntropy}, blockreason.PathEntropy},
-		{scanner.Result{Scanner: scanner.ScannerEntropy, Reason: `high entropy query param "sig"`}, blockreason.QueryEntropy},
-		{scanner.Result{Scanner: scanner.ScannerSubdomainEntropy}, blockreason.SubdomainEntropy},
-		{scanner.Result{Scanner: scanner.ScannerLength}, blockreason.URLLength},
-		{scanner.Result{Scanner: scanner.ScannerRateLimit}, blockreason.RateLimit},
-		{scanner.Result{Scanner: scanner.ScannerDataBudget}, blockreason.DataBudget},
-		{scanner.Result{Scanner: scanner.ScannerDLP}, blockreason.DLPMatch},
-		{scanner.Result{Scanner: scanner.ScannerCoreDLP}, blockreason.DLPMatch},
-		{scanner.Result{Scanner: "unknown"}, blockreason.ParseError},
-	} {
-		t.Run("url_reason_"+tt.result.Scanner+"_"+string(tt.want), func(t *testing.T) {
-			if got := mcpURLBlockReason(tt.result); got != tt.want {
-				t.Fatalf("mcpURLBlockReason(%#v) = %s, want %s", tt.result, got, tt.want)
-			}
-		})
-	}
 	if got := mcpContractBlockReason(mcpContractGateOutput{WinningSource: contractruntime.WinningSourceKillSwitch}); got != blockreason.KillSwitchActive {
 		t.Fatalf("kill switch contract reason = %s", got)
 	}

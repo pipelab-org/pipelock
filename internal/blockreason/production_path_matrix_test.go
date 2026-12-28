@@ -122,6 +122,8 @@ func constNameForReason(r blockreason.Reason) string {
 	switch r {
 	case blockreason.SchemeBlocked:
 		return "SchemeBlocked"
+	case blockreason.DomainNotAllowed:
+		return "DomainNotAllowed"
 	case blockreason.DomainBlocklist:
 		return "DomainBlocklist"
 	case blockreason.ConnectPortNotAllowed:

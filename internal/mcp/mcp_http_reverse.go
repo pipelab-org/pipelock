@@ -3688,7 +3688,7 @@ func a2aHeaderBlockReason(result A2AScanResult) blockreason.Reason {
 			}
 			return blockreason.PatternUnavailable
 		}
-		return mcpURLBlockReason(result.URLFindings[0])
+		return decide.URLBlockReason(result.URLFindings[0])
 	}
 	return blockreason.ParseError
 }

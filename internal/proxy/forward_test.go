@@ -1075,6 +1075,13 @@ func TestA2ABodyBlockReason(t *testing.T) {
 		want   blockreason.Reason
 	}{
 		{
+			name: "url allowlist",
+			result: mcp.A2AScanResult{
+				URLFindings: []scanner.Result{{Scanner: scanner.ScannerAllowlist}},
+			},
+			want: blockreason.DomainNotAllowed,
+		},
+		{
 			name: "url ssrf",
 			result: mcp.A2AScanResult{
 				URLFindings: []scanner.Result{{Scanner: scanner.ScannerSSRF}},
