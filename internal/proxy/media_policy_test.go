@@ -1429,3 +1429,32 @@ func TestReverseImageWordingWithMediaPolicy(t *testing.T) {
 		})
 	}
 }
+
+// The largest limit the config accepts must not wrap round and deliver a cut-off
+// image as a whole one.
+func TestReverseImageLargestSizeLimit(t *testing.T) {
+	image := buildValidPNG(append([]byte("Comment\x00"), bytes.Repeat([]byte("padding "), 2*responsePrefix/8)...))
+	for _, queued := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no memory limit", true: "memory limit"}[queued], func(t *testing.T) {
+			var q *responseQueue
+			if queued {
+				q = &responseQueue{readLimit: 64 << 20, scanLimit: 64 << 20}
+			}
+			old := processResponses.Swap(q)
+			defer processResponses.Store(old)
+			cfg := reverseTestConfig()
+			cfg.MediaPolicy.MaxImageBytes = math.MaxInt64
+			srv, _, closeRec := reverseReceiptParitySetup(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(image)
+			})
+			defer closeRec()
+			resp := doGet(t, srv.Client(), srv.URL)
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(body, image) {
+				t.Fatalf("status=%d, got %d of %d bytes, read error=%v", resp.StatusCode, len(body), len(image), err)
+			}
+		})
+	}
+}
