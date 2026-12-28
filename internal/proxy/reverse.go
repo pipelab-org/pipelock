@@ -925,10 +925,19 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: reverseTargetURL(rp.upstream, r), ClientIP: clientIP, RequestID: requestID, Agent: agent})
 		rp.logger.LogBlockedDetail(actx, layer, reason, audit.BlockDetail{Class: class})
 	}
-	// Early gates refuse before reverse request inspection.
-	logEarlyRefusal := func(layer, reason, class string) {
+	// Early gates refuse before reverse request inspection, so name only the
+	// configured upstream and nothing the caller sent.
+	logEarlyRefusalDetail := func(layer, reason string, detail audit.BlockDetail) {
 		actx := audit.NewClientRequestLogContext("", clientIP, requestID)
-		rp.logger.LogBlockedDetail(actx, layer, reason, audit.BlockDetail{Class: class})
+		if rp.upstream != nil {
+			if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(rp.upstream.String()), clientIP, requestID, ""); err == nil {
+				actx = withURL
+			}
+		}
+		rp.logger.LogBlockedDetail(actx, layer, reason, detail)
+	}
+	logEarlyRefusal := func(layer, reason, class string) {
+		logEarlyRefusalDetail(layer, reason, audit.BlockDetail{Class: class})
 	}
 	// Only enforcing matches affect cancellation. Audit also keeps warning
 	// matches observed before the path or header scan stopped.
@@ -1206,7 +1215,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if reason == "" {
 				reason = "submit profile: upstream URL scan denied"
 			}
-			rp.logger.LogBlockedDetail(audit.NewClientRequestLogContext("", clientIP, requestID), urlResult.Scanner, reason, auditDetailFromResult(urlResult))
+			logEarlyRefusalDetail(urlResult.Scanner, reason, auditDetailFromResult(urlResult))
 			writeReverseProxyBlock(w, http.StatusForbidden,
 				blockInfoForResult(urlResult).WithRequestID(requestID),
 				reason)

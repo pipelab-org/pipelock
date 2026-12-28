@@ -113,7 +113,7 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 				tc.configure(cfg)
 			}
 			logger, log := bufferLogger(t)
-			rp, _, _ := newReverseParityHarnessWithLogger(t, cfg, logger, nil)
+			rp, _, upstream := newReverseParityHarnessWithLogger(t, cfg, logger, nil)
 			if tc.prepare != nil {
 				tc.prepare(rp)
 			}
@@ -132,6 +132,9 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			rp.ServeHTTP(resp, req)
 			requireLoggedRefusal(t, log, resp, tc.want)
 			requireNoCallerLabel(t, log, "review-agent-marker")
+			if want := `"url":"http://` + upstream.Host; !strings.Contains(log.String(), want) {
+				t.Fatalf("the refusal does not name the upstream %s:\n%s", want, log.String())
+			}
 			if tc.name == "submit profile" {
 				if resp.Code != http.StatusMethodNotAllowed || !strings.Contains(resp.Body.String(), method) {
 					t.Fatal("submit profile method refusal changed its response")
