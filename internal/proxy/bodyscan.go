@@ -2924,6 +2924,11 @@ func requestBodyDLPAction(matches []scanner.TextDLPMatch, defaultAction string, 
 	action := ""
 	for _, match := range matches {
 		if match.IsInformational() {
+			// A public identifier is logged by default. An operator who set the
+			// rule to block still gets the block.
+			if match.IsPublicIdentifier() && patternActions[match.PatternName] == config.ActionBlock {
+				return config.ActionBlock
+			}
 			action = config.ActionWarn
 			continue
 		}

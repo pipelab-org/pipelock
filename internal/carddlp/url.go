@@ -113,6 +113,71 @@ func matchURLSchemeStart(text string, probeStart, colon int) (int, bool) {
 // URLSpan locates an embedded URL in the supplied text, using byte offsets.
 type URLSpan struct{ Start, End int }
 
+// URLTokenEnd returns where the URL token starting at start ends in text.
+func URLTokenEnd(text string, start int) int {
+	end := start
+	for end < len(text) && !urlTokenStopBytes[text[end]] {
+		end++
+	}
+	return trimURLEnd(text, start, end)
+}
+
+// trimURLEnd drops sentence punctuation and unmatched closers from the end of
+// the URL token text[start:end].
+func trimURLEnd(text string, start, end int) int {
+	stop := end
+	if end > start && isASCIITrailByte(text[end-1]) {
+		var balParen, balBracket, balBrace int
+		counted := false
+		for end > start {
+			last := text[end-1]
+			if last == '.' || last == ',' || last == ';' || last == ':' {
+				end--
+				continue
+			}
+			if last != ')' && last != ']' && last != '}' {
+				break
+			}
+			if !counted {
+				for i := start; i < stop; i++ {
+					switch text[i] {
+					case ')':
+						balParen++
+					case '(':
+						balParen--
+					case ']':
+						balBracket++
+					case '[':
+						balBracket--
+					case '}':
+						balBrace++
+					case '{':
+						balBrace--
+					}
+				}
+				counted = true
+			}
+			if last == ')' && balParen > 0 {
+				balParen--
+				end--
+				continue
+			}
+			if last == ']' && balBracket > 0 {
+				balBracket--
+				end--
+				continue
+			}
+			if last == '}' && balBrace > 0 {
+				balBrace--
+				end--
+				continue
+			}
+			break
+		}
+	}
+	return end
+}
+
 // URLSpans extracts URLs, dropping sentence punctuation and unmatched closers.
 func URLSpans(text string) []URLSpan {
 	var spans []URLSpan
@@ -140,55 +205,7 @@ func URLSpans(text string) []URLSpan {
 			continue
 		}
 		at = end
-		if end > start && isASCIITrailByte(text[end-1]) {
-			var balParen, balBracket, balBrace int
-			counted := false
-			for end > start {
-				last := text[end-1]
-				if last == '.' || last == ',' || last == ';' || last == ':' {
-					end--
-					continue
-				}
-				if last != ')' && last != ']' && last != '}' {
-					break
-				}
-				if !counted {
-					for i := start; i < at; i++ {
-						switch text[i] {
-						case ')':
-							balParen++
-						case '(':
-							balParen--
-						case ']':
-							balBracket++
-						case '[':
-							balBracket--
-						case '}':
-							balBrace++
-						case '{':
-							balBrace--
-						}
-					}
-					counted = true
-				}
-				if last == ')' && balParen > 0 {
-					balParen--
-					end--
-					continue
-				}
-				if last == ']' && balBracket > 0 {
-					balBracket--
-					end--
-					continue
-				}
-				if last == '}' && balBrace > 0 {
-					balBrace--
-					end--
-					continue
-				}
-				break
-			}
-		}
+		end = trimURLEnd(text, start, end)
 		spans = append(spans, URLSpan{start, end})
 	}
 	return spans

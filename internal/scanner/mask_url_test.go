@@ -32,6 +32,8 @@ func TestMaskReceivedURLValues(t *testing.T) {
 		{"token parameter", "https://t.vendor.example/e?a=1&token=" + "abcd1234efgh" + "#top", "https://t.vendor.example/e?a=1&token=[pipelock:masked]"},
 		{"card-shaped path segment", "https://img.vendor.example/a/" + card + "/b.jpg", "https://img.vendor.example/a/[pipelock:masked]/b.jpg"},
 		{"root-relative link", "- /url: /item/" + card + "/view", "- /url: /item/[pipelock:masked]/view"},
+		{"parenthesis in a relative link", "- /url: /cb?password=" + "abcd(efgh1234)ijkl" + "\n", "- /url: /cb?password=[pipelock:masked]\n"},
+		{"relative link in Markdown", "[x](/cb?password=" + "abcdefgh1234" + ")", "[x](/cb?password=[pipelock:masked])"},
 		{"JWT parameter", "https://ads.vendor.example/v?sig=" + jwt, "https://ads.vendor.example/v?sig=[pipelock:masked]"},
 		{"question mark in a value", "https://t.vendor.example/e?token=" + "abcd1234?efgh/ijkl#mnop" + "&a=1", "https://t.vendor.example/e?token=[pipelock:masked]&a=1"},
 		{"equals sign in a JWT", "https://t.vendor.example/e?" + strings.TrimSuffix(jwt, jwt[len(jwt)-8:]) + "=" + jwt[len(jwt)-8:], "https://t.vendor.example/e?[pipelock:masked]"},

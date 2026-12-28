@@ -359,6 +359,12 @@ func (m TextDLPMatch) credentialAudienceCarrierRestricted() bool {
 	return m.credentialAudienceAuthorizationOnly || m.credentialAudienceCarrierMask != 0
 }
 
+// IsPublicIdentifier reports a logged match of a shipped rule whose complete
+// values their issuer documents as not secret.
+func (m TextDLPMatch) IsPublicIdentifier() bool {
+	return m.informational && m.PatternName == patternNameGoogleOAuthClientID
+}
+
 // Span returns retained coordinates for this match in the normalized scanner
 // view named by MatchSpan.ViewLabel. It never includes matched bytes.
 func (m TextDLPMatch) Span() MatchSpan {

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -33,9 +34,10 @@ const (
 	maxOrdinaryWord = 16
 )
 
-// relativeURLRe finds root-relative links, which page listings print without a
-// host. The first group is the link.
-var relativeURLRe = regexp.MustCompile("(?:^|[\\s\"'(])(/[^\\s\"'()<>/][^\\s\"'()<>]*)")
+// relativeURLRe finds where root-relative links start, which page listings print
+// without a host. They end where an absolute address would. The first group is
+// the slash.
+var relativeURLRe = regexp.MustCompile("(?:^|[\\s\"'(])(/)[^\\s\"'()<>/]")
 
 // plainNameRe matches a parameter name too short and simple to hold a value that
 // a rule reads across an equals sign, such as a JWT.
@@ -58,7 +60,9 @@ var openEntityRe = regexp.MustCompile(`&#?[0-9A-Za-z]+$`)
 func (s *Scanner) MaskReceivedURLValues(ctx context.Context, text string) (string, []string) {
 	spans := textURLTokens(text)
 	for _, loc := range relativeURLRe.FindAllStringSubmatchIndex(text, -1) {
-		spans = append(spans, textByteSpan{loc[2], loc[3]})
+		if end := carddlp.URLTokenEnd(text, loc[2]); end > loc[2]+1 {
+			spans = append(spans, textByteSpan{loc[2], end})
+		}
 	}
 	slices.SortFunc(spans, func(a, b textByteSpan) int { return a.start - b.start })
 	var out strings.Builder

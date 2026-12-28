@@ -1628,7 +1628,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		effectiveAction := action
 		var outbound []byte
 		var writeContext string
-		if (action == config.ActionBlock || action == config.ActionStrip) && !escalationDriven && !toolResult.IsToolsList && !toolPoisonDetected {
+		// An escalated session may block what it only warned about before. That
+		// refusal rests on the same findings, so masking them settles it too.
+		if (action == config.ActionBlock || action == config.ActionStrip) && !toolResult.IsToolsList && !toolPoisonDetected {
 			outbound = maskReceivedURLValues(line, verdict, sc, opts.warnContext(), respScanOpts)
 		}
 		switch {
