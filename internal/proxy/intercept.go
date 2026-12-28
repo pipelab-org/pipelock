@@ -1614,6 +1614,7 @@ func newInterceptHandler(
 		}
 		// A declared trailer is request content even when the body is empty;
 		// scan it so the trailer refusal applies, as on the reverse path.
+		var issuedOpaqueDrop *scanner.TextDLPMatch
 		if ic.Config.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 			redaction := ic.Redaction
 			if redaction == nil {
@@ -1625,7 +1626,7 @@ func newInterceptHandler(
 			}
 			var droppedBody []droppedBodyDLPMatch
 			var issuedOpaque func(field, value string) bool
-			if endpoint := issuedOpaqueEndpoint(r); ic.Proxy != nil && endpoint != "" && issuerCookieEnabled(ic.Config) {
+			if endpoint := issuedOpaqueEndpoint(r); ic.Proxy != nil && endpoint != "" && ic.currentIssuerRuntime() != nil {
 				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 				issuedOpaque = func(field, value string) bool {
 					return ic.Proxy.issuedOpaque.issued(sessionKey, endpoint, field, value)
@@ -1682,6 +1683,7 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			issuedOpaqueDrop = result.IssuedOpaqueDrop
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
@@ -2559,6 +2561,9 @@ func newInterceptHandler(
 			receiptLayer = "dlp_header"
 			receiptPattern = interceptHeaderWarningPattern
 		}
+		if issuedOpaqueDrop != nil {
+			evidence.exemptions(httpBodyOriginal, droppedExemptions([]droppedBodyDLPMatch{{match: *issuedOpaqueDrop, reason: dropIssued}}))
+		}
 		if evidence.refuse(w, ic.RequestID) {
 			return
 		}
@@ -2698,6 +2703,21 @@ func newInterceptHandler(
 				"blocked: numeric card-join evidence revoked before send", http.StatusForbidden)
 			emitBlockedPostRoundTripOutcome(http.StatusForbidden, issuerNumericCardJoinStaleLayer)
 			return
+		}
+		if issuedOpaqueDrop != nil {
+			if ic.currentIssuerRuntime() == nil {
+				blockreason.SetRecordedReceipt(w.Header(), ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect))
+				ic.Logger.LogBlocked(actx, scannerLabelBodyDLP, "issued value evidence revoked before send")
+				writeBlockedError(w,
+					blockInfoFor(blockreason.DLPMatch, scannerLabelBodyDLP).WithRequestID(ic.RequestID),
+					"blocked: issued value evidence revoked before send", http.StatusForbidden)
+				emitBlockedPostRoundTripOutcome(http.StatusForbidden, scannerLabelBodyDLP)
+				return
+			}
+			if ic.Logger != nil {
+				ic.Logger.LogDLPDropped(actx, issuedOpaqueDrop.PatternName, issuedOpaqueDrop.Severity, "body", dropIssued)
+			}
+			ic.Metrics.RecordDLPDroppedMatch(issuedOpaqueDrop.PatternName, "body", dropIssued)
 		}
 		if ic.taint.Result.Reason == session.TaintTrustOverrideAfterHostile {
 			ic.Logger.LogTaintDecision(actx, ic.taint.auditDecision())
@@ -2973,7 +2993,7 @@ func newInterceptHandler(
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
 			sseWriter := io.Writer(httpstream.Writer{Writer: w})
-			if ic.Proxy != nil && issuerCookieEnabled(ic.Config) {
+			if ic.Proxy != nil && ic.currentIssuerRuntime() != nil {
 				sseWriter = ic.Proxy.issuedOpaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
 			}
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, sseWriter, flusher, ic.Scanner, sseOpts)

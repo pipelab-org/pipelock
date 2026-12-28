@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
+	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -48,8 +49,9 @@ const (
 )
 
 var (
-	strictIssuedAWSAccessIDRe = regexp.MustCompile(config.AWSAccessIDRegex)
-	base64URLToStd            = strings.NewReplacer("-", "+", "_", "/")
+	strictIssuedAWSAccessIDRe          = regexp.MustCompile(config.AWSAccessIDRegex)
+	caseInsensitiveIssuedAWSAccessIDRe = regexp.MustCompile("(?i)" + config.AWSAccessIDRegex)
+	base64URLToStd                     = strings.NewReplacer("-", "+", "_", "/")
 )
 
 type issuedOpaqueStore struct {
@@ -135,18 +137,38 @@ func isBase64DataByte(b byte) bool {
 }
 
 // isIssuedOpaqueCandidate verifies that value looks like provider-issued
-// base64/base64url ciphertext and does NOT literally contain an uppercase AWS
-// Access ID in AWS's issued format (which has ~4e-10 chance probability in
-// random base64, whereas an actual private key read on a multi-tenant origin
-// uses that format).
+// base64/base64url ciphertext carrying a case-insensitive chance match of the
+// AWS Access ID pattern, and does NOT literally contain an uppercase AWS Access
+// ID in AWS's issued format (which has ~4e-10 chance probability in random
+// base64, whereas an actual private key read on a multi-tenant origin uses that
+// format).
 func isIssuedOpaqueCandidate(value string) (string, bool) {
 	if len(value) > issuedOpaqueMaxValue || !isProviderOpaqueCiphertext(value) {
 		return "", false
 	}
-	if strictIssuedAWSAccessIDRe.MatchString(value) {
+	if strictIssuedAWSAccessIDRe.MatchString(value) || !caseInsensitiveIssuedAWSAccessIDRe.MatchString(value) {
 		return "", false
 	}
 	return canonicalBase64(value)
+}
+
+// maskIssuedOpaqueAWSMatches neutralizes each case-insensitive AWS Access ID
+// chance match inside value in place by changing the second byte of the matched
+// prefix to 'z' (not any AWS prefix's second character). Keeping length, outer
+// boundary bytes, and character class intact preserves cross-field split
+// detection and sorted-view adjacency for any real credential touching the
+// issued value.
+func maskIssuedOpaqueAWSMatches(value string) (string, bool) {
+	loc := caseInsensitiveIssuedAWSAccessIDRe.FindStringIndex(value)
+	if loc == nil {
+		return "", false
+	}
+	b := []byte(value)
+	for loc != nil {
+		b[loc[0]+1] = 'z'
+		loc = caseInsensitiveIssuedAWSAccessIDRe.FindIndex(b)
+	}
+	return string(b), true
 }
 
 func issuedOpaqueBucketKey(sessionKey, endpoint string) string {
@@ -154,7 +176,7 @@ func issuedOpaqueBucketKey(sessionKey, endpoint string) string {
 }
 
 func (s *issuedOpaqueStore) remember(sessionKey, endpoint, field, value string) {
-	if s == nil || endpoint == "" {
+	if s == nil || endpoint == "" || field == "" {
 		return
 	}
 	canonical, ok := isIssuedOpaqueCandidate(value)
@@ -217,7 +239,7 @@ func (s *issuedOpaqueStore) remember(sessionKey, endpoint, field, value string) 
 }
 
 func (s *issuedOpaqueStore) issued(sessionKey, endpoint, field, value string) bool {
-	if s == nil || endpoint == "" {
+	if s == nil || endpoint == "" || field == "" {
 		return false
 	}
 	canonical, ok := isIssuedOpaqueCandidate(value)
@@ -245,16 +267,20 @@ func (s *issuedOpaqueStore) issued(sessionKey, endpoint, field, value string) bo
 }
 
 // issuedOpaqueEndpoint names the exact place a value may return to. It is empty
-// for anything but an HTTPS POST.
+// for anything but an HTTPS POST without method-override headers, and strips
+// the internal ?agent= hint so pre-strip request scans and post-strip response
+// observations agree on the upstream endpoint.
 func issuedOpaqueEndpoint(r *http.Request) string {
-	if r == nil || r.Method != http.MethodPost {
+	if r == nil || r.URL == nil || r.Method != http.MethodPost || reqpolicy.HasMethodOverride(r.Header) {
 		return ""
 	}
-	host, port, ok := issuerCookieOrigin(r.URL)
+	sent := *r.URL
+	stripAgentHint(&sent)
+	host, port, ok := issuerCookieOrigin(&sent)
 	if !ok {
 		return ""
 	}
-	return net.JoinHostPort(host, port) + issuerQueryPath(r.URL) + "?" + r.URL.RawQuery
+	return net.JoinHostPort(host, port) + issuerQueryPath(&sent) + "?" + sent.RawQuery
 }
 
 func isIssuedOpaqueJSONContentType(ct string) bool {
@@ -275,30 +301,106 @@ func (s *issuedOpaqueStore) observeDelivered(sessionKey string, r *http.Request,
 
 // issuedOpaqueWriter passes an event stream through and records the opaque
 // values of each complete event once its closing blank line was written.
+// Line termination (CRLF, LF, CR) and single leading UTF-8 BOM stripping follow
+// WHATWG HTML "Parsing an event stream" so passthrough SSE matches conforming
+// clients and transport.SSEReader.
 type issuedOpaqueWriter struct {
-	w      io.Writer
-	record func(field, value string)
-	line   []byte
-	data   []byte
-	over   bool
+	w            io.Writer
+	record       func(field, value string)
+	bom          [3]byte
+	bomN         int
+	bomDone      bool
+	pendingLF    bool
+	line         []byte
+	lineNonEmpty bool
+	data         []byte
+	over         bool
 }
+
+var sseUTF8BOM = [3]byte{0xEF, 0xBB, 0xBF}
 
 func (w *issuedOpaqueWriter) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
-	for rest := p[:n]; len(rest) > 0; {
-		i := bytes.IndexByte(rest, '\n')
+	if n <= 0 {
+		return n, err
+	}
+	rest := p[:n]
+	if !w.bomDone {
+		for len(rest) > 0 {
+			b := rest[0]
+			if b == sseUTF8BOM[w.bomN] {
+				w.bom[w.bomN] = b
+				w.bomN++
+				rest = rest[1:]
+				if w.bomN == len(sseUTF8BOM) {
+					w.bomDone = true
+					break
+				}
+				continue
+			}
+			w.bomDone = true
+			if w.bomN > 0 {
+				w.feed(w.bom[:w.bomN])
+			}
+			break
+		}
+	}
+	if len(rest) > 0 {
+		w.feed(rest)
+	}
+	return n, err
+}
+
+func (w *issuedOpaqueWriter) feed(rest []byte) {
+	if w.pendingLF && len(rest) > 0 {
+		w.pendingLF = false
+		if rest[0] == '\n' {
+			rest = rest[1:]
+		}
+	}
+	for len(rest) > 0 {
+		i := sseLineEndIndex(rest)
 		if i < 0 {
 			w.keep(rest)
 			break
 		}
 		w.keep(rest[:i])
 		w.endLine()
-		rest = rest[i+1:]
+		if rest[i] == '\r' {
+			if i+1 < len(rest) {
+				if rest[i+1] == '\n' {
+					rest = rest[i+2:]
+				} else {
+					rest = rest[i+1:]
+				}
+			} else {
+				w.pendingLF = true
+				break
+			}
+		} else {
+			rest = rest[i+1:]
+		}
 	}
-	return n, err
+}
+
+func sseLineEndIndex(b []byte) int {
+	end := len(b)
+	if lf := bytes.IndexByte(b, '\n'); lf >= 0 {
+		end = lf
+	}
+	if cr := bytes.IndexByte(b[:end], '\r'); cr >= 0 {
+		return cr
+	}
+	if end < len(b) {
+		return end
+	}
+	return -1
 }
 
 func (w *issuedOpaqueWriter) keep(b []byte) {
+	if len(b) > 0 {
+		w.lineNonEmpty = true
+	}
 	if len(w.line)+len(w.data)+len(b) > issuedOpaqueMaxEvent {
 		w.over = true
 	}
@@ -308,16 +410,21 @@ func (w *issuedOpaqueWriter) keep(b []byte) {
 }
 
 func (w *issuedOpaqueWriter) endLine() {
-	line := bytes.TrimSuffix(w.line, []byte("\r"))
-	if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-		w.data = append(append(w.data, data...), '\n')
-	} else if len(line) == 0 {
+	if !w.lineNonEmpty {
 		if !w.over && len(w.data) >= providerOpaqueCiphertextMinBytes {
 			w.endEvent()
 		}
 		w.data, w.over = w.data[:0], false
+	} else if !w.over {
+		if data, ok := bytes.CutPrefix(w.line, []byte("data:")); ok {
+			data = bytes.TrimPrefix(data, []byte(" "))
+			w.data = append(append(w.data, data...), '\n')
+		} else if bytes.Equal(w.line, []byte("data")) {
+			w.data = append(w.data, '\n')
+		}
 	}
 	w.line = w.line[:0]
+	w.lineNonEmpty = false
 }
 
 func (w *issuedOpaqueWriter) endEvent() {
@@ -327,7 +434,7 @@ func (w *issuedOpaqueWriter) endEvent() {
 	ok := walkJSONStrings(w.data, func(field, value string, isField bool, _, _ int) {
 		if isField {
 			rpc = rpc || value == "jsonrpc"
-		} else if len(value) >= providerOpaqueCiphertextMinBytes {
+		} else if field != "" && len(value) >= providerOpaqueCiphertextMinBytes {
 			found = append(found, issuedValue{field, value})
 		}
 	})
@@ -401,11 +508,15 @@ func walkJSONStrings(buf []byte, visit func(field, value string, isField bool, s
 	return errors.Is(walk(), io.EOF) && started && len(stack) == 0
 }
 
-// withoutIssuedOpaqueValues empties the whole string values that issued
-// accepts and returns the rewritten body with those values, each once.
+// withoutIssuedOpaqueValues masks only the case-insensitive AWS Access ID
+// chance match(es) inside whole string values that issued accepts, preserving
+// string length and outer boundary bytes so cross-field split secrets touching
+// an issued value remain detectable, and returns the rewritten body with each
+// distinct canonical value once.
 func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool) ([]byte, []string, bool) {
 	var rest bytes.Buffer
 	var values []string
+	seen := make(map[string]struct{})
 	kept := 0
 	ok := walkJSONStrings(buf, func(field, value string, isField bool, start, end int) {
 		if isField || !issued(field, value) {
@@ -415,10 +526,17 @@ func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool
 		if !valid {
 			return
 		}
+		masked, matched := maskIssuedOpaqueAWSMatches(value)
+		if !matched {
+			return
+		}
 		rest.Write(buf[kept:start])
-		rest.WriteString(`""`)
+		rest.WriteByte('"')
+		rest.WriteString(masked)
+		rest.WriteByte('"')
 		kept = end
-		if !slices.Contains(values, canonical) {
+		if _, dup := seen[canonical]; !dup {
+			seen[canonical] = struct{}{}
 			values = append(values, canonical)
 		}
 	})

@@ -3154,7 +3154,7 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 		cfg: cfg, store: issuerStore, query: queryStore, identityGeneration: identityGeneration,
 		replay: nextIssuerQueryReplayStore(oldIssuer, cfg, identityGeneration),
 	})
-	if !issuerCookieEnabled(cfg) || (oldCfg != nil && issuerIdentitySettingsChanged(oldCfg, cfg)) {
+	if !issuerCookieEnabled(cfg) || oldIssuer == nil || !issuerCookieEnabled(oldIssuer.cfg) || (oldCfg != nil && issuerIdentitySettingsChanged(oldCfg, cfg)) {
 		p.issuedOpaque.clear()
 	}
 	p.refreshMetricsDialTarget(cfg.MetricsListen)

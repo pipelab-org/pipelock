@@ -939,6 +939,10 @@ type BodyScanResult struct {
 	// no longer match after the rewritten body was scanned. Keys are in-memory
 	// match identities only and are never serialized.
 	transformedDLPDrops map[string]struct{}
+	// IssuedOpaqueDrop carries the excused AWS Access ID match when
+	// withoutIssuedOpaqueMatch dropped it. Callers record audit, metric, and
+	// signed egress exemption evidence only when the request is not refused.
+	IssuedOpaqueDrop *scanner.TextDLPMatch
 }
 
 func (r BodyScanResult) withAudienceExplanation(reason string) string {
@@ -1614,7 +1618,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, dlpExtracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, postRedactionOnDropped, audienceSurface, collectAudienceAllow)...)
 	}
 	applyUnreadUpload()
-	matches = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(matches), audienceSurface, allowEmbeddedSigV4, postRedactionOnDropped)
+	var issuedOpaqueDrop *scanner.TextDLPMatch
+	matches = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(matches), audienceSurface, allowEmbeddedSigV4, func(m scanner.TextDLPMatch, _ string) {
+		mc := m
+		issuedOpaqueDrop = &mc
+	})
 	if len(matches) > 0 {
 		result.DLPMatches = matches
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
@@ -1778,10 +1786,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		if result.EntropyFinding != nil && len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 && len(result.AddressFindings) == 0 {
 			result.Reason = appendUnreadUpload(bodyEntropyReason(result), result.FileInspectionIncomplete)
 		}
+		result.IssuedOpaqueDrop = issuedOpaqueDrop
 		return finish(buf, result)
 	}
 
-	return finish(buf, BodyScanResult{Clean: true, RedactionReport: redactReport})
+	return finish(buf, BodyScanResult{Clean: true, RedactionReport: redactReport, IssuedOpaqueDrop: issuedOpaqueDrop})
 }
 
 func unscannedRequestBodyResult(coding string) ([]byte, BodyScanResult) {
