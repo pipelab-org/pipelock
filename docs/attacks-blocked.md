@@ -348,12 +348,13 @@ An SVG image contains embedded HTML, scripts, or hidden text designed to inject 
 
 **Config that blocks it:**
 ```yaml
-# The SVG check always runs. Browser Shield also removes hidden text.
+# Refuse active content in responses declared as SVG.
+# Browser Shield also removes hidden text when it handles the host.
 browser_shield:
   enabled: true
 ```
 
-**Why it works:** Pipelock parses the whole SVG and refuses it if it contains a script, `<foreignObject>`, an event handler, a reference that fetches something outside the document, or markup it can't parse. This check runs whether or not Browser Shield is on. With Browser Shield on, hidden `<text>` elements are removed too; without it, their text is delivered, and your wording rules read it if you have any.
+**Why it works:** This applies to fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared as SVG. Pipelock parses the whole SVG and refuses it if it contains a script, `<foreignObject>`, an event handler, a reference that fetches something outside the document, or markup it can't parse. By default, validation also runs when Browser Shield isn't handling the host. When Browser Shield handles the host, it removes hidden `<text>` elements too. Otherwise, a passing SVG keeps its text, and your wording rules read it if you have any. `media_policy.deliver_checked_svg: false` refuses SVG when Shield isn't handling the host.
 
 ---
 

@@ -10,7 +10,7 @@ video Content-Type). Pipelock is not a multimodal inspector -- it cannot detect
 instructions embedded in pixels, audio frames, or video. Instead, the media
 policy refuses audio and video by default, checks that an image is the format it
 claims, enforces size limits, and emits exposure events for downstream taint
-systems. Allowed images reach the agent unchanged unless you turn on metadata
+systems. Allowed raster images reach the agent unchanged unless you turn on metadata
 removal.
 
 ## When to use
@@ -180,7 +180,7 @@ the segments and chunks listed above; other metadata can remain.
 SVG (`image/svg+xml`) is never in the allowed image types list. SVG is active
 content, not a static image.
 
-Pipelock parses the whole document and refuses an SVG that contains:
+On fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared as SVG, Pipelock parses the whole document and refuses an SVG that contains:
 
 - `<script>`, `<foreignObject>` or an embedded frame, under any namespace prefix
 - `on*` event handler attributes (`onload`, `onclick`, `onerror`, etc.)
@@ -188,10 +188,7 @@ Pipelock parses the whole document and refuses an SVG that contains:
 - An animation that changes anything other than the drawing
 - Markup it can't parse, or an encoding other than UTF-8 or UTF-16
 
-An SVG that passes is delivered byte for byte. Browser Shield doesn't have to be
-on, and web pages aren't changed. When Browser Shield does handle the host, it
-also removes hidden `<text>` elements. A passing SVG can still contain text, just
-as a web page can.
+When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
 
 To refuse SVG unless Browser Shield handles it, set
 `deliver_checked_svg: false`. The [full rules](../configuration.md#svg-active-content-hardening)
