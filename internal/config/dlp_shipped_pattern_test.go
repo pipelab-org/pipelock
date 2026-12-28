@@ -37,4 +37,13 @@ func TestIsUnmodifiedShippedDLPPattern(t *testing.T) {
 			}
 		})
 	}
+	for _, p := range presetOnlyDLPPatterns {
+		if !IsUnmodifiedShippedDLPPattern(p) {
+			t.Errorf("%s ships with a preset, want it recognized", p.Name)
+		}
+		p.Regex += "x"
+		if IsUnmodifiedShippedDLPPattern(p) {
+			t.Errorf("%s was changed, want it refused", p.Name)
+		}
+	}
 }

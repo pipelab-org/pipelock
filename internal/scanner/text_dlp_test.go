@@ -836,12 +836,6 @@ func TestScanTextForDLP(t *testing.T) {
 			wantClean:   false,
 			wantPattern: "JWT Token",
 		},
-		{
-			name:        "Google OAuth Client ID",
-			text:        "123456789012" + "-abcdefghij1234567890abcdefghij12" + ".apps.googleusercontent.com",
-			wantClean:   false,
-			wantPattern: "Google OAuth Client ID",
-		},
 		// Crypto private key patterns
 		{
 			name: "Bitcoin WIF Private Key in text",

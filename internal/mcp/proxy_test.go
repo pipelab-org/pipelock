@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -591,9 +592,9 @@ func TestForwardScanned_EncodedHostDirectionAndTaint(t *testing.T) {
 		}
 	})
 
-	// Server-to-client tool result with only Hostname Exfiltration is delivered,
-	// logged, leaves balanced taint non-hostile, raises strict taint to hostile,
-	// and does not trigger or get refused by adaptive escalation.
+	// A tool result refused only for a value inside an address is delivered with
+	// that value masked, also in an elevated session. It stays recorded: balanced
+	// taint doesn't turn hostile over it and strict does.
 	for _, policyName := range []string{config.ModeBalanced, config.ModeStrict} {
 		t.Run("mcp response taint "+policyName, func(t *testing.T) {
 			taintCfg := config.Defaults().Taint
@@ -619,16 +620,95 @@ func TestForwardScanned_EncodedHostDirectionAndTaint(t *testing.T) {
 			if err != nil || !found {
 				t.Fatalf("ForwardScanned: found=%v err=%v", found, err)
 			}
-			if out.String() != respLine {
-				t.Fatalf("expected recorded-only hostname response to be delivered, got %q", out.String())
+			if want := makeResponse(14, "GET https://pipelock-masked.tracker.example/p.gif"); !jsonEqual(t, out.String(), want) {
+				t.Fatalf("got %q, want %q", out.String(), want)
 			}
-			if !strings.Contains(log.String(), "Hostname Exfiltration") || !strings.Contains(log.String(), "action=warn") {
-				t.Errorf("log missing Hostname Exfiltration warn record: %q", log.String())
+			if !strings.Contains(log.String(), "Hostname Exfiltration") || !strings.Contains(log.String(), "response action=strip") {
+				t.Errorf("log missing the masked finding: %q", log.String())
 			}
 			risk := rec.RiskSnapshot()
 			wantHostile := policyName == config.ModeStrict
 			if gotHostile := risk.Level >= session.TaintExternalHostile; gotHostile != wantHostile {
 				t.Errorf("taint policy %s: level=%v (hostile=%v), want hostile=%v", policyName, risk.Level, gotHostile, wantHostile)
+			}
+		})
+	}
+}
+
+func jsonEqual(t *testing.T, got, want string) bool {
+	t.Helper()
+	var a, b any
+	if json.Unmarshal([]byte(got), &a) != nil || json.Unmarshal([]byte(want), &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func TestForwardScanned_MasksValuesInsideAddresses(t *testing.T) {
+	card := "4111" + "1111" + "1111" + "1111"
+	key := "AKIA" + "Z7QX3M9KP2WR8TVN"
+	address := "https://ads.vendor.example/x?pvsid=" + card + "&sz=300"
+	const masked = "https://ads.vendor.example/x?pvsid=[pipelock:masked]&sz=300"
+	for _, tc := range []struct{ name, action, text, want string }{
+		{"block", config.ActionBlock, "rows\n" + address, "rows\n" + masked},
+		{"strip", config.ActionStrip, "rows\n" + address, "rows\n" + masked},
+		{"legacy ask", config.ActionAsk, address, ""},
+		{"partial inspection beside address", config.ActionBlock, address + " &" + strings.Repeat("amp;", 100) + "#65;", ""},
+		{"plain card beside it", config.ActionBlock, address + " card " + card, ""},
+		{"key beside it", config.ActionBlock, address + " " + key, ""},
+		{"key split across the end of an address", config.ActionBlock, "https://a.vendor.example/?token=" + key[:12] + "\n" + key[12:], ""},
+		{"key split between two addresses", config.ActionBlock, "https://a.vendor.example/?token=" + key[:12] + ", https://b.vendor.example/?token=" + key[12:], "https://a.vendor.example/?token=[pipelock:masked], https://b.vendor.example/?token=[pipelock:masked]"},
+		{"key in the same address", config.ActionBlock, address + "&k=" + key, ""},
+		{"labelled card split across lines", config.ActionBlock, address + "\ncard number: 4111" + "1111\n1111" + "1111", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, log bytes.Buffer
+			if _, err := fwdScanned(strings.NewReader(makeResponse(9, tc.text)+"\n"), &out, &log, testScannerWithAction(t, tc.action), nil); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), card) || strings.Contains(out.String(), key[12:]) || strings.Contains(out.String(), key[:12]) || strings.Contains(log.String(), card) {
+				t.Fatal("a matched value was delivered or logged")
+			}
+			if tc.want == "" {
+				if !strings.Contains(out.String(), `"error"`) {
+					t.Fatalf("got %q, want the whole result refused", out.String())
+				}
+				return
+			}
+			if !jsonEqual(t, out.String(), makeResponse(9, tc.want)) {
+				t.Fatalf("got %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+// The scan joins every string of a result, so a value can start in an address
+// that ends the text and go on in another field.
+func TestForwardScanned_MasksOnlyASingleText(t *testing.T) {
+	card := "4111" + "1111" + "1111" + "1111"
+	text := `{"type":"text","text":"https://a.vendor.example/?x=` + card + `"}`
+	rest := `"` + card[8:] + `"`
+	for name, tc := range map[string]struct {
+		result string
+		masked bool
+	}{
+		"one text":           {`"result":{"content":[` + text + `]}`, true},
+		"one text, isError":  {`"result":{"content":[` + text + `],"isError":true}`, true},
+		"second text":        {`"result":{"content":[` + text + `,{"type":"text","text":` + rest + `}]}`, false},
+		"resource":           {`"result":{"content":[` + text + `,{"type":"resource","resource":{"uri":"x:y","text":` + rest + `}}]}`, false},
+		"structured content": {`"result":{"content":[` + text + `],"structuredContent":{"v":` + rest + `}}`, false},
+		"result metadata":    {`"result":{"content":[` + text + `],"_meta":{"v":` + rest + `}}`, false},
+		"message metadata":   {`"result":{"content":[` + text + `]},"_meta":{"v":` + rest + `}`, false},
+		"annotations":        {`"result":{"content":[{"type":"text","text":"https://a.vendor.example/?x=` + card + `","annotations":{"v":` + rest + `}}]}`, false},
+		"error":              {`"error":{"code":-1,"message":"https://a.vendor.example/?x=` + card + `","data":` + rest + `}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, log bytes.Buffer
+			if _, err := fwdScanned(strings.NewReader(`{"jsonrpc":"2.0","id":9,`+tc.result+"}\n"), &out, &log, testScannerWithAction(t, config.ActionBlock), nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(out.String(), "[pipelock:masked]"); got != tc.masked || strings.Contains(out.String(), card[8:]) {
+				t.Fatalf("masked=%v, want %v: %q", got, tc.masked, out.String())
 			}
 		})
 	}
