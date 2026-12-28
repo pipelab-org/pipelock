@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // Opening a pipe waits for a reader, which would hold up the agent's tool call.
@@ -27,7 +29,7 @@ func TestAppendHookRefusalDoesNotWaitOnAPipe(t *testing.T) {
 		if err == nil {
 			t.Fatal("reported a refusal that was not recorded")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("waited for a reader on the audit log")
 	}
 }
