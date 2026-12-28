@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
@@ -120,6 +121,10 @@ type explainEventReport struct {
 	// set only when this config knows every one of them.
 	secretNames string
 
+	// hook is set for a tool call an agent hook refused. No request passed
+	// through Pipelock, and hooks sign nothing.
+	hook bool
+
 	// unfinished is set when a body or DLP refusal is recorded as an
 	// infrastructure error: inspection stopped and no finding was recorded.
 	unfinished bool
@@ -168,13 +173,16 @@ func explainEventCmd() *cobra.Command {
 	var blockedOnly bool
 	var limit int
 	var receiptOut string
+	var since, until string
 
 	cmd := &cobra.Command{
 		Use:   "event [id]",
 		Short: "Show what Pipelock recently did, or explain one event by id",
 		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
 latest first, with each one's result, reason and id. Add --blocked to list the
-latest blocks, including withheld replies.
+latest blocks, including withheld replies. Add --since and --until when you know
+roughly when something happened. The list also has tool calls that a Claude Code
+or Cursor hook refused. Hooks do not record the calls they allow.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
@@ -200,8 +208,12 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit")) {
-				return errors.New("--blocked and --limit list recent requests; leave out the id to use them")
+			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || since != "" || until != "") {
+				return errors.New("--blocked, --limit, --since and --until list recent requests; leave out the id to use them")
+			}
+			window, err := parseEventWindow(since, until, time.Now())
+			if err != nil {
+				return err
 			}
 			if len(args) == 0 && receiptOut != "" {
 				return errors.New("--save-receipt needs the id of one event; run 'pipelock explain event' to list ids")
@@ -243,7 +255,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if len(args) == 0 {
 				return runRecentEvents(cmd, recentEventsOptions{
 					logPath: logPath, explicitLog: auditLog != "", configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
-					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
+					limit: limit, window: window, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
 			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
@@ -287,6 +299,8 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
 	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies")
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
+	cmd.Flags().StringVar(&since, "since", "", "list only what happened after this time: 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\" (local time)")
+	cmd.Flags().StringVar(&until, "until", "", "list only what happened before this time (same forms as --since)")
 	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file")
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
@@ -763,12 +777,14 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		if raw["protocol"] == "mcp" {
 			report.mcpTransport = eventFieldString(raw, "transport")
 		}
+		report.hook = raw["protocol"] == audit.ProtocolHook
 	}
 	// Refresh only the old built-in hint. Preserve operator-specific advice
 	// and never rewrite the original audit log.
 	const oldMCPHint = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
 	stale := scannerName == scanner.AuditMCPResponseInspection && eventFieldString(raw, "remediation_hint") == oldMCPHint
-	if scannerName != "" && (report.RemediationHint == "" || stale) {
+	hookSecret := report.hook && audit.HookFoundSecret(scannerName)
+	if scannerName != "" && !hookSecret && (report.RemediationHint == "" || stale) {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
 		report.RemediationHint = sanitizer.field(guidance.OperatorKnob)
 	}
@@ -1327,6 +1343,10 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", terminalDisplay(cliutil.QuoteCommandArg(saved.Path, runtime.GOOS)), saved.SignerKey)
 		_, _ = fmt.Fprintln(w, "The long value identifies this Pipelock. Give it to them separately from the file.")
 		_, _ = fmt.Fprintln(w, "The record shows what this Pipelock decided. It says nothing about traffic that went around it.")
+		return
+	}
+	if report.hook {
+		_, _ = fmt.Fprintln(w, "This report comes from the audit log, which is not signed. Hooks make no signed record.")
 		return
 	}
 	_, _ = fmt.Fprintln(w, "This report comes from the audit log, which is not signed. For a signed record of")

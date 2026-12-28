@@ -270,10 +270,16 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 		return nil
 	}
 
+	refusals := hookRefusals{
+		stderr: cmd.ErrOrStderr(), logging: cfg.Logging, configFile: configFile,
+		client: cursorClientName, tool: cursorToolLabel(payload.HookEventName),
+	}
+
 	// Merge community rules into config before building scanner.
 	// Keep stdout JSON contract intact; warnings go to stderr.
 	if err := reportBundleLoadResult(cmd.ErrOrStderr(), cfg, rules.MergeIntoConfig(cfg, cliutil.Version)); err != nil {
-		writeResponse(stdout, cursorResponse{Permission: decisionDeny, UserMessage: "pipelock: " + err.Error()})
+		id := refusals.recordProblem("an installed rule bundle could not be loaded")
+		writeResponse(stdout, cursorResponse{Permission: decisionDeny, UserMessage: refusals.forPerson("pipelock: "+err.Error(), id)})
 		return nil
 	}
 
@@ -314,9 +320,26 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 		UserMessage:  decision.SafeUserMessage(),
 		AgentMessage: decision.AgentMessage,
 	}
+	if decision.Outcome == decide.Deny {
+		id := refusals.recordDecision(decision)
+		resp.UserMessage = refusals.forPerson(resp.UserMessage, id)
+		resp.AgentMessage = refusals.forAgent(resp.AgentMessage, id)
+	}
 
 	writeResponse(stdout, resp)
 	return nil
+}
+
+func cursorToolLabel(event string) string {
+	switch decide.EventKind(event) {
+	case decide.EventShellExecution:
+		return "shell command"
+	case decide.EventMCPExecution:
+		return hookToolMCP
+	case decide.EventReadFile:
+		return "file read"
+	}
+	return hookToolOther
 }
 
 // loadCursorConfig builds a config for the hook. With --config, loads the file
@@ -515,7 +538,7 @@ func runCursorInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed pipelock hooks to %s\n", targetPath)
-	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote+hookRecordNote(resolvedConfig.Path, "pipelock cursor install"))
 	return nil
 }
 

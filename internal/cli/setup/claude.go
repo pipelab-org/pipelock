@@ -209,18 +209,26 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 			"pipelock: config error: "+err.Error())
 	}
 
+	refusals := hookRefusals{
+		stderr: cmd.ErrOrStderr(), logging: cfg.Logging, configFile: configFile,
+		client: claudeClientName, tool: claudeToolLabel(payload.ToolName),
+	}
+	// Claude Code shows one reason to both the person and the agent.
+	refuse := func(reason, id string) error {
+		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, refusals.forBoth(reason, id))
+	}
+
 	// Merge community rules into config before building scanner.
 	// Keep stdout JSON contract intact; warnings go to stderr.
 	if err := reportBundleLoadResult(cmd.ErrOrStderr(), cfg, rules.MergeIntoConfig(cfg, cliutil.Version)); err != nil {
-		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, "pipelock: "+err.Error())
+		return refuse("pipelock: "+err.Error(), refusals.recordProblem("an installed rule bundle could not be loaded"))
 	}
 
 	// Route tool_name to decide.Action.
 	action, err := claudePayloadToAction(payload)
 	if err != nil {
 		// Known tool with unparseable tool_input: fail-closed.
-		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny,
-			"pipelock: "+err.Error())
+		return refuse("pipelock: "+err.Error(), refusals.recordProblem("the tool input could not be read"))
 	}
 
 	// Build scanner and policy. A shell command is code about to run, so its
@@ -243,7 +251,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	pc.EnableLocalPathIdentity()
 	if settingsDir != "" {
 		if !filepath.IsAbs(settingsDir) {
-			return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, "pipelock: --settings-dir must be an absolute path")
+			return refuse("pipelock: --settings-dir must be an absolute path", refusals.recordProblem("--settings-dir must be an absolute path"))
 		}
 		pc.AddClaudeConfigDir(settingsDir)
 	}
@@ -265,14 +273,23 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 		decision = mergeClaudeDecisions(decision, generic)
 	}
 
-	// Map outcome.
-	perm := decisionAllow
-	reason := decision.UserMessage
 	if decision.Outcome == decide.Deny {
-		perm = decisionDeny
+		return refuse(decision.UserMessage, refusals.recordDecision(decision))
 	}
+	return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionAllow, decision.UserMessage)
+}
 
-	return claudeResult(cmd, exitCodeMode, payload.HookEventName, perm, reason)
+// claudeToolLabel names a tool for the local record. Tool names come from the
+// agent, so anything outside the built-in set is reported by kind.
+func claudeToolLabel(name string) string {
+	switch name {
+	case "Bash", "WebFetch", "Write", "Edit", "Read", "Grep", "Glob", "NotebookEdit":
+		return name
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		return hookToolMCP
+	}
+	return hookToolOther
 }
 
 // mergeClaudeDecisions combines the path decision with the generic content
@@ -819,7 +836,7 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 	if err := writeClaudeSettingsFile(cmd, targetPath, targetDir, existingData, readErr, output); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote+hookRecordNote(resolvedConfig.Path, "pipelock claude setup"))
 	return nil
 }
 

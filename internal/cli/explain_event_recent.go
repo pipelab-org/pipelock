@@ -53,12 +53,16 @@ type recentEventsReport struct {
 	AuditLog     string        `json:"audit_log"`
 	Version      string        `json:"version"`
 	BlockedOnly  bool          `json:"blocked_only"`
+	Since        string        `json:"since,omitempty"`
+	Until        string        `json:"until,omitempty"`
 	Events       []recentEvent `json:"events"`
 	SkippedLines int           `json:"skipped_lines,omitempty"`
 	// AllowedNotLogged is set when the config leaves allowed requests out of
 	// the log, so a missing request says nothing about routing.
 	AllowedNotLogged bool   `json:"allowed_not_logged,omitempty"`
 	Note             string `json:"note,omitempty"`
+
+	window eventWindow
 }
 
 // recentRanks maps a request id to the log position of its latest line that
@@ -66,6 +70,89 @@ type recentEventsReport struct {
 // by trim and seen again gets its exact rank back, so a bounded map still picks
 // the right requests.
 type recentRanks map[string]int
+
+// eventWindow limits a list to part of the log. A zero bound is open.
+type eventWindow struct{ since, until time.Time }
+
+func (w eventWindow) set() bool { return !w.since.IsZero() || !w.until.IsZero() }
+
+// contains reports whether a line falls in the window, and whether its time
+// could be read at all.
+func (w eventWindow) contains(raw map[string]any) (in, readable bool) {
+	if !w.set() {
+		return true, true
+	}
+	at, err := time.Parse(time.RFC3339, eventFieldString(raw, "time"))
+	if err != nil {
+		return false, false
+	}
+	return !at.Before(w.since) && (w.until.IsZero() || at.Before(w.until)), true
+}
+
+func (w eventWindow) String() string {
+	const layout = "2006-01-02 15:04"
+	switch {
+	case w.until.IsZero():
+		return "since " + w.since.Local().Format(layout)
+	case w.since.IsZero():
+		return "before " + w.until.Local().Format(layout)
+	}
+	return "from " + w.since.Local().Format(layout) + " to " + w.until.Local().Format(layout)
+}
+
+func parseEventWindow(since, until string, now time.Time) (eventWindow, error) {
+	var w eventWindow
+	var err error
+	if since != "" {
+		if w.since, err = parseEventTime(since, now); err != nil {
+			return w, fmt.Errorf("--since: %w", err)
+		}
+	}
+	if until != "" {
+		if w.until, err = parseEventTime(until, now); err != nil {
+			return w, fmt.Errorf("--until: %w", err)
+		}
+		_, dateErr := time.Parse(time.DateOnly, until)
+		_, clockErr := time.Parse("15:04", until)
+		switch {
+		case dateErr == nil:
+			w.until = w.until.AddDate(0, 0, 1) // the whole of that day
+		case clockErr == nil && !w.since.IsZero() && !w.until.After(w.since):
+			w.until = w.until.AddDate(0, 0, 1) // the next time the clock shows it
+		}
+	}
+	if !w.since.IsZero() && !w.until.IsZero() && !w.until.After(w.since) {
+		return w, errors.New("--until must be later than --since")
+	}
+	return w, nil
+}
+
+// parseEventTime reads the ways a person names a moment, in local time. A bare
+// clock time means the last time the clock showed it.
+func parseEventTime(value string, now time.Time) (time.Time, error) {
+	if ago, err := time.ParseDuration(value); err == nil {
+		if ago <= 0 {
+			return time.Time{}, fmt.Errorf("%q is not a length of time before now", value)
+		}
+		return now.Add(-ago), nil
+	}
+	if at, err := time.Parse(time.RFC3339, value); err == nil {
+		return at, nil
+	}
+	for _, layout := range []string{time.DateTime, "2006-01-02 15:04", time.DateOnly} {
+		if at, err := time.ParseInLocation(layout, value, now.Location()); err == nil {
+			return at, nil
+		}
+	}
+	if clock, err := time.Parse("15:04", value); err == nil {
+		at := time.Date(now.Year(), now.Month(), now.Day(), clock.Hour(), clock.Minute(), 0, 0, now.Location())
+		if at.After(now) {
+			at = at.AddDate(0, 0, -1)
+		}
+		return at, nil
+	}
+	return time.Time{}, fmt.Errorf("cannot read %q as a time; use 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\"", value)
+}
 
 func (ranks recentRanks) note(raw map[string]any, id string, seq int, blockedOnly bool) {
 	name := eventFieldString(raw, "event")
@@ -97,7 +184,7 @@ func (ranks recentRanks) trim(limit int) {
 }
 
 // readRecentEvents lists the requests with the latest activity, latest first.
-func readRecentEvents(path string, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+func readRecentEvents(path string, limit int, window eventWindow, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	resolved, err := filepath.Abs(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve audit log path: %w", err)
@@ -110,7 +197,7 @@ func readRecentEvents(path string, limit int, blockedOnly bool, sanitizer explai
 		return nil, 0, fmt.Errorf("open audit log %s: %w", resolved, err)
 	}
 	defer func() { _ = f.Close() }()
-	return scanRecentEvents(f, limit, blockedOnly, sanitizer)
+	return scanRecentEvents(f, limit, window, blockedOnly, sanitizer)
 }
 
 // eachAuditRequestLine calls visit for every readable line that has a request
@@ -150,10 +237,18 @@ func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string,
 // scanRecentEvents reads the log twice. The first pass chooses requests with
 // bounded memory. The second gives every line of the chosen requests to the
 // correlation a single lookup uses. Both passes must see the same file prefix.
-func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+func scanRecentEvents(r io.ReadSeeker, limit int, window eventWindow, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	ranks := recentRanks{}
 	checksum := sha256.New()
+	undated := 0
 	skipped, err := eachAuditRequestLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
+		in, readable := window.contains(raw)
+		if !readable {
+			undated++
+		}
+		if !in {
+			return
+		}
 		ranks.note(raw, id, seq, blockedOnly)
 		if len(ranks) > 8*limit {
 			ranks.trim(limit)
@@ -162,6 +257,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 	if err != nil {
 		return nil, skipped, err
 	}
+	skipped += undated // a line with no readable time may belong in the window
 	prefixSize, err := r.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return nil, skipped, fmt.Errorf("measure audit log prefix: %w", err)
@@ -465,6 +561,9 @@ func explainEventIsTunnel(report explainEventReport) bool {
 
 // explainEventPlainSummary is the short answer at the top of the report.
 func explainEventPlainSummary(report explainEventReport) string {
+	if report.hook {
+		return fmt.Sprintf("Pipelock refused a tool call (%s). Reason: %s.", report.Target, explainEventShortReason(report))
+	}
 	if report.mcpDirection != "" {
 		return explainEventMCPBlock(report)
 	}
@@ -535,6 +634,7 @@ type recentEventsOptions struct {
 	configPath  string
 	discovered  bool
 	limit       int
+	window      eventWindow
 	blockedOnly bool
 	jsonOutput  bool
 	allowedOff  bool
@@ -543,7 +643,7 @@ type recentEventsOptions struct {
 }
 
 func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
-	events, skipped, err := readRecentEvents(opts.logPath, opts.limit, opts.blockedOnly, opts.sanitizer)
+	events, skipped, err := readRecentEvents(opts.logPath, opts.limit, opts.window, opts.blockedOnly, opts.sanitizer)
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
@@ -551,6 +651,13 @@ func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
 		ConfigFile: opts.configLabel, AuditLog: opts.logPath, Version: cliutil.Version,
 		BlockedOnly: opts.blockedOnly, Events: events, SkippedLines: skipped, AllowedNotLogged: opts.allowedOff, Note: opts.note,
 	}
+	if !opts.window.since.IsZero() {
+		report.Since = opts.window.since.Format(time.RFC3339)
+	}
+	if !opts.window.until.IsZero() {
+		report.Until = opts.window.until.Format(time.RFC3339)
+	}
+	report.window = opts.window
 	if opts.jsonOutput {
 		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
@@ -597,6 +704,10 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 	if report.BlockedOnly {
 		what = "Recent blocks"
 	}
+	if report.window.set() {
+		what = strings.TrimPrefix(what, "Recent ") + " " + report.window.String()
+		what = strings.ToUpper(what[:1]) + what[1:]
+	}
 	if len(report.Events) == 0 {
 		found := "none recorded"
 		if report.SkippedLines > 0 {
@@ -605,7 +716,7 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		}
 		_, _ = fmt.Fprintf(w, "%s: %s in %s\n", what, found, terminalDisplay(report.AuditLog))
 		switch {
-		case report.BlockedOnly:
+		case report.BlockedOnly, report.window.set():
 		case report.AllowedNotLogged:
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests, so the list cannot show them.")
 		default:
@@ -626,7 +737,7 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		if report.AllowedNotLogged {
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests.")
 		}
-		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock and MCP events with a request ID. Tool calls without an ID are not listed.")
+		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock, MCP events with a request ID and tool calls a hook refused. Other tool calls are not listed.")
 	}
 	if report.Note != "" {
 		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(report.Note))

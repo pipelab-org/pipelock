@@ -1,0 +1,126 @@
+// Copyright 2026 Pipelab
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"fmt"
+	"io"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+const (
+	claudeClientName = "Claude Code"
+	cursorClientName = "Cursor"
+
+	hookToolMCP   = "MCP tool"
+	hookToolOther = "tool"
+)
+
+// hookRefusals records what an agent hook refused, so the person can look it
+// up after the agent has moved on. Recording never changes the decision.
+type hookRefusals struct {
+	stderr     io.Writer
+	logging    config.LoggingConfig
+	configFile string
+	client     string
+	tool       string // a fixed name; agent-supplied names may carry data
+}
+
+// record adds the refusal to the configured audit log and returns its ID. It
+// returns "" when the config keeps no such log or the write failed.
+func (h hookRefusals) record(scannerName, reason string) string {
+	if !h.logging.RecordsBlockedToFile() {
+		return ""
+	}
+	id := uuid.NewString()
+	if err := audit.AppendHookRefusal(h.logging.File, audit.HookRefusal{
+		RequestID: id, Client: h.client, Tool: h.tool, Scanner: scannerName, Reason: reason,
+	}); err != nil {
+		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
+		return ""
+	}
+	return id
+}
+
+func (h hookRefusals) recordDecision(decision decide.Decision) string {
+	return h.record(decision.Refusal())
+}
+
+// recordProblem records a refusal made before any check ran.
+func (h hookRefusals) recordProblem(reason string) string {
+	return h.record(scanner.DecideStructuralLabel, reason)
+}
+
+// lookup is the command that explains one recorded refusal. It names the
+// config only when the command would not find that config by itself.
+func (h hookRefusals) lookup(id string) string {
+	command := "pipelock explain event " + id
+	if h.configFile == "" || h.configFile == cliutil.DiscoverConfigPath() {
+		return command
+	}
+	path, err := filepath.Abs(h.configFile)
+	if err != nil {
+		path = h.configFile
+	}
+	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
+}
+
+// forPerson adds the lookup command to text only the person reads.
+func (h hookRefusals) forPerson(message, id string) string {
+	if id == "" {
+		return message
+	}
+	return sentence(message) + " To see what happened: " + h.lookup(id)
+}
+
+// forAgent asks the agent to stop and pass the ID on. It adds no policy detail.
+func (h hookRefusals) forAgent(message, id string) string {
+	if id == "" {
+		return message
+	}
+	return sentence(message) + " Do not retry it or look for another way. Tell the person it was stopped and give them event ID " + id + "."
+}
+
+// forBoth serves clients that show the person and the agent the same text.
+func (h hookRefusals) forBoth(message, id string) string {
+	if id == "" {
+		return message
+	}
+	return sentence(message) + " Do not retry it or look for another way. Tell the person it was stopped. They can see what happened with: " + h.lookup(id)
+}
+
+func sentence(message string) string {
+	if message == "" || strings.HasSuffix(message, ".") {
+		return message
+	}
+	return message + "."
+}
+
+// hookRecordNote tells the person at setup whether refusals will be kept.
+func hookRecordNote(configFile, setupCommand string) string {
+	if configFile == "" {
+		return "Refused tool calls will not be recorded, because no saved Pipelock config was found. To keep a record, run pipelock init, then " + setupCommand + " again.\n"
+	}
+	cfg, err := config.Load(configFile)
+	if err != nil {
+		// The error can quote policy values, so name the command that shows it.
+		return "Warning: this config could not be loaded, so the hooks will refuse every tool call until it is fixed. To see the problem: pipelock check --config " +
+			cliutil.QuoteCommandArg(configFile, runtime.GOOS) + "\n"
+	}
+	if !cfg.Logging.RecordsBlockedToFile() {
+		return "Refused tool calls will not be recorded, because this config keeps no log of blocked requests.\n"
+	}
+	h := hookRefusals{configFile: configFile}
+	return "Refused tool calls are recorded in " + cfg.Logging.File + ". To see them: " + h.lookup("--blocked") + "\nAllowed tool calls are not recorded.\n"
+}

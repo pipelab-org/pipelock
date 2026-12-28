@@ -227,6 +227,15 @@ absolute path into the generated hook command, and prints the config source. If
 no standard config is available, the hook is installed with built-in defaults
 and the setup output says so.
 
+When the hook refuses a tool call, it adds one line to the config's
+[audit log](../configuration.md#logging) if that log keeps blocked requests in a
+file, which `pipelock init` sets up. The refusal then gives the
+`pipelock explain event ID` command that explains it. To list refusals later,
+run `pipelock explain event --blocked`. The line names the tool type and the
+rule that refused it, not the command, path or MCP tool name. It is not signed,
+and calls the hook allows are not recorded. If the line can't be written, the
+call is still refused and the hook reports the problem on stderr.
+
 `pipelock claude setup` writes to `~/.claude/settings.json` by default.
 If you set `CLAUDE_CONFIG_DIR`, use an absolute path. Setup writes to
 `settings.json` in that directory, and `pipelock claude remove` checks both

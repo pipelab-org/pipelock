@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -733,7 +734,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 	}
 	t.Run("append", func(t *testing.T) {
 		r := &changingAuditLog{strings.NewReader(old), old + newLine}
-		events, _, err := scanRecentEvents(r, 2, false, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, eventWindow{}, false, sanitizer)
 		if err != nil || len(events) != 1 || events[0].Outcome != explainEventOutcomeBlocked {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -744,7 +745,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 		replacement = strings.TrimSpace(replacement)
 		replacement += strings.Repeat(" ", len(old)-len(replacement)-1) + "\n"
 		r := &changingAuditLog{strings.NewReader(old), replacement}
-		events, _, err := scanRecentEvents(r, 2, true, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, eventWindow{}, true, sanitizer)
 		if err == nil || !strings.Contains(err.Error(), "audit log changed") || len(events) != 0 {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -1466,5 +1467,101 @@ func TestExplainEventInterceptedCancellationWithoutTiming(t *testing.T) {
 	}
 	if recent.Outcome != explainEventOutcomeUnknown || recent.Sent || report.Event != "anomaly" || report.Outcome != "" || report.NotSent {
 		t.Errorf("unexpected recent event %+v or detailed report %+v", recent, report)
+	}
+}
+
+const hookRefusalLine = `{"level":"warn","event":"blocked","method":"TOOL","resource":"Claude Code: Bash","request_id":"hook-1","scanner":"policy","reason":"Credential File Access","protocol":"hook","time":"2026-03-01T09:30:00Z"}`
+
+func TestExplainEvent_HookRefusal(t *testing.T) {
+	log := writeAuditLines(t, hookRefusalLine,
+		`{"event":"blocked","method":"TOOL","resource":"Claude Code: Write","request_id":"hook-2","scanner":"dlp","reason":"GitHub Token","pattern":"GitHub Token","protocol":"hook","time":"2026-03-01T09:31:00Z"}`)
+	report := recentJSON(t, "--log", log, "--blocked")
+	if len(report.Events) != 2 || report.Events[1].Target != "Claude Code: Bash" || report.Events[1].Summary != "Credential File Access" {
+		t.Fatalf("events = %+v", report.Events)
+	}
+	for id, want := range map[string]string{
+		"hook-1": "Pipelock refused a tool call (Claude Code: Bash). Reason: Credential File Access.",
+		"hook-2": "looks like it contains a secret: GitHub Token",
+	} {
+		var out bytes.Buffer
+		cmd := explainEventCmd()
+		cmd.SetArgs([]string{id, "--log", log})
+		cmd.SetOut(&out)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		if !strings.Contains(got, want) || !strings.Contains(got, "Hooks make no signed record") || strings.Contains(got, "--save-receipt") {
+			t.Fatalf("%s: %s", id, got)
+		}
+		// Advice about web addresses would name settings a hook never reads.
+		if id == "hook-2" && strings.Contains(got, "Remediation") {
+			t.Fatalf("%s: %s", id, got)
+		}
+	}
+}
+
+func TestExplainEventRecent_TimeWindow(t *testing.T) {
+	line := func(id, at string) string {
+		return `{"event":"blocked","request_id":"` + id + `","time":"` + at + `"}`
+	}
+	log := writeAuditLines(t, line("early", "2026-03-01T08:00:00Z"), line("edge", "2026-03-01T09:00:00Z"),
+		line("late", "2026-03-01T10:00:00Z"), line("undated", "soon"))
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		want    string
+		skipped int
+	}{
+		{"no window", nil, "undated late edge early", 0},
+		{"since includes its own moment", []string{"--since", "2026-03-01T09:00:00Z"}, "late edge", 1},
+		{"until leaves its own moment out", []string{"--until", "2026-03-01T10:00:00Z"}, "edge early", 1},
+		{"both", []string{"--since", "2026-03-01T08:30:00Z", "--until", "2026-03-01T09:30:00Z"}, "edge", 1},
+		{"nothing in it", []string{"--since", "2026-03-02T00:00:00Z"}, "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := recentJSON(t, append([]string{"--log", log}, tc.args...)...)
+			var ids []string
+			for _, ev := range report.Events {
+				ids = append(ids, ev.ID)
+			}
+			if got := strings.Join(ids, " "); got != tc.want || report.SkippedLines != tc.skipped {
+				t.Fatalf("ids = %q skipped = %d", got, report.SkippedLines)
+			}
+		})
+	}
+}
+
+func TestParseEventWindow(t *testing.T) {
+	zone := time.FixedZone("test", -5*60*60)
+	now := time.Date(2026, 3, 1, 14, 30, 0, 0, zone)
+	at := func(day, hour, minute int) time.Time { return time.Date(2026, 3, day, hour, minute, 0, 0, zone) }
+	for _, tc := range []struct {
+		since, until         string
+		wantSince, wantUntil time.Time
+		wantErr              string
+	}{
+		{since: "90m", wantSince: at(1, 13, 0)},
+		{since: "14:00", wantSince: at(1, 14, 0)},
+		{since: "23:00", wantSince: at(0, 23, 0)}, // not reached yet today
+		{since: "14:00", until: "15:00", wantSince: at(1, 14, 0), wantUntil: at(1, 15, 0)},
+		{since: "23:00", until: "00:30", wantSince: at(0, 23, 0), wantUntil: at(1, 0, 30)},
+		{since: "2026-03-01", until: "2026-03-01", wantSince: at(1, 0, 0), wantUntil: at(2, 0, 0)},
+		{since: "2026-03-01 09:15", wantSince: at(1, 9, 15)},
+		{since: "2026-03-01T09:15:00Z", wantSince: at(1, 4, 15)},
+		{since: "yesterday", wantErr: "cannot read"},
+		{since: "-2h", wantErr: "before now"},
+		{since: "1h", until: "2h", wantErr: "later than --since"},
+	} {
+		got, err := parseEventWindow(tc.since, tc.until, now)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%q to %q: %v", tc.since, tc.until, err)
+			}
+			continue
+		}
+		if err != nil || !got.since.Equal(tc.wantSince) || !got.until.Equal(tc.wantUntil) {
+			t.Errorf("%q to %q = %v, %v", tc.since, tc.until, got, err)
+		}
 	}
 }

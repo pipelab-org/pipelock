@@ -304,7 +304,7 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	if err != nil {
 		return nil, "unknown; " + err.Error()
 	}
-	events, skipped, err := readRecentEvents(logPath, 1, false, sanitizer)
+	events, skipped, err := readRecentEvents(logPath, 1, eventWindow{}, false, sanitizer)
 	if err != nil {
 		return nil, "unknown; " + err.Error()
 	}

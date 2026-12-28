@@ -124,6 +124,17 @@ type Decision struct {
 	AgentMessage string     `json:"agent_message,omitempty"` // shown to the agent
 
 	safeUserMessage string
+	refusedBy       string
+	refusedFor      string
+}
+
+// Refusal names the check that refused the action and the reason, for a local
+// record. Like SafeUserMessage, it never holds matched or agent-supplied text.
+func (d Decision) Refusal() (scannerName, reason string) {
+	if d.refusedBy == "" {
+		return scanner.DecideStructuralLabel, "the tool call could not be checked"
+	}
+	return d.refusedBy, d.refusedFor
 }
 
 // SafeUserMessage returns the operator-facing message without matched values.
@@ -502,6 +513,8 @@ func deny(msg string) Decision {
 		Outcome:      Deny,
 		UserMessage:  msg,
 		AgentMessage: msg,
+		refusedBy:    scanner.DecideStructuralLabel,
+		refusedFor:   strings.TrimPrefix(msg, "pipelock: "),
 	}
 }
 
@@ -560,6 +573,8 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		UserMessage:     "pipelock: blocked (" + summary + ")" + guidance,
 		AgentMessage:    blockedAgentMessage(names) + guidance,
 		safeUserMessage: safeDecisionMessage("blocked", names) + guidance,
+		refusedBy:       deciding[0].Scanner,
+		refusedFor:      strings.Join(names, ", "),
 	}
 }
 

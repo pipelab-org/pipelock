@@ -53,14 +53,18 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests and MCP events with a request ID. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests, MCP events with a request ID and tool calls that a [Claude Code](../guides/claude-code.md#claude-code-hooks-pretooluse) or [Cursor](../guides/cursor.md) hook refused. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests
 pipelock explain event --blocked                              # recorded blocks, including replies
+pipelock explain event --blocked --since 2h                   # blocks in the last two hours
+pipelock explain event --since 14:00 --until 15:00            # activity around a time
 pipelock explain event req-abc-123                            # explain one
 pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
 ```
+
+`--since` and `--until` take a length of time such as `2h`, a clock time, a date, a date and time in quotes, or an RFC 3339 time. Times without a zone are local. A clock time means the last time the clock showed it, and `--until` with a date includes that whole day. A log line whose time can't be read is counted as skipped.
 
 Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
 
