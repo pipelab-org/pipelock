@@ -2608,9 +2608,12 @@ func TestMCPDeferredJournalOwnershipUnconfirmedAllow(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = rec.Close() })
-			opts := mcp.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash, ReceiptEmitter: receipt.NewEmitter(receipt.EmitterConfig{
+			emitter := receipt.NewEmitter(receipt.EmitterConfig{
 				Recorder: rec, PrivKey: priv, ConfigHash: "config-hash", Principal: "local", Actor: "pipelock",
-			})}
+			})
+			// Windows cannot remove the temporary directory while this is open.
+			t.Cleanup(func() { _ = emitter.AbortNativeAEL() })
+			opts := mcp.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash, ReceiptEmitter: emitter}
 			// The second start must find nothing left to close.
 			for range 2 {
 				var manager *deferred.Manager
