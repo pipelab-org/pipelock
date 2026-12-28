@@ -129,7 +129,9 @@ func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool
 	}
 	if err == nil {
 		// Concurrent starts may briefly inspect the same settled journal.
-		err = waitForFileLock(file, defaultAppendLockWait, lockDeferredFile)
+		err = waitForFileLock(file, defaultAppendLockWait, func(f *os.File) error {
+			return lockDeferredFile(f, readOnly)
+		})
 	}
 	if err == nil {
 		var current os.FileInfo

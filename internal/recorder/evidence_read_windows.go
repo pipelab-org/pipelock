@@ -44,7 +44,7 @@ func lockEvidenceAppend(f *os.File) error {
 
 // Windows byte locks also deny reads and writes through other handles.
 // Reserve a byte beyond the journal data, released when the handle closes.
-func lockDeferredFile(f *os.File) error {
+func lockDeferredFile(f *os.File, _ bool) error {
 	return lockByte(f, &windows.Overlapped{OffsetHigh: 0x7fffffff})
 }
 

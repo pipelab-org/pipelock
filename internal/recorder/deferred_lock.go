@@ -5,6 +5,21 @@
 
 package recorder
 
-import "os"
+import (
+	"errors"
+	"os"
+	"syscall"
+)
 
-func lockDeferredFile(f *os.File) error { return lockEvidenceAppend(f) }
+func lockDeferredFile(f *os.File, readOnly bool) error {
+	if !readOnly {
+		return lockEvidenceAppend(f)
+	}
+	// Linux NFS requires write access for an exclusive flock. Inspection
+	// never appends and a shared lock still excludes every journal writer.
+	err := tryLockEvidenceFileForCeremonyWrite(f)
+	if errors.Is(err, syscall.EAGAIN) {
+		return errAppendLockBusy
+	}
+	return err
+}

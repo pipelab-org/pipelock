@@ -4,8 +4,10 @@
 package recorder
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -52,5 +54,35 @@ func TestLockDeferredJournal(t *testing.T) {
 	defer func() { _ = reader.Close() }()
 	if got, err := os.ReadFile(filepath.Clean(path)); err != nil || string(got) != "{}\n" {
 		t.Fatalf("changed journal: %q, %v", got, err)
+	}
+}
+
+func TestLockDeferredJournalReadOnlyInspection(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux NFS requires a writable handle for an exclusive lock")
+	}
+	path := filepath.Join(t.TempDir(), "deferred-actions.jsonl")
+	writer, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	if err := writer.Chmod(0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two read-only inspections can coexist, but neither may race a writer.
+	for range 2 {
+		reader, readOnly, err := LockDeferredJournal(path, false)
+		if err != nil || reader == nil {
+			t.Fatalf("inspect journal: file=%v err=%v", reader, err)
+		}
+		defer func() { _ = reader.Close() }()
+		if !readOnly {
+			t.Skip("test user can write read-only files")
+		}
+		if err := lockEvidenceAppend(writer); !errors.Is(err, errAppendLockBusy) {
+			t.Fatalf("expected writer exclusion during inspection, got %v", err)
+		}
 	}
 }
