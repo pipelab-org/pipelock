@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -279,6 +280,47 @@ func TestIssuedOpaqueExcuseIsRecorded(t *testing.T) {
 		if strings.Contains(log.String(), blob[380:440]) {
 			t.Error("the log holds part of the value")
 		}
+	}
+}
+
+type limitedWriter struct {
+	left int
+	err  error
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	n := min(w.left, len(p))
+	w.left -= n
+	if n < len(p) {
+		return n, w.err
+	}
+	return n, nil
+}
+
+// A value counts as delivered only once the client got the end of its event.
+func TestIssuedOpaqueWriterFailedDelivery(t *testing.T) {
+	event := "data: {\"a\":\"" + issuedRun(3, "") + "\"}\n\n"
+	sinkErr := errors.New("client went away")
+	for _, tc := range []struct {
+		name              string
+		accepts, recorded int
+	}{
+		{"nothing", 0, 0},
+		{"part of the value", len(event) / 2, 0},
+		{"all but the closing blank line", len(event) - 1, 0},
+		{"the whole event", len(event), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := 0
+			w := &issuedOpaqueWriter{w: &limitedWriter{left: tc.accepts, err: sinkErr}, record: func(string, string) { recorded++ }}
+			n, err := io.WriteString(w, event)
+			if n != tc.accepts || errors.Is(err, sinkErr) != (tc.accepts < len(event)) {
+				t.Errorf("Write = %d, %v after the client took %d of %d bytes", n, err, tc.accepts, len(event))
+			}
+			if recorded != tc.recorded {
+				t.Errorf("recorded %d values, want %d", recorded, tc.recorded)
+			}
+		})
 	}
 }
 
