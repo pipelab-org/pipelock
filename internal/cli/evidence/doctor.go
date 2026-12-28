@@ -87,6 +87,20 @@ type doctorRun struct {
 	closed bool
 }
 
+// addRuns merges what one location says about each session. A key change opens
+// the same session again, so the latest opening is kept, and a close in any
+// location counts.
+func (r *evidenceDoctorReport) addRuns(runs map[string]doctorRun) {
+	for session, run := range runs {
+		seen := r.Runs[session]
+		if run.opened.After(seen.opened) {
+			seen.opened = run.opened
+		}
+		seen.closed = seen.closed || run.closed
+		r.Runs[session] = seen
+	}
+}
+
 // Unfinished lists the sessions with no valid close, newest first, so a run
 // that was just killed is never behind old ones.
 func (r evidenceDoctorReport) Unfinished() []string {
@@ -439,10 +453,11 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			escrowRefs:     make(map[string][]doctorEntryRef),
 			nativeRuns:     make(map[string]doctorNativeClaim),
 			nativeRead:     nativeRead,
-			runs:           report.Runs,
+			runs:           make(map[string]doctorRun),
 			skipContinuity: epochManaged,
 		}
 		d.scan()
+		report.addRuns(d.runs)
 		report.Continuity = append(report.Continuity, d.continuity...)
 		report.FilesRead += d.filesRead
 		report.Findings = append(report.Findings, d.findings...)
@@ -495,6 +510,7 @@ func (d *evidenceDoctor) scanSnapshot(scan func()) {
 		// not publish findings assembled from different versions of its files.
 		d.findings = nil
 		d.omitted = nil
+		d.runs = nil
 		d.structuralDamage = false
 		d.readIncomplete = true
 		d.continuity = []doctorContinuity{{Dir: d.dir, Err: err.Error()}}

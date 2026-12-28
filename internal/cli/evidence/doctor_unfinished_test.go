@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -78,5 +80,51 @@ func TestEvidenceDoctorSaysWhenAnEndMayBeUnread(t *testing.T) {
 	printDoctorUnfinished(&out, report)
 	if !strings.Contains(out.String(), "may have ended normally") || strings.Contains(out.String(), "such a run is still going") {
 		t.Fatalf("an incomplete read needs its own note:\n%s", out.String())
+	}
+}
+
+// When the files change during the scan, nothing read from them is reported.
+func TestEvidenceDoctorDropsRunsReadFromChangingFiles(t *testing.T) {
+	dir := t.TempDir()
+	runDoctorChain(t, dir, doctorKey(t), 1)
+	location, err := recorder.ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []bool{false, true} {
+		d := evidenceDoctor{
+			dir: dir, location: location, sidecarFiles: make(map[string]struct{}), nativeRuns: make(map[string]doctorNativeClaim),
+			receiptRefs: make(map[string][]doctorChainRef), escrowRefs: make(map[string][]doctorEntryRef), runs: make(map[string]doctorRun),
+		}
+		d.scanSnapshot(func() {
+			d.scanFiles()
+			if changed {
+				if err := os.WriteFile(filepath.Join(dir, "evidence-changing-0.jsonl"), []byte("changed\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		if want := map[bool]int{false: 1, true: 0}[changed]; len(d.runs) != want {
+			t.Fatalf("changed = %v: runs = %v, want %d", changed, d.runs, want)
+		}
+	}
+}
+
+// One session can span locations, and they are not read in the order written.
+func TestEvidenceDoctorJoinsARunAcrossLocations(t *testing.T) {
+	early := time.Now()
+	late := early.Add(time.Hour)
+	parts := []map[string]doctorRun{
+		{"ended": {closed: true}, "reopened": {opened: late}},
+		{"ended": {opened: early}, "reopened": {opened: early}},
+	}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		report := evidenceDoctorReport{Runs: make(map[string]doctorRun)}
+		for _, i := range order {
+			report.addRuns(parts[i])
+		}
+		if open := report.Unfinished(); len(open) != 1 || open[0] != "reopened" || !report.Runs["reopened"].opened.Equal(late) {
+			t.Fatalf("order %v: unfinished = %v, runs = %v", order, open, report.Runs)
+		}
 	}
 }
