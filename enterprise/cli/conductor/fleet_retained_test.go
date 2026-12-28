@@ -8,6 +8,7 @@ package conductor
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,12 +18,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	core "github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -346,6 +349,44 @@ func TestFleetCompareHistoryAuthority(t *testing.T) {
 	a.Session = f.options.session
 	saveApproval(t, f, a)
 	refuseHistory(t, f)
+}
+
+func TestFleetCompareHistoryDeadline(t *testing.T) {
+	f, a, batch, _ := historyRun(t, 0, false)
+	key, err := comparisonPublicKey("--recorder-key", f.options.recorderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Time{})
+	defer cancel()
+	if _, err := a.verify(ctx, batch, key); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected verification timeout, got %v", err)
+	}
+}
+
+func TestFleetCompareHistoryReadBudget(t *testing.T) {
+	f, a, _ := historyFixture(t)
+	dir := filepath.Dir(f.options.historyApproval)
+	data := comparisonFile(t, filepath.Join(dir, a.Records[0]+".json"))
+	// Pad the outer JSON with whitespace so a few authenticated reads reach
+	// the exact input limit, without thousands of signature checks.
+	const copies = 8
+	size := int(cliutil.MaxVerifierInputBytes / copies)
+	data = append(data, bytes.Repeat([]byte(" "), size-len(data))...)
+	digest := sha256.Sum256(data)
+	id := hex.EncodeToString(digest[:])
+	writeComparisonFile(t, filepath.Join(dir, id+".json"), data)
+	a.Records = slices.Repeat([]string{id}, copies)
+	saveApproval(t, f, a)
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.DuplicateCopies != copies-1 || r.History.Additional.FetchActions != 1 {
+		t.Fatalf("at limit: %+v %v", r.History, err)
+	}
+	a.Records = append(a.Records, id)
+	saveApproval(t, f, a)
+	if _, err := f.run(t, t.Context()); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
+		t.Fatalf("over limit: %v", err)
+	}
 }
 
 func TestFleetCompareHistoryFiles(t *testing.T) {

@@ -197,6 +197,9 @@ func (a historyApproval) verify(ctx context.Context, b auditbatcher.Batch, key e
 		return nil, errors.New("batch signer verification failed")
 	}
 	ns, err := e.PayloadNamespace(ctx, b.Payload)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil || ns != (core.AuditNamespace{EntryVersion: 2, SessionID: a.Session}) {
 		return nil, errors.New("batch does not identify the approved recorder run")
 	}
