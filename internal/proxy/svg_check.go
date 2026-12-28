@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"strings"
@@ -16,34 +17,19 @@ import (
 )
 
 // readsAsUTF8 reports whether a client that honors an HTTP charset label reads
-// body exactly as UTF-8 does. That holds for UTF-8 itself, and for a body of
-// plain ASCII under any other encoding of the WHATWG Encoding standard that
-// gives the bytes in body their ASCII meaning. ISO-2022-JP, UTF-16 and the standard's
-// "replacement" encodings don't, and an unknown label such as UTF-7 proves
-// nothing about how a client decodes.
+// body exactly as UTF-8 does. That holds for UTF-8, and for plain ASCII under
+// windows-1252, which is also what the WHATWG Encoding standard calls us-ascii
+// and iso-8859-1. Other encodings are refused, not compared: some give ASCII
+// bytes another meaning, and clients disagree about which.
 func readsAsUTF8(label string, body []byte) bool {
-	_, name := charset.Lookup(label)
-	switch name {
+	switch _, name := charset.Lookup(label); name {
 	case "utf-8":
 		return true
-	case "", "replacement", "iso-2022-jp", "utf-16be", "utf-16le":
+	case "windows-1252":
+		return !bytes.ContainsFunc(body, func(r rune) bool { return r >= utf8.RuneSelf })
+	default:
 		return false
 	}
-	for _, b := range body {
-		if b >= utf8.RuneSelf {
-			return false
-		}
-		if name == "shift_jis" {
-			// JIS X 0201 maps backslash and tilde to yen and overline in
-			// XML decoders; ICU decoders also remap these control bytes.
-			// None proves the same document across client decoders.
-			switch b {
-			case 0x1a, 0x1c, 0x5c, 0x7e, 0x7f:
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // checkedSVG runs Browser Shield's SVG check, and nothing else of Shield, on a
@@ -71,7 +57,7 @@ func checkedSVG(cfg *config.Config, status int, headers http.Header, contentType
 	}
 	// The HTTP charset controls the client's decoding too. The shared decoder
 	// recognizes UTF-16; it deliberately does not decode other legacy charsets,
-	// which are accepted only when every one of them reads the bytes alike.
+	// and accepts one only where it can't change how the bytes read.
 	declared, err := shieldDeclaredCharset(contentType)
 	if err != nil || (declared != "" && !isUTF16Charset(declared) && !readsAsUTF8(declared, body)) {
 		return false, svgValidationRefusal(errors.New("unsupported SVG charset declaration"))
