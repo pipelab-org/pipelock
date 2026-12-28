@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -352,7 +353,7 @@ func TestIssuedOpaqueReviewRegressions(t *testing.T) {
 			Host: host, Path: "/generate", EntropyRoutePath: "/generate",
 			MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
 			SigV4CredentialRoutes: []config.RequestBodySigV4CredentialRoute{{
-				Host: host, Path: "/generate", Methods: []string{http.MethodPost}, ContentTypes: []string{"application/json"}, Expires: "2099-01-01",
+				Host: host, Path: "/generate", Methods: []string{http.MethodPost}, ContentTypes: []string{"application/json"}, Expires: time.Now().UTC().AddDate(0, 0, 7).Format(time.DateOnly),
 			}},
 			IssuedOpaque: func(_, v string) bool { return v == blob },
 		})
