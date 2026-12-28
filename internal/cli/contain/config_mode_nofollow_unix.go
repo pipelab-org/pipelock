@@ -14,8 +14,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cli/session"
 )
 
-func openInstallDirNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+func openInstallPathNoFollow(path string, directory bool) (*os.File, error) {
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if directory {
+		flags |= syscall.O_DIRECTORY
+	}
+	return os.OpenFile(filepath.Clean(path), flags, 0)
 }
 
 // setLeafModeNoFollow reads and tightens the mode of the FILE ITSELF rather

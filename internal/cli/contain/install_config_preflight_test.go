@@ -179,8 +179,49 @@ func TestInstallDirectoryGroupRestoreRefusesReplacement(t *testing.T) {
 	assertInstallDirMode(t, env.integrityDir, 0o700)
 }
 
-// The other tests stub chown. Use a second group this user belongs to, so the
-// kernel really changes the directory group and undo has to put it back.
+func TestStageReusedManifestUndo(t *testing.T) {
+	for _, action := range []string{"restore", "replace", "edit"} {
+		t.Run(action, func(t *testing.T) {
+			env, _, _ := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			path := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, path, "{}\n")
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			s := stepStagePipelockConfig(installOpts{configSource: src})
+			if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+				t.Fatalf("stage = %v, %v", ok, err)
+			}
+			if env.serviceFilesChanged {
+				t.Fatal("an identical manifest should not require restarting the service")
+			}
+			switch action {
+			case "replace":
+				if err := os.Rename(path, path+".prior"); err != nil {
+					t.Fatal(err)
+				}
+				mustWriteFile(t, path, "{}\n")
+			case "edit":
+				mustWriteFile(t, path, "changed after staging\n")
+			}
+			err := s.undo(t.Context(), env)
+			if (err != nil) != (action != "restore") {
+				t.Fatalf("undo after %s: %v", action, err)
+			}
+			want := modeConfigSecret
+			if action == "restore" {
+				want = 0o400
+			}
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+				t.Fatalf("manifest after undo = %v, %v, want mode %v", info, err, want)
+			}
+		})
+	}
+}
+
+// Use a real second group to check the staging grant and its undo on both
+// a directory and a reused file that already has the requested mode.
 func TestInstallDirectoryGroupUndo(t *testing.T) {
 	groups, _ := os.Getgroups()
 	for _, original := range []os.FileMode{0o700, modeDirPrivate} {
@@ -193,17 +234,20 @@ func TestInstallDirectoryGroupUndo(t *testing.T) {
 			if err := os.Chmod(env.integrityDir, original); err != nil {
 				t.Fatal(err)
 			}
-			groupOf := func() int {
+			manifest := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, manifest, "{}\n")
+			groupOf := func(path string) int {
 				t.Helper()
-				info, err := os.Stat(env.integrityDir)
+				info, err := os.Stat(path)
 				if err != nil {
 					t.Fatal(err)
 				}
 				gid, _ := fileOwnerGID(info)
 				return int(gid)
 			}
-			before := groupOf()
-			i := slices.IndexFunc(groups, func(gid int) bool { return gid != before })
+			before := groupOf(env.integrityDir)
+			fileGroup := groupOf(manifest)
+			i := slices.IndexFunc(groups, func(gid int) bool { return gid != before && gid != fileGroup })
 			if i < 0 {
 				t.Skip("needs a user with a second group")
 			}
@@ -212,24 +256,30 @@ func TestInstallDirectoryGroupUndo(t *testing.T) {
 			env.lookupUser = func(name string) (*user.User, error) {
 				u, err := lookup(name)
 				if name == env.proxyUserName && err == nil {
+					u.Uid = strconv.Itoa(os.Geteuid())
 					u.Gid = strconv.Itoa(proxy)
 				}
 				return u, err
 			}
-			env.lchown = func(path string, _, gid int) error { return os.Lchown(path, -1, gid) }
+			env.lchown = os.Lchown
 
 			s := stepStagePipelockConfig(installOpts{configSource: src})
 			if ok, err := s.apply(t.Context(), env); err != nil || !ok {
 				t.Fatalf("stage = %v, %v", ok, err)
 			}
-			if got := groupOf(); got != proxy {
-				t.Fatalf("staged group = %d, want %d", got, proxy)
+			for _, path := range []string{env.integrityDir, manifest} {
+				if got := groupOf(path); got != proxy {
+					t.Fatalf("staged group of %s = %d, want %d", path, got, proxy)
+				}
 			}
 			if err := s.undo(t.Context(), env); err != nil {
 				t.Fatal(err)
 			}
-			if got := groupOf(); got != before {
+			if got := groupOf(env.integrityDir); got != before {
 				t.Errorf("group after undo = %d, want %d", got, before)
+			}
+			if got := groupOf(manifest); got != fileGroup {
+				t.Errorf("manifest group after undo = %d, want %d", got, fileGroup)
 			}
 			assertInstallDirMode(t, env.integrityDir, original)
 		})

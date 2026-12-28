@@ -1604,48 +1604,52 @@ func inspectInstallDir(env *installEnv, path string) (os.FileInfo, error) {
 
 const installModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
-// An existing directory may need different permissions to run validation.
-// Keep its original identity and mode even if staging only changes its group.
-type installDirChange struct {
+// Retain the identity and access rights of inputs that stay in place during
+// validation. New files and replaced contents use the normal backup path.
+type installAccessChange struct {
 	original os.FileInfo
 	mode     os.FileMode
-	proxyGID *int
+	grant    *stagingOwner
 }
 
-func (d *installDirChange) pending() bool {
-	return d.original != nil && (d.proxyGID != nil || d.original.Mode()&installModeBits != d.mode)
+type stagingOwner struct {
+	uid, gid int
 }
 
-func prepareExistingDir(env *installEnv, path string, info os.FileInfo, mode os.FileMode) (installDirChange, error) {
-	d := installDirChange{original: info, mode: mode}
+func (d *installAccessChange) pending() bool {
+	return d.original != nil && (d.grant != nil || d.original.Mode()&installModeBits != d.mode)
+}
+
+func prepareExistingDir(env *installEnv, path string, info os.FileInfo, mode os.FileMode) (installAccessChange, error) {
+	d := installAccessChange{original: info, mode: mode}
 	if d.pending() {
 		if err := d.update(env, path, info.Mode()&installModeBits, mode); err != nil {
-			return installDirChange{}, fmt.Errorf("chmod %s: %w", path, err)
+			return installAccessChange{}, fmt.Errorf("chmod %s: %w", path, err)
 		}
 	}
 	return d, nil
 }
 
-func (d *installDirChange) restore(env *installEnv, path string) error {
+func (d *installAccessChange) restore(env *installEnv, path string) error {
 	if !d.pending() {
 		return nil
 	}
 	if err := d.update(env, path, d.mode, d.original.Mode()&installModeBits); err != nil {
 		return fmt.Errorf("restore permissions of %s: %w", path, err)
 	}
-	*d = installDirChange{}
+	*d = installAccessChange{}
 	return nil
 }
 
-// Check and change the directory through the same descriptor. A replacement
-// or an intervening permission change does not belong to this install.
-func (d *installDirChange) update(env *installEnv, path string, from, to os.FileMode) error {
-	dir, err := openInstallDirNoFollow(path)
+// Check and change the same object. Do not apply the earlier permissions
+// to a replacement, a file edited since staging, or an unrelated mode change.
+func (d *installAccessChange) update(env *installEnv, path string, from, to os.FileMode) error {
+	f, err := openInstallPathNoFollow(path, d.original.IsDir())
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.Close() }()
-	current, err := dir.Stat()
+	defer func() { _ = f.Close() }()
+	current, err := f.Stat()
 	if err != nil {
 		return err
 	}
@@ -1655,38 +1659,63 @@ func (d *installDirChange) update(env *installEnv, path string, from, to os.File
 	if current.Mode()&installModeBits != from {
 		return fmt.Errorf("%s permissions changed", path)
 	}
-	// Only undo a group assignment made by staging. Chown can clear
-	// special permission bits, so the mode must be restored last.
-	if d.proxyGID != nil {
-		before, known := fileOwnerGID(d.original)
-		now, ok := fileOwnerGID(current)
-		if !known || !ok || (now != before && int(now) != *d.proxyGID) {
-			return fmt.Errorf("cannot confirm the group of %s", path)
+	if !current.IsDir() {
+		if !current.Mode().IsRegular() || current.Size() != d.original.Size() || !current.ModTime().Equal(d.original.ModTime()) {
+			return fmt.Errorf("%s changed since staging", path)
 		}
-		if now != before {
-			if err := dir.Chown(-1, int(before)); err != nil {
-				return err
-			}
+		if to&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			return fmt.Errorf("refusing to set privileged bits on %s", path)
 		}
-		d.proxyGID = nil
+	}
+	// Chown can clear permission bits. Restore the mode last.
+	if d.grant != nil {
+		if err := d.grant.restore(f, d.original, current); err != nil {
+			return err
+		}
+		d.grant = nil
 	}
 	if from == to {
 		return nil
 	}
-	if env.chmodDir != nil {
-		return env.chmodDir(dir, to)
+	if current.IsDir() && env.chmodDir != nil {
+		return env.chmodDir(f, to)
 	}
-	return dir.Chmod(to)
+	return f.Chmod(to)
+}
+
+// Staging changes both IDs on files, but only the group on directories.
+func (g stagingOwner) restore(f *os.File, original, current os.FileInfo) error {
+	priorGID, known := fileOwnerGID(original)
+	gid, ok := fileOwnerGID(current)
+	if !known || !ok {
+		return fmt.Errorf("cannot confirm the group of %s", f.Name())
+	}
+	before, now := stagingOwner{-1, int(priorGID)}, stagingOwner{-1, int(gid)}
+	if g.uid != -1 {
+		priorUID, known := fileOwnerUID(original)
+		uid, ok := fileOwnerUID(current)
+		if !known || !ok {
+			return fmt.Errorf("cannot confirm the owner of %s", f.Name())
+		}
+		before.uid, now.uid = int(priorUID), int(uid)
+	}
+	if now == before {
+		return nil
+	}
+	if now != g {
+		return fmt.Errorf("%s ownership changed since staging", f.Name())
+	}
+	return f.Chown(before.uid, before.gid)
 }
 
 func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMode) step {
-	var changed installDirChange
+	var changed installAccessChange
 	var created bool
 	return step{
 		name: "create-dir-" + label,
 		desc: "prepare " + label + " directory",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			changed, created = installDirChange{}, false
+			changed, created = installAccessChange{}, false
 			path := pathFn(env)
 			info, err := inspectInstallDir(env, path)
 			if err != nil {
@@ -1804,8 +1833,8 @@ func stepStagePipelockConfig(opts installOpts) step {
 					if err := env.lchown(artifact.path, owner, gid); err != nil {
 						return cleanup(fmt.Errorf("grant %s access to migrated %s: %w", env.proxyUserName, artifact.path, err))
 					}
-					if artifact.dirChange.original != nil {
-						artifact.dirChange.proxyGID = &gid
+					if artifact.access.original != nil {
+						artifact.access.grant = &stagingOwner{uid: owner, gid: gid}
 					}
 				}
 			}

@@ -11,8 +11,8 @@ import (
 	"os"
 )
 
-func openInstallDirNoFollow(path string) (*os.File, error) {
-	return nil, errors.New("directory mode repair requires a Unix host: " + path)
+func openInstallPathNoFollow(path string, _ bool) (*os.File, error) {
+	return nil, errors.New("install permission repair requires a Unix host: " + path)
 }
 
 // setLeafModeNoFollow is unsupported on Windows. Host containment is a Unix
