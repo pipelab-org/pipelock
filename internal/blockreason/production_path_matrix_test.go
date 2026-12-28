@@ -33,24 +33,27 @@ func TestPublicReasonVocabulary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{
-		"docs/specs/block-reason-header.md",
-		"docs/guides/block-reason-header.md",
-		"scripts/e2e/browser_repro/driver.mjs",
+	// Codes also appear in other tables and probes, so search only the part of
+	// each file that defines the vocabulary.
+	for _, tc := range []struct {
+		path, start, end, before, after string
+	}{
+		{"docs/specs/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"docs/guides/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"scripts/e2e/browser_repro/driver.mjs", "\nconst blockReasons=new Set([", "]);", "'", "'"},
 	} {
-		raw, err := fs.ReadFile(os.DirFS(root), path)
+		raw, err := fs.ReadFile(os.DirFS(root), tc.path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		text := string(raw)
+		_, rest, started := strings.Cut(string(raw), tc.start)
+		vocabulary, _, ended := strings.Cut(rest, tc.end)
+		if !started || !ended {
+			t.Fatalf("%s: reason vocabulary not found", tc.path)
+		}
 		for _, reason := range blockreason.AllReasons() {
-			code := string(reason)
-			if strings.HasSuffix(path, ".md") {
-				if !strings.Contains(text, "| `"+code+"` |") {
-					t.Errorf("%s lacks a row for %s", path, code)
-				}
-			} else if !strings.Contains(text, "'"+code+"'") && !strings.Contains(text, strconv.Quote(code)) {
-				t.Errorf("%s does not recognize %s", path, code)
+			if !strings.Contains(vocabulary, tc.before+string(reason)+tc.after) {
+				t.Errorf("%s does not list %s", tc.path, reason)
 			}
 		}
 	}
