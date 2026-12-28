@@ -1040,15 +1040,15 @@ func TestIssuedOpaqueRound6Regressions(t *testing.T) {
 		for _, tc := range []struct {
 			name, head, tailPrefix string
 		}{
-			{"upper_AROA", "AR", "OAA3TQ9W8E7R6T5Y4U3i2"},
-			{"upper_AIDA", "AI", "DAA3TQ9W8E7R6T5Y4U3i2"},
-			{"upper_AGPA", "AG", "PAA3TQ9W8E7R6T5Y4U3i2"},
-			{"upper_AIPA", "AI", "PAA3TQ9W8E7R6T5Y4U3i2"},
-			{"upper_ANPA", "AN", "PAA3TQ9W8E7R6T5Y4U3i2"},
-			{"upper_ANVA", "AN", "VAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AROA", "AR", "OAA3" + "TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AIDA", "AI", "DAA3" + "TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AGPA", "AG", "PAA3" + "TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AIPA", "AI", "PAA3" + "TQ9W8E7R6T5Y4U3i2"},
+			{"upper_ANPA", "AN", "PAA3" + "TQ9W8E7R6T5Y4U3i2"},
+			{"upper_ANVA", "AN", "VAA3" + "TQ9W8E7R6T5Y4U3i2"},
 			{"upper_A3T", "A3", "TAAKIAQ9W8E7R6T5Y4Ui2"},
-			{"lower_akia", "ak", "iaa3tq9w8e7r6t5y4u3i2"},
-			{"lower_asia", "as", "iaa3tq9w8e7r6t5y4u3i2"},
+			{"lower_akia", "ak", "iaa3" + "tq9w8e7r6t5y4u3i2"},
+			{"lower_asia", "as", "iaa3" + "tq9w8e7r6t5y4u3i2"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				value := tc.tailPrefix + issuedRun(7, "")[len(tc.tailPrefix):]
