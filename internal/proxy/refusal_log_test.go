@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -441,8 +442,8 @@ func TestEarlyRefusalAgentGrades(t *testing.T) {
 		t.Run(string(auth), func(t *testing.T) {
 			logger, log := bufferLogger(t)
 			ctx := withAgentProvenance(t.Context(), auth, edition.Attribution{})
-			(&Proxy{logger: logger}).logEarlyRefusal(ctx, earlyRefusal{
-				layer: scanner.AuditA2AHeader, reason: "fixed reason", class: "",
+			logEarlyRefusal(ctx, logger, earlyRefusal{
+				layer: scanner.AuditA2AHeader, reason: "fixed reason",
 				clientIP: "192.0.2.10", requestID: "req-1", agent: "review-agent",
 			})
 			if got := strings.Contains(log.String(), "review-agent"); got != want {
@@ -483,6 +484,123 @@ func TestEarlyRefusalExportsCorrelationTag(t *testing.T) {
 			if resp.Code != http.StatusForbidden || got != tc.want {
 				t.Fatalf("status = %d, correlation tag = %q, want 403 and %q", resp.Code, got, tc.want)
 			}
+		})
+	}
+}
+
+// Every early refusal line keeps what an export selects or joins on, whichever
+// route and check produced it.
+func TestEarlyRefusalsKeepAgentAndTagOnEveryRoute(t *testing.T) {
+	const profile = "configured-agent"
+	burst := func(cfg *config.Config) {
+		cfg.SessionProfiling.Enabled = true
+		cfg.SessionProfiling.DomainBurst = 1
+		cfg.SessionProfiling.AnomalyAction = config.ActionBlock
+	}
+	for _, tc := range []struct {
+		name, method, target, scanner string
+		configure                     func(*config.Config)
+		hold                          *tunnelSemaphore
+		closeScanner                  bool
+	}{
+		{name: "fetch session", method: http.MethodGet, target: "/fetch?url=https://api.vendor.example/", scanner: scanner.AuditSessionAnomaly, configure: burst},
+		{name: "forward session", method: http.MethodGet, target: "http://api.vendor.example/", scanner: scanner.AuditSessionAnomaly, configure: burst},
+		{name: "connect session", method: http.MethodConnect, target: "api.vendor.example:443", scanner: scanner.AuditSessionAnomaly, configure: burst},
+		{name: "websocket session", method: http.MethodGet, target: "/ws?url=wss://api.vendor.example/", scanner: scanner.AuditSessionAnomaly, configure: burst},
+		{name: "connect limit", method: http.MethodConnect, target: "api.vendor.example:443", scanner: scanner.AuditTunnelCapacity, hold: getTunnelSemaphore()},
+		{name: "websocket limit", method: http.MethodGet, target: "/ws?url=wss://api.vendor.example/", scanner: scanner.ScannerRateLimit, hold: getWSSemaphore(128)},
+		// Without a scanner the tag cannot be vetted, so only the name is kept.
+		{name: "fetch no scanner", method: http.MethodGet, target: "/fetch?url=https://api.vendor.example/", scanner: scannerLabelUnavailable, closeScanner: true},
+		{name: "forward no scanner", method: http.MethodGet, target: "http://api.vendor.example/", scanner: scannerLabelUnavailable, closeScanner: true},
+		{name: "connect no scanner", method: http.MethodConnect, target: "api.vendor.example:443", scanner: scannerLabelUnavailable, closeScanner: true},
+		{name: "websocket no scanner", method: http.MethodGet, target: "/ws?url=wss://api.vendor.example/", scanner: scannerLabelUnavailable, closeScanner: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			withCorrelationHeader(cfg)
+			cfg.ForwardProxy.Enabled = true
+			cfg.WebSocketProxy.Enabled = true
+			cfg.Agents = map[string]config.AgentProfile{profile: {}}
+			if tc.configure != nil {
+				tc.configure(cfg)
+			}
+			logger, sink := newCorrelationAuditLogger(t)
+			sc := scanner.MustNew(cfg)
+			p, err := New(cfg, logger, sc, metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			req := httptest.NewRequestWithContext(edition.WithAgentOverride(t.Context(), profile), tc.method, tc.target, http.NoBody)
+			req.Header.Set(corrTestHeader, corrTestTag)
+			if manager := p.SessionMgrPtr().Load(); manager != nil {
+				clientIP, _ := requestMeta(req)
+				manager.RecordIPDomain(clientIP, "previous.example", &cfg.SessionProfiling)
+				manager.GetOrCreate(sessionKeyFor(cfg, profile, clientIP, envelope.ActorAuthBound)).RecordRequest("previous.example", &cfg.SessionProfiling)
+			}
+			if tc.hold != nil {
+				for tc.hold.TryAcquire() {
+					defer tc.hold.Release()
+				}
+			}
+			if tc.closeScanner {
+				sc.Close()
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/fetch", p.handleFetch)
+			mux.HandleFunc("/ws", p.handleWebSocket)
+			resp := httptest.NewRecorder()
+			p.buildHandler(mux).ServeHTTP(resp, req)
+			requireRefusalFields(t, sink, resp.Code, tc.scanner, profile, !tc.closeScanner)
+		})
+	}
+}
+
+func requireRefusalFields(t *testing.T, sink *reverseEmitSink, status int, wantScanner, wantAgent string, wantTag bool) {
+	t.Helper()
+	if status < http.StatusBadRequest {
+		t.Fatalf("status = %d, want a refusal", status)
+	}
+	event := waitForEvent(t, sink, string(audit.EventBlocked))
+	tag, _ := event.Fields["correlation_id"].(string)
+	if event.Fields["scanner"] != wantScanner || event.Fields["agent"] != wantAgent || (tag == corrTestTag) != wantTag {
+		t.Fatalf("scanner = %v, agent = %v, tag = %q, want %s, %s, tag kept: %t", event.Fields["scanner"], event.Fields["agent"], tag, wantScanner, wantAgent, wantTag)
+	}
+}
+
+func TestReverseEarlyRefusalsKeepAgentAndTag(t *testing.T) {
+	const profile = "configured-agent"
+	for _, tc := range []struct {
+		name, scanner string
+		configure     func(*config.Config)
+		closeScanner  bool
+	}{
+		{name: "too large", scanner: scanner.ScannerDataBudget, configure: func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.MaxBodyBytes = 4
+		}},
+		{name: "submit", scanner: scannerLabelSubmitProfile, configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+		}},
+		{name: "no scanner", scanner: scannerLabelUnavailable, configure: func(*config.Config) {}, closeScanner: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			withCorrelationHeader(cfg)
+			cfg.CrossRequestDetection.Enabled = false
+			tc.configure(cfg)
+			logger, sink := newCorrelationAuditLogger(t)
+			rp, _, _ := newReverseParityHarnessWithLogger(t, cfg, logger, nil)
+			if tc.closeScanner {
+				rp.scPtr.Load().Close()
+			}
+			ctx := withAgentProvenance(context.WithValue(t.Context(), ctxKeyAgent, profile), envelope.ActorAuthBound, edition.Attribution{})
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://reverse.example/x", strings.NewReader("0123456789"))
+			req.RemoteAddr = "192.0.2.10:5555"
+			req.Header.Set(corrTestHeader, corrTestTag)
+			resp := httptest.NewRecorder()
+			rp.ServeHTTP(resp, req)
+			requireRefusalFields(t, sink, resp.Code, tc.scanner, profile, !tc.closeScanner)
 		})
 	}
 }

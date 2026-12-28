@@ -3119,7 +3119,7 @@ Allow and block decisions carry the field on the transports marked Yes above, su
 
 Known gaps, where an event for a tagged request has no `correlation_id`:
 
-- Some proxy refusals omit the client correlation value. Examples include a failed envelope check, an unavailable scanner, a reverse-proxy size limit, a connection limit and a blocked session.
+- Proxy refusals made before the client value can be vetted omit it. Examples are an unavailable scanner and, outside the reverse proxy, a failed envelope check.
 - MCP HTTP listener refusals before header vetting omit the client value. Examples include Origin and CORS preflight checks, authentication, Host validation, admission protocol headers, and scanner unavailability. Later server-identity, header-DLP, tool-policy, and response refusals carry the value if it passes vetting.
 
 - MCP stdio, and stdio to an HTTP or WebSocket upstream: no inbound request headers exist.

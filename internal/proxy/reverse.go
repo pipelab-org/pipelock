@@ -927,17 +927,14 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	// Early gates refuse before reverse request inspection, so name only the
 	// configured upstream and nothing the caller sent.
-	logEarlyRefusalDetail := func(layer, reason string, detail audit.BlockDetail) {
-		actx := audit.NewClientRequestLogContext("", clientIP, requestID)
+	refuseEarly := func(layer, reason string, detail audit.BlockDetail) {
+		f := earlyRefusal{layer: layer, reason: reason, detail: detail, clientIP: clientIP, requestID: requestID, agent: agent}
 		if rp.upstream != nil {
-			if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(rp.upstream.String()), clientIP, requestID, ""); err == nil {
-				actx = withURL
-			}
+			f.checkedURL = rp.upstream.String()
 		}
-		rp.logger.LogBlockedDetail(actx, layer, reason, detail)
-	}
-	logEarlyRefusal := func(layer, reason, class string) {
-		logEarlyRefusalDetail(layer, reason, audit.BlockDetail{Class: class})
+		// The first gates run before the request context carries the identity.
+		ctx := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+		logEarlyRefusal(ctx, rp.logger, f)
 	}
 	// Only enforcing matches affect cancellation. Audit also keeps warning
 	// matches observed before the path or header scan stopped.
@@ -971,7 +968,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		// level rather than scan on an unpinned, possibly-closed scanner.
 		// Attest the deny so an operator reconstructing the enforcement
 		// timeline from receipts sees the request resolved to a verdict.
-		logEarlyRefusal(scannerLabelUnavailable, scannerPatternUnavailable, audit.BlockClassInfrastructureError)
+		refuseEarly(scannerLabelUnavailable, scannerPatternUnavailable, audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		emitReverseReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
@@ -1064,7 +1061,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		rp.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected reverse: %w", err))
 		recordInboundEnvelopeVerify(rp.metrics, cfg, err)
 		pattern := inboundEnvelopeFailurePattern(err)
-		logEarlyRefusal(blockLayerMediationEnvelope, pattern, "")
+		refuseEarly(blockLayerMediationEnvelope, pattern, audit.BlockDetail{})
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, blockLayerMediationEnvelope)
 		emitReverseReceipt(receipt.EmitOpts{
@@ -1144,7 +1141,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// allowlist, exact-path match, raw-path canonicality, body cap) are
 	// applied before generic checks.
 	if gate := evaluateSubmitProfileGate(cfg, r); !gate.Allowed {
-		logEarlyRefusal(scannerLabelSubmitProfile, gate.auditReason(), "")
+		refuseEarly(scannerLabelSubmitProfile, gate.auditReason(), audit.BlockDetail{})
 		rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(gate.Status))
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scannerLabelSubmitProfile)
 		writeReverseProxyBlock(w, gate.Status, gate.Block.WithRequestID(requestID), gate.Reason)
@@ -1221,7 +1218,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				auditReason = queryReason
 				detail.RemediationHint = scanner.OperatorHintForResult(urlResult.Scanner, reason)
 			}
-			logEarlyRefusalDetail(urlResult.Scanner, auditReason, detail)
+			refuseEarly(urlResult.Scanner, auditReason, detail)
 			writeReverseProxyBlock(w, http.StatusForbidden,
 				blockInfoForResult(urlResult).WithRequestID(requestID),
 				reason)
@@ -1494,7 +1491,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		maxBytes := reverseRequestScanMaxBytes(cfg)
 		if r.ContentLength > int64(maxBytes) {
 			reason := fmt.Sprintf(scanner.RequestBodyTooLargePrefix+"%d exceeds max_body_bytes (%d)", r.ContentLength, maxBytes)
-			logEarlyRefusal(scanner.ScannerDataBudget, reason, audit.BlockClassProtective)
+			refuseEarly(scanner.ScannerDataBudget, reason, audit.BlockDetail{Class: audit.BlockClassProtective})
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(http.StatusRequestEntityTooLarge))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scanner.ScannerDataBudget)
 			emitReverseReceipt(receipt.EmitOpts{
@@ -1518,7 +1515,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		releaseRequestScan, reserved := rp.requestScanBudget.reserve(scanReserve, int64(inflightLimit))
 		if !reserved {
 			reason := fmt.Sprintf("request body scan would reserve %d bytes and exceed this reverse proxy instance's max_inflight_scan_bytes %d bytes", scanReserve, inflightLimit)
-			logEarlyRefusal(reverseRequestScanInflightBudgetLabel, reason, audit.BlockClassProtective)
+			refuseEarly(reverseRequestScanInflightBudgetLabel, reason, audit.BlockDetail{Class: audit.BlockClassProtective})
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(http.StatusServiceUnavailable))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, reverseRequestScanInflightBudgetLabel)
 			emitReverseReceipt(receipt.EmitOpts{
@@ -1648,7 +1645,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if sessionResult.capacityDenied {
 				rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), sessionCapacityLayer, sessionResult.Detail)
 			} else {
-				logSessionProfilingRefusal(rp.logger, clientIP, requestID, sessionResult.Detail)
+				logSessionProfilingRefusal(r.Context(), rp.logger, earlyRefusal{reason: sessionResult.Detail, clientIP: clientIP, requestID: requestID, agent: agent})
 			}
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(status))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, info.Layer)

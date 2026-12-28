@@ -50,8 +50,9 @@ func (r SessionResult) blockResponse() (blockreason.Info, int) {
 
 // logSessionProfilingRefusal records the terminal verdict. The same anomaly
 // can be logged when the decision is only to warn.
-func logSessionProfilingRefusal(log *audit.Logger, clientIP, requestID, reason string) {
-	log.LogBlocked(audit.NewClientRequestLogContext("", clientIP, requestID), scanner.AuditSessionAnomaly, reason)
+func logSessionProfilingRefusal(ctx context.Context, logger *audit.Logger, f earlyRefusal) {
+	f.layer = scanner.AuditSessionAnomaly
+	logEarlyRefusal(ctx, logger, f)
 }
 
 // Anomaly represents a behavioral anomaly detected in a session.
