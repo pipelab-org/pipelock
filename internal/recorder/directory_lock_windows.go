@@ -12,10 +12,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// A directory cannot carry a LockFileEx byte-range lock. Keep this file
-// permanently: unlinking it would let later openers lock a different object.
-const evidenceDirectoryLockName = "writer-evidence-directory.lock"
-
 // openEvidenceLockDirectory opens dir itself and refuses a symlink or junction,
 // which Go's own open would follow: Windows has no O_NOFOLLOW.
 func openEvidenceLockDirectory(dir string) (*os.File, error) {
@@ -30,12 +26,8 @@ func openEvidenceLockDirectory(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(h), path)
-	if err := validateWindowsHandle(f, true); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
+	// Opened as itself, a link isn't a directory, and the caller refuses it.
+	return os.NewFile(uintptr(h), path), nil
 }
 
 // evidenceSegmentAccess adds read access: an append-only handle carries neither
@@ -43,7 +35,7 @@ func openEvidenceLockDirectory(dir string) (*os.File, error) {
 const evidenceSegmentAccess = os.O_RDWR
 
 func openDirectoryEvidenceLock(directory *os.File) (*os.File, error) {
-	path := filepath.Join(directory.Name(), evidenceDirectoryLockName)
+	path := filepath.Join(directory.Name(), DirectoryLockFileName)
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err

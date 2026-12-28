@@ -58,6 +58,12 @@ func evidenceDirFormatHeld(dir os.FileInfo) bool {
 	return false
 }
 
+// DirectoryLockFileName is the empty file that stands in for the evidence
+// directory's own lock on Windows, where a directory can't carry one. It stays
+// in place: unlinking it would let later openers lock a different object. A
+// folder copied from Windows brings it to other platforms.
+const DirectoryLockFileName = "writer-evidence-directory.lock"
+
 var tryAcquireEvidenceCeremonyLock = tryLockEvidenceFileForExpiry
 
 // EvidenceCeremonyLock proves that no recorder is writing in an evidence

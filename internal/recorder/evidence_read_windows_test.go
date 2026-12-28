@@ -153,7 +153,7 @@ func TestWindowsEvidenceCrossProcess(t *testing.T) {
 					t.Fatal("second process claimed live owner's lock")
 				}
 				if mode == "writer" {
-					path := filepath.Join(dir, evidenceDirectoryLockName)
+					path := filepath.Join(dir, DirectoryLockFileName)
 					if err := os.Remove(path); err == nil {
 						t.Fatal("deleted held coordination file")
 					}
@@ -246,7 +246,7 @@ func TestWindowsEvidenceOldFolderAndLockDiscovery(t *testing.T) {
 	if err := RefuseReceiptDirectory(dir); err != nil {
 		t.Fatalf("directory sidecar was classified as a receipt: %v", err)
 	}
-	path := filepath.Join(dir, evidenceDirectoryLockName)
+	path := filepath.Join(dir, DirectoryLockFileName)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestWindowsEvidenceLockRefusesJunction(t *testing.T) {
 		_ = lock.Close()
 		t.Fatal("ceremony lock followed a junction")
 	}
-	if _, err := os.Lstat(filepath.Join(target, evidenceDirectoryLockName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(target, DirectoryLockFileName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused lock still touched the junction's target: %v", err)
 	}
 	lock, err := AcquireEvidenceCeremonyLock(target)

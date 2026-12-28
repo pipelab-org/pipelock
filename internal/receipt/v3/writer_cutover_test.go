@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	legacy "github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 func TestStreamWriterCutoverCommitsAtFirstStream(t *testing.T) {
@@ -218,7 +220,7 @@ func TestStreamWriterRepairsInterruptedJournal(t *testing.T) {
 			if err != nil || !bytes.Equal(data, []byte(tc.want)) {
 				t.Fatalf("unexpected journal bytes %q (%v)", data, err)
 			}
-			entries, err := os.ReadDir(dir)
+			entries, err := readEvidenceDir(dir)
 			if err != nil || len(entries) != 1 {
 				t.Fatalf("refused cutover left extra files: %v (%v)", entries, err)
 			}
@@ -337,6 +339,13 @@ func TestStreamWriterRefusesFailedJournalRepairBarriers(t *testing.T) {
 	}
 }
 
+// readEvidenceDir lists dir without the lock file that Windows keeps there even
+// after a refused start.
+func readEvidenceDir(dir string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(dir)
+	return slices.DeleteFunc(entries, func(e os.DirEntry) bool { return e.Name() == recorder.DirectoryLockFileName }), err
+}
+
 func requireCutoverRefusal(t *testing.T, opts StreamWriterOptions, storage writerStorage, cause error, diagnostic string) {
 	t.Helper()
 	writer, err := openStreamWriter(t.Context(), opts, storage)
@@ -378,7 +387,7 @@ func TestStreamWriterRefusesUnverifiedLegacyCutover(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 				t.Fatalf("startup error = %v, want %q", err, tc.diagnostic)
 			}
-			entries, err := os.ReadDir(dir)
+			entries, err := readEvidenceDir(dir)
 			if err != nil || len(entries) != 1 || entries[0].Name() != tc.file {
 				t.Fatalf("refused startup changed the inventory: %v, %v", entries, err)
 			}

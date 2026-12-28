@@ -292,7 +292,7 @@ func TestStreamWriterRefusesUninterpretedEffectiveActions(t *testing.T) {
 				!strings.Contains(err.Error(), fmt.Sprintf("action body version %d", tc.version)) {
 				t.Fatalf("wanted compatibility refusal, got %v", err)
 			}
-			entries, err := os.ReadDir(dir)
+			entries, err := readEvidenceDir(dir)
 			if err != nil {
 				t.Fatal(err)
 			}

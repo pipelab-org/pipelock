@@ -29,6 +29,17 @@ func TestWindowsWriterDirectoryAncestorAccess(t *testing.T) {
 		nil, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A token with an enabled restore privilege passes any access list, so no
+	// ancestor is unwritable to it.
+	name, err := windows.UTF16PtrFromString(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, err := windows.CreateFile(name, windows.FILE_APPEND_DATA, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err == nil {
+		_ = windows.CloseHandle(h)
+		t.Skip("this token bypasses directory access lists")
+	}
 	failure := errors.New("flush must remain fatal")
 	for _, created := range []bool{false, true} {
 		t.Run(map[bool]string{false: "existing", true: "created"}[created], func(t *testing.T) {
