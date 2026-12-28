@@ -506,9 +506,25 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 		return &legacyDeferJournal{}, nil
 	}
 	owner := manager != nil && cfg.HasMCPDeferPolicy() && cfg.FlightRecorder.Enabled
-	file, err := recorder.LockDeferredJournal(path, owner)
+	file, readOnly, err := recorder.LockDeferredJournal(path, owner)
 	if err != nil {
 		return nil, err
+	}
+	if readOnly {
+		// Only a fully settled journal is safe without write access.
+		// Never emit a recovery receipt we already know we cannot journal.
+		state, readErr := deferred.InspectJournalCutover(file)
+		closeErr := file.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("reading deferred action journal: %w", readErr)
+		}
+		if state.Torn {
+			return nil, fmt.Errorf("deferred action journal %q ends with an incomplete entry", path)
+		}
+		if state.Pending != 0 {
+			return nil, fmt.Errorf("pending deferred calls need recovery: restore write access to journal %q and restart with signed recording enabled", path)
+		}
+		return &legacyDeferJournal{}, closeErr
 	}
 	return &legacyDeferJournal{file: file, manager: manager, owner: owner}, nil
 }

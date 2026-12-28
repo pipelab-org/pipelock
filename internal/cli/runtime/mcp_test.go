@@ -2388,7 +2388,7 @@ func TestMCPDeferredJournalOwnershipBeforeEvidence(t *testing.T) {
 	dir := t.TempDir()
 	_, key := writeReceiptSigningKey(t)
 	path := writeMCPProxyConfig(t, dir, key, true)
-	owner, err := recorder.LockDeferredJournal(filepath.Join(dir, "deferred-actions.jsonl"), true)
+	owner, _, err := recorder.LockDeferredJournal(filepath.Join(dir, "deferred-actions.jsonl"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2437,6 +2437,58 @@ func TestMCPProxyRefusesUnsupportedDeferBeforeEvidence(t *testing.T) {
 			}
 			if _, err := os.Stat(evidence); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("refused launch opened evidence: %v", err)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
+	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
+	for _, tc := range []struct {
+		name, journal, wantErr string
+	}{
+		{"settled", settled, ""},
+		{"pending", held, "restore write access"},
+		{"malformed", "{\n", "reading deferred action journal"},
+		{"torn", settled + "{", "incomplete entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Enabled = false
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(tc.journal), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			if f, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0); err == nil {
+				_ = f.Close()
+				t.Skip("test user can write read-only files")
+			}
+			if tc.name == "settled" {
+				if owner, _, err := recorder.LockDeferredJournal(path, true); err == nil {
+					_ = owner.Close()
+					t.Fatal("a new owner still needs write access")
+				}
+			}
+			journal, err := lockLegacyDeferJournal(cfg, nil)
+			if err == nil {
+				defer func() { _ = journal.close() }()
+				err = journal.recover(mcp.MCPProxyOpts{}, io.Discard)
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("read-only replay: got %v, want %q", err, tc.wantErr)
+			}
+			if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != tc.journal {
+				t.Fatalf("read-only journal changed: %v", err)
 			}
 		})
 	}
