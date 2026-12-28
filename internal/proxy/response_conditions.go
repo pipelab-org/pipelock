@@ -11,16 +11,24 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 )
 
-// applyFullResponsePolicy prepares an outbound request when headers are supplied,
+// applyFullResponsePolicy prepares an outbound request when req is supplied,
 // and checks an origin response when resp is supplied. Client cache validators
 // do not prove approval of a complete representation. Remove Range with If-Range
 // so dropping a stale validator cannot turn a full response into a slice.
 // Neither a bodyless 304 nor a partial 206 establishes approval of the full
 // representation. Refuse both before relaying any origin headers or status.
 // This does not alter WebSocket upgrade headers.
-func applyFullResponsePolicy(headers http.Header, resp *http.Response) bool {
-	for _, name := range []string{"If-None-Match", "If-Modified-Since", "If-Range", "Range"} {
-		headers.Del(name)
+func applyFullResponsePolicy(req *http.Request, resp *http.Response) bool {
+	if req != nil {
+		// Only GET and HEAD can use If-None-Match for a 304. On other
+		// methods it guards the write, e.g. PUT with "*" creates only if
+		// absent (RFC 9110 section 13.1.2). An empty method means GET.
+		if req.Method == "" || req.Method == http.MethodGet || req.Method == http.MethodHead {
+			req.Header.Del("If-None-Match")
+		}
+		for _, name := range []string{"If-Modified-Since", "If-Range", "Range"} {
+			req.Header.Del(name)
+		}
 	}
 	return resp == nil || (resp.StatusCode != http.StatusNotModified && resp.StatusCode != http.StatusPartialContent)
 }

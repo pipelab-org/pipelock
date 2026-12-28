@@ -2076,7 +2076,7 @@ func TestV3OptionalInterceptWithholdsAfterReceiptWriteStarts(t *testing.T) {
 	observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 	responseencoding.RequestIdentity(req.Header)
-	applyFullResponsePolicy(req.Header, nil)
+	applyFullResponsePolicy(req, nil)
 	if err := shared.installTaskPermission(shared.TaskSnapshot().CurrentTaskID, session.TaskPermission{
 		Action: forwardRequestTaskAction(req, nil), ExpiresAt: time.Now().Add(time.Hour),
 	}); err != nil {
