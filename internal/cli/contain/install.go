@@ -1656,8 +1656,15 @@ func (d *installAccessChange) update(env *installEnv, path string, from, to os.F
 	if !os.SameFile(d.original, current) {
 		return fmt.Errorf("%s was replaced", path)
 	}
-	if current.Mode()&installModeBits != from {
+	// Reapplying the evidence ACL can already have put the earlier mode back.
+	// With only an ownership change to undo, leave the current mode alone.
+	mode := current.Mode() & installModeBits
+	if from != to && mode != from && mode != to {
 		return fmt.Errorf("%s permissions changed", path)
+	}
+	modeDone := from == to || mode == to
+	if modeDone && d.grant == nil {
+		return nil
 	}
 	if !current.IsDir() {
 		if !current.Mode().IsRegular() || current.Size() != d.original.Size() || !current.ModTime().Equal(d.original.ModTime()) {
@@ -1674,7 +1681,7 @@ func (d *installAccessChange) update(env *installEnv, path string, from, to os.F
 		}
 		d.grant = nil
 	}
-	if from == to {
+	if modeDone {
 		return nil
 	}
 	if current.IsDir() && env.chmodDir != nil {
@@ -1683,21 +1690,36 @@ func (d *installAccessChange) update(env *installEnv, path string, from, to os.F
 	return f.Chmod(to)
 }
 
-// Staging changes both IDs on files, but only the group on directories.
-func (g stagingOwner) restore(f *os.File, original, current os.FileInfo) error {
-	priorGID, known := fileOwnerGID(original)
-	gid, ok := fileOwnerGID(current)
-	if !known || !ok {
-		return fmt.Errorf("cannot confirm the group of %s", f.Name())
+// Record a grant only if it changed ownership. The service can keep writing
+// files it already owned, and undo has nothing to restore on them.
+func (d *installAccessChange) recordGrant(uid, gid int) {
+	if d.original == nil {
+		return
 	}
-	before, now := stagingOwner{-1, int(priorGID)}, stagingOwner{-1, int(gid)}
-	if g.uid != -1 {
-		priorUID, known := fileOwnerUID(original)
-		uid, ok := fileOwnerUID(current)
-		if !known || !ok {
-			return fmt.Errorf("cannot confirm the owner of %s", f.Name())
-		}
-		before.uid, now.uid = int(priorUID), int(uid)
+	grant := stagingOwner{uid: uid, gid: gid}
+	if before, known := grant.of(d.original); !known || before != grant {
+		d.grant = &grant
+	}
+}
+
+// of returns the IDs in info that staging can change: both on files, but only
+// the group on directories.
+func (g stagingOwner) of(info os.FileInfo) (stagingOwner, bool) {
+	gid, known := fileOwnerGID(info)
+	ids := stagingOwner{uid: -1, gid: int(gid)}
+	if known && g.uid != -1 {
+		var uid uint32
+		uid, known = fileOwnerUID(info)
+		ids.uid = int(uid)
+	}
+	return ids, known
+}
+
+func (g stagingOwner) restore(f *os.File, original, current os.FileInfo) error {
+	before, known := g.of(original)
+	now, ok := g.of(current)
+	if !known || !ok {
+		return fmt.Errorf("cannot confirm the ownership of %s", f.Name())
 	}
 	if now == before {
 		return nil
@@ -1833,9 +1855,7 @@ func stepStagePipelockConfig(opts installOpts) step {
 					if err := env.lchown(artifact.path, owner, gid); err != nil {
 						return cleanup(fmt.Errorf("grant %s access to migrated %s: %w", env.proxyUserName, artifact.path, err))
 					}
-					if artifact.access.original != nil {
-						artifact.access.grant = &stagingOwner{uid: owner, gid: gid}
-					}
+					artifact.access.recordGrant(owner, gid)
 				}
 			}
 			if err := env.writeFile(stagedPipelockConfigPath(env), data, modeConfigSecret); err != nil {

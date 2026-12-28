@@ -286,6 +286,96 @@ func TestInstallDirectoryGroupUndo(t *testing.T) {
 	}
 }
 
+// A step can fail after the evidence ACL and service steps have used a reused
+// file. If staging left nothing to restore on it, the rollback is complete and
+// the earlier service must restart.
+func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
+	groups, _ := os.Getgroups()
+	for _, tc := range []struct {
+		name       string
+		original   os.FileMode
+		aclMask    bool // reapplying the operator ACL sets the group bits again
+		appended   bool // the service wrote to the file
+		otherGroup bool
+	}{
+		{name: "operator ACL kept", original: 0o640, aclMask: true},
+		{name: "service appended", original: modeConfigSecret, appended: true},
+		{name: "both", original: 0o640, aclMask: true, appended: true},
+		{name: "another group", original: modeConfigSecret, aclMask: true, otherGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			path := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, path, "{}\n")
+			group := os.Getegid()
+			if tc.otherGroup {
+				i := slices.IndexFunc(groups, func(gid int) bool { return gid != group })
+				if i < 0 {
+					t.Skip("needs a user with a second group")
+				}
+				group = groups[i]
+			}
+			if err := errors.Join(os.Chown(path, -1, group), os.Chmod(path, tc.original)); err != nil {
+				t.Fatal(err)
+			}
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if name == env.proxyUserName && err == nil {
+					u.Uid, u.Gid = strconv.Itoa(os.Geteuid()), strconv.Itoa(os.Getegid())
+				}
+				return u, err
+			}
+			env.lchown = os.Lchown
+			env.installServiceStateKnown, env.installServiceWasActive = true, true
+
+			wantBody, wantMode := "{}\n", tc.original
+			if tc.aclMask {
+				wantMode = 0o640
+			}
+			err := runInstallSteps(t.Context(), env, []step{
+				stepStagePipelockConfig(installOpts{configSource: src}),
+				{
+					name:  "replace-binary",
+					apply: func(context.Context, *installEnv) (bool, error) { return true, nil },
+					undo:  restartRestoredServiceIfNeeded,
+				},
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					if tc.aclMask {
+						if err := os.Chmod(path, wantMode); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.appended {
+						wantBody += "{}\n"
+						if err := os.WriteFile(path, []byte(wantBody), modeConfigSecret); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return false, errors.New("late failure")
+				}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("want the late failure and a complete rollback, got %v\n%s", err, out)
+			}
+			if !runnerSaw(runner, "systemctl restart pipelock") {
+				t.Error("the earlier service was not restarted")
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gid, _ := fileOwnerGID(info); int(gid) != group || info.Mode().Perm() != wantMode {
+				t.Errorf("companion after undo: group %d mode %v, want %d %v", gid, info.Mode(), group, wantMode)
+			}
+			if body, err := os.ReadFile(filepath.Clean(path)); err != nil || string(body) != wantBody {
+				t.Errorf("companion contents = %q, %v, want %q", body, err, wantBody)
+			}
+		})
+	}
+}
+
 func TestInstallDirectoryModeRestoreFailure(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	target := seedManagedConfig(t, env)
