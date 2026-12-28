@@ -137,6 +137,7 @@ func TestChallengeProviderBodyEntropyIsExemptButDLPIsNot(t *testing.T) {
 // size and parse checks still apply, and every other host is still stripped.
 func TestChallengeProviderImagesKeepMetadata(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	body := buildValidPNG([]byte("Description\x00challenge-data"))
 	for _, tc := range []struct {
 		host      string

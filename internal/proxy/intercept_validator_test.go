@@ -40,6 +40,7 @@ func TestInterceptChangedBodyValidators(t *testing.T) {
 			defer upstream.Close()
 			cache, pool, cfg, _, logger, m := testInterceptSetup(t)
 			cfg.BrowserShield.Enabled = kind == "shield"
+			cfg.MediaPolicy.StripImageMetadata = ptrBool(kind == "media")
 			cfg.ResponseScanning.Action = config.ActionStrip
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()

@@ -90,6 +90,7 @@ func runMCPRequiredResponseEffects(t *testing.T, tr string) {
 								t.Fatal(err)
 							}
 							sc, cfg := newMCPScannerWithMediaPolicy(t)
+							cfg.MediaPolicy.StripImageMetadata = ptrBool(shape == "media")
 							if shape == "response warn" || shape == "a2a warn" {
 								cfg.ResponseScanning.Enabled = true
 								cfg.ResponseScanning.Action = config.ActionWarn

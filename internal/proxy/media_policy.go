@@ -286,10 +286,10 @@ func applyMediaPolicy(cfg *config.Config, contentType string, body []byte, optio
 	mt := canonicalContentType(contentType)
 
 	// SVG delivery floor. This is not an optional media-policy setting: a
-	// response declared as SVG is delivered only when Browser Shield validated
-	// the complete body. Disabled or exempt Shield, a partial or oversized
-	// body, or a caller that never ran Shield all leave svgShielded false, so
-	// the default for any caller that omits the option is refusal.
+	// response declared as SVG is delivered only after the complete body was
+	// validated by Shield or checkedSVG. A partial or oversized body, or a
+	// caller that omits validation, leaves svgShielded false, so the default
+	// for any caller that omits the option is refusal.
 	declaredSVG := isSVGContentType(contentType) || responseHeadersDeclareSVG(option.headers)
 	if declaredSVG && !option.svgShielded {
 		return MediaPolicyVerdict{
