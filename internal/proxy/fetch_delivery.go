@@ -32,20 +32,6 @@ func (w *responseDeliveryWriter) Write(b []byte) (int, error) {
 
 func (w *responseDeliveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// countResponseDelivery returns a writer for the handler and the count of what
-// it sends. An adaptive refusal replaces the handler's body, so count below it.
-// Call this before the response headers are written.
-func countResponseDelivery(w http.ResponseWriter) (http.ResponseWriter, *responseDeliveryWriter) {
-	refusal, ok := w.(*adaptiveRefusalWriter)
-	if !ok {
-		counted := &responseDeliveryWriter{ResponseWriter: w}
-		return counted, counted
-	}
-	counted := &responseDeliveryWriter{ResponseWriter: refusal.ResponseWriter}
-	refusal.ResponseWriter = counted
-	return refusal, counted
-}
-
 // encodeJSON returns an encoding or delivery error. It commits headers only
 // after encoding the complete synthetic body, including the trailing newline.
 func encodeJSON(w http.ResponseWriter, status int, data any) error {

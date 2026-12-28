@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -130,56 +131,152 @@ func TestForwardSSEAuditCountsWrittenEvents(t *testing.T) {
 	if err != nil || string(body) != complete {
 		t.Fatalf("stream = %q, err = %v, want %q", body, err, complete)
 	}
-	var logged struct {
-		Size int64 `json:"size_bytes"`
-	}
-	line := identityAuditLine(t, logs, string(audit.EventForwardHTTP))
-	if err := json.Unmarshal([]byte(line), &logged); err != nil {
-		t.Fatal(err)
-	}
-	if logged.Size != int64(len(body)) {
-		t.Fatalf("forward audit size = %d, wrote %d bytes", logged.Size, len(body))
+	checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
+}
+
+// A session can reach lockdown while the origin is replying. Keep the
+// upstream decision, but report the status and body written to the client.
+func TestForwardAdaptiveRefusalDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType            string
+		escalate, exempt, incomplete bool
+	}{
+		{name: "event stream", contentType: "text/event-stream", escalate: true},
+		{name: "incomplete scan", contentType: "text/event-stream", escalate: true, incomplete: true},
+		{name: "buffered", contentType: "text/plain", escalate: true},
+		{name: "exempt", contentType: "application/octet-stream", escalate: true, exempt: true},
+		{name: "upstream error", contentType: "text/event-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := adaptiveConfigBlockAll()
+			cfg.Enforce = ptrBool(true)
+			cfg.ForwardProxy.Enabled = true
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.SSEStreaming.Enabled = true
+			cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+			if tc.exempt {
+				cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
+			}
+			logger, logs, _ := identityAuditLogger(t)
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			rph := newReceiptProxyHelper(t)
+			p, err := New(cfg, logger, sc, metrics.New(), WithReceiptEmitter(rph.emitter))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			events := strings.Repeat("data: ordinary event\n\n", 50)
+			if tc.incomplete {
+				events = fieldLimitSSEBody()
+			}
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.escalate {
+					escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, events)
+			}))
+			defer origin.Close()
+			w := httptest.NewRecorder()
+			if tc.incomplete {
+				requireOutcomeAbort(t, http.HandlerFunc(p.handleForwardHTTP), w, origin.URL)
+			} else {
+				p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
+			}
+			if tc.escalate {
+				if got := w.Header().Get(blockreason.HeaderReason); w.Code != http.StatusForbidden ||
+					got != string(blockreason.EscalationLevel) || w.Body.Len() == 0 || strings.Contains(w.Body.String(), "ordinary event") {
+					t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", w.Code, got, w.Body.String())
+				}
+			} else if w.Code != http.StatusServiceUnavailable || w.Body.String() != events {
+				t.Fatalf("upstream response changed: status %d, body %q", w.Code, w.Body.String())
+			}
+			want := "status=" + strconv.Itoa(w.Code) + " bytes=" + strconv.Itoa(w.Body.Len()) + " reason=complete"
+			if tc.incomplete {
+				want = "status=403 bytes=unknown reason=response_scan_error"
+			} else {
+				checkForwardAuditDelivery(t, logs, w.Code, int64(w.Body.Len()))
+			}
+			outcomes := 0
+			for _, r := range rph.findReceipts(t) {
+				if record := r.ActionRecord; record.DecisionPhase == receipt.DecisionPhaseOutcome {
+					outcomes++
+					if record.Pattern != want || record.Verdict != config.ActionAllow {
+						t.Errorf("outcome = %q %q, want allow %q", record.Verdict, record.Pattern, want)
+					}
+				}
+			}
+			if outcomes != 1 {
+				t.Errorf("got %d outcomes, want 1", outcomes)
+			}
+		})
 	}
 }
 
-// A session can reach lockdown while the origin is replying. The refusal then
-// replaces an error response, so its body is the one the client received.
-func TestForwardSSEAuditCountsAdaptiveRefusal(t *testing.T) {
-	cfg := adaptiveConfigBlockAll()
-	cfg.Enforce = ptrBool(true)
-	cfg.ForwardProxy.Enabled = true
-	cfg.ResponseScanning.SSEStreaming.Enabled = true
-	logger, logs, _ := identityAuditLogger(t)
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	p, err := New(cfg, logger, sc, metrics.New())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
-	events := strings.Repeat("data: ordinary event\n\n", 50)
-	origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, events)
-	}))
-	defer origin.Close()
-	w := httptest.NewRecorder()
-	p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
-	if got := w.Header().Get(blockreason.HeaderReason); w.Code != http.StatusForbidden ||
-		got != string(blockreason.EscalationLevel) || strings.Contains(w.Body.String(), "ordinary event") {
-		t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", w.Code, got, w.Body.String())
-	}
+func checkForwardAuditDelivery(t *testing.T, logs *auditLogBuffer, status int, size int64) {
+	t.Helper()
 	var logged struct {
-		Size int64 `json:"size_bytes"`
+		Size   int64 `json:"size_bytes"`
+		Status int   `json:"status_code"`
 	}
 	if err := json.Unmarshal([]byte(identityAuditLine(t, logs, string(audit.EventForwardHTTP))), &logged); err != nil {
 		t.Fatal(err)
 	}
-	if logged.Size != int64(w.Body.Len()) {
-		t.Fatalf("forward audit size = %d, client received %d bytes", logged.Size, w.Body.Len())
+	if logged.Size != size || logged.Status != status {
+		t.Errorf("forward audit = %d/%d, writer accepted %d/%d", logged.Status, logged.Size, status, size)
 	}
+}
+
+func TestForwardStreamAdaptiveRefusalDelivery(t *testing.T) {
+	body := strings.Repeat("ordinary response", 10)
+	for _, short := range []bool{false, true} {
+		t.Run("short="+strconv.FormatBool(short), func(t *testing.T) {
+			d, w, out, budget, _ := newStreamDelivery(t, strings.NewReader(body), -1)
+			d.resp.StatusCode = http.StatusServiceUnavailable
+			cfg := adaptiveConfigBlockAll()
+			if short {
+				d.w = &shortResponseWriter{ResponseWriter: w, accept: 1}
+			}
+			d.w = d.p.withAdaptiveRefusal(d.w, adaptiveRefusalOptions{
+				config: cfg, transport: TransportForward, level: func() int { return 1 },
+			})
+			d.deliverStream()
+			if w.Code != http.StatusForbidden || out.status != strconv.Itoa(w.Code) {
+				t.Errorf("response status = %d, outcome status = %q, want 403", w.Code, out.status)
+			}
+			if short {
+				if out.bytes != -1 || out.reason != httpstream.Cancelled {
+					t.Errorf("short refusal outcome = %d %s, want cancelled with unknown size", out.bytes, out.reason)
+				}
+			} else if out.bytes != int64(w.Body.Len()) || out.reason != "complete" || w.Body.Len() == 0 {
+				t.Errorf("outcome = %d %s, want %d complete", out.bytes, out.reason, w.Body.Len())
+			}
+			if len(budget.recorded) != 1 || budget.recorded[0] != int64(len(body)) {
+				t.Errorf("download budget recorded %v, want [%d]", budget.recorded, len(body))
+			}
+		})
+	}
+}
+
+func TestForwardShortRefusalKeepsStreamCancellation(t *testing.T) {
+	d, w, out, _, _ := newStreamDelivery(t, strings.NewReader(""), -1)
+	logger, logs, _ := identityAuditLogger(t)
+	d.p = &Proxy{logger: logger}
+	a := d.p.withAdaptiveRefusal(&shortResponseWriter{ResponseWriter: w, accept: 1}, adaptiveRefusalOptions{
+		config: adaptiveConfigBlockAll(), transport: TransportForward, level: func() int { return 1 },
+	})
+	a.WriteHeader(http.StatusServiceUnavailable)
+	// A final SSE flush can succeed after the synthetic body write failed.
+	out.sseDelivered = true
+	d.w = &v3DeliveryWriter{ResponseWriter: a}
+	d.recordDelivery(0, time.Second, "complete")
+	if out.reason != receiptReasonSSEStreamCancelled || out.bytes != -1 || out.status != "403" {
+		t.Fatalf("short refusal outcome = %q %d %q", out.status, out.bytes, out.reason)
+	}
+	checkForwardAuditDelivery(t, logs, http.StatusForbidden, 1)
 }
 
 func TestForwardResponseDelivery_DeliverStream(t *testing.T) {

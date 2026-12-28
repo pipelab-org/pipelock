@@ -3643,8 +3643,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
 						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), memory.passthrough(respBody, resp.Body))
-						outcomeStatus = strconv.Itoa(resp.StatusCode)
-						outcomeBytes = written
+						delivery.recordProgress(written)
 						if copyErr != nil {
 							outcomeReason = finishDownloadError(copyErr)
 							sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
@@ -3672,10 +3671,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						})
 						activity.finish(config.ActionAllow)
 						p.metrics.RecordAllowed(duration, agentLabel)
-						p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
-						outcomeStatus = strconv.Itoa(resp.StatusCode)
-						outcomeBytes = written
-						outcomeReason = "unscannable_passthrough"
+						delivery.recordDelivery(written, duration, "unscannable_passthrough")
 						if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !policyObserved.Load() {
 							recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
 						}
@@ -4162,7 +4158,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
-		delivery := memory.deliver(w, r, cfg)
+		writer := memory.deliver(w, r, cfg)
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any
@@ -4177,14 +4173,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
 		w.WriteHeader(resp.StatusCode)
-		n, deliveryErr := delivery.Write(respBody)
+		n, deliveryErr := writer.Write(respBody)
 		written := int64(n)
 
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 		_ = resolved.Budget.RecordBytes(written)
 
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
+		delivery.recordProgress(written)
 		if memory.held > 0 {
 			// A successful Write may leave bytes buffered in net/http.
 			// Observe the flush before releasing the body or awarding clean credit.
@@ -4193,16 +4188,15 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				bufferedFlushed = deliveryErr == nil
 			}
 			if deliveryErr != nil {
-				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				// The request was allowed and sent, whatever the client received.
 				duration := time.Since(start)
 				activity.finish(config.ActionAllow)
 				p.metrics.RecordAllowed(duration, agentLabel)
-				p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
+				delivery.recordDelivery(written, duration, httpstream.Cancelled)
+				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				outcomeReason = httpstream.Cancelled
 				if isNativeCapacityStop(context.Cause(r.Context())) {
 					outcomeReason = finishDownloadError(deliveryErr)
 				}
@@ -4221,11 +4215,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
-		outcomeReason = "complete"
+		reason := "complete"
 		if responseBudgetTruncated {
-			outcomeReason = "budget_truncated"
+			reason = "budget_truncated"
 		}
+		delivery.recordDelivery(written, duration, reason)
 		// Neutral URL results earn no clean credit from a benign response.
 		if structured == nil && forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !result.IsAdaptiveNeutral() && !redirectExempt.Load() && !policyObserved.Load() {
 			forwardScope := adaptiveScopeForHost(fwdRespHost)

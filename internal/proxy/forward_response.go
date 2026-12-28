@@ -98,6 +98,51 @@ type forwardResponseDelivery struct {
 	responseFindingKinds *[]session.HostileFindingKind
 }
 
+// The adaptive writer can replace an upstream error at WriteHeader. It
+// accepts the discarded origin body so the scanner can finish its work.
+func (d *forwardResponseDelivery) downstreamResponse() (int, *responseDeliveryWriter) {
+	w := d.w
+	if v3, ok := w.(*v3DeliveryWriter); ok {
+		w = v3.ResponseWriter
+	}
+	if a, ok := w.(*adaptiveRefusalWriter); ok && a.forwardRefusal != nil {
+		return http.StatusForbidden, a.forwardRefusal
+	}
+	return d.resp.StatusCode, nil
+}
+
+// recordProgress keeps the committed status on failure. There is no
+// delivery count for a replacement until the response completes.
+func (d *forwardResponseDelivery) recordProgress(written int64) {
+	status, refusal := d.downstreamResponse()
+	if refusal != nil {
+		written = -1
+	}
+	*d.outcomeStatus = strconv.Itoa(status)
+	*d.outcomeBytes = written
+}
+
+// recordDelivery reports what the downstream writer accepted. The original
+// download still counts toward the request's byte budgets.
+func (d *forwardResponseDelivery) recordDelivery(written int64, duration time.Duration, reason string) {
+	status, refusal := d.downstreamResponse()
+	if refusal != nil {
+		written = refusal.bytes
+	}
+	d.p.logger.LogForwardHTTP(d.actx, status, written, duration)
+	if refusal != nil && refusal.err != nil {
+		// The audit counts the partial write. The outcome cannot claim
+		// that those bytes left the HTTP buffer.
+		written, reason = -1, httpstream.Cancelled
+		if d.sseDelivered != nil && *d.sseDelivered {
+			reason = receiptReasonSSEStreamCancelled
+		}
+	}
+	*d.outcomeStatus = strconv.Itoa(status)
+	*d.outcomeBytes = written
+	*d.outcomeReason = reason
+}
+
 // deliverSSE streams a text/event-stream response through the SSE scan
 // dispatcher. A compressed stream is refused before any byte is released.
 func (d *forwardResponseDelivery) deliverSSE() {
@@ -110,7 +155,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 	forwardRec, observeResponseFindings, hasFinding := d.forwardRec, d.observeResponseFindings, d.hasFinding
 	structuralExemption, redirectExempt, policyObserved := d.structuralExemption, d.redirectExempt, d.policyObserved
 	fwdAuthenticatedArtifact, fwdRespHost, fwdRespExempt := d.authenticatedArtifact, d.respHost, d.respExempt
-	outcomeStatus, outcomeBytes, outcomeReason := d.outcomeStatus, d.outcomeBytes, d.outcomeReason
+	outcomeStatus, outcomeReason := d.outcomeStatus, d.outcomeReason
 	sseDelivered, responseFindingKinds := d.sseDelivered, d.responseFindingKinds
 
 	if sc.ResponseScanningEnabled() && fwdRespExempt {
@@ -178,26 +223,25 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		return
 	}
 	observeResponseFindings(nil)
-	// Count only writes released by the scanner. Keep the original flusher
-	// so delivery errors still reach the stream and outcome handlers.
-	delivery, written := countResponseDelivery(w)
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
+	// Count only writes released by the scanner. Keep the original flusher
+	// so delivery errors still reach the stream and outcome handlers.
+	delivery := &responseDeliveryWriter{ResponseWriter: w}
 	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: delivery}, flusher, sc, sseOpts); err != nil {
+		d.recordProgress(-1)
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
 			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = receiptEmissionFailedLayer
 			_ = httpstream.Abort(r.Context(), err)
 			return
 		}
 		if isNativeCapacityStop(err) {
 			d.activity.finish(config.ActionAllow)
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = nativeCapacityStopReason
 			if !p.legacyReceiptsRequired(cfg) {
 				emitForwardReceipt(nativeStreamCloseReceipt(forwardAllowReceipt))
@@ -210,7 +254,6 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		if !IsSSEStreamFinding(err) && !IsSSEStreamScanError(err) {
 			// The stream was allowed and released, however it ended.
 			d.activity.finish(config.ActionAllow)
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseStreamReason(recordStreamError(r.Context(), p.logger, actx, err))
 			emitForwardAllowReceipt()
 			_ = httpstream.Abort(r.Context(), err)
@@ -238,19 +281,16 @@ func (d *forwardResponseDelivery) deliverSSE() {
 				Pattern: reason, Taint: forwardTaint,
 			})))
 			// Streaming headers are already committed. Preserve the
-			// client-visible upstream status and record the incomplete scan
+			// client-visible status and record the incomplete scan
 			// in the outcome reason.
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "response_scan_error"
 			abortSSEStream(r.Context(), flusher, err)
 		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			p.logger.LogError(actx, err)
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "sse_stream_cancelled"
 		} else if IsSSEStreamFinding(err) && sseAction == config.ActionWarn {
 			d.activity.finish(config.ActionAllow)
 			p.logger.LogAnomaly(actx, sseLayer, err.Error(), 0)
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
 		} else {
 			p.logger.LogBlocked(actx, sseLayer, err.Error())
@@ -260,7 +300,6 @@ func (d *forwardResponseDelivery) deliverSSE() {
 				Method: r.Method, Target: targetURL, Layer: sseLayer,
 				Pattern: err.Error(), Taint: forwardTaint,
 			})))
-			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
 			abortSSEStream(r.Context(), flusher, err)
 		}
@@ -269,11 +308,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		d.activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, written.bytes, duration)
-		*outcomeStatus = strconv.Itoa(resp.StatusCode)
-		*outcomeBytes = written.bytes
-		*outcomeReason = "complete"
 		*sseDelivered = true
+		d.recordDelivery(delivery.bytes, duration, "complete")
 		if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !structuralExemption && !redirectExempt.Load() && !policyObserved.Load() {
 			forwardScope := adaptiveScopeForHost(fwdRespHost)
 			recordCleanForAdaptiveScope(forwardRec, forwardScope, &cfg.AdaptiveEnforcement, !fwdRespExempt && !fwdAuthenticatedArtifact, adaptiveRecoveryContext{
@@ -300,18 +336,16 @@ func (d *forwardResponseDelivery) deliverExempt() {
 	finishDownloadError, forwardRec, hasFinding := d.finishDownloadError, d.forwardRec, d.hasFinding
 	fwdAuthenticatedArtifact, policyObserved := d.authenticatedArtifact, d.policyObserved
 	fwdRespHost, configMaxBytes := d.respHost, d.configMaxBytes
-	outcomeStatus, outcomeBytes, outcomeReason := d.outcomeStatus, d.outcomeBytes, d.outcomeReason
 
 	p.logger.LogResponseScanExemptFullTrust(actx, fwdRespHost)
 	p.metrics.RecordResponseScanExempt(ExemptReasonDomain, TransportForward)
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	written, copyErr := httpstream.Copy(w, resp.Body)
-	*outcomeStatus = strconv.Itoa(resp.StatusCode)
-	*outcomeBytes = written
+	d.recordProgress(written)
 	recordResponseScanExemptOverCapUnscanned(p.metrics, p.logger, actx, fwdRespHost, TransportForward, written, configMaxBytes)
 	if copyErr != nil {
-		*outcomeReason = finishDownloadError(copyErr)
+		*d.outcomeReason = finishDownloadError(copyErr)
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 		_ = resolvedBudget.RecordBytes(written)
 		emitForwardAllowReceipt()
@@ -348,10 +382,7 @@ func (d *forwardResponseDelivery) deliverExempt() {
 	if !p.legacyReceiptsRequired(cfg) {
 		emitForwardReceipt(forwardAllowReceipt)
 	}
-	p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
-	*outcomeStatus = strconv.Itoa(resp.StatusCode)
-	*outcomeBytes = written
-	*outcomeReason = streamCloseReason(copyErr, written, configMaxBytes, "complete")
+	d.recordDelivery(written, duration, streamCloseReason(copyErr, written, configMaxBytes, "complete"))
 	if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !policyObserved.Load() {
 		recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
 	}
@@ -367,7 +398,6 @@ func (d *forwardResponseDelivery) deliverStream() {
 	forwardRec, hasFinding, policyObserved := d.forwardRec, d.hasFinding, d.policyObserved
 	fwdAuthenticatedArtifact, fwdRespHost := d.authenticatedArtifact, d.respHost
 	maxBytes, budgetRemaining := d.maxBytes, d.budgetRemaining
-	outcomeStatus, outcomeBytes, outcomeReason := d.outcomeStatus, d.outcomeBytes, d.outcomeReason
 	responseBudgetTruncated := false
 
 	copyResponseHeaders(w.Header(), resp.Header)
@@ -379,10 +409,9 @@ func (d *forwardResponseDelivery) deliverStream() {
 
 	// Record bytes for per-agent budget tracking.
 	_ = resolvedBudget.RecordBytes(written)
-	*outcomeStatus = strconv.Itoa(resp.StatusCode)
-	*outcomeBytes = written
+	d.recordProgress(written)
 	if copyErr != nil {
-		*outcomeReason = finishDownloadError(copyErr)
+		*d.outcomeReason = finishDownloadError(copyErr)
 		emitForwardAllowReceipt()
 		_ = httpstream.Abort(r.Context(), copyErr)
 		return
@@ -399,13 +428,11 @@ func (d *forwardResponseDelivery) deliverStream() {
 	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	emitForwardAllowReceipt()
-	p.logger.LogForwardHTTP(actx, resp.StatusCode, written, duration)
-	*outcomeStatus = strconv.Itoa(resp.StatusCode)
-	*outcomeBytes = written
-	*outcomeReason = "complete"
+	reason := "complete"
 	if responseBudgetTruncated {
-		*outcomeReason = "budget_truncated"
+		reason = "budget_truncated"
 	}
+	d.recordDelivery(written, duration, reason)
 	if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !policyObserved.Load() {
 		recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
 	}

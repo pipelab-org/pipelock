@@ -102,6 +102,12 @@ reports the same count when required receipts are enabled and the final flush
 succeeds. A failed final flush leaves the receipt count unknown. A byte count
 alone cannot establish that the client processed the events.
 
+If a session enters lockdown while the origin is replying, Pipelock can
+replace an upstream error with a 403 refusal. On completed forward HTTP
+responses, the audit event and the legacy outcome report the 403 and the
+size of the refusal. The download still counts toward the same budgets.
+An interrupted event stream keeps its failure reason and unknown size.
+
 **Redirects and browser sessions:** Absolute-URI forwarding returns an allowed
 origin redirect (`3xx`, `Location`, and separate `Set-Cookie` headers) to the
 client instead of following it inside Pipelock. For redirects the outbound
