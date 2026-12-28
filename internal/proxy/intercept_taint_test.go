@@ -324,7 +324,7 @@ func TestInterceptTaintTaskPermissionAndReceipts(t *testing.T) {
 			rec.BindTaskSubject("forward:" + ic.Agent)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 			responseencoding.RequestIdentity(req.Header)
-			applyFullResponsePolicy(req.Header, nil)
+			applyFullResponsePolicy(req, nil)
 			if granted {
 				permission := session.TaskPermission{Action: forwardRequestTaskAction(req, nil), ExpiresAt: time.Now().Add(time.Hour)}
 				if err := rec.installTaskPermission(rec.TaskSnapshot().CurrentTaskID, permission); err != nil {
@@ -406,7 +406,7 @@ func TestInterceptTaintBodyBufferingWhenBodyScanningDisabled(t *testing.T) {
 			if tc.grant {
 				actionReq := req.Clone(t.Context())
 				responseencoding.RequestIdentity(actionReq.Header)
-				applyFullResponsePolicy(actionReq.Header, nil)
+				applyFullResponsePolicy(actionReq, nil)
 				permission := session.TaskPermission{
 					Action:    forwardRequestTaskAction(actionReq, []byte(tc.body)),
 					ExpiresAt: time.Now().Add(time.Hour),
@@ -707,7 +707,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 				observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 				responseencoding.RequestIdentity(req.Header)
-				applyFullResponsePolicy(req.Header, nil)
+				applyFullResponsePolicy(req, nil)
 				if err := shared.installTaskPermission(shared.TaskSnapshot().CurrentTaskID, session.TaskPermission{Action: forwardRequestTaskAction(req, nil), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 					t.Fatal(err)
 				}

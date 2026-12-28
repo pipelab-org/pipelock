@@ -2807,7 +2807,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	stripInternalIdentity(outReq)
 	removeHopByHopHeaders(outReq.Header)
-	applyFullResponsePolicy(outReq.Header, nil)
+	applyFullResponsePolicy(outReq, nil)
 	responseencoding.RequestIdentity(outReq.Header)
 
 	// Even with request-body scanning disabled, an exact permission must
