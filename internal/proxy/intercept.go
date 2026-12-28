@@ -1096,7 +1096,7 @@ func newInterceptHandler(
 						allowed = true
 						return true
 					}
-					// Whole path, another origin: a resource an allowed and
+					// Whole path, declared resource: a file an allowed and
 					// delivered page or stylesheet declared. Only a bodyless
 					// GET or HEAD qualifies, judged from the parsed request.
 					// Path entropy is the only check this skips.
@@ -1111,8 +1111,9 @@ func newInterceptHandler(
 					resourceUsed = true
 					// Keep the provenance with the decision that consumed the
 					// permission. Eviction during the rest of the rescan or its
-					// receipt must not promote this request to a fresh root.
-					issuerProof.derived = true
+					// receipt must not promote this request to a fresh root. A
+					// file only its own origin declared is a root already.
+					issuerProof.derived = !store.ownFileOnly(session, r.URL)
 					allowed = true
 					return true
 				})
@@ -2780,7 +2781,7 @@ func newInterceptHandler(
 			if issuerProof.derived {
 				// Streaming paths can issue a same-origin Location only after
 				// completion. Notify follow-ups before those headers are visible.
-				resourceDelivery.begin(ic, resp, nil, issuerProof)
+				resourceDelivery.begin(ic, resp, nil, &issuerProof)
 				w.WriteHeader(resp.StatusCode)
 				return false
 			}
@@ -3857,7 +3858,7 @@ func newInterceptHandler(
 			authenticatedArtifact: interceptAuthenticatedArtifact,
 		})
 		delivery := memory.deliver(w, r, ic.Config)
-		resourceDelivery.begin(ic, resp, respBody, issuerProof)
+		resourceDelivery.begin(ic, resp, respBody, &issuerProof)
 		// Follow-ups can start when Location headers become visible, before
 		// body completion. Register notification before either is delivered.
 		if flushIssuedRedirect() {

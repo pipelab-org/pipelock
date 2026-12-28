@@ -7234,6 +7234,23 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 	return out
 }
 
+// PathEntropyRefuses reports whether path entropy alone would refuse a request
+// for target when no issuer evidence covers it. It decides nothing about a
+// request: callers use it to keep evidence only for paths that need it.
+func (s *Scanner) PathEntropyRefuses(target *url.URL) bool {
+	if s == nil || target == nil || s.entropyThreshold <= 0 ||
+		s.isExcludedFromSubdomainEntropy(target.Hostname()) ||
+		s.pathEntropyExempt.PathEntropyExempt(target.Hostname(), target.Path) {
+		return false
+	}
+	path, _, skip := s.pathEntropyPolicyAt(target, s.currentTime())
+	if skip {
+		return false
+	}
+	_, refused := s.requestPathEntropy(path, nil)
+	return refused
+}
+
 func (s *Scanner) isPathEntropyExcluded(parsed *url.URL) bool {
 	_, scope, skipAll := s.pathEntropyPolicyAt(parsed, s.currentTime())
 	return skipAll || scope != ""
