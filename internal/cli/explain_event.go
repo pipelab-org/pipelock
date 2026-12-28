@@ -804,17 +804,7 @@ func explainEventIsBlocking(eventName, action string, raw map[string]any) bool {
 
 // explainEventVerdict reads the recorded verdict. Most lines write it as
 // action or verdict; a taint_decision line writes it only as decision.
-//
-// An adaptive_upgrade line with the scanner session_deny is written when a
-// request is refused because its session is locked. Other upgrades only change
-// how a finding is treated, and the finding has its own line.
 func explainEventVerdict(raw map[string]any) string {
-	if eventFieldString(raw, "event") == string(audit.EventAdaptiveUpgrade) && eventFieldString(raw, "scanner") == scanner.AuditSessionDeny {
-		if eventFieldString(raw, "to_action") == config.ActionBlock {
-			return config.ActionBlock
-		}
-		return ""
-	}
 	return firstEventField(raw, "action", "verdict", "decision")
 }
 

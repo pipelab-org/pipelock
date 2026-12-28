@@ -1469,28 +1469,20 @@ func TestExplainEventInterceptedCancellationWithoutTiming(t *testing.T) {
 	}
 }
 
-// A locked session refuses the request itself. Other upgrades only change how a
-// finding is treated.
-func TestExplainEvent_LockedSessionIsARefusal(t *testing.T) {
-	upgrade := func(id, scannerName string) string {
-		return `{"event":"adaptive_upgrade","session":"agent|192.0.2.1","escalation_level":"high","from_action":"","to_action":"block","scanner":"` + scannerName + `","request_id":"` + id + `","time":"2026-03-01T09:30:00Z"}`
-	}
-	log := writeAuditLines(t, upgrade("locked", "session_deny"), upgrade("stricter", "dlp"))
+// A locked session writes an upgrade line and then the refusal. They are one
+// refusal, and the refusal names the request.
+func TestExplainEvent_LockedSessionIsOneRefusal(t *testing.T) {
+	log := writeAuditLines(t,
+		`{"event":"adaptive_upgrade","session":"agent|192.0.2.1","escalation_level":"high","from_action":"","to_action":"block","scanner":"session_deny","request_id":"locked","time":"2026-03-01T09:30:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example/","scanner":"adaptive_enforcement","reason":"session denied","request_id":"locked","time":"2026-03-01T09:30:00Z"}`)
 	report := recentJSON(t, "--log", log, "--blocked")
-	if len(report.Events) != 1 || report.Events[0].ID != "locked" || report.Events[0].Outcome != "blocked" || !strings.Contains(report.Events[0].Summary, "locked after earlier") {
+	if len(report.Events) != 1 || !strings.Contains(report.Events[0].Target, "api.vendor.example") {
 		t.Fatalf("events = %+v", report.Events)
 	}
-	out, err := runExplainCmd(t, "event", "locked", "--log", log)
-	if err != nil || !strings.Contains(out, "Pipelock stopped a request: this client's requests are locked after earlier") {
+	out, err := runExplainCmd(t, "event", "locked", "--log", log, "--json")
+	var event explainEventReport
+	if err != nil || json.Unmarshal([]byte(out), &event) != nil || event.CorrelatedBlocked != 1 || event.MultipleBlocks {
 		t.Fatalf("err = %v: %s", err, out)
-	}
-}
-
-func TestExplainEvent_LockedSessionRejectsUnexpectedTransition(t *testing.T) {
-	log := writeAuditLines(t, `{"event":"adaptive_upgrade","scanner":"session_deny","to_action":"allow","request_id":"unexpected","time":"2026-03-01T09:30:00Z"}`)
-	report := recentJSON(t, "--log", log)
-	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown {
-		t.Fatalf("unexpected session transition must be unknown: %+v", report.Events)
 	}
 }
 

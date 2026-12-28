@@ -388,8 +388,6 @@ func explainEventFindingReason(report explainEventReport) string {
 			(strings.HasPrefix(report.Reason, reason+" ("+detail+"; ") && strings.HasSuffix(report.Reason, ")")) {
 			return "the action was outside the granted task and interactive approval was unavailable"
 		}
-	case scanner.AuditSessionDeny:
-		return "this client's requests are locked after earlier refused or flagged requests"
 	case scanner.ScannerSSRFMetadata:
 		return "cloud credential service address"
 	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
@@ -479,10 +477,6 @@ func explainEventPlainSummary(report explainEventReport) string {
 	}
 	switch report.Outcome {
 	case explainEventOutcomeBlocked:
-		if report.Scanner == scanner.AuditSessionDeny {
-			// The line names the session, not where the request was going.
-			return "Pipelock stopped a request: " + explainEventShortReason(report) + "."
-		}
 		return fmt.Sprintf("Pipelock stopped a request to %s: %s.", where, explainEventShortReason(report))
 	case explainEventOutcomeWarned:
 		return fmt.Sprintf("Pipelock recorded a warning for a request to %s: %s.", where, explainEventShortReason(report))
