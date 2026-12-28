@@ -3936,15 +3936,27 @@ func TestWSProxy_CrossMessageDLP_CleanSequence(t *testing.T) {
 	}
 }
 
-func TestWSProxy_CrossMessageDLP_TailEviction(t *testing.T) {
+// dialBoundedEcho is for successful echoes that can take longer under -race
+// than the fixture's five-second idle timeout. Bound the whole exchange at
+// the client so a stalled relay still fails the test.
+func dialBoundedEcho(t *testing.T) net.Conn {
+	t.Helper()
 	backendAddr, backendCleanup := wsEchoServer(t)
-	defer backendCleanup()
-
-	proxyAddr, proxyCleanup := setupWSProxy(t, nil)
-	defer proxyCleanup()
-
+	t.Cleanup(backendCleanup)
+	proxyAddr, proxyCleanup := setupWSProxy(t, func(cfg *config.Config) {
+		cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
+	})
+	t.Cleanup(proxyCleanup)
 	conn := dialWS(t, proxyAddr, backendAddr)
-	defer conn.Close() //nolint:errcheck // test
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(10 * time.Second))); err != nil {
+		t.Fatalf("set echo deadline: %v", err)
+	}
+	return conn
+}
+
+func TestWSProxy_CrossMessageDLP_TailEviction(t *testing.T) {
+	conn := dialBoundedEcho(t)
 
 	// Build key at runtime for gosec.
 	prefix := "AKIA" + "IOSFODNN7"

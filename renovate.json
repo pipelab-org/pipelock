@@ -6,7 +6,7 @@
   ],
   "minimumReleaseAge": "10 days",
   "internalChecksFilter": "strict",
-  "dependencyDashboard": false,
+  "dependencyDashboard": { "enabled": false },
   "schedule": ["* * * * 1"],
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
@@ -37,6 +37,19 @@
       "addLabels": ["major-update", "needs-review"],
       "automerge": false,
       "schedule": ["at any time"]
+    },
+    {
+      "description": "Skip golangci-lint 2.16.0 until its new findings are addressed in both Go build modes.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["golangci/golangci-lint"],
+      "allowedVersions": "!/^v?2\\.16\\.0$/"
+    },
+    {
+      "description": "Defer Prettier 3.10.3 until a coordinated verifier package version bump can satisfy the source-drift check.",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["sdk/verifiers/ts/package.json"],
+      "matchPackageNames": ["prettier"],
+      "allowedVersions": "!/^3\\.10\\.3$/"
     },
     {
       "description": "Keep the TypeScript verifier on the Unicode package that supplies its required property modules. Version 2.0.7 omits Binary_Property/Assigned/regex.js, preventing the verifier CLI from starting. Updates require checking the imported modules and cross-language conformance before changing this pin.",
