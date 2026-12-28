@@ -843,7 +843,7 @@ Use the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist) to verify l
 - See [docs/comparison.md](docs/comparison.md) for how Pipelock relates to other tools in this space
 - Security review contributions from Dylan Corrales
 
-Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+See the [contributor guide](CONTRIBUTING.md) for development and review, and the [project charter](CHARTER.md) for the license promise and how to propose changes to public contracts.
 
 If Pipelock is useful, please [star this repository](https://github.com/pipelab-org/pipelock). It helps others find the project.
 

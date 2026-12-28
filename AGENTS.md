@@ -1,6 +1,8 @@
 # AGENTS.md - Pipelock Contributor Guide
 
-Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and checks it for secret exfiltration, SSRF, operator tool rules, and changed tool definitions. Built-in prompt-injection wording rules are opt-in. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
+Pipelock is an AI agent firewall. It checks traffic routed through it for secret leaks, blocked destinations and configured tool rules. It also checks for changed MCP tool definitions. Built-in wording rules are opt-in and can't detect prompt injection in general. Encrypted passthrough hides the body from inspection.
+
+On supported Linux systems, `pipelock contain` can restrict direct egress with a private network namespace, nftables and managed identities. Verify the live restrictions. Filesystem confinement requires separate configuration. Installing the proxy alone doesn't protect every process on the host.
 
 ## Quick Reference
 
@@ -57,7 +59,7 @@ make build          # Compile with version ldflags
 make test           # Run the OSS race suite as sequential CI-shaped shards
 make test-cover     # Write coverage.html
 make lint           # Check linter version, run vet, lint, and test-stability checks
-make preflight      # Diff-aware local vet, cross-target vet, lint, race, and policy checks
+make preflight      # Select checks by diff. Run heavy-package race tests separately.
 make bench          # Scanner and MCP benchmarks
 make fmt            # gofumpt via the pinned golangci-lint formatter
 make vet            # Static analysis
@@ -66,7 +68,7 @@ make docker         # Docker image
 make stats          # Canonical local stats for docs
 ```
 
-Before committing, run the tests for the changed behavior in both build modes (add `-tags enterprise` for the second), plus `golangci-lint run --new-from-rev=HEAD ./...` with and without `--build-tags enterprise`. Small packages run whole with `go test -race -count=1`. In the heavy trees listed in `HEAVY_TREES` in `scripts/ci_test_packages.py` (`internal/proxy`, `internal/scanner`, `internal/mcp`, `internal/cli/runtime`), select the touched tests with `-run`, including tests that exercise changed concurrent code, and race only that selection. Pull request CI runs every test without `-race` and races the changed test functions while its time budget lasts; the full race suites run on `main`. For workflow, script or documentation changes, run the relevant policy checks instead. The [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist) owns the details and optional full-repository checks; [Pull Requests](CONTRIBUTING.md#pull-requests) describes CI.
+Follow the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist) for both build modes. Race small packages as a whole. In the [heavy trees](scripts/ci_test_packages.py), use `-run` to select tests for the changed behavior, including concurrent paths. For documentation, run `make docs-check`. See [CI checks](CONTRIBUTING.md#ci-checks) for the difference between PR and main runs.
 
 ## Architecture
 
@@ -143,9 +145,7 @@ Webhook, syslog, and OTLP sinks queue events for asynchronous delivery without b
 
 ## Testing
 
-- Local validation: follow the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist).
 - Coverage target for new code: 95%, including error paths, where it adds meaningful behavioral or security checks; Codecov is an optional diagnostic check, not a required merge gate.
-- Test-count command: `go test -v ./... 2>&1 | grep -c -- '--- PASS:'`
 - Synchronization uses channels or poll-with-deadline, not `time.Sleep`.
 - Network tests bind `:0` and read back the selected address; fixed ports are checked by `scripts/check-test-stability.sh`.
 - Never close a `:0` listener and keep using its address: the kernel can hand that port to the next listener. For an address that must be known before the bind, or must refuse connections, use `internal/testport`.
@@ -164,24 +164,6 @@ prometheus.NewRegistry()              // metrics isolation per test
 net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 ```
 
-## Linter Pitfalls
-
-| Linter | Rule | Fix |
-|--------|------|-----|
-| errorlint | `err == ErrFoo` | `errors.Is(err, ErrFoo)` |
-| staticcheck | QF1012 | `fmt.Fprintf(w, ...)` instead of `w.WriteString(fmt.Sprintf(...))` |
-| gosec | G101 | Build fake credentials at runtime from split strings |
-| errcheck | ignored error | `_ = fn()` or `_, _ = w.Write(b)` for intentional ignores |
-| errcheck | fmt output | `_, _ = fmt.Fprintf(w, ...)` for command output |
-| usestdlibvars | `"GET"` | `http.MethodGet` |
-| goconst | repeated string | Extract a named `const` |
-| gosec | G301 | `0o750` for directories |
-| gosec | G302/G306 | `0o600` for files |
-| gosec | G304 | `filepath.Clean(path)`; validate containment across trust boundaries |
-| noctx | bare listener | `net.ListenConfig{}.Listen(ctx, ...)` |
-| unparam | unused param | `_` prefix |
-| gofumpt | formatting | `make fmt` (uses the pinned formatter) |
-
 ## Non-Obvious Task Traps
 
 - Adding a DLP pattern touches URL tests (`scanner_test.go`), text tests (`text_dlp_test.go`), preset YAML in `configs/`, and docs if default counts change.
@@ -193,7 +175,9 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 
 ## Code Style
 
-- Format with gofumpt.
+- Run `make fmt` for the pinned formatter. See [the linter configuration](.golangci.yml) for checks and exceptions.
+- Use `errors.Is` for wrapped errors. Check return values and make intentional discards explicit.
+- Build fake credentials from split strings at runtime. Validate that untrusted paths stay within the intended directory, even after cleaning.
 - Follow [Code Style](CONTRIBUTING.md#code-style) for source license headers and the `make source-header-check` and `make docs-check` policy checks.
 - Wrap errors as `fmt.Errorf("context: %w", err)`.
 - Prefer table-driven tests with `t.Run`.
@@ -207,10 +191,8 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 
 ## CI And Releases
 
-Public CI includes test, lint, build, vulnerability scan, CodeQL, Pipelock self-scan, platform smoke tests, and release/hardening checks. Release tags (`v*`) run GoReleaser for binaries, container images, and package metadata.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor guide. PRs are squash-merged.
+Every change to `main` follows the [review standard](CONTRIBUTING.md#review-standard) and goes through the merge queue. [Stable releases and opt-in Previews](GOVERNANCE.md#releases) use separate workflows and signing keys.
 
 ## Security
 
-Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories). See [SECURITY.md](SECURITY.md) for the reporting policy.
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories/new). See [SECURITY.md](SECURITY.md) for the reporting policy.
