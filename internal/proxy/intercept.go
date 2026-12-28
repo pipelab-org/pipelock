@@ -1626,10 +1626,10 @@ func newInterceptHandler(
 			}
 			var droppedBody []droppedBodyDLPMatch
 			var issuedOpaque func(field, value string) bool
-			if endpoint := issuedOpaqueEndpoint(r); ic.Proxy != nil && endpoint != "" && ic.currentIssuerRuntime() != nil {
+			if endpoint, runtime := issuedOpaqueEndpoint(r), ic.currentIssuerRuntime(); endpoint != "" && runtime != nil {
 				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 				issuedOpaque = func(field, value string) bool {
-					return ic.Proxy.issuedOpaque.issued(sessionKey, endpoint, field, value)
+					return runtime.opaque.issued(sessionKey, endpoint, field, value)
 				}
 			}
 			bodyReq := BodyScanRequest{
@@ -2993,13 +2993,11 @@ func newInterceptHandler(
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
 			sseWriter := io.Writer(httpstream.Writer{Writer: w})
-			if ic.Proxy != nil {
-				// Wrap before checking: a reload in between then either fails
-				// the check or clears the store after the writer's start.
-				learning := ic.Proxy.issuedOpaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
-				if ic.currentIssuerRuntime() != nil {
-					sseWriter = learning
-				}
+			if runtime := ic.currentIssuerRuntime(); runtime != nil {
+				// A reload during the stream may replace the store. What the
+				// rest of the stream delivers then goes to the old one, which
+				// no later request reads.
+				sseWriter = runtime.opaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
 			}
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, sseWriter, flusher, ic.Scanner, sseOpts)
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)

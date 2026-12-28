@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -579,6 +580,48 @@ func TestIssuedOpaqueStreamAcrossReload(t *testing.T) {
 	}
 }
 
+// A request can start the moment new identity settings are published. It must
+// find none of the values recorded under the old ones, not even briefly.
+func TestIssuedOpaqueRequestDuringIdentityReload(t *testing.T) {
+	c := newIssuedTunnel(t, issuedConfig())
+	body := `{"thoughtSignature":"` + c.value + `"}`
+	const reloads = 8
+	delivered := 0
+	for i := range reloads {
+		if ok, reply := c.send(`{"text":"hello"}`); !ok {
+			t.Fatalf("learning request was refused: %s", reply)
+		}
+		if ok, reply := c.send(body); !ok {
+			t.Fatalf("the value did not return before the reload: %s", reply)
+		}
+		before := c.p.issuerCookieRuntime.Load()
+		early := *c
+		old := before.opaque
+		sent := make(chan bool)
+		go func() {
+			for c.p.issuerCookieRuntime.Load() == before {
+				runtime.Gosched()
+			}
+			early.reconnect()
+			if early.ic.IssuerRuntime.opaque == old {
+				t.Error("new identity settings were published with the old values")
+			}
+			ok, _ := early.send(body)
+			sent <- ok
+		}()
+		c.reload(func(cfg *config.Config) {
+			cfg.Agents = map[string]config.AgentProfile{"other": {SourceCIDRs: []string{"198.51.100." + strconv.Itoa(i) + "/32"}}}
+		})
+		if <-sent {
+			delivered++
+		}
+		c.reconnect()
+	}
+	if delivered > 0 {
+		t.Errorf("%d of %d requests used a value recorded under the old identity settings", delivered, reloads)
+	}
+}
+
 // A connection opened before an identity change must not use what a newer one
 // learned, and a match excused just before the change must not be sent.
 func TestIssuedOpaqueRevokedConnection(t *testing.T) {
@@ -693,26 +736,25 @@ func TestIssuedOpaqueValueContentIsInspected(t *testing.T) {
 func TestIssuedOpaqueStoreLimits(t *testing.T) {
 	const field = "thoughtSignature"
 	s := newIssuedOpaqueStore()
-	_, start, _ := s.snapshotKey()
 	base := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
 	value := func(i int) string {
 		n := []byte(strconv.Itoa(1000000 + i))
 		return string(n) + base[len(n):]
 	}
-	s.remember(start, "one", "a", field, value(0))
-	s.remember(start, "one", "a", field, value(0))
+	s.remember("one", "a", field, value(0))
+	s.remember("one", "a", field, value(0))
 	if s.total != 1 {
 		t.Fatalf("a repeated value was counted %d times", s.total)
 	}
 	for i := 1; i <= issuedOpaquePerBucket; i++ {
-		s.remember(start, "one", "a", field, value(i))
+		s.remember("one", "a", field, value(i))
 	}
 	if s.total != issuedOpaquePerBucket || s.issued("one", "a", field, value(0)) || !s.issued("one", "a", field, value(1)) {
 		t.Fatalf("one endpoint holds %d values, or did not drop its oldest first", s.total)
 	}
 	for b := range issuedOpaqueMaxTotal / issuedOpaquePerBucket {
 		for i := range issuedOpaquePerBucket {
-			s.remember(start, "one", "b"+strconv.Itoa(b), field, value(i))
+			s.remember("one", "b"+strconv.Itoa(b), field, value(i))
 		}
 	}
 	if s.total != issuedOpaqueMaxTotal || s.issued("one", "a", field, value(1)) || !s.issued("one", "b0", field, value(0)) {

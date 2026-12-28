@@ -181,6 +181,7 @@ type issuerCookieRuntime struct {
 	store  *issuerBoundCookieStore
 	query  *issuerQueryStore
 	replay *issuerQueryReplayStore
+	opaque *issuedOpaqueStore
 	// Changed identity settings invalidate older tunnels without dropping
 	// shared evidence needed by newly admitted requests.
 	identityGeneration uint64

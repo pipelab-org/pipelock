@@ -913,14 +913,10 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 		}
 	})
 
-	// 8. Concurrent remember, issued, clear, and bucket eviction stay race-free
-	// and bounded.
+	// 8. Concurrent remember, issued, and bucket eviction stay race-free and
+	// bounded.
 	t.Run("store_eviction_and_concurrency", func(t *testing.T) {
 		store := newIssuedOpaqueStore()
-		remember := func(s *issuedOpaqueStore, session, endpoint, field, value string) {
-			_, start, _ := s.snapshotKey()
-			s.remember(start, session, endpoint, field, value)
-		}
 		blobs := make([]string, 8)
 		for i := range blobs {
 			blobs[i] = issuedRun(byte(20+i), chance)
@@ -933,20 +929,16 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 				ep := fmt.Sprintf("api.vendor.example:443/v%d?", id)
 				for i := range 40 {
 					b := blobs[i%len(blobs)]
-					remember(store, "sess", ep, "thoughtSignature", b)
+					store.remember("sess", ep, "thoughtSignature", b)
 					_ = store.issued("sess", ep, "thoughtSignature", b)
-					if i%15 == 0 {
-						store.clear()
-					}
 				}
 			}(g)
 		}
 		wg.Wait()
-		store.clear()
 		// Bucket eviction: fill past issuedOpaqueMaxBuckets + 4 and verify bound.
 		for i := range issuedOpaqueMaxBuckets + 4 {
 			ep := fmt.Sprintf("api.vendor.example:443/ep%d?", i)
-			remember(store, "sess", ep, "thoughtSignature", blobs[0])
+			store.remember("sess", ep, "thoughtSignature", blobs[0])
 		}
 		store.mu.Lock()
 		gotBuckets := len(store.buckets)

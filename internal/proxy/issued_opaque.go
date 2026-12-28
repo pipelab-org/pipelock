@@ -57,7 +57,6 @@ var (
 type issuedOpaqueStore struct {
 	mu      sync.Mutex
 	key     [32]byte
-	gen     uint64
 	off     bool
 	buckets map[string]*issuedOpaqueBucket
 	order   []string
@@ -76,30 +75,19 @@ func newIssuedOpaqueStore() *issuedOpaqueStore {
 	return s
 }
 
-// clear discards all recorded evidence and rotates the HMAC key. Used when a
-// reload disables TLS interception or request-body scanning, or changes the
-// identity boundaries that separate sessions.
-func (s *issuedOpaqueStore) clear() {
-	if s == nil {
-		return
+// nextIssuedOpaqueStore picks the store a new issuer runtime owns. The runtime
+// is published in one step, so a request sees new settings and their store
+// together. Values recorded before the evidence was turned off, or under other
+// identity settings, stay in the store that is left behind, and so does
+// anything a stream still open from then delivers.
+func nextIssuedOpaqueStore(old *issuerCookieRuntime, cfg *config.Config, identityGeneration uint64) *issuedOpaqueStore {
+	if !issuerCookieEnabled(cfg) {
+		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gen++
-	s.buckets = make(map[string]*issuedOpaqueBucket)
-	s.order = nil
-	s.total = 0
-	_, err := io.ReadFull(rand.Reader, s.key[:])
-	s.off = err != nil
-}
-
-func (s *issuedOpaqueStore) snapshotKey() (key [32]byte, gen uint64, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.off {
-		return key, 0, false
+	if old != nil && old.opaque != nil && old.identityGeneration == identityGeneration {
+		return old.opaque
 	}
-	return s.key, s.gen, true
+	return newIssuedOpaqueStore()
 }
 
 func issuedOpaqueDigest(key [32]byte, field, canonical string) [32]byte {
@@ -175,28 +163,20 @@ func issuedOpaqueBucketKey(sessionKey, endpoint string) string {
 	return sessionKey + "\x00" + endpoint
 }
 
-// remember records a delivered value unless clear ran since the caller read
-// start, so a stream that outlives a policy change teaches nothing.
-func (s *issuedOpaqueStore) remember(start uint64, sessionKey, endpoint, field, value string) {
-	if s == nil || endpoint == "" || field == "" {
+// remember records a delivered value.
+func (s *issuedOpaqueStore) remember(sessionKey, endpoint, field, value string) {
+	if s == nil || s.off || endpoint == "" || field == "" {
 		return
 	}
 	canonical, ok := isIssuedOpaqueCandidate(value)
 	if !ok {
 		return
 	}
-	key, gen, active := s.snapshotKey()
-	if !active || gen != start {
-		return
-	}
-	d := issuedOpaqueDigest(key, field, canonical)
+	d := issuedOpaqueDigest(s.key, field, canonical)
 	bucketKey := issuedOpaqueBucketKey(sessionKey, endpoint)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.off || s.gen != gen {
-		return
-	}
 	b := s.buckets[bucketKey]
 	if b == nil {
 		if len(s.order) >= issuedOpaqueMaxBuckets {
@@ -241,25 +221,18 @@ func (s *issuedOpaqueStore) remember(start uint64, sessionKey, endpoint, field, 
 }
 
 func (s *issuedOpaqueStore) issued(sessionKey, endpoint, field, value string) bool {
-	if s == nil || endpoint == "" || field == "" {
+	if s == nil || s.off || endpoint == "" || field == "" {
 		return false
 	}
 	canonical, ok := isIssuedOpaqueCandidate(value)
 	if !ok {
 		return false
 	}
-	key, gen, active := s.snapshotKey()
-	if !active {
-		return false
-	}
-	d := issuedOpaqueDigest(key, field, canonical)
+	d := issuedOpaqueDigest(s.key, field, canonical)
 	bucketKey := issuedOpaqueBucketKey(sessionKey, endpoint)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.off || s.gen != gen {
-		return false
-	}
 	b := s.buckets[bucketKey]
 	if b == nil {
 		return false
@@ -298,11 +271,7 @@ func (s *issuedOpaqueStore) observeDelivered(sessionKey string, r *http.Request,
 	if s == nil || endpoint == "" || resp.StatusCode/100 != 2 {
 		return w
 	}
-	_, start, active := s.snapshotKey()
-	if !active {
-		return w
-	}
-	return &issuedOpaqueWriter{w: w, record: func(field, value string) { s.remember(start, sessionKey, endpoint, field, value) }}
+	return &issuedOpaqueWriter{w: w, record: func(field, value string) { s.remember(sessionKey, endpoint, field, value) }}
 }
 
 // issuedOpaqueWriter passes an event stream through and records the opaque
