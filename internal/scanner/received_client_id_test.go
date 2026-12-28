@@ -138,3 +138,38 @@ func TestFragmentRescanKeepsSentClientIDAndSecretBesideIt(t *testing.T) {
 		t.Fatalf("received client ID enforced across requests: %v", got)
 	}
 }
+
+// A page that lists an encoded-looking host hasn't leaked anything. The agent
+// opening that address would, and so could a client showing a streamed reply, so
+// the same text still enforces on both.
+func TestEncodedHostnameEnforcesOnlyWhenSent(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	defer sc.Close()
+	frame := "[GET] https://" + strings.Repeat("0a1b2c3d", 4) + ".frame.vendor.example/ad.html => [200] OK"
+	key := "AKIA" + "Z7QX3M9KP2WR8TVN"
+	ctx, release := WithSharedDecodes(context.Background())
+	defer release()
+	for range 2 {
+		got := sc.ScanTextForDLPInbound(ctx, frame)
+		if !got.Clean || !OnlyInformational(got.Findings()) || !ContainsHostnameExfilMatch(got.Findings()) {
+			t.Fatalf("received: clean=%v findings=%+v, want it recorded only", got.Clean, got.Findings())
+		}
+		if got := sc.ScanTextForDLP(ctx, frame); got.Clean || !ContainsHostnameExfilMatch(got.Matches) || !HasEnforcingMatch(got.Matches) {
+			t.Fatalf("sent: clean=%v findings=%+v, want enforcing", got.Clean, got.Findings())
+		}
+	}
+	if got := sc.ScanTextForDLP(WithInboundDirection(ctx), frame); got.Clean || !HasEnforcingMatch(got.Matches) {
+		t.Fatalf("streamed reply: clean=%v findings=%+v, want enforcing", got.Clean, got.Findings())
+	}
+	for name, text := range map[string]string{
+		"key beside the host": frame + "\n" + key,
+		"key in the host":     "https://" + key + "." + strings.Repeat("0a1b2c3d", 4) + ".vendor.example/",
+		"key split by dots":   "https://" + key[:8] + "." + key[8:] + ".vendor.example/",
+	} {
+		if got := sc.ScanTextForDLPInbound(ctx, text); got.Clean || !HasEnforcingMatch(got.Matches) {
+			t.Errorf("%s: clean=%v findings=%+v, want enforcing", name, got.Clean, got.Findings())
+		}
+	}
+}

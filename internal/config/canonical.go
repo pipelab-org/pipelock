@@ -517,6 +517,10 @@ func canonicalMCPResponseServers(entries []MCPResponseServerTrust) []MCPResponse
 		return nil
 	}
 	out := append([]MCPResponseServerTrust(nil), entries...)
+	for i := range out {
+		// Retired no-op: accepted for older configs, has no effect on enforcement.
+		out[i].PartialNetworkResults = false
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Server == out[j].Server {
 			return out[i].Trust < out[j].Trust

@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/termsafe"
 )
 
 // defaultHookTimeout caps an individual hook invocation. Hermes' default
@@ -432,15 +433,29 @@ func inboundScanViews(event *HookEvent, text, cards string) hookScanViews {
 	return views
 }
 
+// cardPatternName is the built-in card rule, whose recorded matches keep their
+// own warning text.
+const cardPatternName = "Credit Card Number"
+
 func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanViews, surface string, dir scanDirection) (decision HookDecision) {
 	numberOnly := false
 	partialEncoded := false
+	var recorded []string
 	defer func() {
+		// A masked result is scanned again, so its warnings may already be here.
+		add := func(text string) {
+			if text = "pipelock: warning: " + text + " (action=warn)"; !slices.Contains(decision.warnings, text) {
+				decision.warnings = append(decision.warnings, text)
+			}
+		}
+		for _, name := range recorded {
+			add(termsafe.Escape(name))
+		}
 		if numberOnly {
-			decision.warnings = append(decision.warnings, "pipelock: warning: informational JSON card run detected (action=warn)")
+			add("informational JSON card run detected")
 		}
 		if partialEncoded {
-			decision.warnings = append(decision.warnings, "pipelock: warning: "+scanner.PartialEncodedContentPattern+" (action=warn)")
+			add(scanner.PartialEncodedContentPattern)
 		}
 	}()
 	text, cards := views.text, views.cards
@@ -505,8 +520,10 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 					if views.requireComplete {
 						refuse("pipelock: incomplete encoded inspection on " + surface)
 					}
-				} else {
+				} else if match.PatternName == cardPatternName {
 					numberOnly = true
+				} else if !slices.Contains(recorded, match.PatternName) {
+					recorded = append(recorded, match.PatternName)
 				}
 			} else {
 				enforceable = append(enforceable, match)
