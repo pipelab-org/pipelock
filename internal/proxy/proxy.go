@@ -236,8 +236,8 @@ type blockedRequestError struct {
 	// auditClass qualifies the audit record only; the layer, the response
 	// and the receipt do not change with it.
 	auditClass string
-	// code identifies a fetch receipt refusal or a reverse request refused
-	// after admission. The reverse path can also supply its receipt ID.
+	// code identifies a fetch or redirect receipt refusal, or a reverse request
+	// refused after admission. The reverse path can also supply its receipt ID.
 	code      blockreason.Reason
 	receiptID string
 }
@@ -1294,6 +1294,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 						return err
 					}
 					blockedErr := newIssuerAllowReceiptBlockedRequest(err)
+					blockedErr.code = blockreason.ResponseReceiptFailed
 					logger.LogBlocked(redirectAuditCtx, blockedErr.layer, blockedErr.detail)
 					return blockedErr
 				}
@@ -1303,6 +1304,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					return err
 				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
+				blockedErr.code = blockreason.ResponseReceiptFailed
 				logger.LogBlocked(redirectAuditCtx, blockedErr.layer, blockedErr.detail)
 				return blockedErr
 			}

@@ -179,6 +179,8 @@ lets a value through because it matches its compiled issuer audience or a value
 the destination issued, that allow is itself an allow-path record. Under
 `require_receipts` its receipt must be durably confirmed before the request is
 forwarded. A confirmation failure blocks with reason `receipt_emission_failed`.
+If it happens while checking a redirect, the reason is `response_receipt_failed`
+because the first service has already received the request.
 The layer is `credential_audience_receipt` for the credential-audience allow and
 `issuer_allow_receipt` for the issuer-cookie and issuer-query allows, so either
 can be told apart from an admission-receipt failure, which uses layer
