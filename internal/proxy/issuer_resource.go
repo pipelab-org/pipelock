@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -302,8 +301,7 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		} else {
 			var links []string
 			links, references, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, issuerCookieMaxSetCookies, origin)
-			location, _ := issuerLocationReference(resp)
-			late = lateSameOriginFiles(body, links, location, issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
+			late = lateSameOriginFiles(body, links, issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
 			proof.lateFiles, proof.lateFilesSelected = late, true
 		}
 		var usable bool
@@ -523,19 +521,18 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 // origin's own files: link evidence, resource evidence, and everything that
 // reads either stays as it was.
 //
-// The page's links already have link evidence, so their paths aren't late files. A
-// Location is recorded before them and can displace some, last link first. Which
-// ones depends on rules the recorder applies later, so with a Location the links
-// fill, in that order, only the room the late files leave.
+// The page's links are the recorder's to keep, so their paths aren't late files and
+// spend neither limit. A Location header can use part of the link budget. The last
+// links it displaces stay under ordinary scoring.
 //
 // It scores at most issuerCookieMaxEntries distinct paths, the most one caller
 // can hold, so a page of cheap references can't buy unbounded scoring.
-func lateSameOriginFiles(body []byte, links []string, location string, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
+func lateSameOriginFiles(body []byte, links []string, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
 	host, port, ok := issuerCookieOrigin(origin)
 	if !ok || limit <= 0 || len(links) < issuerCookieMaxSetCookies || refuses == nil {
 		return nil
 	}
-	var out, displaced []*url.URL
+	var out []*url.URL
 	seen := make(map[string]bool)
 	htmlLinkScanFiltered(body, 0, limit, func(baseHref string, known bool) func(string) bool {
 		base, usable := sameOriginBase(origin, baseHref)
@@ -565,23 +562,18 @@ func lateSameOriginFiles(body []byte, links []string, location string, limit int
 				return false
 			}
 			ref, path, own := resolve(value)
-			if !own || seen[path] || (linked[path] && location == "") {
+			if !own || linked[path] || seen[path] {
 				return false
 			}
 			seen[path] = true
 			if !refuses(ref) {
 				return false
 			}
-			if linked[path] {
-				displaced = append(displaced, ref)
-				return false
-			}
 			out = append(out, ref)
 			return true
 		}
 	})
-	slices.Reverse(displaced)
-	return append(out, displaced[:min(len(displaced), limit-len(out))]...)
+	return out
 }
 
 // htmlResourceTags are the elements whose attributes can declare a resource.

@@ -1199,14 +1199,14 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		{"base on another host keeps absolute references", `<base href="https://other.vendor.example/">`, full, 10, host + "/refused/5.png"},
 	} {
 		var out []string
-		for _, u := range lateSameOriginFiles(page(tc.head), make([]string, tc.links), "", tc.limit, origin, refuses) {
+		for _, u := range lateSameOriginFiles(page(tc.head), make([]string, tc.links), tc.limit, origin, refuses) {
 			out = append(out, u.String())
 		}
 		if got := strings.Join(out, " "); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := lateSameOriginFiles(page(""), make([]string, full), "", 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
+	if got := lateSameOriginFiles(page(""), make([]string, full), 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
 		t.Errorf("plain-HTTP page gave evidence: %v", got)
 	}
 
@@ -1215,9 +1215,24 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		_, _ = fmt.Fprintf(&many, `<img src="/p/%d">`, i)
 	}
 	scored := 0
-	lateSameOriginFiles([]byte(many.String()), make([]string, full), "", 10, origin, func(*url.URL) bool { scored++; return false })
+	lateSameOriginFiles([]byte(many.String()), make([]string, full), 10, origin, func(*url.URL) bool { scored++; return false })
 	if scored != issuerCookieMaxEntries {
 		t.Errorf("scored %d paths, want %d", scored, issuerCookieMaxEntries)
+	}
+	// Links aren't scored and don't use the bound up.
+	linked, first := make([]string, full), ""
+	for i := range linked {
+		linked[i] = fmt.Sprintf("/p/%d", i)
+	}
+	scored = 0
+	lateSameOriginFiles([]byte(many.String()), linked, 10, origin, func(u *url.URL) bool {
+		if scored++; first == "" {
+			first = u.Path
+		}
+		return false
+	})
+	if scored != issuerCookieMaxEntries || first != fmt.Sprintf("/p/%d", full) {
+		t.Errorf("scored %d paths from %s, want %d from the first one past the links", scored, first, issuerCookieMaxEntries)
 	}
 }
 
@@ -1234,19 +1249,17 @@ func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
 		files                int
 		// issued is how many files, from the top, have either evidence.
 		issued, own int
+		// displaced is how many of the last links a Location leaves without any.
+		displaced int
 	}{
-		{"hashed images", "", "", 400, 400, 400 - full},
-		{"budget still bounds late files", "", "", 3 * full, 2 * full, full},
-		{"relative to a base", `<base href="/shop/">`, "", 400, 400, 400 - full},
-		// A Location displaces some links, or none. Whatever it does, every
-		// late file comes first, and the last links fill the room that is left.
-		{"location", "", "/upload", full, full, full},
-		{"location and more files", "", "/upload?part=1", 400, 400, full},
-		{"location with query values", "", "/upload?part=1&part=2&part=3", 400, 400, full},
-		{"location that keeps the page query", "", "#top", 400, 400, full},
-		{"location on another host", "", "https://other.vendor.example/?" + strings.Repeat("part=1&", full), 2 * full, 2 * full, full},
-		{"location with a user name", "", "https://user@shop.vendor.example/upload", 2 * full, 2 * full, full},
-		{"location that does not parse", "", "https://%zz/", 2 * full, 2 * full, full},
+		{"hashed images", "", "", 400, 400, 400 - full, 0},
+		{"budget still bounds late files", "", "", 3 * full, 2 * full, full, 0},
+		{"relative to a base", `<base href="/shop/">`, "", 400, 400, 400 - full, 0},
+		// A Location that uses link budget leaves the last links without
+		// evidence, as it did before late files. It never costs a late file its slot.
+		{"location", "", "/upload?part=1&part=2&part=3", 2 * full, 2 * full, full, 3},
+		{"location on another host", "", "https://other.vendor.example/?" + strings.Repeat("part=1&", full), 2 * full, 2 * full, full, 0},
+		{"location that does not parse", "", "https://%zz/", 2 * full, 2 * full, full, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, ic := newResourceStore(t)
@@ -1280,8 +1293,9 @@ func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
 				}
 				for i := range tc.files {
 					target := mustIssuerQueryURL(t, lateFileOrigin+prefix+path(i))
-					if got := store.pathIssued(session, target) || store.resourcePathIssued(session, target); got != (i < tc.issued) {
-						t.Fatalf("notified=%v: file %d issued=%v, want %v", notified, i, got, i < tc.issued)
+					want := i < tc.issued && (i < full-tc.displaced || i >= full)
+					if got := store.pathIssued(session, target) || store.resourcePathIssued(session, target); got != want {
+						t.Fatalf("notified=%v: file %d issued=%v, want %v", notified, i, got, want)
 					}
 				}
 			}
