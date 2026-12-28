@@ -418,6 +418,8 @@ terminal refusal or a record set aside also produces that message.
 Check `pipelock_conductor_audit_queue_unresolved` before restarting. A value
 of 1 means the worker set aside an unfinished record. Save the observation,
 preserve the original queue and check its storage and key availability.
+The gauge can stay at 1 until the queue reopens, even after a later
+upload succeeds. Check `pipelock_conductor_audit_queue_dead` separately.
 The next start checks any remaining files again. A missing record can
 leave no file for that check.
 
@@ -1133,7 +1135,10 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
 - **Recorder and audit signing keys.** This is the key at
   `flight_recorder.signing_key_path`: it signs both the local receipt chain and
   the follower's Conductor audit batches. A local key transition does not
-  authorize the new signer at the receiver. Conductor refuses a fresh batch
+  authorize the new signer at the receiver. If a reload warns that the
+  receipt signer differs from the recorder's startup key, the recorder
+  and batch uploader still use the startup key. Preserve both public keys
+  and drain the follower before retiring the old one. Conductor refuses a fresh batch
   signed with a retired key with HTTP 401 (batches already older than the
   60-second freshness window fail freshness first with HTTP 422), and the
   follower moves terminally refused batches to `dead/`. Send pending uploads
@@ -1156,7 +1161,11 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
      failures happen after metrics listeners stop and don't appear in
      `pipelock_conductor_audit_queue_errors_total`. An empty queue and a clean
      drain show only that queued files drained; they don't prove every
-     closing checkpoint entered the queue.
+     closing checkpoint entered the queue. For a run with action receipts,
+     [compare the report with the stopped recorder](receipt-verification.md).
+     A fleet report alone cannot reconcile an interval containing only
+     checkpoints or confirm delivery to a standalone sink. Check retained
+     batches at the relevant receiver for those intervals.
   4. With the follower stopped, install the new private key at
      `flight_recorder.signing_key_path` and set the new `audit_signing_key_id`
      in the follower config, then coordinate the key change with each receiver.

@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -701,4 +702,64 @@ func TestServer_Reload_RequireReceiptsDowngradeIsRejected(t *testing.T) {
 	if got := s.proxy.CurrentConfig().FetchProxy.Monitoring.MaxURLLength; got != 4321 {
 		t.Fatalf("positive-control max_url_length reload = %d, want 4321", got)
 	}
+}
+
+func TestServerReloadReceiptSignerDrift(t *testing.T) {
+	s, stderr := newRequireReceiptsReloadServer(t)
+	path := s.proxy.CurrentConfig().FlightRecorder.SigningKeyPath
+	startup, err := signing.LoadPrivateKeyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := s.recorder.SigningKeyHex()
+	if original == "" || s.liveReceiptEmitter().SignerKeyHex() != original {
+		t.Fatal("startup receipt and recorder keys must match")
+	}
+
+	// A heartbeat during staging invalidates the snapshot. The original
+	// emitter must remain usable for the next rotation attempt.
+	e := s.liveReceiptEmitter()
+	snapshot, ok := e.HealthSnapshot()
+	if !ok {
+		t.Fatal("missing receipt snapshot")
+	}
+	if err := e.EmitHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RetireNativeAEL(snapshot); err == nil || !strings.Contains(err.Error(), "chain advanced") {
+		t.Fatalf("retiring stale snapshot: %v", err)
+	}
+	if err := e.EmitHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+
+	reload := func(want string) {
+		t.Helper()
+		stderr.reset()
+		next := s.proxy.CurrentConfig().Clone()
+		next.FetchProxy.TimeoutSeconds++
+		if err := s.Reload(next); err != nil {
+			t.Fatal(err)
+		}
+		if s.liveReceiptEmitter().SignerKeyHex() != want || s.recorder.SigningKeyHex() != original {
+			t.Fatalf("receipt matches requested key: %t, recorder matches startup: %t", s.liveReceiptEmitter().SignerKeyHex() == want, s.recorder.SigningKeyHex() == original)
+		}
+		if stderr.contains("receipt signer differs") != (want != original) {
+			t.Fatal("signer warning does not match effective keys")
+		}
+	}
+	reload(original)
+	pub, replacement, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.SavePrivateKey(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	reload(hex.EncodeToString(pub))
+	reload(hex.EncodeToString(pub))
+	if err := signing.SavePrivateKey(startup, path); err != nil {
+		t.Fatal(err)
+	}
+	reload(original)
 }

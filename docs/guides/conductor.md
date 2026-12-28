@@ -202,8 +202,29 @@ delivery uncertain. The follower retries the original signed batch under
 the existing attempt and freshness limits. Check
 `pipelock_conductor_audit_deliveries_total{outcome="retry",reason="ack_unconfirmed"}`.
 A batch that ends up in the dead-letter directory may already be present
-at the receiver. Compare its scoped batch ID and digest before drawing a
-conclusion about missing evidence.
+at the receiver. For Conductor, use `pipelock conductor audit query`
+with `--org-id`, `--fleet-id`, `--instance-id` and `--batch-id`.
+Compare the returned `envelope_hash` with the expected envelope digest
+if you have it. An ID alone cannot confirm an exact match. The hash of
+an encrypted queue file is not the envelope digest. A missing result
+can also mean the receiver no longer retains that batch.
+
+To check which recorded actions and decisions a signed report covers,
+[compare a stopped recorder copy with the report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report).
+Keep the original queue intact, including any unconfirmed batches.
+
+If the connection fails or the follower receives HTTP 502, 503 or 504,
+the running follower retries once after one second. It spreads the
+remaining attempts across the time left in the default 60-second
+freshness window. The scheduled wait between retries is at most
+7.5 seconds. The limit stays at ten attempts per batch. Slow uploads,
+restarts and clock differences can still leave gaps. If only one
+batch gets these errors, later batches can wait behind it for about
+a minute with fast failures or more than five minutes if each attempt
+times out. Once the worker saves the last failed attempt, it tries the
+next batch immediately. The receiver can still refuse late batches.
+Other retryable responses and unconfirmed acknowledgments keep their
+existing retry timing. The receiver checks freshness on every upload.
 
 If local storage fails after an upload, the running worker retries the
 unfinished file operation. It counts a delivery outcome only after the
@@ -223,8 +244,9 @@ drops the unsaved in-memory retry or drop accounting and returns those
 `inflight/` files to `pending/` for another upload attempt. A read-only
 volume, a non-space queue error, a post-rename or post-install sync error,
 an unfinished acknowledgment, or a full volume whose remaining batches can't
-be confirmed still stops uploads while the unresolved gauge stays at zero.
-Make the volume writable or add space.
+be confirmed still stops uploads. These storage errors alone leave the
+unresolved gauge at zero. It can stay at one if the worker already set
+aside a different record. Make the volume writable or add space.
 
 If the worker gets an I/O error while reading a record, it retries that
 record. Later batches can wait indefinitely if the error persists.
@@ -253,11 +275,13 @@ saved retry counts. A crash before the follower saves the outcome can
 cause another attempt, even if the receiver already accepted the batch.
 
 After a long outage, the follower still submits batches in queue order.
-If the receiver returns HTTP 400 or 422 for a batch older than the
-default 60-second freshness window, the worker preserves it in the
-dead-letter directory and moves on without a retry delay. The status
-alone cannot establish why the receiver refused a batch. Network errors
-and retryable responses still back off.
+If the receiver returns HTTP 400 or 422, the worker preserves the batch
+in the dead-letter directory. Once that write succeeds, the default
+worker moves to the next batch without a retry delay. The receiver
+still checks every batch. The status alone cannot establish why it
+refused one. Keep the clocks synchronized. A large clock difference
+can cause even new batches to fall outside the freshness window.
+Network errors and retryable responses still back off.
 
 ## Trying it locally (`pipelock conductor bootstrap`)
 
