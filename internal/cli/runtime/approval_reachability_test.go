@@ -58,3 +58,25 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 		t.Fatalf("mcp_stdio: got\n%s", mcpOut)
 	}
 }
+
+func TestEmitApprovalReachabilityNotices_InventoryOnlyDefer(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = false
+	cfg.Defer.Enabled = true
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{
+		Action: config.ActionDefer,
+		ResolutionPolicy: &config.DeferResolutionPolicy{
+			AllowOn: config.DeferAllowOn{ToolInventoryBaseline: true},
+		},
+	}}
+
+	var buf bytes.Buffer
+	emitApprovalReachabilityNotices(&buf, "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+		RuntimeSurface: "mcp_stdio",
+	})
+	out := buf.String()
+	if !strings.Contains(out, "mcp_stdio/defer:") || !strings.Contains(out, "tool_inventory_baseline") || strings.Contains(out, config.ApprovalStartupNotice) {
+		t.Fatalf("inventory-only defer: got\n%s", out)
+	}
+}

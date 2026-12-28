@@ -707,16 +707,15 @@ func FormatApprovalReachabilityNotices(assessments []ApprovalSurfaceAssessment) 
 	return lines
 }
 
-// ApprovalStartupNotice stands in for every notice about a default the operator
-// did not choose. Doctor prints each of them in full.
-const ApprovalStartupNotice = "some actions cannot wait for your approval. To see which, run pipelock doctor with the same config."
+// ApprovalStartupNotice points to the config-only assessment for details.
+const ApprovalStartupNotice = "approval is unavailable for some actions. Run pipelock doctor with the same config for a config-based assessment."
 
-// StartupApprovalNotices returns the full notice for each check the operator set
-// to ask, and one short line for all the rest.
+// StartupApprovalNotices keeps details for explicit ask warnings and configured
+// defer rules. It summarizes the remaining unavailable or opaque assessments.
 func StartupApprovalNotices(assessments []ApprovalSurfaceAssessment) []string {
 	var chosen, defaults []ApprovalSurfaceAssessment
 	for _, a := range assessments {
-		if a.ExplicitAskWarn {
+		if a.ExplicitAskWarn || a.Producer == "defer" {
 			chosen = append(chosen, a)
 		} else {
 			defaults = append(defaults, a)
