@@ -160,8 +160,8 @@ func TestEvidenceDoctorUnfinishedStartTimeIncludesOffset(t *testing.T) {
 	}
 }
 
-// A damaged close can name another session and be read before the opening. The
-// opening must still list its run.
+// A damaged copy can name another session and be read before the opening.
+// It counts for the damage audit but must not hide either intact marker.
 func TestEvidenceDoctorListsRunAfterConflictingDamagedClose(t *testing.T) {
 	dir, priv := t.TempDir(), doctorKey(t)
 	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
@@ -196,10 +196,12 @@ func TestEvidenceDoctorListsRunAfterConflictingDamagedClose(t *testing.T) {
 	if run, ok := d.runs["real"]; !ok || run.closed || len(d.runs) != 1 {
 		t.Fatalf("runs = %v, want real listed as unfinished", d.runs)
 	}
-	// A conflicting close, even in an intact entry, must not end the run.
 	d.scanReceiptEntry("evidence-real-2.jsonl", markers[1], true)
-	if d.runs["real"].closed {
-		t.Fatal("a conflicting close ended the run")
+	if !d.runs["real"].closed {
+		t.Fatal("the damaged copy hid the intact close")
+	}
+	if !d.structuralDamage || len(d.findings) != 1 || d.findings[0].Kind != "session_control_invalid" {
+		t.Fatalf("the damage audit lost the session conflict: %v", d.findings)
 	}
 }
 
