@@ -1199,14 +1199,14 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		{"base on another host keeps absolute references", `<base href="https://other.vendor.example/">`, full, 10, host + "/refused/5.png"},
 	} {
 		var out []string
-		for _, u := range lateSameOriginFiles(page(tc.head), make([]string, tc.links), nil, tc.limit, origin, refuses) {
+		for _, u := range lateSameOriginFiles(page(tc.head), make([]string, tc.links), "", tc.limit, origin, refuses) {
 			out = append(out, u.String())
 		}
 		if got := strings.Join(out, " "); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := lateSameOriginFiles(page(""), make([]string, full), nil, 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
+	if got := lateSameOriginFiles(page(""), make([]string, full), "", 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
 		t.Errorf("plain-HTTP page gave evidence: %v", got)
 	}
 
@@ -1215,7 +1215,7 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		_, _ = fmt.Fprintf(&many, `<img src="/p/%d">`, i)
 	}
 	scored := 0
-	lateSameOriginFiles([]byte(many.String()), make([]string, full), nil, 10, origin, func(*url.URL) bool { scored++; return false })
+	lateSameOriginFiles([]byte(many.String()), make([]string, full), "", 10, origin, func(*url.URL) bool { scored++; return false })
 	if scored != issuerCookieMaxEntries {
 		t.Errorf("scored %d paths, want %d", scored, issuerCookieMaxEntries)
 	}
@@ -1238,13 +1238,15 @@ func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
 		{"hashed images", "", "", 400, 400, 400 - full},
 		{"budget still bounds late files", "", "", 3 * full, 2 * full, full},
 		{"relative to a base", `<base href="/shop/">`, "", 400, 400, 400 - full},
-		// A Location takes one path slot, and one link for each query value.
-		// The links it displaces have no evidence, so they stay candidates.
-		{"location takes a link slot", "", "/upload", full, full, 1},
-		{"location and more files", "", "/upload?part=1", 400, 400, 400 - full + 1},
-		{"location with query values", "", "/upload?part=1&part=2&part=3", 400, 400, 400 - full + 3},
-		{"location that keeps the page query", "", "#top", 400, 400, 400 - full + 2},
-		{"location spends every link", "", "/upload?" + strings.Repeat("part=1&", full), 400, full, full},
+		// A Location displaces some links, or none. Whatever it does, every
+		// late file comes first, and the last links fill the room that is left.
+		{"location", "", "/upload", full, full, full},
+		{"location and more files", "", "/upload?part=1", 400, 400, full},
+		{"location with query values", "", "/upload?part=1&part=2&part=3", 400, 400, full},
+		{"location that keeps the page query", "", "#top", 400, 400, full},
+		{"location on another host", "", "https://other.vendor.example/?" + strings.Repeat("part=1&", full), 2 * full, 2 * full, full},
+		{"location with a user name", "", "https://user@shop.vendor.example/upload", 2 * full, 2 * full, full},
+		{"location that does not parse", "", "https://%zz/", 2 * full, 2 * full, full},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, ic := newResourceStore(t)

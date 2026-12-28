@@ -965,7 +965,8 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			// soon as the page arrives.
 			late := proof.lateFiles
 			if !proof.lateFilesSelected {
-				late = lateSameOriginFiles(body, links, recordedLinks(response, links), resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses)
+				location, _ := issuerLocationReference(response)
+				late = lateSameOriginFiles(body, links, location, resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses)
 			}
 			for _, file := range late {
 				store.rememberOwnFile(session, file, time.Now())
