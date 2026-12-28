@@ -342,7 +342,9 @@ What this does not prove:
 
 ### Held calls and restart recovery
 
-For legacy receipts, an MCP proxy with an active `defer` policy locks the journal until it exits. Other proxies check an existing journal under the same lock during startup, even if they can no longer defer calls. If the journal is busy, stop its owner or use separate recorder directories. Before upgrading or rolling back, stop every proxy using that directory, including the version you are replacing. Older versions do not check the journal lock. Never replace or remove a live journal.
+For legacy receipts, an MCP proxy with an active `defer` policy locks the journal until it exits. Other proxies check an existing journal under the same lock during startup, even if they can no longer defer calls. If another proxy is recovering calls, wait for recovery to finish and retry. If a running proxy keeps the journal locked, stop it before starting its replacement or use separate recorder directories for concurrent proxies.
+
+Before upgrading or rolling back, stop every proxy using that directory, including the version you are replacing. Older versions do not check the journal lock. Never replace or remove a live journal.
 
 When a `defer` rule holds an MCP call, Pipelock tracks the hold in `deferred-actions.jsonl` under `flight_recorder.dir` and writes its signed resolution receipt to the chain. It syncs every journal entry to disk before acting on it. Releasing an allowed hold takes three steps in order. First a `deferred_held` row with `release_pending: true`, then the signed allow resolution receipt, then a `resolved_allow` row, and only then does the call go out. A hold whose release reached neither `resolved_allow` nor a closing `resolved_block` row is still pending at the next start, and restart recovery closes it with a block receipt (`resolution_source: restart_recovery`). The journal doesn't store the call's payload, so a recovered hold is never sent. Recovery syncs that receipt before it records the hold as closed. Older Pipelock releases read a `release_pending` row as an ordinary held row, so after a rollback they also close the hold to block.
 

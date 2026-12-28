@@ -498,8 +498,7 @@ type legacyDeferJournal struct {
 	path    string
 	file    *os.File
 	manager *deferred.Manager
-	owner   bool
-	pending bool
+	existed bool
 }
 
 func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*legacyDeferJournal, error) {
@@ -512,13 +511,17 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 	if err != nil {
 		return nil, err
 	}
-	journal := &legacyDeferJournal{path: path, file: file, manager: manager, owner: owner}
-	if owner || file == nil {
+	journal := &legacyDeferJournal{path: path, existed: file != nil}
+	if owner {
+		manager.UseLockedJournal(file)
+		journal.file, journal.manager = file, manager
+		return journal, nil
+	}
+	if file == nil {
 		return journal, nil
 	}
 	// Opening a signed session can outlast the lock wait. A launch that cannot
 	// hold calls must not make its siblings wait, so it locks again to replay.
-	journal.file = nil
 	state, readErr := deferred.InspectJournalCutover(file)
 	closeErr := file.Close()
 	if readErr != nil {
@@ -527,8 +530,7 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 	if state.Torn {
 		return nil, fmt.Errorf("deferred action journal %q ends with an incomplete entry", path)
 	}
-	journal.pending = state.Pending != 0
-	if journal.pending && readOnly {
+	if state.Pending != 0 && readOnly {
 		return nil, readOnlyDeferJournalError(path)
 	}
 	return journal, closeErr
@@ -540,21 +542,26 @@ func readOnlyDeferJournalError(path string) error {
 }
 
 func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) error {
-	if !j.owner {
-		if !j.pending {
-			return nil
-		}
-		// Replay reads the journal again, so a sibling's recovery is not repeated.
-		file, readOnly, err := recorder.LockDeferredJournal(j.path, false)
-		if err != nil || file == nil {
-			return err
-		}
-		defer func() { _ = file.Close() }()
-		if readOnly {
-			return readOnlyDeferJournalError(j.path)
-		}
+	if j.path == "" {
+		return nil
 	}
-	return recoverDeferredActions(j.manager, j.path, opts, logW)
+	if j.file != nil {
+		return recoverDeferredActions(j.file, false, opts, logW)
+	}
+	// A sibling may have left a new hold or finished recovery during setup.
+	// Read the current state under the lock, even if there was no journal.
+	file, readOnly, err := recorder.LockDeferredJournal(j.path, false)
+	if err != nil {
+		return err
+	}
+	if file == nil {
+		if j.existed {
+			return fmt.Errorf("deferred action journal %q disappeared during startup", j.path)
+		}
+		return nil
+	}
+	defer func() { _ = file.Close() }()
+	return recoverDeferredActions(file, readOnly, opts, logW)
 }
 
 func (j *legacyDeferJournal) close() error {
@@ -567,21 +574,14 @@ func (j *legacyDeferJournal) close() error {
 	return file.Close()
 }
 
-func recoverDeferredActions(
-	manager *deferred.Manager,
-	journalPath string,
-	opts mcp.MCPProxyOpts,
-	logW io.Writer,
-) error {
-	if journalPath == "" && manager != nil {
-		journalPath = manager.JournalPath()
-	}
-	if journalPath == "" {
-		return nil
-	}
-	pending, err := deferred.PendingJournal(journalPath)
+func recoverDeferredActions(file *os.File, readOnly bool, opts mcp.MCPProxyOpts, logW io.Writer) error {
+	journalPath := file.Name()
+	pending, err := deferred.ReadPendingJournal(file)
 	if err != nil {
 		return fmt.Errorf("reading deferred action journal: %w", err)
+	}
+	if readOnly && len(pending) > 0 {
+		return readOnlyDeferJournalError(journalPath)
 	}
 	// Validate every saved selection before closing any hold. A restart must
 	// not assign an unresolved action to a different receipt shard.
@@ -625,13 +625,9 @@ func recoverDeferredActions(
 		}); err != nil {
 			return fmt.Errorf("emitting deferred restart recovery receipt %q: %w", held.DeferID, err)
 		}
-		if manager != nil {
-			err = manager.RecordRestartRecovery(held)
-		} else {
-			err = recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
-				return deferred.RecordRestartRecoveryJournal(journalPath, held)
-			})
-		}
+		err = recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
+			return deferred.RecordRestartRecoveryJournal(file, held)
+		})
 		if err != nil {
 			return fmt.Errorf("recording deferred restart recovery %q: %w", held.DeferID, err)
 		}

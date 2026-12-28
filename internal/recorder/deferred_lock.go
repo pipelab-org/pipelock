@@ -23,3 +23,5 @@ func lockDeferredFile(f *os.File, readOnly bool) error {
 	}
 	return err
 }
+
+func isWriteProtected(err error) bool { return errors.Is(err, syscall.EROFS) }

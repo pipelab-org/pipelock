@@ -1770,3 +1770,30 @@ func TestResolveApprovalResultReportsAppliedDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerUsesLockedJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	m := NewManager(Config{JournalPath: path})
+	m.UseLockedJournal(file)
+	m.fileSync = func(got *os.File) error {
+		if got != file {
+			t.Fatal("reopened the journal instead of using its locked handle")
+		}
+		return got.Sync()
+	}
+	if err := m.RecordRestartRecovery(HeldAction{DeferID: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	// A failed handle must never cause a second open by pathname.
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordRestartRecoveryJournal(file, HeldAction{DeferID: "two"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed handle: %v", err)
+	}
+}

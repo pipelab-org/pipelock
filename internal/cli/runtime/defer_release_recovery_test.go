@@ -160,7 +160,7 @@ func TestRecoverDeferredActionsPreservesShardAcrossRestart(t *testing.T) {
 			}
 			var log bytes.Buffer
 			// A fresh process has no live holds. Recovery must read the journal.
-			err = recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log)
+			err = (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log)
 			pending, journalErr := deferred.PendingJournal(manager.JournalPath())
 			if journalErr != nil {
 				t.Fatal(journalErr)
@@ -186,7 +186,7 @@ func TestRecoverDeferredActionsPreservesShardAcrossRestart(t *testing.T) {
 				}
 				restarted, successor = openGroup(tc.restore)
 				opening, _ = successor.Shards.Opening()
-				err = recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log)
+				err = (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log)
 				if pending, journalErr = deferred.PendingJournal(manager.JournalPath()); journalErr != nil {
 					t.Fatal(journalErr)
 				}
@@ -194,7 +194,7 @@ func TestRecoverDeferredActionsPreservesShardAcrossRestart(t *testing.T) {
 			if err != nil || len(pending) != 0 {
 				t.Fatalf("recovery err=%v pending=%d log=%s", err, len(pending), log.String())
 			}
-			if err := recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+			if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 				t.Fatalf("repeated recovery: %v", err)
 			}
 			closeGroup(restarted, successor)
@@ -314,7 +314,7 @@ func TestRecoverDeferredActionsLegacyEntryRecoversSingleChainThenGroup(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &bytes.Buffer{})
+	err = (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptGroup: successor, PolicyHash: runtimeTestPolicyHash}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "flight_recorder.receipt_chains") {
 		t.Fatalf("grouped recovery error = %v, want it to name flight_recorder.receipt_chains", err)
 	}
@@ -327,7 +327,7 @@ func TestRecoverDeferredActionsLegacyEntryRecoversSingleChainThenGroup(t *testin
 	if err := emitStartupSessionOpen(single); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: single, PolicyHash: runtimeTestPolicyHash}, &bytes.Buffer{}); err != nil {
+	if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: single, PolicyHash: runtimeTestPolicyHash}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("single-chain recovery: %v", err)
 	}
 	if pending, err := deferred.PendingJournal(manager.JournalPath()); err != nil || len(pending) != 0 {
@@ -420,7 +420,7 @@ func TestRecoverDeferredActionsClosesInterruptedRelease(t *testing.T) {
 
 			receiptsDir := filepath.Join(dir, "receipts")
 			var log bytes.Buffer
-			if err := recoverDeferredActions(manager, manager.JournalPath(), mcp.MCPProxyOpts{Scanner: sc, ReceiptEmitter: recoveryEmitter(t, receiptsDir, nil), PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+			if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{Scanner: sc, ReceiptEmitter: recoveryEmitter(t, receiptsDir, nil), PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 				t.Fatalf("recoverDeferredActions: %v", err)
 			}
 			if log.Len() != 0 {
@@ -457,7 +457,7 @@ func TestRecoverDeferredActionsKeepsHoldWhenReceiptNotDurable(t *testing.T) {
 		return errors.New("injected sync failure")
 	})
 	var log bytes.Buffer
-	err := recoverDeferredActions(manager, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log)
+	err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log)
 	if err == nil {
 		t.Fatal("recoverDeferredActions succeeded with an unsynced recovery receipt")
 	}

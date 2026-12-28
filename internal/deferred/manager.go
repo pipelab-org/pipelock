@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -222,6 +223,7 @@ type Resolution struct {
 type Manager struct {
 	mu                  sync.Mutex
 	journalMu           sync.Mutex
+	journalFile         *os.File
 	journalClosed       bool
 	cfg                 Config
 	warningf            func(format string, args ...any)
@@ -697,12 +699,10 @@ func (m *Manager) RecordRestartRecovery(held HeldAction) error {
 	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
 }
 
-func RecordRestartRecoveryJournal(path string, held HeldAction) error {
-	if path == "" {
-		return nil
-	}
-	m := &Manager{cfg: Config{JournalPath: path}}
-	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
+// RecordRestartRecoveryJournal closes a call through the locked append handle.
+func RecordRestartRecoveryJournal(file *os.File, held HeldAction) error {
+	m := &Manager{cfg: Config{JournalPath: file.Name()}, journalFile: file}
+	return m.RecordRestartRecovery(held)
 }
 
 func (m *Manager) Snapshot() []HeldAction {
@@ -1029,6 +1029,15 @@ func releasePendingEntry(held HeldAction, source string) journalEntry {
 	return entry
 }
 
+// UseLockedJournal binds the manager to the caller's locked append handle
+// before it starts accepting holds. A second open can conflict with the
+// owner's own lock on filesystems with mandatory locking.
+func (m *Manager) UseLockedJournal(file *os.File) {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalFile = file
+}
+
 // CloseJournal waits for any in-flight append and prevents late callbacks
 // from modifying the journal after the proxy gives up its directory lock.
 func (m *Manager) CloseJournal() {
@@ -1054,14 +1063,18 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 	write := func() error {
 		path := filepath.Clean(m.cfg.JournalPath)
 		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return err
+		f := m.journalFile
+		if f == nil {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return err
+			}
+			var err error
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return err
@@ -1116,6 +1129,11 @@ func PendingJournal(path string) ([]HeldAction, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	return ReadPendingJournal(f)
+}
+
+// ReadPendingJournal reads the provided journal without reopening its path.
+func ReadPendingJournal(f io.Reader) ([]HeldAction, error) {
 	replay := newJournalReplay()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)

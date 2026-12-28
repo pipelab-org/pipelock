@@ -82,3 +82,5 @@ func unlockEvidenceFile(_ *os.File) error {
 func tryLockEvidenceFileForExpiry(_ *os.File) (bool, error) {
 	return false, nil
 }
+
+func isWriteProtected(err error) bool { return errors.Is(err, windows.ERROR_WRITE_PROTECT) }

@@ -630,7 +630,7 @@ func TestRecoverDeferredActionsBlocksPendingJournal(t *testing.T) {
 	}
 
 	var log bytes.Buffer
-	if err := recoverDeferredActions(manager, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+	if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 		t.Fatalf("recoverDeferredActions: %v", err)
 	}
 	pending, err = deferred.PendingJournal(manager.JournalPath())
@@ -703,7 +703,7 @@ func TestRecoverDeferredActionsRunsWithoutLiveManager(t *testing.T) {
 	}
 
 	var log bytes.Buffer
-	if err := recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+	if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 		t.Fatalf("recoverDeferredActions without manager: %v", err)
 	}
 	if err := rec.Close(); err != nil {
@@ -2490,6 +2490,64 @@ func TestMCPDeferredJournalOwnershipParallelStarts(t *testing.T) {
 	}
 }
 
+func TestMCPDeferredJournalOwnershipRecheck(t *testing.T) {
+	for _, initial := range []string{"absent", "settled"} {
+		t.Run(initial, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if initial == "settled" {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			journal, err := lockLegacyDeferJournal(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = journal.close() }()
+			// A sibling starts and leaves a hold while this launch opens its session.
+			owner, _, err := recorder.LockDeferredJournal(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = owner.WriteString(`{"defer_id":"late","action_id":"call","state":"deferred_held"}` + "\n")
+			if closeErr := owner.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := journal.recover(mcp.MCPProxyOpts{}, io.Discard); !errors.Is(err, mcp.ErrReceiptRequired) {
+				t.Fatalf("missed new hold without signer: %v", err)
+			}
+			if pending, err := deferred.PendingJournal(path); err != nil || len(pending) != 1 {
+				t.Fatalf("pending=%d, err=%v", len(pending), err)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipDisappeared(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Dir = t.TempDir()
+	path := deferJournalPath(cfg)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := lockLegacyDeferJournal(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = journal.close() }()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.recover(mcp.MCPProxyOpts{}, io.Discard); err == nil || !strings.Contains(err.Error(), "disappeared") {
+		t.Fatalf("missing journal: %v", err)
+	}
+}
+
 func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
 	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
@@ -2533,7 +2591,7 @@ func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 			}
 			if tc.name == "pending" {
 				// Write access can also disappear between the check and replay.
-				late := &legacyDeferJournal{path: path, pending: true}
+				late := &legacyDeferJournal{path: path, existed: true}
 				if err := late.recover(mcp.MCPProxyOpts{}, io.Discard); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("replay without write access: %v", err)
 				}

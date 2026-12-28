@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -36,7 +37,7 @@ func TestLockDeferredJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
-	if competing, _, err := LockDeferredJournal(path, false); err == nil || !strings.Contains(err.Error(), "another proxy") {
+	if competing, _, err := LockDeferredJournal(path, false); err == nil || !strings.Contains(err.Error(), "retry after recovery") || !strings.Contains(err.Error(), "flight_recorder.dir") {
 		if competing != nil {
 			_ = competing.Close()
 		}
@@ -103,46 +104,46 @@ func TestLockDeferredJournalReadOnlyInspection(t *testing.T) {
 	}
 }
 
-// A sibling replaying many calls holds the lock past one wait. Its new rows
-// tell it apart from an owner that is only holding calls.
+// Test the entire wait budget without relying on wall-clock scheduling.
 func TestWaitForDeferredJournal(t *testing.T) {
+	const wait = defaultAppendLockWait
 	for _, tc := range []struct {
-		name      string
-		grow      bool
-		freeAfter int
-		wantWaits int
-		wantErr   error
+		name    string
+		grow    bool
+		release time.Duration
+		want    time.Duration
+		wantErr error
 	}{
-		{"idle owner", false, 8, 1, ErrAppendLockTimeout}, // must give up before 8 waits
-		{"replay finishes", true, 3, 3, nil},
-		{"busy owner", true, 0, maxDeferredJournalWaits, ErrAppendLockTimeout},
+		{"idle owner", false, 0, wait, ErrAppendLockTimeout},
+		{"replay finishes", true, 5 * wait / 2, 5 * wait / 2, nil},
+		{"busy owner", true, 0, maxDeferredJournalWaits * wait, ErrAppendLockTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, err := os.OpenFile(filepath.Join(t.TempDir(), "journal"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+			f, err := os.CreateTemp(t.TempDir(), "journal")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = f.Close() }()
-			const wait = 50 * time.Millisecond
-			started := time.Now()
-			// Every wait calls lock first, so a growing journal always adds a row.
-			err = waitForDeferredJournal(f, 0, wait, func(f *os.File) error {
-				if tc.freeAfter > 0 && time.Since(started) >= time.Duration(tc.freeAfter)*wait {
-					return nil
-				}
-				if tc.grow {
-					if _, err := f.WriteString("row\n"); err != nil {
-						return err
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				err := waitForDeferredJournal(f, 0, func(f *os.File) error {
+					if tc.release > 0 && time.Since(started) >= tc.release {
+						return nil
 					}
+					if tc.grow {
+						if _, err := f.WriteString("row\n"); err != nil {
+							return err
+						}
+					}
+					return errAppendLockBusy
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("got %v, want %v", err, tc.wantErr)
 				}
-				return errAppendLockBusy
+				if got := time.Since(started); got != tc.want {
+					t.Fatalf("waited %v, want %v", got, tc.want)
+				}
 			})
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("got %v, want %v", err, tc.wantErr)
-			}
-			if got := time.Since(started); got < time.Duration(tc.wantWaits)*wait {
-				t.Fatalf("returned after %v, want at least %d waits", got, tc.wantWaits)
-			}
 		})
 	}
 }

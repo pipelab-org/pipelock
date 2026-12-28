@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -107,9 +106,9 @@ func (r *Recorder) InspectSession(_ string, inspect func() error) error {
 // waitForDeferredJournal waits again while the journal grows. A sibling's replay
 // syncs a row per call and can outlast one wait, while an idle owner writes
 // nothing. The cap still refuses a start if a live owner keeps adding calls.
-func waitForDeferredJournal(f *os.File, size int64, wait time.Duration, lock func(*os.File) error) error {
+func waitForDeferredJournal(f *os.File, size int64, lock func(*os.File) error) error {
 	for range maxDeferredJournalWaits {
-		err := waitForFileLock(f, wait, lock)
+		err := waitForFileLock(f, defaultAppendLockWait, lock)
 		if !errors.Is(err, ErrAppendLockTimeout) {
 			return err
 		}
@@ -117,7 +116,7 @@ func waitForDeferredJournal(f *os.File, size int64, wait time.Duration, lock fun
 		if statErr != nil {
 			return statErr
 		}
-		if info.Size() == size {
+		if info.Size() <= size {
 			return err
 		}
 		size = info.Size()
@@ -132,12 +131,12 @@ func waitForDeferredJournal(f *os.File, size int64, wait time.Duration, lock fun
 // A read-only lock permits inspection only. The caller must refuse pending
 // work before it emits a resolution receipt that it cannot journal.
 func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool, err error) {
-	flag := os.O_RDWR | evidenceReadNoFollowFlag | evidenceReadNonblockFlag
+	flag := os.O_RDWR | os.O_APPEND | evidenceReadNoFollowFlag | evidenceReadNonblockFlag
 	if create {
 		flag |= os.O_CREATE
 	}
 	file, err = os.OpenFile(filepath.Clean(path), flag, filePermissions)
-	if !create && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+	if !create && (errors.Is(err, os.ErrPermission) || isWriteProtected(err)) {
 		readOnly = true
 		file, err = os.OpenFile(filepath.Clean(path), os.O_RDONLY|evidenceReadNoFollowFlag|evidenceReadNonblockFlag, 0)
 	}
@@ -153,7 +152,7 @@ func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool
 	}
 	if err == nil {
 		// Concurrent starts may briefly inspect the same settled journal.
-		err = waitForDeferredJournal(file, info.Size(), defaultAppendLockWait, func(f *os.File) error {
+		err = waitForDeferredJournal(file, info.Size(), func(f *os.File) error {
 			return lockDeferredFile(f, readOnly)
 		})
 	}
@@ -167,7 +166,7 @@ func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool
 	if err != nil {
 		_ = file.Close()
 		if errors.Is(err, ErrAppendLockTimeout) {
-			return nil, false, errors.New("another proxy owns the deferred call journal. Stop it first or use a separate flight_recorder.dir for each proxy")
+			return nil, false, errors.New("another proxy is using the deferred call journal. If it is starting up, retry after recovery finishes. If both proxies need to run, use a separate flight_recorder.dir for each")
 		}
 		return nil, false, fmt.Errorf("lock deferred journal: %w", err)
 	}
