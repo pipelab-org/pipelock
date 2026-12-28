@@ -33,7 +33,8 @@ const (
 // field boundaries and parsed attachments remain available.
 func bodyMatchViews(ctx context.Context, req BodyScanRequest, input bodyMatchViewInput, matches []scanner.TextDLPMatch) map[string][]string {
 	if len(matches) == 0 || ctx.Err() != nil || scanner.HasInspectionLimit(matches) ||
-		!containsCoreFloorMatch(matches) && (req.AuditMode || requestBodyDLPAction(matches, req.Action, req.PatternActions) != config.ActionBlock) {
+		!containsCoreFloorMatch(matches) && (req.AuditMode || !shouldHardBlockCriticalDLP(matches, true) &&
+			requestBodyDLPAction(matches, req.Action, req.PatternActions) != config.ActionBlock) {
 		return nil
 	}
 	changed := false

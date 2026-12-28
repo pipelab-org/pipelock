@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"mime/multipart"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -81,6 +82,64 @@ func TestBodyRefusalConfiguredBlockHasMatchView(t *testing.T) {
 				t.Fatal("want one configured DLP refusal with an ordinary-text match view")
 			}
 		})
+	}
+}
+
+// A critical pattern outside the core set refuses under the default warn action.
+func TestBodyRefusalCriticalPatternHasMatchView(t *testing.T) {
+	const marker = "reviewdiagnostic12345"
+	tune := func(cfg *config.Config) {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name: "Synthetic critical match", Regex: "reviewdiagnostic[0-9]{5}", Severity: config.SeverityCritical,
+		})
+	}
+	for body, want := range map[string]string{
+		`{"note":"see ` + marker + `"}`:             "text",
+		`{"signature":"` + randomRun(marker) + `"}`: "opaque_run",
+	} {
+		for _, surface := range []string{"forward", "intercept", "websocket"} {
+			t.Run(want+"/"+surface, func(t *testing.T) {
+				events := blockedBodyEvents(t, surface, body, blockedBodyTestOptions{marker: marker, tune: tune})
+				if len(events) != 1 || events[0]["match_view"] != want {
+					t.Fatalf("want one refusal labeled %s, got %d", want, len(events))
+				}
+			})
+		}
+	}
+}
+
+// matchViewCancelContext is canceled the first time the match-view diagnostic
+// looks at it, which is after the scan has decided the verdict.
+type matchViewCancelContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c matchViewCancelContext) Err() error {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, ".bodyMatchViews") {
+			c.cancel()
+		}
+		if !more {
+			return c.Context.Err()
+		}
+	}
+}
+
+// A connection that closes while the diagnostic runs must not lose the refusal.
+func TestWebSocketRefusalSurvivesCancelDuringMatchView(t *testing.T) {
+	body := `{"note":"` + "AKIA" + "Q9W8E7R6T5Y4U3I2" + `"}`
+	events := blockedBodyEvents(t, "websocket", body, blockedBodyTestOptions{relayContext: func(ctx context.Context, cancel context.CancelFunc) context.Context {
+		return matchViewCancelContext{ctx, cancel}
+	}})
+	if len(events) != 1 {
+		t.Fatalf("got %d refusal records, want 1", len(events))
+	}
+	if view, present := events[0]["match_view"]; present {
+		t.Errorf("canceled diagnostic still labeled the refusal %v", view)
 	}
 }
 

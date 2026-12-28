@@ -35,6 +35,8 @@ type blockedBodyTestOptions struct {
 	header    http.Header
 	prepare   func(*http.Request)
 	marker    string
+	// relayContext wraps the WebSocket relay's context.
+	relayContext func(context.Context, context.CancelFunc) context.Context
 }
 
 // blockedBodyEvents sends one body through a transport that must refuse it and
@@ -107,6 +109,9 @@ func blockedBodyEvents(t *testing.T, surface, body string, opts blockedBodyTestO
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		if opts.relayContext != nil {
+			ctx = opts.relayContext(ctx, cancel)
+		}
 		if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
 			t.Fatal("websocket delivered the body")
 		}

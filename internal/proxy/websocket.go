@@ -3870,7 +3870,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				surface = "websocket_frame"
 			}
 			buf, bodyResult := r.scanClientMessageBodyWithSurface(ctx, msg, surface)
-			if ctx.Err() != nil {
+			if ctx.Err() != nil && !bodyResult.canceledInMatchView {
 				r.egress.recordIncompleteInspection()
 				return
 			}

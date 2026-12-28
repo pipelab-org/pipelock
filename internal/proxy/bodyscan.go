@@ -885,6 +885,10 @@ type BodyScanResult struct {
 	// matchViews is audit-only: where each refusable pattern matched, by
 	// pattern name. It never holds matched bytes.
 	matchViews map[string][]string
+	// canceledInMatchView marks a cancellation that arrived after the verdict,
+	// while only the match-view diagnostic was running. The verdict stands and
+	// a refusal must still be recorded.
+	canceledInMatchView bool
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -1123,7 +1127,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			final.CredentialAudienceReceiptErr = req.OnCredentialAudienceAllows(uniqueCredentialAudienceAllows(audienceAllows))
 		}
 		if collectMatchViews != nil && final.ScanError == "" && final.RedactionBlockReason == "" && final.FileInspectionIncomplete == "" && !final.isRequestMemoryStop() {
+			live := ctx.Err() == nil
 			final.matchViews = collectMatchViews()
+			final.canceledInMatchView = live && ctx.Err() != nil
 		}
 	}()
 	audienceSurface := req.AudienceSurface
