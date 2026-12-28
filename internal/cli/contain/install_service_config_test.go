@@ -345,6 +345,87 @@ func TestInstallDryRunRejectsLinkedConfigDirBeforeDeferral(t *testing.T) {
 	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 }
 
+func TestInstallDryRunChecksDataDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr string
+	}{
+		{"linked", "symlink"},
+		{"dangling", "symlink"},
+		{"file", "not a directory"},
+		{"existing", ""},
+		{"missing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			writePreflightToolsList(t, env)
+			src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+			env.dataDir = filepath.Join(t.TempDir(), "data")
+			var err error
+			switch tc.name {
+			case "linked":
+				err = os.Symlink(t.TempDir(), env.dataDir)
+			case "dangling":
+				err = os.Symlink(filepath.Join(t.TempDir(), "absent"), env.dataDir)
+			case "file":
+				err = os.WriteFile(env.dataDir, nil, 0o600)
+			case "existing":
+				err = os.Mkdir(env.dataDir, 0o750)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrUnavailable }
+			before, _ := os.Lstat(env.dataDir)
+			err = runInstall(t.Context(), env, installOpts{dryRun: true, configSource: src})
+			planned := strings.Contains(out.String(), "planned steps:")
+			if tc.wantErr == "" {
+				if err != nil || !planned {
+					t.Fatalf("expected a plan, got %v: %s", err, out)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), env.dataDir) || !strings.Contains(err.Error(), tc.wantErr) || planned {
+				t.Fatalf("expected a directory refusal, got %v: %s", err, out)
+			}
+			after, statErr := os.Lstat(env.dataDir)
+			if before == nil {
+				if !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("preview created the data directory: %v", statErr)
+				}
+			} else if statErr != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
+				t.Fatalf("preview changed the data path: %v", statErr)
+			}
+			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+		})
+	}
+}
+
+func TestInstallDryRunDefersUnreadableDataDirectoryOnlyWithoutRoot(t *testing.T) {
+	for _, uid := range []int{0, 1000} {
+		env, runner, out := newPreflightInstallEnv(t)
+		writePreflightToolsList(t, env)
+		src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+		env.euid = func() int { return uid }
+		lstat := env.lstat
+		env.lstat = func(path string) (os.FileInfo, error) {
+			if path == env.dataDir {
+				return nil, os.ErrPermission
+			}
+			return lstat(path)
+		}
+		env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrUnavailable }
+		err := runInstall(t.Context(), env, installOpts{dryRun: true, configSource: src})
+		planned := strings.Contains(out.String(), "planned steps:")
+		if uid == 0 {
+			if !errors.Is(err, os.ErrPermission) || planned {
+				t.Fatalf("root should refuse, got %v: %s", err, out)
+			}
+		} else if err != nil || !planned || !strings.Contains(out.String(), "[DEFERRED] cannot resolve managed data directory") {
+			t.Fatalf("expected explicit deferral, got %v: %s", err, out)
+		}
+		assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+	}
+}
+
 func TestInstallDryRunDefersUnavailableServiceEnvironment(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	writePreflightToolsList(t, env)

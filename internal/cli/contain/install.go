@@ -205,10 +205,14 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 
 	steps := installSteps(opts)
 	// A fresh host may defer service validation before the validator runs.
-	// Still reject a config directory that install would refuse to create.
+	// Still reject directories the install cannot use. For an unprivileged
+	// preview, the write-path check below reports unreadable data as deferred.
 	if opts.dryRun {
 		if err := ensureSafeDirectory(env, env.configDir); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed config directory: %w", err))
+		}
+		if _, err := inspectInstallDir(env, env.dataDir); err != nil && (installEnvIsRoot(env) || !errors.Is(err, fs.ErrPermission)) {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed data directory: %w", err))
 		}
 	}
 	// Check the source before users, directories, or migration artifacts can
@@ -1570,8 +1574,27 @@ func stepCreateUser(proxyUser bool) step {
 }
 
 // ---------------------------------------------------------------------------
-// Step 4/5: create system dirs
+// Create system directories
 // ---------------------------------------------------------------------------
+
+// inspectInstallDir reports whether the directory already exists. Only a
+// missing directory needs the parent checks for creation.
+func inspectInstallDir(env *installEnv, path string) (bool, error) {
+	info, err := env.lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, rejectSymlinkParents(env, path)
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s exists and is not a directory", path)
+	}
+	return true, nil
+}
 
 func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMode) step {
 	return step{
@@ -1579,25 +1602,16 @@ func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMo
 		desc: "create " + label + " directory",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
 			path := pathFn(env)
-			info, err := env.lstat(path)
-			if err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					return false, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
-				}
-				if !info.IsDir() {
-					return false, fmt.Errorf("%s exists and is not a directory", path)
-				}
+			exists, err := inspectInstallDir(env, path)
+			if err != nil {
+				return false, err
+			}
+			if exists {
 				// Even if dir exists, ensure mode matches.
 				if err := env.chmod(path, mode); err != nil {
 					return false, fmt.Errorf("chmod %s: %w", path, err)
 				}
 				return false, nil
-			}
-			if !errors.Is(err, os.ErrNotExist) {
-				return false, fmt.Errorf("stat %s: %w", path, err)
-			}
-			if err := rejectSymlinkParents(env, path); err != nil {
-				return false, err
 			}
 			if err := env.mkdirAll(path, mode); err != nil {
 				return false, fmt.Errorf("mkdir %s: %w", path, err)
