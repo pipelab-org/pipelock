@@ -1001,10 +1001,11 @@ func RunHTTPListenerProxy(
 			} else if gate.Verdict == config.ActionBlock {
 				denialAudit = mcpUpstreamGateDenialAudit(gate)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream denied: %s\n", gate.Reason)
+				reason := mcpContractBlockReason(gate)
 				emitListenerBlockDecision(mcpListenerBlockDecision{
-					reason:          mcpContractBlockReason(gate),
+					reason:          reason,
 					headerSeverity:  blockreason.SeverityCritical,
-					retry:           blockreason.RetryNone,
+					retry:           blockreason.RetryFor(reason),
 					layer:           mcpContractReceiptLayer,
 					pattern:         firstNonEmpty(gate.Reason, mcpContractDeniedReason),
 					target:          "mcp:contract:upstream",
@@ -1259,10 +1260,11 @@ func RunHTTPListenerProxy(
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: a2a header blocked: %s\n", headerResult.Reason)
 			}
 			denialAudit = mcpA2AHeaderDenialAudit(headerResult)
+			reason := a2aHeaderBlockReason(headerResult)
 			emitListenerBlockDecision(mcpListenerBlockDecision{
-				reason:          a2aHeaderBlockReason(headerResult),
+				reason:          reason,
 				headerSeverity:  blockreason.SeverityCritical,
-				retry:           blockreason.RetryNone,
+				retry:           blockreason.RetryFor(reason),
 				layer:           mcpReceiptLayerA2A,
 				pattern:         firstNonEmpty(headerResult.Reason, mcpReceiptA2AHeaderPattern),
 				target:          mcpReceiptA2AHeaderTarget,

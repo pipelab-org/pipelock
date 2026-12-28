@@ -369,6 +369,14 @@ func TestWriteGateBlockedError_RoutesByGateShape(t *testing.T) {
 			want: blockreason.Reason("contract_default_deny"),
 		},
 		{
+			name: "contract invalid path",
+			gate: ContractGateOutput{
+				WinningSource: contractruntime.WinningSourceContract,
+				Reason:        contractInvalidPathReason,
+			},
+			want: blockreason.ContractInvalidPath,
+		},
+		{
 			name: "fallback for unknown reason",
 			gate: ContractGateOutput{
 				WinningSource: contractruntime.WinningSourceContract,
@@ -384,6 +392,9 @@ func TestWriteGateBlockedError_RoutesByGateShape(t *testing.T) {
 			writeGateBlockedError(rec, tc.gate, "blocked", "")
 			if got := rec.Header().Get(blockreason.HeaderReason); got != string(tc.want) {
 				t.Fatalf("header reason = %q, want %q", got, string(tc.want))
+			}
+			if got, want := rec.Header().Get(blockreason.HeaderRetry), string(blockreason.RetryFor(tc.want)); got != want {
+				t.Fatalf("header retry = %q, want %q", got, want)
 			}
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("status = %d, want 403", rec.Code)

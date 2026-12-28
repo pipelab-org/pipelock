@@ -1416,6 +1416,74 @@ func TestHTTPListener_GETAndDELETEV2OnlyRequiredReceiptSetsBlockHeader(t *testin
 	}
 }
 
+func TestHTTPListener_DomainRefusalRetry(t *testing.T) {
+	var arrivals atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	rule := contractruntimetest.HTTPEnforceRule("r-catalogue", "catalogue.vendor.example", "/", http.MethodPost)
+	loader := mcpLiveLockLoader(t, contractruntime.ModeLive, rule)
+	for _, tc := range []struct {
+		name        string
+		a2a, listed bool
+		status      int
+		reason      blockreason.Reason
+		retry       blockreason.Retry
+	}{
+		{"upstream", false, false, http.StatusForbidden, blockreason.DomainNotAllowed, blockreason.RetryPolicy},
+		{"listed private upstream", false, true, http.StatusForbidden, blockreason.ParseError, blockreason.RetryNone},
+		{"extension", true, false, http.StatusOK, blockreason.DomainNotAllowed, blockreason.RetryPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Mode = config.ModeStrict
+			cfg.APIAllowlist = []string{"listed.vendor.example"}
+			if tc.listed {
+				cfg.APIAllowlist = append(cfg.APIAllowlist, "127.0.0.1")
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			var active atomic.Pointer[contractruntime.Loader]
+			opts := MCPProxyOpts{Scanner: sc, ContractAgent: mcpLiveLockAgent, ContractLoaderFn: active.Load}
+			methods := []string{http.MethodGet, http.MethodDelete}
+			if tc.a2a {
+				opts.A2ACfg = enabledA2ACfg()
+			} else {
+				methods = append(methods, http.MethodPost)
+			}
+			baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+			if !tc.a2a {
+				// An already active contract would refuse this upstream at startup.
+				active.Store(loader)
+			}
+			for _, method := range methods {
+				headers := make(http.Header)
+				var body string
+				switch method {
+				case http.MethodPost:
+					body = upstreamStatusInitialize
+				case http.MethodGet:
+					headers.Set("Accept", "text/event-stream")
+				}
+				if tc.a2a {
+					headers.Set("A2A-Extensions", "https://catalogue.vendor.example/ext")
+				}
+				resp, _ := doListenerRequest(t, method, baseURL+"/", body, headers)
+				info, ok := blockreason.FromHeader(resp.Header)
+				if resp.StatusCode != tc.status || !ok || info.Reason != tc.reason ||
+					info.Retry != tc.retry || info.Severity != blockreason.SeverityCritical {
+					t.Errorf("%s: status %d, info %+v, want %d %s/%s", method, resp.StatusCode, info, tc.status, tc.reason, tc.retry)
+				}
+			}
+		})
+	}
+	if n := arrivals.Load(); n != 0 {
+		t.Fatalf("refused requests reached upstream %d times", n)
+	}
+}
+
 func TestHTTPListener_StreamableMethodsHonorPerRequestUpstreamContract(t *testing.T) {
 	var upstreamCalls atomic.Int32
 	var unexpectedUpstreamMethods atomic.Int32

@@ -145,11 +145,13 @@ Warn/shadow `request_policy` telemetry is not a block surface and does not emit 
 
 ## Severity
 
-Aligns with `internal/config/schema.go` constants:
+Use the severity sent with the response. The HTTP contract gate and MCP listener mark contract refusals as `critical`, including invalid paths and non-default ports. The MCP listener also marks refusals from its upstream and A2A header checks as `critical`, including `parse_error`. These values can differ from the table defaults. The retry hint describes what to change before another attempt.
+
+The values align with the constants in `internal/config/schema.go`.
 
 - `info` — informational; agent can ignore or surface as a status line.
 - `warn` — agent should log and continue, but the operator may want to investigate.
-- `critical` — the block represents a real security event. Agent should not retry without an operator-driven policy change.
+- `critical` — treat the refusal as a security event. Stop the current attempt and follow the retry hint. A `policy` hint requires operator review.
 
 The `info` / `warn` / `critical` values match pipelock's existing emit pipeline (`Emit.MinSeverity`, etc.). Reusing the same vocabulary lets operators correlate header-driven agent behavior with their existing emit / receipt streams.
 
@@ -158,7 +160,7 @@ The `info` / `warn` / `critical` values match pipelock's existing emit pipeline 
 - `none` — the block is permanent for the current request. Retrying without changing the input will produce the same block. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`.
 - `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log first. The same receipt content can trigger `content_rejected` again.
 - `policy` — only retry after the operator changes pipelock policy. Examples: `domain_blocklist`, `tool_policy_deny`, `data_budget`.
-- `retry-with-canonical-path` — the input as posed will not succeed because it carries a non-canonical URL path. The agent SHOULD canonicalize the request path (RFC 3986 dot-segment removal, percent-encoding normalization) and retry; no operator change is required. Today emitted only by `contract_invalid_path`.
+- `retry-with-canonical-path` — check the intended destination and supply a canonical path before retrying. Only `contract_invalid_path` uses this hint. If normalizing the path could change the intended resource, stop and confirm the destination.
 
 ## Privacy
 

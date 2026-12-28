@@ -103,7 +103,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 
 ## Severity
 
-Three values: `info`, `warn`, `critical`. Severity is hardcoded per reason — operators control external sink thresholds (`emit.webhook.min_severity`, `emit.syslog.min_severity`, `emit.otlp.min_severity`), not the severity itself, so misconfiguration can't downgrade a critical event.
+The three values are `info`, `warn` and `critical`. Read the severity on the response. The HTTP contract gate and the MCP listener can report a stricter severity than the [default for the reason](../specs/block-reason-header.md#severity). Operators control the external sink thresholds (`emit.webhook.min_severity`, `emit.syslog.min_severity`, `emit.otlp.min_severity`).
 
 ## Retry hints
 
@@ -112,7 +112,7 @@ Four values:
 - `none` — do not retry the same request. This applies to `dlp_match` and `ssrf_private_ip`.
 - `transient` — a temporary condition such as `rate_limit`, `airlock_active`, or `kill_switch_active` may clear. Check that retrying is safe and use backoff.
 - `policy` — wait for an operator to review the policy before retrying. This applies to `domain_not_allowed`, `domain_blocklist`, and `tool_policy_deny`.
-- `retry-with-canonical-path` — normalize the URL path, then retry. This applies to `contract_invalid_path` and needs no operator change.
+- `retry-with-canonical-path` — for `contract_invalid_path`, check the intended resource and supply its canonical URL path. Retry only if the corrected path identifies the same resource.
 
 Agents should switch on the retry hint, not on the reason code, when deciding whether to retry. New reason codes can ship in any v1.x release; the hint vocabulary is bounded.
 
