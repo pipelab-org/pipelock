@@ -533,7 +533,7 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 }
 
 func deferJournalReadError(path string, err error) error {
-	return fmt.Errorf("reading deferred action journal %q: %w. Stop proxies using this directory and preserve the journal and its signed receipts for the operator. Do not trim or delete the journal", path, err)
+	return fmt.Errorf("reading deferred action journal %q: %w. Stop proxies using this directory and preserve the journal and its signed receipts. Do not delete the journal. To repair a cut-off last line, see \"Repair a cut-off journal\" in docs/guides/flight-recorder.md", path, err)
 }
 
 // Never emit a recovery receipt we already know we cannot journal.
