@@ -243,8 +243,7 @@ type evidenceDoctor struct {
 	filesRead        int
 	findings         []evidenceDoctorFinding
 	nativeRuns       map[string]doctorNativeClaim
-	intactRunClaims  map[string]doctorNativeClaim // advisory list, from matching entry hashes only
-	nativeRead       map[string]nativeSight       // paths VerifyRun consumed, as first seen
+	nativeRead       map[string]nativeSight // paths VerifyRun consumed, as first seen
 	omitted          map[string]int
 	scanTruncated    bool
 	readIncomplete   bool
@@ -726,8 +725,8 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry, ent
 		})
 		// The run list uses the session label from the containing entry.
 		// Keep auditing damaged entries without drawing run observations from them.
-		if run := d.noteNativeRun(entry.SessionID, r); run != "" && entryHashMatches {
-			d.noteRunEnd(entry.SessionID, run, r)
+		if d.noteNativeRun(entry.SessionID, r) && entryHashMatches {
+			d.noteRunEnd(entry.SessionID, r.ActionRecord)
 		}
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
@@ -846,24 +845,15 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 // noteRunEnd records when a session opened and whether it closed. Files are not
 // read in the order they were written, so a close always counts. A key change
 // opens the same session again; its latest opening is kept.
-func (d *evidenceDoctor) noteRunEnd(session, runID string, r receipt.Receipt) {
+func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord) {
 	if d.runs == nil {
 		return
 	}
-	kind := r.ActionRecord.SessionControl.Kind
-	claim := d.intactRunClaims[runID]
-	if nativeClaimDisagrees(claim, kind, session, r) {
-		return
-	}
-	if d.intactRunClaims == nil {
-		d.intactRunClaims = make(map[string]doctorNativeClaim)
-	}
-	d.intactRunClaims[runID] = claim.withControl(kind, session, r)
 	run := d.runs[session]
-	switch kind {
+	switch record.SessionControl.Kind {
 	case receipt.SessionControlOpen:
-		if r.ActionRecord.Timestamp.After(run.opened) {
-			run.opened = r.ActionRecord.Timestamp
+		if record.Timestamp.After(run.opened) {
+			run.opened = record.Timestamp
 		}
 	case receipt.SessionControlClose:
 		run.closed = true
@@ -876,33 +866,34 @@ func (d *evidenceDoctor) noteRunEnd(session, runID string, r receipt.Receipt) {
 // noteNativeRun records the run an open or close names after that receipt
 // passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
 // receipt re-signed with a different key is not caught here; use verify-receipt
-// with a trusted key. It returns the validated control's run ID for the
-// independent run list, even if the audit found a competing claim.
-func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) string {
+// with a trusted key. It returns whether the control passed its own checks. A
+// conflict with another claim is a finding, but it can come from a damaged copy,
+// so it does not decide what the run list shows.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) bool {
 	ctrl := r.ActionRecord.SessionControl
 	if ctrl == nil || d.nativeRuns == nil {
-		return ""
+		return false
 	}
 	// A heartbeat names no run to audit. One that carries another payload does,
 	// and must not hide it behind its kind.
 	if ctrl.Kind == receipt.SessionControlHeartbeat && ctrl.Heartbeat != nil && ctrl.Open == nil && ctrl.Close == nil {
-		return ""
+		return false
 	}
 	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
-		return ""
+		return false
 	}
 	run, shapeErr := nativeControlRun(ctrl)
 	if shapeErr != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, shapeErr))
-		return ""
+		return false
 	}
 	// The run ID becomes a directory name. Any other form, including an empty
 	// one, would skip the audit or look in the wrong place and could pass for
 	// a run from before native evidence.
 	if r.ActionRecord.RunNonce != run || !ael.ValidRunID(run) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
-		return ""
+		return false
 	}
 	claim := d.nativeRuns[run]
 	if nativeClaimDisagrees(claim, ctrl.Kind, session, r) {
@@ -914,14 +905,9 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) string
 			claim.closed = true
 		}
 		d.nativeRuns[run] = claim
-		return run
+		return true
 	}
-	d.nativeRuns[run] = claim.withControl(ctrl.Kind, session, r)
-	return run
-}
-
-func (claim doctorNativeClaim) withControl(kind receipt.SessionControlKind, session string, r receipt.Receipt) doctorNativeClaim {
-	switch kind {
+	switch ctrl.Kind {
 	case receipt.SessionControlOpen:
 		claim.signer = r.SignerKey
 		claim.session = session
@@ -935,7 +921,8 @@ func (claim doctorNativeClaim) withControl(kind receipt.SessionControlKind, sess
 			claim.signer = r.SignerKey
 		}
 	}
-	return claim
+	d.nativeRuns[run] = claim
+	return true
 }
 
 // nativeControlRun returns the run id from the one payload that matches kind.
