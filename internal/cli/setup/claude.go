@@ -154,23 +154,16 @@ With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons 
 // In default mode, it guarantees valid JSON on stdout and exit 0 in all paths.
 // In exit-code mode, it exits 0 for allow and returns ExitCodeError(2) for deny.
 func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeMode bool) (retErr error) {
-	stdout := cmd.OutOrStdout()
+	refusals := hookRefusals{stderr: cmd.ErrOrStderr(), configFile: configFile, client: claudeClientName}
+	// Claude Code shows one reason to both the person and the agent.
+	refuse := func(event, reason string, record hookRecord) error {
+		return claudeResult(cmd, exitCodeMode, event, decisionDeny, refusals.forBoth(reason, record))
+	}
 
 	// Panic recovery: fail-closed in both modes.
 	defer func() {
 		if r := recover(); r != nil {
-			if exitCodeMode {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "pipelock: internal error")
-				retErr = cliutil.ExitCodeError(2, errors.New("internal error"))
-			} else {
-				writeClaudeResponse(stdout, claudeCodeFullResponse{
-					HookSpecificOutput: claudeCodeHookOutput{
-						HookEventName:            claudeHookEventPreToolUse,
-						PermissionDecision:       decisionDeny,
-						PermissionDecisionReason: "pipelock: internal error",
-					},
-				})
-			}
+			retErr = refuse(claudeHookEventPreToolUse, "pipelock: internal error", hookRecord{})
 		}
 	}()
 
@@ -178,17 +171,17 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	reader := io.LimitReader(cmd.InOrStdin(), maxStdinBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil || len(data) == 0 {
-		return claudeResult(cmd, exitCodeMode, claudeHookEventPreToolUse, decisionDeny, "pipelock: failed to read stdin")
+		return refuse(claudeHookEventPreToolUse, "pipelock: failed to read stdin", hookRecord{})
 	}
 
 	if len(data) > maxStdinBytes {
-		return claudeResult(cmd, exitCodeMode, claudeHookEventPreToolUse, decisionDeny, "pipelock: input too large")
+		return refuse(claudeHookEventPreToolUse, "pipelock: input too large", hookRecord{})
 	}
 
 	// Parse the hook payload.
 	var payload claudeCodePayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return claudeResult(cmd, exitCodeMode, claudeHookEventPreToolUse, decisionDeny, "pipelock: invalid JSON input")
+		return refuse(claudeHookEventPreToolUse, "pipelock: invalid JSON input", hookRecord{})
 	}
 
 	// Fail-closed on unsupported hook events. Today pipelock only scans PreToolUse;
@@ -198,30 +191,23 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	// treated as PreToolUse for backwards compatibility with configs that pre-date
 	// this check.
 	if payload.HookEventName != "" && payload.HookEventName != claudeHookEventPreToolUse {
-		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny,
-			"pipelock: hook event "+payload.HookEventName+" is not supported by pipelock claude hook; remove this hook entry or upgrade pipelock when support lands")
+		return refuse(payload.HookEventName,
+			"pipelock: hook event "+payload.HookEventName+" is not supported by pipelock claude hook; remove this hook entry or upgrade pipelock when support lands", hookRecord{})
 	}
 
 	// Load or build config (reuses cursor hook config defaults).
 	cfg, err := loadCursorConfig(configFile)
 	if err != nil {
-		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny,
-			"pipelock: config error: "+err.Error())
+		return refuse(payload.HookEventName, "pipelock: config error: "+err.Error(), hookRecord{})
 	}
 
-	refusals := hookRefusals{
-		stderr: cmd.ErrOrStderr(), logging: cfg.Logging, configFile: configFile,
-		client: claudeClientName, tool: claudeToolLabel(payload.ToolName),
-	}
-	// Claude Code shows one reason to both the person and the agent.
-	refuse := func(reason, id string) error {
-		return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionDeny, refusals.forBoth(reason, id))
-	}
+	refusals.logging = cfg.Logging
+	refusals.tool = claudeToolLabel(payload.ToolName)
 
 	// Merge community rules into config before building scanner.
 	// Keep stdout JSON contract intact; warnings go to stderr.
 	if err := reportBundleLoadResult(cmd.ErrOrStderr(), cfg, rules.MergeIntoConfig(cfg, cliutil.Version)); err != nil {
-		return refuse("pipelock: "+err.Error(), refusals.recordProblem("an installed rule bundle could not be loaded"))
+		return refuse(payload.HookEventName, "pipelock: "+err.Error(), refusals.recordProblem("an installed rule bundle could not be loaded"))
 	}
 
 	// Route tool_name to decide.Action.
@@ -233,7 +219,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 		if errors.As(err, &grepErr) {
 			problem = "the search target covers a credential directory"
 		}
-		return refuse("pipelock: "+err.Error(), refusals.recordProblem(problem))
+		return refuse(payload.HookEventName, "pipelock: "+err.Error(), refusals.recordProblem(problem))
 	}
 
 	// Build scanner and policy. A shell command is code about to run, so its
@@ -247,7 +233,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 		ShellPrivateLiterals:  shellEvent,
 	})
 	if err != nil {
-		return refuse("pipelock: the checks could not start", refusals.recordProblem("the checks could not start"))
+		return refuse(payload.HookEventName, "pipelock: the checks could not start", refusals.recordProblem("the checks could not start"))
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
@@ -256,7 +242,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	pc.EnableLocalPathIdentity()
 	if settingsDir != "" {
 		if !filepath.IsAbs(settingsDir) {
-			return refuse("pipelock: --settings-dir must be an absolute path", refusals.recordProblem("--settings-dir must be an absolute path"))
+			return refuse(payload.HookEventName, "pipelock: --settings-dir must be an absolute path", refusals.recordProblem("--settings-dir must be an absolute path"))
 		}
 		pc.AddClaudeConfigDir(settingsDir)
 	}
@@ -279,7 +265,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	}
 
 	if decision.Outcome == decide.Deny {
-		return refuse(decision.UserMessage, refusals.recordDecision(decision))
+		return refuse(payload.HookEventName, decision.UserMessage, refusals.recordDecision(decision))
 	}
 	return claudeResult(cmd, exitCodeMode, payload.HookEventName, decisionAllow, decision.UserMessage)
 }

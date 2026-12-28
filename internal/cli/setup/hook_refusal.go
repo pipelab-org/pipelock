@@ -37,11 +37,15 @@ type hookRefusals struct {
 	tool       string // a fixed name; agent-supplied names may carry data
 }
 
-// record adds the refusal to the configured audit log and returns its ID. It
-// returns "" when the config keeps no such log or the write failed.
-func (h hookRefusals) record(refusal audit.HookRefusal) string {
+type hookRecord struct {
+	id     string
+	failed bool
+}
+
+// record adds the refusal to the configured audit log and returns the result.
+func (h hookRefusals) record(refusal audit.HookRefusal) hookRecord {
 	if !h.logging.RecordsBlockedToFile() {
-		return ""
+		return hookRecord{}
 	}
 	id := uuid.NewString()
 	refusal.RequestID = id
@@ -49,12 +53,12 @@ func (h hookRefusals) record(refusal audit.HookRefusal) string {
 	refusal.Tool = h.tool
 	if err := audit.AppendHookRefusal(h.logging.File, refusal); err != nil {
 		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
-		return ""
+		return hookRecord{failed: true}
 	}
-	return id
+	return hookRecord{id: id}
 }
 
-func (h hookRefusals) recordDecision(decision decide.Decision) string {
+func (h hookRefusals) recordDecision(decision decide.Decision) hookRecord {
 	scannerName, reason := decision.Refusal()
 	policyRules, secretPatterns, unfinished := decision.RefusalDetails()
 	return h.record(audit.HookRefusal{
@@ -67,7 +71,7 @@ func (h hookRefusals) recordDecision(decision decide.Decision) string {
 }
 
 // recordProblem records a refusal made before any check ran.
-func (h hookRefusals) recordProblem(reason string) string {
+func (h hookRefusals) recordProblem(reason string) hookRecord {
 	return h.record(audit.HookRefusal{
 		Scanner: scanner.DecideStructuralLabel,
 		Reason:  reason,
@@ -91,28 +95,37 @@ func (h hookRefusals) lookup(id string) string {
 	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
 }
 
-// forPerson adds the lookup command to text only the person reads.
-func (h hookRefusals) forPerson(message, id string) string {
-	if id == "" {
+// forPerson adds the lookup command or reports a failed write.
+func (h hookRefusals) forPerson(message string, record hookRecord) string {
+	switch {
+	case record.failed:
+		return sentence(message) + " The refusal could not be recorded. Check that logging.file points to a writable regular file and is not a symbolic link."
+	case record.id != "":
+		return sentence(message) + " To see what happened: " + h.lookup(record.id)
+	default:
 		return message
 	}
-	return sentence(message) + " To see what happened: " + h.lookup(id)
 }
 
-// forAgent asks the agent to stop and pass the ID on. It adds no policy detail.
-func (h hookRefusals) forAgent(message, id string) string {
-	if id == "" {
-		return message
+const hookStopInstruction = "Do not retry it or look for another way. Tell the person it was stopped"
+
+// forAgent adds stop and handoff instructions to the existing agent message.
+func (r hookRecord) forAgent(message string) string {
+	if message != "" {
+		message = sentence(message) + " "
 	}
-	return sentence(message) + " Do not retry it or look for another way. Tell the person it was stopped and give them event ID " + id + "."
+	if r.id != "" {
+		return message + hookStopInstruction + " and give them event ID " + r.id + "."
+	}
+	return message + hookStopInstruction + "."
 }
 
 // forBoth serves clients that show the person and the agent the same text.
-func (h hookRefusals) forBoth(message, id string) string {
-	if id == "" {
-		return message
+func (h hookRefusals) forBoth(message string, record hookRecord) string {
+	if record.id != "" {
+		return record.forAgent(message) + " To see what happened: " + h.lookup(record.id)
 	}
-	return sentence(message) + " Do not retry it or look for another way. Tell the person it was stopped. They can see what happened with: " + h.lookup(id)
+	return record.forAgent(h.forPerson(message, record))
 }
 
 func sentence(message string) string {

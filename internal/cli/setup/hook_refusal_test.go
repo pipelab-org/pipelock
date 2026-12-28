@@ -76,6 +76,15 @@ func TestHookRefusalIsRecordedWithoutAgentText(t *testing.T) {
 			if !strings.Contains(stdout, `"deny"`) || match == nil || !strings.Contains(stdout, "Do not retry it") {
 				t.Fatalf("answer = %s", stdout)
 			}
+			if tc.client == cursorClientName {
+				var resp cursorResponse
+				if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(resp.AgentMessage, "event ID "+match[1]) {
+					t.Fatalf("agent message = %q", resp.AgentMessage)
+				}
+			}
 			data, err := os.ReadFile(filepath.Clean(logFile))
 			if err != nil {
 				t.Fatal(err)
@@ -100,7 +109,10 @@ func TestHookRefusalIsRecordedWithoutAgentText(t *testing.T) {
 
 // Recording must never change the answer or promise a record that is missing.
 func TestHookRefusalWithoutARecordShowsNoID(t *testing.T) {
-	const refused = `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_rsa"}}`
+	inputs := map[string]string{
+		claudeClientName: `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_rsa"}}`,
+		cursorClientName: `{"hook_event_name":"beforeShellExecution","command":"cat ~/.ssh/id_rsa"}`,
+	}
 	for _, tc := range []struct {
 		name, logging, wantStderr string
 	}{
@@ -108,19 +120,25 @@ func TestHookRefusalWithoutARecordShowsNoID(t *testing.T) {
 		{"blocks left out", "logging:\n  output: file\n  file: audit.jsonl\n  include_blocked: false\n", ""},
 		{"log cannot be written", "logging:\n  output: file\n  file: missing/audit.jsonl\n  include_blocked: true\n", "could not be recorded"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			configFile, logFile := hookLogConfig(t, tc.logging)
-			stdout, stderr := runRefusalHook(t, claudeClientName, configFile, refused)
-			if !strings.Contains(stdout, `"deny"`) || strings.Contains(stdout, "explain event") {
-				t.Fatalf("answer = %s", stdout)
-			}
-			if !strings.Contains(stderr, tc.wantStderr) || (tc.wantStderr == "" && stderr != "") {
-				t.Fatalf("stderr = %q", stderr)
-			}
-			if _, err := os.Stat(logFile); !os.IsNotExist(err) {
-				t.Fatalf("log file: %v", err)
-			}
-		})
+		for client, input := range inputs {
+			t.Run(tc.name+"/"+client, func(t *testing.T) {
+				configFile, logFile := hookLogConfig(t, tc.logging)
+				stdout, stderr := runRefusalHook(t, client, configFile, input)
+				if !strings.Contains(stdout, `"deny"`) || !strings.Contains(stdout, "Do not retry it") ||
+					strings.Contains(stdout, "explain event") || strings.Contains(stdout, "event ID") {
+					t.Fatalf("answer = %s", stdout)
+				}
+				if strings.Contains(stdout, "could not be recorded") != (tc.wantStderr != "") {
+					t.Fatalf("answer = %s", stdout)
+				}
+				if !strings.Contains(stderr, tc.wantStderr) || (tc.wantStderr == "" && stderr != "") {
+					t.Fatalf("stderr = %q", stderr)
+				}
+				if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+					t.Fatalf("log file: %v", err)
+				}
+			})
+		}
 	}
 }
 

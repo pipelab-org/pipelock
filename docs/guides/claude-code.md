@@ -234,7 +234,9 @@ file, which `pipelock init` sets up. The refusal then gives the
 run `pipelock explain event --blocked`. The line names the tool type and the
 rule that refused it, not the command, path or MCP tool name. It is not signed,
 and calls the hook allows are not recorded. If the line can't be written, the
-call is still refused and the hook reports the problem on stderr.
+call is still refused and the hook says it couldn't keep a record. Use a
+writable regular file for `logging.file`. Hooks reject symbolic links at that
+path, even if the proxy can write through them.
 
 `pipelock claude setup` writes to `~/.claude/settings.json` by default.
 If you set `CLAUDE_CONFIG_DIR`, use an absolute path. Setup writes to
