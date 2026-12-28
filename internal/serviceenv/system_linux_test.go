@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -200,70 +199,89 @@ func TestInstallPreviewConfigDirectoryAccess(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Registering a tool after rollback with retained accounts can recreate
-	// the parent directory with a private umask. Install sets its mode before
-	// checking the staged candidate. A preview cannot change it.
-	id := currentIdentity(t)
-	other := id
-	other.UID = id.UID + 1
-	if err := checkPlannedConfigDir(dir, other); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("private directory owned by another account: %v", err)
-	}
-	if err := checkPlannedConfigDir(dir, id); err != nil {
-		t.Fatalf("owner can search its own directory: %v", err)
-	}
-	if err := os.Chmod(dir, 0o710); err != nil { // #nosec G302 -- exercise directory search for the group regardless of the test process's umask.
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkPlannedConfigDir(dir, other); err != nil {
-		t.Fatalf("group search is possible, must try the actual validator: %v", err)
-	}
-	// Umask 0027 leaves group search for the owner's group. The service
-	// account isn't in that group, so only install can give it access.
-	info, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatal("directory has no Linux metadata")
-	}
-	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1, Groups: []uint32{st.Gid + 1}}
-	if err := os.Chmod(dir, 0o750); err != nil { // #nosec G302 -- reproduce the mode left by umask 0027.
-		t.Fatal(err)
-	}
-	if err := checkPlannedConfigDir(dir, outsider); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("directory searchable only by another group: %v", err)
-	}
+	owner := identity{UID: st.Uid, GID: st.Gid}
+	primary := identity{UID: st.Uid + 1, GID: st.Gid}
+	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1}
 	member := outsider
-	member.Groups = append(member.Groups, st.Gid)
-	if err := checkPlannedConfigDir(dir, member); err != nil {
-		t.Fatalf("supplementary group can search, must try the actual validator: %v", err)
+	member.Groups = []uint32{st.Gid}
+
+	// After rollback with retained accounts, registering a tool recreates the
+	// directory using the caller's umask. Only install can change its mode.
+	for _, tc := range []struct {
+		name        string
+		mode        os.FileMode
+		id          identity
+		unavailable bool
+	}{
+		{"private", 0o700, outsider, true},
+		{"owner", 0o700, owner, false},
+		{"owner lacks search", 0o600, owner, owner.UID != 0},
+		{"owner cannot use group or other", 0o611, owner, owner.UID != 0},
+		{"primary group", 0o710, primary, false},
+		{"supplementary group", 0o750, member, false},
+		{"group cannot use other", 0o701, primary, true},
+		{"supplementary group cannot use other", 0o701, member, true},
+		{"outside group", 0o710, outsider, true},
+		{"umask 0027", 0o750, outsider, true},
+		{"other can search", 0o701, outsider, false},
+		{"root", 0o600, identity{UID: 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(dir, tc.mode); err != nil { // #nosec G302 -- vary search permissions on the test directory.
+				t.Fatal(err)
+			}
+			err := checkPlannedConfigDir(dir, tc.id)
+			if tc.unavailable {
+				if !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("expected deferred validation, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("must try the validator: %v", err)
+			}
+		})
 	}
-	// A named ACL entry can grant search that the mode bits don't show.
-	acl := binary.LittleEndian.AppendUint32(nil, 2)
+}
+
+func TestInstallPreviewConfigDirectoryNamedACL(t *testing.T) {
+	dir := t.TempDir()
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1}
+	// Use the Linux POSIX ACL xattr format so the test needs no setfacl.
+	const noID = ^uint32(0)
+	acl := binary.LittleEndian.AppendUint32(nil, 2) // POSIX_ACL_XATTR_VERSION
 	for _, entry := range []struct {
 		tag, perm uint16
 		id        uint32
 	}{
-		{0x01, 7, ^uint32(0)}, {0x02, 5, outsider.UID}, {0x04, 5, ^uint32(0)}, {0x10, 5, ^uint32(0)}, {0x20, 0, ^uint32(0)},
+		{0x01, 7, noID},         // owner
+		{0x02, 5, outsider.UID}, // named user
+		{0x04, 5, noID},         // owning group
+		{0x10, 5, noID},         // mask
+		{0x20, 0, noID},         // other
 	} {
 		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
 		acl = binary.LittleEndian.AppendUint16(acl, entry.perm)
 		acl = binary.LittleEndian.AppendUint32(acl, entry.id)
 	}
 	if err := unix.Setxattr(dir, "system.posix_acl_access", acl, 0); errors.Is(err, unix.ENOTSUP) {
-		t.Log("filesystem has no POSIX ACL support; named entry not checked")
+		t.Skip("filesystem has no POSIX ACL support")
 	} else if err != nil {
 		t.Fatal(err)
 	} else if err := checkPlannedConfigDir(dir, outsider); err != nil {
 		t.Fatalf("named ACL grants search, must try the actual validator: %v", err)
 	}
-	if err := os.Chmod(dir, 0o751); err != nil { // #nosec G302 -- everyone can search this disposable directory.
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- keep the test directory searchable only by its owner.
 		t.Fatal(err)
 	}
-	if err := checkPlannedConfigDir(dir, outsider); err != nil {
-		t.Fatalf("others can search, must try the actual validator: %v", err)
+	if err := checkPlannedConfigDir(dir, outsider); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("the ACL mask no longer permits search, got %v", err)
 	}
 }
 

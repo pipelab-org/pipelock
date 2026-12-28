@@ -283,23 +283,30 @@ func checkPlannedConfigDir(dir string, id identity) error {
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return errValidatorStart
 	}
-	// A private umask during tool registration can leave a directory that
-	// only its owner, or its owner and group, can search. Group bits also bound
-	// named POSIX ACLs. In ambiguous cases try the validator and keep any
-	// startup failure fatal.
-	if id.UID == 0 || id.UID == st.Uid || st.Mode&0o001 != 0 {
-		return nil
-	}
-	inGroup := id.GID == st.Gid || slices.Contains(id.Groups, st.Gid)
-	if st.Mode&0o010 == 0 || !inGroup && !mayHaveAccessACL(dir) {
+	if !maySearchConfigDir(dir, &st, id) {
 		return ErrUnavailable
 	}
 	return nil
 }
 
-// mayHaveAccessACL is false only when the kernel reports no access ACL.
-func mayHaveAccessACL(path string) bool {
-	_, err := unix.Lgetxattr(path, "system.posix_acl_access", nil)
+// Defer only when the applicable permission class rules out search. Owner
+// and group matches cannot fall back to other. The group bits also bound
+// named POSIX ACL entries. If access is uncertain, try the real validator.
+func maySearchConfigDir(dir string, st *unix.Stat_t, id identity) bool {
+	switch {
+	case id.UID == 0:
+		return true
+	case id.UID == st.Uid:
+		return st.Mode&unix.S_IXUSR != 0
+	case id.GID == st.Gid || slices.Contains(id.Groups, st.Gid):
+		return st.Mode&unix.S_IXGRP != 0
+	case st.Mode&unix.S_IXOTH != 0:
+		return true
+	case st.Mode&unix.S_IXGRP == 0:
+		return false
+	}
+	// A named entry could grant search even outside the owning group.
+	_, err := unix.Lgetxattr(dir, "system.posix_acl_access", nil)
 	return !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP)
 }
 
