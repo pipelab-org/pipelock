@@ -5,11 +5,8 @@ package audit
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
 	"path/filepath"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -67,18 +64,9 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 		msg("tool call refused")
 
 	clean := filepath.Clean(path)
-	// Opening a pipe for writing would wait for a reader and stall the agent.
-	info, err := os.Stat(clean)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
-		return fmt.Errorf("check audit log: %w", err)
-	case !info.Mode().IsRegular():
-		return errors.New("audit log is not a regular file")
-	}
-	file, err := os.OpenFile(clean, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	file, err := openHookAuditFile(clean)
 	if err != nil {
-		return fmt.Errorf("open audit log: %w", err)
+		return err
 	}
 	defer func() {
 		if closeErr := file.Close(); err == nil && closeErr != nil {
