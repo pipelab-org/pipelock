@@ -2580,6 +2580,62 @@ func TestMCPDeferredJournalOwnershipIncompleteEntry(t *testing.T) {
 	}
 }
 
+// An allow row without its newline never released its call. Both kinds of
+// launch must close it with one signed block before serving.
+func TestMCPDeferredJournalOwnershipUnconfirmedAllow(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held","target":"tool","surface":"mcp_stdio","method":"tools/call"}`
+	journalBytes := held + "\n" + strings.Replace(held, "deferred_held", "resolved_allow", 1)
+	for _, owner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owner=%t", owner), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = dir
+			cfg.FlightRecorder.Enabled = true
+			cfg.MCPToolPolicy.Enabled = true
+			cfg.MCPToolPolicy.Action = config.ActionDefer
+			cfg.Defer.Enabled = true
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(journalBytes), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, priv, err := signing.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts := filepath.Join(dir, "receipts")
+			rec, err := recorder.New(recorder.Config{Enabled: true, Dir: receipts, CheckpointInterval: 1000}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+			opts := mcp.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash, ReceiptEmitter: receipt.NewEmitter(receipt.EmitterConfig{
+				Recorder: rec, PrivKey: priv, ConfigHash: "config-hash", Principal: "local", Actor: "pipelock",
+			})}
+			// The second start must find nothing left to close.
+			for range 2 {
+				var manager *deferred.Manager
+				if owner {
+					manager = buildDeferManager(cfg, nil)
+				}
+				journal, err := lockLegacyDeferJournal(cfg, manager)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(journal.recover(opts, io.Discard), journal.close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if pending, err := deferred.PendingJournal(path); err != nil || len(pending) != 0 {
+				t.Fatalf("pending=%d, err=%v", len(pending), err)
+			}
+			records := readRuntimeActionRecords(t, receipts)
+			if len(records) != 1 || records[0].Verdict != config.ActionBlock {
+				t.Fatalf("records = %+v, want one block", records)
+			}
+		})
+	}
+}
+
 func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
 	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
