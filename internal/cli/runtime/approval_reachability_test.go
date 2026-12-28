@@ -80,3 +80,43 @@ func TestEmitApprovalReachabilityNotices_InventoryOnlyDefer(t *testing.T) {
 		t.Fatalf("inventory-only defer: got\n%s", out)
 	}
 }
+
+func TestEmitApprovalReachabilityNotices_RunMCPListenerExplicitAsk(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ForwardProxy.Enabled = false
+	cfg.Taint.Enabled = false
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
+	cfg.BehavioralBaseline.DeviationAction = config.ActionAsk
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionAsk
+
+	adminReady := false
+	mcpTaskReady := false
+	mcpDeferReady := false
+	mcpListenerAuth := false
+	ctx := config.ApprovalReachabilityContext{
+		RuntimeSurfaces:           []string{"forward_http", "tls_intercept", "connect_passthrough", "fetch", "reverse_http", "websocket", "mcp_http_listener"},
+		AdminAPIConfigured:        &adminReady,
+		MCPTaskAPIConfigured:      &mcpTaskReady,
+		MCPDeferAPIConfigured:     &mcpDeferReady,
+		MCPListenerAuthConfigured: &mcpListenerAuth,
+	}
+
+	var buf bytes.Buffer
+	emitApprovalReachabilityNotices(&buf, "  Approvals: ", cfg, ctx)
+	out := buf.String()
+	for _, want := range []string{
+		"fetch/response_scanning: answerability=unreachable_fail_closed",
+		"mcp_http_listener/response_scanning: answerability=unreachable_fail_closed",
+		"mcp_http_listener/mcp_input_or_baseline: answerability=unreachable_fail_closed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("run --mcp-listen explicit ask missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, config.ApprovalStartupNotice) {
+		t.Errorf("run --mcp-listen explicit ask unexpectedly collapsed into summary:\n%s", out)
+	}
+}
