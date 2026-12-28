@@ -963,7 +963,11 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 		if mintResources {
 			// Last, because this scores paths: a client can follow a link as
 			// soon as the page arrives.
-			for _, file := range lateSameOriginFiles(body, len(links), resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses) {
+			late := proof.lateFiles
+			if !proof.lateFilesSelected {
+				late = lateSameOriginFiles(body, len(links), resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses)
+			}
+			for _, file := range late {
 				store.rememberOwnFile(session, file, time.Now())
 			}
 		}

@@ -21,8 +21,8 @@ import (
 )
 
 // issuerQueryResourcePath names the rule that admitted a request path only
-// because an allowed, scanned and delivered HTML or CSS response from another
-// origin declared that exact resource (a script, stylesheet, image or font the
+// because an allowed, scanned and delivered HTML or CSS response declared
+// that exact resource (a script, stylesheet, image or font the
 // browser fetches). It is a statement about the path alone: the query, DLP,
 // SSRF, blocklists, subdomain entropy, rate limits and data budgets all still
 // apply to the request.
@@ -43,6 +43,12 @@ type issuerDeliveryProof struct {
 	// inside that grant: it may extend same-origin knowledge, but it never
 	// becomes a root that names resources on a third origin.
 	derived bool
+	// lateFiles is the selection made before delivery. Dated path exclusions
+	// can lapse during a write, so recording must not score a different set
+	// from the one announced to waiting requests. selected distinguishes an
+	// empty selection from a recorder called without a delivery notification.
+	lateFiles         []*url.URL
+	lateFilesSelected bool
 }
 
 // Resource evidence has no limits of its own. Its lifecycle is the existing issuer
@@ -218,7 +224,7 @@ func (s *issuerQueryStore) resourcePathIssuedContext(ctx context.Context, sessio
 // either the buffered or streaming response path. Repeated completion is safe.
 type resourceDeliveryNotification struct{ finish func() }
 
-func (d *resourceDeliveryNotification) begin(ic *InterceptContext, resp *http.Response, body []byte, proof issuerDeliveryProof) {
+func (d *resourceDeliveryNotification) begin(ic *InterceptContext, resp *http.Response, body []byte, proof *issuerDeliveryProof) {
 	if d.finish == nil {
 		d.finish = ic.beginResourceDelivery(resp, body, proof)
 	}
@@ -234,9 +240,9 @@ func (d *resourceDeliveryNotification) complete() {
 // producer body is written. The existing delivered recorder remains the only
 // place that mints authority. Failed writes, capacity pressure and retired
 // generations therefore keep the ordinary path-entropy refusal.
-func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []byte, proof issuerDeliveryProof) func() {
+func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []byte, proof *issuerDeliveryProof) func() {
 	noop := func() {}
-	if ic == nil || (!proof.cleanEnforced && !proof.derived) || resp == nil || resp.Request == nil || resp.Request.URL == nil {
+	if ic == nil || proof == nil || (!proof.cleanEnforced && !proof.derived) || resp == nil || resp.Request == nil || resp.Request.URL == nil {
 		return noop
 	}
 	store := ic.issuerQueryStore()
@@ -296,6 +302,7 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 			var links []string
 			links, references, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, issuerCookieMaxSetCookies, origin)
 			late = lateSameOriginFiles(body, len(links), issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
+			proof.lateFiles, proof.lateFilesSelected = late, true
 		}
 		var usable bool
 		base, usable = sameOriginBase(origin, baseHref)

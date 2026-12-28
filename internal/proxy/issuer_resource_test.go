@@ -1018,7 +1018,7 @@ func TestResourcePendingDeliveryReferenceParity(t *testing.T) {
 				Request: httptest.NewRequestWithContext(t.Context(), http.MethodGet, resourceCDN+"/producer", nil),
 			}
 			proof := issuerDeliveryProof{cleanEnforced: true, derived: !tc.root}
-			finish := ic.beginResourceDelivery(response, []byte(tc.body), proof)
+			finish := ic.beginResourceDelivery(response, []byte(tc.body), &proof)
 			defer finish()
 			digest, _ := store.pathDigest(mustIssuerQueryURL(t, target))
 			pending := false
@@ -1231,7 +1231,7 @@ func TestResourcePendingDeliveryNamesLateFiles(t *testing.T) {
 	proof := issuerDeliveryProof{cleanEnforced: true}
 	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
 	target := mustIssuerQueryURL(t, late)
-	finish := ic.beginResourceDelivery(resp, body, proof)
+	finish := ic.beginResourceDelivery(resp, body, &proof)
 	if store.resourcePathIssued(session, target) {
 		t.Fatal("a pending page granted evidence")
 	}
@@ -1269,7 +1269,7 @@ func TestResourcePendingDeliveryLateFilesWithLocation(t *testing.T) {
 			session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
 			target := mustIssuerQueryURL(t, late)
 			digest, _ := store.pathDigest(target)
-			finish := ic.beginResourceDelivery(resp, body, proof)
+			finish := ic.beginResourceDelivery(resp, body, &proof)
 			store.mu.Lock()
 			pending := false
 			if bucket := store.resourceDeliveries[session]; bucket != nil {
@@ -1308,5 +1308,40 @@ func TestLateSameOriginFileProvenance(t *testing.T) {
 	}
 	if next := store.nextGeneration(); next.resourcePathIssued(session, target) || store.ownFileOnly(session, target) {
 		t.Error("late file evidence outlived its generation")
+	}
+}
+
+// A dated exclusion can lapse while the page is being written. Keep the
+// pre-delivery selection, including an empty one, rather than letting a later
+// score select files the pending notice never named.
+func TestResourcePendingDeliveryKeepsLateSelection(t *testing.T) {
+	for _, initiallyExcluded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("excluded_%v", initiallyExcluded), func(t *testing.T) {
+			store, ic := newResourceStore(t)
+			original := ic.Scanner
+			excludedConfig := ic.Config.Clone()
+			excludedConfig.FetchProxy.Monitoring.PathEntropyExclusions = []config.PathEntropyExclusion{{Host: "shop.vendor.example", PathPrefix: "/img/", Reason: "operator route"}}
+			excluded := scanner.MustNew(excludedConfig)
+			t.Cleanup(excluded.Close)
+			if initiallyExcluded {
+				ic.Scanner = excluded
+			}
+			target := mustIssuerQueryURL(t, lateFileOrigin+"/img/Zk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif")
+			body := []byte(longPage(issuerCookieMaxSetCookies, `<img src="`+target.String()+`">`))
+			resp := &http.Response{Request: &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/")}, Header: http.Header{"Content-Type": {"text/html"}}, StatusCode: http.StatusOK, Body: http.NoBody}
+			proof := issuerDeliveryProof{cleanEnforced: true}
+			session := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
+			finish := ic.beginResourceDelivery(resp, body, &proof)
+			defer finish()
+			// Model the time-dependent scorer changing its answer during delivery.
+			ic.Scanner = excluded
+			if initiallyExcluded {
+				ic.Scanner = original
+			}
+			recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
+			if got := store.resourcePathIssued(session, target); got == initiallyExcluded {
+				t.Fatalf("recorded=%v, initially excluded=%v: delivery changed the selected files", got, initiallyExcluded)
+			}
+		})
 	}
 }
