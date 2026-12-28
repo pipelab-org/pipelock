@@ -227,8 +227,13 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	// Route tool_name to decide.Action.
 	action, err := claudePayloadToAction(payload)
 	if err != nil {
-		// Known tool with unparseable tool_input: fail-closed.
-		return refuse("pipelock: "+err.Error(), refusals.recordProblem("the tool input could not be read"))
+		// Known tool with unparseable tool_input or credential-dir Grep: fail-closed.
+		problem := "the tool input could not be read"
+		var grepErr grepCredentialDirError
+		if errors.As(err, &grepErr) {
+			problem = "the search target covers a credential directory"
+		}
+		return refuse("pipelock: "+err.Error(), refusals.recordProblem(problem))
 	}
 
 	// Build scanner and policy. A shell command is code about to run, so its
@@ -358,6 +363,13 @@ func claudeGenericAction(p claudeCodePayload) decide.Action {
 	}
 }
 
+// grepCredentialDirError marks a Grep refusal over a protected credential
+// directory so local hook records distinguish it from unreadable JSON input
+// without echoing the path into the audit log.
+type grepCredentialDirError struct{ msg string }
+
+func (e grepCredentialDirError) Error() string { return e.msg }
+
 // claudePayloadToAction routes a Claude Code tool_name to a decide.Action.
 // Known built-in tools (Bash, WebFetch, Write, Edit, Read, Grep, NotebookEdit)
 // and MCP tools route to their tool-aware scanning pipelines. Read's file_path
@@ -450,7 +462,7 @@ func claudePayloadToAction(p claudeCodePayload) (*decide.Action, error) {
 			target = "."
 		}
 		if dir, ok := grepTargetCoversCredentialDir(target, p.Cwd); ok {
-			return nil, fmt.Errorf("refusing Grep over %s, which covers the credential directory %s; search a narrower path", target, dir)
+			return nil, grepCredentialDirError{msg: fmt.Sprintf("refusing Grep over %s, which covers the credential directory %s; search a narrower path", target, dir)}
 		}
 		if input.Path != "" {
 			// Grep prints matching file contents, so a populated path is a

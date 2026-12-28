@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	scannerpkg "github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -21,12 +22,15 @@ const ProtocolHook = "hook"
 // fixed names, never text the agent supplied: a command or path can hold the
 // very secret that caused the refusal.
 type HookRefusal struct {
-	RequestID string
-	Client    string // for example "Claude Code"
-	Tool      string
-	Scanner   string
-	Reason    string
-	Rule      bool // Reason names the tool policy rules that matched
+	RequestID      string
+	Client         string // for example "Claude Code"
+	Tool           string
+	Scanner        string
+	Reason         string
+	Rule           bool     // Reason names the tool policy rules that matched
+	PolicyRules    []string // deciding mcp_tool_policy.rules names, if any
+	SecretPatterns []string // deciding DLP secret pattern names, if any
+	Unfinished     bool     // DLP stopped at a decode or inspection limit, with no secret found
 }
 
 // HookFoundSecret reports whether a hook refused a tool call over its content.
@@ -43,14 +47,33 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 	if err != nil {
 		return fmt.Errorf("encode hook refusal: %w", err)
 	}
-	pattern, hint := "", scannerpkg.OperatorHintForResult(refusal.Scanner, refusal.Reason)
+	policyRules := refusal.PolicyRules
+	if len(policyRules) == 0 && refusal.Rule && refusal.Reason != "" {
+		policyRules = []string{refusal.Reason}
+	}
+	secretPatterns := refusal.SecretPatterns
+	if len(secretPatterns) == 0 && !refusal.Unfinished && HookFoundSecret(refusal.Scanner) && refusal.Reason != "" && len(policyRules) == 0 {
+		secretPatterns = []string{refusal.Reason}
+	}
+	pattern, hint, blockClass := "", "", ""
+	if refusal.Unfinished {
+		blockClass = BlockClassInfrastructureError
+	}
 	switch {
-	case HookFoundSecret(refusal.Scanner):
+	case len(policyRules) > 0:
+		hint = "This matched mcp_tool_policy.rules in your Pipelock config: " + strings.Join(policyRules, ", ") + ". If you did not want this action, there is nothing to change."
+		if len(secretPatterns) > 0 {
+			pattern = strings.Join(secretPatterns, ", ")
+		}
+	case refusal.Unfinished:
+		guidance, _ := scannerpkg.GuidanceForResultWithPatterns(refusal.Scanner, refusal.Reason, []string{refusal.Reason})
+		hint = guidance.OperatorKnob
+	case len(secretPatterns) > 0:
 		// The shared advice for a secret is about web addresses, which a hook
-		// does not check. The rule name is what helps here.
-		pattern, hint = refusal.Reason, ""
-	case refusal.Rule:
-		hint = "This matched mcp_tool_policy.rules in your Pipelock config: " + refusal.Reason + ". If you did not want this action, there is nothing to change."
+		// does not check. The pattern name is what helps here.
+		pattern = strings.Join(secretPatterns, ", ")
+	default:
+		hint = scannerpkg.OperatorHintForResult(refusal.Scanner, refusal.Reason)
 	}
 	newLogEntry(logger.zl.Warn(), EventBlocked).
 		str("method", "TOOL").
@@ -59,6 +82,7 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 		str("scanner", refusal.Scanner).
 		str("reason", refusal.Reason).
 		optStr("pattern", pattern).
+		optStr("block_class", blockClass).
 		optStr("remediation_hint", hint).
 		str("protocol", ProtocolHook).
 		msg("tool call refused")

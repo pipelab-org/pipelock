@@ -784,7 +784,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	// and never rewrite the original audit log.
 	const oldMCPHint = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
 	stale := scannerName == scanner.AuditMCPResponseInspection && eventFieldString(raw, "remediation_hint") == oldMCPHint
-	hookSecret := report.hook && audit.HookFoundSecret(scannerName)
+	hookSecret := report.hook && audit.HookFoundSecret(scannerName) && !report.unfinished
 	if scannerName != "" && !hookSecret && (report.RemediationHint == "" || stale) {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
 		report.RemediationHint = sanitizer.field(guidance.OperatorKnob)

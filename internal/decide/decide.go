@@ -123,9 +123,12 @@ type Decision struct {
 	UserMessage  string     `json:"user_message,omitempty"`  // shown to the user
 	AgentMessage string     `json:"agent_message,omitempty"` // shown to the agent
 
-	safeUserMessage string
-	refusedBy       string
-	refusedFor      string
+	safeUserMessage    string
+	refusedBy          string
+	refusedFor         string
+	refusedPolicyRules []string
+	refusedSecrets     []string
+	refusedUnfinished  bool
 }
 
 // Refusal names the check that refused the action and the reason, for a local
@@ -135,6 +138,12 @@ func (d Decision) Refusal() (scannerName, reason string) {
 		return scanner.DecideStructuralLabel, "the tool call could not be checked"
 	}
 	return d.refusedBy, d.refusedFor
+}
+
+// RefusalDetails separates deciding tool policy rules, secret patterns, and
+// DLP inspection-limit refusals for local hook records.
+func (d Decision) RefusalDetails() (policyRules, secretPatterns []string, unfinished bool) {
+	return slices.Clone(d.refusedPolicyRules), slices.Clone(d.refusedSecrets), d.refusedUnfinished
 }
 
 // SafeUserMessage returns the operator-facing message without matched values.
@@ -567,15 +576,65 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 	}
 	names := messageRuleNames(deciding)
 	guidance := refusalGuidance(deciding)
+	policyRules, secretPatterns, unfinished := classifyDecidingEvidence(deciding)
 	return Decision{
-		Outcome:         Deny,
-		Evidence:        evidence,
-		UserMessage:     "pipelock: blocked (" + summary + ")" + guidance,
-		AgentMessage:    blockedAgentMessage(names) + guidance,
-		safeUserMessage: safeDecisionMessage("blocked", names) + guidance,
-		refusedBy:       deciding[0].Scanner,
-		refusedFor:      strings.Join(names, ", "),
+		Outcome:            Deny,
+		Evidence:           evidence,
+		UserMessage:        "pipelock: blocked (" + summary + ")" + guidance,
+		AgentMessage:       blockedAgentMessage(names) + guidance,
+		safeUserMessage:    safeDecisionMessage("blocked", names) + guidance,
+		refusedBy:          deciding[0].Scanner,
+		refusedFor:         strings.Join(names, ", "),
+		refusedPolicyRules: policyRules,
+		refusedSecrets:     secretPatterns,
+		refusedUnfinished:  unfinished,
 	}
+}
+
+func classifyDecidingEvidence(deciding []Evidence) (policyRules, secretPatterns []string, unfinished bool) {
+	dlpInspectionLimit := false
+	for _, e := range deciding {
+		switch e.Scanner {
+		case scanner.DecidePolicyLabel:
+			if e.Pattern != "" && e.Pattern != policy.IncompletePairCheckRule && !slices.Contains(policyRules, e.Pattern) {
+				policyRules = append(policyRules, e.Pattern)
+			}
+		case scanner.ScannerDLP, scanner.ScannerCoreDLP:
+			if isDLPInspectionLimitEvidence(e) {
+				dlpInspectionLimit = true
+				continue
+			}
+			if name := dlpSecretPatternName(e.Pattern); name != "" && !slices.Contains(secretPatterns, name) {
+				secretPatterns = append(secretPatterns, name)
+			}
+		}
+	}
+	return policyRules, secretPatterns, dlpInspectionLimit && len(secretPatterns) == 0
+}
+
+func isDLPInspectionLimitEvidence(e Evidence) bool {
+	if e.inspectionIncomplete {
+		return true
+	}
+	return e.Pattern == scanner.UninspectableEncodedContentPattern ||
+		e.Pattern == scanner.UninspectableJSONNumberPattern ||
+		strings.HasPrefix(e.Pattern, "core DLP inspection limit:")
+}
+
+func dlpSecretPatternName(pattern string) string {
+	for _, prefix := range []string{"core DLP match: ", "DLP match: "} {
+		if rest, ok := strings.CutPrefix(pattern, prefix); ok {
+			pattern = rest
+			for _, suffix := range []string{" (critical)", " (high)", " (medium)", " (low)"} {
+				if trimmed, ok := strings.CutSuffix(pattern, suffix); ok {
+					pattern = trimmed
+					break
+				}
+			}
+			break
+		}
+	}
+	return strings.TrimSpace(pattern)
 }
 
 // refusalGuidance returns the reason and next step for the policy rules that

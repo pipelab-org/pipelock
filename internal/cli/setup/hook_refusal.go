@@ -16,7 +16,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
-	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -40,15 +39,15 @@ type hookRefusals struct {
 
 // record adds the refusal to the configured audit log and returns its ID. It
 // returns "" when the config keeps no such log or the write failed.
-func (h hookRefusals) record(scannerName, reason string) string {
+func (h hookRefusals) record(refusal audit.HookRefusal) string {
 	if !h.logging.RecordsBlockedToFile() {
 		return ""
 	}
 	id := uuid.NewString()
-	if err := audit.AppendHookRefusal(h.logging.File, audit.HookRefusal{
-		RequestID: id, Client: h.client, Tool: h.tool, Scanner: scannerName, Reason: reason,
-		Rule: scannerName == scanner.DecidePolicyLabel && !strings.Contains(reason, policy.IncompletePairCheckRule),
-	}); err != nil {
+	refusal.RequestID = id
+	refusal.Client = h.client
+	refusal.Tool = h.tool
+	if err := audit.AppendHookRefusal(h.logging.File, refusal); err != nil {
 		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
 		return ""
 	}
@@ -56,24 +55,38 @@ func (h hookRefusals) record(scannerName, reason string) string {
 }
 
 func (h hookRefusals) recordDecision(decision decide.Decision) string {
-	return h.record(decision.Refusal())
+	scannerName, reason := decision.Refusal()
+	policyRules, secretPatterns, unfinished := decision.RefusalDetails()
+	return h.record(audit.HookRefusal{
+		Scanner:        scannerName,
+		Reason:         reason,
+		PolicyRules:    policyRules,
+		SecretPatterns: secretPatterns,
+		Unfinished:     unfinished,
+	})
 }
 
 // recordProblem records a refusal made before any check ran.
 func (h hookRefusals) recordProblem(reason string) string {
-	return h.record(scanner.DecideStructuralLabel, reason)
+	return h.record(audit.HookRefusal{
+		Scanner: scanner.DecideStructuralLabel,
+		Reason:  reason,
+	})
 }
 
 // lookup is the command that explains one recorded refusal. It names the
 // config only when the command would not find that config by itself.
 func (h hookRefusals) lookup(id string) string {
 	command := "pipelock explain event " + id
-	if h.configFile == "" || h.configFile == cliutil.DiscoverConfigPath() {
+	if h.configFile == "" {
 		return command
 	}
 	path, err := filepath.Abs(h.configFile)
 	if err != nil {
 		path = h.configFile
+	}
+	if path == cliutil.DiscoverConfigPath() {
+		return command
 	}
 	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
 }
