@@ -442,8 +442,8 @@ func (e *Emitter) scanActionContent(ctx context.Context, tmpl Receipt) (Receipt,
 			return tmpl, nil, fmt.Errorf("marshal receipt content template: %w", err)
 		}
 		// Text that reduction drops is never signed. It matters only when it makes a
-		// value a secret by itself, so the search for a secret split between fields
-		// waits for the reduced template, unless a pattern needs nearby keywords.
+		// value a secret by itself, so every check that joins fields waits for the
+		// reduced template, unless a pattern needs nearby keywords.
 		// raw keeps the full text for this pass.
 		reducible := reduceActionTargets(&tmpl.ActionRecord)
 		scan := e.recorder.ScanReceiptContent

@@ -142,8 +142,8 @@ func (d *CachedDetector) Scan(ctx context.Context, p *Projection) (Report, error
 	return scanWithCleanCache(ctx, d.Detect, p, d)
 }
 
-// ScanValues runs every view of Scan except fragment reconstruction, for text the
-// caller will shorten. The caller must run Scan on what it keeps.
+// ScanValues scans each value alone, for text the caller will shorten. The caller
+// must run Scan on what it keeps.
 func (d *CachedDetector) ScanValues(ctx context.Context, p *Projection) (Report, error) {
 	if d == nil {
 		return Report{}, fmt.Errorf("receiptcontent: cached detector is nil")

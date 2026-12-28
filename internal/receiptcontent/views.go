@@ -150,9 +150,8 @@ func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanC
 	return scanViews(ctx, det, p, cleanCache, false)
 }
 
-// scanViews runs every view, or with valuesOnly every view but fragment
-// reconstruction.
-func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, valuesOnly bool) (Report, error) {
+// scanViews runs every view, or with atomsOnly the first alone.
+func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, atomsOnly bool) (Report, error) {
 	rep := Report{kind: p.kind}
 	if det == nil {
 		return rep, errors.New("receiptcontent: scan requires a detector")
@@ -194,7 +193,7 @@ func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *Cac
 			rep.Findings = append(rep.Findings, Finding{Contextual: contextual, View: ViewAtom, Paths: []string{a.Path}, Fields: []string{a.Field}, Pattern: pattern, Identity: a.Identity, Key: a.Kind == AtomKey})
 		}
 	}
-	if len(rep.Findings) > 0 {
+	if len(rep.Findings) > 0 || atomsOnly {
 		return rep, nil
 	}
 
@@ -227,10 +226,6 @@ func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *Cac
 			rep.Findings = append(rep.Findings, Finding{View: ViewValues, Paths: valuePaths, Fields: valueFields, Pattern: firstPattern(res)})
 			return rep, nil
 		}
-	}
-
-	if valuesOnly {
-		return rep, nil
 	}
 
 	// (iii) Bounded fragment-aware reconstruction.

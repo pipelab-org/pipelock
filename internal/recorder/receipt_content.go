@@ -142,17 +142,17 @@ func (r *Recorder) scanReceipt(ctx context.Context, p *receiptcontent.Producer, 
 	}, nil
 }
 
-// ScanReceiptValues is ScanReceiptContent without the search for a secret split
-// between fields. It is for detail the producer will shorten before signing, so
-// it never returns a ContentScan: the producer must still pass what it keeps to
-// ScanReceiptContent.
+// ScanReceiptValues scans each value of detail alone. It is for detail the
+// producer will shorten before signing, so it never returns a ContentScan: the
+// producer must still pass what it keeps to ScanReceiptContent, which also joins
+// the values.
 func (r *Recorder) ScanReceiptValues(ctx context.Context, p *receiptcontent.Producer, detail []byte) (receiptcontent.Report, *ContentScan, error) {
 	rep, _, err := r.scanReceipt(ctx, p, detail, true)
 	return rep, nil, err
 }
 
-// ReceiptSearchNeedsContext reports whether the split search must also read text
-// the producer is about to drop: a loaded pattern counts only near a keyword, or
+// ReceiptSearchNeedsContext reports whether the full scan must also read text the
+// producer is about to drop: a loaded pattern counts only near a keyword, or
 // the detector is a caller's own function that can't be asked.
 func (r *Recorder) ReceiptSearchNeedsContext() bool {
 	return r != nil && (r.contentCache == nil || r.contentDetector != nil || r.receiptScanner.HasKeywordDLP())

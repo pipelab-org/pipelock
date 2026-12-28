@@ -6,6 +6,7 @@ package receipt
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -91,4 +93,40 @@ func signedText(t *testing.T, dir string) string {
 		all.Write(raw)
 	}
 	return all.String()
+}
+
+// Dropped address text that would join the next field is not signed, so it must
+// not cost the request its receipt. The same text kept in a field still does.
+func TestReceiptIsNotRefusedForDroppedText(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		refused      bool
+	}{
+		{"address ending next to a fixed word", "https://www.vendor.example/item/serial123456", false},
+		{"kept name next to the same word", "serial123456", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "account identifier", Regex: `serial[0-9]{6}intercept`, Severity: config.SeverityHigh})
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			dir := t.TempDir()
+			key := ed25519.NewKeyFromSeed([]byte(strings.Repeat("k", ed25519.SeedSize)))
+			rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: dir, Redact: true}, sc, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+			em := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: key, ConfigHash: cfg.CanonicalPolicyHash(), Principal: testPrincipal, Actor: testActor})
+			err = em.EmitDurable(EmitOpts{ActionID: NewActionID(), Verdict: config.ActionAllow, Transport: "intercept", Method: http.MethodGet, Target: tc.target})
+			var rejection *receiptcontent.RejectionError
+			if errors.As(err, &rejection) != tc.refused || (err != nil) != tc.refused {
+				t.Fatalf("receipt error = %v, want refused = %v", err, tc.refused)
+			}
+			if !tc.refused && strings.Contains(signedText(t, dir), "serial123456") {
+				t.Error("the signed receipt kept the dropped path")
+			}
+		})
+	}
 }
