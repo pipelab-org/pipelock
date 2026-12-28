@@ -104,6 +104,9 @@ func isRequest(ar receipt.ActionRecord) bool {
 	if !strings.HasPrefix(ar.Transport, "mcp_") {
 		return true
 	}
+	if ar.Layer == "mcp_transport_admission" && ar.Verdict != config.ActionBlock {
+		return false // a connection opened; its calls have their own receipts
+	}
 	switch ar.Target {
 	case "initialize", "tools/list":
 		return ar.Verdict != config.ActionAllow

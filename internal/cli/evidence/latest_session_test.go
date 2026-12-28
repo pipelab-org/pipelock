@@ -217,6 +217,8 @@ func TestIsRequest(t *testing.T) {
 		{"client initialized notification warned", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_upstream", Target: "notifications/initialized"}, true},
 		{"client initialized notification blocked", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "notifications/initialized"}, true},
 		{"client listing tools", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_upstream", Target: "tools/list"}, false},
+		{"connection opened", receipt.ActionRecord{Verdict: config.ActionForward, Transport: "mcp_ws", Layer: "mcp_transport_admission", Target: "wss://api.vendor.example"}, false},
+		{"connection refused", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_ws", Layer: "mcp_transport_admission", Target: "wss://api.vendor.example"}, true},
 		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
 		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
 	} {
