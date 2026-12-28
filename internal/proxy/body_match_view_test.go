@@ -65,7 +65,8 @@ func TestBodyRefusalMatchViewPreservesOrdinaryMatch(t *testing.T) {
 
 func TestBodyRefusalConfiguredBlockHasMatchView(t *testing.T) {
 	const marker = "reviewdiagnostic12345"
-	for _, surface := range []string{"forward", "intercept", "websocket"} {
+	// Forward HTTP writes no blocked record for a pattern below critical.
+	for _, surface := range []string{"intercept", "websocket"} {
 		t.Run(surface, func(t *testing.T) {
 			events := blockedBodyEvents(t, surface, `{"note":"`+marker+`"}`, blockedBodyTestOptions{
 				marker: marker,

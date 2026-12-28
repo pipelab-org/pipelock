@@ -2323,10 +2323,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 			evidence.body(bodyResult, action == config.ActionBlock)
 			if action == config.ActionBlock && cfg.EnforceEnabled() {
-				detail := bodyRefusalDetail(bodyResult, r.URL.Hostname(), cfg)
-				if detail.MatchView != "" {
-					p.logger.LogBlockedDetail(actx, scannerLabel, reason, detail)
-				}
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
 					Verdict:             config.ActionBlock,
