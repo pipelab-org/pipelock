@@ -1798,6 +1798,19 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 	return nil
 }
 
+// earlyRefusal is a request refused before its handler builds an audit context.
+type earlyRefusal struct {
+	layer, reason, class       string
+	clientIP, requestID, agent string
+}
+
+// logEarlyRefusal writes the refusal to the audit log. The caller has the
+// request ID, and "pipelock explain event" looks it up there.
+func (p *Proxy) logEarlyRefusal(r *http.Request, f earlyRefusal) {
+	actx := newHTTPAuditContext(r.Context(), p.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: f.clientIP, RequestID: f.requestID, Agent: f.agent})
+	p.logger.LogBlockedDetail(actx, f.layer, f.reason, audit.BlockDetail{Class: f.class})
+}
+
 // recordDecision writes an enforcement verdict to the flight recorder if enabled.
 // Uses Record (not RecordDecision) so entries are hash-chained without requiring
 // an Ed25519 signing key. Checkpoints are still signed when sign_checkpoints is
@@ -5982,6 +5995,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportFetch, requestID)
+		p.logEarlyRefusal(r, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -6020,6 +6034,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportFetch, requestID)
+		p.logEarlyRefusal(r, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,

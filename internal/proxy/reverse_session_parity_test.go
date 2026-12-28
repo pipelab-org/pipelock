@@ -36,6 +36,11 @@ import (
 // transport (no SafeDialer needed for a loopback upstream). The caller owns cfg.
 func newReverseParityHarness(t *testing.T, cfg *config.Config, upstreamHandler http.HandlerFunc) (*ReverseProxyHandler, *Proxy, *url.URL) {
 	t.Helper()
+	return newReverseParityHarnessWithLogger(t, cfg, audit.NewNop(), upstreamHandler)
+}
+
+func newReverseParityHarnessWithLogger(t *testing.T, cfg *config.Config, logger *audit.Logger, upstreamHandler http.HandlerFunc) (*ReverseProxyHandler, *Proxy, *url.URL) {
+	t.Helper()
 	if upstreamHandler == nil {
 		upstreamHandler = func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
@@ -52,7 +57,6 @@ func newReverseParityHarness(t *testing.T, cfg *config.Config, upstreamHandler h
 
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	logger := audit.NewNop()
 	m := metrics.New()
 	p, err := New(cfg, logger, sc, m)
 	if err != nil {

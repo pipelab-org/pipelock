@@ -1468,3 +1468,20 @@ func TestExplainEventInterceptedCancellationWithoutTiming(t *testing.T) {
 		t.Errorf("unexpected recent event %+v or detailed report %+v", recent, report)
 	}
 }
+
+// A locked session refuses the request itself. Other upgrades only change how a
+// finding is treated.
+func TestExplainEvent_LockedSessionIsARefusal(t *testing.T) {
+	upgrade := func(id, scannerName string) string {
+		return `{"event":"adaptive_upgrade","session":"agent|192.0.2.1","escalation_level":"high","from_action":"","to_action":"block","scanner":"` + scannerName + `","request_id":"` + id + `","time":"2026-03-01T09:30:00Z"}`
+	}
+	log := writeAuditLines(t, upgrade("locked", "session_deny"), upgrade("stricter", "dlp"))
+	report := recentJSON(t, "--log", log, "--blocked")
+	if len(report.Events) != 1 || report.Events[0].ID != "locked" || report.Events[0].Outcome != "blocked" || !strings.Contains(report.Events[0].Summary, "locked after earlier") {
+		t.Fatalf("events = %+v", report.Events)
+	}
+	out, err := runExplainCmd(t, "event", "locked", "--log", log)
+	if err != nil || !strings.Contains(out, "Pipelock stopped a request: this client's requests are locked after earlier") {
+		t.Fatalf("err = %v: %s", err, out)
+	}
+}

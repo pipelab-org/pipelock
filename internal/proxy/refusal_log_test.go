@@ -1,0 +1,175 @@
+// Copyright 2026 Pipelab
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+func bufferLogger(t *testing.T) (*audit.Logger, *bytes.Buffer) {
+	t.Helper()
+	var buf bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, true, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logger, &buf
+}
+
+// requireLoggedRefusal checks that the ID a refused caller received leads to
+// exactly one blocked line for the expected check.
+func requireLoggedRefusal(t *testing.T, log *bytes.Buffer, resp *httptest.ResponseRecorder, wantScanner string) {
+	t.Helper()
+	id := resp.Header().Get(blockreason.HeaderRequestID)
+	if resp.Code < http.StatusBadRequest || id == "" {
+		t.Fatalf("status = %d, request ID = %q, want a refusal: %s", resp.Code, id, resp.Body.String())
+	}
+	var found []string
+	for line := range strings.Lines(log.String()) {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("line %q: %v", line, err)
+		}
+		if row["request_id"] == id && row["event"] == string(audit.EventBlocked) {
+			found = append(found, row["scanner"].(string))
+		}
+	}
+	if len(found) != 1 || found[0] != wantScanner {
+		t.Fatalf("blocked lines for %s = %q, want one from %s\n%s", id, found, wantScanner, log.String())
+	}
+}
+
+func TestReverseRefusalsAreLogged(t *testing.T) {
+	quiet := func(cfg *config.Config) {
+		cfg.CrossRequestDetection.Enabled = false
+	}
+	for _, tc := range []struct {
+		name, method, target string
+		body                 string
+		configure            func(*config.Config)
+		prepare              func(*ReverseProxyHandler)
+		want                 string
+	}{
+		{name: "body too large", body: "0123456789", configure: func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.MaxBodyBytes = 4
+		}, want: scanner.ScannerDataBudget},
+		{name: "scan memory in use", body: "0123456789", configure: func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+		}, prepare: func(rp *ReverseProxyHandler) {
+			rp.requestScanBudget.inflightBytes.Store(1 << 50)
+		}, want: reverseRequestScanInflightBudgetLabel},
+		{name: "scanner unavailable", prepare: func(rp *ReverseProxyHandler) {
+			rp.scPtr.Load().Close()
+		}, want: scannerLabelUnavailable},
+		{name: "unverified envelope", prepare: func(rp *ReverseProxyHandler) {
+			cfg := rp.cfgPtr.Load().Clone()
+			cfg.MediationEnvelope.VerifyInbound.Enabled = true
+			rp.cfgPtr.Store(cfg)
+		}, want: blockLayerMediationEnvelope},
+		{name: "submit profile", method: http.MethodDelete, configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+		}, want: scannerLabelSubmitProfile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			quiet(cfg)
+			if tc.configure != nil {
+				tc.configure(cfg)
+			}
+			logger, log := bufferLogger(t)
+			rp, _, _ := newReverseParityHarnessWithLogger(t, cfg, logger, nil)
+			if tc.prepare != nil {
+				tc.prepare(rp)
+			}
+			method := tc.method
+			if method == "" {
+				method = http.MethodPost
+			}
+			resp := reverseParityRequest(t, rp, method, "http://reverse.example/x", "192.0.2.10:5555", []byte(tc.body))
+			requireLoggedRefusal(t, log, resp, tc.want)
+		})
+	}
+}
+
+// Approval is not available for a proxied request, so a decision to ask is a
+// refusal and has to be recorded as one.
+func TestReverseTaintAskIsLogged(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.CrossRequestDetection.Enabled = false
+	cfg.Taint.Policy = config.ModeStrict
+	cfg.SessionProfiling.Enabled = true
+	cfg.SessionProfiling.MaxSessions = 1000
+	cfg.SessionProfiling.DomainBurst = 100
+	logger, log := bufferLogger(t)
+	rp, p, _ := newReverseParityHarnessWithLogger(t, cfg, logger, nil)
+	const client = "192.0.2.11"
+	rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", client, ""))
+	rec.ObserveRisk(session.RiskObservation{
+		Source: session.TaintSourceRef{URL: "https://hostile.vendor.example/", Kind: "http_response", Level: session.TaintExternalUntrusted},
+	})
+	resp := reverseParityRequest(t, rp, http.MethodPost, "http://reverse.example/publish", client+":5555", []byte("x=1"))
+	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
+}
+
+// A missing scanner or an unverified envelope refuses the request before the
+// handler looks at its target.
+func TestEarlyRefusalIsLoggedOnEveryRoute(t *testing.T) {
+	for _, tc := range []struct{ name, method, target string }{
+		{"fetch", http.MethodGet, "/fetch?url=https://api.vendor.example/"},
+		{"forward", http.MethodGet, "http://api.vendor.example/"},
+		{"connect", http.MethodConnect, "api.vendor.example:443"},
+		{"websocket", http.MethodGet, "/ws?url=wss://api.vendor.example/"},
+	} {
+		for _, want := range []string{scannerLabelUnavailable, blockLayerMediationEnvelope} {
+			t.Run(tc.name+"/"+want, func(t *testing.T) {
+				cfg := reverseParityBaseConfig(t)
+				cfg.ForwardProxy.Enabled = true
+				cfg.WebSocketProxy.Enabled = true
+				if want == blockLayerMediationEnvelope {
+					pub, _, err := ed25519.GenerateKey(rand.Reader)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.MediationEnvelope.VerifyInbound.Enabled = true
+					cfg.MediationEnvelope.VerifyInbound.TrustList = []config.MediationEnvelopeTrustedKey{{KeyID: "test", PublicKey: hex.EncodeToString(pub)}}
+					cfg.MediationEnvelope.VerifyInbound.ReplayCache.Window = "2m"
+					cfg.MediationEnvelope.VerifyInbound.ReplayCache.MaxEntries = 16
+				}
+				logger, log := bufferLogger(t)
+				sc := scanner.MustNew(cfg)
+				p, err := New(cfg, logger, sc, metrics.New())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				if want == scannerLabelUnavailable {
+					sc.Close()
+				}
+				mux := http.NewServeMux()
+				mux.HandleFunc("/fetch", p.handleFetch)
+				mux.HandleFunc("/ws", p.handleWebSocket)
+				req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+				resp := httptest.NewRecorder()
+				p.buildHandler(mux).ServeHTTP(resp, req)
+				requireLoggedRefusal(t, log, resp, want)
+			})
+		}
+	}
+}
