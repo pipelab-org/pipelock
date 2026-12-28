@@ -21,8 +21,8 @@ import (
 )
 
 // issuerQueryResourcePath names the rule that admitted a request path only
-// because an allowed, scanned and delivered HTML or CSS response from another
-// origin declared that exact resource (a script, stylesheet, image or font the
+// because an allowed, scanned and delivered HTML or CSS response declared
+// that exact resource (a script, stylesheet, image or font the
 // browser fetches). It is a statement about the path alone: the query, DLP,
 // SSRF, blocklists, subdomain entropy, rate limits and data budgets all still
 // apply to the request.
@@ -43,6 +43,12 @@ type issuerDeliveryProof struct {
 	// inside that grant: it may extend same-origin knowledge, but it never
 	// becomes a root that names resources on a third origin.
 	derived bool
+	// lateFiles is the selection made before delivery. Dated path exclusions
+	// can lapse during a write, so recording must not score a different set
+	// from the one announced to waiting requests. selected distinguishes an
+	// empty selection from a recorder called without a delivery notification.
+	lateFiles         []*url.URL
+	lateFilesSelected bool
 }
 
 // Resource evidence has no limits of its own. Its lifecycle is the existing issuer
@@ -115,6 +121,33 @@ func (s *issuerQueryStore) rememberDerivedPath(session string, target *url.URL, 
 	s.appendDigestLocked(s.derivedPaths, session, digest, now)
 }
 
+// rememberOwnFile records a file a clean root page declared on its own origin
+// past its link budget. The origin vouches for its own file as it does for a
+// link, so a response served from it stays a root.
+func (s *issuerQueryStore) rememberOwnFile(session string, target *url.URL, now time.Time) {
+	if s == nil || session == "" {
+		return
+	}
+	digest, ok := s.pathDigest(target)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disabled || s.retired {
+		return
+	}
+	s.appendDigestLocked(s.ownFiles, session, digest, now)
+}
+
+// resourceListedLocked reports whether any declaration covers digest: by
+// another origin, by a derived response, or by the page's own origin. The
+// caller holds the ledger lock.
+func (s *issuerQueryStore) resourceListedLocked(session string, digest [32]byte) bool {
+	return digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) ||
+		digestListed(s.ownFiles[session], digest)
+}
+
 // resourcePathIssued reports whether target's exact path was declared as a
 // resource, directly or by a response reached through such a declaration.
 func (s *issuerQueryStore) resourcePathIssued(session string, target *url.URL) bool {
@@ -130,7 +163,7 @@ func (s *issuerQueryStore) resourcePathIssued(session string, target *url.URL) b
 	if s.disabled || s.retired {
 		return false
 	}
-	if digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) {
+	if s.resourceListedLocked(session, digest) {
 		s.used[session] = time.Now()
 		return true
 	}
@@ -154,7 +187,7 @@ func (s *issuerQueryStore) resourcePathIssuedContext(ctx context.Context, sessio
 			s.mu.Unlock()
 			return false
 		}
-		if digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) {
+		if s.resourceListedLocked(session, digest) {
 			s.used[session] = time.Now()
 			s.mu.Unlock()
 			return true
@@ -191,7 +224,7 @@ func (s *issuerQueryStore) resourcePathIssuedContext(ctx context.Context, sessio
 // either the buffered or streaming response path. Repeated completion is safe.
 type resourceDeliveryNotification struct{ finish func() }
 
-func (d *resourceDeliveryNotification) begin(ic *InterceptContext, resp *http.Response, body []byte, proof issuerDeliveryProof) {
+func (d *resourceDeliveryNotification) begin(ic *InterceptContext, resp *http.Response, body []byte, proof *issuerDeliveryProof) {
 	if d.finish == nil {
 		d.finish = ic.beginResourceDelivery(resp, body, proof)
 	}
@@ -207,9 +240,9 @@ func (d *resourceDeliveryNotification) complete() {
 // producer body is written. The existing delivered recorder remains the only
 // place that mints authority. Failed writes, capacity pressure and retired
 // generations therefore keep the ordinary path-entropy refusal.
-func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []byte, proof issuerDeliveryProof) func() {
+func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []byte, proof *issuerDeliveryProof) func() {
 	noop := func() {}
-	if ic == nil || (!proof.cleanEnforced && !proof.derived) || resp == nil || resp.Request == nil || resp.Request.URL == nil {
+	if ic == nil || proof == nil || (!proof.cleanEnforced && !proof.derived) || resp == nil || resp.Request == nil || resp.Request.URL == nil {
 		return noop
 	}
 	store := ic.issuerQueryStore()
@@ -257,6 +290,7 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		}
 	}
 	var references []string
+	var late []*url.URL
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 	bodyEligible := asciiTransparentDocument(body, resp.Header.Get("Content-Type"))
 	switch {
@@ -265,7 +299,10 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		if proof.derived {
 			references, _, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, 0, nil)
 		} else {
-			_, references, baseHref, baseKnown = htmlLinkScan(body, 0, issuerCookieMaxSetCookies, origin)
+			var links []string
+			links, references, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, issuerCookieMaxSetCookies, origin)
+			late = lateSameOriginFiles(body, links, issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
+			proof.lateFiles, proof.lateFilesSelected = late, true
 		}
 		var usable bool
 		base, usable = sameOriginBase(origin, baseHref)
@@ -287,11 +324,30 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 	for _, reference := range references {
 		observe(reference, true)
 	}
+	for _, file := range late {
+		observe(file.String(), true)
+	}
 	session := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 	if store.registerIssuerDelivery(session, d) != nil {
 		return noop
 	}
 	return sync.OnceFunc(func() { store.finishIssuedRedirectDelivery(session, d) })
+}
+
+// ownFileOnly reports whether the page's own origin is the only one that
+// declared target. Lost evidence answers false, which keeps the request derived.
+func (s *issuerQueryStore) ownFileOnly(session string, target *url.URL) bool {
+	if s == nil || session == "" {
+		return false
+	}
+	digest, ok := s.pathDigest(target)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.disabled && !s.retired && digestListed(s.ownFiles[session], digest) &&
+		!digestListed(s.resources[session], digest) && !digestListed(s.derivedPaths[session], digest)
 }
 
 // resourceDerived reports whether target is known only through cross-origin
@@ -454,6 +510,70 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 		seen[key] = true
 		return true
 	}
+}
+
+// lateSameOriginFiles returns the files an HTML document declares on its own
+// origin whose path the entropy gate would refuse, up to limit, when the
+// document has at least as many links as one response may record. Past that
+// point a declared file has no same-origin link evidence, so a browser would be
+// refused files the page itself named. The caller spends what other origins
+// left of the declared-resource budget on them and records them apart, as the
+// origin's own files: link evidence, resource evidence, and everything that
+// reads either stays as it was.
+//
+// The page's links are the recorder's to keep, so their paths aren't late files and
+// spend neither limit. A Location header can use part of the link budget. The last
+// links it displaces stay under ordinary scoring.
+//
+// It scores at most issuerCookieMaxEntries distinct paths, the most one caller
+// can hold, so a page of cheap references can't buy unbounded scoring.
+func lateSameOriginFiles(body []byte, links []string, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
+	host, port, ok := issuerCookieOrigin(origin)
+	if !ok || limit <= 0 || len(links) < issuerCookieMaxSetCookies || refuses == nil {
+		return nil
+	}
+	var out []*url.URL
+	seen := make(map[string]bool)
+	htmlLinkScanFiltered(body, 0, limit, func(baseHref string, known bool) func(string) bool {
+		base, usable := sameOriginBase(origin, baseHref)
+		resolve := func(value string) (*url.URL, string, bool) {
+			ref, err := url.Parse(value)
+			if err != nil {
+				return nil, "", false
+			}
+			if !ref.IsAbs() {
+				if !known || !usable || base == nil {
+					return nil, "", false
+				}
+				ref = base.ResolveReference(ref)
+			}
+			refHost, refPort, valid := issuerCookieOrigin(ref)
+			path := issuerQueryPath(ref)
+			return ref, path, valid && refHost == host && refPort == port && len(path) <= issuerCookieMaxPairBytes
+		}
+		linked := make(map[string]bool)
+		for _, link := range links {
+			if _, path, own := resolve(link); own {
+				linked[path] = true
+			}
+		}
+		return func(value string) bool {
+			if len(seen) >= issuerCookieMaxEntries {
+				return false
+			}
+			ref, path, own := resolve(value)
+			if !own || linked[path] || seen[path] {
+				return false
+			}
+			seen[path] = true
+			if !refuses(ref) {
+				return false
+			}
+			out = append(out, ref)
+			return true
+		}
+	})
+	return out
 }
 
 // htmlResourceTags are the elements whose attributes can declare a resource.

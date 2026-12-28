@@ -186,41 +186,28 @@ func TestCanonicalPolicyHash_MCPResponseTrustOrderInvariant(t *testing.T) {
 	}
 }
 
-func TestPartialNetworkResultsPolicy(t *testing.T) {
-	const base = "version: 1\nresponse_scanning:\n  enabled: true\n  action: block\n  mcp_servers:\n    - server: browser\n      trust: untrusted\n"
-	off := loadMCPResponseTrustConfig(t, base)
-	for _, v := range []string{"", "null", "false", "true"} {
-		t.Run(v, func(t *testing.T) {
+// The option has no effect, so any config that carries it still loads, keeps
+// the same canonical policy hash, and produces no reload warnings.
+func TestPartialNetworkResultsStillLoads(t *testing.T) {
+	for _, response := range []string{"enabled: true\n  action: block", "enabled: true\n  action: warn", "enabled: false"} {
+		base := "version: 1\nresponse_scanning:\n  " + response + "\n  mcp_servers:\n    - server: browser\n      trust: untrusted\n"
+		omitted := loadMCPResponseTrustConfig(t, base)
+		if err := omitted.Validate(); err != nil {
+			t.Fatalf("%q omitted: %v", response, err)
+		}
+		for _, v := range []string{"", "null", "false", "true"} {
 			cfg := loadMCPResponseTrustConfig(t, base+"      partial_network_results: "+v+"\n")
-			want := v == "true"
-			if cfg.ResponseScanning.MCPServers[0].PartialNetworkResults != want || (off.CanonicalPolicyHash() != cfg.CanonicalPolicyHash()) != want {
-				t.Fatal("partial delivery policy or hash mismatch")
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("%q (%q): %v", response, v, err)
 			}
-			warn := func(a, b *Config) bool {
-				for _, w := range ValidateReload(a, b) {
-					if strings.Contains(w.Message, "partial network results") {
-						if !strings.Contains(w.Message, "running remote listeners") {
-							t.Fatalf("missing reload limitation: %s", w.Message)
-						}
-						return true
-					}
+			if got, want := cfg.CanonicalPolicyHash(), omitted.CanonicalPolicyHash(); got != want {
+				t.Errorf("%q (%q): CanonicalPolicyHash changed for retired no-op field:\ngot  %s\nwant %s", response, v, got, want)
+			}
+			for _, w := range append(ValidateReload(omitted, cfg), ValidateReload(cfg, omitted)...) {
+				if w.Field == "response_scanning.mcp_servers" {
+					t.Errorf("%q (%q): unexpected reload warning for retired option: %+v", response, v, w)
 				}
-				return false
 			}
-			if warn(off, cfg) != want || warn(cfg, cfg) || warn(cfg, off) {
-				t.Fatal("unexpected reload warning")
-			}
-		})
-	}
-	for _, change := range []func(*ResponseScanning){
-		func(s *ResponseScanning) { s.Action = ActionWarn },
-		func(s *ResponseScanning) { s.Enabled = false },
-		func(s *ResponseScanning) { s.MCPServers[0].Trust = ResponseTrustReasoning },
-	} {
-		cfg := loadMCPResponseTrustConfig(t, base+"      partial_network_results: true\n")
-		change(&cfg.ResponseScanning)
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "partial_network_results") {
-			t.Fatalf("expected incompatible policy error, got %v", err)
 		}
 	}
 }
