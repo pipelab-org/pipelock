@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2814,7 +2815,17 @@ func TestInstallCmdUnsupportedHostStopsBeforeInstallEnvironment(t *testing.T) {
 	}
 }
 
-func TestInstallCmdDryRunSkipsHostPreflightAndPrintsPlan(t *testing.T) {
+func TestInstallCmdDryRunChecksPlatform(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		cmd := installCmd()
+		cmd.SetArgs([]string{"--dry-run"})
+		err := cmd.Execute()
+		if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitConfig || !strings.Contains(err.Error(), "Linux") || strings.Contains(err.Error(), "sudo") {
+			t.Fatalf("expected Linux requirement before operator lookup, got %v", err)
+		}
+		return
+	}
+
 	origHost := requireContainInstallHost
 	origEnv := newContainInstallEnv
 	t.Cleanup(func() {

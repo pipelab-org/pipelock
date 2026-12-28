@@ -323,7 +323,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 		dlpMatches = appendUniqueA2ADLPFindings(dlpMatches, responseJSONCardMatches(sc, trimmed, false))
 	}
 	if result.Clean && len(dlpMatches) == 0 {
-		return jsonrpc.ScanVerdict{ID: rpc.ID, Clean: true, Assessment: result.RecoveryAssessment()}
+		return jsonrpc.ScanVerdict{ID: rpc.ID, Clean: true, Assessment: result.RecoveryAssessment(), WordingIncomplete: result.InspectionIncomplete}
 	}
 
 	return jsonrpc.ScanVerdict{
@@ -332,6 +332,8 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 		Action:     responseFindingAction(sc, opts, result.Matches, dlpMatches),
 		Matches:    result.Matches,
 		DLPMatches: dlpMatches,
+
+		WordingIncomplete: result.InspectionIncomplete,
 	}
 }
 
@@ -451,6 +453,7 @@ func scanResponseViewsWithCards(ctx context.Context, sc *scanner.Scanner, opts R
 			result.Assessment = result.Assessment.Merge(viewResult.RecoveryAssessment())
 		}
 		result.WarnedMatches = appendUniqueResponseViewMatches(result.WarnedMatches, viewResult.WarnedMatches)
+		result.InspectionIncomplete = result.InspectionIncomplete || viewResult.InspectionIncomplete
 		result.Clean = result.Clean && viewResult.Clean
 		result.Matches = appendUniqueResponseViewMatches(result.Matches, viewResult.Matches)
 		result.SuppressedMatches = appendUniqueResponseViewMatches(result.SuppressedMatches, viewResult.SuppressedMatches)
@@ -1361,6 +1364,7 @@ func ScanResponseA2A(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts)
 				verdict.Action = config.StricterAction(responseScanAction(sc, a2aOpts.ScanOpts), verdict.Action)
 			}
 		}
+		verdict.FieldAware = true
 		return verdict
 	}
 
@@ -1462,6 +1466,7 @@ func lineWithoutVerifiedCardSignature(line []byte, a2aOpts *A2AResponseOpts) []b
 }
 
 func mergeA2AResponseVerdicts(verdict, joined jsonrpc.ScanVerdict) jsonrpc.ScanVerdict {
+	verdict.WordingIncomplete = verdict.WordingIncomplete || joined.WordingIncomplete
 	if verdict.Error != "" || joined.Clean {
 		if verdict.Error == "" && verdict.Clean && joined.Clean {
 			// The field-aware A2A verdict carries no wording assessment; the
@@ -1591,6 +1596,7 @@ func a2aScanToVerdict(rpcID json.RawMessage, result A2AScanResult) jsonrpc.ScanV
 		Matches:           matches,
 		DLPMatches:        result.DLPFindings,
 		TaintFindingKinds: taintFindingLabels(A2ATaintFindingKinds(result)),
+		WordingIncomplete: result.InspectionIncomplete,
 	}
 }
 

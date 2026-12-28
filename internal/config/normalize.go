@@ -1170,7 +1170,7 @@ func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
 	if p.Bundle != "" {
 		return false
 	}
-	for _, builtIn := range defaultDLPPatternSet {
+	for _, builtIn := range slices.Concat(defaultDLPPatternSet, presetOnlyDLPPatterns) {
 		if p.Name == builtIn.Name {
 			return p.Regex == builtIn.Regex &&
 				p.Severity == builtIn.Severity &&
@@ -1182,6 +1182,21 @@ func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
 		}
 	}
 	return false
+}
+
+// IsShippedDLPPatternName reports whether name is one Pipelock ships, so it can
+// be shown where an operator's or a bundle's own wording can't be trusted.
+// Detectors that match proxy-held values (environment variables, secrets file,
+// canaries) stay out so an agent refusal cannot confirm a match against them.
+func IsShippedDLPPatternName(name string) bool {
+	switch name {
+	case "BIP-39 Seed Phrase", "URL Userinfo Entropy", "Hostname Exfiltration":
+		return true
+	}
+	named := func(p DLPPattern) bool { return p.Name == name }
+	return slices.ContainsFunc(defaultDLPPatternSet, named) ||
+		slices.ContainsFunc(coreOnlyDLPPatterns, named) ||
+		slices.ContainsFunc(presetOnlyDLPPatterns, named)
 }
 
 // mergeResponsePatterns merges default response scanning patterns with user-defined patterns.

@@ -144,6 +144,14 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	// values so neither one hashes like the old omitted section.
 	builtIn := c.BuiltInLanguageRulesRequested()
 	view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &builtIn, Action: c.OperatorLanguageMode()}
+	// Image admission, metadata removal and SVG defaults changed together.
+	// Hash their effective values so omission cannot retain the earlier policy's
+	// identity, and spelling out today's defaults produces the same hash.
+	stripImageMetadata := c.MediaPolicy.ShouldStripImageMetadata()
+	view.MediaPolicy.StripImageMetadata = &stripImageMetadata
+	deliverCheckedSVG := c.MediaPolicy.ShouldDeliverCheckedSVG()
+	view.MediaPolicy.DeliverCheckedSVG = &deliverCheckedSVG
+	view.MediaPolicy.AllowedImageTypes = sortedCopy(c.MediaPolicy.EffectiveAllowedImageTypes())
 
 	// Transport structs (FetchProxy, ForwardProxy, WebSocketProxy,
 	// ReverseProxy) stay in the canonical view because they carry
@@ -517,6 +525,10 @@ func canonicalMCPResponseServers(entries []MCPResponseServerTrust) []MCPResponse
 		return nil
 	}
 	out := append([]MCPResponseServerTrust(nil), entries...)
+	for i := range out {
+		// Retired no-op: accepted for older configs, has no effect on enforcement.
+		out[i].PartialNetworkResults = false
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Server == out[j].Server {
 			return out[i].Trust < out[j].Trust

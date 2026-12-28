@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
@@ -108,8 +109,9 @@ type explainEventReport struct {
 	SavedReceipt *savedEventReceipt `json:"saved_receipt,omitempty"`
 
 	// actionID and requestID link the reported event to its signed record.
-	actionID  string
-	requestID string
+	actionID     string
+	requestID    string
+	mcpTransport string
 
 	// Only the proxy's route fields identify which side it blocked. Older
 	// MCP events without a direction must not look like request refusals.
@@ -118,6 +120,10 @@ type explainEventReport struct {
 	// secretNames are the pattern names a body refusal's reason starts with,
 	// set only when this config knows every one of them.
 	secretNames string
+
+	// hook is set for a tool call an agent hook refused. No request passed
+	// through Pipelock, and hooks sign nothing.
+	hook bool
 
 	// unfinished is set when a body or DLP refusal is recorded as an
 	// infrastructure error: inspection stopped and no finding was recorded.
@@ -167,13 +173,16 @@ func explainEventCmd() *cobra.Command {
 	var blockedOnly bool
 	var limit int
 	var receiptOut string
+	var since, until string
 
 	cmd := &cobra.Command{
 		Use:   "event [id]",
 		Short: "Show what Pipelock recently did, or explain one event by id",
 		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
 latest first, with each one's result, reason and id. Add --blocked to list the
-latest blocks, including withheld replies.
+latest blocks, including withheld replies. Add --since and --until when you know
+roughly when something happened. The list also has tool calls that a Claude Code
+or Cursor hook refused. Hooks do not record the calls they allow.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
@@ -192,15 +201,20 @@ to the requested event.
 
 The audit log is not signed. --save-receipt writes the signed record of that one
 decision to a new file, after checking its signature, and prints the command
-anyone with Pipelock can use to check the file offline.
+anyone with Pipelock can use to check the file offline. Tool calls refused by a
+hook have no signed record to save.
 
 Without --config, the saved Pipelock config is used when there is one.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit")) {
-				return errors.New("--blocked and --limit list recent requests; leave out the id to use them")
+			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || cmd.Flags().Changed("since") || cmd.Flags().Changed("until")) {
+				return errors.New("--blocked, --limit, --since and --until list recent requests; leave out the id to use them")
+			}
+			window, err := parseEventWindow(since, until, time.Now())
+			if err != nil {
+				return err
 			}
 			if len(args) == 0 && receiptOut != "" {
 				return errors.New("--save-receipt needs the id of one event; run 'pipelock explain event' to list ids")
@@ -242,7 +256,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if len(args) == 0 {
 				return runRecentEvents(cmd, recentEventsOptions{
 					logPath: logPath, explicitLog: auditLog != "", configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
-					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
+					limit: limit, window: window, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
 			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
@@ -286,7 +300,9 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
 	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies")
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
-	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file")
+	cmd.Flags().StringVar(&since, "since", "", "list only what happened after this time: 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\" (local time)")
+	cmd.Flags().StringVar(&until, "until", "", "list only what happened before this time (same forms as --since)")
+	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file (not for hook refusals, which are unsigned)")
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	return cmd
@@ -446,11 +462,25 @@ type explainEventCorrelation struct {
 	mayHaveSent            bool
 	sawRequestCancellation bool
 
+	// A list limited to a time window describes only the lines inside it.
+	// outside counts this request's other lines, and openedOutside is set when
+	// one of them opened an encrypted connection.
+	outside       int
+	openedOutside bool
+
 	// warned is the first flagged event and delivered the first intercepted
 	// request that reached its destination. Either describes the request better
 	// than an opening line does, so a finding is never hidden behind an allow.
 	warned, delivered               *explainEventReport
 	warnedSummary, deliveredSummary explainEventCorrelatedEvent
+}
+
+// addOutside notes a line of this request that is outside the listed window. It
+// never supplies the result, but it can rule out a claim that nothing was sent.
+func (c *explainEventCorrelation) addOutside(raw map[string]any) {
+	c.outside++
+	c.mayHaveSent = true
+	c.openedOutside = c.openedOutside || eventFieldString(raw, "event") == string(audit.EventTunnelOpen)
 }
 
 func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer explainEventSanitizer) {
@@ -582,7 +612,7 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		primary = c.blockSummary
 	case c.warned != nil:
 		report, primary = *c.warned, c.warnedSummary
-	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
+	case c.delivered != nil && (c.openedOutside || explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
 	}
 	// Without timing, a cancellation can describe the handshake or an inner
@@ -759,12 +789,17 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	}
 	if eventName == string(audit.EventBlocked) {
 		report.mcpDirection = explainEventMCPDirection(raw, scannerName, matchedField)
+		if raw["protocol"] == "mcp" {
+			report.mcpTransport = eventFieldString(raw, "transport")
+		}
+		report.hook = raw["protocol"] == audit.ProtocolHook
 	}
 	// Refresh only the old built-in hint. Preserve operator-specific advice
 	// and never rewrite the original audit log.
 	const oldMCPHint = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
 	stale := scannerName == scanner.AuditMCPResponseInspection && eventFieldString(raw, "remediation_hint") == oldMCPHint
-	if scannerName != "" && (report.RemediationHint == "" || stale) {
+	hookSecret := report.hook && audit.HookFoundSecret(scannerName) && !report.unfinished
+	if scannerName != "" && !hookSecret && (report.RemediationHint == "" || stale) {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
 		report.RemediationHint = sanitizer.field(guidance.OperatorKnob)
 	}
@@ -1316,10 +1351,17 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 			_, _ = fmt.Fprintf(w, "note: %d other recorder session(s) could not be read; this event's own record was found and checked\n", saved.UnreadSessions)
 		}
 		_, _ = fmt.Fprintf(w, "Signed record saved to %s (%s). Its signature was checked.\n", terminalDisplay(saved.Path), terminalDisplay(saved.Verdict))
+		if report.mcpTransport != "" && report.requestID != "" {
+			_, _ = fmt.Fprintf(w, "The audit log links request %s to signed action %s. Look for this action ID when you verify the file.\n", terminalDisplay(report.requestID), terminalDisplay(saved.ActionID))
+		}
 		_, _ = fmt.Fprintln(w, "Anyone with Pipelock can check that file, offline, with:")
 		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", terminalDisplay(cliutil.QuoteCommandArg(saved.Path, runtime.GOOS)), saved.SignerKey)
 		_, _ = fmt.Fprintln(w, "The long value identifies this Pipelock. Give it to them separately from the file.")
 		_, _ = fmt.Fprintln(w, "The record shows what this Pipelock decided. It says nothing about traffic that went around it.")
+		return
+	}
+	if report.hook {
+		_, _ = fmt.Fprintln(w, "This report comes from the audit log, which is not signed. Hooks make no signed record.")
 		return
 	}
 	_, _ = fmt.Fprintln(w, "This report comes from the audit log, which is not signed. For a signed record of")

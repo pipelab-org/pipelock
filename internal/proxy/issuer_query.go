@@ -116,6 +116,11 @@ type issuerQueryStore struct {
 	// cross-origin permission into a fresh root.
 	resources    map[string][][32]byte
 	derivedPaths map[string][][32]byte
+	// ownFiles holds files a root page declared on its own origin after its
+	// link budget ran out (lateSameOriginFiles). They get a declared resource's
+	// narrow relief, but they aren't a grant from another origin, so
+	// resourceDerived never reads them.
+	ownFiles map[string][][32]byte
 	// documents holds keyed digests of the origins that served the session an
 	// HTML document. A request's page-origin value is accepted only for an
 	// origin in this list, so a header the agent wrote cannot name one.
@@ -172,6 +177,7 @@ func newIssuerQueryGeneration(ledger *issuerIDLedger, numericLedger *issuerNumer
 		urls:           make(map[string][][32]byte),
 		resources:      make(map[string][][32]byte),
 		derivedPaths:   make(map[string][][32]byte),
+		ownFiles:       make(map[string][][32]byte),
 		documents:      make(map[string][][32]byte),
 		locations:      make(map[string][]issuedLocationEntry),
 		ids:            make(map[string]*issuerIDCache),
@@ -279,6 +285,7 @@ func (s *issuerQueryStore) admitSessionLocked(session string) {
 	delete(s.urls, oldest)
 	delete(s.resources, oldest)
 	delete(s.derivedPaths, oldest)
+	delete(s.ownFiles, oldest)
 	delete(s.documents, oldest)
 	delete(s.locations, oldest)
 	// ID history has its own bounded admission and must outlive query LRU
@@ -920,7 +927,11 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 		if mintResources {
 			resourceLimit = resourceRemaining
 		}
-		links, resources, baseHref, baseKnown := htmlLinkScan(body, remaining, resourceLimit, response.Request.URL)
+		linkLimit := remaining
+		if mintResources {
+			linkLimit = issuerCookieMaxSetCookies
+		}
+		links, resources, baseHref, baseKnown := htmlLinkScan(body, linkLimit, resourceLimit, response.Request.URL)
 		docBase, usable := sameOriginBase(response.Request.URL, baseHref)
 		// usableLink reports whether the browser's resolution of a reference
 		// is known. A base Pipelock cannot honor, or cannot see, makes a
@@ -933,7 +944,9 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			ref, err := url.Parse(link)
 			return err == nil && ref.IsAbs()
 		}
-		for _, link := range links {
+		// Location can spend query slots before the body. Keep that link
+		// evidence budget, but count the page's links independently of it.
+		for _, link := range links[:min(len(links), remaining)] {
 			if !usableLink(link) {
 				continue
 			}
@@ -946,6 +959,17 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			}
 			base = docBase
 			observeResource(resource)
+		}
+		if mintResources {
+			// Last, because this scores paths: a client can follow a link as
+			// soon as the page arrives.
+			late := proof.lateFiles
+			if !proof.lateFilesSelected {
+				late = lateSameOriginFiles(body, links, resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses)
+			}
+			for _, file := range late {
+				store.rememberOwnFile(session, file, time.Now())
+			}
 		}
 		return
 	}

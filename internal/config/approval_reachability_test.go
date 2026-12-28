@@ -4,6 +4,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -744,5 +745,94 @@ func TestAssessApprovalReachability_MCPBaselineAskAuditModeObserved(t *testing.T
 		if !a.AuditObserved || !strings.Contains(a.Detail, "observed as warn while enforce=false") {
 			t.Errorf("%s audit baseline ask = %+v, want AuditObserved=true with audit-mode detail", surface, a)
 		}
+	}
+}
+
+func TestAssessApprovalReachability_RuntimeSurfacesMarksExplicitAskWarn(t *testing.T) {
+	cfg := Defaults()
+	cfg.Taint.Enabled = false
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = ActionAsk
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
+	cfg.BehavioralBaseline.DeviationAction = ActionAsk
+	cfg.MCPInputScanning.Enabled = true
+	cfg.MCPInputScanning.Action = ActionBlock
+	cfg.Defer.Enabled = true
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{Name: "defer-writes", ToolPattern: "^write_", Action: ActionDefer}}
+
+	// Full-config doctor context keeps ExplicitAskWarn false on shared MCP
+	// response/baseline ask and unsupported-transport defer notices.
+	unscoped := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
+	unscopedByKey := make(map[string]ApprovalSurfaceAssessment, len(unscoped))
+	for _, a := range unscoped {
+		unscopedByKey[a.Surface+"/"+a.Producer] = a
+	}
+	for _, key := range []string{
+		"mcp_http_listener/response_scanning",
+		"mcp_http_listener/mcp_input_or_baseline",
+		"mcp_http_listener/defer",
+		"mcp_ws/response_scanning",
+		"mcp_ws/mcp_input_or_baseline",
+		"mcp_ws/defer",
+	} {
+		if a, ok := unscopedByKey[key]; !ok || a.ExplicitAskWarn {
+			t.Errorf("unscoped %s = (%+v, ok=%v), want ExplicitAskWarn=false", key, a, ok)
+		}
+	}
+
+	// Multi-surface runtime scoping (e.g., pipelock run --mcp-listen) must mark
+	// explicit asks and unsupported defer on every included MCP surface.
+	scoped := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurfaces: []string{"forward_http", "mcp_stdio", "mcp_http_upstream", "mcp_http_listener", "mcp_ws"},
+	})
+	scopedByKey := make(map[string]ApprovalSurfaceAssessment, len(scoped))
+	for _, a := range scoped {
+		scopedByKey[a.Surface+"/"+a.Producer] = a
+	}
+	for _, key := range []string{
+		"mcp_stdio/response_scanning",
+		"mcp_stdio/mcp_input_or_baseline",
+		"mcp_http_upstream/response_scanning",
+		"mcp_http_upstream/mcp_input_or_baseline",
+		"mcp_http_listener/response_scanning",
+		"mcp_http_listener/mcp_input_or_baseline",
+		"mcp_http_listener/defer",
+		"mcp_ws/response_scanning",
+		"mcp_ws/mcp_input_or_baseline",
+		"mcp_ws/defer",
+	} {
+		if a, ok := scopedByKey[key]; !ok || !a.ExplicitAskWarn {
+			t.Errorf("RuntimeSurfaces %s = (%+v, ok=%v), want ExplicitAskWarn=true", key, a, ok)
+		}
+	}
+}
+
+// Defaults share one line at start. A check the operator set to ask, or a defer
+// rule, keeps its full notice on every surface.
+func TestStartupApprovalNotices(t *testing.T) {
+	unreachable := ApprovalAnswerabilityUnreachableClosed
+	taint := ApprovalSurfaceAssessment{Surface: "forward_http", Producer: "taint", Answerability: unreachable, Detail: "taint detail"}
+	tunnel := ApprovalSurfaceAssessment{Surface: "connect_passthrough", Producer: "transport", Answerability: ApprovalAnswerabilityUnsupportedOpaque, Detail: "tunnel detail"}
+	ask := ApprovalSurfaceAssessment{Surface: "fetch", Producer: "response_scanning", Answerability: unreachable, ExplicitAskWarn: true, Detail: "ask detail"}
+	hold := ApprovalSurfaceAssessment{Surface: "mcp_stdio", Producer: "defer", Answerability: unreachable, Detail: "defer detail"}
+	reachable := ApprovalSurfaceAssessment{Surface: "mcp_stdio", Producer: "taint", Answerability: ApprovalAnswerabilityOperatorAPIGrant, Detail: "reachable"}
+	for _, tc := range []struct {
+		name string
+		in   []ApprovalSurfaceAssessment
+		want []string
+	}{
+		{"nothing to say", []ApprovalSurfaceAssessment{reachable}, nil},
+		{"defaults only", []ApprovalSurfaceAssessment{taint, tunnel}, []string{ApprovalStartupNotice}},
+		{"operator choices only", []ApprovalSurfaceAssessment{ask, hold}, []string{"fetch/response_scanning: ask detail", "mcp_stdio/defer: defer detail"}},
+		{"both", []ApprovalSurfaceAssessment{taint, ask}, []string{"fetch/response_scanning: ask detail", ApprovalStartupNotice}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StartupApprovalNotices(tc.in); !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

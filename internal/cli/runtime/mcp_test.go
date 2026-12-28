@@ -630,7 +630,7 @@ func TestRecoverDeferredActionsBlocksPendingJournal(t *testing.T) {
 	}
 
 	var log bytes.Buffer
-	if err := recoverDeferredActions(manager, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+	if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 		t.Fatalf("recoverDeferredActions: %v", err)
 	}
 	pending, err = deferred.PendingJournal(manager.JournalPath())
@@ -703,7 +703,7 @@ func TestRecoverDeferredActionsRunsWithoutLiveManager(t *testing.T) {
 	}
 
 	var log bytes.Buffer
-	if err := recoverDeferredActions(nil, manager.JournalPath(), mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
+	if err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcp.MCPProxyOpts{ReceiptEmitter: emitter, PolicyHash: runtimeTestPolicyHash}, &log); err != nil {
 		t.Fatalf("recoverDeferredActions without manager: %v", err)
 	}
 	if err := rec.Close(); err != nil {
@@ -2294,5 +2294,449 @@ func TestMCPProxyCmdRejectsBestEffortFlagsInRemoteModes(t *testing.T) {
 				t.Fatalf("mcp proxy %v error = %v, want remote-mode sandbox refusal", tt.args, err)
 			}
 		})
+	}
+}
+
+func TestMCPDeferredJournalOwnership(t *testing.T) {
+	cfg := config.Defaults()
+	// Leave room for both competing starts to reach the bounded lock wait.
+	cfg.Defer.TimeoutSeconds = 60
+	cfg.FlightRecorder.Dir = t.TempDir()
+	path := deferJournalPath(cfg)
+	start := func(manager *deferred.Manager) (func(), error) {
+		journal, err := lockLegacyDeferJournal(cfg, manager)
+		if err != nil {
+			return nil, err
+		}
+		if err := journal.recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+			_ = journal.close()
+			return nil, err
+		}
+		return func() { _ = journal.close() }, nil
+	}
+	for range 2 {
+		closeJournal, err := start(buildDeferManager(cfg, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeJournal)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ordinary wrappers created a journal: %v", err)
+	}
+	// A settled journal is locked only for replay. Keep both launches
+	// alive while a new owner takes over the same directory below.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		stop, err := start(buildDeferManager(cfg, nil))
+		if err != nil {
+			t.Fatalf("recovery-only launch: %v", err)
+		}
+		t.Cleanup(stop)
+	}
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	cfg.MCPToolPolicy.Rules = nil
+	cfg.FlightRecorder.Enabled = true
+	manager := buildDeferManager(cfg, nil)
+	stop, err := start(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
+	defer stop()
+	if err := manager.Hold(deferred.HeldAction{
+		DeferID: "held", ActionID: "live", Target: "echo", Surface: deferred.SurfaceMCPStdio,
+		Method: "tools/call", SizeBytes: 1, Resolve: func(deferred.Resolution) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || len(before) == 0 {
+		t.Fatalf("journal: %v", err)
+	}
+	for _, enabled := range []bool{true, false} {
+		cfg.MCPToolPolicy.Enabled = enabled
+		cfg.Defer.Enabled = enabled
+		if _, err := start(buildDeferManager(cfg, nil)); err == nil || !strings.Contains(err.Error(), "another proxy") {
+			t.Fatalf("competing startup with defer enabled=%v: %v", enabled, err)
+		}
+	}
+	if after, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("competing proxy modified live journal: %v", err)
+	}
+	stop()
+	if err := manager.RecordRestartRecovery(deferred.HeldAction{DeferID: "held"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("callback after journal release: %v", err)
+	}
+	// Recovery still needs a signer after the owner exits, even when the
+	// new config turns recording off. Failed recovery must release the lock.
+	for _, recording := range []bool{false, true} {
+		cfg.FlightRecorder.Enabled = recording
+		if _, err := start(buildDeferManager(cfg, nil)); !errors.Is(err, mcp.ErrReceiptRequired) {
+			t.Fatalf("startup without a recovery signer (recording=%v): %v", recording, err)
+		}
+		if after, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("unsigned recovery changed the journal (recording=%v): %v", recording, err)
+		}
+	}
+}
+
+func TestMCPDeferredJournalOwnershipBeforeEvidence(t *testing.T) {
+	dir := t.TempDir()
+	_, key := writeReceiptSigningKey(t)
+	path := writeMCPProxyConfig(t, dir, key, true)
+	owner, _, err := recorder.LockDeferredJournal(filepath.Join(dir, "deferred-actions.jsonl"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	// Even a recovery-only launch must check for a live owner before
+	// starting a signed session or reporting interrupted recording.
+	stdout, _, err := runMCPProxyCommand(t, path)
+	if err == nil || !strings.Contains(err.Error(), "another proxy") || strings.Contains(stdout, `"jsonrpc"`) {
+		t.Fatalf("expected contention before serving MCP, got stdout=%q err=%v", stdout, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, egressEvidenceSubdir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused proxy opened egress evidence: %v", err)
+	}
+	if len(loadActionReceipts(t, dir)) != 0 {
+		t.Fatal("refused proxy opened a signed receipt session")
+	}
+}
+
+func TestMCPProxyRefusesUnsupportedDeferBeforeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		surface string
+		args    []string
+	}{
+		{deferred.SurfaceMCPWS, []string{"--upstream", "ws://" + testport.Addr(t)}},
+		{deferred.SurfaceMCPHTTPListener, []string{"--listen", testport.Addr(t), "--upstream", "http://" + testport.Addr(t)}},
+	} {
+		t.Run(tc.surface, func(t *testing.T) {
+			dir := t.TempDir()
+			evidence := filepath.Join(dir, "recorder")
+			path := filepath.Join(dir, "policy.yaml")
+			policy := fmt.Sprintf("flight_recorder:\n  enabled: true\n  dir: %q\n", evidence) +
+				"mcp_tool_policy:\n  enabled: true\n  action: defer\n  defer_resolver_profiles:\n    approve:\n      exec: [\"unused\"]\n" +
+				"  rules:\n    - name: hold\n      tool_pattern: ^echo$\n      resolution_policy:\n        resolver_profile: approve\n        allow_on:\n          approval: true\n"
+			if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := mcpProxyCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetIn(strings.NewReader(""))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"--config", path}, tc.args...))
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "defer is not yet supported on "+tc.surface) {
+				t.Fatalf("expected the unsupported surface refusal, got %v", err)
+			}
+			if _, err := os.Stat(evidence); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused launch opened evidence: %v", err)
+			}
+		})
+	}
+}
+
+// Clients start several wrappers at once. One that cannot hold calls must not
+// keep the journal lock while it opens its signed session.
+func TestMCPDeferredJournalOwnershipParallelStarts(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
+	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
+	for name, content := range map[string]string{"settled": settled, "pending": held} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var launches []*legacyDeferJournal
+			for range 2 {
+				journal, err := lockLegacyDeferJournal(cfg, nil)
+				if err != nil {
+					t.Fatalf("parallel start: %v", err)
+				}
+				defer func() { _ = journal.close() }()
+				launches = append(launches, journal)
+			}
+			if name == "settled" {
+				return
+			}
+			// A new owner may take over before replay. Its holds are off limits.
+			owner, _, err := recorder.LockDeferredJournal(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = launches[0].recover(mcp.MCPProxyOpts{}, io.Discard)
+			if closeErr := owner.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err == nil || !strings.Contains(err.Error(), "another proxy") {
+				t.Fatalf("replay ignored a live owner: %v", err)
+			}
+			// A sibling that already closed the call leaves nothing to replay.
+			if err := os.WriteFile(path, []byte(settled), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := launches[1].recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+				t.Fatalf("replayed a call a sibling had closed: %v", err)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipRecheck(t *testing.T) {
+	for _, initial := range []string{"absent", "settled"} {
+		t.Run(initial, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if initial == "settled" {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			journal, err := lockLegacyDeferJournal(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = journal.close() }()
+			// A sibling starts and leaves a hold while this launch opens its session.
+			owner, _, err := recorder.LockDeferredJournal(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = owner.WriteString(`{"defer_id":"late","action_id":"call","state":"deferred_held"}` + "\n")
+			if closeErr := owner.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := journal.recover(mcp.MCPProxyOpts{}, io.Discard); !errors.Is(err, mcp.ErrReceiptRequired) {
+				t.Fatalf("missed new hold without signer: %v", err)
+			}
+			if pending, err := deferred.PendingJournal(path); err != nil || len(pending) != 1 {
+				t.Fatalf("pending=%d, err=%v", len(pending), err)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipDisappeared(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Dir = t.TempDir()
+	path := deferJournalPath(cfg)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := lockLegacyDeferJournal(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = journal.close() }()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.recover(mcp.MCPProxyOpts{}, io.Discard); err == nil || !strings.Contains(err.Error(), "disappeared") {
+		t.Fatalf("missing journal: %v", err)
+	}
+}
+
+func TestMCPDeferredJournalOwnershipIncompleteEntry(t *testing.T) {
+	for _, owner := range []bool{false, true} {
+		cfg := config.Defaults()
+		cfg.FlightRecorder.Dir = t.TempDir()
+		cfg.FlightRecorder.Enabled = true
+		cfg.MCPToolPolicy.Enabled = true
+		cfg.MCPToolPolicy.Action = config.ActionDefer
+		cfg.Defer.Enabled = true
+		path := deferJournalPath(cfg)
+		const torn = `{"state":`
+		if err := os.WriteFile(path, []byte(torn), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var manager *deferred.Manager
+		if owner {
+			manager = buildDeferManager(cfg, nil)
+		}
+		journal, err := lockLegacyDeferJournal(cfg, manager)
+		if err == nil {
+			_ = journal.close()
+			t.Fatalf("owner=%t: accepted incomplete journal before opening a signed session", owner)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
+			!strings.Contains(err.Error(), "preserve the journal and its signed receipts") {
+			t.Fatalf("owner=%t: missing recovery guidance: %v", owner, err)
+		}
+		if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != torn {
+			t.Fatalf("owner=%t: changed incomplete journal: %q, %v", owner, data, err)
+		}
+	}
+}
+
+// An allow row without its newline never released its call. Both kinds of
+// launch must close it with one signed block before serving.
+func TestMCPDeferredJournalOwnershipUnconfirmedAllow(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held","target":"tool","surface":"mcp_stdio","method":"tools/call"}`
+	journalBytes := held + "\n" + strings.Replace(held, "deferred_held", "resolved_allow", 1)
+	for _, owner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owner=%t", owner), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Dir = dir
+			cfg.FlightRecorder.Enabled = true
+			cfg.MCPToolPolicy.Enabled = true
+			cfg.MCPToolPolicy.Action = config.ActionDefer
+			cfg.Defer.Enabled = true
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(journalBytes), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, priv, err := signing.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts := filepath.Join(dir, "receipts")
+			rec, err := recorder.New(recorder.Config{Enabled: true, Dir: receipts, CheckpointInterval: 1000}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+			emitter := receipt.NewEmitter(receipt.EmitterConfig{
+				Recorder: rec, PrivKey: priv, ConfigHash: "config-hash", Principal: "local", Actor: "pipelock",
+			})
+			// Windows cannot remove the temporary directory while this is open.
+			t.Cleanup(func() { _ = emitter.AbortNativeAEL() })
+			opts := mcp.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash, ReceiptEmitter: emitter}
+			// The second start must find nothing left to close.
+			for range 2 {
+				var manager *deferred.Manager
+				if owner {
+					manager = buildDeferManager(cfg, nil)
+				}
+				journal, err := lockLegacyDeferJournal(cfg, manager)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(journal.recover(opts, io.Discard), journal.close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if pending, err := deferred.PendingJournal(path); err != nil || len(pending) != 0 {
+				t.Fatalf("pending=%d, err=%v", len(pending), err)
+			}
+			records := readRuntimeActionRecords(t, receipts)
+			if len(records) != 1 || records[0].Verdict != config.ActionBlock {
+				t.Fatalf("records = %+v, want one block", records)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
+	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
+	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
+	for _, tc := range []struct {
+		name, journal, wantErr string
+	}{
+		{"settled", settled, ""},
+		{"pending", held, "restore write access"},
+		{"malformed", "{\n", "reading deferred action journal"},
+		{"torn", settled + "{", "incomplete entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Enabled = false
+			cfg.FlightRecorder.Dir = t.TempDir()
+			path := deferJournalPath(cfg)
+			if err := os.WriteFile(path, []byte(tc.journal), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			if f, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0); err == nil {
+				_ = f.Close()
+				t.Skip("test user can write read-only files")
+			}
+			if tc.name == "settled" {
+				if owner, _, err := recorder.LockDeferredJournal(path, true); err == nil {
+					_ = owner.Close()
+					t.Fatal("a new owner still needs write access")
+				} else if !strings.Contains(err.Error(), "restore write access") || !strings.Contains(err.Error(), "defer policy") {
+					t.Fatalf("missing startup remedy: %v", err)
+				}
+			}
+			journal, err := lockLegacyDeferJournal(cfg, nil)
+			if err == nil {
+				defer func() { _ = journal.close() }()
+				if tc.wantErr != "" {
+					t.Fatal("must refuse before a signed session can open")
+				}
+				err = journal.recover(mcp.MCPProxyOpts{}, io.Discard)
+			}
+			if tc.name == "pending" {
+				// Write access can also disappear between the check and replay.
+				late := &legacyDeferJournal{path: path, existed: true}
+				if err := late.recover(mcp.MCPProxyOpts{}, io.Discard); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("replay without write access: %v", err)
+				}
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("read-only replay: got %v, want %q", err, tc.wantErr)
+			}
+			if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != tc.journal {
+				t.Fatalf("read-only journal changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestMCPDeferredJournalOwnershipRecordingOff(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Dir = t.TempDir()
+	cfg.FlightRecorder.Enabled = false
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	cfg.MCPToolPolicy.Rules = nil
+	cfg.Defer.Enabled = true
+	manager := buildDeferManager(cfg, nil)
+	first, err := lockLegacyDeferJournal(cfg, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.close() }()
+	if err := first.recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the manager directly, independently of the transport's
+	// required defer receipt. A non-owner must never publish a hold.
+	defer manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
+	err = manager.Hold(deferred.HeldAction{DeferID: "one", ActionID: "call", Resolve: func(deferred.Resolution) {}})
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("non-owner hold: %v", err)
+	}
+	if _, err := os.Stat(deferJournalPath(cfg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("non-owner wrote a journal: %v", err)
+	}
+	cfg.FlightRecorder.Enabled = true
+	second, err := lockLegacyDeferJournal(cfg, buildDeferManager(cfg, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.close() }()
+	if err := second.recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+		t.Fatalf("unexpected recovery: %v", err)
 	}
 }

@@ -158,3 +158,19 @@ func TestContainmentMetricsExposureAllowsSourceDeniesOnAnythingUnusable(t *testi
 		})
 	}
 }
+
+func TestUsesManagedMetrics(t *testing.T) {
+	cfg := Defaults()
+	cfg.MetricsListen = "127.0.0.1:9091"
+	if cfg.UsesManagedMetrics() {
+		t.Fatal("ordinary listener was treated as managed")
+	}
+	cfg.Containment.MetricsExposure = validExposure(time.Now())
+	if !cfg.UsesManagedMetrics() {
+		t.Fatal("listener with a managed exposure policy was missed")
+	}
+	cfg.MetricsListen = ""
+	if cfg.UsesManagedMetrics() {
+		t.Fatal("disabling the listener should allow a standalone proxy")
+	}
+}

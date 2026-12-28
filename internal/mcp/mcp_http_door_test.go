@@ -383,6 +383,83 @@ func TestHTTPListener_DoorReceiptCaller(t *testing.T) {
 	}
 }
 
+func TestHTTPListener_DoorReplyDelivery(t *testing.T) {
+	fixture := newDoorFixture(t, config.MCPDoorJWT)
+	opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, "mcp_http_listener")
+	opts.ListenerDoor = fixture.verifier
+	opts.Scanner = noLanguageScanner(t, languageOwnRule)
+	const sample = "sample result"
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		id := calls.Add(1)
+		text := sample
+		if id == 2 {
+			text = languageOwnPhrase
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, toolResultLine(int(id), text))
+	}))
+	defer upstream.Close()
+	base, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+	token := fixture.token("a")
+	for id := 1; id <= 3; id++ {
+		resp := doorRPC(t, base, http.MethodPost, token, principalControlToolCall(id, "read_sample", ""), nil)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || int(calls.Load()) != id {
+			t.Fatalf("request %d: HTTP %d, %d calls, read error %v", id, resp.StatusCode, calls.Load(), err)
+		}
+		var reply struct {
+			ID     int
+			Error  json.RawMessage
+			Result *struct{ Content []struct{ Text string } }
+		}
+		if err := json.Unmarshal(body, &reply); err != nil || reply.ID != id {
+			t.Fatalf("request %d: invalid reply %s (%v)", id, body, err)
+		}
+		if id == 2 {
+			assertLocalMCPErrors(t, string(body), "2")
+			if reply.Result != nil || bytes.Contains(body, []byte(languageOwnPhrase)) {
+				t.Fatal("withheld result reached the client")
+			}
+		} else if reply.Error != nil || reply.Result == nil || len(reply.Result.Content) != 1 || reply.Result.Content[0].Text != sample {
+			t.Fatalf("request %d: expected the sample, got %s", id, body)
+		}
+	}
+
+	// All three deliveries completed. The middle one delivered a denial.
+	actions := localMCPReceiptActions(t, writer, observer.dir)
+	assertLocalMCPDeliveries(t, actions, "1", "2", "3")
+	sends := make(map[string]string)
+	var blocks int
+	for _, a := range actions {
+		caller := a.Caller
+		if caller.Authn != "mcp_door_verified" || caller.Subject != "a" || caller.ClientID != "cloud" ||
+			caller.Issuer != doorTestIssuer || caller.Resource != doorTestResource {
+			t.Fatalf("request %s: wrong caller on %s/%s: %+v", a.RequestID, a.EffectBoundary, a.Phase, caller)
+		}
+		if a.EffectBoundary == mcpUpstreamSendBoundary && a.Phase == "intent" {
+			if sends[a.RequestID] != "" {
+				t.Fatalf("duplicate upstream send: %+v", a)
+			}
+			sends[a.RequestID] = a.ActionID
+		}
+		if a.Phase == "outcome" && a.OutcomeClass != "completed" {
+			t.Fatalf("unexpected outcome: %+v", a)
+		}
+		if a.Phase == "decision" && a.Verdict == config.ActionBlock {
+			blocks++
+			if a.RequestID != "2" || a.EffectBoundary != mcpDownstreamDeliveryBoundary ||
+				a.ParentActionID == "" || a.ParentActionID != sends["2"] {
+				t.Fatalf("block did not identify the second upstream reply: %+v", a)
+			}
+		}
+	}
+	if len(sends) != 3 || blocks != 1 {
+		t.Fatalf("got %d sends and %d blocks, want 3 sends and 1 block", len(sends), blocks)
+	}
+}
+
 func TestHTTPListener_DoorCredentialConsumptionAndDiscovery(t *testing.T) {
 	for _, mode := range []string{config.MCPDoorJWT, config.MCPDoorIntrospection} {
 		t.Run(mode, func(t *testing.T) {

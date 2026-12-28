@@ -472,8 +472,7 @@ type MCPProxyOpts struct {
 	// ResponseTrustClass is the effective trust class for this server's MCP
 	// responses. Empty is treated as "untrusted" and fails closed. Set from
 	// response_scanning.mcp_servers when --server-name matches an entry.
-	ResponseTrustClass    string
-	PartialNetworkResults bool // Explicit opt-in for local stdio network listings.
+	ResponseTrustClass string
 	// ResponseTrustClassFn returns the current response trust class for
 	// hot-reload-aware proxy surfaces. Nil falls back to ResponseTrustClass.
 	ResponseTrustClassFn func() string

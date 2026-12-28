@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -45,6 +47,9 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if strings.EqualFold(filepath.Ext(out), ".jsonl") {
 		return nil, errors.New("--save-receipt writes one record, and verify-receipt reads a .jsonl file as a whole chain; use a name ending in .json")
 	}
+	if report.hook {
+		return nil, errors.New("no signed record: hooks refuse tool calls without signing anything, so the audit log entry is all there is")
+	}
 	fr := cfg.FlightRecorder
 	if fr.Dir == "" || fr.SigningKeyPath == "" {
 		return nil, errors.New("no signed record: this config has no flight_recorder directory and signing key")
@@ -76,10 +81,15 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	}
 	switch len(found) {
 	case 0:
+		// A blocked MCP response is signed under the client's request ID, and
+		// its audit event names no action. Finding no match proves nothing.
+		if report.mcpTransport != "" && report.actionID == "" {
+			return nil, fmt.Errorf("the audit log does not say which signed action belongs to %s, so nothing was saved. A signed record may still exist. %s", report.ID, evidenceSessionHint(fr.Dir))
+		}
 		return nil, fmt.Errorf("no signed record for %s in %s; the audit log entry alone is not signed", report.ID, fr.Dir)
 	case 1:
 	default:
-		return nil, fmt.Errorf("%d signed decisions share %s, so one file cannot stand for it; review them with 'pipelock evidence view --receipt-dir %s'", len(found), report.ID, fr.Dir)
+		return nil, fmt.Errorf("%d signed decisions share %s, so one file cannot stand for it. %s", len(found), report.ID, evidenceSessionHint(fr.Dir))
 	}
 	rec := found[0]
 	if err := receipt.VerifyWithKey(rec, keyHex); err != nil {
@@ -100,6 +110,11 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 		clean = "." + string(filepath.Separator) + clean // not a flag in the printed command
 	}
 	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex, UnreadSessions: unread}, nil
+}
+
+// Without --session, evidence view can select an unrelated session.
+func evidenceSessionHint(dir string) string {
+	return fmt.Sprintf("To inspect a session, take SESSION from an evidence-SESSION-0.jsonl file name and run: pipelock evidence view --receipt-dir %s --session SESSION", cliutil.QuoteCommandArg(dir, runtime.GOOS))
 }
 
 // findEventReceipts returns the distinct decision receipts for one audit event.
@@ -164,15 +179,36 @@ func findEventReceipts(dir string, report explainEventReport) (found []receipt.R
 	return found, len(damaged), nil
 }
 
+// MCP can issue an audit request ID after signing a refusal. In that case
+// the action ID and transport link the two records. Never ignore a signed
+// request ID or infer MCP from a caller-supplied method name.
+func (report explainEventReport) matchesDecision(ar *receipt.ActionRecord) bool {
+	if report.actionID != "" && ar.ActionID != report.actionID {
+		return false
+	}
+	if report.requestID == "" {
+		return report.actionID != ""
+	}
+	if ar.RequestID != "" {
+		return ar.RequestID == report.requestID
+	}
+	if report.actionID == "" || ar.Transport != report.mcpTransport {
+		return false
+	}
+	switch ar.Transport {
+	case "mcp_stdio", "mcp_http", "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
+		return true
+	default:
+		return false
+	}
+}
+
 // appendEventReceipts adds the decision receipts that match the event and have
 // not been seen before.
 func appendEventReceipts(found []receipt.Receipt, seen map[string]bool, receipts []receipt.Receipt, report explainEventReport) []receipt.Receipt {
 	for _, rec := range receipts {
 		ar := rec.ActionRecord
-		match := (report.requestID != "" || report.actionID != "") &&
-			(report.requestID == "" || ar.RequestID == report.requestID) &&
-			(report.actionID == "" || ar.ActionID == report.actionID)
-		if !match || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
+		if !report.matchesDecision(&ar) || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
 			continue
 		}
 		seen[ar.ActionID] = true

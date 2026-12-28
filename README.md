@@ -369,7 +369,11 @@ pipelock run --config pipelock.yaml --mcp-listen 127.0.0.1:8889 --mcp-upstream h
 
 ### Containment
 
-Unprivileged process containment uses OS-native primitives. Linux uses Landlock and network namespaces; `linux/amd64` also applies seccomp. Other Linux builds label the launch partial while the network namespace is active, and `--strict` refuses them. macOS uses `sandbox-exec` profiles. In containers, `--best-effort` keeps Landlock and, on `linux/amd64`, seccomp when namespace creation is restricted. Its expiry bounds admission only: it never stops a child already running, and each later launch must be re-authorized. A launch without the namespace is labelled advisory-override regardless of architecture, because the missing namespace is the more serious gap: network scanning then uses proxy-based routing and may be bypassed by direct egress.
+[`pipelock sandbox`](docs/cli/sandbox.md) starts one command on Linux with its own scanning proxy. You don't need to start `pipelock run` first. Linux uses Landlock and a private network namespace. On `linux/amd64` it also applies seccomp. Other Linux builds label the launch partial when the network namespace is active, and `--strict` refuses them.
+
+If user namespaces are unavailable, an explicit [`--best-effort` override](docs/guides/sandbox.md) keeps Landlock and, on `linux/amd64`, seccomp. The launch is labelled `advisory-override`. Only cooperating clients use the proxy. Expiry limits new launches and doesn't stop a running command. If namespace creation succeeds but the local network interface can't start, the command still stops.
+
+[`pipelock mcp proxy`](#mcp-security) checks messages between a client and one server. With `--sandbox` it also restricts the local server process it starts. On macOS that option uses a `sandbox-exec` profile. The HTTP/HTTPS sandbox bridge is Linux-only.
 
 ```bash
 # Keep the config and its default audit log outside the sandbox workspace.
@@ -380,7 +384,7 @@ pipelock sandbox --best-effort \
 pipelock mcp proxy --sandbox --config pipelock.yaml -- npx server
 ```
 
-Host containment goes further on Linux:
+For a managed Linux account with its own network, use [host containment](docs/contain-cli.md). File access depends on the configured filesystem policy and workspace grants.
 
 ```bash
 # Needs root, certutil (libnss3-tools on Debian/Ubuntu), and an agent CLI
@@ -469,7 +473,7 @@ The released 3.7.0 binary completed **1,000,000 requests with zero missing recei
 | **MCP Integrity Manifests** (v2.5) | `pipelock mcp integrity manifest generate / verify / sign / verify-signature` pins MCP server binaries/scripts by hash and can require a trusted manifest signature before subprocess launch. See [`docs/cli/mcp-integrity.md`](docs/cli/mcp-integrity.md). |
 | **Kubernetes MCP Launcher Contract** (v2.5) | `pipelock init sidecar --mcp-upstream` emits companion listener configuration, service port, workload annotations, NetworkPolicy allowance, `PIPELOCK_MCP_PROXY_URL`, and mounted `PIPELOCK_MCP_CONFIG`. See [`docs/cli/init-sidecar.md`](docs/cli/init-sidecar.md). |
 | **Federation Strict Mode** (v2.5) | Inbound mediation-envelope verification requires SPIFFE-format actors by default, contract tombstones are enforced, and `pipelock envelope trust add/list/remove/verify` manages local trust. See [federation guide](docs/guides/federation.md). |
-| **Media Policy** | Strips steganographic metadata from JPEG/PNG, rejects audio/video by default, hardens SVG active content, and enforces image size limits. See [Media Policy](docs/guides/media-policy.md). |
+| **Media Policy** | Delivers common web image formats, rejects audio/video by default, hardens SVG active content, and enforces image size limits. See [Media Policy](docs/guides/media-policy.md). |
 | **Compliance Mappings** | OWASP MCP Top 10, OWASP Agentic Top 15, OWASP LLM Top 10, NIST 800-53, EU AI Act, and procurement/audit mappings. |
 
 </details>
@@ -560,8 +564,10 @@ Generate a config from a built-in preset, or let `pipelock audit` tailor one to 
 ```bash
 pipelock presets
 pipelock generate config --list
-pipelock generate config --preset balanced > pipelock.yaml
-pipelock audit ./my-project -o pipelock.yaml
+# Choose a new file so you keep any existing settings.
+pipelock generate config --preset balanced -o pipelock.yaml
+# Or generate a project-specific config instead.
+# pipelock audit ./my-project -o pipelock.yaml
 ```
 
 | CLI Preset | Mode | Action | Best For |
@@ -727,7 +733,7 @@ Full docs directory: [docs/](docs/)
 | [Assess Mapping](docs/compliance/assess-mapping.md) | Maps runtime controls to the frameworks `pipelock assess` produces evidence against, for procurement and audit review |
 | [Policy Spec v0.1](docs/policy-spec-v0.1.md) | Portable agent firewall policy format |
 | [Mediation Envelope](docs/guides/mediation-envelope.md) | Sideband metadata headers, config, interaction with receipts |
-| [Media Policy](docs/guides/media-policy.md) | Stego stripping, SVG hardening, allowed types, size limits |
+| [Media Policy](docs/guides/media-policy.md) | Allowed types, optional metadata removal, SVG hardening, size limits |
 | [Evidence Terminology](docs/evidence/README.md) | Quick reference for ActionReceipt, EvidenceReceipt, flight recorder, checkpoints, anchors, coverage certificates, and Audit Packets, with the integrity-vs-completeness and pinned-vs-unpinned distinctions |
 | [Receipt Verification](docs/guides/receipt-verification.md) | `pipelock verify-receipt`, Fleet Receipt Report verification, standalone `pipelock-verifier`, conformance suite, chain integrity |
 | [Receipt Spec Profiles](docs/specs/in-toto-agent-action-receipt-v0.1.md) | in-toto attestation predicate for action receipts, with companion SCITT and AARP profiles and prior-art mapping |
@@ -780,7 +786,7 @@ internal/
   discover/            IDE/agent config discovery (Claude Code, Cursor, VS Code, JetBrains)
   killswitch/          Emergency deny-all (7 sources) + port-isolated API
   envelope/            Mediation envelope (RFC 8941) for sideband metadata
-  media/               Image metadata stripping (JPEG/PNG byte-level surgery)
+  media/               Image type checks and optional JPEG/PNG metadata removal
   normalize/           Text-normalization transforms (NFKC, invisible chars, leetspeak, whitespace, vowel-fold) for the scanner cascade
   receipt/             Action receipt signing + hash-chained evidence
   receiptcontent/      Typed receipt content projections and exact clean-text caching

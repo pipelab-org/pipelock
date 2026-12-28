@@ -14,7 +14,14 @@ import (
 	"io"
 )
 
-const maxJournalLineBytes = 1 << 20
+const (
+	maxJournalLineBytes = 1 << 20
+
+	// lateDelimiter finishes a row whose own newline never reached the disk.
+	// The space keeps that visible: any reader can still parse the row, and
+	// replay can tell it from one whose write was confirmed.
+	lateDelimiter = " \n"
+)
 
 type journalReplay struct {
 	pending  map[string]journalEntry
@@ -25,9 +32,15 @@ func newJournalReplay() journalReplay {
 	return journalReplay{pending: map[string]journalEntry{}, terminal: map[string]string{}}
 }
 
-func (r journalReplay) apply(entry journalEntry) error {
+// apply replays one entry from its raw line. A call is sent only after its
+// whole allow row, newline included, is on disk. Without that newline the call
+// never went out, so the hold stays pending for recovery to close to block.
+func (r journalReplay) apply(entry journalEntry, line []byte) error {
 	if entry.ReleasePending && entry.State != StateHeld {
 		return fmt.Errorf("defer journal integrity: release_pending on state %q for defer_id %q", entry.State, entry.DeferID)
+	}
+	if entry.State == StateResolvedAllow && unconfirmed(line) {
+		entry.State, entry.ReleasePending = StateHeld, true
 	}
 	if entry.RefusalPending {
 		allow := r.terminal[entry.DeferID] == StateResolvedAllow || r.pending[entry.DeferID].ReleasePending
@@ -64,6 +77,15 @@ func (r journalReplay) apply(entry journalEntry) error {
 	return nil
 }
 
+func unconfirmed(line []byte) bool {
+	body, ok := bytes.CutSuffix(line, []byte{'\n'})
+	if !ok {
+		return true
+	}
+	body = bytes.TrimSuffix(body, []byte{'\r'})
+	return bytes.HasSuffix(body, []byte{' '})
+}
+
 // JournalCutover describes the exact legacy journal bytes retained by a
 // receipt cutover. A torn suffix can be replaced with the retained prefix.
 type JournalCutover struct {
@@ -95,12 +117,14 @@ func InspectJournalCutover(source io.Reader) (JournalCutover, error) {
 				}
 				result.Torn = true
 			} else {
-				if applyErr := replay.apply(entry); applyErr != nil {
+				if applyErr := replay.apply(entry, line); applyErr != nil {
 					return JournalCutover{}, applyErr
 				}
 				_, _ = hash.Write(line)
 				result.KeepBytes += int64(len(line))
-				if last {
+				// Never finish an unconfirmed allow here: a plain newline
+				// would turn it into a release. Its pending hold stops cutover.
+				if last && entry.State != StateResolvedAllow {
 					result.NeedsDelimiter = true
 					_, _ = hash.Write([]byte{'\n'})
 				}

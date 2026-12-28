@@ -110,7 +110,7 @@ reachability posture.
 ```bash
 pipelock presets
 pipelock generate config --list
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 ```
 
 Use `pipelock presets` before choosing a preset for a new deployment; use

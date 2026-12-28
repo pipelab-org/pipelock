@@ -740,6 +740,17 @@ taint:
   enabled: true
   policy: strict
 
+# Media policy: only PNG and JPEG images, with their metadata removed, and no
+# SVG unless you turn on browser_shield. Removing metadata can
+# show a photo that relies on its EXIF rotation tag sideways. The default
+# delivers common web image formats unchanged.
+media_policy:
+  allowed_image_types:
+    - image/png
+    - image/jpeg
+  strip_image_metadata: true
+  deliver_checked_svg: false
+
 # ---- flight_recorder (tamper-evident decision receipts) ----
 # On by default so you can "verify the boundary." Receipt emission is best-effort
 # unless `require_receipts` is true, which blocks allow-path traffic when a receipt

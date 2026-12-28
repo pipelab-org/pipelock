@@ -84,9 +84,10 @@ func stoppedByClient(ctx context.Context, err error) bool {
 
 // bodyClosedHere reports a read of an upstream body that this side closed, as
 // the proxy does to end a blocked read once the client has left. net/http does
-// not export the HTTP/2 error for it.
+// not export the errors its HTTP/1 and HTTP/2 clients return for it.
 func bodyClosedHere(err error) bool {
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrBodyReadAfterClose) ||
+		strings.HasSuffix(err.Error(), "http: read on closed response body") ||
 		strings.HasSuffix(err.Error(), "http2: response body closed")
 }
 

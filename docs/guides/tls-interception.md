@@ -16,7 +16,7 @@ This is expected behavior, not a bypass: tunnel-level controls still apply, but 
 When the forward proxy accepts CONNECT tunnels and interception is off, `pipelock run` prints this advisory at startup and on hot reload:
 
 ```text
-WARNING: tls_interception: TLS interception is disabled while the forward proxy accepts CONNECT tunnels. HTTPS traffic is not decrypted, so content scanning (request_body_scanning, response_scanning, path/query entropy, and body DLP) does not inspect HTTPS request paths, bodies, or responses. Pipelock still enforces controls that evaluate from CONNECT metadata or tunnel accounting (destination allowlist/blocklist, SSRF on the CONNECT host, rate limits, data budget, CONNECT handshake-header DLP, kill switch, and receipt gates); request_policy and contract rules that match inner HTTPS method, path, query, headers, or body require tls_interception. Enable tls_interception (and distribute its CA) to scan HTTPS content, or accept tunnel-level-only visibility for HTTPS content as a deliberate posture.
+WARNING: tls_interception: HTTPS tunnel contents are not decrypted, so Pipelock cannot check what is sent or received inside. It still checks tunnel setup and applies tunnel limits. For details, run pipelock doctor with the same config.
 ```
 
 Enable interception (below) to scan HTTPS content, or accept tunnel-level-only HTTPS content visibility as a deliberate posture.

@@ -220,14 +220,17 @@ decision. Diagnostics go to stderr only.`,
 // It guarantees valid JSON on stdout and exit 0 in all paths.
 func runCursorHook(cmd *cobra.Command, configFile string) error {
 	stdout := cmd.OutOrStdout()
+	refusals := hookRefusals{stderr: cmd.ErrOrStderr(), configFile: configFile, client: cursorClientName}
+	refuse := func(reason, agentMessage string, record hookRecord) {
+		writeResponse(stdout, cursorResponse{
+			Permission: decisionDeny, UserMessage: refusals.forPerson(reason, record), AgentMessage: record.forAgent(agentMessage),
+		})
+	}
 
 	// Panic recovery: always produce valid deny JSON.
 	defer func() {
 		if r := recover(); r != nil {
-			writeResponse(stdout, cursorResponse{
-				Permission:  decisionDeny,
-				UserMessage: "pipelock: internal error",
-			})
+			refuse("pipelock: internal error", "", hookRecord{})
 		}
 	}()
 
@@ -235,45 +238,36 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	reader := io.LimitReader(cmd.InOrStdin(), maxStdinBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: failed to read stdin",
-		})
+		refuse("pipelock: failed to read stdin", "", refusals.recordInputProblem("the hook input could not be read"))
 		return nil //nolint:nilerr // always exit 0
 	}
 
 	if len(data) > maxStdinBytes {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: input too large",
-		})
+		refuse("pipelock: input too large", "", refusals.recordInputProblem("the hook input was too large"))
 		return nil
 	}
 
 	// Parse the hook payload.
 	var payload cursorHookPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: invalid JSON input",
-		})
+		refuse("pipelock: invalid JSON input", "", refusals.recordInputProblem("the hook input was not valid JSON"))
 		return nil
 	}
 
 	// Load or build config.
 	cfg, err := loadCursorConfig(configFile)
 	if err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: config error: " + err.Error(),
-		})
+		refuse("pipelock: config error: "+err.Error(), "", hookRecord{})
 		return nil
 	}
+
+	refusals.logging = cfg.Logging
+	refusals.tool = cursorToolLabel(payload.HookEventName)
 
 	// Merge community rules into config before building scanner.
 	// Keep stdout JSON contract intact; warnings go to stderr.
 	if err := reportBundleLoadResult(cmd.ErrOrStderr(), cfg, rules.MergeIntoConfig(cfg, cliutil.Version)); err != nil {
-		writeResponse(stdout, cursorResponse{Permission: decisionDeny, UserMessage: "pipelock: " + err.Error()})
+		refuse("pipelock: "+err.Error(), "", refusals.recordProblem("an installed rule bundle could not be loaded"))
 		return nil
 	}
 
@@ -291,7 +285,9 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 		ShellPrivateLiterals:  shellEvent,
 	})
 	if err != nil {
-		return fmt.Errorf("create scanner: %w", err)
+		const problem = "the checks could not start"
+		refuse("pipelock: "+problem, "", refusals.recordProblem(problem))
+		return nil
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
@@ -308,15 +304,29 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	decision := decide.Decide(cmd.Context(), cfg, sc, pc, action)
 	logIncompleteCheck(cmd, decision)
 
-	// Map to Cursor response.
-	resp := cursorResponse{
+	if decision.Outcome == decide.Deny {
+		refuse(decision.SafeUserMessage(), decision.AgentMessage, refusals.recordDecision(decision))
+		return nil
+	}
+
+	writeResponse(stdout, cursorResponse{
 		Permission:   string(decision.Outcome),
 		UserMessage:  decision.SafeUserMessage(),
 		AgentMessage: decision.AgentMessage,
-	}
-
-	writeResponse(stdout, resp)
+	})
 	return nil
+}
+
+func cursorToolLabel(event string) string {
+	switch decide.EventKind(event) {
+	case decide.EventShellExecution:
+		return "shell command"
+	case decide.EventMCPExecution:
+		return hookToolMCP
+	case decide.EventReadFile:
+		return "file read"
+	}
+	return hookToolOther
 }
 
 // loadCursorConfig builds a config for the hook. With --config, loads the file
@@ -515,7 +525,7 @@ func runCursorInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed pipelock hooks to %s\n", targetPath)
-	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote+hookRecordNote(resolvedConfig.Path, "pipelock cursor install"))
 	return nil
 }
 

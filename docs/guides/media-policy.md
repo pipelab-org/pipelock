@@ -8,19 +8,20 @@ SPDX-License-Identifier: Apache-2.0
 The media policy controls how pipelock handles media responses (image, audio,
 video Content-Type). Pipelock is not a multimodal inspector -- it cannot detect
 instructions embedded in pixels, audio frames, or video. Instead, the media
-policy reduces exposure by stripping unused media types, enforcing size limits,
-surgically removing metadata from allowed images, and emitting exposure events
-for downstream taint systems.
+policy refuses audio and video by default, checks that an image is the format it
+claims, enforces size limits, and emits exposure events for downstream taint
+systems. Allowed raster images reach the agent unchanged unless you turn on metadata
+removal.
 
 ## When to use
 
-The media policy is enabled by default with secure defaults. You only need to
+The media policy is enabled by default. You only need to
 configure it explicitly when:
 
 - You want to allow audio or video (both stripped by default).
-- You want to add image types beyond JPEG and PNG (e.g. WebP, GIF).
+- You want to allow fewer image types, or one that isn't on the default list.
 - You need to raise or lower the image size limit (default 5 MiB).
-- You want to disable metadata stripping for a specific workflow.
+- You want metadata removed from the JPEG and PNG images an agent receives.
 - You want to turn off media exposure event emission.
 
 ## Configuration
@@ -34,14 +35,19 @@ media_policy:
   allowed_image_types:
     - image/png
     - image/jpeg
-  strip_image_metadata: true
+    - image/webp
+    - image/avif
+    - image/gif
+    - image/x-icon
+    - image/vnd.microsoft.icon
+  strip_image_metadata: false
+  deliver_checked_svg: true
   max_image_bytes: 5242880
   log_media_exposure: true
 ```
 
-All boolean fields use nil-means-security-default semantics: omitting a field
-produces the protective default. You only need to set fields you want to
-change from the default.
+Omitting a field produces its default. You only need to set fields you want to
+change.
 
 ### Minimal config (accept all defaults)
 
@@ -49,10 +55,41 @@ change from the default.
 # media_policy section omitted entirely -- defaults apply:
 # - enabled: true
 # - strip_audio: true, strip_video: true
-# - allowed images: PNG, JPEG with metadata stripped
+# - allowed images: PNG, JPEG, WebP, AVIF, GIF, icons, delivered unchanged
 # - max_image_bytes: 5 MiB
 # - exposure events emitted
 ```
+
+### Fewer image types, metadata removed
+
+The `strict` preset uses this rule. It was the default before metadata removal
+became optional.
+
+```yaml
+media_policy:
+  allowed_image_types:
+    - image/png
+    - image/jpeg
+  strip_image_metadata: true
+  deliver_checked_svg: false
+```
+
+### Upgrading
+
+The defaults come from the installed version, so a config that leaves these
+fields out delivers more after an upgrade. To keep the earlier rule for raster
+images, set `allowed_image_types` and `strip_image_metadata` as above before you
+upgrade. Versions without `deliver_checked_svg` refuse a config that names it.
+Add that field once the new version is installed but before you start it, and
+remove it before you downgrade.
+
+In a Conductor fleet, make these changes in each follower's own config file. A
+follower always uses its own `media_policy` and ignores that section of a policy
+bundle, so a bundle can't restore the earlier rule. An older follower also
+refuses a bundle that names `deliver_checked_svg`, so leave it out of bundles. If
+the active bundle already names it, publish a replacement without it and confirm
+the follower has activated that one before you downgrade. Otherwise the older
+version won't start.
 
 ### Strict config (no media at all)
 
@@ -71,8 +108,9 @@ media_policy:
 | `strip_images` | `false` | Reject all `image/*` responses. |
 | `strip_audio` | `true` | Reject all `audio/*` responses. |
 | `strip_video` | `true` | Reject all `video/*` responses. |
-| `allowed_image_types` | `[image/png, image/jpeg]` | Image types allowed when `strip_images` is false. |
-| `strip_image_metadata` | `true` | Remove EXIF/XMP/IPTC/ICC from allowed images. |
+| `allowed_image_types` | PNG, JPEG, WebP, AVIF, GIF, icons | Image types allowed when `strip_images` is false. |
+| `strip_image_metadata` | `false` | Remove the JPEG metadata segments and PNG chunks listed below. |
+| `deliver_checked_svg` | `true` | Deliver an SVG that passes the SVG check when Browser Shield isn't handling the host. |
 | `max_image_bytes` | `5242880` (5 MiB) | Reject images larger than this before any parsing. |
 | `log_media_exposure` | `true` | Emit `media_exposure` events for allowed media. |
 
@@ -88,11 +126,39 @@ text scanning for a binary media body, it does so only when every valid entry
 names the same type. A response whose entries disagree stays on the scanned
 path.
 
+## Image type checks
+
+A body declared as one of the default image types must start like that format, or
+like another image format you allow. Text, HTML, audio or video under an image
+label is refused. This checks the header, not the whole file. When the bytes are
+a different allowed format, Pipelock corrects the declared type.
+
+When prompt-injection wording rules are on, Pipelock also reads the text in an
+image, including JPEG application segments and PNG text fields, and applies the
+response action to a match. The reverse proxy reads images up to
+`max_image_bytes`; with media policy off, it reads images up to 1 MiB and passes
+larger ones unread. Unpacking a PNG's compressed text may add up to 64 KiB, or
+the file's own size if that's larger. Pipelock refuses a PNG that goes past that,
+because it can't read all of the text.
+WebSocket binary frames aren't read for wording.
+
 ## Image metadata stripping
 
-Pipelock performs byte-level surgery on image streams. It never decodes and
-re-encodes pixel data, so the forwarded image is pixel-identical to the
-original minus metadata segments.
+This is off by default. Turn it on with `strip_image_metadata: true` if a tool in
+your workflow reads image metadata and you don't want the agent to receive it.
+Know what it does and doesn't do:
+
+- It only changes images the agent receives. It doesn't stop a secret from
+  leaving in an upload; [request body
+  scanning](../configuration.md#request-body-scanning) covers that.
+- It can change how a picture looks. A photo that relies on its EXIF rotation tag
+  appears unrotated, and one with a color profile can look different.
+- It changes the file, so a checksum or signature over the original no longer
+  matches.
+- It covers JPEG and PNG only.
+
+Pipelock removes whole metadata segments. It never decodes and re-encodes pixel
+data.
 
 ### JPEG
 
@@ -126,26 +192,28 @@ the response at IEND and forwards the cleaned image instead of failing closed.
 
 ### Other formats
 
-GIF and WebP are not stripped by default because the metadata parser does not
-yet handle their chunk formats. If you add them to `allowed_image_types`, be
-aware that XMP in WebP and comment blocks in GIF will pass through unstripped.
+Metadata removal doesn't change WebP, AVIF, GIF or icons. To limit allowed images
+to the formats it parses, set `allowed_image_types` to JPEG and PNG. It removes
+the segments and chunks listed above; other metadata can remain.
 
 ## SVG active content hardening
 
 SVG (`image/svg+xml`) is never in the allowed image types list. SVG is active
 content, not a static image.
 
-The browser shield pipeline handles SVG separately, stripping:
+On fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared as SVG, Pipelock parses the whole document and refuses an SVG that contains:
 
-- `<foreignObject>` elements (HTML embedding, XSS/injection vector)
+- `<script>`, `<foreignObject>` or an embedded frame, under any namespace prefix
 - `on*` event handler attributes (`onload`, `onclick`, `onerror`, etc.)
-- External `xlink:href` and `href` references (beacon/exfiltration)
-- Hidden `<text>` elements (`opacity:0`,
-  `display:none`, or `visibility:hidden`)
-- `<script>` blocks
-- Animation injection (`<set>`, `<animate>` targeting href attributes)
+- A reference that fetches something outside the document
+- An animation that changes anything other than the drawing
+- Markup it can't parse, or a document encoding other than UTF-8 or UTF-16
 
-Namespace-prefixed variants (e.g. `svg:foreignObject`) are also caught.
+When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. Its HTTP charset, if it has one, must be UTF-8 or UTF-16, or `us-ascii`, `iso-8859-1`, `windows-1252` or an alias of them for a plain ASCII file. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
+
+To refuse SVG unless Browser Shield handles it, set
+`deliver_checked_svg: false`. The [full rules](../configuration.md#svg-active-content-hardening)
+list every refused construct.
 
 ## MCP tool-result media
 
@@ -186,8 +254,8 @@ That type is the declared one unless the body starts with a recognized header
 for a media format the declaration doesn't name. Only that leading header is
 checked to choose the type; it doesn't validate the rest of the body. For
 example, a body starting with a JPEG header served as `text/html` is handled
-as `image/jpeg`, and a body declared as JPEG or PNG that starts with another
-allowed image format's header is handled as that format. The label comes from
+as `image/jpeg`, and a body declared as one default image type that starts with
+another allowed image format's header is handled as that format. The label comes from
 the same effective type, and an `unknown` label doesn't mean the media was
 allowed.
 

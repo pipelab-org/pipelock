@@ -12,7 +12,7 @@ The subcommands are:
 | `audit-workspace` | Compare workspace control paths with a host-local baseline | only with `--record` (root only) |
 | `verify` | Read-only probes that report pass / fail / skip for the invariants below | no |
 | `doctor` | Live self-test that proves common tooling reaches the internet *through* the proxy, with per-check remediation | no |
-| `rollback` | Idempotently undo `install`. Restores the prior state and removes wrappers, users, unit, rules | yes (root only) |
+| `rollback` | Remove host containment and the deployed Pipelock executable. Keeps config and data by default. | yes (root only) |
 | `add-tool` | Register an additional tool wrapper under `/usr/local/bin/plk-<name>` after install | yes (root only) |
 | `explain` | Explain a contain egress block event and print remediation | no |
 | `grant-workspace` | Grant the contained agent user ACL access to one project workspace | yes (root only) |
@@ -241,14 +241,12 @@ account can alter them and is outside this check's threat model.
 
 Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. A `--dry-run` run as root reports the same refusals. A dry run without root can't read every path the install reads, so it marks a check it can't complete as `[DEFERRED]` and the install repeats it: a path it isn't allowed to search, or a command missing from its own `PATH` that sudo's default `secure_path` would find. Run the dry run as root when you need a definite answer. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
 
-On a first install, run `pipelock init` as the operator and save the config under your home directory. Use that path for `--config` so install can migrate the generated recorder, signing key, and audit log paths to the managed locations.
-
-Run as root (typically via `sudo`):
+On a first install, run `pipelock init` as the operator in a private directory under your home, outside the workspace. Pass that file to both the preview and the install. The installer resolves a relative `--config` from the current directory and migrates the generated recorder, signing key and audit log paths to managed locations. It leaves the source file in place.
 
 ```bash
-sudo pipelock contain install \
-  --config /etc/pipelock/pipelock.yaml \
-  --pipelock-binary /usr/local/bin/pipelock
+pipelock init --output ./pipelock.yaml
+sudo pipelock contain install --config ./pipelock.yaml --dry-run
+sudo pipelock contain install --config ./pipelock.yaml
 ```
 
 Flags:
@@ -267,7 +265,11 @@ Install and `reload-nft-rules` share the same chain observation check: only a fa
 
 Install steps run in order; each one is idempotent. If a step fails, install undoes what that attempt changed in reverse order. Rollback restores only files and state changed by the attempt. For a previously loaded containment table, it restores the captured prior contents; if those contents could not be captured, it keeps the loaded table and reports `rollback incomplete`. For declared loopback services and published services, rollback puts back their unit files and records but restarts only the entries that attempt still declares and that haven't expired. A doorway the attempt removed or found expired stays stopped and disabled even when a later step fails. A real install that refuses the early nft preflight still closes owned doorways revoked by either the installed policy or the candidate, under the same reconciliation lock. A published doorway whose operator, relay target, or listen address changes is one of those revocations even though its unit name stays the same. If closing a recorded loopback or published doorway fails, or restoring one of its unit files fails, removal leaves that doorway's unit files and inventory in place so the next attempt can find them. Rollback with `--keep-data=false` also leaves the config directory in place while those records still have to be retried. It does not open or renew grants; `--dry-run` only reports the refusal. The next successful reconciliation deletes its unit files, or puts back a file that was at the same path before Pipelock installed the unit. The error also names any file or unit restore that could not finish and tells the operator to rerun `pipelock contain install` as root.
 
-Before replacing the service binary, writing the system unit, restarting Pipelock, or loading nftables rules, install validates the candidate with the selected binary using the local service's configuration environment and static user identity. With `--dry-run`, it checks your `--config` file when the manager and service identity are available. Otherwise it prints the plan with an explicit deferred-validation limitation; the config has not passed service validation. Real installs validate after creating the service identity and before config promotion. If that binary can parse the config but can't enforce it, for example named `agents.<profile>` entries under a build without agent profiles, install refuses. After writing the prospective unit and reloading systemd, install repeats validation against that loaded unit before starting or restarting it. See [`pipelock check --service pipelock`](cli/check.md) for supported environment sources and refusal conditions.
+Before replacing the service binary, writing the system unit, restarting Pipelock, or loading nftables rules, install validates the candidate with the selected binary using the local service's configuration environment and static user identity.
+
+When the manager and service identity are available, `--dry-run` reads your `--config` file and checks relative paths from `/etc/pipelock`. The service user does not need access to your source directory. A dry run does not copy license or key files from your home. It can fail if the file is missing or check an older copy already in place. If the service check has to wait, for example because `/etc/pipelock` does not exist yet, the plan says that validation was deferred.
+
+Real installs validate after creating the service identity and before config promotion. If that binary can parse the config but can't enforce it, for example named `agents.<profile>` entries under a build without agent profiles, install refuses. After writing the prospective unit and reloading systemd, install repeats validation against that loaded unit before starting or restarting it. See [`pipelock check --service pipelock`](cli/check.md) for supported environment sources and refusal conditions.
 
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
 2. Lay down `/etc/pipelock/` and `/var/lib/pipelock/` with strict ownership and permissions, copy `pipelock.yaml`, and set proxy ownership on the config/data roots. Agent-readable config artifacts stay traversable under `/etc/pipelock`; proxy-owned runtime state stays private under `/var/lib/pipelock`.
@@ -759,9 +761,10 @@ By default the command reads `/var/lib/pipelock/contain/egress-events.jsonl`; pa
 
 ## `pipelock contain rollback`
 
-Idempotently undoes `install`. Safe to re-run on a partial install, every step checks state before mutating.
+Rollback removes `/usr/local/bin/pipelock` even with `--keep-data`, including when you ran the installer from that path. Keep a separate copy if you need to use Pipelock afterward. You can rerun rollback with that copy after a partial cleanup.
 
 ```bash
+sudo pipelock contain rollback --dry-run
 sudo pipelock contain rollback
 ```
 

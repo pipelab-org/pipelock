@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -422,6 +423,32 @@ func TestOutputErrors(t *testing.T) {
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "writer failed") {
 			t.Fatalf("args %v error = %v", args, err)
 		}
+	}
+}
+
+func TestGuardReportsUnsupportedPlatformBeforeCommandLookup(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("guard supports Linux")
+	}
+	workspace := t.TempDir()
+	target := filepath.Join(workspace, "missing-command")
+	var out bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--dry-run", "--json", "--workspace", workspace, "--", target})
+	if err := cmd.Execute(); err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitConfig {
+		t.Fatalf("want a platform refusal, got %v", err)
+	}
+	var result sandbox.PreflightResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != sandbox.StatusError || !strings.Contains(strings.Join(result.Errors, " "), "requires Linux") {
+		t.Fatalf("unexpected preview: %+v", result)
+	}
+	if _, err := runCommand(t, "--workspace", workspace, "--", target); err == nil || !strings.Contains(err.Error(), "requires Linux") {
+		t.Fatalf("expected a platform error before command lookup, got %v", err)
 	}
 }
 

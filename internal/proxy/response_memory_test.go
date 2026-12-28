@@ -1356,20 +1356,24 @@ func TestResponseMemoryDropsOutgrownKeptBody(t *testing.T) {
 	runtime.KeepAlive(resp)
 }
 
-// Media waits for the scan queue only when its metadata is stripped, and
-// text under a generic type still waits before it is scanned.
+// Media waits for the scan queue only when its metadata is stripped or a
+// wording rule reads an image's text, and text under a generic type still waits before it is scanned.
 func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	image := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4*responsePrefix)...)
-	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
-	audio := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
+	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c"), make([]byte, 4*responsePrefix)...)
+	audio := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00\x2c"), make([]byte, 4*responsePrefix)...)
 	text := bytes.Repeat([]byte("plain words "), responsePrefix/2)
 	for _, tc := range []struct {
-		name, contentType string
-		body              []byte
-		strip             bool
-		status            int
+		name, contentType                     string
+		body                                  []byte
+		strip, wording, mediaOff, responseOff bool
+		status                                int
 	}{
 		{name: "image kept as is", contentType: "image/png", body: image, status: http.StatusOK},
+		{name: "image read by wording rules", contentType: "image/png", body: image, wording: true, status: http.StatusServiceUnavailable},
+		{name: "image read with media policy off", contentType: "image/png", body: image, wording: true, mediaOff: true, status: http.StatusServiceUnavailable},
+		{name: "wording rules on, response layer off", contentType: "image/png", body: image, wording: true, responseOff: true, status: http.StatusServiceUnavailable},
+		{name: "wording rules on, response layer and media policy off", contentType: "image/png", body: image, wording: true, mediaOff: true, responseOff: true, status: http.StatusServiceUnavailable},
 		{name: "image stripped", contentType: "image/png", body: image, strip: true, status: http.StatusServiceUnavailable},
 		{name: "generic image stripped", contentType: "application/octet-stream", body: image, strip: true, status: http.StatusServiceUnavailable},
 		{name: "image format never stripped", contentType: "image/gif", body: gif, strip: true, status: http.StatusOK},
@@ -1382,6 +1386,11 @@ func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
 			cfg := reverseTestConfig()
+			cfg.PromptInjectionDetection.Enabled = &tc.wording
+			if tc.responseOff {
+				cfg.ResponseScanning.Enabled = false
+			}
+			cfg.MediaPolicy.Enabled = ptrBool(!tc.mediaOff)
 			cfg.MediaPolicy.StripImageMetadata = &tc.strip
 			stripAudio := false
 			cfg.MediaPolicy.StripAudio = &stripAudio

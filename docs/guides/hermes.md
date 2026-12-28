@@ -40,6 +40,8 @@ pipelock hermes install --mode mcp-only --pipelock-config ~/.config/pipelock/pip
 pipelock hermes verify
 ```
 
+For MCP-only setup, run the install as the account that runs Hermes. Pass the path saved by `pipelock init` to `--pipelock-config` if it differs from the example. On Unix, `--home` selects the Hermes files. It does not change which account Pipelock trusts as the owner of your config. If the Hermes user owns the config, running the installer as root can cause an ownership refusal.
+
 Both modes are idempotent — re-running wraps only new entries and never duplicates work — and back up `~/.hermes/config.yaml` to a timestamped `.bak` before any change.
 
 ### Terminal coverage is cooperative
@@ -101,13 +103,18 @@ metadata is scanned separately and remains block-only.
 Masking applies when the finding comes from the plain `dlp_normalized` view of
 the exact delivered string. The hook masks every AWS-pattern match it finds in
 that raw string, line breaks included, then scans the masked string again and
-refuses the whole result if any finding remains, so a key that only appears
+refuses the whole result if an enforcing finding remains, so a key that only appears
 after normalization is never masked into delivery. Structured hook values have no
 proven string replacement contract and remain block-only. Strings containing
 JSON text can be masked in place; the hook doesn't decode and re-encode that
 JSON. Encoded keys, zero-width or other normalization changes, cards, other
-credential patterns, seeds, canaries, and hostname findings still block.
+credential patterns, seeds and canaries still block, except inside a web address as described below.
 Whitespace/subdomain siblings of a plain AWS match must disappear after masking.
+
+The hook also masks look-alike values inside web addresses, such as card-shaped
+ad IDs, `token=` parameters and encoded hostname labels, under the same rules as
+[MCP results](../configuration.md#response-scanning). A hostname finding blocks
+only when it can't be masked.
 
 The hook re-scans the entire replacement using inbound DLP enforcement and
 any wording rules that are on. Any remaining enforceable finding, scan error, or incomplete

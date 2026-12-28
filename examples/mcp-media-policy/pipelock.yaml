@@ -1,6 +1,7 @@
 # MCP media-policy example.
-# Defaults already strip audio/video and image metadata; this makes them explicit
-# and disables competing MCP layers so outcomes prove media_policy only.
+# Audio and video are refused by default; this makes that explicit. Removing image
+# metadata is off by default, and this turns it on. Competing MCP layers are off
+# so outcomes prove media_policy only.
 
 version: 1
 mode: balanced

@@ -27,6 +27,14 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
+	// Exercise wrapper discovery without loading a host policy.
+	policy := filepath.Join(home, "pipelock.yaml")
+	if err := os.WriteFile(policy, []byte("mode: balanced\n"), 0o600); err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("PIPELOCK_CONFIG", policy); err != nil {
+		panic(err)
+	}
 	// An inherited value would turn verify's "present" into "overridden".
 	_ = os.Unsetenv("AGENT_BROWSER_ARGS")
 	// The command lock root comes from the account database, not the

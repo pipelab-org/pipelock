@@ -41,6 +41,41 @@ func TestRegisterCommand(t *testing.T) {
 	}
 }
 
+func TestHelpExplainsRoutingAndInspection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		want   []string
+		reject string
+	}{
+		{"root", []string{"--help"}, []string{
+			"traffic routed through Pipelock", "URL policy", "sandbox", "contain", "mcp proxy",
+			"pipelock init --output ./pipelock.yaml", "pipelock run --config ./pipelock.yaml", "pipelock exec --config /path/to/pipelock.yaml --",
+		}, "airtight"},
+		{"sandbox", []string{"sandbox", "--help"}, []string{"its own proxy", "loopback", "HTTPS", "direct connections"}, "full scanner pipeline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := rootCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			help := out.String()
+			if strings.Contains(help, tc.reject) {
+				t.Errorf("help overstates coverage: %q", tc.reject)
+			}
+			for _, term := range tc.want {
+				if !strings.Contains(help, term) {
+					t.Errorf("help omits %q", term)
+				}
+			}
+		})
+	}
+}
+
 func TestEnvelopeHelpRegistered(t *testing.T) {
 	cmd := rootCmd()
 	var out bytes.Buffer

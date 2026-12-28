@@ -1275,3 +1275,35 @@ func TestLoadPolicyBundleIgnoresOmittedMCPEnabled(t *testing.T) {
 		}
 	}
 }
+
+// A bundle can neither tighten nor widen a follower's media policy: the
+// upgrade guide tells operators to set it in each follower's own config.
+func TestPreserveConductorBundleLocalRuntimeStateMediaPolicyStaysLocal(t *testing.T) {
+	const earlier = "mode: balanced\nmedia_policy:\n  allowed_image_types: [image/png, image/jpeg]\n  strip_image_metadata: true\n  deliver_checked_svg: false\n"
+	const omitted = "mode: balanced\n"
+	load := func(read func([]byte) (*Config, error), yaml string) *Config {
+		t.Helper()
+		cfg, err := read([]byte(yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for name, tc := range map[string]struct{ local, bundle string }{
+		"bundle names the earlier rule": {omitted, earlier},
+		"bundle leaves it out":          {earlier, omitted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local, updated := load(LoadBytes, tc.local), load(LoadPolicyBundleBytes, tc.bundle)
+			if reflect.DeepEqual(updated.MediaPolicy, local.MediaPolicy) {
+				t.Fatal("fixtures must differ")
+			}
+			if err := PreserveConductorBundleLocalRuntimeState(updated, local, tc.bundle); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(updated.MediaPolicy, local.MediaPolicy) {
+				t.Errorf("media policy = %+v, want the follower's %+v", updated.MediaPolicy, local.MediaPolicy)
+			}
+		})
+	}
+}

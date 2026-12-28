@@ -106,8 +106,16 @@ func TestInstallWritePathsAccept(t *testing.T) {
 }
 
 func TestInstallWritePathsInitMigration(t *testing.T) {
-	for _, dryRun := range []bool{true, false} {
-		t.Run(fmt.Sprintf("dry_run_%v", dryRun), func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		dryRun, relative bool
+	}{
+		{"dry_run_true", true, false},
+		{"dry_run_false", false, false},
+		{"relative_preview", true, true},
+		{"relative_install", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newFakeEnv(t)
 			writePreflightToolsList(t, env)
 			binDir := installContainCommandFixtures(t)
@@ -147,7 +155,12 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := runInstall(context.Background(), env, installOpts{dryRun: dryRun, configSource: src}); err != nil {
+			source := src
+			if tc.relative {
+				t.Chdir(home)
+				source = filepath.Join(".config", "pipelock", "pipelock.yaml")
+			}
+			if err := runInstall(t.Context(), env, installOpts{dryRun: tc.dryRun, configSource: source}); err != nil {
 				t.Fatalf("install: %v\n%s", err, out)
 			}
 			after, err := os.ReadFile(filepath.Clean(src))
@@ -157,7 +170,7 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if !bytes.Equal(before, after) {
 				t.Fatal("source config changed")
 			}
-			if dryRun {
+			if tc.dryRun {
 				assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 				if _, err := os.Stat(env.dataDir); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("dry-run created data directory: %v", err)
@@ -174,12 +187,28 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 				if cfg.FlightRecorder.Dir != env.recorderDir() {
 					t.Fatalf("recorder = %q", cfg.FlightRecorder.Dir)
 				}
+				if want := filepath.Join(env.logsDir(), "audit.log"); cfg.Logging.File != want {
+					t.Fatalf("audit log = %q, want %q", cfg.Logging.File, want)
+				}
 				if !strings.Contains(out.String(), "receipts: "+env.recorderDir()) {
 					t.Fatalf("summary: %s", out)
 				}
 			}
 		})
 	}
+}
+
+func TestInstallRelativeConfigOutsideOperatorHome(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	t.Chdir(t.TempDir())
+	mustWriteFile(t, "pipelock.yaml", "forward_proxy: {enabled: true}\nlogging: {output: file, file: audit.jsonl}\n")
+	for _, dryRun := range []bool{true, false} {
+		err := runInstall(t.Context(), env, installOpts{dryRun: dryRun, configSource: "./pipelock.yaml"})
+		if err == nil || !strings.Contains(err.Error(), "logging.file") || !strings.Contains(err.Error(), "outside") {
+			t.Fatalf("dryRun=%v: want unmanaged audit path refusal, got %v", dryRun, err)
+		}
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 }
 
 func TestInstallWritePathsPermissionDeferred(t *testing.T) {

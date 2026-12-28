@@ -7,6 +7,10 @@ package sandbox
 
 import "fmt"
 
+func probePrivateNetwork(_ bool) error {
+	return ErrUnavailable
+}
+
 // loopbackUp is a no-op on non-Linux platforms.
 // Linux uses raw netlink syscalls to bring up loopback.
 func loopbackUp() error {

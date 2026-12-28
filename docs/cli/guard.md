@@ -35,9 +35,9 @@ pipelock guard --config pipelock.yaml --profile worker --workspace /opt/app -- n
 pipelock guard --config pipelock.yaml --profile worker --workspace /opt/app --dry-run -- npm test
 ```
 
-The separator is required. Arguments after `--` belong to the command. Guard
-returns the command's exit code. `--dry-run` validates the declaration and
-checks the kernel isolation primitives without launching the command. A missing erratum 3 fix adds the warning `cross-directory rename and link are denied because Landlock erratum 3 is not reported fixed.` An otherwise ready preflight stays ready. Post-restriction access probes run only when enforcement is applied.
+The separator is required. Arguments after `--` belong to the command. Guard returns the command's exit code. `--dry-run` validates the declaration and checks the kernel isolation primitives. A temporary process tries to create the private network and enable loopback. It doesn't run your command or send a request through the proxy.
+
+A missing erratum 3 fix adds the warning `cross-directory rename and link are denied because Landlock erratum 3 is not reported fixed.` An otherwise ready preflight stays ready. Post-restriction access probes run only when enforcement is applied.
 
 The enforcement record carries that same sentence in its `withheld` list and on the enforced headline. This records denied functionality separately from `unmediated` capabilities; it doesn't reduce mediation coverage. Empty `withheld` values are omitted from JSON, preserving existing execution-proof bytes and hashes. A non-empty list is part of the effective invocation hash. Older typed proof verifiers that discard this new field reject such a proof with a hash mismatch. Receipt verifiers check the signed pre-exec receipt and its `guard-exec:` digest binding; they don't reconstruct the child execution proof.
 

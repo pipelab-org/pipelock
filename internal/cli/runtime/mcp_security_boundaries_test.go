@@ -283,7 +283,7 @@ func TestRecoverDeferredActionsKeepsHoldPendingWhenReceiptFails(t *testing.T) {
 	}
 
 	var log bytes.Buffer
-	err := recoverDeferredActions(manager, "", mcpruntime.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash}, &log)
+	err := (&legacyDeferJournal{path: manager.JournalPath()}).recover(mcpruntime.MCPProxyOpts{PolicyHash: runtimeTestPolicyHash}, &log)
 	if err == nil {
 		t.Fatal("recoverDeferredActions returned nil without a required receipt emitter")
 	}

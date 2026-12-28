@@ -102,28 +102,106 @@ func CheckInstallConfigPath(path string) (string, error) {
 // pipelock.yaml files; install-time config must be stable and operator-owned,
 // not dependent on the directory the agent later runs from.
 func ResolveConfigForInstall(path string) (InstallConfigResolution, error) {
-	if path != "" {
-		clean, err := CheckInstallConfigPath(path)
-		if err != nil {
-			return InstallConfigResolution{}, err
-		}
-		if _, err := config.Load(clean); err != nil {
-			return InstallConfigResolution{}, fmt.Errorf("loading config %q: %w", clean, err)
-		}
-		return InstallConfigResolution{Path: clean, Source: "explicit --config", Explicit: true}, nil
-	}
+	return resolveInstallConfig(path, "")
+}
 
-	discovered, err := DiscoverConfigPathStrict()
-	if err != nil {
+// ResolveMCPConfigForInstall also checks that the installed stdio wrapper
+// can use the selected config. Hook installers do not run an MCP proxy.
+func ResolveMCPConfigForInstall(path string) (InstallConfigResolution, error) {
+	return resolveInstallConfig(path, "--config")
+}
+
+func resolveInstallConfig(path, wrapperFlag string) (InstallConfigResolution, error) {
+	// A wrapper installer stops here, so name the flag that gets past it.
+	refuse := func(err error) (InstallConfigResolution, error) {
+		if wrapperFlag != "" {
+			err = fmt.Errorf("%w. Check the file's contents, owner and permissions or pass %s PATH to choose another", err, wrapperFlag)
+		}
 		return InstallConfigResolution{}, err
 	}
-	if discovered == "" {
+	var resolved InstallConfigResolution
+	var err error
+	if path != "" {
+		resolved.Path, err = CheckInstallConfigPath(path)
+		resolved.Source, resolved.Explicit = "explicit --config", true
+	} else {
+		resolved.Path, err = DiscoverConfigPathStrict()
+		resolved.Source = "auto-discovered"
+	}
+	if err != nil {
+		return refuse(err)
+	}
+	if resolved.Path == "" {
 		return InstallConfigResolution{Source: "built-in defaults"}, nil
 	}
-	if _, err := config.Load(discovered); err != nil {
-		return InstallConfigResolution{}, fmt.Errorf("loading discovered config %q: %w", discovered, err)
+	cfg, err := config.Load(resolved.Path)
+	if err != nil {
+		if wrapperFlag != "" {
+			return InstallConfigResolution{}, MCPConfigLoadError(resolved.Path, wrapperFlag)
+		}
+		if !resolved.Explicit {
+			return refuse(fmt.Errorf("loading discovered config %q: %w", resolved.Path, err))
+		}
+		return refuse(fmt.Errorf("loading config %q: %w", resolved.Path, err))
 	}
-	return InstallConfigResolution{Path: discovered, Source: "auto-discovered"}, nil
+	if wrapperFlag != "" {
+		if err := checkMCPWrapperConfig(cfg, resolved.Path, wrapperFlag); err != nil {
+			return InstallConfigResolution{}, err
+		}
+	}
+	return resolved, nil
+}
+
+// MCPConfigLoadError reports a config that failed to load without the parser
+// error, which can include private policy values. It names the command that
+// shows the reason, since the cause may be another file the config refers to.
+func MCPConfigLoadError(path, flag string) error {
+	return fmt.Errorf("invalid or unreadable Pipelock config %q. Fix the config or pass %s PATH to choose another. To see the problem, run: pipelock check --config %s", path, flag, QuoteCommandArg(path, runtime.GOOS))
+}
+
+// CheckMCPWrapperConfig checks settings a generated stdio wrapper cannot honor.
+func CheckMCPWrapperConfig(cfg *config.Config, path string) error {
+	return checkMCPWrapperConfig(cfg, path, "--config")
+}
+
+func checkMCPWrapperConfig(cfg *config.Config, path, flag string) error {
+	if cfg.MCPDoor.Enabled {
+		return fmt.Errorf("config %q enables mcp_door, which requires 'pipelock mcp proxy --listen'. Generated wrappers use stdio. Connect to the configured listener or pass %s PATH with a config for stdio wrappers", path, flag)
+	}
+	if cfg.UsesManagedMetrics() {
+		return fmt.Errorf("config %q uses containment.metrics_exposure, which standalone MCP wrappers cannot enforce. Keep the managed config unchanged. Pass %s PATH with a separate wrapper config that keeps your request policy and omits metrics_listen", path, flag)
+	}
+	return nil
+}
+
+// ResolveMCPWrapperPath is for installers supporting config passthrough.
+// They allow an explicit path to be provisioned later. Never apply that
+// exception to an existing file, a missing dependency or automatic discovery.
+func ResolveMCPWrapperPath(w io.Writer, path, flag string) (string, error) {
+	if path != "" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", fmt.Errorf("resolving config path %q: %w", path, err)
+		}
+		if _, err := os.Lstat(abs); os.IsNotExist(err) {
+			_, _ = fmt.Fprintf(w, "warning: the wrapped MCP proxy cannot start until you create a valid config at %q.\n", abs)
+			return abs, nil
+		}
+	}
+	resolved, err := resolveInstallConfig(path, flag)
+	if err != nil {
+		return "", err
+	}
+	if resolved.Path == "" {
+		warnMCPDefaults(w, flag)
+	} else if !resolved.Explicit {
+		_, _ = fmt.Fprintf(w, "pipelock: using config %s for the wrapped MCP proxy.\n", resolved.Path)
+	}
+	return resolved.Path, nil
+}
+
+func warnMCPDefaults(w io.Writer, flag string) {
+	_, _ = fmt.Fprintf(w, "warning: no pipelock config found. The wrapped MCP proxy will run with built-in defaults. MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass %s PATH to use your own settings.\n", flag)
 }
 
 // WriteInstallConfigProvenance reports the config an installer embedded. Keep

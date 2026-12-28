@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // Zed integration wraps the MCP servers declared in Zed's settings.json
@@ -316,7 +318,10 @@ func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile 
 		return fmt.Errorf("resolving pipelock binary path: %w", err)
 	}
 
-	configFile = discoverConfigForWrap(cmd, configFile)
+	configFile, err = cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), configFile, "--config")
+	if err != nil {
+		return err
+	}
 
 	for _, targetPath := range paths {
 		if err := installZedPath(cmd, targetPath, exe, configFile, dryRun); err != nil {

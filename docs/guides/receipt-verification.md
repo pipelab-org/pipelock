@@ -297,6 +297,13 @@ Each count in `recorded` splits into five groups.
 | `uncheckpointed` | No signed checkpoint range includes these entries. They follow the last checkpoint, or a crash left them before the session resumed. |
 | `opening_outside_batch` | A signed session opening preceded its batch and the rest of that segment matches exactly. |
 
+When entries follow the last checkpoint, `uncheckpointed_tail` gives
+their inclusive `first_seq` and `last_seq` and their counts. If the run
+has no checkpoint, the tail covers the whole run. These counts are
+already in `uncheckpointed`. Subtract them to find uncovered entries
+earlier in the run. Every completed batch can match while the last
+decision is still missing from the report.
+
 The recorder writes the group opening and its checkpoint before the
 follower attaches its audit observer. They can appear under `local_only`
 even when every fetch receipt matches. Look for `group_openings` and

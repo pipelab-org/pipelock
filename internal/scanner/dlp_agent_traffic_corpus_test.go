@@ -150,11 +150,13 @@ func TestDLPAgentTrafficCorpusAcrossCarriers(t *testing.T) {
 			carrierName, carry := carrierName, carry
 			t.Run(patternName+"/"+carrierName, func(t *testing.T) {
 				result := s.ScanTextForDLP(ctx, carry(secret))
-				if result.Clean {
-					t.Fatalf("%s was not detected in %s traffic", patternName, carrierName)
+				// A client ID is public: detected and logged, never refused.
+				matches := result.Findings()
+				if result.Clean != (patternName == patternNameGoogleOAuthClientID) {
+					t.Fatalf("%s in %s traffic: clean=%v", patternName, carrierName, result.Clean)
 				}
-				if !hasTextDLPMatch(result.Matches, patternName, "") && !hasTextDLPMatch(result.Matches, patternName, "base64") &&
-					!hasTextDLPMatch(result.Matches, patternName, "url") {
+				if !hasTextDLPMatch(matches, patternName, "") && !hasTextDLPMatch(matches, patternName, "base64") &&
+					!hasTextDLPMatch(matches, patternName, "url") {
 					t.Fatalf("wanted %q in matches for %s, got %v", patternName, carrierName, result.Matches)
 				}
 			})
