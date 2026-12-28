@@ -970,7 +970,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	tunnelEffect, effectErr := p.admitEffect(r.Context(), cfg, allowReceipt, boundaryTunnelOpen)
 	if effectErr != nil {
-		p.logger.LogBlocked(targetCtx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+		logReceiptAdmissionBlock(r.Context(), p.logger, targetCtx, effectErr, blockLayerReceiptEmission)
 		writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
@@ -1043,7 +1043,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			if targetConn != nil {
 				reason = blockreason.ResponseReceiptFailed
 			}
-			p.logger.LogBlocked(targetCtx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+			logReceiptAdmissionBlock(r.Context(), p.logger, targetCtx, effectErr, blockLayerReceiptEmission)
 			writeReceiptEffectRefusal(w, requestID, reason)
 			return
 		}
@@ -3121,7 +3121,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, forwardAllowReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
-		p.logger.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+		logReceiptAdmissionBlock(r.Context(), p.logger, actx, effectErr, blockLayerReceiptEmission)
 		writeReceiptEffectRefusal(w, forwardAllowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
@@ -3325,6 +3325,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	defer finishReceiptDelivery()
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
 		delivery.activity = activity
+		delivery.auditContext = actx
 		delivery.admissionID = p.v3AdmissionReceiptID(upstreamEffect, forwardAllowReceipt.ActionID)
 	}
 	defer func() { safeClose(resp.Body, "resp.Body", p.logger) }()

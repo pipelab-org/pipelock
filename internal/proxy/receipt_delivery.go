@@ -22,7 +22,9 @@ import (
 
 type v3DeliveryWriter struct {
 	http.ResponseWriter
-	admissionID string
+	admissionID  string
+	auditLogger  *audit.Logger
+	auditContext audit.LogContext
 	// activity is nil on surfaces without a listener decision.
 	activity *handlerDecision
 	// Only the forward audit needs the size of a replacement on denial.
@@ -48,7 +50,10 @@ func (p *Proxy) startReceiptDelivery(w http.ResponseWriter, r *http.Request, cfg
 	if p == nil || !p.receiptEffects.enabled {
 		return w, func() {}
 	}
-	delivery := &v3DeliveryWriter{ResponseWriter: w, proxy: p, cfg: cfg, request: r, options: deliveryEffectOptions(source)}
+	delivery := &v3DeliveryWriter{
+		ResponseWriter: w, proxy: p, cfg: cfg, request: r, options: deliveryEffectOptions(source),
+		auditLogger: p.logger, auditContext: audit.NewRequestLogContext(source.RequestID),
+	}
 	return delivery, delivery.finish
 }
 
@@ -67,9 +72,7 @@ func (w *v3DeliveryWriter) admit(opts receipt.EmitOpts) (*proxyEffectToken, erro
 func (w *v3DeliveryWriter) deny(err error) {
 	w.activity.refuseDelivery(w.request.Context(), err)
 	w.denied = err
-	if w.proxy != nil && w.proxy.logger != nil {
-		w.proxy.logger.LogBlocked(newHTTPAuditContext(w.request.Context(), w.proxy.logger, httpAuditEvent{Method: w.options.Method, TargetURL: w.options.Target, RequestID: w.options.RequestID, Agent: w.options.Agent}), receiptEmissionFailedLayer, receiptEmissionBlockReason)
-	}
+	logReceiptAdmissionBlock(w.request.Context(), w.auditLogger, w.auditContext, err, receiptEmissionFailedLayer)
 	clear(w.Header())
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)

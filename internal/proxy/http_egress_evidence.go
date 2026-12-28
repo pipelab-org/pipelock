@@ -750,7 +750,9 @@ func (t *httpEgressTracker) refuse(w http.ResponseWriter, logger *audit.Logger, 
 		w.Header().Set("Connection", "close")
 		reason = "egress policy reloaded; reconnect required"
 	}
-	logger.LogBlocked(actx, err.layer, reason)
+	if logger != nil {
+		logger.LogBlocked(actx, err.layer, reason)
+	}
 	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, err.layer).WithRequestID(requestID), reason, http.StatusForbidden)
 	return true
 }

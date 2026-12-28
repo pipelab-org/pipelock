@@ -5,10 +5,12 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -300,12 +302,27 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 	}
 	token, err := r.proxy.admitEffect(ctx, r.cfg, opts, boundary)
 	if err != nil {
+		layer := blockLayerReceiptEmission
+		if boundary == boundaryDownstreamDelivery {
+			layer = receiptEmissionFailedLayer
+		}
+		actx := withRequestAuditFields(r.auditProvenanceCtx(), audit.NewRequestLogContext(r.requestID))
+		logReceiptAdmissionBlock(ctx, r.proxy.logger, actx, err, layer)
 		return err
 	}
 	defer r.proxy.settleEffect(ctx, opts, token)
 	err = write()
 	r.proxy.confirmObservedEffect(ctx, opts, token, err == nil)
 	return err
+}
+
+// logReceiptAdmissionBlock records an admission refusal without turning an
+// ordinary client disconnect into a policy block.
+func logReceiptAdmissionBlock(ctx context.Context, logger *audit.Logger, actx audit.LogContext, err error, layer string) {
+	if logger == nil || (errors.Is(err, context.Canceled) && requestClientCanceled(ctx)) {
+		return
+	}
+	logger.LogBlocked(actx, layer, receiptEmissionBlockReason)
 }
 
 type proxyEffectEvidenceKey struct{}

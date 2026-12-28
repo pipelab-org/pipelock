@@ -1068,7 +1068,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		delivery := deliveryEffectOptions(admissionReceipt)
 		token, err := p.admitEffect(r.Context(), cfg, delivery, boundaryDownstreamDelivery)
 		if err != nil {
-			log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+			logReceiptAdmissionBlock(r.Context(), log, actx, err, blockLayerReceiptEmission)
 			writeReceiptEffectRefusal(w, requestID, receiptFailure)
 			return false
 		}
@@ -1327,7 +1327,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, admissionReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
-		log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+		logReceiptAdmissionBlock(r.Context(), log, actx, effectErr, blockLayerReceiptEmission)
 		writeReceiptEffectRefusal(w, admissionReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}

@@ -7747,6 +7747,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	defer finishReceiptDelivery()
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
 		delivery.activity = activity
+		delivery.auditContext = actx
+		delivery.auditLogger = log
 		if fetchReceipt != nil {
 			delivery.admissionID = fetchReceipt.admissionID
 		}

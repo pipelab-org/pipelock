@@ -326,7 +326,7 @@ func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter
 	}
 	if ic.Proxy != nil {
 		ctx := context.Background()
-		if len(request) > 0 {
+		if len(request) > 0 && request[0] != nil {
 			ctx = request[0]
 		}
 		actx := newHTTPAuditContext(ctx, ic.Logger, httpAuditEvent{Method: opts.Method, TargetURL: opts.Target, ClientIP: ic.ClientIP, RequestID: opts.RequestID, Agent: ic.Agent})
@@ -2664,7 +2664,7 @@ func newInterceptHandler(
 		upstreamEffect, effectErr := ic.Proxy.admitEffect(r.Context(), ic.Config, allowReceipt, boundaryUpstreamSend)
 		ic.upstreamAdmitted = upstreamEffect != nil
 		if effectErr != nil {
-			ic.Logger.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+			logReceiptAdmissionBlock(r.Context(), ic.Logger, actx, effectErr, blockLayerReceiptEmission)
 			writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 			return
 		}
@@ -2773,6 +2773,8 @@ func newInterceptHandler(
 		defer finishReceiptDelivery()
 		if delivery, ok := w.(*v3DeliveryWriter); ok {
 			delivery.activity = ic.activity
+			delivery.auditContext = actx
+			delivery.auditLogger = ic.Logger
 			delivery.admissionID = ic.Proxy.v3AdmissionReceiptID(upstreamEffect, allowReceipt.ActionID)
 		}
 		defer resp.Body.Close() //nolint:errcheck // response body

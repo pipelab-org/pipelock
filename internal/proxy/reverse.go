@@ -603,7 +603,9 @@ func (rp *ReverseProxyHandler) recordReceiptEmitterUnavailable(opts receipt.Emit
 
 func (rp *ReverseProxyHandler) logResponseReceiptBlock(actx audit.LogContext, err error) {
 	rp.recordRequiredReceiptBlock(err, TransportReverse)
-	rp.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	if rp != nil && rp.logger != nil {
+		rp.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
 }
 
 func (rp *ReverseProxyHandler) recordRequiredReceiptBlock(err error, transport string) {
@@ -2150,6 +2152,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
 		ctx, cancel := context.WithCancelCause(r.Context())
 		delivery.cancel = cancel
+		delivery.auditLogger = rp.logger
+		delivery.auditContext = newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
 		r = r.WithContext(ctx)
 		defer cancel(nil)
 	}

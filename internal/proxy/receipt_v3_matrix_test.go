@@ -1016,13 +1016,14 @@ func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
 func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 	for _, tc := range []struct {
 		name, surface, contentType, method string
-		exempt, checkAudit                 bool
+		exempt, checkAudit, warnEvent      bool
 	}{
-		{"forward event stream", TransportForward, "text/event-stream", http.MethodPost, false, false},
-		{"forward exempt", TransportForward, "application/octet-stream", http.MethodPost, true, false},
-		{"reverse event stream", TransportReverse, "text/event-stream", http.MethodPost, false, false},
-		{"forward buffered", TransportForward, "text/plain", http.MethodPost, false, true},
-		{"forward buffered HEAD", TransportForward, "text/plain", http.MethodHead, false, true},
+		{"forward event stream", TransportForward, "text/event-stream", http.MethodPost, false, false, false},
+		{"forward warned first event", TransportForward, "text/event-stream", http.MethodPost, false, false, true},
+		{"forward exempt", TransportForward, "application/octet-stream", http.MethodPost, true, false, false},
+		{"reverse event stream", TransportReverse, "text/event-stream", http.MethodPost, false, false, false},
+		{"forward buffered", TransportForward, "text/plain", http.MethodPost, false, true, false},
+		{"forward buffered HEAD", TransportForward, "text/plain", http.MethodHead, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The fourth append is the delivery decision, after the upstream send.
@@ -1031,16 +1032,26 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 				cfg.ResponseScanning.Enabled = true
 				cfg.ResponseScanning.SSEStreaming.Enabled = true
 				cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+				if tc.warnEvent {
+					cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+					cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: "POLICY_MARKER"}}
+				}
 				if tc.exempt {
 					cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
 				}
 			})
 			logger, logs, _ := identityAuditLogger(t)
-			p.logger = logger
+			if tc.surface != TransportReverse {
+				p.logger = logger
+			}
 			var arrivals atomic.Int32
 			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				arrivals.Add(1)
 				w.Header().Set(headerContentType, tc.contentType)
+				if tc.warnEvent {
+					_, _ = io.WriteString(w, "data: {\"text\":\"POLICY_MARKER\"}\n\n")
+					return
+				}
 				_, _ = io.WriteString(w, "data: ordinary event\n\n")
 			}))
 			defer origin.Close()
@@ -1050,7 +1061,7 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				reverse := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), audit.NewNop(), metrics.New(), nil, nil, nil)
+				reverse := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), logger, metrics.New(), nil, nil, nil)
 				reverse.SetOwnerProxy(p)
 				handler = reverse
 			}
@@ -1071,11 +1082,14 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 			defer func() { _ = resp.Body.Close() }()
 			body, err := io.ReadAll(resp.Body)
 			checkResponseReceiptRefusal(t, resp)
-			if err != nil || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) {
+			if err != nil || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) || bytes.Contains(body, []byte("POLICY_MARKER")) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
 			}
 			front.Close() // wait for the HTTP handler to finish logging
-			requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			loggedID := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || loggedID != want {
+				t.Fatalf("blocked line request ID = %q, want response ID %q", loggedID, want)
+			}
 			if tc.checkAudit {
 				checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
 			}
@@ -2334,6 +2348,54 @@ func TestV3AdaptiveRefusalPrecedesReceiptFailure(t *testing.T) {
 				t.Fatalf("verification: %+v (%v)", result, err)
 			}
 		})
+	}
+}
+
+func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
+	for _, boundary := range []string{boundaryUpstreamSend, boundaryDownstreamDelivery} {
+		t.Run(boundary, func(t *testing.T) {
+			p, _, _, _ := newTestV3HTTPProxy(t, TransportWS, true, v3FirstAppendFault(true))
+			logger, logs, _ := identityAuditLogger(t)
+			p.logger = logger
+			relay := &wsRelay{
+				proxy: p, cfg: p.CurrentConfig(), requestID: "req-ws-frame",
+				targetURL: "ws://api.vendor.example", clientIP: testLoopbackIP,
+			}
+			err := relay.writeReceiptFrame(t.Context(), boundary, func() error {
+				t.Fatal("frame was written despite the receipt failure")
+				return nil
+			})
+			if err == nil {
+				t.Fatal("expected a receipt failure")
+			}
+			layer := blockLayerReceiptEmission
+			if boundary == boundaryDownstreamDelivery {
+				layer = receiptEmissionFailedLayer
+			}
+			if id := requireOneBlockedLine(t, logs.String(), layer); id != relay.requestID {
+				t.Fatalf("blocked line request ID = %q, want %q", id, relay.requestID)
+			}
+		})
+	}
+}
+
+func TestV3CanceledDeliveryIsNotLoggedAsReceiptBlock(t *testing.T) {
+	p, _, _, _ := newTestV3HTTPProxy(t, TransportForward, true, nil)
+	logger, logs, _ := identityAuditLogger(t)
+	p.logger = logger
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://api.vendor.example", http.NoBody)
+	w, finish := p.startReceiptDelivery(httptest.NewRecorder(), req, p.CurrentConfig(), receipt.EmitOpts{
+		Verdict: config.ActionAllow, Transport: TransportForward, Method: req.Method, Target: req.URL.String(), RequestID: "req-disconnected",
+	})
+	defer finish()
+	cancel()
+	w.WriteHeader(http.StatusOK)
+	if err := w.(*v3DeliveryWriter).denied; !errors.Is(err, context.Canceled) {
+		t.Fatalf("delivery error = %v, want context.Canceled", err)
+	}
+	if strings.Contains(logs.String(), `"event":"blocked"`) {
+		t.Fatalf("client disconnect logged as a receipt block: %s", logs)
 	}
 }
 
