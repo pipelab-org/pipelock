@@ -37,6 +37,12 @@ func ageSession(t *testing.T, dir, id string, ago time.Duration) {
 // ages. A negative request age means the record is a session start or stop.
 func writeTimedSession(t *testing.T, dir string, priv ed25519.PrivateKey, id string, changed time.Duration, requests ...time.Duration) {
 	t.Helper()
+	writeTimedSessionAs(t, dir, priv, id, []string{testActorAlpha}, changed, requests...)
+}
+
+// writeTimedSessionAs gives the records to the named agents in turn.
+func writeTimedSessionAs(t *testing.T, dir string, priv ed25519.PrivateKey, id string, actors []string, changed time.Duration, requests ...time.Duration) {
+	t.Helper()
 	now, prev := time.Now().UTC(), receipt.GenesisHash
 	var out bytes.Buffer
 	if len(requests) == 0 {
@@ -45,7 +51,7 @@ func writeTimedSession(t *testing.T, dir string, priv ed25519.PrivateKey, id str
 	for i, ago := range requests {
 		ar := receipt.ActionRecord{
 			Version: receipt.ActionRecordVersion, ActionID: receipt.NewActionID(), ActionType: receipt.ActionRead,
-			Timestamp: now.Add(-ago.Abs()), Principal: testPrincipal, Actor: testActorAlpha, Target: testTarget,
+			Timestamp: now.Add(-ago.Abs()), Principal: testPrincipal, Actor: actors[i%len(actors)], Target: testTarget,
 			PolicyHash: testPolicyHash, Verdict: config.ActionAllow, SessionID: id, Transport: testTransport,
 			ChainPrevHash: prev, ChainSeq: uint64(i),
 		}
@@ -204,6 +210,37 @@ func TestViewReadsEveryRecordingInAWellUsedFolder(t *testing.T) {
 	}
 }
 
+// The report refuses a recording that names two agents. Choosing one would show
+// nothing, so the newest recording it can show is opened instead.
+func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
+	_, priv := genKey(t)
+	dir := t.TempDir()
+	const hour = time.Hour
+	both := []string{testActorAlpha, "agent-other"}
+	writeTimedSessionAs(t, dir, priv, "two-agents", both, hour, 2*hour, hour)
+	view := func() (string, string, error) {
+		var stdout, stderr bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs([]string{"view", "--receipt-dir", dir})
+		err := cmd.Execute()
+		return stdout.String(), stderr.String(), err
+	}
+	writeTimedSessionAs(t, dir, priv, "two-agents-older", both, 3*hour, 4*hour, 3*hour)
+	if page, _, err := view(); err == nil || strings.Contains(page, "<html") {
+		t.Fatalf("only recordings of two agents: err = %v, page = %d bytes", err, len(page))
+	}
+	writeTimedSession(t, dir, priv, "one-agent", 5*hour, 6*hour)
+	page, note, err := view()
+	if err != nil || !strings.Contains(page, testTarget) || strings.Contains(page+note, "agent-other") {
+		t.Fatalf("err = %v, page = %d bytes, note = %s", err, len(page), note)
+	}
+	if !strings.Contains(note, `"one-agent"`) || !strings.Contains(note, "2 session(s) were passed over") || strings.Contains(note, "two-agents") {
+		t.Fatalf("note = %s", note)
+	}
+}
+
 func TestIsRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -224,6 +261,9 @@ func TestIsRequest(t *testing.T) {
 		{"stream disconnected", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=200 bytes=unknown reason=stream_cancelled", Target: "https://mcp.vendor.example"}, false},
 		{"idle connection closed", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=cancelled bytes=unknown reason=stream_cancelled", Target: "https://mcp.vendor.example"}, false},
 		{"call refused at the end", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=blocked bytes=0 reason=policy_blocked", Target: "https://mcp.vendor.example"}, true},
+		{"web request ended", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "forward", Layer: "outcome", Target: "https://api.vendor.example"}, false},
+		{"WebSocket closed", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "websocket", Layer: "session_close", Target: "wss://api.vendor.example"}, false},
+		{"WebSocket closed by a refusal", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "websocket", Layer: "session_close", Target: "wss://api.vendor.example"}, true},
 		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
 		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
 	} {

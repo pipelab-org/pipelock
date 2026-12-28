@@ -31,10 +31,11 @@ const maxSessionsCompared = 200
 const (
 	transportAdmissionLayer = "mcp_transport_admission"
 	outcomeLayer            = "outcome"
+	streamCloseLayer        = "session_close"
 )
 
 // sessionGaps counts the recordings that could hide a later request.
-type sessionGaps struct{ unread, partial, unchecked int }
+type sessionGaps struct{ unread, partial, unchecked, mixed int }
 
 // latestActivity compares recorded request timestamps. A file timestamp can
 // change independently of the receipts, so it never decides which request is
@@ -69,6 +70,7 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 	}
 	sessions = slices.Clone(sessions)
 	slices.SortStableFunc(sessions, func(a, b string) int { return changed[b].Compare(changed[a]) })
+	var mixedErr error
 	for i, id := range sessions {
 		if i >= maxSessionsCompared && !best.last.IsZero() {
 			gaps.unchecked = len(sessions) - i
@@ -77,6 +79,13 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		receipts, limited, readErr := receipt.ExtractReceiptsFromSessionFilesBounded(location, id, files[id], evidenceview.DashboardReceiptReadLimit)
 		if readErr != nil {
 			gaps.unread++
+			continue
+		}
+		// The report refuses a recording that names two agents, so choosing it
+		// would show nothing.
+		if err := validateSingleActorReceipts(id, receipts); err != nil {
+			gaps.mixed++
+			mixedErr = err
 			continue
 		}
 		if limited {
@@ -93,6 +102,9 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 			best = candidate
 		}
 	}
+	if best.id == "" && mixedErr != nil {
+		return best, gaps, mixedErr
+	}
 	if best.id == "" {
 		return best, gaps, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")
 	}
@@ -106,13 +118,16 @@ func isRequest(ar receipt.ActionRecord) bool {
 	if ar.SessionControl != nil {
 		return false
 	}
+	// An MCP connection opening, or how anything ended, is not a request. Each
+	// request has its own receipt, and a refusal has a block verdict.
+	if ar.Verdict != config.ActionBlock {
+		switch ar.Layer {
+		case transportAdmissionLayer, outcomeLayer, streamCloseLayer:
+			return false
+		}
+	}
 	if !strings.HasPrefix(ar.Transport, "mcp_") {
 		return true
-	}
-	// A connection opening, or how a call or connection ended, is not a request.
-	// Each call has its own receipt, and a refusal has a block verdict.
-	if (ar.Layer == transportAdmissionLayer || ar.Layer == outcomeLayer) && ar.Verdict != config.ActionBlock {
-		return false
 	}
 	switch ar.Target {
 	case "initialize", "tools/list":
@@ -133,7 +148,10 @@ func printSessionChoice(w io.Writer, best sessionActivity, total int, gaps sessi
 		_, _ = fmt.Fprintf(w, "pipelock: note: automatic selection is incomplete: %d session(s) could not be read and %d hit the evidence display limits. A later request may be in one of them.\n", gaps.unread, gaps.partial)
 	}
 	if gaps.unchecked > 0 {
-		_, _ = fmt.Fprintf(w, "pipelock: note: %d session(s) whose files changed longest ago were not checked. If their files were restored or copied, a later request may be in one of them.\n", gaps.unchecked)
+		_, _ = fmt.Fprintf(w, "pipelock: note: %d session(s) whose files changed longest ago were not checked, so a later request may be in one of them.\n", gaps.unchecked)
+	}
+	if gaps.mixed > 0 {
+		_, _ = fmt.Fprintf(w, "pipelock: note: %d session(s) were passed over because they record more than one named agent, which this report does not show.\n", gaps.mixed)
 	}
 	_, _ = fmt.Fprintln(w, "The multi-agent cross-agent console is available in Pipelock Pro.")
 }
