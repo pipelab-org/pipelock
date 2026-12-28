@@ -837,7 +837,7 @@ func TestGuidanceForResultRemainingReasonRoutes(t *testing.T) {
 		{"media audio", AuditMediaPolicy, "audio stripped from request", "strip_audio: false"},
 		{"media video", AuditMediaPolicy, "video stripped from request", "strip_video: false"},
 		{"media images", AuditMediaPolicy, "images stripped from request", "strip_images: false"},
-		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "SVG remains unsupported"},
+		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "media_policy.deliver_checked_svg"},
 		{"media parse", AuditMediaPolicy, "media parse error", "unvalidated media payload"},
 		{"request unreadable", AuditRequestPolicy, "request body could not be inspected", "cannot be forwarded intact"},
 		{"a2a hostname", AuditA2AScan, "hostname exfiltration in card", "no A2A suppression knob"},

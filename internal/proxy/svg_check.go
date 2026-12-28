@@ -4,7 +4,9 @@
 package proxy
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
@@ -24,20 +26,32 @@ func checkedSVG(cfg *config.Config, status int, headers http.Header, contentType
 	if !cfg.MediaPolicy.ShouldDeliverCheckedSVG() {
 		return false, ""
 	}
+	// A client can join a partial response with other ranges, so a fragment
+	// that parses alone proves nothing about the document it builds.
+	// A missing status is no proof that this is a complete final response.
+	if status < http.StatusOK || status == http.StatusPartialContent || (maxBytes > 0 && len(body) > maxBytes) {
+		return false, svgIncompleteValidationReason
+	}
 	if len(body) == 0 {
 		return true, ""
 	}
-	// A client can join a partial response with other ranges, so a fragment
-	// that parses alone proves nothing about the document it builds.
-	if status == http.StatusPartialContent || (maxBytes > 0 && len(body) > maxBytes) {
-		return false, svgIncompleteValidationReason
+	// The HTTP charset controls the client's decoding too. The shared decoder
+	// recognizes UTF-16; it deliberately does not decode other legacy charsets.
+	declared, err := shieldDeclaredCharset(contentType)
+	if err != nil || (declared != "" && declared != "utf-8" && declared != "utf8" && !isUTF16Charset(declared)) {
+		return false, svgValidationRefusal(errors.New("unsupported SVG charset declaration"))
 	}
 	content, utf16, err := decodeShieldUTF16(body, contentType, shield.PipelineSVG)
 	if err != nil {
-		return false, svgIncompleteValidationReason
+		return false, svgValidationRefusal(errors.New("undecodable or contradictory SVG character encoding"))
 	}
 	if !utf16 {
-		content = string(body)
+		// A UTF-8 BOM is encoding metadata, not text outside the XML root.
+		// Remove it only from the inspection view, never the delivered bytes.
+		content = strings.TrimPrefix(string(body), "\ufeff")
+		if isUTF16Charset(declared) || isUTF16Charset(embeddedCharsetDeclaration(content, shield.PipelineSVG)) {
+			return false, svgValidationRefusal(errors.New("SVG charset declaration conflicts with its bytes"))
+		}
 	}
 	if err := shield.ValidateSVG(content); err != nil {
 		return false, svgValidationRefusal(err)

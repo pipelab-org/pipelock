@@ -25,9 +25,9 @@ import (
 )
 
 // The SVG delivery contract: an SVG response reaches the client only after
-// Browser Shield validated the COMPLETE body and the rewritten body it will
-// deliver. Every other state (shield disabled or exempt, partial, oversized,
-// undecodable, or refused by validation) is a refusal, never raw bytes.
+// the complete document passed validation. When Browser Shield rewrites it,
+// the rewritten document passes too; otherwise checked SVG is delivered intact.
+// Partial, oversized, undecodable or invalid documents are refused.
 
 const (
 	benignSVGFixture  = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z"/></svg>`
@@ -627,6 +627,65 @@ func TestSVGCheckedTextIsStillScanned(t *testing.T) {
 			if got.delivered == wording {
 				t.Errorf("%s wording=%v: status=%d", path, wording, got.status)
 			}
+		}
+	}
+}
+
+func TestCheckedSVGRequiresStatusAndSupportedEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        []byte
+		want        bool
+	}{
+		{"missing status", 0, "image/svg+xml", []byte(benignSVGFixture), false},
+		{"empty missing status", 0, "image/svg+xml", nil, false},
+		{"invalid status", 99, "image/svg+xml", []byte(benignSVGFixture), false},
+		{"partial empty", 206, "image/svg+xml", nil, false},
+		{"utf8", http.StatusOK, "image/svg+xml; charset=utf-8", []byte(benignSVGFixture), true},
+		{"utf16 LE BOM", http.StatusOK, "image/svg+xml", encodeUTF16ForShieldTest(benignSVGFixture, shieldUTF16LE, true), true},
+		{"utf16 BE BOM", http.StatusOK, "image/svg+xml", encodeUTF16ForShieldTest(benignSVGFixture, shieldUTF16BE, true), true},
+		{"utf16 without BOM", http.StatusOK, "image/svg+xml; charset=utf-16le", encodeUTF16ForShieldTest(benignSVGFixture, shieldUTF16LE, false), true},
+		{"utf16 malformed", http.StatusOK, "image/svg+xml; charset=utf-16le", []byte{0x3c}, false},
+		{"utf8 BOM", 200, "image/svg+xml", []byte("\xef\xbb\xbf" + benignSVGFixture), true},
+		{"utf8 BOM active", http.StatusOK, "image/svg+xml", []byte("\xef\xbb\xbf" + hostileSVGFixture), false},
+		{"malformed charset", http.StatusOK, "image/svg+xml; charset=utf-8; charset=gbk", []byte(benignSVGFixture), false},
+		{"gbk", 200, "image/svg+xml; charset=gbk", []byte(benignSVGFixture), false},
+		{"shift jis", 200, "image/svg+xml; charset=shift_jis", []byte(benignSVGFixture), false},
+		{"iso 2022 jp", 200, "image/svg+xml; charset=iso-2022-jp", []byte(benignSVGFixture), false},
+		{"utf7", 200, "image/svg+xml; charset=utf-7", []byte(benignSVGFixture), false},
+		{"contradictory XML encoding", 200, "image/svg+xml", []byte(`<?xml version="1.0" encoding="UTF-16"?>` + benignSVGFixture), false},
+		{"contradictory BOM and charset", 200, "image/svg+xml; charset=utf-16", []byte("\xef\xbb\xbf" + benignSVGFixture), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := checkedSVG(config.Defaults(), tc.status, nil, tc.contentType, tc.body, 1<<20)
+			if got != tc.want || (!got && reason == "") {
+				t.Fatalf("validated=%v refusal=%q, want validated=%v", got, reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestSVGCheckedEncodingTransportParity(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		delivered               bool
+	}{
+		{"unsupported HTTP charset", "image/svg+xml; charset=gbk", benignSVGFixture, false},
+		{"contradictory document encoding", "image/svg+xml", `<?xml version="1.0" encoding="UTF-16"?>` + benignSVGFixture, false},
+		{"UTF8 BOM preserved", "image/svg+xml", "\xef\xbb\xbf" + benignSVGFixture, true},
+	} {
+		for _, path := range svgResponsePaths {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				got := runSVGPath(t, path, func(c *config.Config) { c.BrowserShield.Enabled = false }, svgResponseHandler(http.StatusOK, http.Header{"Content-Type": {tc.contentType}}, []byte(tc.body)))
+				if got.delivered != tc.delivered || (tc.delivered && string(got.body) != tc.body) {
+					t.Fatalf("delivered=%v status=%d body=%q", got.delivered, got.status, got.body)
+				}
+				if !tc.delivered && !strings.Contains(got.blockReason, "SVG failed") {
+					t.Fatalf("encoding refusal reason=%q", got.blockReason)
+				}
+			})
 		}
 	}
 }
