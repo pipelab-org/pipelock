@@ -519,7 +519,8 @@ func TestCheckCurlThroughProxy(t *testing.T) {
 	t.Run("CA error -> infra + ca-refresh", func(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (60) cert", 60, nil })
 		res := checkCurlThroughProxy(context.Background(), env)
-		if res.status != statusFail || res.class != classInfra || !strings.Contains(res.remediation, "ca-refresh") {
+		if res.status != statusFail || res.class != classInfra || !strings.Contains(res.remediation, "ca-refresh") ||
+			!strings.Contains(res.remediation, env.canaryURL) {
 			t.Fatalf("got status=%q class=%q rem=%q", res.status, res.class, res.remediation)
 		}
 	})
@@ -1181,8 +1182,8 @@ func TestDoctorClientResults(t *testing.T) {
 					t.Errorf("output %q, exit %d: %+v", tc.out, tc.exit, got)
 				}
 				if tc.status == statusFail && tc.class == classNone &&
-					(!strings.Contains(got.remediation, "logs") || !strings.Contains(got.remediation, "URL")) {
-					t.Errorf("unattributed failure needs URL and log checks: %+v", got)
+					(!strings.Contains(got.remediation, "logs") || !strings.Contains(got.remediation, env.canaryURL)) {
+					t.Errorf("unattributed failure needs the requested URL and a log check: %+v", got)
 				}
 			}
 		})
