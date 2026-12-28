@@ -222,10 +222,11 @@ func (w *v3DeliveryWriter) finish() {
 		w.card = nil
 	}
 	if w.token == nil {
-		// An aborted stream makes net/http discard buffered writes. In this
-		// case the only response is the fixed refusal, already framed by the
-		// adaptive writer. Keep the delivery blocked even if the flush succeeds.
-		if errors.Is(w.denied, errReceiptAdaptiveRefusal) {
+		// An aborted stream makes net/http discard buffered writes. A denied
+		// delivery has written only its fixed, framed refusal, whether adaptive
+		// enforcement or receipt admission refused it. Keep the delivery blocked
+		// even if the flush succeeds.
+		if w.denied != nil {
 			if err := flushResponseBeforeOutcome(w.ResponseWriter, w.request, w.cfg); err != nil {
 				recordStreamError(ctx, w.proxy.logger, audit.NewRequestLogContext(w.options.RequestID), err)
 			}

@@ -957,6 +957,72 @@ func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
 	}
 }
 
+// A stream handler also aborts when required evidence for the delivery cannot
+// be recorded. The origin already acted, so the client needs the refusal.
+func TestV3StreamReceiptRefusalReachesClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, surface, contentType string
+		exempt                     bool
+	}{
+		{"forward event stream", TransportForward, "text/event-stream", false},
+		{"forward exempt", TransportForward, "application/octet-stream", true},
+		{"reverse event stream", TransportReverse, "text/event-stream", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fourth append is the delivery decision, after the upstream send.
+			p, _, _, _ := newTestV3HTTPProxy(t, tc.surface, true, v3AppendFault(4, true), func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+				if tc.exempt {
+					cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
+				}
+			})
+			var arrivals atomic.Int32
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				arrivals.Add(1)
+				w.Header().Set(headerContentType, tc.contentType)
+				_, _ = io.WriteString(w, "data: ordinary event\n\n")
+			}))
+			defer origin.Close()
+			var handler http.Handler = http.HandlerFunc(p.handleForwardHTTP)
+			if tc.surface == TransportReverse {
+				target, err := url.Parse(origin.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reverse := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), audit.NewNop(), metrics.New(), nil, nil, nil)
+				reverse.SetOwnerProxy(p)
+				handler = reverse
+			}
+			front := newIPv4Server(t, handler)
+			defer front.Close()
+			client, target := proxyClient(front.Listener.Addr().String()), origin.URL
+			if tc.surface == TransportReverse {
+				client, target = front.Client(), front.URL
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusForbidden || len(body) == 0 || bytes.Contains(body, []byte("ordinary event")) ||
+				resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) {
+				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
+			}
+			if got := arrivals.Load(); got != 1 {
+				t.Errorf("origin arrivals = %d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestV3AdaptiveDeliveryRefusal(t *testing.T) {
 	for _, required := range []bool{false, true} {
 		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
