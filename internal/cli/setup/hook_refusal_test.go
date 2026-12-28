@@ -85,6 +85,10 @@ func TestHookRefusalIsRecordedWithoutAgentText(t *testing.T) {
 			if err := json.Unmarshal(data, &row); err != nil {
 				t.Fatalf("want exactly one line: %v: %s", err, data)
 			}
+			hint, _ := row["remediation_hint"].(string)
+			if tc.reason == "Credential File Access" && (!strings.Contains(hint, "mcp_tool_policy.rules") || strings.Contains(hint, "incomplete")) {
+				t.Fatalf("advice is not about the rule that matched: %q", hint)
+			}
 			if row["request_id"] != match[1] || row["resource"] != tc.resource || !strings.Contains(row["reason"].(string), tc.reason) {
 				t.Fatalf("row = %v", row)
 			}

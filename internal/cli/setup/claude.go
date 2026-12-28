@@ -742,9 +742,8 @@ func claudeSetupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Install pipelock hooks into Claude Code",
-		Long: `Writes hooks to Claude Code's settings.json to register pipelock as a
-PreToolUse hook for security-relevant tools (Bash, WebFetch, Write, Edit,
-and all MCP tools).
+		Long: `Writes hooks to Claude Code's settings.json so that Claude Code asks
+pipelock before it runs any tool.
 
 User settings are in ~/.claude/settings.json unless CLAUDE_CONFIG_DIR
 sets an absolute directory for settings.json. Use --project

@@ -16,6 +16,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -46,6 +47,7 @@ func (h hookRefusals) record(scannerName, reason string) string {
 	id := uuid.NewString()
 	if err := audit.AppendHookRefusal(h.logging.File, audit.HookRefusal{
 		RequestID: id, Client: h.client, Tool: h.tool, Scanner: scannerName, Reason: reason,
+		Rule: scannerName == scanner.DecidePolicyLabel && !strings.Contains(reason, policy.IncompletePairCheckRule),
 	}); err != nil {
 		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
 		return ""

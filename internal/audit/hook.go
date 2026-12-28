@@ -29,6 +29,7 @@ type HookRefusal struct {
 	Tool      string
 	Scanner   string
 	Reason    string
+	Rule      bool // Reason names the tool policy rules that matched
 }
 
 // HookFoundSecret reports whether a hook refused a tool call over its content.
@@ -45,11 +46,14 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 	if err != nil {
 		return fmt.Errorf("encode hook refusal: %w", err)
 	}
-	// The shared advice for a secret is about web addresses, which a hook does
-	// not check. A refused secret is recorded by rule name instead.
 	pattern, hint := "", scannerpkg.OperatorHintForResult(refusal.Scanner, refusal.Reason)
-	if HookFoundSecret(refusal.Scanner) {
+	switch {
+	case HookFoundSecret(refusal.Scanner):
+		// The shared advice for a secret is about web addresses, which a hook
+		// does not check. The rule name is what helps here.
 		pattern, hint = refusal.Reason, ""
+	case refusal.Rule:
+		hint = "This matched mcp_tool_policy.rules in your Pipelock config: " + refusal.Reason + ". If you did not want this action, there is nothing to change."
 	}
 	newLogEntry(logger.zl.Warn(), EventBlocked).
 		str("method", "TOOL").

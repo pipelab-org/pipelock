@@ -201,7 +201,8 @@ to the requested event.
 
 The audit log is not signed. --save-receipt writes the signed record of that one
 decision to a new file, after checking its signature, and prints the command
-anyone with Pipelock can use to check the file offline.
+anyone with Pipelock can use to check the file offline. Tool calls refused by a
+hook have no signed record to save.
 
 Without --config, the saved Pipelock config is used when there is one.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
@@ -301,7 +302,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
 	cmd.Flags().StringVar(&since, "since", "", "list only what happened after this time: 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\" (local time)")
 	cmd.Flags().StringVar(&until, "until", "", "list only what happened before this time (same forms as --since)")
-	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file")
+	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file (not for hook refusals, which are unsigned)")
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	return cmd
