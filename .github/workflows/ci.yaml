@@ -471,7 +471,7 @@ jobs:
       # The topology test proves every planner shard appears exactly once.
       matrix:
         include:
-          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-5, partner: mcpsub-1}
           - {shard: scanner-0, partner: mcpsub-0}
           - {shard: scanner-1, partner: runtime-1}
           - {shard: scanner-2, partner: runtime-0}
@@ -486,7 +486,7 @@ jobs:
           - {shard: proxy-6, partner: mcp-0}
           - {shard: proxy-7, partner: mcp-1}
           - {shard: proxy-8, partner: mcp-2}
-          - {shard: proxy-5, partner: rest-7}
+          - {shard: proxy-5, partner: rest-0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -935,7 +935,7 @@ jobs:
       # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1036,7 +1036,7 @@ jobs:
       # The topology test proves every planner shard appears exactly once.
       matrix:
         include:
-          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-5, partner: mcpsub-1}
           - {shard: scanner-0, partner: mcpsub-0}
           - {shard: scanner-1, partner: runtime-1}
           - {shard: scanner-2, partner: runtime-0}
@@ -1051,7 +1051,7 @@ jobs:
           - {shard: proxy-6, partner: mcp-0}
           - {shard: proxy-7, partner: mcp-1}
           - {shard: proxy-8, partner: mcp-2}
-          - {shard: proxy-5, partner: rest-7}
+          - {shard: proxy-5, partner: rest-0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1272,7 +1272,7 @@ jobs:
       # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
