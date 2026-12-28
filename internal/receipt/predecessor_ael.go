@@ -35,9 +35,12 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 	options = serializedProgress(options)
 	// Writers must be gone before the batch is listed: a run that stops while
 	// its history is read would otherwise look like changed evidence.
-	candidates, err = stoppedCandidates(dir, candidates, options, pauseBetweenProbes)
+	candidates, unprobed, err := stoppedCandidates(dir, candidates, options, pauseBetweenProbes)
 	if err != nil {
 		return err
+	}
+	if len(unprobed) != 0 && notice != nil {
+		_, _ = fmt.Fprintf(notice, "pipelock: WARNING could not tell whether %d earlier receipt log(s) have stopped (%v); they were not checked; starting anyway, the logs are left on disk. To check them: pipelock evidence doctor %q\n", len(unprobed), unprobed[0], dir)
 	}
 	eligible := make([]bool, len(candidates))
 	err = verifyEach(len(candidates), func(i int) error {
@@ -105,8 +108,14 @@ const writerProbeRounds = 5
 // writer, and the run would go unverified. A writer holds its lock for its
 // whole life. The runs that look held are therefore probed again, all of them
 // after one shared pause, which costs the same however many writers are live.
-func stoppedCandidates(dir string, candidates []predecessorCandidate, options verification.Options, pause func(options verification.Options, round int) error) ([]predecessorCandidate, error) {
+//
+// A probe that still fails after the last round proves nothing about the
+// writer, so the run is left out and its error returned for the caller to
+// report. One missing or unreadable old lock file must not stop every later
+// start, and must not hide that the run went unchecked.
+func stoppedCandidates(dir string, candidates []predecessorCandidate, options verification.Options, pause func(options verification.Options, round int) error) ([]predecessorCandidate, []error, error) {
 	stopped := make([]bool, len(candidates))
+	probeErrs := make([]error, len(candidates))
 	pending := make([]int, len(candidates))
 	for i := range pending {
 		pending[i] = i
@@ -114,28 +123,28 @@ func stoppedCandidates(dir string, candidates []predecessorCandidate, options ve
 	for round := 0; len(pending) != 0 && round < writerProbeRounds; round++ {
 		if round != 0 {
 			if err := pause(options, round); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := verifyEach(len(pending), func(i int) error {
-			var err error
-			stopped[pending[i]], err = candidates[pending[i]].available(dir)
-			if err != nil {
-				return err
-			}
+			at := pending[i]
+			stopped[at], probeErrs[at] = candidates[at].available(dir)
 			return options.Check()
 		}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pending = slices.DeleteFunc(pending, func(i int) bool { return stopped[i] })
 	}
 	var found []predecessorCandidate
+	var unprobed []error
 	for i, candidate := range candidates {
 		if stopped[i] {
 			found = append(found, candidate)
+		} else if probeErrs[i] != nil {
+			unprobed = append(unprobed, probeErrs[i])
 		}
 	}
-	return found, nil
+	return found, unprobed, nil
 }
 
 // pauseBetweenProbes waits 1, 2, 4 and then 8 ms, long enough for a probing

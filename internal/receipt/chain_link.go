@@ -391,6 +391,8 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 	return candidates, nil
 }
 
+// available reports whether c is stopped and unlinked. An error means that
+// could not be established, never that a writer holds it.
 func (c predecessorCandidate) available(dir string) (bool, error) {
 	if _, err := os.Lstat(filepath.Join(dir, ChainLinkFileName(c.session))); err == nil {
 		return false, nil
@@ -443,8 +445,8 @@ func publishPredecessorLinkInDir(req linkRequest, dir string, allowRecoverySeal 
 	for _, c := range candidates {
 		name := ChainLinkFileName(c.session)
 		available, err := c.available(dir)
-		if err != nil {
-			return nil, false, err
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s not linked: %v\n", c.session, err)
 		}
 		if !available {
 			continue
