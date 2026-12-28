@@ -463,6 +463,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	var spans []scanner.MatchSpan
 	var maskedReasons []string
 	unmaskable := false
+	urlMaskable := true
 	var reasons []string
 	seen := make(map[string]bool)
 	addReason := func(reason string) {
@@ -475,6 +476,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	}
 	refuse := func(reason string) {
 		unmaskable = true
+		urlMaskable = false
 		addReason(reason)
 	}
 	// Inspect the original document and complete JSON documents stored in
@@ -508,6 +510,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	// an inbound event would run the exfil checks and emit warn telemetry before
 	// being discarded. Accumulate DLP findings without returning early so
 	// injection scanning also runs when a credential or card was found.
+	var enforced []scanner.TextDLPMatch
 	collectEnforceable := func(dlp scanner.TextDLPResult, scanned string) {
 		if err := dlp.Err(); err != nil {
 			refuse(fmt.Sprintf("pipelock scan failed on %s: %s", surface, err))
@@ -532,12 +535,13 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		if dir == directionInbound {
 			enforceable = scanner.EnforceableInboundTextDLPMatches(scanned, enforceable)
 		}
+		enforced = append(enforced, enforceable...)
 		for _, match := range enforceable {
 			reason := dlpBlockReason(surface, match)
 			addReason(reason)
 			// Limit this remediation to the reported AWS pattern. Other
 			// credentials, cards, canaries and inspection refusals still block.
-			if masking && scanned == text && match.PatternName == "AWS Access ID" {
+			if masking && scanned == text && match.PatternName == "AWS Access ID" && !sc.HasModifiedDLPPattern(match.PatternName) {
 				if raw := maskableInboundSpans(match, text); len(raw) > 0 {
 					spans = append(spans, raw...)
 					maskedReasons = append(maskedReasons, strings.Replace(reason, "DLP match", "DLP masked", 1))
@@ -608,6 +612,21 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 			decision = HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason}
 			decision.warnings = append(checked.warnings, reason)
 			return decision
+		}
+		// URL masking only repairs DLP matches. Preserve refusals from the
+		// JSON card scan, injection scan and scan errors, even if removing a
+		// URL value would make the replacement scan clean.
+		if masking && urlMaskable && !partialEncoded && !resp.InspectionIncomplete {
+			if masked, rules := sc.MaskReceivedURLValues(ctx, text); len(rules) > 0 && scanner.MaskCovers(enforced, rules) {
+				raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
+				checked := scanCombinedViews(ctx, sc, hookScanViews{
+					text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true,
+				}, surface, dir)
+				if checked.Decision == "" && ctx.Err() == nil {
+					reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
+					return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
+				}
+			}
 		}
 		return blockDecision(strings.Join(reasons, "; "))
 	}

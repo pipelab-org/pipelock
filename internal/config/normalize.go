@@ -1170,7 +1170,7 @@ func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
 	if p.Bundle != "" {
 		return false
 	}
-	for _, builtIn := range defaultDLPPatternSet {
+	for _, builtIn := range slices.Concat(defaultDLPPatternSet, presetOnlyDLPPatterns) {
 		if p.Name == builtIn.Name {
 			return p.Regex == builtIn.Regex &&
 				p.Severity == builtIn.Severity &&

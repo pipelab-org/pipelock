@@ -128,10 +128,18 @@ type ScanVerdict struct {
 	Assessment scanner.InjectionAssessment `json:"-"`
 	// TaintFindingKinds preserves causes behind synthetic response matches.
 	// Runtime metadata only; it does not extend scan output or signed receipts.
-	TaintFindingKinds []string        `json:"-"`
-	Line              int             `json:"line"`
-	ID                json.RawMessage `json:"id"`
-	Clean             bool            `json:"clean"`
+	TaintFindingKinds []string `json:"-"`
+	// WordingIncomplete reports that the wording scan stopped at a limit without
+	// a finding. Runtime metadata only: it decides whether a refused result may
+	// be rewritten and delivered.
+	WordingIncomplete bool `json:"-"`
+	// FieldAware reports that the A2A scan judged the message by its fields.
+	// Runtime metadata only: a rewrite is checked by the generic scan, so such a
+	// message is never rewritten.
+	FieldAware bool            `json:"-"`
+	Line       int             `json:"line"`
+	ID         json.RawMessage `json:"id"`
+	Clean      bool            `json:"clean"`
 	// Scanned is stamped by the surface that emits the verdict, not by each
 	// ScanVerdict constructor. A new surface that marshals a verdict must set
 	// it, otherwise the scope is silently absent from operator-facing output.
