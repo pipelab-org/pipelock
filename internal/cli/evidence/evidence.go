@@ -446,24 +446,24 @@ const anonymousActor = "anonymous"
 // the worse direction. Closing it properly needs receipt-carried provenance so
 // the guard can ignore unbound labels, which a v1 receipt cannot express.
 func validateSingleActorReceipts(sessionID string, receipts []receipt.Receipt) error {
-	named := make([]string, 0, 2)
+	named := 0
 	for _, key := range evidenceview.DistinctActorKeys(sessionID, receipts) {
 		if !evidenceview.IsAnonymousActorLabel(key, anonymousActor) {
-			named = append(named, key)
+			named++
 		}
 	}
-	if len(named) < 2 {
+	if named < 2 {
 		return nil
 	}
 	return fmt.Errorf(
-		"session %q contains receipts under %d different agent labels (%s). the single-agent "+
+		"recording contains receipts under %d different agent labels. The single-agent "+
 			"view refuses these because one agent's report would disclose another's target URLs, "+
-			"which can carry capability tokens. note that a v1 receipt records the label but not "+
-			"how it was established, so if this session should have only one agent, a caller may "+
+			"which can carry capability tokens. A v1 receipt records the label but not "+
+			"how it was established. If this recording should have only one agent, a caller may "+
 			"have supplied the extra label. bind_default_agent_identity can select a configured default "+
 			"for future traffic. That does not authenticate a caller. For evidence spanning agents, use the multi-agent "+
 			"evidence console",
-		sessionID, len(named), strings.Join(named, ", "))
+		named)
 }
 
 func validateReceiptDir(dir string) (string, error) {
