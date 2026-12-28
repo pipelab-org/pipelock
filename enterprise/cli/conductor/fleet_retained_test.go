@@ -29,12 +29,13 @@ import (
 
 func historyFixture(t *testing.T) (comparisonFixture, historyApproval, core.AuditBatchEnvelope) {
 	t.Helper()
-	return historyRun(t, 0, false)
+	f, a, batch, _ := historyRun(t, 0, false)
+	return f, a, batch.Envelope
 }
 
 // Attach at the requested sequence. The observer can miss the signed session
 // opening, but never an ordinary action in a checkpoint span.
-func historyRun(t *testing.T, attachAt uint64, differentBody bool) (comparisonFixture, historyApproval, core.AuditBatchEnvelope) {
+func historyRun(t *testing.T, attachAt uint64, differentBody bool) (comparisonFixture, historyApproval, auditbatcher.Batch, ed25519.PrivateKey) {
 	t.Helper()
 	f := newComparisonFixture(t, 1)
 	o := &f.options
@@ -135,7 +136,7 @@ func historyRun(t *testing.T, attachAt uint64, differentBody bool) (comparisonFi
 	writeComparisonFile(t, filepath.Join(archive, id+".json"), data)
 	a := historyApproval{OrgID: o.orgID, FleetID: o.fleetID, InstanceID: o.instanceID, Session: o.session, SignerID: "audit-key", PublicKey: hex.EncodeToString(pub), Status: "retired", ValidFrom: at.Add(-time.Hour), ValidUntil: at.Add(time.Hour), ObservedAt: at.Add(time.Minute), Records: []string{id}}
 	f.sign(t)
-	return f, a, env
+	return f, a, lease.Batch, priv
 }
 
 func saveApproval(t *testing.T, f comparisonFixture, a historyApproval) {
@@ -204,17 +205,17 @@ func checkHistoryRefusal(t *testing.T, f comparisonFixture, want string) {
 
 func TestFleetCompareHistoryCheckpoint(t *testing.T) {
 	t.Run("different signed contents", func(t *testing.T) {
-		f, a, _ := historyRun(t, 0, true)
+		f, a, _, _ := historyRun(t, 0, true)
 		saveApproval(t, f, a)
 		checkHistoryRefusal(t, f, "history does not match the local checkpoint")
 	})
 	t.Run("missing action", func(t *testing.T) {
-		f, a, _ := historyRun(t, 4, false)
+		f, a, _, _ := historyRun(t, 4, false)
 		saveApproval(t, f, a)
 		checkHistoryRefusal(t, f, "history omits a non-opening entry")
 	})
 	t.Run("opening before observer", func(t *testing.T) {
-		f, a, _ := historyRun(t, 1, false)
+		f, a, _, _ := historyRun(t, 1, false)
 		saveApproval(t, f, a)
 		r, err := f.run(t, t.Context())
 		if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.Additional.FetchActions != 1 || r.History.Additional.SessionActions != 0 {
@@ -227,6 +228,75 @@ func refuseHistory(t *testing.T, f comparisonFixture) {
 	t.Helper()
 	if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
 		t.Fatal("published a verdict for untrusted history")
+	}
+}
+
+// Change the encrypted record while keeping the operator's scope and key fixed.
+// Only the two conflict cases also present the original batch.
+func TestFleetCompareHistoryEnvelope(t *testing.T) {
+	f, approval, original, priv := historyRun(t, 0, false)
+	ring, err := auditbatcher.LoadKeyring(f.options.historyKeyring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const outside = "batch outside approved identity or interval"
+	otherID := func(e *core.AuditBatchEnvelope) { e.BatchID = "another-batch" }
+	for _, tc := range []struct {
+		name                            string
+		change                          func(*core.AuditBatchEnvelope)
+		staleSignature, includeOriginal bool
+		want                            string
+	}{
+		{name: "valid reissue", change: otherID},
+		{name: "changed after signing", change: otherID, staleSignature: true, want: "batch signer verification failed"},
+		{name: "different org", change: func(e *core.AuditBatchEnvelope) { e.OrgID = "other-org" }, want: outside},
+		{name: "different fleet", change: func(e *core.AuditBatchEnvelope) { e.FleetID = "other-fleet" }, want: outside},
+		{name: "different instance", change: func(e *core.AuditBatchEnvelope) { e.InstanceID = "other-instance" }, want: outside},
+		{name: "before enrollment", change: func(e *core.AuditBatchEnvelope) { e.EmittedAt = approval.ValidFrom.Add(-time.Second) }, want: outside},
+		{name: "after custody", change: func(e *core.AuditBatchEnvelope) { e.EmittedAt = approval.ObservedAt.Add(time.Second) }, want: outside},
+		{name: "different recorder", change: func(e *core.AuditBatchEnvelope) { e.Chain.FollowerRecorderPubHex = strings.Repeat("a", 64) }, want: outside},
+		{name: "different checkpoint", change: func(e *core.AuditBatchEnvelope) { e.Chain.CheckpointHash = strings.Repeat("b", 64) }, want: "batch does not identify the approved recorder run"},
+		{name: "reused ID", change: func(e *core.AuditBatchEnvelope) { e.EmittedAt = e.EmittedAt.Add(time.Second) }, includeOriginal: true, want: "conflicting historical batch identity"},
+		{name: "reused checkpoint", change: otherID, includeOriginal: true, want: "multiple history batches for one checkpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := original
+			tc.change(&batch.Envelope)
+			if !tc.staleSignature {
+				signed, err := auditbatcher.SignEnvelope(batch.Envelope, approval.SignerID, priv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Envelope = signed
+			}
+			dir := t.TempDir()
+			q, err := auditbatcher.Open(auditbatcher.Config{Dir: dir, Keyring: ring})
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, err := q.Enqueue(batch)
+			if err := errors.Join(err, q.Close()); err != nil {
+				t.Fatal(err)
+			}
+			data := comparisonFile(t, filepath.Join(dir, "pending", name))
+			digest := sha256.Sum256(data)
+			id := hex.EncodeToString(digest[:])
+			writeComparisonFile(t, filepath.Join(filepath.Dir(f.options.historyApproval), id+".json"), data)
+			a := approval
+			a.Records = []string{id}
+			if tc.includeOriginal {
+				a.Records = append(a.Records, approval.Records[0])
+			}
+			saveApproval(t, f, a)
+			if tc.want != "" {
+				checkHistoryRefusal(t, f, tc.want)
+				return
+			}
+			r, err := f.run(t, t.Context())
+			if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.Additional.FetchActions != 1 || r.MatchedBatches != 0 {
+				t.Fatalf("reissued batch: %+v %v", r, err)
+			}
+		})
 	}
 }
 
