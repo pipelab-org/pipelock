@@ -17,6 +17,11 @@ func (m *Metrics) registerConductorMetrics(_ *prometheus.Registry) {
 	_ = m.conductorAuditQueuePending
 	_ = m.conductorAuditQueueInflight
 	_ = m.conductorAuditQueueDead
+	_ = m.conductorAuditQueueUnresolved
+	_ = m.conductorAuditQueueErrors
+	_ = m.conductorAuditQueueLastSample
+	_ = m.conductorAuditLastSuccess
+	_ = m.conductorAuditWorkerRunning
 	_ = m.conductorAuditSessionFirstObserved
 	_ = m.conductorAuditDeliveries
 	_ = m.conductorServerRequests

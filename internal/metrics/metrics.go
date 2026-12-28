@@ -137,6 +137,11 @@ type Metrics struct {
 	conductorAuditQueuePending         prometheus.Gauge
 	conductorAuditQueueInflight        prometheus.Gauge
 	conductorAuditQueueDead            prometheus.Gauge
+	conductorAuditQueueUnresolved      prometheus.Gauge
+	conductorAuditQueueErrors          prometheus.Counter
+	conductorAuditQueueLastSample      prometheus.Gauge
+	conductorAuditLastSuccess          prometheus.Gauge
+	conductorAuditWorkerRunning        prometheus.Gauge
 	conductorAuditDeliveries           *prometheus.CounterVec
 	conductorAuditSessionFirstObserved prometheus.Counter
 	conductorServerRequests            *prometheus.CounterVec

@@ -25,22 +25,47 @@ func (m *Metrics) registerConductorMetrics(reg *prometheus.Registry) {
 	m.conductorAuditQueuePending = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "pipelock",
 		Name:      "conductor_audit_queue_pending",
-		Help:      "Current pending Conductor audit batches in the durable queue.",
+		Help:      "Last sampled Conductor audit batches awaiting first delivery or retry.",
 	})
 	m.conductorAuditQueueInflight = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "pipelock",
 		Name:      "conductor_audit_queue_inflight",
-		Help:      "Current claimed Conductor audit batches awaiting ack, retry, or drop.",
+		Help:      "Last sampled Conductor audit batches claimed for delivery.",
 	})
 	m.conductorAuditQueueDead = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "pipelock",
 		Name:      "conductor_audit_queue_dead",
-		Help:      "Current dead-lettered Conductor audit batches.",
+		Help:      "Last sampled Conductor audit dead letters.",
+	})
+	m.conductorAuditQueueUnresolved = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "pipelock",
+		Name:      "conductor_audit_queue_unresolved",
+		Help:      "Whether the follower set aside an unfinished record since opening this queue (1 yes, 0 none observed).",
+	})
+	m.conductorAuditQueueErrors = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "pipelock",
+		Name:      "conductor_audit_queue_errors_total",
+		Help:      "Failed local attempts by the follower transport to claim a batch or save a delivery result.",
+	})
+	m.conductorAuditQueueLastSample = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "pipelock",
+		Name:      "conductor_audit_queue_last_sample_timestamp_seconds",
+		Help:      "Unix time of the last complete audit queue sample in this process, or zero before the first sample.",
+	})
+	m.conductorAuditLastSuccess = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "pipelock",
+		Name:      "conductor_audit_last_success_timestamp_seconds",
+		Help:      "Unix time of the last confirmed audit delivery settled locally in this process, or zero before the first success.",
+	})
+	m.conductorAuditWorkerRunning = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "pipelock",
+		Name:      "conductor_audit_worker_running",
+		Help:      "Whether the follower audit delivery loop is running (1) or stopped (0). This excludes the final drain.",
 	})
 	m.conductorAuditDeliveries = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "pipelock",
 		Name:      "conductor_audit_deliveries_total",
-		Help:      "Total Conductor audit batch delivery outcomes.",
+		Help:      "Follower audit delivery outcomes and producer queue events.",
 	}, []string{"outcome", "reason"})
 	m.conductorServerRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "pipelock",
@@ -84,6 +109,11 @@ func (m *Metrics) registerConductorMetrics(reg *prometheus.Registry) {
 		m.conductorAuditQueuePending,
 		m.conductorAuditQueueInflight,
 		m.conductorAuditQueueDead,
+		m.conductorAuditQueueUnresolved,
+		m.conductorAuditQueueErrors,
+		m.conductorAuditQueueLastSample,
+		m.conductorAuditLastSuccess,
+		m.conductorAuditWorkerRunning,
 		m.conductorAuditDeliveries,
 		m.conductorAuditSessionFirstObserved,
 		m.conductorServerRequests,
@@ -99,9 +129,38 @@ func (m *Metrics) RecordConductorAuditQueue(stats auditbatcher.Stats) {
 	if m == nil {
 		return
 	}
-	m.conductorAuditQueuePending.Set(float64(stats.Pending))
-	m.conductorAuditQueueInflight.Set(float64(stats.Inflight))
+	m.RecordConductorAuditQueueActivity(stats.Pending, stats.Inflight)
 	m.conductorAuditQueueDead.Set(float64(stats.Dead))
+	m.conductorAuditQueueLastSample.SetToCurrentTime()
+}
+
+// RecordConductorAuditQueueActivity updates active leases without
+// advancing the time of the most recent complete queue sample.
+func (m *Metrics) RecordConductorAuditQueueActivity(pending, inflight int) {
+	if m == nil {
+		return
+	}
+	m.conductorAuditQueuePending.Set(float64(pending))
+	m.conductorAuditQueueInflight.Set(float64(inflight))
+}
+
+func (m *Metrics) SetConductorAuditQueueUnresolved(unresolved bool) {
+	if m != nil {
+		m.conductorAuditQueueUnresolved.Set(boolFloat(unresolved))
+	}
+}
+
+func (m *Metrics) RecordConductorAuditQueueError() {
+	if m != nil {
+		m.conductorAuditQueueErrors.Inc()
+	}
+}
+
+func (m *Metrics) SetConductorAuditWorkerRunning(running bool) {
+	if m == nil {
+		return
+	}
+	m.conductorAuditWorkerRunning.Set(boolFloat(running))
 }
 
 func (m *Metrics) RecordConductorAuditDelivery(outcome, reason string) {
@@ -109,6 +168,9 @@ func (m *Metrics) RecordConductorAuditDelivery(outcome, reason string) {
 		return
 	}
 	m.conductorAuditDeliveries.WithLabelValues(outcome, reason).Inc()
+	if outcome == "success" {
+		m.conductorAuditLastSuccess.SetToCurrentTime()
+	}
 }
 
 func (m *Metrics) RecordConductorServerRequest(route, method string, status int, duration time.Duration) {

@@ -27,10 +27,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
@@ -47,6 +49,10 @@ const (
 	maxRecordReadBytes     = uint64(1<<63 - 1)
 	recordVersion          = 1
 	recordExt              = ".json"
+
+	// Do not reuse a count until two ordinary worker polls have passed
+	// since the directory changed. Coarse timestamps can mask a cleanup.
+	deadSampleSettle = 2 * defaultTransportDelay
 )
 
 const (
@@ -62,6 +68,11 @@ var (
 	ErrCorruptRecord = errors.New("auditbatcher: corrupt record")
 	ErrQueueLocked   = errors.New("auditbatcher: queue already locked by another process")
 	ErrQueueClosed   = errors.New("auditbatcher: queue closed")
+
+	errRecordSetAside = errors.New("auditbatcher: record left unfinished until restart")
+	// errOnlySetAside: nothing is left to claim, but the queue is not empty.
+	errOnlySetAside          = errors.New("auditbatcher: no other pending records")
+	errRecordReadUnavailable = errors.New("auditbatcher: record read unavailable")
 )
 
 var errQueueEncryptionPreviouslySeen = errors.New("auditbatcher: durable audit queue previously ran encrypted; refusing plaintext open without a keyring")
@@ -104,8 +115,25 @@ type Queue struct {
 	maxPayloadBytes uint64
 	keyring         *Keyring
 	now             func() time.Time
+	writeFile       func(path string, data []byte) error
+	removeFile      func(path string) error
 	mu              sync.Mutex
 	closed          bool
+	claim           *recordMove // renamed but no lease issued yet
+	uncertain       *pendingRename
+	setAside        error // last record left unfinished until restart
+
+	// Operators may clear dead/ while the queue is open. Under mu, cache
+	// its count for telemetry only while the directory stays unchanged.
+	// Stats always inventories the directory afresh.
+	deadSample    int
+	deadDirInfo   os.FileInfo
+	deadCountedAt time.Time
+	// Keep producer and transport samples in order without calling a
+	// metrics sink under the queue's storage lock. sampleMu also guards
+	// lastFullSample.
+	sampleMu       sync.Mutex
+	lastFullSample time.Time
 	// lockFile holds the exclusive advisory lock on the queue root for the
 	// Queue's lifetime. The OS releases the flock automatically when this fd is
 	// closed OR when the owning process dies, so a crashed prior owner never
@@ -188,7 +216,7 @@ func Open(cfg Config) (*Queue, error) {
 	} else if err := q.markEncryptionSeenLocked(); err != nil {
 		return nil, err
 	}
-	if err := q.migrateRecordsLocked(); err != nil {
+	if err := q.prepareRecordsLocked(true); err != nil {
 		return nil, err
 	}
 	if err := q.recoverInflightLocked(); err != nil {
@@ -256,7 +284,7 @@ func (q *Queue) Enqueue(batch Batch) (string, error) {
 		return "", fmt.Errorf("auditbatcher: marshal record: %w", err)
 	}
 	path := filepath.Join(q.pendingDir, id)
-	if err := durableWrite(path, data); err != nil {
+	if err := q.writeRecordFile(path, data); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -272,45 +300,74 @@ func (q *Queue) Claim() (*Lease, error) {
 		return nil, err
 	}
 
+	if err := q.resolveRenameLocked(); err != nil {
+		return nil, err
+	}
 	for {
-		files, err := listRecordFiles(q.pendingDir)
-		if err != nil {
-			return nil, err
-		}
-		if len(files) == 0 {
-			return nil, ErrQueueEmpty
-		}
-		id := files[0]
-		pendingPath := filepath.Join(q.pendingDir, id)
-		inflightPath := filepath.Join(q.inflightDir, id)
-		if err := os.Rename(pendingPath, inflightPath); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("auditbatcher: claim %s: %w", id, err)
-		}
-		if err := fsyncDir(q.pendingDir); err != nil {
-			return nil, err
-		}
-		if err := fsyncDir(q.inflightDir); err != nil {
-			return nil, err
-		}
-		record, _, _, err := readRecordWithKeyring(inflightPath, q.maxPayloadBytes, q.keyring)
-		if err != nil {
-			if !errors.Is(err, ErrCorruptRecord) {
+		move := q.claim
+		if move == nil {
+			files, err := listRecordFiles(q.pendingDir)
+			if err != nil {
 				return nil, err
 			}
-			deadPath, pathErr := uniqueDeadPath(q.deadDir, id)
-			if pathErr != nil {
-				return nil, fmt.Errorf("auditbatcher: corrupt record %s: %w", id, errors.Join(err, pathErr))
+			if len(files) == 0 {
+				if q.setAside != nil {
+					return nil, fmt.Errorf("%w: %w", errOnlySetAside, q.setAside)
+				}
+				return nil, ErrQueueEmpty
 			}
-			if moveErr := moveToDead(inflightPath, deadPath); moveErr != nil {
-				return nil, fmt.Errorf("auditbatcher: corrupt record %s: %w", id, errors.Join(err, moveErr))
-			}
+			move = &recordMove{src: filepath.Join(q.pendingDir, files[0]), dst: filepath.Join(q.inflightDir, files[0])}
+		}
+
+		// Until this call returns a lease, this move still belongs to
+		// the queue. Retry a failed read or directory sync on this file
+		// only. Other inflight files may have active owners.
+		id := filepath.Base(move.dst)
+		if err := q.finishClaimLocked(move); err != nil {
+			return nil, fmt.Errorf("auditbatcher: claim %s: %w", id, err)
+		}
+		if filepath.Dir(move.dst) == q.deadDir {
+			q.claim = nil
 			continue
 		}
+		record, err := q.readRecord(move.dst)
+		if err != nil && !errors.Is(err, ErrCorruptRecord) {
+			err = q.setAsideLocked(move.dst, err)
+			if errors.Is(err, errRecordSetAside) {
+				q.claim = nil
+			}
+			return nil, err
+		}
+		if err != nil || record.DroppedAt != nil {
+			deadPath, pathErr := uniqueDeadPath(q.deadDir, id)
+			if pathErr != nil {
+				return nil, fmt.Errorf("auditbatcher: quarantine record %s: %w", id, errors.Join(err, pathErr))
+			}
+			if moveErr := q.finishClaimLocked(&recordMove{src: move.dst, dst: deadPath}); moveErr != nil {
+				return nil, fmt.Errorf("auditbatcher: quarantine record %s: %w", id, errors.Join(err, moveErr))
+			}
+			q.claim = nil
+			continue
+		}
+		q.claim = nil
 		return &Lease{ID: id, Batch: Batch{Envelope: record.Envelope, Payload: record.Payload}, RetryCount: record.RetryCount}, nil
 	}
+}
+
+func (q *Queue) finishClaimLocked(move *recordMove) error {
+	err := move.finish(q)
+	switch {
+	case move.renamed:
+		q.claim = move
+	case q.uncertain != nil:
+		q.uncertain.claim = true
+	default:
+		err = q.setAsideLocked(move.src, err)
+		if errors.Is(err, errRecordSetAside) {
+			q.claim = nil
+		}
+	}
+	return err
 }
 
 func (q *Queue) Ack(id string) error {
@@ -325,17 +382,176 @@ func (q *Queue) Ack(id string) error {
 	if err := q.checkOpenLocked(); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(q.inflightDir, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("auditbatcher: ack %s: %w", id, err)
-	}
-	return fsyncDir(q.inflightDir)
+	removeErr := q.removeRecordFile(filepath.Join(q.inflightDir, id))
+	return q.finishAckLocked(id, removeErr)
 }
 
-func (q *Queue) Release(id string) error {
+func (q *Queue) removeRecordFile(path string) error {
+	if q.removeFile != nil {
+		return q.removeFile(path)
+	}
+	return os.Remove(path)
+}
+
+func (q *Queue) finishAckLocked(id string, removeErr error) error {
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return fmt.Errorf("auditbatcher: ack %s: %w", id, removeErr)
+	}
+	if err := fsyncDir(q.inflightDir); err != nil {
+		return err
+	}
+	if removeErr != nil {
+		// An earlier attempt may have removed the record. The directory
+		// could also have been away and come back with the record in it.
+		files, err := listRecordFiles(q.inflightDir)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(files, id) {
+			return fmt.Errorf("auditbatcher: ack %s: %w", id, removeErr)
+		}
+	}
+	return nil
+}
+
+// A rename may succeed even when syncing a directory fails. Finish only
+// the outstanding syncs on the next attempt. The destination may already
+// have been claimed by that time.
+type recordMove struct {
+	src, dst string
+	renamed  bool
+	lost     error
+}
+
+// Storage can report an error after applying a rename. Keep one unresolved
+// operation under the queue lock. Determine its outcome before the next
+// claim or release can move the same file again.
+type pendingRename struct {
+	move     *recordMove
+	original os.FileInfo
+	claim    bool
+}
+
+func (q *Queue) resolveRenameLocked() error {
+	u := q.uncertain
+	if u == nil {
+		return nil
+	}
+	m := u.move
+	src, err := recordAt(m.src)
+	if err != nil {
+		return err
+	}
+	if src != nil && os.SameFile(u.original, src) {
+		// No move. The owner will retry its ordinary destination checks.
+		q.uncertain = nil
+		return nil
+	}
+	dst, err := recordAt(m.dst)
+	if err != nil {
+		return err
+	}
+	q.uncertain = nil
+	if src == nil && dst != nil && os.SameFile(u.original, dst) {
+		m.renamed = true
+	} else {
+		// Neither name accounts for the original move. Only its owner
+		// should receive the terminal error for this record.
+		m.lost = fmt.Errorf("%w: cannot confirm move of %s", errRecordSetAside, filepath.Base(m.src))
+		q.setAside = m.lost
+	}
+	if u.claim {
+		q.claim = m
+	}
+	return nil
+}
+
+// A missing parent is a storage outage. Confirm absence of the file
+// itself before deciding the outcome of an interrupted move.
+func recordAt(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && recordAbsent(path) {
+		return nil, nil
+	}
+	return info, err
+}
+
+func recordAbsent(path string) bool {
+	files, err := listRecordFiles(filepath.Dir(path))
+	return err == nil && !slices.Contains(files, filepath.Base(path))
+}
+
+func (m *recordMove) finish(q *Queue) error {
+	if m.lost != nil {
+		return m.lost
+	}
+	if !m.renamed {
+		before, err := os.Lstat(m.src)
+		if err != nil {
+			return err
+		}
+		// Windows may fetch the file ID lazily. Resolve it while the
+		// original name is still valid.
+		if !os.SameFile(before, before) {
+			return fmt.Errorf("auditbatcher: cannot identify %s", filepath.Base(m.src))
+		}
+		if filepath.Dir(m.dst) == q.deadDir {
+			q.deadDirInfo = nil
+		}
+		if err := os.Rename(m.src, m.dst); err != nil {
+			q.uncertain = &pendingRename{move: m, original: before}
+			return err
+		}
+		m.renamed = true
+	}
+	if err := fsyncDir(filepath.Dir(m.src)); err != nil {
+		return err
+	}
+	return fsyncDir(filepath.Dir(m.dst))
+}
+
+// Retrying cannot repair a record that is damaged or gone, and waiting on
+// it would hold back every batch behind it. Leave any file in inflight/
+// for the checks at the next Open, and stop reporting the queue as empty.
+// All other failures, including lost access, stay with their owner to retry.
+func (q *Queue) setAsideLocked(path string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return err
+	case errors.Is(err, ErrCorruptRecord), errors.Is(err, ErrRecordAuthFailed), errors.Is(err, errQueueKeyUnavailable):
+	case errors.Is(err, os.ErrNotExist):
+		// A missing directory can return. Only a successful listing
+		// shows that the record itself is gone.
+		if !recordAbsent(path) {
+			return err
+		}
+	default:
+		return err
+	}
+	q.setAside = fmt.Errorf("%w: %s: %w", errRecordSetAside, filepath.Base(path), err)
+	return q.setAside
+}
+
+func (q *Queue) moveToDeadLocked(src, dst string) error {
+	return (&recordMove{src: src, dst: dst}).finish(q)
+}
+
+// Remember the intended accounting across a local write failure without
+// retaining the payload. Replacement can succeed before directory sync
+// fails, so a second write must apply the same values.
+type leaseChange struct {
+	id, reason string
+	drop       bool
+	at         *time.Time
+	retries    uint64
+	move       recordMove
+}
+
+func (q *Queue) finishLease(c *leaseChange) error {
 	if q == nil {
 		return errors.New("auditbatcher: nil queue")
 	}
-	if err := validateRecordID(id); err != nil {
+	if err := validateRecordID(c.id); err != nil {
 		return err
 	}
 	q.mu.Lock()
@@ -343,7 +559,48 @@ func (q *Queue) Release(id string) error {
 	if err := q.checkOpenLocked(); err != nil {
 		return err
 	}
-	return q.releaseLocked(id)
+	if err := q.resolveRenameLocked(); err != nil {
+		return err
+	}
+	if c.move.renamed || c.move.lost != nil {
+		return c.move.finish(q)
+	}
+	err := q.settleLocked(c)
+	if err != nil && !c.move.renamed && q.uncertain == nil {
+		return q.setAsideLocked(filepath.Join(q.inflightDir, c.id), err)
+	}
+	return err
+}
+
+func (q *Queue) settleLocked(c *leaseChange) error {
+	if c.reason != "" && c.move.src == "" {
+		if err := q.annotateLocked(c); err != nil {
+			return err
+		}
+	}
+	c.move.src = filepath.Join(q.inflightDir, c.id)
+	if c.drop {
+		dst, err := uniqueDeadPath(q.deadDir, c.id)
+		if err != nil {
+			return err
+		}
+		c.move.dst = dst
+	} else {
+		c.move.dst = filepath.Join(q.pendingDir, c.id)
+		if _, err := os.Stat(c.move.dst); err == nil {
+			return fmt.Errorf("auditbatcher: release %s: pending target already exists", c.id)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("auditbatcher: release %s stat target: %w", c.id, err)
+		}
+	}
+	if err := c.move.finish(q); err != nil {
+		return fmt.Errorf("auditbatcher: release inflight %s: %w", c.id, err)
+	}
+	return nil
+}
+
+func (q *Queue) Release(id string) error {
+	return q.finishLease(&leaseChange{id: id})
 }
 
 // ReleaseWithRetry returns an inflight record to pending and durably annotates
@@ -351,73 +608,13 @@ func (q *Queue) Release(id string) error {
 // annotation but before the rename, Open's inflight recovery preserves the
 // updated accounting when it moves the record back to pending.
 func (q *Queue) ReleaseWithRetry(id, reason string) error {
-	if q == nil {
-		return errors.New("auditbatcher: nil queue")
-	}
-	if err := validateRecordID(id); err != nil {
-		return err
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.checkOpenLocked(); err != nil {
-		return err
-	}
-	if err := q.updateInflightRecordLocked(id, func(record *diskRecord) {
-		now := q.now().UTC()
-		record.RetryCount++
-		record.LastAttemptAt = &now
-		record.LastError = normalizeAccountingReason(reason)
-	}); err != nil {
-		return err
-	}
-	return q.releaseLocked(id)
+	return q.finishLease(&leaseChange{id: id, reason: normalizeAccountingReason(reason)})
 }
 
 // Drop moves an inflight record to the dead-letter directory and durably stamps
 // the terminal drop reason first. Dead records remain inspectable by operators.
 func (q *Queue) Drop(id, reason string) error {
-	if q == nil {
-		return errors.New("auditbatcher: nil queue")
-	}
-	if err := validateRecordID(id); err != nil {
-		return err
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.checkOpenLocked(); err != nil {
-		return err
-	}
-	if err := q.updateInflightRecordLocked(id, func(record *diskRecord) {
-		now := q.now().UTC()
-		record.DroppedAt = &now
-		record.DroppedReason = normalizeAccountingReason(reason)
-		record.LastError = record.DroppedReason
-	}); err != nil {
-		return err
-	}
-	src := filepath.Join(q.inflightDir, id)
-	dst, err := uniqueDeadPath(q.deadDir, id)
-	if err != nil {
-		return err
-	}
-	return moveToDead(src, dst)
-}
-
-func (q *Queue) releaseLocked(id string) error {
-	src := filepath.Join(q.inflightDir, id)
-	dst := filepath.Join(q.pendingDir, id)
-	if _, err := os.Stat(dst); err == nil {
-		return fmt.Errorf("auditbatcher: release %s: pending target already exists", id)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("auditbatcher: release %s stat target: %w", id, err)
-	}
-	if err := os.Rename(src, dst); err != nil {
-		return fmt.Errorf("auditbatcher: release %s: %w", id, err)
-	}
-	if err := fsyncDir(q.inflightDir); err != nil {
-		return err
-	}
-	return fsyncDir(q.pendingDir)
+	return q.finishLease(&leaseChange{id: id, reason: normalizeAccountingReason(reason), drop: true})
 }
 
 func (q *Queue) Stats() (Stats, error) {
@@ -426,6 +623,18 @@ func (q *Queue) Stats() (Stats, error) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	counts, err := q.activeLocked()
+	if err != nil {
+		return Stats{}, err
+	}
+	counts.Dead, err = q.countDeadLocked(false)
+	if err != nil {
+		return Stats{}, err
+	}
+	return counts, nil
+}
+
+func (q *Queue) activeLocked() (Stats, error) {
 	if err := q.checkOpenLocked(); err != nil {
 		return Stats{}, err
 	}
@@ -437,11 +646,76 @@ func (q *Queue) Stats() (Stats, error) {
 	if err != nil {
 		return Stats{}, err
 	}
+	return Stats{Pending: len(pending), Inflight: len(inflight)}, nil
+}
+
+func (q *Queue) recordQueue(sink MetricsSink) {
+	if q == nil || sink == nil {
+		return
+	}
+	q.sampleMu.Lock()
+	defer q.sampleMu.Unlock()
+	active, canSplit := sink.(interface{ RecordConductorAuditQueueActivity(pending, inflight int) })
+	// Observe every lease. During a burst, inventory retained files at
+	// the normal poll interval and again when the active queue empties.
+	q.mu.Lock()
+	stats, err := q.activeLocked()
+	partial := canSplit && (stats.Pending != 0 || stats.Inflight != 0) && time.Since(q.lastFullSample) < defaultTransportDelay
+	if err == nil && !partial {
+		stats.Dead, err = q.countDeadLocked(true)
+	}
+	unresolved := q.setAside != nil
+	q.mu.Unlock()
+	// A missing record leaves no file to count. This fact survives a
+	// later success and does not depend on a complete directory sample.
+	if observer, ok := sink.(interface{ SetConductorAuditQueueUnresolved(bool) }); ok {
+		observer.SetConductorAuditQueueUnresolved(unresolved)
+	}
+	if err != nil {
+		return
+	}
+	if partial {
+		active.RecordConductorAuditQueueActivity(stats.Pending, stats.Inflight)
+		return
+	}
+	q.lastFullSample = time.Now()
+	sink.RecordConductorAuditQueue(stats)
+}
+
+// countDeadLocked avoids walking retained dead letters on every idle poll.
+// It never adjusts a cached count. A changed directory time causes a new
+// count, including a cleanup that overlaps one of the queue's own moves.
+func (q *Queue) countDeadLocked(allowCache bool) (int, error) {
+	info, err := os.Lstat(q.deadDir)
+	if err != nil {
+		q.deadDirInfo = nil
+		return 0, fmt.Errorf("auditbatcher: stat dead-letter directory: %w", err)
+	}
+	if !info.IsDir() {
+		q.deadDirInfo = nil
+		return 0, errors.New("auditbatcher: invalid dead-letter directory")
+	}
+	// Recount at least once per normal heartbeat even on filesystems
+	// where metadata can stay unchanged after an external cleanup.
+	if prev := q.deadDirInfo; allowCache && prev != nil &&
+		time.Since(q.deadCountedAt) < defaultAppliedStateHeartbeatInterval && os.SameFile(info, prev) &&
+		info.ModTime().Equal(prev.ModTime()) && info.Size() == prev.Size() {
+		return q.deadSample, nil
+	}
+	q.deadDirInfo = nil
+	// A later change can share a recent timestamp. Only reuse a count
+	// taken after the directory has been quiet for the settling period.
+	settled := time.Since(info.ModTime()) > deadSampleSettle
 	dead, err := listRecordFiles(q.deadDir)
 	if err != nil {
-		return Stats{}, err
+		return 0, err
 	}
-	return Stats{Pending: len(pending), Inflight: len(inflight), Dead: len(dead)}, nil
+	if settled {
+		q.deadCountedAt = time.Now()
+		q.deadSample = len(dead)
+		q.deadDirInfo = info
+	}
+	return len(dead), nil
 }
 
 func (q *Queue) recoverInflightLocked() error {
@@ -465,15 +739,17 @@ func (q *Queue) recoverInflightLocked() error {
 	return fsyncDir(q.pendingDir)
 }
 
-// migrateRecordsLocked encrypts legacy plaintext records and re-encrypts
-// records written under retained rotation keys. It runs while Open holds the
-// exclusive queue lock and before inflight recovery, so no worker can observe
-// a partially migrated queue. Each replacement is individually atomic and
-// durable; a crash simply resumes from the remaining records on next Open.
+// Key maintenance re-encrypts records without completing interrupted
+// deliveries. Only Open recovers leases for the next worker.
 func (q *Queue) migrateRecordsLocked() error {
-	if q.keyring == nil {
-		return q.verifyPlaintextRecordsLocked()
-	}
+	return q.prepareRecordsLocked(false)
+}
+
+// Verify each record before using its local accounting. In encrypted
+// mode migrate legacy records and records under retained rotation keys.
+// Both paths hold the exclusive queue lock. Each replacement is atomic,
+// so the next Open can resume after a crash.
+func (q *Queue) prepareRecordsLocked(recoverDrops bool) error {
 	active := q.keyring.ActiveKeyID()
 	for _, dir := range []string{q.pendingDir, q.inflightDir, q.deadDir} {
 		files, err := listRecordFiles(dir)
@@ -483,27 +759,30 @@ func (q *Queue) migrateRecordsLocked() error {
 		for _, id := range files {
 			path := filepath.Join(dir, id)
 			record, keyID, legacy, err := readRecordWithKeyring(path, q.maxPayloadBytes, q.keyring)
-			if err != nil {
-				if errors.Is(err, errQueueKeyUnavailable) || !errors.Is(err, ErrCorruptRecord) {
-					return fmt.Errorf("auditbatcher: migrate queue record %s: %w", id, err)
-				}
-				// Dead-letter records are already quarantined evidence. An unreadable
-				// one must not turn a later restart into a permanent availability
-				// failure. Corrupt live records are quarantined atomically here so
-				// the remaining queue can migrate and start.
-				if dir == q.deadDir {
-					continue
-				}
+			// Only the read of an already quarantined file can be left
+			// unfinished. Directory, key and authentication failures still
+			// prevent startup, including for files in dead/.
+			if q.keepDeadLetter(dir, recoverDrops, err) {
+				continue
+			}
+			if err != nil && (errors.Is(err, errQueueKeyUnavailable) || !errors.Is(err, ErrCorruptRecord)) {
+				return fmt.Errorf("auditbatcher: read queue record %s: %w", id, err)
+			}
+			// A crash can leave a terminal annotation in inflight/, or in
+			// pending/ after an older worker recovered it. Never reissue it.
+			// Visit dead/ last so moved records are also migrated.
+			if dir != q.deadDir && (err != nil || (recoverDrops && record.DroppedAt != nil)) {
 				deadPath, pathErr := uniqueDeadPath(q.deadDir, id)
 				if pathErr != nil {
 					return fmt.Errorf("auditbatcher: quarantine queue record %s: %w", id, errors.Join(err, pathErr))
 				}
-				if moveErr := moveToDead(path, deadPath); moveErr != nil {
+				if moveErr := q.moveToDeadLocked(path, deadPath); moveErr != nil {
 					return fmt.Errorf("auditbatcher: quarantine queue record %s: %w", id, errors.Join(err, moveErr))
 				}
 				continue
 			}
-			if !legacy && keyID == active {
+			// Preserve already quarantined corrupt files for inspection.
+			if err != nil || q.keyring == nil || (!legacy && keyID == active) {
 				continue
 			}
 			data, err := encryptDiskRecord(record, q.keyring)
@@ -512,44 +791,6 @@ func (q *Queue) migrateRecordsLocked() error {
 			}
 			if err := durableWrite(path, data); err != nil {
 				return fmt.Errorf("auditbatcher: migrate queue record %s: %w", id, err)
-			}
-		}
-	}
-	return nil
-}
-
-func (q *Queue) verifyPlaintextRecordsLocked() error {
-	for _, dir := range []string{q.pendingDir, q.inflightDir, q.deadDir} {
-		files, err := listRecordFiles(dir)
-		if err != nil {
-			return err
-		}
-		for _, id := range files {
-			path := filepath.Join(dir, id)
-			_, _, _, err := readRecordWithKeyring(path, q.maxPayloadBytes, nil)
-			if err == nil {
-				continue
-			}
-			// Fail closed on a v2 encrypted record found in plaintext mode (a
-			// keyring was configured and then removed): errQueueKeyUnavailable is
-			// not ErrCorruptRecord, so it takes this branch and blocks startup
-			// rather than silently dropping still-encrypted evidence.
-			if errors.Is(err, errQueueKeyUnavailable) || !errors.Is(err, ErrCorruptRecord) {
-				return fmt.Errorf("auditbatcher: plaintext queue record %s: %w", id, err)
-			}
-			// A corrupt record already quarantined in dead/ must not turn a later
-			// restart into a permanent availability failure. Mirror encrypted-mode
-			// migration: skip dead-letter corruption, quarantine a corrupt live
-			// record so the remaining queue can still open.
-			if dir == q.deadDir {
-				continue
-			}
-			deadPath, pathErr := uniqueDeadPath(q.deadDir, id)
-			if pathErr != nil {
-				return fmt.Errorf("auditbatcher: quarantine queue record %s: %w", id, errors.Join(err, pathErr))
-			}
-			if moveErr := moveToDead(path, deadPath); moveErr != nil {
-				return fmt.Errorf("auditbatcher: quarantine queue record %s: %w", id, errors.Join(err, moveErr))
 			}
 		}
 	}
@@ -732,6 +973,31 @@ func (q *Queue) readRecord(path string) (diskRecord, error) {
 	return record, err
 }
 
+// An I/O or resource failure inside the secure read says nothing about
+// record validity, nor does a file that vanished with its directory. As
+// with a failed stat, keep the file for another read. Invalid file types,
+// rejected permissions and format errors still use the quarantine path.
+func recordReadError(err error) error {
+	// Distinguish an OS failure here, after the initial file check. An
+	// identical errno from stat or from a key lookup has a different
+	// recovery path. A short list of device errors misses network volumes.
+	var errno syscall.Errno
+	refused := errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EISDIR)
+	if !refused && (errors.As(err, &errno) || errors.Is(err, os.ErrNotExist)) {
+		return fmt.Errorf("%w: %w", errRecordReadUnavailable, err)
+	}
+	return corruptRecordError(fmt.Errorf("auditbatcher: read record: %w", err))
+}
+
+// A dead letter is already out of delivery, so a failed read of one must
+// not keep the follower from starting. Leave it for inspection. Key and
+// authentication failures still stop startup. Key maintenance still fails
+// on a record it cannot read.
+func (q *Queue) keepDeadLetter(dir string, startup bool, err error) bool {
+	return startup && dir == q.deadDir && errors.Is(err, errRecordReadUnavailable)
+}
+
 func readRecordWithKeyring(path string, maxPayloadBytes uint64, keyring *Keyring) (diskRecord, string, bool, error) {
 	path = filepath.Clean(path)
 	limit, err := recordReadLimit(maxPayloadBytes)
@@ -775,7 +1041,7 @@ func readRecordWithKeyring(path string, maxPayloadBytes uint64, keyring *Keyring
 		OwnedState:    true,
 	})
 	if err != nil {
-		return diskRecord{}, "", false, corruptRecordError(fmt.Errorf("auditbatcher: read record: %w", err))
+		return diskRecord{}, "", false, recordReadError(err)
 	}
 
 	record, keyID, legacy, err := decryptDiskRecord(data, keyring)
@@ -842,21 +1108,43 @@ func uint64ToInt64(value uint64) (int64, error) {
 	return converted, nil
 }
 
-func (q *Queue) updateInflightRecordLocked(id string, mutate func(*diskRecord)) error {
-	path := filepath.Join(q.inflightDir, id)
-	record, _, _, err := readRecordWithKeyring(path, q.maxPayloadBytes, q.keyring)
+func (q *Queue) annotateLocked(c *leaseChange) error {
+	path := filepath.Join(q.inflightDir, c.id)
+	record, err := q.readRecord(path)
 	if err != nil {
-		return fmt.Errorf("auditbatcher: annotate inflight %s: %w", id, err)
+		return fmt.Errorf("auditbatcher: annotate inflight %s: %w", c.id, err)
 	}
-	mutate(&record)
+	if c.at == nil {
+		now := q.now().UTC()
+		c.at = &now
+		c.retries = record.RetryCount
+		if !c.drop && c.retries < ^uint64(0) {
+			c.retries++
+		}
+	}
+	record.LastError = c.reason
+	if c.drop {
+		record.DroppedAt = c.at
+		record.DroppedReason = c.reason
+	} else {
+		record.RetryCount = c.retries
+		record.LastAttemptAt = c.at
+	}
 	data, err := marshalQueueRecord(record, q.keyring)
 	if err != nil {
-		return fmt.Errorf("auditbatcher: marshal annotated record %s: %w", id, err)
+		return fmt.Errorf("auditbatcher: marshal annotated record %s: %w", c.id, err)
 	}
-	if err := durableWrite(path, data); err != nil {
-		return fmt.Errorf("auditbatcher: write annotated record %s: %w", id, err)
+	if err := q.writeRecordFile(path, data); err != nil {
+		return fmt.Errorf("auditbatcher: write annotated record %s: %w", c.id, err)
 	}
 	return nil
+}
+
+func (q *Queue) writeRecordFile(path string, data []byte) error {
+	if q.writeFile != nil {
+		return q.writeFile(path, data)
+	}
+	return durableWrite(path, data)
 }
 
 func marshalQueueRecord(record diskRecord, keyring *Keyring) ([]byte, error) {
@@ -1029,6 +1317,9 @@ func ensurePathContained(root, path string) error {
 	return nil
 }
 
+// The file is visible to readers, but a crash could still lose the rename.
+var errWriteInstalled = errors.New("auditbatcher: queue file installed without directory sync")
+
 func durableWrite(path string, data []byte) error {
 	path = filepath.Clean(path)
 	dir := filepath.Dir(path)
@@ -1055,24 +1346,32 @@ func durableWrite(path string, data []byte) error {
 		_ = tmp.Close()
 		return fmt.Errorf("auditbatcher: fsync temp: %w", err)
 	}
+	original, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("auditbatcher: stat temp: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("auditbatcher: close temp: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("auditbatcher: rename temp: %w", err)
+		return renameWriteError(path, original, err)
 	}
 	cleanup = false
-	return fsyncDir(dir)
+	if err := fsyncDir(dir); err != nil {
+		return fmt.Errorf("%w: %w", errWriteInstalled, err)
+	}
+	return nil
 }
 
-func moveToDead(src, dst string) error {
-	if err := os.Rename(src, dst); err != nil {
-		return err
+// A storage server can finish a rename and lose its reply. An older file
+// at the same path says nothing about this write. Keep the error either way.
+func renameWriteError(path string, original os.FileInfo, cause error) error {
+	err := fmt.Errorf("auditbatcher: rename temp: %w", cause)
+	if dst, statErr := os.Lstat(path); statErr == nil && os.SameFile(original, dst) {
+		return fmt.Errorf("%w: %w", errWriteInstalled, err)
 	}
-	if err := fsyncDir(filepath.Dir(src)); err != nil {
-		return err
-	}
-	return fsyncDir(filepath.Dir(dst))
+	return err
 }
 
 func fsyncDir(dir string) error {

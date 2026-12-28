@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,7 +111,7 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 		return nil, fmt.Errorf("produce signed audit batch: %w", err)
 	}
 
-	status, ingestResp, err := caller.ingestBatch(ctx, batch)
+	status, envelopeHash, err := caller.ingestBatch(ctx, batch)
 	if err != nil {
 		return nil, fmt.Errorf("audit batch ingest: %w", err)
 	}
@@ -118,7 +119,7 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 		return nil, fmt.Errorf("audit batch ingest returned status %d, want 202", status)
 	}
 
-	queried, err := caller.queryBatch(ctx, identity, material.auditorToken, batch.Envelope.BatchID)
+	queried, err := caller.queryBatch(ctx, identity, material.auditorToken, batch.Envelope.BatchID, envelopeHash)
 	if err != nil {
 		return nil, fmt.Errorf("audit batch query-back: %w", err)
 	}
@@ -135,7 +136,7 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 		ConductorAddr:      srv.addr,
 		EnrolledAuditKeyID: auditKeyID,
 		BatchID:            batch.Envelope.BatchID,
-		EnvelopeHash:       ingestResp.EnvelopeHash,
+		EnvelopeHash:       envelopeHash,
 		SeqStart:           batch.Envelope.SeqStart,
 		SeqEnd:             batch.Envelope.SeqEnd,
 		EventCount:         batch.Envelope.EventCount,
@@ -677,32 +678,39 @@ func (c *proofCaller) enroll(ctx context.Context, opts Options, identity control
 	return nil
 }
 
-func (c *proofCaller) ingestBatch(ctx context.Context, batch auditbatcher.Batch) (int, ingestResponse, error) {
+func (c *proofCaller) ingestBatch(ctx context.Context, batch auditbatcher.Batch) (int, string, error) {
 	body := map[string]any{
 		"envelope": batch.Envelope,
 		"payload":  batch.Payload,
 	}
 	resp, err := c.do(ctx, http.MethodPost, conductorcore.AuditBatchesPath, "", body)
 	if err != nil {
-		return 0, ingestResponse{}, err
+		return 0, "", err
 	}
 	raw, readErr := readProofResponse(resp.Body, 1<<16)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return 0, ingestResponse{}, fmt.Errorf("read ingest response: %w", readErr)
+		return 0, "", fmt.Errorf("read ingest response: %w", readErr)
 	}
 	if resp.StatusCode != http.StatusAccepted {
-		return resp.StatusCode, ingestResponse{}, fmt.Errorf("ingest rejected: %s", snippet(raw))
+		return resp.StatusCode, "", fmt.Errorf("ingest rejected with HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
-	var out ingestResponse
-	if err := contract.DecodeStrictJSON(raw, &out); err != nil {
-		return resp.StatusCode, ingestResponse{}, fmt.Errorf("decode ingest response: %w", err)
+	hash, err := batch.ConfirmConductorIngest(raw)
+	if err != nil {
+		return resp.StatusCode, "", fmt.Errorf("confirm audit ingest: %w", err)
 	}
-	return resp.StatusCode, out, nil
+	return resp.StatusCode, hash, nil
 }
 
-func (c *proofCaller) queryBatch(ctx context.Context, identity controlplane.FollowerIdentity, auditorToken, batchID string) (bool, error) {
-	path := fmt.Sprintf("%s?org_id=%s&fleet_id=%s", conductorcore.AuditBatchesPath, identity.OrgID, identity.FleetID)
+func (c *proofCaller) queryBatch(ctx context.Context, identity controlplane.FollowerIdentity, auditorToken, batchID, hash string) (bool, error) {
+	if batchID == "" || hash == "" {
+		return false, errors.New("proof batch identity is incomplete")
+	}
+	query := url.Values{
+		"org_id": {identity.OrgID}, "fleet_id": {identity.FleetID},
+		"instance_id": {identity.InstanceID}, "batch_id": {batchID},
+	}
+	path := conductorcore.AuditBatchesPath + "?" + query.Encode()
 	resp, err := c.do(ctx, http.MethodGet, path, auditorToken, nil)
 	if err != nil {
 		return false, err
@@ -713,7 +721,7 @@ func (c *proofCaller) queryBatch(ctx context.Context, identity controlplane.Foll
 		return false, fmt.Errorf("read audit query: %w", readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("audit query status %d: %s", resp.StatusCode, snippet(raw))
+		return false, fmt.Errorf("audit query returned HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	var listed struct {
 		Batches []controlplane.AuditBatchSummary `json:"batches"`
@@ -725,17 +733,15 @@ func (c *proofCaller) queryBatch(ctx context.Context, identity controlplane.Foll
 	if listed.Count != len(listed.Batches) {
 		return false, fmt.Errorf("audit query count %d does not match %d batches", listed.Count, len(listed.Batches))
 	}
-	for _, batch := range listed.Batches {
-		if batch.BatchID == batchID {
-			return true, nil
-		}
+	if listed.Count != 1 {
+		return false, errors.New("expected one retained proof batch")
 	}
-	// The metadata-only query returns the accepted batch summaries; the proof
-	// batch must appear as an exact id, not merely as a substring elsewhere.
-	if batchID != "" {
-		return false, fmt.Errorf("queried audit batches do not include proof batch %q", batchID)
+	batch := listed.Batches[0]
+	if batch.OrgID != identity.OrgID || batch.FleetID != identity.FleetID || batch.InstanceID != identity.InstanceID ||
+		batch.BatchID != batchID || batch.EnvelopeHash != hash {
+		return false, errors.New("retained audit batch does not match the proof upload")
 	}
-	return false, errors.New("proof batch id is empty")
+	return true, nil
 }
 
 func (c *proofCaller) publishRemoteKill(ctx context.Context, adminToken string, message conductorcore.RemoteKillMessage) error {
@@ -786,15 +792,6 @@ func (c *proofCaller) do(ctx context.Context, method, path, bearer string, body 
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	return c.client.Do(req)
-}
-
-type ingestResponse struct {
-	Status       string    `json:"status"`
-	BatchID      string    `json:"batch_id"`
-	EnvelopeHash string    `json:"envelope_hash"`
-	SeqStart     uint64    `json:"seq_start"`
-	SeqEnd       uint64    `json:"seq_end"`
-	AcceptedAt   time.Time `json:"accepted_at"`
 }
 
 type issuedEnrollmentTokenResponse struct {

@@ -402,10 +402,9 @@ on observation-pipeline health independent of core proxy alerts.
 ## Conductor Metrics (enterprise build, `pipelock_conductor_*`)
 
 These metrics are only registered in the enterprise build
-(`-tags enterprise`). They are absent from the standard binary. Each metric
-name appears once in `/metrics` output regardless of how many followers are
-enrolled; the per-follower audit transport emits into the same time series via
-labels.
+(`-tags enterprise`). They are absent from the standard binary. Scrape the
+follower for its audit queue and delivery outcomes. Use the scrape target
+to distinguish followers. These metrics carry no follower or session ID.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -417,6 +416,56 @@ labels.
 | `pipelock_conductor_server_request_duration_seconds` | histogram | `route`, `method` | Conductor server HTTP request duration by route and method. Default Prometheus buckets. |
 | `pipelock_conductor_server_audit_ingest_total` | counter | `outcome`, `reason` | Total Conductor server audit ingest outcomes. |
 | `pipelock_conductor_server_audit_queries_total` | counter | `outcome`, `reason` | Total Conductor server audit query outcomes. |
+| `pipelock_conductor_audit_queue_unresolved` | gauge | (none) | 1 if the follower has set aside an unfinished record since opening this queue. 0 if it has observed none. |
+| `pipelock_conductor_audit_queue_errors_total` | counter | (none) | Failed local attempts to claim a batch or save a delivery result. Repeated failures on the same batch each count once. |
+| `pipelock_conductor_audit_queue_last_sample_timestamp_seconds` | gauge | (none) | Unix time of the last complete queue sample in this process. Zero until the first sample. |
+| `pipelock_conductor_audit_worker_running` | gauge | (none) | 1 while the follower delivery loop runs, including waits. 0 before it starts, after it stops and during the separate shutdown drain. |
+| `pipelock_conductor_audit_last_success_timestamp_seconds` | gauge | (none) | Unix time of the last confirmed delivery settled locally in this process. Zero until the first success. |
+
+Check the worker and queue sample time together. A worker can be running
+while an upload waits or storage is unavailable. A failed directory
+inventory leaves the last sample time in place. It can also pause during
+an upload for up to 30 seconds per attempt. Allow for that before
+alerting on its age.
+
+A fresh directory inventory says nothing about whether the worker can read
+the files. If `pipelock_conductor_audit_queue_errors_total` keeps rising
+while the last success time stands still, check access to the original
+queue and its storage. An I/O error on one record, or an upload result that
+can't be saved, can stall the batches behind it without setting the
+unresolved gauge. This counter excludes
+uploads, producer writes, empty polls and repeated warnings about records
+already set aside. It can't tell you how many records are missing.
+
+Pending and in-flight counts can change between complete samples. During
+a burst, the follower checks the dead-letter directory on the first sample
+after a second has elapsed and when the active queue empties. It can reuse
+a count while directory metadata stays unchanged. After one minute it
+recounts on the next complete sample even if the metadata still matches.
+Moving a corrupt file to `dead/` can raise the count without a delivery
+event.
+
+The last success time can advance on a duplicate acknowledgment or
+during a shutdown drain. Use the receiver's own timestamps to check
+when it first stored the batch.
+
+Check `pipelock_conductor_audit_queue_unresolved` even when all three file
+counts are zero. A missing file leaves nothing to count. A later success
+does not clear this warning. A newly opened queue starts a new observation
+period. Preserve local evidence and compare it with the receiver's records
+before drawing conclusions about earlier deliveries.
+
+Check `outcome="drop"` by reason even when all three file counts are zero.
+One event can affect several records. A dead letter can also refer to a
+batch the receiver already stored if the acknowledgment was lost. Keep
+these event counters separate from receipt counts and compare retained
+evidence on both sides before estimating a gap.
+
+`outcome="retry",reason="enqueue_sync"` means the producer installed a
+batch in `pending/` but could not confirm the directory write. Check the
+queue volume. The worker must sync the move before uploading the batch.
+This local error costs no delivery attempt. If the host crashes before
+that sync, the file may be missing on restart.
 
 ## Counter Initialization
 

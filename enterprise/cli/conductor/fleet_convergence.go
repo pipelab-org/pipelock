@@ -101,6 +101,11 @@ appear in delivery_health.alerting. Enrollment, runtime health, and bundle
 drift remain separate report fields. Local-only and scaled-zero entries stay
 visible but do not count as delivery failures.
 
+The latest batch stays current for six times --stale-after (30 minutes by
+default), measured from receipt by Conductor. A batch can declare dropped
+actions and still be current. A recent batch cannot establish whether earlier
+records arrived. Conductor determines runtime health separately.
+
 The command exits nonzero by default when an expected producer has no current
 accepted batch. Set --require-current=false only when collecting a diagnostic
 snapshot during remediation.`,
@@ -114,7 +119,7 @@ snapshot during remediation.`,
 	}
 	opts.client.bindFlags(cmd)
 	cmd.Flags().StringVar(&opts.inventory, "inventory", "", "path to receipt-producer inventory JSON (required)")
-	cmd.Flags().DurationVar(&opts.staleAfter, "stale-after", opts.staleAfter, "maximum runtime-status age before evidence freshness is treated as stale")
+	cmd.Flags().DurationVar(&opts.staleAfter, "stale-after", opts.staleAfter, "base interval for batch freshness (latest batch stays current for six times this duration)")
 	cmd.Flags().BoolVar(&opts.requireCurrent, "require-current", opts.requireCurrent, "exit nonzero when an expected producer has no current accepted signed batch")
 	return cmd
 }

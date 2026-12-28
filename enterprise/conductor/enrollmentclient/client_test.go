@@ -77,6 +77,11 @@ func TestEnrollConflictSurfacesReEnrollGuidance(t *testing.T) {
 	if !strings.Contains(msg, "pipelock conductor follower remove") {
 		t.Errorf("error missing re-enroll guidance: %s", msg)
 	}
+	check := strings.Index(msg, "pipelock conductor fleet status --json")
+	if check < 0 || check > strings.Index(msg, "pipelock conductor follower remove") ||
+		!strings.Contains(msg, "only for an authorized replacement") {
+		t.Errorf("conflict should prompt verification before replacement: %s", msg)
+	}
 }
 
 func TestEnrollNon409DoesNotSurfaceReEnrollGuidance(t *testing.T) {

@@ -109,6 +109,11 @@ must allow more signatures later.
 
 ### Signing Key Lifecycle
 
+These are design requirements. For the current key files, signing purposes
+and operator responsibilities, see the
+[production runbook](../guides/conductor-production-runbook.md).
+Generating key files does not establish hardware custody.
+
 Conductor signing keys must be backed by KMS/HSM or equivalent external signing
 service. Private key material must not be exportable to Conductor process storage.
 
@@ -128,7 +133,10 @@ Requirements:
 
 ## Enrollment Protocol
 
-Enrollment bootstraps follower identity. It is not optional.
+This design requires enrollment to bind a follower identity to its audit
+public key. The [current deployment options](../guides/conductor-production-runbook.md#5-enroll-followers)
+also describe static audit keys for identities that have never enrolled.
+The standalone sink has a separate trust configuration.
 
 ### Recommended MVP
 
@@ -175,7 +183,12 @@ admin revokes or rotates the prior identity.
 
 ### Rotation
 
-Follower certificates and audit keys rotate through a signed re-enrollment flow:
+The signed re-enrollment flow below is a design target. For current
+deployments, [rotate certificates and signing keys](../guides/conductor-production-runbook.md#17-rotate-certs-and-keys)
+separately. Plan for a gap when replacing an active enrollment. Do not
+assume both signers will be trusted during the transition.
+
+The target flow has four steps.
 
 - Existing mTLS identity authenticates the rotation request.
 - Conductor issues a new cert/key binding.
@@ -729,6 +742,15 @@ cryptographically rather than inferred from Conductor-side metrics. When `count`
 zero, `reasons` must be empty. When `count` is non-zero, reason counts must sum
 exactly to `count`.
 
+The producer carries earlier drop counts into the next batch it places in
+the queue. If the write fails before rename, the producer also counts the
+unsent actions. A directory sync can fail after rename. A storage server
+can also complete the rename and lose the reply. If the queue identifies
+the installed file, the producer reports the storage error and leaves the
+earlier counts on that batch alone. If storage stays unavailable, those
+counts cannot establish which files survived. Durability across a crash
+is uncertain until the directory entries are synced.
+
 ### Conductor Verification
 
 Conductor must:
@@ -925,6 +947,12 @@ Catastrophic actions require approval by at least two distinct principals:
 
 ## Observability
 
+The lists below are design targets. For exported names and labels, see the
+[metrics reference](../metrics.md). On the follower, check
+`pipelock_conductor_audit_queue_pending`, `pipelock_conductor_audit_queue_inflight`
+and `pipelock_conductor_audit_queue_dead` separately. Inspect
+`pipelock_conductor_audit_deliveries_total{outcome="drop"}` by reason.
+
 Conductor metrics:
 
 - `conductor_fleet_drift{policy_hash}`
@@ -939,7 +967,7 @@ Conductor metrics:
 - `conductor_enrollment_failures_total{reason}`
 - `conductor_remote_kill_messages_total{result}`
 
-Follower metrics:
+Follower design targets (see the [metrics reference](../metrics.md) for alert names):
 
 - `pipelock_conductor_active_bundle_age_seconds`
 - `pipelock_conductor_last_successful_poll_seconds_ago`

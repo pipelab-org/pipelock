@@ -240,6 +240,48 @@ func TestFleetConvergenceCommand_HealthyExclusionsDoNotAlert(t *testing.T) {
 	}
 }
 
+func TestFleetConvergenceCommandFreshnessScope(t *testing.T) {
+	installFleetLicense(t)
+	follower := healthyConvergenceFollower("current")
+	follower.Health = controlplane.FleetHealthStale
+	now := time.Now().UTC()
+	server := &convergenceCommandServer{
+		followers: []controlplane.FollowerFleetStatus{follower},
+		batches: map[string][]controlplane.AuditBatchSummary{
+			"current": {convergenceBatch("current", now.Add(-29*time.Minute), now.Add(-29*time.Minute))},
+		},
+	}
+	client := newTestClientServer(t, convergenceTestToken, server)
+	inventory := writeConvergenceInventory(t, `[{"instance_id":"current","desired_replicas":1}]`)
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		current int
+	}{
+		{"default allows 30 minutes", nil, 1},
+		{"four minute base allows 24 minutes", []string{"--stale-after=4m"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err := executeFleetConvergence(t, client, inventory, tc.args...)
+			report := decodeConvergenceReport(t, output)
+			if (err == nil) != (tc.current == 1) || report.DeliveryHealth.Current != tc.current {
+				t.Fatalf("delivery status %+v, error %v", report.DeliveryHealth, err)
+			}
+			got := findConvergenceFollower(t, report, "current")
+			if got.State != convergence.StateStale || got.ConductorHealth == nil || *got.ConductorHealth != controlplane.FleetHealthStale {
+				t.Fatal("client age setting changed server runtime health")
+			}
+			if got.LatestBatch == nil || got.LatestBatch.DroppedCount != 2 {
+				t.Fatal("expected reported drops even when delivery is current")
+			}
+		})
+	}
+	cmd := fleetConvergenceCmd()
+	if usage := cmd.Flags().Lookup("stale-after").Usage; !strings.Contains(usage, "six times") {
+		t.Fatalf("age flag omits the delivery window: %s", usage)
+	}
+}
+
 func TestFleetConvergenceCommand_MissingAndStaleExitNonzero(t *testing.T) {
 	installFleetLicense(t)
 	now := time.Now().UTC()
@@ -517,13 +559,13 @@ func writeConvergenceInventory(t *testing.T, producers string) string {
 	return path
 }
 
-func executeFleetConvergence(t *testing.T, client clientOptions, inventory string) ([]byte, error) {
+func executeFleetConvergence(t *testing.T, client clientOptions, inventory string, extra ...string) ([]byte, error) {
 	t.Helper()
 	cmd := fleetConvergenceCmd()
 	var output bytes.Buffer
 	cmd.SetOut(&output)
 	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetArgs([]string{
+	cmd.SetArgs(append([]string{
 		"--inventory", inventory,
 		"--server", client.server,
 		"--ca-file", client.caFile,
@@ -531,7 +573,7 @@ func executeFleetConvergence(t *testing.T, client clientOptions, inventory strin
 		"--client-key", client.clientKeyFile,
 		"--token-file", client.tokenFile,
 		"--server-name", client.serverName,
-	})
+	}, extra...))
 	err := cmd.Execute()
 	return output.Bytes(), err
 }
