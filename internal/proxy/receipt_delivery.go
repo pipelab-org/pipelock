@@ -76,7 +76,7 @@ func (w *v3DeliveryWriter) deny(err error) {
 			w.forwardRefusal = &responseDeliveryWriter{ResponseWriter: dst}
 			dst = w.forwardRefusal
 		}
-		writeReceiptEffectRefusal(dst, w.options.RequestID)
+		writeReceiptEffectRefusal(dst, w.options.RequestID, blockreason.ResponseReceiptFailed)
 	}
 	if w.cancel != nil {
 		w.cancel(err)

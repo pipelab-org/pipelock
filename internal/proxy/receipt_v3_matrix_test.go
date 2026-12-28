@@ -351,6 +351,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 						t.Fatalf("expected one policy refusal: %+v", result)
 					}
 					if tc.fault != nil {
+						checkReceiptRefusal(t, status, headers, "receipt_emission_failed", "transient")
 						if result.Counts.Decisions == nil || !slices.Contains(*result.Counts.Decisions, v3.StateCount{State: "not_released", Count: 1}) ||
 							result.Counts.EffectsCompleted == nil || *result.Counts.EffectsCompleted != 0 {
 							t.Fatalf("expected one repaired refusal and zero completed effects: %+v", result)
@@ -368,6 +369,53 @@ func TestV3HTTPTransportParity(t *testing.T) {
 	t.Run("delivery_uncertainty", runV3MatrixDeliveryUncertainty)
 	t.Run("redirect", runV3MatrixRedirect)
 	t.Run("adaptive_refusal", runV3MatrixAdaptiveRefusal)
+}
+
+// The client upgrade can precede or follow the upstream handshake. A
+// passthrough CONNECT also dials earlier than an intercepted CONNECT.
+func TestV3ResponseReceiptRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, surface                            string
+		failAt                                   int
+		intercept, offerProtocol, redirect, sent bool
+	}{
+		{name: "fetch", surface: TransportFetch, failAt: 4, sent: true},
+		{name: "fetch redirect", surface: TransportFetch, failAt: 4, redirect: true, sent: true},
+		{name: "inspected request", surface: transportInterceptReceipt, failAt: 4, sent: true},
+		{name: "passthrough CONNECT", surface: TransportConnect, failAt: 4, sent: true},
+		{name: "intercepted CONNECT", surface: TransportConnect, failAt: 3, intercept: true},
+		{name: "client first", surface: TransportWS, failAt: 3},
+		{name: "upstream first", surface: TransportWS, failAt: 4, offerProtocol: true, sent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _, _ := newTestV3HTTPProxy(t, tc.surface, true, v3AppendFault(tc.failAt, true), func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.TLSInterception.Enabled = tc.intercept
+			})
+			var calls atomic.Int32
+			observe := func() { calls.Add(1) }
+			if tc.surface == TransportConnect {
+				// A refusal can close the listener before Accept returns.
+				p.dialer = v3ObservedDialer{contextDialer: p.dialer, beforeDial: observe}
+				observe = func() {}
+			}
+			var headers http.Header
+			status, _ := exerciseV3Transport(t, p, tc.surface, v3TransportExercise{
+				headers: &headers, offerProtocol: tc.offerProtocol, redirect: tc.redirect,
+			}, observe)
+			if tc.sent {
+				if calls.Load() != 1 {
+					t.Fatalf("upstream calls=%d, want 1", calls.Load())
+				}
+				checkReceiptRefusal(t, status, headers, "response_receipt_failed", "none")
+			} else {
+				if calls.Load() != 0 {
+					t.Fatalf("upstream calls=%d, want 0", calls.Load())
+				}
+				checkReceiptRefusal(t, status, headers, "receipt_emission_failed", "transient")
+			}
+		})
+	}
 }
 
 type v3ObservedDialer struct {
@@ -388,6 +436,7 @@ type v3TransportExercise struct {
 	policyBlock   bool
 	upstreamError bool
 	flushError    bool
+	offerProtocol bool
 	http2         bool
 	redirect      bool
 	responseBody  string
@@ -477,7 +526,11 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 			p.handleWebSocket(w, r.WithContext(ctx))
 		}))
 		t.Cleanup(server.Close)
-		reply := requestWSHandshake(t, strings.TrimPrefix(server.URL, "http://"), strings.TrimPrefix(upstream.URL, "http://"), nil)
+		var offer http.Header
+		if exercise.offerProtocol {
+			offer = http.Header{headerNameWSProtocol: {"chat"}}
+		}
+		reply := requestWSHandshake(t, strings.TrimPrefix(server.URL, "http://"), strings.TrimPrefix(upstream.URL, "http://"), offer)
 		_ = reply.Body.Close()
 		waitForV3Transport(t, done)
 		if exercise.headers != nil {
@@ -1016,8 +1069,8 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			body, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != http.StatusForbidden || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) ||
-				resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) {
+			checkResponseReceiptRefusal(t, resp)
+			if err != nil || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
 			}
 			if tc.checkAudit {
@@ -1215,9 +1268,8 @@ func TestV3ReverseEarlyHintsReceiptRefusal(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 				t.Fatal(err)
 			}
-			if resp.StatusCode != http.StatusForbidden || hints != 0 ||
-				resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) ||
-				body.Direction != scanDirectionResponse || body.BlockReason != receiptEmissionBlockReason {
+			checkResponseReceiptRefusal(t, resp)
+			if hints != 0 || body.Direction != scanDirectionResponse || body.BlockReason != receiptEmissionBlockReason {
 				t.Fatalf("status=%d hints=%d body=%+v", resp.StatusCode, hints, body)
 			}
 			select {
@@ -2550,6 +2602,11 @@ func TestV3RequiredAgentCardAcceptance(t *testing.T) {
 				handler.ServeHTTP(out, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody))
 				if out.Code != want {
 					t.Fatalf("status=%d want=%d body=%q", out.Code, want, out.Body.String())
+				}
+				if want == http.StatusForbidden {
+					resp := out.Result()
+					checkResponseReceiptRefusal(t, resp)
+					_ = resp.Body.Close()
 				}
 			}
 			if err := writer.Close(t.Context(), nil); err != nil {

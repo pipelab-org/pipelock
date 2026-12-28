@@ -353,7 +353,7 @@ Receipt emission depends on the transport and enforcement path. CONNECT handshak
 | Clean WebSocket frame | no (intentional) | Per-frame allow receipts are O(n) in stream length; summarized, not emitted, to avoid a receipt-flood denial-of-service vector. |
 | Clean SSE / streamed response chunk | no (intentional) | Streamed response chunks are summarized, not receipted per chunk. |
 | WebSocket session close | yes | Session-close receipt records the close reason. |
-| Required receipt emission fails | block | Pipelock can stop a request or withhold its response with `receipt_emission_failed`. Verify the upstream result before retrying a write. |
+| Required receipt emission fails | block | Pipelock can stop a request with `receipt_emission_failed` or withhold an HTTP response with `response_receipt_failed`. Verify the upstream result before retrying a write. |
 
 <!-- END receipt-coverage-matrix -->
 

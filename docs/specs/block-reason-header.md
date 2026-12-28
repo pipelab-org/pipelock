@@ -100,7 +100,8 @@ Reason codes use lowercase snake_case. The production-path matrix test checks fo
 | `kill_switch_active` | A kill-switch activation source is active (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). | `critical` | `transient` |
 | `envelope_verify_failed` | Inbound mediation envelope did not verify (signature / replay / trust). | `critical` | `none` |
 | `outbound_envelope_failed` | Outbound envelope injection / refresh / signing failed before the request left pipelock. Distinct from `envelope_verify_failed` so agents can tell inbound verification from outbound emission. | `critical` | `transient` |
-| `receipt_emission_failed` | Pipelock could not confirm a receipt. It can stop the request before sending it or withhold the response after the upstream service received the request. Check the operation at the service before retrying a write. | `critical` | `transient` |
+| `receipt_emission_failed` | A receipt failure stopped request admission. Check that a retry is safe, especially with an older proxy. | `critical` | `transient` |
+| `response_receipt_failed` | A receipt failure prevented delivery of a response. The upstream service may already have acted. Do not repeat the request automatically. | `critical` | `none` |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline (SSRF, blocklist, etc.). Distinct from the same scanner firing pre-redirect so clients can detect open-redirect probes. | `critical` | `none` |
 | `authority_mismatch` | Posture-capsule authority did not match the request's claimed authority. | `critical` | `policy` |
 | `escalation_level` | Adaptive `block_all` applies to the session and destination scope. Refusals use this reason even when a scanner also found a problem. | `critical` | `transient` |
@@ -159,8 +160,8 @@ The `info` / `warn` / `critical` values match pipelock's existing emit pipeline 
 
 ## Retry hints
 
-- `none` — the block is permanent for the current request. Retrying without changing the input will produce the same block. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`.
-- `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log and verify the upstream result first. The same receipt content can trigger `content_rejected` again.
+- `none` — do not automatically repeat the request. The same input may be blocked again, or the upstream service may already have acted. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`, `response_receipt_failed`.
+- `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log and verify the upstream result first. Older proxies also used this reason for a withheld response. The same receipt content can trigger `content_rejected` again.
 - `policy` — only retry after the operator changes pipelock policy. Examples: `domain_blocklist`, `tool_policy_deny`, `data_budget`.
 - `retry-with-canonical-path` — check the intended destination and supply a canonical path before retrying. Only `contract_invalid_path` uses this hint. If normalizing the path could change the intended resource, stop and confirm the destination.
 

@@ -3085,7 +3085,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	confirmReverseDecision := func(opts receipt.EmitOpts) bool {
 		if err := rp.confirmResponseDecision(cfg, withReceiptShard(opts, receiptShardFromContext(resp.Request.Context())), resp.Request.Context()); err != nil {
 			rp.recordRequiredReceiptBlock(err, TransportReverse)
-			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return false
 		}
@@ -3506,7 +3506,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := rp.confirmResponseDecision(cfg, evidence, resp.Request.Context()); err != nil {
 						rp.recordRequiredReceiptBlock(err, TransportReverse)
-						replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+						replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 						recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 						return nil
 					}
@@ -4390,7 +4390,7 @@ responseScanning:
 		err := rp.confirmResponseDecision(cfg, decisionReceipt, resp.Request.Context())
 		if err != nil {
 			rp.recordRequiredReceiptBlock(err, TransportReverse)
-			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return nil
 		}
@@ -4594,7 +4594,7 @@ func writeReverseProxyBlock(w http.ResponseWriter, status int, info blockreason.
 }
 
 func writeReverseProxyResponseReceiptRefusal(w http.ResponseWriter, requestID string) {
-	info := blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID)
+	info := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID)
 	info.SetHeaders(w.Header())
 	w.Header().Set("Content-Type", "application/json")
 	body, _ := json.Marshal(ReverseProxyBlockResponse{

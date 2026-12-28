@@ -131,6 +131,12 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 							}
 						}
 						want := failure == "healthy" || failure == "optional"
+						if !want {
+							fields := assertPolicyCloseRequestID(t, sink.output.Bytes(), "response_receipt_failed", "")
+							if fields["retry"] != "none" {
+								t.Fatalf("unexpected retry hint for withheld frame: %v", fields)
+							}
+						}
 						if delivered != want || blocked == want {
 							t.Fatalf("delivered=%t blocked=%t want deliver=%t", delivered, blocked, want)
 						}

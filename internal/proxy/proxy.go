@@ -236,8 +236,8 @@ type blockedRequestError struct {
 	// auditClass qualifies the audit record only; the layer, the response
 	// and the receipt do not change with it.
 	auditClass string
-	// code and receiptID are set when a reverse request is refused between its
-	// admitted receipt and the upstream send.
+	// code identifies a fetch receipt refusal or a reverse request refused
+	// after admission. The reverse path can also supply its receipt ID.
 	code      blockreason.Reason
 	receiptID string
 }
@@ -350,7 +350,21 @@ func newReceiptEmissionBlockedRequest(err error) *blockedRequestError {
 	)
 }
 
+func fetchReceiptBlockedRequest(req *http.Request, err error) *blockedRequestError {
+	blocked := newReceiptEmissionBlockedRequest(err)
+	blocked.code = blockreason.ReceiptEmissionFailed
+	// net/http supplies the previous response on a redirect. The first
+	// service has already received the request, even if the next hop has not.
+	if req.Response != nil {
+		blocked.code = blockreason.ResponseReceiptFailed
+	}
+	return blocked
+}
+
 func redirectBlockedInfo(blockedErr *blockedRequestError) blockreason.Info {
+	if blockedErr != nil && blockedErr.code != "" {
+		return blockInfoFor(blockedErr.code, blockedErr.layer)
+	}
 	if blockedErr != nil && blockedErr.layer == "kill_switch" {
 		return blockInfoFor(blockreason.KillSwitchActive, "kill_switch")
 	}
@@ -1504,7 +1518,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				return http.ErrUseLastResponse
 			}
 			if evidence != nil && evidence.failed {
-				return newReceiptEmissionBlockedRequest(egresswriter.ErrWriterUnavailable)
+				return fetchReceiptBlockedRequest(req, egresswriter.ErrWriterUnavailable)
 			}
 			// Mediation envelope refresh: on every allowed redirect,
 			// rebuild the envelope on req so ph, hop, and @target-uri
@@ -4948,7 +4962,7 @@ func (p *Proxy) recordShieldIntervention(summary *receipt.ShieldSummary, cfg *co
 
 func (p *Proxy) shieldReceiptBlock(err error, transport string) *shieldBlockResult {
 	p.recordRequiredReceiptBlock(err, transport)
-	return &shieldBlockResult{info: blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
+	return &shieldBlockResult{info: blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
 }
 
 func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *config.Config, response shieldResponseContext) *shieldBlockResult {
@@ -7430,7 +7444,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if cfg.FlightRecorder.RequireReceipts {
 			if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
 				p.recordRequiredReceiptBlock(err, TransportFetch)
-				writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
+				writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 				outcomeStatus, outcomeReason = strconv.Itoa(http.StatusForbidden), receiptEmissionFailedLayer
 				return
 			}
@@ -7955,7 +7969,7 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 		err := p.confirmResponseDecision(cfg, evidence, reqCtx)
 		if err != nil {
 			p.recordRequiredReceiptBlock(err, TransportFetch)
-			writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
+			writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
 				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 			return true, "", true, receiptEmissionFailedLayer
 		}

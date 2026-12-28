@@ -117,7 +117,7 @@ flight_recorder:
 | `checkpoint_interval` | 1000 | Entry count that triggers a checkpoint. [Conductor followers](conductor.md) can checkpoint earlier to fit the audit payload limit. |
 | `retention_days` | 0 | Auto-expire raw-escrow sidecars after N days. JSONL receipt-chain shards are preserved. 0 = never expire. |
 | `redact` | true | DLP scan each entry before writing. Replaces matched content with a redaction marker. |
-| `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. When true, missing or failed receipt emission blocks the action with `receipt_emission_failed`; block-path receipts remain best-effort because the action is already denied. |
+| `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. A missing request receipt stops admission with `receipt_emission_failed`. A missing response receipt can withhold a reply with `response_receipt_failed`. Receipts for blocked actions remain best-effort. |
 | `require_containment_evidence` | false | Refuse signed-receipt startup unless the process can read a containment proof that verifies with `posture_signer_key`. This setting is startup-only. |
 | `posture_signer_key` | (empty) | Pinned Ed25519 public key, as 64 hex characters or a public-key file. Required with `require_containment_evidence: true`; the key is read and pinned at startup. |
 | `sign_checkpoints` | true | Sign each checkpoint with the agent's Ed25519 private key. |
@@ -164,10 +164,11 @@ when receipts are optional. Already-admitted work settles under the same stop.
 Work admitted during a writer outage has no native record budget.
 
 With `receipt_format: v3`, an admission whose write started and failed can
-still withhold the action in best-effort mode. A `receipt_emission_failed`
-response can mean that Pipelock withheld the reply after the upstream service
-received the request. Check the operation at the service before retrying it.
-Recovering the recorder cannot undo an upstream write.
+still withhold the action in best-effort mode. If Pipelock cannot record
+delivery of an HTTP response, it can return `response_receipt_failed`
+with the retry hint `none`. The service may already have processed the
+request. Older versions could report `receipt_emission_failed` in this
+case. Check the operation at the service before retrying a write.
 
 If the writer cannot establish a successor stream or record the required
 repair, later admissions require a verified restart.

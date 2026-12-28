@@ -566,6 +566,7 @@ var specCanonicalPairs = map[Reason]struct {
 	EnvelopeVerifyFailed:       {SeverityCritical, RetryNone},
 	OutboundEnvelopeFailed:     {SeverityCritical, RetryTransient},
 	ReceiptEmissionFailed:      {SeverityCritical, RetryTransient},
+	ResponseReceiptFailed:      {SeverityCritical, RetryNone},
 	RedirectScanDenied:         {SeverityCritical, RetryNone},
 	AuthorityMismatch:          {SeverityCritical, RetryPolicy},
 	EscalationLevel:            {SeverityCritical, RetryTransient},

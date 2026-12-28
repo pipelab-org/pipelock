@@ -58,7 +58,7 @@ const blockReasons=new Set([
   'dlp_match','request_body_inspection_limit','prompt_injection','redaction_failure','media_policy',
   'tool_policy_deny','tool_chain_blocked','tool_poisoning','session_binding',
   'airlock_active','kill_switch_active','envelope_verify_failed','outbound_envelope_failed',
-  'receipt_emission_failed','redirect_scan_denied','authority_mismatch','escalation_level',
+  'receipt_emission_failed','response_receipt_failed','redirect_scan_denied','authority_mismatch','escalation_level',
   'session_anomaly','cross_request_deny','compressed_response',
   'browser_shield_oversize','browser_shield_uninspectable',
   'parse_error','timeout','pattern_unavailable','not_enabled','bad_request','block_reason_overflow',

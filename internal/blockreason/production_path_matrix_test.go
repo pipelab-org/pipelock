@@ -216,6 +216,8 @@ func constNameForReason(r blockreason.Reason) string {
 		return "OutboundEnvelopeFailed"
 	case blockreason.ReceiptEmissionFailed:
 		return "ReceiptEmissionFailed"
+	case blockreason.ResponseReceiptFailed:
+		return "ResponseReceiptFailed"
 	case blockreason.RedirectScanDenied:
 		return "RedirectScanDenied"
 	case blockreason.AuthorityMismatch:

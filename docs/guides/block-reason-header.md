@@ -70,7 +70,8 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `kill_switch_active` | The kill switch is asserted by an active source (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). |
 | `envelope_verify_failed` | Inbound mediation envelope verification failed. |
 | `outbound_envelope_failed` | Outbound envelope injection, refresh, or signing failed before forwarding. |
-| `receipt_emission_failed` | Pipelock could not record a receipt. It may have stopped the request before sending it or withheld the response after the service received it. Use the request ID to check the audit log. Verify the result at the service before retrying a write. A `content_rejected` error can recur on the same input even with a `transient` retry hint. |
+| `receipt_emission_failed` | Pipelock could not record the request decision. Check the audit log using the request ID. A `content_rejected` error can recur on the same input even with a `transient` hint. |
+| `response_receipt_failed` | Pipelock could not confirm a receipt for the response. The service may already have processed the request. Do not retry automatically. Verify the result at the service. |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline. |
 | `authority_mismatch` | Operator authority for the requested action is missing or below threshold. |
 | `escalation_level` | Adaptive enforcement raised an escalation tier that blocks the requested action class. At a `block_all` level every refusal uses this reason, even when a scanner also found a problem. The kill switch keeps `kill_switch_active`. |
@@ -168,7 +169,7 @@ The [production-path matrix test](../../internal/blockreason/production_path_mat
 
 An upstream service can return its own 403. A trusted Pipelock reason, the matching audit event, and the stage of the refusal help distinguish a policy decision from a service error. For example, `domain_not_allowed` points to the destination policy. Check the hostname, including any nested URL. If the reason is `path_entropy` or `body_entropy`, check the indicated content and the effective preset. [False positive tuning](false-positive-tuning.md) explains how to investigate these findings.
 
-Before repeating an operation that writes data, confirm whether the service processed it. A withheld response or an interrupted stream can follow a successful write. A retry hint describes the policy condition. It cannot establish that a second write is safe.
+Before repeating an operation that writes data, confirm whether the service processed it. A withheld response or an interrupted stream can follow a successful write. Older proxies can return `receipt_emission_failed` with a `transient` hint even after the service received the request. Restoring the recorder cannot undo a write.
 
 The following helper takes headers from a verified Pipelock refusal. An unknown version or retry hint requires operator review.
 

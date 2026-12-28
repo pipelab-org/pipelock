@@ -56,6 +56,8 @@ func TestSeverityFor_FullVocabulary(t *testing.T) {
 		blockreason.KillSwitchActive:       blockreason.SeverityCritical,
 		blockreason.EnvelopeVerifyFailed:   blockreason.SeverityCritical,
 		blockreason.OutboundEnvelopeFailed: blockreason.SeverityCritical,
+		blockreason.ReceiptEmissionFailed:  blockreason.SeverityCritical,
+		blockreason.ResponseReceiptFailed:  blockreason.SeverityCritical,
 		blockreason.RedirectScanDenied:     blockreason.SeverityCritical,
 		blockreason.AuthorityMismatch:      blockreason.SeverityCritical,
 		blockreason.EscalationLevel:        blockreason.SeverityCritical,
@@ -89,6 +91,7 @@ func TestRetryFor_FullVocabulary(t *testing.T) {
 		blockreason.PatternUnavailable:     blockreason.RetryTransient,
 		blockreason.SessionAnomaly:         blockreason.RetryTransient,
 		blockreason.OutboundEnvelopeFailed: blockreason.RetryTransient,
+		blockreason.ReceiptEmissionFailed:  blockreason.RetryTransient,
 		// policy
 		blockreason.DomainNotAllowed:           blockreason.RetryPolicy,
 		blockreason.DomainBlocklist:            blockreason.RetryPolicy,
@@ -110,6 +113,7 @@ func TestRetryFor_FullVocabulary(t *testing.T) {
 		blockreason.BrowserShieldUninspectable: blockreason.RetryPolicy,
 		blockreason.RequestPolicyDeny:          blockreason.RetryPolicy,
 		// none (default)
+		blockreason.ResponseReceiptFailed:      blockreason.RetryNone,
 		blockreason.RequestBodyInspectionLimit: blockreason.RetryNone,
 		blockreason.DLPMatch:                   blockreason.RetryNone,
 		blockreason.SSRFPrivateIP:              blockreason.RetryNone,
