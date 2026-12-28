@@ -276,7 +276,7 @@ Implementations SHOULD include MITRE technique IDs in audit events where applica
 | Tool poisoning | T1195.002 | Supply Chain: Software Supply Chain |
 | Session anomaly | T1078 | Valid Accounts |
 | Domain blocklist violation | T1071.001 | Application Layer Protocol: Web |
-| Rate limit / data budget | T1030 | Data Transfer Size Limits |
+| Data budget | T1030 | Data Transfer Size Limits |
 
 ## Policy Merging
 

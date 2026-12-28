@@ -50,7 +50,9 @@ fetch_proxy:
     max_url_length: 4096
     # Higher threshold for code: commit hashes, base64 in configs, UUIDs are common.
     entropy_threshold: 5.0
-    max_requests_per_minute: 120
+    # No limit on how many requests an agent can make to one site. Set a number to
+    # have one; strict mode needs a number. docs/configuration.md says what counts.
+    max_requests_per_minute: unlimited
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"

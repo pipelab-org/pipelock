@@ -27,7 +27,9 @@ fetch_proxy:
   monitoring:
     max_url_length: 8000 # RFC 9110 section 4.1 URI interoperability recommendation
     entropy_threshold: 4.5
-    max_requests_per_minute: 60 # logged only here, because this preset sets enforce: false
+    # No limit on how many requests an agent can make to one site. Set a number to
+    # have one; strict mode needs a number. docs/configuration.md says what counts.
+    max_requests_per_minute: unlimited
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"

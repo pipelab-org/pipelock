@@ -58,7 +58,9 @@ fetch_proxy:
     # clearly random/encrypted strings. Tune down to 4.5 once you
     # understand your agent's URL patterns.
     entropy_threshold: 5.5
-    max_requests_per_minute: 120
+    # No limit on how many requests an agent can make to one site. Set a number to
+    # have one; strict mode needs a number. docs/configuration.md says what counts.
+    max_requests_per_minute: unlimited
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"

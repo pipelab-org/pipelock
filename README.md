@@ -277,7 +277,7 @@ For agents running uncensored or abliterated models, the [`hostile-model` preset
 | Secret in URL query params | Blocks unlisted hosts; scans allowed hosts | Blocks matching DLP; unrecognized data can pass | Core credentials block; other findings warn |
 | Encoded data in URL | Blocks unlisted hosts; scans allowed hosts | Decoded DLP and entropy checks; limited coverage | Core matches block; other findings warn |
 | DNS tunneling | Blocks unlisted hosts through the proxy | Limited DLP and entropy checks on hostnames | Core matches block; other findings warn |
-| Chunked exfiltration | Blocks unlisted hosts; configured limits apply | Rate limits apply; budgets and fragment checks need configuration | Rate limits and ordinary findings only warn |
+| Chunked exfiltration | Blocks unlisted hosts; looks for a secret split across requests | A split secret can pass unless you turn on `cross_request_detection` | A split secret can pass; ordinary findings warn |
 | Encrypted data in URL | Blocks unlisted hosts; scans allowed hosts | Entropy may block; some data passes | Ordinary findings warn |
 
 HTTPS inside CONNECT requires [TLS interception](docs/guides/tls-interception.md) for content scanning. CONNECT passthrough doesn't expose URL paths, query values or bodies. Pipelock checks hostnames in proxied requests; direct DNS needs containment. Audit safety checks can still refuse traffic. See [coverage limits](docs/bypass-resistance.md).
@@ -315,9 +315,9 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 | ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
 | ASI06 Memory & Context Poisoning | **Partial:** session taint from where content came from. Phrase rules are optional and don't detect prompt injection in general |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
-| ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
+| ASI08 Cascading Failures | **Moderate:** fail-closed architecture, response size and time limits |
 | ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |
-| ASI10 Rogue Agents | **Strong:** domain allowlist + rate limiting + capability separation |
+| ASI10 Rogue Agents | **Strong:** domain allowlist + capability separation |
 
 Details, config examples, and gap analysis: [docs/owasp-mapping.md](docs/owasp-mapping.md)
 

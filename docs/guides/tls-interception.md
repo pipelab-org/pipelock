@@ -52,6 +52,8 @@ EOF
 pipelock run --config pipelock.yaml
 ```
 
+With inspection on, `fetch_proxy.monitoring.max_requests_per_minute` counts each request inside HTTPS, and one web page can make hundreds. A config made before this version may still say 60 or 120, which leaves large pages incomplete. Raise it or set it to `unlimited`; see [what the request limit counts](../configuration.md#what-the-request-limit-counts).
+
 `pipelock sandbox` and `pipelock guard` also use `tls_interception` for HTTPS traffic through their proxy. They load the CA before launching the workload and stop if the CA can't be loaded. The workload must trust that CA, as in [Step 2](#step-2-trust-the-ca), or its HTTPS clients reject the intercepted certificates. Restart the command after changing the TLS interception settings or CA files.
 
 ## Step 1: Generate the CA
