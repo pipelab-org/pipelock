@@ -30,6 +30,9 @@ func TestRunRollback_DryRunDoesNotShellOut(t *testing.T) {
 	if !strings.Contains(buf.String(), "planned actions") {
 		t.Errorf("missing 'planned actions': %q", buf.String())
 	}
+	if !strings.Contains(buf.String(), env.pipelockTarget) || !strings.Contains(buf.String(), "--keep-data") {
+		t.Errorf("plan should identify the executable removed with --keep-data: %q", buf.String())
+	}
 }
 
 func TestRollbackViewerUserRequiresCreationRecord(t *testing.T) {
@@ -931,6 +934,9 @@ func TestReadWrapperInventory_FallsBackToDefaults(t *testing.T) {
 
 func TestRollbackCmd_Wiring(t *testing.T) {
 	cmd := rollbackCmd()
+	if !strings.Contains(cmd.Long, defaultPipelockTarget) {
+		t.Errorf("help should identify the executable that rollback removes: %q", cmd.Long)
+	}
 	if cmd.Use != "rollback" {
 		t.Errorf("Use: %q", cmd.Use)
 	}

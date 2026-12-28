@@ -18,6 +18,21 @@ import (
 	"time"
 )
 
+// sandboxProcessAttrs keeps the namespace flags and ID mappings identical
+// for the standalone launch, the MCP child and the disposable network check.
+func sandboxProcessAttrs(namespaces, strict bool) *syscall.SysProcAttr {
+	attrs := &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setpgid: true}
+	if namespaces {
+		attrs.Cloneflags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET
+		if strict {
+			attrs.Cloneflags |= syscall.CLONE_NEWNS // private /dev/shm
+		}
+		attrs.UidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
+		attrs.GidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}
+	}
+	return attrs
+}
+
 // LaunchConfig configures how the sandbox launcher forks the child process.
 type LaunchConfig struct {
 	// Ctx controls the child's lifetime. When cancelled, the child process
@@ -247,10 +262,8 @@ func PrepareSandboxLaunch(cfg LaunchConfig) (*PreparedSandboxCmd, error) {
 		}
 	}
 
-	// Probe namespace support before setting clone flags.
-	// Only CLONE_NEWUSER is probed because CLONE_NEWNET requires CLONE_NEWUSER
-	// on unprivileged processes - if user namespaces work, network namespaces
-	// will too (created inside the user namespace with CAP_SYS_ADMIN).
+	// A later failure creating the network or enabling loopback must stop
+	// startup, even with an override for missing user namespaces.
 	hasNamespaces := probeUserNamespace()
 	if !hasNamespaces && !cfg.BestEffort {
 		return nil, fmt.Errorf("%w: user namespaces unavailable (blocked by seccomp or sysctl? enable best_effort for degraded mode)", ErrUnavailable)
@@ -296,40 +309,15 @@ func PrepareSandboxLaunch(cfg LaunchConfig) (*PreparedSandboxCmd, error) {
 	}
 	cmd.Env = append(cmd.Env, "__PIPELOCK_SANDBOX_POLICY="+policyJSON)
 
-	usesUserNamespaceMappings := hasNamespaces
-	if usesUserNamespaceMappings {
-		// Full isolation: user + network namespace.
-		// Strict mode adds CLONE_NEWNS (mount namespace) for private /dev/shm.
-		cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET)
-		if cfg.Strict {
-			cloneFlags |= syscall.CLONE_NEWNS
-		}
-		uid := os.Getuid()
-		gid := os.Getgid()
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags: cloneFlags,
-			UidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: uid, Size: 1},
-			},
-			GidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: gid, Size: 1},
-			},
-			Pdeathsig: syscall.SIGTERM, // kill child if parent dies
-			Setpgid:   true,            // own process group for cleanup
-		}
-	} else {
-		// Best-effort: no namespace isolation. Child still gets Landlock, plus
-		// seccomp on linux/amd64 where the build contains a filter.
+	cmd.SysProcAttr = sandboxProcessAttrs(hasNamespaces, cfg.Strict)
+	if !hasNamespaces {
+		// Best-effort still applies Landlock and the available seccomp filter.
 		cmd.Env = append(cmd.Env, noNetNSEnvKey+"=1")
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Pdeathsig: syscall.SIGTERM,
-			Setpgid:   true,
-		}
 	}
 
 	launch := &PreparedSandboxCmd{
 		Cmd:                       cmd,
-		ParentHardeningAfterStart: cfg.GateTargetStart && usesUserNamespaceMappings,
+		ParentHardeningAfterStart: cfg.GateTargetStart && hasNamespaces,
 	}
 	if launch.ParentHardeningAfterStart {
 		reader, writer, pipeErr := os.Pipe()

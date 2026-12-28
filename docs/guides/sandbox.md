@@ -71,17 +71,11 @@ On Landlock ABI 6 or newer, the filesystem rules and the IPC scope rules stay se
 
 ## Ubuntu and AppArmor user-namespace restriction
 
-Ubuntu 24.04 and later restrict unprivileged user namespaces with AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns = 1`). On such a host `pipelock sandbox --dry-run` can report `CAPABILITIES_OK` with the network layer `available`, because the dry run only probes capabilities, and the real launch then fails after the network layer reports `ACTIVE`:
+[Ubuntu restricts unprivileged user namespaces through AppArmor](https://documentation.ubuntu.com/release-notes/24.04/). The kernel can allow a process to create a user namespace and still deny the permission needed to bring up the local network interface (loopback) inside it. The sandbox needs loopback to reach its proxy.
 
-```text
-[sandbox] loopback: netlink error: operation not permitted
-exit status 1
-```
+Run `pipelock sandbox --dry-run -- COMMAND` with the same flags and account you plan to use. The dry run tests the private network in a temporary process. If the host denies loopback setup, the network layer reports `unavailable` and the dry run exits 2. An actual launch stops before your command starts. The dry run doesn't start the proxy bridge, apply the file rules to your command, or test whether the command can use the proxy.
 
-Check the setting with `sysctl kernel.apparmor_restrict_unprivileged_userns`. A value of `1` means the restriction is on. There are two ways to let the sandbox start, and each one changes host policy:
-
-- Give the `pipelock` binary an AppArmor profile that allows the `userns` permission. The rest of the host keeps the restriction, but AppArmor confinement carries across `exec`, so the agent the sandbox launches runs under the same profile and gets the same permission unless the profile moves it to a separate profile when it starts.
-- Set `kernel.apparmor_restrict_unprivileged_userns=0` with `sysctl`. This lifts the restriction for every unprivileged program on the host, which gives up a hardening Ubuntu applies against user-namespace kernel exploits, so use it only on a machine you accept that for (a disposable test VM, for example).
+Check the kernel log for an AppArmor denial at the time of the test. A container policy can also restrict network setup. Ask the host administrator to review the policy for this program, or use a host that supports the required isolation. The advisory override below can't recover from a failure after user namespace creation.
 
 ## Advisory network override
 

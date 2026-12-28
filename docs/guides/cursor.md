@@ -18,6 +18,10 @@ Without `--config`, the hook command uses a security-focused default profile (to
 
 The hook decides each shell command, MCP tool call, and file read before it runs. It does not route Cursor's network traffic through Pipelock. Installing the hook isn't proof that traffic passes through Pipelock; for that, run `pipelock run` and point the client at it, or use `pipelock contain`.
 
+When the hook refuses an action, it adds one line to the config's [audit log](../configuration.md#logging) if that log keeps blocked requests in a file. The message then gives the `pipelock explain event ID` command that explains it, and `pipelock explain event --blocked` lists refusals later. The line names the kind of action and the rule, not the command or path. It is not signed, and allowed actions are not recorded.
+
+If the line can't be written, the call is still refused and the hook says it couldn't keep a record. Use a writable regular file for `logging.file`. Hooks reject symbolic links at that path, even if the proxy can write through them.
+
 ## What gets scanned
 
 | Cursor hook event | What Pipelock evaluates |

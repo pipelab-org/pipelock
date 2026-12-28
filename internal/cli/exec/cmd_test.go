@@ -417,3 +417,45 @@ func TestLaunchTellsThePersonWhereToLook(t *testing.T) {
 		})
 	}
 }
+
+func TestExecSaysWhenTheSavedConfigIsNotUsed(t *testing.T) {
+	saved := filepath.Join(t.TempDir(), "pipelock.yaml")
+	server := healthServer(t, 200, healthyState)
+	if err := os.WriteFile(saved, []byte("mode: balanced\nfetch_proxy:\n  listen: "+strings.TrimPrefix(server.URL, "http://")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", saved)
+	for _, tt := range []struct {
+		name     string
+		terminal bool
+		args     []string
+		want     bool
+	}{
+		{"person at a terminal", true, []string{"--", "command"}, true},
+		{"dry run", false, []string{"--dry-run"}, true},
+		{"output a program may read", false, []string{"--", "command"}, false},
+		{"proxy named", true, []string{"--proxy-url", server.URL, "--", "command"}, false},
+		{"config named", true, []string{"--config", saved, "--", "command"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			cmd := newCmd(dependencies{
+				launch:   func(*cobra.Command, []string, []string) error { return nil },
+				terminal: func() bool { return tt.terminal },
+			})
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&stderr)
+			cmd.SetArgs(tt.args)
+			// Stand in for the default address without marking the flag as given.
+			if err := cmd.Flags().Lookup("proxy-url").Value.Set(server.URL); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(stderr.String(), "not your saved config"); got != tt.want || (got && !strings.Contains(stderr.String(), " -- COMMAND\n")) {
+				t.Fatalf("warned = %t, want %t: %s", got, tt.want, stderr.String())
+			}
+		})
+	}
+}

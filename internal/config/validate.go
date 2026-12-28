@@ -4164,11 +4164,17 @@ func (c *Config) validateDoWPrincipalTrust(warnings *[]Warning) {
 	}
 }
 
+// tlsInterceptionStartupMessage is the short warning for opaque CONNECT tunnels.
+// Check and doctor include the full advisory.
+const tlsInterceptionStartupMessage = "HTTPS tunnel contents are not decrypted, so Pipelock cannot check what is sent or received inside. " +
+	"It still checks tunnel setup and applies tunnel limits. For details, run pipelock doctor with the same config."
+
 // validateTLSInterceptionCoverage surfaces TLSInterceptionCoverageAdvisory as a
-// non-fatal Validate warning. It changes no enforcement behavior.
+// non-fatal Validate warning, in its short form. It changes no enforcement
+// behavior.
 func (c *Config) validateTLSInterceptionCoverage(warnings *[]Warning) {
-	if msg, ok := c.TLSInterceptionCoverageAdvisory(); ok {
-		*warnings = append(*warnings, Warning{Field: "tls_interception", Message: msg})
+	if _, ok := c.TLSInterceptionCoverageAdvisory(); ok {
+		*warnings = append(*warnings, Warning{Field: "tls_interception", Message: tlsInterceptionStartupMessage})
 	}
 }
 

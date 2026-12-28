@@ -10,6 +10,8 @@ pipelock sandbox --env API_KEY -- python agent.py
 
 The `--` separator and command are required, including for a dry run. Arguments after it go to the command.
 
+A dry run tries to create the private network and bring up its local interface (loopback) in a temporary process. It doesn't start your command or test a request through the proxy. When the host refuses loopback setup, both the dry run and a normal launch fail. See [Ubuntu and AppArmor](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction).
+
 ## Flags
 
 | Flag | Behavior |
@@ -17,7 +19,7 @@ The `--` separator and command are required, including for a dry run. Arguments 
 | `--workspace DIR` | Writable workspace and working directory. Defaults to `sandbox.workspace` in the config, then the current directory. |
 | `-c, --config FILE` | Load scanner and sandbox settings from a config file. Without one, use defaults. |
 | `--strict` | Require all layers and descendant cleanup, mount private `/dev/shm`, and block `clone3`. Incompatible with best effort. |
-| `--best-effort` | Authorize an advisory network fallback if namespaces aren't available. Requires a reason and expiry; Landlock remains mandatory. |
+| `--best-effort` | Allow proxy settings alone for networking if user namespaces are unavailable. Programs can ignore these settings. Requires a reason and expiry. Landlock stays mandatory. |
 | `--best-effort-reason TEXT` | Reason for the command-line override. |
 | `--best-effort-expiry DURATION_OR_TIME` | Admission expiry as a duration or RFC3339 timestamp. It doesn't stop an already running child. |
 | `--env KEY` or `--env KEY=VALUE` | Pass an inherited value or an explicit value; repeatable. An unset bare name is omitted. Some names are refused. |
@@ -30,7 +32,9 @@ Put all three best-effort fields in the same source: command-line flags or confi
 
 ## Preflight and launch outcomes
 
-Dry-run checks capabilities, workspace policy, environment arguments, and override fields. `CAPABILITIES_OK` is a probe, not proof the child applied the layers. Host policy can still prevent a real launch; Ubuntu's AppArmor user-namespace restriction is one example. Check the launch status line for the child's outcome.
+Dry-run checks capabilities, workspace policy, environment arguments, and override fields. `CAPABILITIES_OK` is a probe, not proof the child applied the layers. It tests private network and loopback setup. A failure there reports `ERROR`, even with best effort. Missing user namespaces report `ERROR`, or `DEGRADED` with an authorized override. The probe doesn't apply the file or system call rules, mount the strict-mode `/dev/shm`, or start the proxy bridge, and a failure there can still stop a real launch. Check the launch status line for the child's outcome.
+
+In `--dry-run --json`, check `required` and `available` on each entry in `layers`. The top-level `mode` can say `required` even with a network override because Landlock remains mandatory.
 
 | Outcome | Meaning |
 |---|---|
@@ -65,7 +69,9 @@ In an authorized best-effort fallback without a network namespace, HTTP(S) proxy
 
 | Symptom | Check |
 |---|---|
-| Namespace unavailable or launch refused after a successful preflight | Check user-namespace and container restrictions. On Ubuntu, see the [AppArmor guidance](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction). Use an authorized best-effort override only if its direct-egress exposure is acceptable. |
+| `user namespaces unavailable` | Check user-namespace and container restrictions. Use an authorized best-effort override only if its direct-egress exposure is acceptable. |
+| Loopback denied or private network setup failed | Check the host's AppArmor or container policy. `no space left on device` can mean the `user.max_net_namespaces` limit was reached. Best effort doesn't recover from this failure. See the [AppArmor guidance](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction). |
+| Launch refused after a successful preflight | Read the `[sandbox]` startup messages for the step that failed. |
 | Landlock unavailable | Use a kernel with Landlock enabled. Best effort doesn't waive Landlock. |
 | `EXDEV` on a move or hard link | Older kernels or kernels without the reported Landlock erratum 3 fix deny cross-directory operations. See [workspace renames](../guides/sandbox.md#workspace-renames-and-hard-links). |
 | Command or login can't find files | Check the workspace, synthetic home, explicit environment, and configured filesystem grants. |

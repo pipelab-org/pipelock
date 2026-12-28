@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -246,9 +247,7 @@ func TestSandboxCmdDryRunJSON(t *testing.T) {
 	cmd.SetArgs([]string{"--dry-run", "--json", "--workspace", t.TempDir(), "--", "echo", "ok"})
 	var out, stderr bytes.Buffer
 	cmd.SetOut(&out)
-	// Keep stderr separate: on a runner without user namespaces the sandbox
-	// reports "degraded" and the command prints an error to stderr. Mixing it
-	// into out corrupts the JSON and flakes the unmarshal below.
+	// Keep diagnostics from an unavailable layer out of the JSON.
 	cmd.SetErr(&stderr)
 
 	execErr := cmd.Execute()
@@ -268,6 +267,70 @@ func TestSandboxCmdDryRunJSON(t *testing.T) {
 	}
 	if result.Workspace == "" {
 		t.Fatal("dry-run result should include workspace")
+	}
+}
+
+func TestSandboxCmdDryRunNetworkRequirement(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("standalone sandbox requires Linux")
+	}
+	for _, tc := range []struct {
+		name     string
+		flags    []string
+		required bool
+	}{
+		{"default", nil, true},
+		{"strict", []string{"--strict"}, true},
+		{"explicit_override", []string{"--best-effort", "--best-effort-reason", "test container", "--best-effort-expiry", "1h"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			marker := filepath.Join(workspace, "ran")
+			args := append([]string{"--dry-run", "--json", "--workspace", workspace}, tc.flags...)
+			cmd := SandboxCmd()
+			cmd.SetArgs(append(args, "--", "/usr/bin/touch", marker))
+			cmd.SilenceUsage = true
+			var out, stderr bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&stderr)
+			err := cmd.Execute()
+			var result sandbox.PreflightResult
+			if jsonErr := json.Unmarshal(out.Bytes(), &result); jsonErr != nil {
+				t.Fatalf("decode %q: %v (command: %v)", out.String(), jsonErr, err)
+			}
+			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("dry run must leave target unexecuted, stat: %v", statErr)
+			}
+			var summary bytes.Buffer
+			printPreflightText(&summary, result)
+			text := summary.String()
+			if !strings.Contains(text, "filesystem [required]") {
+				t.Fatalf("missing mandatory file restrictions: %s", text)
+			}
+			wantNetwork := "network [required]"
+			if !tc.required {
+				wantNetwork = "network [best-effort]"
+			}
+			if !strings.Contains(text, wantNetwork) {
+				t.Fatalf("wrong network requirement: %s", text)
+			}
+			if !tc.required && !strings.Contains(text, "proxy settings alone") {
+				t.Fatalf("missing fallback limits: %s", text)
+			}
+			for _, layer := range result.Layers {
+				if layer.Name != sandbox.LayerNetNS {
+					continue
+				}
+				if layer.Required != tc.required {
+					t.Fatalf("network required = %t, want %t", layer.Required, tc.required)
+				}
+				if !layer.Available && tc.required && (result.Status != sandbox.StatusError || err == nil) {
+					t.Fatalf("missing required network: status=%q err=%v", result.Status, err)
+				}
+				return
+			}
+			t.Fatalf("missing network layer: %s", out.String())
+		})
 	}
 }
 

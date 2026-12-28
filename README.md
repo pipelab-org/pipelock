@@ -369,7 +369,11 @@ pipelock run --config pipelock.yaml --mcp-listen 127.0.0.1:8889 --mcp-upstream h
 
 ### Containment
 
-Unprivileged process containment uses OS-native primitives. Linux uses Landlock and network namespaces; `linux/amd64` also applies seccomp. Other Linux builds label the launch partial while the network namespace is active, and `--strict` refuses them. macOS uses `sandbox-exec` profiles. In containers, `--best-effort` keeps Landlock and, on `linux/amd64`, seccomp when namespace creation is restricted. Its expiry bounds admission only: it never stops a child already running, and each later launch must be re-authorized. A launch without the namespace is labelled advisory-override regardless of architecture, because the missing namespace is the more serious gap: network scanning then uses proxy-based routing and may be bypassed by direct egress.
+[`pipelock sandbox`](docs/cli/sandbox.md) starts one command on Linux with its own scanning proxy. You don't need to start `pipelock run` first. Linux uses Landlock and a private network namespace. On `linux/amd64` it also applies seccomp. Other Linux builds label the launch partial when the network namespace is active, and `--strict` refuses them.
+
+If user namespaces are unavailable, an explicit [`--best-effort` override](docs/guides/sandbox.md) keeps Landlock and, on `linux/amd64`, seccomp. The launch is labelled `advisory-override`. Only cooperating clients use the proxy. Expiry limits new launches and doesn't stop a running command. If namespace creation succeeds but the local network interface can't start, the command still stops.
+
+[`pipelock mcp proxy`](#mcp-security) checks messages between a client and one server. With `--sandbox` it also restricts the local server process it starts. On macOS that option uses a `sandbox-exec` profile. The HTTP/HTTPS sandbox bridge is Linux-only.
 
 ```bash
 # Keep the config and its default audit log outside the sandbox workspace.
@@ -380,7 +384,7 @@ pipelock sandbox --best-effort \
 pipelock mcp proxy --sandbox --config pipelock.yaml -- npx server
 ```
 
-Host containment goes further on Linux:
+For a managed Linux account with its own network, use [host containment](docs/contain-cli.md). File access depends on the configured filesystem policy and workspace grants.
 
 ```bash
 # Needs root, certutil (libnss3-tools on Debian/Ubuntu), and an agent CLI

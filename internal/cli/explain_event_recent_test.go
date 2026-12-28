@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -733,7 +734,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 	}
 	t.Run("append", func(t *testing.T) {
 		r := &changingAuditLog{strings.NewReader(old), old + newLine}
-		events, _, err := scanRecentEvents(r, 2, false, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, recentFilter{}, sanitizer)
 		if err != nil || len(events) != 1 || events[0].Outcome != explainEventOutcomeBlocked {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -744,7 +745,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 		replacement = strings.TrimSpace(replacement)
 		replacement += strings.Repeat(" ", len(old)-len(replacement)-1) + "\n"
 		r := &changingAuditLog{strings.NewReader(old), replacement}
-		events, _, err := scanRecentEvents(r, 2, true, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, recentFilter{blockedOnly: true}, sanitizer)
 		if err == nil || !strings.Contains(err.Error(), "audit log changed") || len(events) != 0 {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -1466,5 +1467,275 @@ func TestExplainEventInterceptedCancellationWithoutTiming(t *testing.T) {
 	}
 	if recent.Outcome != explainEventOutcomeUnknown || recent.Sent || report.Event != "anomaly" || report.Outcome != "" || report.NotSent {
 		t.Errorf("unexpected recent event %+v or detailed report %+v", recent, report)
+	}
+}
+
+const hookRefusalLine = `{"level":"warn","event":"blocked","method":"TOOL","resource":"Claude Code: Bash","request_id":"hook-1","scanner":"policy","reason":"Credential File Access","protocol":"hook","time":"2026-03-01T09:30:00Z"}`
+
+func TestExplainEvent_HookRefusal(t *testing.T) {
+	log := writeAuditLines(t, hookRefusalLine,
+		`{"event":"blocked","method":"TOOL","resource":"Claude Code: Write","request_id":"hook-2","scanner":"dlp","reason":"GitHub Token","pattern":"GitHub Token","protocol":"hook","time":"2026-03-01T09:31:00Z"}`,
+		`{"event":"blocked","method":"TOOL","resource":"Claude Code: WebFetch","request_id":"hook-3","scanner":"core_dlp","reason":"core DLP inspection limit: URL encoding could not be fully decoded","block_class":"infrastructure_error","protocol":"hook","time":"2026-03-01T09:32:00Z"}`)
+	report := recentJSON(t, "--log", log, "--blocked")
+	if len(report.Events) != 3 || report.Events[2].Target != "Claude Code: Bash" || report.Events[2].Summary != "Credential File Access" {
+		t.Fatalf("events = %+v", report.Events)
+	}
+	for id, want := range map[string]string{
+		"hook-1": "Pipelock refused a tool call (Claude Code: Bash). Reason: Credential File Access.",
+		"hook-2": "looks like it contains a secret: GitHub Token",
+		"hook-3": "the data being sent could not be fully inspected",
+	} {
+		var out bytes.Buffer
+		cmd := explainEventCmd()
+		cmd.SetArgs([]string{id, "--log", log})
+		cmd.SetOut(&out)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		if !strings.Contains(got, want) || !strings.Contains(got, "Hooks make no signed record") || strings.Contains(got, "--save-receipt") {
+			t.Fatalf("%s: %s", id, got)
+		}
+		// Advice about web addresses would name settings a hook never reads.
+		if id == "hook-2" && strings.Contains(got, "Remediation") {
+			t.Fatalf("%s: %s", id, got)
+		}
+		if id == "hook-3" && (strings.Contains(got, "contains a secret") || strings.Contains(got, "whoever issued it") || !strings.Contains(got, "Remediation")) {
+			t.Fatalf("%s: inspection limit misrendered as secret or lost remediation: %s", id, got)
+		}
+	}
+
+	// --save-receipt must refuse hook refusals cleanly without writing a file.
+	receiptOut := filepath.Join(t.TempDir(), "hook.json")
+	cmd := explainEventCmd()
+	cmd.SetArgs([]string{"hook-1", "--log", log, "--save-receipt", receiptOut})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "hooks refuse tool calls without signing anything") {
+		t.Fatalf("--save-receipt on hook refusal err = %v", err)
+	}
+	if _, statErr := os.Stat(receiptOut); !os.IsNotExist(statErr) {
+		t.Fatalf("unexpected receipt file created: %v", statErr)
+	}
+}
+
+func TestExplainEventRecent_TimeWindow(t *testing.T) {
+	line := func(id, at string) string {
+		return `{"event":"blocked","request_id":"` + id + `","time":"` + at + `"}`
+	}
+	log := writeAuditLines(t, line("early", "2026-03-01T08:00:00Z"), line("edge", "2026-03-01T09:00:00Z"),
+		line("nano", "2026-03-01T09:00:00.500Z"), line("late", "2026-03-01T10:00:00Z"), line("undated", "soon"))
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		want    string
+		skipped int
+	}{
+		{"no window", nil, "undated late nano edge early", 0},
+		{"since includes its own moment", []string{"--since", "2026-03-01T09:00:00Z"}, "late nano edge", 1},
+		{"until leaves its own moment out", []string{"--until", "2026-03-01T10:00:00Z"}, "nano edge early", 1},
+		{"both", []string{"--since", "2026-03-01T08:30:00Z", "--until", "2026-03-01T09:30:00Z"}, "nano edge", 1},
+		{"nothing in it", []string{"--since", "2026-03-02T00:00:00Z"}, "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := recentJSON(t, append([]string{"--log", log}, tc.args...)...)
+			var ids []string
+			for _, ev := range report.Events {
+				ids = append(ids, ev.ID)
+			}
+			if got := strings.Join(ids, " "); got != tc.want || report.SkippedLines != tc.skipped {
+				t.Fatalf("ids = %q skipped = %d", got, report.SkippedLines)
+			}
+		})
+	}
+
+	cmd := explainEventCmd()
+	cmd.SetArgs([]string{"edge", "--log", log, "--since", ""})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "leave out the id") {
+		t.Fatalf("id with --since err = %v", err)
+	}
+}
+
+// One request can have lines on both sides of a window. The list must describe
+// only what happened inside it.
+func TestExplainEventRecent_WindowLimitsTheResultToo(t *testing.T) {
+	line := func(event, at, target string) string {
+		return `{"event":"` + event + `","request_id":"shared","url":"https://` + target + `/","scanner":"blocklist","reason":"r","time":"` + at + `"}`
+	}
+	log := writeAuditLines(t,
+		line("tunnel_open", "2026-03-01T07:00:00Z", "open.vendor.example"),
+		line("blocked", "2026-03-01T08:00:00Z", "first.vendor.example"),
+		line("blocked", "2026-03-01T10:00:00Z", "second.vendor.example"),
+		`{"event":"intercept_http","request_id":"shared","url":"https://refused.vendor.example/","time":"2026-03-01T11:00:00Z"}`,
+		`{"event":"intercept_http","request_id":"shared","url":"https://sent.vendor.example/","upstream_ms":4,"time":"2026-03-01T11:01:00Z"}`)
+	for _, tc := range []struct {
+		name          string
+		args          []string
+		outcome, host string
+		sent          bool
+	}{
+		{"no window", nil, "blocked", "first.", false},
+		{"earlier block left out", []string{"--blocked", "--since", "2026-03-01T09:00:00Z"}, "blocked", "second.", false},
+		{"later block left out", []string{"--until", "2026-03-01T07:30:00Z"}, "allowed", "open.", false},
+		{"both blocks left out", []string{"--since", "2026-03-01T10:30:00Z"}, "unknown", "sent.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := recentJSON(t, append([]string{"--log", log}, tc.args...)...)
+			if len(report.Events) != 1 {
+				t.Fatalf("events = %+v", report.Events)
+			}
+			if ev := report.Events[0]; ev.Outcome != tc.outcome || !strings.Contains(ev.Target, tc.host) || ev.Sent != tc.sent {
+				t.Fatalf("event = %+v", ev)
+			}
+		})
+	}
+}
+
+// A lone line in the window cannot show that nothing was sent earlier.
+func TestExplainEventRecent_WindowMakesNoNotSentClaim(t *testing.T) {
+	block := `{"event":"blocked","request_id":"m","method":"MCP","resource":"tool","scanner":"mcp_tool_policy","reason":"rule","protocol":"mcp","direction":"input","transport":"stdio","time":"2026-03-01T10:00:00Z"}`
+	alone := recentJSON(t, "--log", writeAuditLines(t, block), "--since", "2026-03-01T09:00:00Z")
+	shared := recentJSON(t, "--log", writeAuditLines(t, `{"event":"allowed","request_id":"m","time":"2026-03-01T08:00:00Z"}`, block), "--since", "2026-03-01T09:00:00Z")
+	if len(alone.Events) != 1 || len(shared.Events) != 1 || alone.Events[0].Summary == shared.Events[0].Summary {
+		t.Fatalf("alone = %+v shared = %+v", alone.Events, shared.Events)
+	}
+}
+
+// A hook refuses a call before any request exists, so status must not offer it
+// as evidence that a client's traffic reaches Pipelock.
+func TestStatus_HookRefusalIsNotARequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines []string
+		want  string
+	}{
+		"only a hook refusal": {[]string{hookRefusalLine}, "Last request: none recorded"},
+		"an earlier request":  {[]string{recentAllowedLine, hookRefusalLine}, "Last request: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newReceiptFixture(t, nil, tc.lines...)
+			out, err := runStatusCmd(t, "--config", fx.cfgPath)
+			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "Claude Code") {
+				t.Fatalf("err = %v, want %q in\n%s", err, tc.want, out)
+			}
+			if name == "an earlier request" && !strings.Contains(out, "ALLOWED") {
+				t.Fatalf("the real request is missing:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestParseEventWindow(t *testing.T) {
+	zone := time.FixedZone("test", -5*60*60)
+	now := time.Date(2026, 3, 1, 14, 30, 0, 0, zone)
+	at := func(day, hour, minute int) time.Time { return time.Date(2026, 3, day, hour, minute, 0, 0, zone) }
+	for _, tc := range []struct {
+		since, until         string
+		wantSince, wantUntil time.Time
+		wantErr              string
+	}{
+		{since: "90m", wantSince: at(1, 13, 0)},
+		{since: "14:00", wantSince: at(1, 14, 0)},
+		{since: "23:00", wantSince: at(0, 23, 0)}, // not reached yet today
+		{since: "14:00", until: "15:00", wantSince: at(1, 14, 0), wantUntil: at(1, 15, 0)},
+		{since: "23:00", until: "00:30", wantSince: at(0, 23, 0), wantUntil: at(1, 0, 30)},
+		{since: "2026-03-01", until: "2026-03-01", wantSince: at(1, 0, 0), wantUntil: at(2, 0, 0)},
+		{since: "2026-03-01 09:15", wantSince: at(1, 9, 15)},
+		{since: "2026-03-01T09:15:00Z", wantSince: at(1, 4, 15)},
+		{since: "yesterday", wantErr: "cannot read"},
+		{since: "-2h", wantErr: "before now"},
+		{since: "1h", until: "2h", wantErr: "later than --since"},
+		{since: "14:00", until: "14:00", wantErr: "later than --since"},
+		{since: "23:00", until: "23:00", wantErr: "later than --since"},
+		{since: "2026-03-01 14:00", until: "14:00", wantErr: "later than --since"},
+	} {
+		got, err := parseEventWindow(tc.since, tc.until, now)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%q to %q: %v", tc.since, tc.until, err)
+			}
+			continue
+		}
+		if err != nil || !got.since.Equal(tc.wantSince) || !got.until.Equal(tc.wantUntil) {
+			t.Errorf("%q to %q = %v, %v", tc.since, tc.until, got, err)
+		}
+	}
+
+	// Clock window crossing midnight while now is still before midnight.
+	lateNow := time.Date(2026, 3, 1, 23, 30, 0, 0, zone)
+	got, err := parseEventWindow("23:00", "00:30", lateNow)
+	if err != nil || !got.since.Equal(at(1, 23, 0)) || !got.until.Equal(at(2, 0, 30)) {
+		t.Fatalf("late cross-midnight = %v, %v", got, err)
+	}
+
+	// Daylight saving transitions: full-day --until spans 23h (spring) and 25h (fall).
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("America/New_York tzdata unavailable: %v", err)
+	}
+	springNow := time.Date(2026, 3, 8, 12, 0, 0, 0, ny)
+	springDay, err := parseEventWindow("2026-03-08", "2026-03-08", springNow)
+	if err != nil || springDay.until.Sub(springDay.since) != 23*time.Hour {
+		t.Fatalf("spring DST day = %v (dur %v), %v", springDay, springDay.until.Sub(springDay.since), err)
+	}
+	fallNow := time.Date(2026, 11, 1, 12, 0, 0, 0, ny)
+	fallDay, err := parseEventWindow("2026-11-01", "2026-11-01", fallNow)
+	if err != nil || fallDay.until.Sub(fallDay.since) != 25*time.Hour {
+		t.Fatalf("fall DST day = %v (dur %v), %v", fallDay, fallDay.until.Sub(fallDay.since), err)
+	}
+}
+
+// Clock changes repeat an hour and skip another.
+func TestParseEventTime_ClockChanges(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("no time zone data: %v", err)
+	}
+	for _, tc := range []struct{ name, now, value, want string }{
+		{"repeated time, second showing", "2026-11-01T01:45:00-05:00", "01:30", "2026-11-01T01:30:00-05:00"},
+		{"repeated time, first showing", "2026-11-01T01:45:00-04:00", "01:30", "2026-11-01T01:30:00-04:00"},
+		{"second showing still to come", "2026-11-01T01:15:00-05:00", "01:30", "2026-11-01T01:30:00-04:00"},
+		{"skipped time", "2026-03-08T12:00:00-04:00", "02:30", "2026-03-07T02:30:00-05:00"},
+		{"ordinary day", "2026-06-10T12:00:00-04:00", "14:30", "2026-06-09T14:30:00-04:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now, err := time.Parse(time.RFC3339, tc.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parseEventTime(tc.value, now.In(zone))
+			if err != nil || got.Format(time.RFC3339) != tc.want {
+				t.Fatalf("got %v, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseEventTime_HalfHourClockChange(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Skipf("no time zone data: %v", err)
+	}
+	now := time.Date(2026, 4, 4, 14, 50, 0, 0, time.UTC).In(zone)
+	got, err := parseEventTime("01:45", now)
+	const want = "2026-04-05T01:45:00+11:00"
+	if err != nil || got.Format(time.RFC3339) != want {
+		t.Fatalf("got %v, %v; want %s", got, err, want)
+	}
+
+	now = time.Date(2026, 4, 4, 14, 55, 0, 0, time.UTC).In(zone)
+	window, err := parseEventWindow("01:50", "01:45", now)
+	const wantUntil = "2026-04-05T01:45:00+10:30"
+	if err != nil || window.until.Format(time.RFC3339) != wantUntil {
+		t.Fatalf("until = %v, %v; want %s", window.until, err, wantUntil)
+	}
+}
+
+func TestExplainEventRecent_ReportsTheExactWindow(t *testing.T) {
+	report := recentJSON(t, "--log", writeAuditLines(t, recentAllowedLine), "--since", "2026-03-01T09:00:00.5Z", "--until", "2026-03-01T10:00:00.25Z")
+	if report.Since != "2026-03-01T09:00:00.5Z" || report.Until != "2026-03-01T10:00:00.25Z" {
+		t.Fatalf("since = %q until = %q", report.Since, report.Until)
 	}
 }

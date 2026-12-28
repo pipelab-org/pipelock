@@ -258,6 +258,9 @@ func TestIntegration_InitChildrenFailClosedOnEnvironmentAndNetworkStartup(t *tes
 					childPolicyEnv + "=" + instrumentedInitPolicy(t, workspace),
 				})
 				requireInitFailure(t, result, "loopback:")
+				if strings.Contains(result.stderr, "network: ACTIVE") || !strings.Contains(result.stderr, "REFUSED") {
+					t.Fatalf("network setup failed without a clear refusal:\n%s", result.stderr)
+				}
 				if _, err := os.Stat(marker); !os.IsNotExist(err) {
 					t.Fatalf("command ran despite network startup failure: stat error = %v", err)
 				}

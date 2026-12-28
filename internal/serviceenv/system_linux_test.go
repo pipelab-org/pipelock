@@ -7,6 +7,7 @@ package serviceenv
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -111,6 +112,193 @@ func TestExecuteValidatorIsolatedAndRelativeCompanion(t *testing.T) {
 	cancel()
 	if executeValidator(ctx, opts, nil, id, []byte("mode: balanced\n")) == nil {
 		t.Fatal("cancelled validator accepted")
+	}
+}
+
+func TestExecuteValidatorInstallPreview(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, managed := t.TempDir(), t.TempDir()
+	opts := CheckOptions{
+		Binary: binary, ConfigFile: filepath.Join(source, "candidate.yaml"),
+		AllowMissing: true, PlannedConfigDir: managed,
+	}
+	id := currentIdentity(t)
+	configBytes := []byte("mode: balanced\nlicense_file: license.txt\n")
+	if err := os.WriteFile(filepath.Join(source, "license.txt"), []byte("test-license"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeValidator(t.Context(), opts, nil, id, configBytes); err == nil {
+		t.Fatal("preview accepted a companion found only beside the source")
+	}
+	if err := os.Rename(filepath.Join(source, "license.txt"), filepath.Join(managed, "license.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeValidator(t.Context(), opts, nil, id, configBytes); err != nil {
+		t.Fatalf("preview could not read the managed companion: %v", err)
+	}
+}
+
+func TestInstallPreviewBeforeManagedConfigDirExists(t *testing.T) {
+	binary, err := filepath.EvalSymlinks("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := currentIdentity(t)
+	f := newFixture(t)
+	f.b.identity = func(string, string, []string) (identity, error) { return id, nil }
+	f.b.execute = executeValidator
+	opts := fixtureOptions()
+	opts.Binary, opts.AllowMissing = binary, true
+	opts.PlannedConfigDir = filepath.Join(t.TempDir(), "pipelock")
+	// Rollback can keep the service account and remove its config directory.
+	// Install creates the directory again before it validates.
+	if err := check(t.Context(), opts, f.b); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("preview before the managed directory exists: %v", err)
+	}
+	for _, tc := range []struct{ name, target string }{
+		{"link to directory", t.TempDir()},
+		{"dangling link", filepath.Join(t.TempDir(), "missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preview := opts
+			preview.PlannedConfigDir = filepath.Join(t.TempDir(), "managed")
+			if err := os.Symlink(tc.target, preview.PlannedConfigDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := check(t.Context(), preview, f.b); !errors.Is(err, errValidatorStart) {
+				t.Fatalf("preview must reject a linked managed directory, got %v", err)
+			}
+		})
+	}
+	if err := os.WriteFile(opts.PlannedConfigDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t.Context(), opts, f.b); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a file at the managed directory path must refuse, got %v", err)
+	}
+	if err := os.Remove(opts.PlannedConfigDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(opts.PlannedConfigDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t.Context(), opts, f.b); err != nil {
+		t.Fatalf("preview with the managed directory in place: %v", err)
+	}
+	f.files[candidatePath] = []byte("mode: invalid\n")
+	if err := check(t.Context(), opts, f.b); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("invalid config must refuse, got %v", err)
+	}
+}
+
+func TestInstallPreviewConfigDirectoryAccess(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "managed")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	owner := identity{UID: st.Uid, GID: st.Gid}
+	primary := identity{UID: st.Uid + 1, GID: st.Gid}
+	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1}
+	member := outsider
+	member.Groups = []uint32{st.Gid}
+
+	// After rollback with retained accounts, registering a tool recreates the
+	// directory using the caller's umask. Only install can change its mode.
+	for _, tc := range []struct {
+		name        string
+		mode        os.FileMode
+		id          identity
+		unavailable bool
+	}{
+		{"private", 0o700, outsider, true},
+		{"owner", 0o700, owner, false},
+		{"owner lacks search", 0o600, owner, owner.UID != 0},
+		{"owner cannot use group or other", 0o611, owner, owner.UID != 0},
+		{"primary group", 0o710, primary, false},
+		{"supplementary group", 0o750, member, false},
+		{"group cannot use other", 0o701, primary, true},
+		{"supplementary group cannot use other", 0o701, member, true},
+		{"outside group", 0o710, outsider, true},
+		{"umask 0027", 0o750, outsider, true},
+		{"other can search", 0o701, outsider, false},
+		{"root", 0o600, identity{UID: 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(dir, tc.mode); err != nil { // #nosec G302 -- vary search permissions on the test directory.
+				t.Fatal(err)
+			}
+			err := checkPlannedConfigDir(dir, tc.id)
+			if tc.unavailable {
+				if !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("expected deferred validation, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("must try the validator: %v", err)
+			}
+		})
+	}
+}
+
+func TestInstallPreviewConfigDirectoryNamedACL(t *testing.T) {
+	dir := t.TempDir()
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1}
+	// Use the Linux POSIX ACL xattr format so the test needs no setfacl.
+	const noID = ^uint32(0)
+	acl := binary.LittleEndian.AppendUint32(nil, 2) // POSIX_ACL_XATTR_VERSION
+	for _, entry := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{
+		{0x01, 7, noID},         // owner
+		{0x02, 5, outsider.UID}, // named user
+		{0x04, 5, noID},         // owning group
+		{0x10, 5, noID},         // mask
+		{0x20, 0, noID},         // other
+	} {
+		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, entry.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, entry.id)
+	}
+	if err := unix.Setxattr(dir, "system.posix_acl_access", acl, 0); errors.Is(err, unix.ENOTSUP) {
+		t.Skip("filesystem has no POSIX ACL support")
+	} else if err != nil {
+		t.Fatal(err)
+	} else if err := checkPlannedConfigDir(dir, outsider); err != nil {
+		t.Fatalf("named ACL grants search, must try the actual validator: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- keep the test directory searchable only by its owner.
+		t.Fatal(err)
+	}
+	if err := checkPlannedConfigDir(dir, outsider); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("the ACL mask no longer permits search, got %v", err)
+	}
+}
+
+func TestInstallPreviewCannotInspectConfigParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a private directory")
+	}
+	parent := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(parent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(parent, "managed")
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected an unsearchable parent: %v", err)
+	}
+	if err := executeValidator(t.Context(), CheckOptions{AllowMissing: true, PlannedConfigDir: dir}, nil, currentIdentity(t), nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("operator cannot inspect directory: %v", err)
 	}
 }
 

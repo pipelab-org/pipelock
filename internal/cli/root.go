@@ -60,20 +60,28 @@ func rootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pipelock",
 		Short: "Open-source firewall for AI agents",
-		Long: `Pipelock is an application-layer firewall that controls what your AI agent
-can access on the network, preventing credential exfiltration while preserving
-web browsing capability.
+		Long: `Proxy checks apply to traffic routed through Pipelock. Starting the proxy
+alone doesn't change how programs connect.
 
-Three modes:
-  strict    - Agent can only reach allowlisted API domains (airtight)
-  balanced  - Capability separation with monitored web browsing (default)
-  audit     - Evaluation label; ordinary URL blocking follows enforce (default true)
-              enforce: false observes ordinary URL findings; safety controls can still block
+  pipelock run        Start the proxy with the selected configuration.
+  pipelock exec       Point a command at a running proxy. Programs can ignore it.
+  pipelock mcp proxy  Check messages between a client and one MCP server.
+  pipelock sandbox    Run a command with its own proxy and Linux restrictions.
+  pipelock guard      Run with declared file access (Linux HTTP/HTTPS preview).
+  pipelock contain    Set up a managed account and network on a Linux host.
 
-Quick start:
-  pipelock run
-  pipelock run --config pipelock.yaml
-  pipelock check --config pipelock.yaml`,
+URL policy is separate from how programs connect.
+  strict    - Check destinations against the API allowlist.
+  balanced  - Apply the configured checks without requiring the allowlist (default).
+  audit     - Ordinary URL blocking still follows enforce (default true).
+              With enforce: false, independent safety checks can still block.
+
+To try the proxy, run these commands in a private directory.
+  pipelock init --output ./pipelock.yaml
+  pipelock run --config ./pipelock.yaml
+
+In a second terminal, use the path to the same file.
+  pipelock exec --config /path/to/pipelock.yaml -- COMMAND [ARGS...]`,
 		Version:       cliutil.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
