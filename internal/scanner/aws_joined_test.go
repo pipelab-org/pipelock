@@ -266,14 +266,7 @@ func TestAWSAccessIDCapitalRegexAndFullDLPDecode(t *testing.T) {
 		t.Fatal("AWSAccessIDCapitalRegex must carry the AWS joined validator")
 	}
 	const capitalRule = "AWS Access ID in capitals"
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.DLP.ScanEnv = false
-	cfg.DLP.Patterns = []config.DLPPattern{{
-		Name:     capitalRule,
-		Regex:    config.AWSAccessIDCapitalRegex,
-		Severity: config.SeverityCritical,
-	}}
+	cfg := config.CapitalAWSKeyScan(capitalRule)
 	// Without FullDLPDecode, a core AWS Access ID match inside URL userinfo
 	// closes the segment decode gate and hides a segment-encoded capital key.
 	// With FullDLPDecode, segment decoding stays open and finds the capital key.

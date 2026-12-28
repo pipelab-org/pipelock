@@ -569,22 +569,11 @@ func keepOriginalOrder(masked, original []bodyDLPViews) bool {
 const capitalAWSKeyPattern = "AWS Access ID in capitals"
 
 // capitalAWSKeyScanner adds one rule to the ordinary scan: the key pattern in
-// the only letter case AWS issues. Unrelated heuristics (seed phrases, URL
-// userinfo entropy, subdomain entropy) stay off and FullDLPDecode keeps segment
-// and split-hex decoding running after any unrelated core or userinfo match, so
-// no decoy finding can mask a segment-encoded capital key.
+// the only letter case AWS issues. FullDLPDecode keeps segment and split-hex
+// decoding running after any other match, so no decoy finding can hide an
+// encoded key.
 var capitalAWSKeyScanner = sync.OnceValues(func() (*scanner.Scanner, error) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.FetchProxy.Monitoring.EntropyThreshold = 0
-	cfg.FetchProxy.Monitoring.SubdomainEntropyThreshold = 0
-	cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
-	off := false
-	cfg.SeedPhraseDetection.Enabled = &off
-	cfg.ResponseScanning.Enabled = false
-	cfg.DLP.ScanEnv = false
-	cfg.DLP.Patterns = []config.DLPPattern{{Name: capitalAWSKeyPattern, Regex: config.AWSAccessIDCapitalRegex, Severity: config.SeverityCritical}}
-	return scanner.NewWithOptions(cfg, scanner.Options{FullDLPDecode: true})
+	return scanner.NewWithOptions(config.CapitalAWSKeyScan(capitalAWSKeyPattern), scanner.Options{FullDLPDecode: true})
 })
 
 // bodyHoldsCapitalAWSKey scans the body as it was sent, nothing masked, for a
