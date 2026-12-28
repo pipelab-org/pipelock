@@ -1501,7 +1501,7 @@ esac
         self.assertEqual((step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
         script = step["run"]
 
-        def run_floating(tag, listing):
+        def run_floating(tag, listing, *, fresh=False, reject=False):
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 origin = base / "origin.git"
@@ -1520,8 +1520,10 @@ esac
                 # Model released history. Both floating tag targets already exist on the remote.
                 subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, capture_output=True)
                 old_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
-                subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", old_commit], check=True, env=git_env, capture_output=True)
-                subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, capture_output=True)
+                if not fresh:
+                    subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", old_commit], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, capture_output=True)
+                    old_oid = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True).strip()
                 (work / "f").write_text("new\n")
                 subprocess.run(["git", "-C", str(work), "commit", "-am", "new"], check=True, env=git_env, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, capture_output=True)
@@ -1533,7 +1535,30 @@ esac
                 (work / "bin/gh").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
                            TAG_NAME=tag, GITHUB_REPOSITORY="o/r", GH_TOKEN="x")
-                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                # Exercise a refused update on every machine. Capture the exact lease
+                # on the annotated object, not the commit it points to.
+                prefix = ""
+                if reject:
+                    prefix = r"""
+git() {
+    if [[ $1 == push ]]; then
+        printf '%s\0' "$@" >>push.args
+        return 73
+    fi
+    command git "$@"
+}
+"""
+                res = subprocess.run(["bash", "-c", prefix + script], cwd=work, env=env, capture_output=True, text=True)
+                if reject:
+                    self.assertEqual((work / "push.args").read_bytes().split(b"\0"), [
+                        b"push", b"origin", b"refs/tags/v3", f"--force-with-lease=refs/tags/v3:{old_oid}".encode(), b"",
+                    ])
+                    self.assertEqual(subprocess.check_output(
+                        ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
+                    ).strip(), old_oid)
+                if fresh or reject:
+                    obj = subprocess.check_output(["git", "-C", str(work), "cat-file", "tag", "v3"], text=True)
+                    self.assertEqual(obj.splitlines()[:2], [f"object {new_commit}", "type commit"])
                 v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
                 return res.returncode, v3_commit, old_commit, new_commit
 
@@ -1542,8 +1567,15 @@ esac
             {"tag_name": "v3.10.0", "draft": True, "prerelease": False},
             {"tag_name": "v4.0.0", "draft": False, "prerelease": False},
         ])
-        code, got, _, new = run_floating("v3.9.1", draft_newer)
+        code, got, _, new = run_floating("v3.9.1", draft_newer, fresh=True)
         self.assertEqual((code, got), (0, new))
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, reject=True)
+        self.assertEqual((code, got), (73, old))
+        # Hosted preflight also performs the real replacement. Local Git policies
+        # may forbid moving an existing tag even in a disposable bare repository.
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            code, got, _, new = run_floating("v3.9.1", draft_newer)
+            self.assertEqual((code, got), (0, new))
         # Older patch in same major line: succeeds cleanly and does not roll v3 backward.
         code, got, old, _ = run_floating("v3.9.0", ("v3.9.1", "v4.0.0"))
         self.assertEqual((code, got), (0, old))
