@@ -463,6 +463,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	var spans []scanner.MatchSpan
 	var maskedReasons []string
 	unmaskable := false
+	urlMaskable := true
 	var reasons []string
 	seen := make(map[string]bool)
 	addReason := func(reason string) {
@@ -475,6 +476,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	}
 	refuse := func(reason string) {
 		unmaskable = true
+		urlMaskable = false
 		addReason(reason)
 	}
 	// Inspect the original document and complete JSON documents stored in
@@ -611,7 +613,10 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 			decision.warnings = append(checked.warnings, reason)
 			return decision
 		}
-		if masking {
+		// URL masking only repairs DLP matches. Preserve refusals from the
+		// JSON card scan, injection scan and scan errors, even if removing a
+		// URL value would make the replacement scan clean.
+		if masking && urlMaskable && !partialEncoded && !resp.InspectionIncomplete {
 			if masked, rules := sc.MaskReceivedURLValues(ctx, text); len(rules) > 0 && scanner.MaskCovers(enforced, rules) {
 				raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
 				checked := scanCombinedViews(ctx, sc, hookScanViews{
