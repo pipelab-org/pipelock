@@ -35,8 +35,16 @@ func hasResponseImageSignature(body []byte) bool {
 		bytes.HasPrefix(body, []byte{0xff, 0xd8})
 }
 
+// pngTextAllowance is how much text the compressed chunks of a small PNG may
+// unpack to in total. Site icons commonly carry text that unpacks past their
+// own file size. JPEG caps one metadata segment at the same 64 KiB.
+const pngTextAllowance = 64 << 10
+
 func pngResponseMetadata(body []byte) ([]byte, error) {
 	var metadata bytes.Buffer
+	// The allowance covers every chunk together, so many small chunks can't each
+	// unpack to the whole of it. A chunk spends only what unpacking adds.
+	remaining := max(len(body), pngTextAllowance)
 	for pos := 8; pos < len(body); {
 		length := int(binary.BigEndian.Uint32(body[pos : pos+4]))
 		chunkType := string(body[pos+4 : pos+8])
@@ -46,16 +54,18 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 		case "tEXt", "eXIf":
 			appendImageMetadata(&metadata, payload)
 		case "zTXt":
-			decoded, err := decodePNGCompressedText(payload, len(body))
+			decoded, err := decodePNGCompressedText(payload, remaining)
 			if err != nil {
 				return nil, fmt.Errorf("PNG zTXt metadata: %w", err)
 			}
+			remaining -= min(remaining, max(0, len(decoded)-len(payload)))
 			appendImageMetadata(&metadata, decoded)
 		case "iTXt":
-			decoded, err := decodePNGInternationalText(payload, len(body))
+			decoded, err := decodePNGInternationalText(payload, remaining)
 			if err != nil {
 				return nil, fmt.Errorf("PNG iTXt metadata: %w", err)
 			}
+			remaining -= min(remaining, max(0, len(decoded)-len(payload)))
 			appendImageMetadata(&metadata, decoded)
 		}
 
@@ -140,7 +150,7 @@ func boundedZlibText(compressed []byte, limit int) ([]byte, error) {
 		return nil, fmt.Errorf("reading compressed text: %w", err)
 	}
 	if len(decoded) > limit {
-		return nil, fmt.Errorf("decompressed text exceeds image size")
+		return nil, fmt.Errorf("decompressed text exceeds the inspection limit")
 	}
 	return decoded, nil
 }

@@ -13,8 +13,10 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -1367,5 +1369,63 @@ func TestReverseImageWordingWithoutMediaPolicy(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Wording rules read an image the same way whether or not the optional response
+// layer is on, and padding it past the text ceiling doesn't skip the read. Only
+// an exact unscannable_passthrough entry does.
+func TestReverseImageWordingWithMediaPolicy(t *testing.T) {
+	small := buildValidPNG([]byte("Comment\x00" + shieldScanDirective))
+	large := buildValidPNG(append([]byte("Comment\x00"+shieldScanDirective+" "), bytes.Repeat([]byte("padding "), reverseProxyMaxBodyBytes/8+1024)...))
+	plain := buildValidPNG(append([]byte("Comment\x00"), bytes.Repeat([]byte("padding "), reverseProxyMaxBodyBytes/8+1024)...))
+	for _, tc := range []struct {
+		name                              string
+		body                              []byte
+		layerOff, sizeExempt, unscannable bool
+		status                            int
+	}{
+		{name: "small", body: small, status: http.StatusForbidden},
+		{name: "response layer off", body: small, layerOff: true, status: http.StatusForbidden},
+		{name: "padded", body: large, status: http.StatusForbidden},
+		{name: "padded, response layer off", body: large, layerOff: true, status: http.StatusForbidden},
+		{name: "padded on a size exempt host", body: large, sizeExempt: true, status: http.StatusForbidden},
+		{name: "padded with a passthrough entry", body: large, sizeExempt: true, unscannable: true, status: http.StatusOK},
+		{name: "large and clean", body: plain, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			on := true
+			cfg.PromptInjectionDetection.Enabled = &on
+			cfg.ResponseScanning.Enabled = !tc.layerOff
+			if tc.sizeExempt {
+				cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
+			}
+			if tc.unscannable {
+				cfg.ResponseScanning.UnscannablePassthrough = []config.UnscannablePassthroughEntry{{
+					Host: "127.0.0.1", Paths: []string{"/art.png"}, ContentTypes: []string{"image/png"}, Reason: "test artwork",
+					Expires: time.Now().Add(48 * time.Hour).Format("2006-01-02"),
+				}}
+			}
+			srv, _, closeRec := reverseReceiptParitySetup(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				w.Header().Set("Content-Disposition", "attachment")
+				_, _ = w.Write(tc.body)
+			})
+			defer closeRec()
+			resp := doGet(t, srv.Client(), srv.URL+"/art.png")
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, want %d, read error=%v, body=%.200s", resp.StatusCode, tc.status, err, body)
+			}
+			if tc.status == http.StatusOK && !bytes.Equal(body, tc.body) {
+				t.Fatal("delivered image changed")
+			}
+			if tc.status == http.StatusForbidden && !strings.Contains(string(body), "injection") {
+				t.Fatalf("not a wording refusal: %s", body)
+			}
+		})
 	}
 }

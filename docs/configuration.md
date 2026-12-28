@@ -5283,7 +5283,7 @@ pipelock run --reverse-proxy --reverse-upstream http://localhost:7899 --reverse-
 
 ### Scanning behavior
 
-For buffered response scanning, the reverse proxy has a fixed 1 MiB ceiling. A larger response blocks unless its host is in `response_scanning.size_exempt_domains`, which uses the configured bounded scan ceiling, or it qualifies for the partial inspection described in "Oversized JSON without a host list" above. A response that exceeds that larger limit still blocks before any upstream bytes are delivered.
+For buffered response scanning, the reverse proxy has a fixed 1 MiB ceiling, except that it reads an image media policy allows up to `media_policy.max_image_bytes`. A larger response blocks unless its host is in `response_scanning.size_exempt_domains`, which uses the configured bounded scan ceiling, or it qualifies for the partial inspection described in "Oversized JSON without a host list" above. A response that exceeds that larger limit still blocks before any upstream bytes are delivered.
 
 - **Request bodies:** Scanned for DLP patterns (secret exfiltration) using the `request_body_scanning` config
 - **Request headers:** Scanned when `request_body_scanning.scan_headers` is enabled

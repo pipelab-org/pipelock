@@ -3340,8 +3340,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	mediaCTForPolicy := mediaCT
 	detectedMedia := false
 	scanImage := false
+	imageBytes := 0 // what the media branch buffered for scanImage
 	mediaPolicyEnabled := cfg.MediaPolicy.IsEnabled()
-	responseWordingActive := cfg.ResponseScanning.Enabled && cfg.PromptInjectionMode() != config.ActionAllow
+	// The scanner, not the raw flag: with wording rules on, the core rules still
+	// run when the optional response layer is off.
+	responseWordingActive := sc.ResponseScanningEnabled() && cfg.PromptInjectionMode() != config.ActionAllow
 	imageWordingActive := strings.HasPrefix(mediaCTCanon, "image/") && responseWordingActive
 	if mediaPolicyEnabled && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
 		const mediaSignatureBytes = 16
@@ -3545,10 +3548,25 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			// An image keeps its metadata unless the operator turned removal
 			// on, so when wording rules run, read its text like the other
-			// transports do. A larger image than the scanner reads keeps the
-			// unscanned label below.
-			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize &&
-				len(body) <= responseBodyLimit && responseWordingActive
+			// transports do. Media policy already bounded it, and it is all
+			// buffered, so the smaller ceiling for text responses doesn't apply:
+			// padding an image past that must not skip the scan. Only an exact
+			// unscannable_passthrough entry leaves a larger one unread.
+			var passthrough unscannablePassthroughMatch
+			passthroughMatched := false
+			if revRespSizeExempt && len(body) > responseBodyLimit {
+				passthrough, passthroughMatched = matchUnscannablePassthrough(unscannablePassthroughRequest{
+					Host:              revHost,
+					Path:              resp.Request.URL.EscapedPath(),
+					ContentType:       responseContentType(resp.Header),
+					Header:            resp.Header,
+					ContentLength:     resp.ContentLength,
+					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
+					Now:               responseScanNow(),
+				}, cfg.ResponseScanning.UnscannablePassthrough)
+			}
+			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize && !passthroughMatched && responseWordingActive
+			imageBytes = len(body)
 			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree || scanImage {
 				// Generic declarations may sniff as text, and SVG is shieldable
 				// even though its MIME type begins with image/. Preserve the
@@ -3582,26 +3600,15 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			_ = resp.Body.Close()
 
-			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt && len(body) > responseBodyLimit {
-				if match, ok := matchUnscannablePassthrough(unscannablePassthroughRequest{
-					Host:              revHost,
-					Path:              resp.Request.URL.EscapedPath(),
-					ContentType:       responseContentType(resp.Header),
-					Header:            resp.Header,
-					ContentLength:     resp.ContentLength,
-					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
-					Now:               responseScanNow(),
-				}, cfg.ResponseScanning.UnscannablePassthrough); ok {
-					reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), match.ContentType, match.Entry.Reason)
-					rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
-					if !emitUnscannablePassthrough(reason) {
-						return nil
-					}
-					outcomeReason = "unscannable_passthrough"
+			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && passthroughMatched {
+				reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), passthrough.ContentType, passthrough.Entry.Reason)
+				rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
+				if !emitUnscannablePassthrough(reason) {
+					return nil
 				}
+				outcomeReason = "unscannable_passthrough"
 			}
-			// Nothing below reads audio, video or an image over the scan
-			// limit - rewrap the body and return.
+			// Nothing below reads this media - rewrap the body and return.
 			setBufferedReverseResponseBody(resp, body, cfg)
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method,
 				strconv.Itoa(resp.StatusCode))
@@ -3889,6 +3896,9 @@ responseScanning:
 	// Read response body with size limit. Use a separate limited reader
 	// so the original body remains open for oversized passthrough.
 	maxBytes := responseBodyLimit
+	if scanImage {
+		maxBytes = max(maxBytes, imageBytes)
+	}
 	// Browser Shield may use its smaller read budget only when no response
 	// scanner is active. ResponseScanningEnabled includes the immutable core
 	// floor even when the optional response_scanning layer is disabled; otherwise

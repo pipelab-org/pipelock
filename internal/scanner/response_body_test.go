@@ -18,6 +18,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1212,5 +1213,38 @@ func TestScanResponseMatchesDecodeOnlyCancellationAfterMatchingFailsClosed(t *te
 	result := s.scanResponseMatchesWithOptions(ctx, content, "", nil, responseScanOptions{decodeOnly: true}, nil)
 	if result.Clean || !result.Failed() || result.ScanError != context.Canceled.Error() {
 		t.Fatalf("decode-only scan after cancellation = clean=%v failed=%v scan_error=%q, want fail-closed cancellation", result.Clean, result.Failed(), result.ScanError)
+	}
+}
+
+// Site icons often carry text that unpacks past the file's own size. It is read,
+// not refused, within one allowance that all of the file's chunks share.
+func TestPNGCompressedTextAllowance(t *testing.T) {
+	chunk := func(kind, text string) []byte {
+		head := "Comment\x00\x00"
+		if kind == "iTXt" {
+			head = "Comment\x00\x01\x00\x00\x00"
+		}
+		return pngChunk(t, kind, append([]byte(head), zlibText(t, []byte(text))...))
+	}
+	bare := pngWithMetadata(t, "", nil)
+	const header = 8 + 25 // signature and IHDR
+	build := func(chunks ...[]byte) []byte {
+		return slices.Concat(bare[:header], slices.Concat(chunks...), bare[header:])
+	}
+	pad := strings.Repeat("a", 30<<10)
+	for _, kind := range []string{"zTXt", "iTXt"} {
+		body := build(chunk(kind, pad+"end marker"))
+		if len(body) > 2<<10 {
+			t.Fatalf("%s fixture is %d bytes and must be small", kind, len(body))
+		}
+		requireExtractedImageMetadata(t, body, "end marker")
+
+		requireExtractedImageMetadata(t, build(chunk(kind, pad), chunk(kind, pad+"end marker")), "end marker")
+		plain := pngChunk(t, "iTXt", []byte("Comment\x00\x00\x00\x00\x00"+strings.Repeat("caption ", 10<<10)))
+		requireExtractedImageMetadata(t, build(plain, chunk(kind, pad+"end marker")), "end marker")
+		many := build(chunk(kind, pad), chunk(kind, pad), chunk(kind, pad))
+		if _, _, err := responseImageMetadata(many); err == nil || !strings.Contains(err.Error(), "exceeds the inspection limit") {
+			t.Errorf("%s chunks that unpack past the shared allowance: error = %v", kind, err)
+		}
 	}
 }

@@ -86,7 +86,10 @@ remove it before you downgrade.
 In a Conductor fleet, make these changes in each follower's own config file. A
 follower always uses its own `media_policy` and ignores that section of a policy
 bundle, so a bundle can't restore the earlier rule. An older follower also
-refuses a bundle that names `deliver_checked_svg`, so leave it out of bundles.
+refuses a bundle that names `deliver_checked_svg`, so leave it out of bundles. If
+the active bundle already names it, publish a replacement without it and confirm
+the follower has activated that one before you downgrade. Otherwise the older
+version won't start.
 
 ### Strict config (no media at all)
 
@@ -132,8 +135,11 @@ a different allowed format, Pipelock corrects the declared type.
 
 When prompt-injection wording rules are on, Pipelock also reads the text in an
 image, including JPEG application segments and PNG text fields, and applies the
-response action to a match. The reverse proxy reads images up to its response
-scan limit. WebSocket binary frames aren't read for wording.
+response action to a match. The reverse proxy reads images up to
+`max_image_bytes`; with media policy off, it reads images up to 1 MiB and passes
+larger ones unread. A PNG whose compressed text unpacks to more than 64 KiB and
+more than the file's own size is refused, because Pipelock can't read all of it.
+WebSocket binary frames aren't read for wording.
 
 ## Image metadata stripping
 
