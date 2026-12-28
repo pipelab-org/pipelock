@@ -4,6 +4,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -806,5 +807,32 @@ func TestAssessApprovalReachability_RuntimeSurfacesMarksExplicitAskWarn(t *testi
 		if a, ok := scopedByKey[key]; !ok || !a.ExplicitAskWarn {
 			t.Errorf("RuntimeSurfaces %s = (%+v, ok=%v), want ExplicitAskWarn=true", key, a, ok)
 		}
+	}
+}
+
+// Defaults share one line at start. A check the operator set to ask, or a defer
+// rule, keeps its full notice on every surface.
+func TestStartupApprovalNotices(t *testing.T) {
+	unreachable := ApprovalAnswerabilityUnreachableClosed
+	taint := ApprovalSurfaceAssessment{Surface: "forward_http", Producer: "taint", Answerability: unreachable, Detail: "taint detail"}
+	tunnel := ApprovalSurfaceAssessment{Surface: "connect_passthrough", Producer: "transport", Answerability: ApprovalAnswerabilityUnsupportedOpaque, Detail: "tunnel detail"}
+	ask := ApprovalSurfaceAssessment{Surface: "fetch", Producer: "response_scanning", Answerability: unreachable, ExplicitAskWarn: true, Detail: "ask detail"}
+	hold := ApprovalSurfaceAssessment{Surface: "mcp_stdio", Producer: "defer", Answerability: unreachable, Detail: "defer detail"}
+	reachable := ApprovalSurfaceAssessment{Surface: "mcp_stdio", Producer: "taint", Answerability: ApprovalAnswerabilityOperatorAPIGrant, Detail: "reachable"}
+	for _, tc := range []struct {
+		name string
+		in   []ApprovalSurfaceAssessment
+		want []string
+	}{
+		{"nothing to say", []ApprovalSurfaceAssessment{reachable}, nil},
+		{"defaults only", []ApprovalSurfaceAssessment{taint, tunnel}, []string{ApprovalStartupNotice}},
+		{"operator choices only", []ApprovalSurfaceAssessment{ask, hold}, []string{"fetch/response_scanning: ask detail", "mcp_stdio/defer: defer detail"}},
+		{"both", []ApprovalSurfaceAssessment{taint, ask}, []string{"fetch/response_scanning: ask detail", ApprovalStartupNotice}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StartupApprovalNotices(tc.in); !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
