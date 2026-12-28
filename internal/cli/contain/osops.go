@@ -83,9 +83,11 @@ type installEnv struct {
 	// O_NOFOLLOW descriptor and reports the mode it found, so a replaceable
 	// path cannot redirect a privileged chmod. Injectable for tests.
 	repairLeafMode func(path string, mode os.FileMode, onlyWhenTooPermissive bool) (os.FileMode, bool, error)
-	rename         func(oldPath, newPath string) error
-	chmod          func(path string, mode os.FileMode) error
-	symlink        func(target, linkPath string) error
+	// chmodDir injects directory mode failures in tests. Production uses File.Chmod.
+	chmodDir func(*os.File, os.FileMode) error
+	rename   func(oldPath, newPath string) error
+	chmod    func(path string, mode os.FileMode) error
+	symlink  func(target, linkPath string) error
 
 	// lookupUser resolves system users by name. Used to translate the
 	// configured proxy/agent user names into numeric UIDs for nft rules

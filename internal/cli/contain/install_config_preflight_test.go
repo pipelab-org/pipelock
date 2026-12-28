@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,6 +95,115 @@ func TestRunInstall_ConfigPreflightRefusesMissingManagedConfigBeforeServiceMutat
 	if _, statErr := os.Stat(env.pipelockTarget); !os.IsNotExist(statErr) {
 		t.Fatalf("installed binary changed before preflight refusal: stat err=%v", statErr)
 	}
+}
+
+func preflightManifestSource(t *testing.T, env *installEnv) string {
+	t.Helper()
+	home := t.TempDir()
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		u, err := lookup(name)
+		if name == env.operatorUser && err == nil {
+			u.HomeDir = home
+		}
+		return u, err
+	}
+	src := filepath.Join(home, "source.yaml")
+	mustWriteFile(t, src, "forward_proxy: {enabled: true}\nmcp_binary_integrity: {manifest_path: manifest.json}\n")
+	mustWriteFile(t, filepath.Join(home, "manifest.json"), "{}\n")
+	return src
+}
+
+func TestRunInstall_PreflightRestoresExistingDirectoryModes(t *testing.T) {
+	for _, source := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source=%t", source), func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			target := seedManagedConfig(t, env)
+			dirs := map[string]os.FileMode{env.configDir: 0o750, env.dataDir: 0o700}
+			var opts installOpts
+			if source {
+				opts.configSource = preflightManifestSource(t, env)
+				dirs[env.integrityDir] = 0o700
+				target = stagedPipelockConfigPath(env)
+			}
+			runner.on(argvFor(env.pipelockBinary, "check", "--config", target, "--require-build-compatibility"),
+				"Config validation FAILED", 1, nil)
+			for path, mode := range dirs {
+				if err := os.MkdirAll(path, mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := runInstall(context.Background(), env, opts)
+			if err == nil || !strings.Contains(err.Error(), "validator output withheld") || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("want a config refusal and clean rollback, got %v\n%s", err, out)
+			}
+			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+			for path, want := range dirs {
+				assertInstallDirMode(t, path, want)
+			}
+		})
+	}
+}
+
+// The temporary group grant also needs an undo if the mode was already
+// correct. A replacement at that name must not inherit the original group.
+func TestInstallDirectoryGroupRestoreRefusesReplacement(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	src := preflightManifestSource(t, env)
+	if err := os.Mkdir(env.integrityDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env.integrityDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	s := stepStagePipelockConfig(installOpts{configSource: src})
+	if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+		t.Fatalf("stage = %v, %v", ok, err)
+	}
+	// Move the original and its companion aside. Leave a new empty directory.
+	if err := os.Rename(env.integrityDir, env.integrityDir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(env.integrityDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "was replaced") {
+		t.Fatalf("expected a refused group restore, got %v", err)
+	}
+	assertInstallDirMode(t, env.integrityDir, 0o700)
+}
+
+func TestInstallDirectoryModeRestoreFailure(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	target := seedManagedConfig(t, env)
+	runner.on(argvFor(env.pipelockBinary, "check", "--config", target, "--require-build-compatibility"),
+		"Config validation FAILED", 1, nil)
+	if err := os.MkdirAll(env.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env.configDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	env.chmodDir = func(f *os.File, mode os.FileMode) error {
+		if f.Name() == env.dataDir && mode == 0o700 {
+			return os.ErrPermission
+		}
+		return f.Chmod(mode)
+	}
+
+	err := runInstall(t.Context(), env, installOpts{})
+	for _, want := range []string{"validator output withheld", "rollback incomplete", "undo create-dir-data", env.dataDir} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	// One failed undo must not stop the earlier one.
+	assertInstallDirMode(t, env.configDir, modeDirPrivate)
+	assertInstallDirMode(t, env.dataDir, modeDirPrivate)
 }
 
 func TestRunInstall_ConfigPreflightCoversUpgradeWithoutConfigFlag(t *testing.T) {

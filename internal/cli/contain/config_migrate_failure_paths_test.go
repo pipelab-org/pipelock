@@ -207,10 +207,10 @@ func TestEnsureMigratedDirReportsFilesystemFailures(t *testing.T) {
 			name: "existing chmod denied",
 			setup: func(t *testing.T, env *installEnv, path string) {
 				t.Helper()
-				if err := os.Mkdir(path, 0o750); err != nil {
+				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatalf("mkdir: %v", err)
 				}
-				env.chmod = func(string, os.FileMode) error { return os.ErrPermission }
+				env.chmodDir = func(*os.File, os.FileMode) error { return os.ErrPermission }
 			},
 			want: "permission denied",
 		},
@@ -294,6 +294,39 @@ func TestCopyConfigDirRejectsUntrustedSourceKinds(t *testing.T) {
 			t.Fatalf("error = %v", err)
 		}
 	})
+}
+
+func TestInstallDirectoryModeMigrationRetry(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	path := filepath.Join(env.configDir, "existing")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &configMigrationContext{env: env}
+	// Two companion files can share a directory. Only the first use changed it.
+	for range 2 {
+		if err := ensureMigratedDir(ctx, path, modeDirPrivate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInstallDirMode(t, path, modeDirPrivate)
+	env.chmodDir = func(*os.File, os.FileMode) error { return os.ErrPermission }
+	if err := cleanupMigratedConfigArtifacts(env, ctx.artifacts); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("cleanup should report the failed restore, got %v", err)
+	}
+	if migratedFilesRestored(env, ctx.artifacts) {
+		t.Fatal("cannot restart while companion directory permissions are unrestored")
+	}
+	env.chmodDir = nil
+	for range 2 {
+		if err := cleanupMigratedConfigArtifacts(env, ctx.artifacts); err != nil {
+			t.Fatal(err)
+		}
+		assertInstallDirMode(t, path, 0o700)
+	}
+	if !migratedFilesRestored(env, ctx.artifacts) {
+		t.Fatal("successful retry should permit restart")
+	}
 }
 
 func TestCleanupMigrationIgnoresExpectedDirectoryStates(t *testing.T) {

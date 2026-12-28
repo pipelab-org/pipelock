@@ -69,6 +69,8 @@ func agentListenerFromConfigBytes(data []byte) (string, error) {
 type migratedConfigArtifact struct {
 	path string
 	dir  bool
+	// Existing directories are kept even if their mode needs restoring.
+	dirChange installDirChange
 	// A newly created file has no backup from this attempt.
 	created bool
 	// unchanged files were already in place, perhaps from an install that was
@@ -1214,11 +1216,14 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 	})
 }
 
-// migratedFilesRestored reports whether every file this attempt replaced has its
-// earlier content back, or is gone if it had none. Putting an older archived
-// backup back can still have failed.
+// migratedFilesRestored reports whether the service's earlier files and their
+// directory modes are back in place. Restoring an older archived backup can
+// still have failed.
 func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) bool {
 	for _, artifact := range artifacts {
+		if artifact.dirChange.pending() {
+			return false
+		}
 		clean := filepath.Clean(artifact.path)
 		if artifact.dir || artifact.unchanged {
 			continue
@@ -1238,7 +1243,10 @@ func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) 
 func cleanupMigratedConfigArtifacts(env *installEnv, artifacts []migratedConfigArtifact) error {
 	var errs []error
 	for i := len(artifacts) - 1; i >= 0; i-- {
-		artifact := artifacts[i]
+		artifact := &artifacts[i]
+		if err := artifact.dirChange.restore(env, artifact.path); err != nil {
+			errs = append(errs, err)
+		}
 		if artifact.unchanged {
 			continue
 		}
@@ -1323,11 +1331,14 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		if !info.IsDir() {
 			return fmt.Errorf("%s exists and is not a directory", path)
 		}
-		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
-			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: path, dir: true, unchanged: true})
+		change, err := prepareExistingDir(ctx.env, path, info, mode)
+		if err != nil {
+			return err
 		}
-		if err := ctx.env.chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
+		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
+			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{
+				path: path, dir: true, unchanged: true, dirChange: change,
+			})
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {

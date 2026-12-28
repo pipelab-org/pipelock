@@ -787,7 +787,7 @@ func stepWriteCredentialGuard() step {
 				var priorDirMode os.FileMode
 				priorDirExists := false
 				if info, err := env.lstat(dir); err == nil {
-					priorDirMode = info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+					priorDirMode = info.Mode() & installModeBits
 					priorDirExists = true
 				} else if !errors.Is(err, os.ErrNotExist) {
 					return len(touched)+len(modeChanges) > 0, fmt.Errorf("stat %s: %w", dir, err)
@@ -806,7 +806,7 @@ func stepWriteCredentialGuard() step {
 					if statErr != nil {
 						return len(touched)+len(modeChanges) > 0, fmt.Errorf("stat %s: %w", item.path, statErr)
 					}
-					if prior := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky); prior != item.mode {
+					if prior := info.Mode() & installModeBits; prior != item.mode {
 						rememberMode(item.path, prior)
 					}
 					if err := env.chmod(item.path, item.mode); err != nil {
@@ -1583,45 +1583,123 @@ func stepCreateUser(proxyUser bool) step {
 // Create system directories
 // ---------------------------------------------------------------------------
 
-// inspectInstallDir reports whether the directory already exists. Only a
+// inspectInstallDir returns the existing directory, or nil for a new one. Only a
 // missing directory needs the parent checks for creation.
-func inspectInstallDir(env *installEnv, path string) (bool, error) {
+func inspectInstallDir(env *installEnv, path string) (os.FileInfo, error) {
 	info, err := env.lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, rejectSymlinkParents(env, path)
+		return nil, rejectSymlinkParents(env, path)
 	}
 	if err != nil {
-		return false, fmt.Errorf("stat %s: %w", path, err)
+		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
+		return nil, fmt.Errorf("%s is a symlink; refusing to create install directory", path)
 	}
 	if !info.IsDir() {
-		return false, fmt.Errorf("%s exists and is not a directory", path)
+		return nil, fmt.Errorf("%s exists and is not a directory", path)
 	}
-	return true, nil
+	return info, nil
+}
+
+const installModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// An existing directory may need different permissions to run validation.
+// Keep its original identity and mode even if staging only changes its group.
+type installDirChange struct {
+	original os.FileInfo
+	mode     os.FileMode
+	proxyGID *int
+}
+
+func (d *installDirChange) pending() bool {
+	return d.original != nil && (d.proxyGID != nil || d.original.Mode()&installModeBits != d.mode)
+}
+
+func prepareExistingDir(env *installEnv, path string, info os.FileInfo, mode os.FileMode) (installDirChange, error) {
+	d := installDirChange{original: info, mode: mode}
+	if d.pending() {
+		if err := d.update(env, path, info.Mode()&installModeBits, mode); err != nil {
+			return installDirChange{}, fmt.Errorf("chmod %s: %w", path, err)
+		}
+	}
+	return d, nil
+}
+
+func (d *installDirChange) restore(env *installEnv, path string) error {
+	if !d.pending() {
+		return nil
+	}
+	if err := d.update(env, path, d.mode, d.original.Mode()&installModeBits); err != nil {
+		return fmt.Errorf("restore permissions of %s: %w", path, err)
+	}
+	*d = installDirChange{}
+	return nil
+}
+
+// Check and change the directory through the same descriptor. A replacement
+// or an intervening permission change does not belong to this install.
+func (d *installDirChange) update(env *installEnv, path string, from, to os.FileMode) error {
+	dir, err := openInstallDirNoFollow(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	current, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(d.original, current) {
+		return fmt.Errorf("%s was replaced", path)
+	}
+	if current.Mode()&installModeBits != from {
+		return fmt.Errorf("%s permissions changed", path)
+	}
+	// Only undo a group assignment made by staging. Chown can clear
+	// special permission bits, so the mode must be restored last.
+	if d.proxyGID != nil {
+		before, known := fileOwnerGID(d.original)
+		now, ok := fileOwnerGID(current)
+		if !known || !ok || (now != before && int(now) != *d.proxyGID) {
+			return fmt.Errorf("cannot confirm the group of %s", path)
+		}
+		if now != before {
+			if err := dir.Chown(-1, int(before)); err != nil {
+				return err
+			}
+		}
+		d.proxyGID = nil
+	}
+	if from == to {
+		return nil
+	}
+	if env.chmodDir != nil {
+		return env.chmodDir(dir, to)
+	}
+	return dir.Chmod(to)
 }
 
 func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMode) step {
+	var changed installDirChange
+	var created bool
 	return step{
 		name: "create-dir-" + label,
-		desc: "create " + label + " directory",
+		desc: "prepare " + label + " directory",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
+			changed, created = installDirChange{}, false
 			path := pathFn(env)
-			exists, err := inspectInstallDir(env, path)
+			info, err := inspectInstallDir(env, path)
 			if err != nil {
 				return false, err
 			}
-			if exists {
-				// Even if dir exists, ensure mode matches.
-				if err := env.chmod(path, mode); err != nil {
-					return false, fmt.Errorf("chmod %s: %w", path, err)
-				}
-				return false, nil
+			if info != nil {
+				changed, err = prepareExistingDir(env, path, info, mode)
+				return changed.pending(), err
 			}
 			if err := env.mkdirAll(path, mode); err != nil {
 				return false, fmt.Errorf("mkdir %s: %w", path, err)
 			}
+			created = true
 			if err := env.chmod(path, mode); err != nil {
 				// The directory now exists; report it so undo removes it.
 				return true, fmt.Errorf("chmod %s: %w", path, err)
@@ -1629,13 +1707,14 @@ func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMo
 			return true, nil
 		},
 		undo: func(_ context.Context, env *installEnv) error {
-			path := pathFn(env)
-			// Only remove if it's empty AND we created it. We don't keep a
-			// flag; we just refuse to remove non-empty dirs to avoid losing
-			// operator data.
-			if err := env.removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if !created {
+				return changed.restore(env, pathFn(env))
+			}
+			// Only remove an empty directory this attempt created.
+			if err := env.removeFile(pathFn(env)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil // best-effort; dir non-empty or in use
 			}
+			created = false
 			return nil
 		},
 	}
@@ -1716,13 +1795,17 @@ func stepStagePipelockConfig(opts installOpts) step {
 				if err != nil {
 					return cleanup(err)
 				}
-				for _, artifact := range migrated {
+				for i := range migrated {
+					artifact := &migrated[i]
 					owner := uid
 					if artifact.dir {
 						owner = -1
 					}
 					if err := env.lchown(artifact.path, owner, gid); err != nil {
 						return cleanup(fmt.Errorf("grant %s access to migrated %s: %w", env.proxyUserName, artifact.path, err))
+					}
+					if artifact.dirChange.original != nil {
+						artifact.dirChange.proxyGID = &gid
 					}
 				}
 			}

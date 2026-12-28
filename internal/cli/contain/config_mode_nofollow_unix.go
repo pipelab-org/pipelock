@@ -8,12 +8,17 @@ package contain
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/session"
 )
 
-// repairLeafModeNoFollow reads and tightens the mode of the FILE ITSELF rather
+func openInstallDirNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+}
+
+// setLeafModeNoFollow reads and tightens the mode of the FILE ITSELF rather
 // than of whatever its path resolves to at each call, and reports the mode it
 // found.
 //
