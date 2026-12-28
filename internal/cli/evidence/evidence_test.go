@@ -342,8 +342,9 @@ func TestViewCmd_NonexistentSession_Errors(t *testing.T) {
 func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	t.Parallel()
 	_, priv := genKey(t)
-	dir := emitMultiSessionDir(t, priv)
-	ageSession(t, dir, "bravo", time.Hour)
+	dir := t.TempDir()
+	writeEvidenceSessionWithTarget(t, dir, priv, "bravo", testActorBravo, "https://api.vendor.example/"+testBravoTargetSecret, 2)
+	writeEvidenceSession(t, dir, priv, "alpha", testActorAlpha, 3)
 
 	var stdout, stderr bytes.Buffer
 	cmd := Cmd()
@@ -374,7 +375,10 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	if len(sessions) < 2 {
 		t.Fatalf("expected 2 sessions, got %d", len(sessions))
 	}
-	// "bravo" changed an hour earlier, so "alpha" is rendered.
+	// "alpha" has the latest request and is the only session rendered.
+	if !strings.Contains(html, testActorAlpha) {
+		t.Fatalf("report is missing selected agent %q", testActorAlpha)
+	}
 	// agent-bravo (the other actor) must NOT appear in the HTML.
 	if strings.Contains(html, testActorBravo) {
 		t.Errorf("output should NOT contain non-selected agent %q", testActorBravo)

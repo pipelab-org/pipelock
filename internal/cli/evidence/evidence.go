@@ -90,7 +90,7 @@ cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "",
 		"flight-recorder evidence directory holding action receipts")
 	cmd.Flags().StringVar(&opts.sessionID, "session", "",
-		"session ID to render; if omitted, uses the one with the most recent request")
+		"session ID to render; if omitted, chooses by recorded request time")
 	cmd.Flags().StringVar(&opts.locationID, "location", "", "location path relative to the evidence directory")
 	cmd.Flags().StringArrayVar(&opts.trustedSigners, "trusted-signer", nil,
 		"trusted receipt signing key as comma-separated kv pairs: "+
@@ -496,13 +496,14 @@ func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, expl
 		return "", fmt.Errorf("no sessions found in %q", location.Dir)
 	}
 	if len(sessions) == 1 {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: note: rendering the only session %q.\n", sessions[0])
 		return sessions[0], nil
 	}
-	best, unread, err := latestActivity(location, sessions)
+	best, unread, partial, err := latestActivity(location, sessions)
 	if err != nil {
 		return "", err
 	}
-	printSessionChoice(cmd.ErrOrStderr(), best, len(sessions), unread)
+	printSessionChoice(cmd.ErrOrStderr(), best, len(sessions), unread, partial)
 	return best.id, nil
 }
 

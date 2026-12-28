@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -92,15 +93,28 @@ func TestViewPicksTheMostRecentRequest(t *testing.T) {
 			writeTimedSession(t, dir, priv, "a-empty-start", 1*hour)
 			writeTimedSession(t, dir, priv, "m-requests", 3*hour, 4*hour)
 			writeTimedSession(t, dir, priv, "z-old", 8*hour, 9*hour)
-		}, "m-requests", "most recent request"},
+		}, "m-requests", "most recent recorded request"},
 		{"later write with an older request does not win", func(dir string) {
 			writeTimedSession(t, dir, priv, "long-running", 1*hour, 9*hour, -1*hour)
 			writeTimedSession(t, dir, priv, "stopped", 2*hour, 3*hour)
-		}, "stopped", "most recent request"},
+		}, "stopped", "most recent recorded request"},
+		{"restored file time cannot hide a newer request", func(dir string) {
+			writeTimedSession(t, dir, priv, "normal", 2*hour, 3*hour)
+			writeTimedSession(t, dir, priv, "restored", 9*hour, hour)
+		}, "restored", "most recent recorded request"},
+		{"read limit does not turn a close into a request", func(dir string) {
+			ages := make([]time.Duration, evidenceview.DashboardReceiptReadLimit+1)
+			ages[0] = 9 * hour
+			for i := 1; i < len(ages); i++ {
+				ages[i] = -hour
+			}
+			writeTimedSession(t, dir, priv, "long", hour, ages...)
+			writeTimedSession(t, dir, priv, "short", 2*hour, 3*hour)
+		}, "short", "automatic selection is incomplete"},
 		{"no request anywhere", func(dir string) {
 			writeTimedSession(t, dir, priv, "a-older", 5*hour)
 			writeTimedSession(t, dir, priv, "b-newer", 1*hour)
-		}, "b-newer", "no session holds a request"},
+		}, "b-newer", "no request was found"},
 		{"unreadable recording is not picked over a readable one", func(dir string) {
 			writeTimedSession(t, dir, priv, "a-older", 5*hour)
 			if err := os.WriteFile(sessionFile(dir, "bad"), []byte("not json\n"), 0o600); err != nil {
@@ -134,6 +148,27 @@ func TestViewPicksTheMostRecentRequest(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestViewAutoSelectionRefusesWhenAllRecordingsAreUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	for _, id := range []string{"first", "second"} {
+		if err := os.WriteFile(sessionFile(dir, id), []byte("not json\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"view", "--receipt-dir", dir})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "no readable sessions found") {
+		t.Fatalf("Execute error = %v", err)
+	}
+	if strings.Contains(stdout.String(), "<html") || strings.Contains(stderr.String(), "rendering only session") {
+		t.Fatal("auto selection reported a winner for unreadable recordings")
 	}
 }
 

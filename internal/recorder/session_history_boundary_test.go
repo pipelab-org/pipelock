@@ -213,6 +213,9 @@ var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
 	{"internal/cli/evidence/doctor.go", "scanJSONL", "recorder.ReadEvidenceLocationFileBounded"}:                       "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/runtime/evidence_health.go", "fileStats", "recorder.MaxEvidenceReadDirectoryEntries"}:               "health warning threshold for display readability; refuses nothing",
 
+	// The chooser applies the display budget separately to each candidate.
+	{"internal/cli/evidence/latest_session.go", "latestActivity", "receipt.ExtractReceiptsFromResolvedSessionDirBounded"}: "evidence view automatic display selection",
+
 	// Stopped, operator-invoked offline compaction: separate input and output
 	// limits so its output stays readable by the display readers.
 	{"internal/cli/evidence/compact.go", "runCompact", "recorder.MaxEvidenceReadDirectoryEntries"}:                        "offline compaction output limit",
