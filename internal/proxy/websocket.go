@@ -413,7 +413,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected WebSocket: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportWS, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -439,7 +439,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportWS, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,

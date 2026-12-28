@@ -440,12 +440,48 @@ func TestEarlyRefusalAgentGrades(t *testing.T) {
 	} {
 		t.Run(string(auth), func(t *testing.T) {
 			logger, log := bufferLogger(t)
-			(&Proxy{logger: logger}).logEarlyRefusal(earlyRefusal{
+			ctx := withAgentProvenance(t.Context(), auth, edition.Attribution{})
+			(&Proxy{logger: logger}).logEarlyRefusal(ctx, earlyRefusal{
 				layer: scanner.AuditA2AHeader, reason: "fixed reason", class: "",
-				clientIP: "192.0.2.10", requestID: "req-1", agent: "review-agent", agentAuth: string(auth),
+				clientIP: "192.0.2.10", requestID: "req-1", agent: "review-agent",
 			})
 			if got := strings.Contains(log.String(), "review-agent"); got != want {
 				t.Fatalf("agent logged = %t, want %t: %s", got, want, log.String())
+			}
+		})
+	}
+}
+
+// The correlation tag is vetted before a handler can use it, so an export of an
+// early refusal carries it like any other decision.
+func TestEarlyRefusalExportsCorrelationTag(t *testing.T) {
+	for _, tc := range []struct{ name, tag, want string }{
+		{"clean", "case-0042", "case-0042"},
+		{"holds a key", corrTestAWSKey(), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			withCorrelationHeader(cfg)
+			cfg.ForwardProxy.Enabled = true
+			cfg.A2AScanning.Enabled = true
+			cfg.A2AScanning.Action = config.ActionBlock
+			cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.example"}
+			logger, sink := newCorrelationAuditLogger(t)
+			p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/message:send", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/a2a+json")
+			req.Header.Set("A2A-Extensions", "https://blocked.example/v1")
+			req.Header.Set(corrTestHeader, tc.tag)
+			resp := httptest.NewRecorder()
+			p.buildHandler(http.NewServeMux()).ServeHTTP(resp, req)
+			event := waitForEvent(t, sink, string(audit.EventBlocked))
+			got, _ := event.Fields["correlation_id"].(string)
+			if resp.Code != http.StatusForbidden || got != tc.want {
+				t.Fatalf("status = %d, correlation tag = %q, want 403 and %q", resp.Code, got, tc.want)
 			}
 		})
 	}

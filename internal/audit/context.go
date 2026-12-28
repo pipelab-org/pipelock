@@ -78,10 +78,10 @@ func (c LogContext) WithActorAuth(auth string) LogContext {
 }
 
 // WithAgent names the agent on a context built without one. Use it only for a
-// name the operator configured, with the grade the resolver recorded.
-func (c LogContext) WithAgent(agent, auth string) LogContext {
+// name the operator configured.
+func (c LogContext) WithAgent(agent string) LogContext {
 	c.agent = agent
-	return c.WithActorAuth(auth)
+	return c
 }
 
 // WithAttribution attaches unsigned routing diagnostics to this event only.

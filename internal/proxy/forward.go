@@ -227,7 +227,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected CONNECT: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportConnect, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
 		emitConnectReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -262,7 +262,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		// enforcement timeline from receipts sees the request resolved
 		// to a verdict rather than vanishing.
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportConnect, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
 		emitConnectReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -1500,7 +1500,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected forward: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportForward, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
 		emitForwardReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -1527,7 +1527,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	r, _ = attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportForward, requestID)
-		p.logEarlyRefusal(earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
+		p.logEarlyRefusal(r.Context(), earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
 		emitForwardReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -1664,7 +1664,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				reason = "a2a: header finding"
 			}
 			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
-				p.logEarlyRefusal(earlyRefusal{layer: "a2a_header", reason: reason, class: "", clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent, agentAuth: agentAuthFromContext(r.Context())})
+				p.logEarlyRefusal(r.Context(), earlyRefusal{layer: "a2a_header", reason: reason, class: "", clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
 				// Taint fields omitted: forwardTaint is computed after A2A header scanning.
 				emitForwardReceipt(receipt.EmitOpts{
@@ -1948,7 +1948,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			blockReason := taintAskRefusalReason(forwardTaint.Result.Reason)
 			// The taint_decision line records only that approval was needed.
-			p.logEarlyRefusal(earlyRefusal{layer: scanner.AuditTaintPolicy, reason: blockReason, class: "", clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent, agentAuth: agentAuthFromContext(r.Context())})
+			p.logEarlyRefusal(r.Context(), earlyRefusal{layer: scanner.AuditTaintPolicy, reason: blockReason, class: "", clientIP: clientIP, requestID: requestID, checkedURL: checkedURL, agent: agent})
 			emitForwardReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
