@@ -19,7 +19,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func inputDeltaMessage(eventID, delta string) string {
@@ -282,19 +281,7 @@ func TestWSProxy_JSONFieldLimitsFailClosed(t *testing.T) {
 		sendExpectClosed(t, conn, wideJSONMessage())
 	})
 	t.Run("client wide message first passes", func(t *testing.T) {
-		backendAddr, backendCleanup := wsEchoServer(t)
-		defer backendCleanup()
-		proxyAddr, proxyCleanup := setupWSProxy(t, func(cfg *config.Config) {
-			// Scanning a wide frame under -race can outlast the fixture's five-second
-			// idle timer. Bound the echo read below instead.
-			cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
-		})
-		defer proxyCleanup()
-		conn := dialWS(t, proxyAddr, backendAddr)
-		defer func() { _ = conn.Close() }()
-		if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(10 * time.Second))); err != nil {
-			t.Fatalf("set echo deadline: %v", err)
-		}
+		conn := dialBoundedEcho(t)
 		sendExpectEcho(t, conn, wideJSONMessage())
 	})
 	t.Run("upstream wide message after field content is blocked", func(t *testing.T) {
