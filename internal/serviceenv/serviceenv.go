@@ -54,7 +54,10 @@ type CheckOptions struct {
 	AllowMissing              bool
 	PlannedUser               string
 	PlannedEnvironment        []string
-	ExpectedFragmentPath      string
+	// PlannedConfigDir is the managed directory for an install preview.
+	// ConfigFile still identifies the source read before and after validation.
+	PlannedConfigDir     string
+	ExpectedFragmentPath string
 	// ExpectedExecStart binds installer validation to the loaded managed command.
 	// Unset for standalone checks, which may validate a different candidate.
 	ExpectedExecStart []string
@@ -62,8 +65,9 @@ type CheckOptions struct {
 	credentialUnset   []string
 }
 
-// ErrUnavailable identifies missing manager/identity privileges, not invalid config
-// or unsupported service definitions. Dry-run callers may defer this check.
+// ErrUnavailable identifies missing manager/identity privileges, or a managed
+// config directory an install preview can't use yet. It never means invalid
+// config or unsupported service definitions. Dry-run callers may defer this check.
 var ErrUnavailable = errors.New("service environment validation unavailable")
 
 // ErrStaleDefinitions means pipelock.service changed on disk since systemd last
@@ -119,6 +123,9 @@ func check(ctx context.Context, opts CheckOptions, b backend) error {
 	}
 	if opts.ConfigFile == "" || opts.ConfigFile == "-" || !filepath.IsAbs(opts.ConfigFile) || !filepath.IsAbs(opts.Binary) {
 		return errors.New("service configuration validation requires absolute binary and config paths")
+	}
+	if dir := opts.PlannedConfigDir; dir != "" && (!opts.AllowMissing || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir) {
+		return errors.New("a planned config directory requires an install preview and a clean absolute path")
 	}
 	if ctx.Err() != nil {
 		return errors.New("service configuration validation canceled")

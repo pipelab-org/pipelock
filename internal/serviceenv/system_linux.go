@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -271,7 +272,50 @@ func validatorCredential(id identity) (*syscall.Credential, error) {
 	return nil, nil
 }
 
+// Install creates the directory and sets its mode before validation. A
+// preview cannot do either. Lstat still rejects links, including dangling ones.
+func checkPlannedConfigDir(dir string, id identity) error {
+	var st unix.Stat_t
+	err := unix.Lstat(dir, &st)
+	if errors.Is(err, fs.ErrNotExist) || (os.Geteuid() != 0 && errors.Is(err, fs.ErrPermission)) {
+		return ErrUnavailable
+	}
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return errValidatorStart
+	}
+	if !maySearchConfigDir(dir, &st, id) {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// Defer only when the applicable permission class rules out search. Owner
+// and group matches cannot fall back to other. The group bits also bound
+// named POSIX ACL entries. If access is uncertain, try the real validator.
+func maySearchConfigDir(dir string, st *unix.Stat_t, id identity) bool {
+	switch {
+	case id.UID == 0:
+		return true
+	case id.UID == st.Uid:
+		return st.Mode&unix.S_IXUSR != 0
+	case id.GID == st.Gid || slices.Contains(id.Groups, st.Gid):
+		return st.Mode&unix.S_IXGRP != 0
+	case st.Mode&unix.S_IXOTH != 0:
+		return true
+	case st.Mode&unix.S_IXGRP == 0:
+		return false
+	}
+	// A named entry could grant search even outside the owning group.
+	_, err := unix.Lgetxattr(dir, "system.posix_acl_access", nil)
+	return !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP)
+}
+
 func executeValidator(ctx context.Context, opts CheckOptions, env []string, id identity, candidate []byte) error {
+	if dir := opts.PlannedConfigDir; dir != "" {
+		if err := checkPlannedConfigDir(dir, id); err != nil {
+			return err
+		}
+	}
 	credential, err := validatorCredential(id)
 	if err != nil {
 		return err
@@ -308,7 +352,7 @@ func executeValidator(ctx context.Context, opts CheckOptions, env []string, id i
 	}
 	cmd.ExtraFiles = []*os.File{binary}
 	cmd.Env = append([]string{}, env...)
-	cmd.Dir = filepath.Dir(opts.ConfigFile)
+	cmd.Dir = opts.validatorDir()
 	cmd.Stdin = bytes.NewReader(candidate)
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	cmd.WaitDelay = time.Second
@@ -323,6 +367,15 @@ func executeValidator(ctx context.Context, opts CheckOptions, env []string, id i
 		return errors.New("selected validator changed during execution")
 	}
 	return nil
+}
+
+// The validator reads the candidate on stdin. Relative companion files
+// must resolve where the service will see them, including during preview.
+func (opts CheckOptions) validatorDir() string {
+	if opts.PlannedConfigDir != "" {
+		return opts.PlannedConfigDir
+	}
+	return filepath.Dir(opts.ConfigFile)
 }
 
 // executeCredentialValidator asks PID 1 for a fresh credential, never borrowing
@@ -381,7 +434,8 @@ func (v credentialValidation) run(ctx context.Context, run func(*exec.Cmd) error
 
 func credentialValidatorArgs(opts CheckOptions, env []string, id identity, fd uintptr) ([]string, error) {
 	source := opts.credential
-	if source == nil || source.Property != "LoadCredential" && source.Property != "LoadCredentialEncrypted" || !staticCredentialPath(opts.Binary) || !staticCredentialPath(filepath.Dir(opts.ConfigFile)) || !staticCredentialPath(source.Path) {
+	dir := opts.validatorDir()
+	if source == nil || source.Property != "LoadCredential" && source.Property != "LoadCredentialEncrypted" || !staticCredentialPath(opts.Binary) || !staticCredentialPath(dir) || !staticCredentialPath(source.Path) {
 		return nil, errors.New("unsupported native credential validation paths")
 	}
 	groups := make([]string, len(id.Groups))
@@ -395,7 +449,7 @@ func credentialValidatorArgs(opts CheckOptions, env []string, id identity, fd ui
 		"--property=User=" + strconv.FormatUint(uint64(id.UID), 10),
 		"--property=Group=" + strconv.FormatUint(uint64(id.GID), 10),
 		"--property=SupplementaryGroups=" + strings.Join(groups, " "),
-		"--property=WorkingDirectory=" + filepath.Dir(opts.ConfigFile),
+		"--property=WorkingDirectory=" + dir,
 		"--property=BindReadOnlyPaths=/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.FormatUint(uint64(fd), 10) + ":" + opts.Binary,
 		"--property=" + source.Property + "=" + source.Name + ":" + source.Path,
 		"--property=RuntimeMaxSec=" + cliutil.ServiceStartTimeout.String(), "--property=TimeoutStartSec=" + cliutil.ServiceStartTimeout.String(), "--property=TimeoutStopSec=1s", "--property=LimitCORE=0",

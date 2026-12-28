@@ -417,6 +417,23 @@ func TestServiceSnapshotChanges(t *testing.T) {
 	}
 }
 
+func TestPlannedConfigDirOnlyForInstallPreview(t *testing.T) {
+	f := newFixture(t)
+	opts := fixtureOptions()
+	opts.PlannedConfigDir = "/etc/pipelock"
+	if err := check(t.Context(), opts, f.b); err == nil {
+		t.Fatal("standalone check accepted a planned config directory")
+	}
+	opts.AllowMissing = true
+	if err := check(t.Context(), opts, f.b); err != nil {
+		t.Fatal(err)
+	}
+	opts.PlannedConfigDir = "relative"
+	if err := check(t.Context(), opts, f.b); err == nil {
+		t.Fatal("preview accepted a relative planned config directory")
+	}
+}
+
 func TestServiceOptionsAndMissingUnit(t *testing.T) {
 	for _, alter := range []func(*CheckOptions){func(o *CheckOptions) { o.Service = "other.service" }, func(o *CheckOptions) { o.ConfigFile = "-" }, func(o *CheckOptions) { o.ConfigFile = "relative" }, func(o *CheckOptions) { o.Binary = "relative" }} {
 		f := newFixture(t)

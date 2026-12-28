@@ -1245,9 +1245,9 @@ func TestPreflight_WithCustomPolicy(t *testing.T) {
 		AllowRWDirs:   []string{workspace},
 	}
 	result := Preflight(workspace, []string{echoCmd}, policy, false)
-	if result.Status == StatusError {
-		t.Errorf("unexpected error with valid custom policy: %v", result.Errors)
-	}
+	// A valid policy reaches the capability checks even on hosts that
+	// subsequently refuse private network setup.
+	requireExpectedPreflightLayers(t, result.Layers)
 }
 
 func TestPreflight_InvalidPolicy(t *testing.T) {
@@ -1264,8 +1264,8 @@ func TestPreflight_InvalidPolicy(t *testing.T) {
 		AllowRWDirs:   []string{workspace},
 	}
 	result := Preflight(workspace, []string{echoCmd}, policy, false)
-	if result.Status != StatusError {
-		t.Errorf("status = %q, want %q for policy covering secrets", result.Status, StatusError)
+	if result.Status != StatusError || len(result.Layers) != 0 || len(result.Errors) != 1 || !strings.HasPrefix(result.Errors[0], "policy: ") {
+		t.Fatalf("expected policy rejection before capability checks, got %+v", result)
 	}
 }
 
