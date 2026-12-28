@@ -272,16 +272,30 @@ func validatorCredential(id identity) (*syscall.Credential, error) {
 	return nil, nil
 }
 
+// Install creates the directory and sets its mode before validation. A
+// preview cannot do either. Lstat still rejects links, including dangling ones.
+func checkPlannedConfigDir(dir string, id identity) error {
+	var st unix.Stat_t
+	err := unix.Lstat(dir, &st)
+	if errors.Is(err, fs.ErrNotExist) || (os.Geteuid() != 0 && errors.Is(err, fs.ErrPermission)) {
+		return ErrUnavailable
+	}
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return errValidatorStart
+	}
+	// A private umask during tool registration can leave a directory that
+	// only its owner can search. Group bits also bound named POSIX ACLs.
+	// In ambiguous cases try the validator and keep any startup failure fatal.
+	if id.UID != 0 && id.UID != st.Uid && st.Mode&0o011 == 0 {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func executeValidator(ctx context.Context, opts CheckOptions, env []string, id identity, candidate []byte) error {
 	if dir := opts.PlannedConfigDir; dir != "" {
-		// Install creates a missing directory but refuses a symlink, even
-		// when the link points to a directory or its target is missing.
-		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("managed config directory doesn't exist yet: %w", ErrUnavailable)
-		}
-		if err != nil || !info.IsDir() {
-			return errValidatorStart
+		if err := checkPlannedConfigDir(dir, id); err != nil {
+			return err
 		}
 	}
 	credential, err := validatorCredential(id)

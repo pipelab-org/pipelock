@@ -204,13 +204,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	steps := installSteps(opts)
-	// A fresh host may defer service validation before the validator runs.
-	// Still reject directories the install cannot use. For an unprivileged
-	// preview, the write-path check below reports unreadable data as deferred.
+	// The write-path check below reports unreadable data as deferred for
+	// an unprivileged preview. The shared host checks cover the config path.
 	if opts.dryRun {
-		if err := ensureSafeDirectory(env, env.configDir); err != nil {
-			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed config directory: %w", err))
-		}
 		if _, err := inspectInstallDir(env, env.dataDir); err != nil && (installEnvIsRoot(env) || !errors.Is(err, fs.ErrPermission)) {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed data directory: %w", err))
 		}
@@ -1464,7 +1460,17 @@ func stepPreflight(opts installOpts) step {
 // so a dry run can defer one it cannot resolve and still run the rest; the
 // install itself stops at the first failure.
 func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
-	var checks []func() error
+	// Config promotion checks every parent, even for an existing directory.
+	// Refuse the same layout before account setup and before a preview can
+	// defer service validation. Only an unprivileged preview can defer EACCES.
+	checks := []func() error{
+		func() error {
+			if err := ensureSafeDirectory(env, env.configDir); err != nil {
+				return fmt.Errorf("check managed config directory: %w", err)
+			}
+			return nil
+		},
+	}
 	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
 		checks = append(checks, func() error {
 			if err := expectExec(b); err != nil {
@@ -1991,7 +1997,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	}
 	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
-			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and config directory, and again before service start.")
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must set up the service account and config directory access, validate the staged configuration, then validate again before service start.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {

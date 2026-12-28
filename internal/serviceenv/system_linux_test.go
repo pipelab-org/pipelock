@@ -193,6 +193,48 @@ func TestInstallPreviewBeforeManagedConfigDirExists(t *testing.T) {
 	}
 }
 
+func TestInstallPreviewConfigDirectoryAccess(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "managed")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Registering a tool after rollback with retained accounts can recreate
+	// the parent directory with a private umask. Install sets its mode before
+	// checking the staged candidate. A preview cannot change it.
+	id := currentIdentity(t)
+	other := id
+	other.UID = id.UID + 1
+	if err := checkPlannedConfigDir(dir, other); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("private directory owned by another account: %v", err)
+	}
+	if err := checkPlannedConfigDir(dir, id); err != nil {
+		t.Fatalf("owner can search its own directory: %v", err)
+	}
+	if err := os.Chmod(dir, 0o710); err != nil { // #nosec G302 -- exercise directory search for the group regardless of the test process's umask.
+		t.Fatal(err)
+	}
+	if err := checkPlannedConfigDir(dir, other); err != nil {
+		t.Fatalf("group search is possible, must try the actual validator: %v", err)
+	}
+}
+
+func TestInstallPreviewCannotInspectConfigParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a private directory")
+	}
+	parent := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(parent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(parent, "managed")
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected an unsearchable parent: %v", err)
+	}
+	if err := executeValidator(t.Context(), CheckOptions{AllowMissing: true, PlannedConfigDir: dir}, nil, currentIdentity(t), nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("operator cannot inspect directory: %v", err)
+	}
+}
+
 func TestExecuteValidatorRejectsUnsafeBinary(t *testing.T) {
 	dir := t.TempDir()
 	regular := filepath.Join(dir, "regular")
