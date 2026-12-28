@@ -416,6 +416,29 @@ func TestNetworkProbeRequiresSeparateNamespace(t *testing.T) {
 	}
 }
 
+func TestNetworkProbeErrorExplainsFailure(t *testing.T) {
+	// Run the real probe without its descriptor to get a failure other than
+	// a permission denial.
+	cmd := exec.CommandContext(t.Context(), "/proc/self/exe", networkProbeArg)
+	cmd.Env = []string{standaloneInitEnv + "=1"}
+	output, err := cmd.Output()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("probe without a descriptor: want exit error, got %v", err)
+	}
+	got := privateNetworkProbeError(output, err)
+	if !strings.Contains(got.Error(), "missing parent network namespace") || !errors.Is(got, err) {
+		t.Fatalf("probe failure lost its cause: %v", got)
+	}
+	if got := privateNetworkProbeError([]byte(networkProbeDenied), err); !strings.Contains(got.Error(), "AppArmor") {
+		t.Fatalf("permission denial lost its remedy: %v", got)
+	}
+	startErr := errors.New("fork refused")
+	if got := privateNetworkProbeError(nil, startErr); !errors.Is(got, startErr) {
+		t.Fatalf("start failure lost its cause: %v", got)
+	}
+}
+
 func TestPreflightChecksPrivateLoopback(t *testing.T) {
 	result := PreflightWithRequirements(t.TempDir(), []string{"true"}, nil, PreflightRequirements{RequireNetNS: true})
 	for _, layer := range result.Layers {

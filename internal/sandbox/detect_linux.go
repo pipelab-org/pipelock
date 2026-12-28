@@ -134,15 +134,28 @@ func probePrivateNetwork(strict bool) error {
 		return fmt.Errorf("private network check: %w", ctx.Err())
 	}
 	if err != nil {
-		if string(output) == networkProbeDenied {
-			return errors.New("the host denied loopback setup in the private network (check AppArmor or container policy)")
-		}
-		return fmt.Errorf("private network and loopback setup failed: %w", err)
+		return privateNetworkProbeError(output, err)
 	}
 	if string(output) != networkProbeOK {
 		return errors.New("private network check did not confirm loopback setup")
 	}
 	return nil
+}
+
+// privateNetworkProbeError keeps the probe's own message, because its exit
+// status alone doesn't tell the operator what to fix.
+func privateNetworkProbeError(output []byte, err error) error {
+	if string(output) == networkProbeDenied {
+		return errors.New("the host denied loopback setup in the private network (check AppArmor or container policy)")
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		detail, _, _ := strings.Cut(strings.TrimSpace(string(exitErr.Stderr)), "\n")
+		if detail != "" {
+			return fmt.Errorf("private network and loopback setup failed: %s: %w", detail, err)
+		}
+	}
+	return fmt.Errorf("private network and loopback setup failed: %w", err)
 }
 
 // Summary returns a human-readable summary of available capabilities.

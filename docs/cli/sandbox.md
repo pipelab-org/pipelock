@@ -32,7 +32,7 @@ Put all three best-effort fields in the same source: command-line flags or confi
 
 ## Preflight and launch outcomes
 
-Dry-run checks capabilities, workspace policy, environment arguments, and override fields. `CAPABILITIES_OK` is a probe, not proof the child applied the layers. Host policy can still prevent a real launch; Ubuntu's AppArmor user-namespace restriction is one example. Check the launch status line for the child's outcome.
+Dry-run checks capabilities, workspace policy, environment arguments, and override fields. `CAPABILITIES_OK` is a probe, not proof the child applied the layers. It tests private network and loopback setup. A failure there reports `ERROR`, even with best effort. Missing user namespaces report `ERROR`, or `DEGRADED` with an authorized override. The probe doesn't apply the file or system call rules, mount the strict-mode `/dev/shm`, or start the proxy bridge, and a failure there can still stop a real launch. Check the launch status line for the child's outcome.
 
 | Outcome | Meaning |
 |---|---|
@@ -67,7 +67,9 @@ In an authorized best-effort fallback without a network namespace, HTTP(S) proxy
 
 | Symptom | Check |
 |---|---|
-| Namespace unavailable or launch refused after a successful preflight | Check user-namespace and container restrictions. On Ubuntu, see the [AppArmor guidance](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction). Use an authorized best-effort override only if its direct-egress exposure is acceptable. |
+| `user namespaces unavailable` | Check user-namespace and container restrictions. Use an authorized best-effort override only if its direct-egress exposure is acceptable. |
+| Loopback denied or private network setup failed | Check the host's AppArmor or container policy. `no space left on device` can mean the `user.max_net_namespaces` limit was reached. Best effort doesn't recover from this failure. See the [AppArmor guidance](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction). |
+| Launch refused after a successful preflight | Read the `[sandbox]` startup messages for the step that failed. |
 | Landlock unavailable | Use a kernel with Landlock enabled. Best effort doesn't waive Landlock. |
 | `EXDEV` on a move or hard link | Older kernels or kernels without the reported Landlock erratum 3 fix deny cross-directory operations. See [workspace renames](../guides/sandbox.md#workspace-renames-and-hard-links). |
 | Command or login can't find files | Check the workspace, synthetic home, explicit environment, and configured filesystem grants. |
