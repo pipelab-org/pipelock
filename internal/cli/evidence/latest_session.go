@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,12 +25,20 @@ type sessionActivity struct {
 	last    time.Time // last request; zero when it holds only starts and stops
 }
 
-// latestActivity compares recorded request timestamps. File timestamps are
-// useful for the no-request fallback, but can change independently of receipts.
-func latestActivity(location recorder.EvidenceLocation, sessions []string) (best sessionActivity, unread, partial int, err error) {
+// maxSessionsCompared bounds the wait in a folder with years of recordings.
+const maxSessionsCompared = 200
+
+// sessionGaps counts the recordings that could hide a later request.
+type sessionGaps struct{ unread, partial, unchecked int }
+
+// latestActivity compares recorded request timestamps. A file timestamp can
+// change independently of the receipts, so it never decides which request is
+// later. It orders the reading, so that what the bound leaves out changed
+// longest ago, and it settles the choice when no recording holds a request.
+func latestActivity(location recorder.EvidenceLocation, sessions []string) (best sessionActivity, gaps sessionGaps, err error) {
 	entries, err := recorder.ReadEvidenceLocationEntries(location)
 	if err != nil {
-		return best, 0, 0, fmt.Errorf("reading evidence directory: %w", err)
+		return best, gaps, fmt.Errorf("reading evidence directory: %w", err)
 	}
 	changed := make(map[string]time.Time, len(sessions))
 	for _, entry := range entries {
@@ -42,20 +51,26 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 			continue // rotated away since the listing
 		}
 		if infoErr != nil {
-			return best, 0, 0, fmt.Errorf("reading evidence directory: %w", infoErr)
+			return best, gaps, fmt.Errorf("reading evidence directory: %w", infoErr)
 		}
 		if info.ModTime().After(changed[id]) {
 			changed[id] = info.ModTime()
 		}
 	}
-	for _, id := range sessions {
+	sessions = slices.Clone(sessions)
+	slices.SortStableFunc(sessions, func(a, b string) int { return changed[b].Compare(changed[a]) })
+	for i, id := range sessions {
+		if i >= maxSessionsCompared && !best.last.IsZero() {
+			gaps.unchecked = len(sessions) - i
+			break
+		}
 		receipts, limited, readErr := receipt.ExtractReceiptsFromResolvedSessionDirBounded(location, id, evidenceview.DashboardReceiptReadLimit)
 		if readErr != nil {
-			unread++
+			gaps.unread++
 			continue
 		}
 		if limited {
-			partial++
+			gaps.partial++
 		}
 		candidate := sessionActivity{id: id, changed: changed[id]}
 		for _, r := range receipts {
@@ -69,9 +84,9 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		}
 	}
 	if best.id == "" {
-		return best, unread, partial, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")
+		return best, gaps, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")
 	}
-	return best, unread, partial, nil
+	return best, gaps, nil
 }
 
 // isRequest leaves out what Pipelock and its clients record on every start: the
@@ -91,14 +106,17 @@ func isRequest(ar receipt.ActionRecord) bool {
 	return true
 }
 
-func printSessionChoice(w io.Writer, best sessionActivity, total, unread, partial int) {
+func printSessionChoice(w io.Writer, best sessionActivity, total int, gaps sessionGaps) {
 	why := "it has the most recent recorded request found, " + best.last.Local().Format("Jan _2 15:04:05")
 	if best.last.IsZero() {
 		why = "no request was found, and it changed last among the readable recordings"
 	}
 	_, _ = fmt.Fprintf(w, "pipelock: note: %d sessions found in the evidence directory; rendering only session %q: %s. For another, pass --session ID, using the ID from its evidence-ID-*.jsonl file name.\n", total, best.id, why)
-	if unread > 0 || partial > 0 {
-		_, _ = fmt.Fprintf(w, "pipelock: note: automatic selection is incomplete: %d session(s) could not be read and %d hit the evidence display limits. A later request may be in one of them.\n", unread, partial)
+	if gaps.unread > 0 || gaps.partial > 0 {
+		_, _ = fmt.Fprintf(w, "pipelock: note: automatic selection is incomplete: %d session(s) could not be read and %d hit the evidence display limits. A later request may be in one of them.\n", gaps.unread, gaps.partial)
+	}
+	if gaps.unchecked > 0 {
+		_, _ = fmt.Fprintf(w, "pipelock: note: %d session(s) whose files changed longest ago were not checked. If their files were restored or copied, a later request may be in one of them.\n", gaps.unchecked)
 	}
 	_, _ = fmt.Fprintln(w, "The multi-agent cross-agent console is available in Pipelock Pro.")
 }

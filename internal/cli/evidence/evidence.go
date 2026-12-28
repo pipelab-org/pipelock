@@ -499,11 +499,11 @@ func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, expl
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: note: rendering the only session %q.\n", sessions[0])
 		return sessions[0], nil
 	}
-	best, unread, partial, err := latestActivity(location, sessions)
+	best, gaps, err := latestActivity(location, sessions)
 	if err != nil {
 		return "", err
 	}
-	printSessionChoice(cmd.ErrOrStderr(), best, len(sessions), unread, partial)
+	printSessionChoice(cmd.ErrOrStderr(), best, len(sessions), gaps)
 	return best.id, nil
 }
 

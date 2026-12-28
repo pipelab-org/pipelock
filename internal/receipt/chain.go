@@ -1181,9 +1181,12 @@ func ExtractReceiptsFromSessionDirBounded(dir, sessionID string, maxEntriesRead 
 	return ExtractReceiptsFromSessionDirWithLimits(dir, sessionID, maxEntriesRead, 0)
 }
 
-// ExtractReceiptsFromResolvedSessionDirBounded reads one already-resolved evidence location with an entry ceiling.
+// ExtractReceiptsFromResolvedSessionDirBounded reads one session in an
+// already-resolved evidence location with an entry ceiling. It has no ceiling
+// on directory entries: every proxy start adds a file, and stopping early would
+// return a session in a well-used directory as if it held nothing.
 func ExtractReceiptsFromResolvedSessionDirBounded(location recorder.EvidenceLocation, sessionID string, maxEntriesRead int) ([]Receipt, bool, error) {
-	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, 0)
+	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, math.MaxInt)
 }
 
 // ExtractReceiptsFromSessionDirWithLimits reads action receipts for a session

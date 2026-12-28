@@ -172,6 +172,38 @@ func TestViewAutoSelectionRefusesWhenAllRecordingsAreUnreadable(t *testing.T) {
 	}
 }
 
+// Every proxy start adds a file, so the folder outgrows the dashboard's
+// directory limit. Both the choice and the page must still work then.
+func TestViewReadsEveryRecordingInAWellUsedFolder(t *testing.T) {
+	_, priv := genKey(t)
+	dir := t.TempDir()
+	const wanted = "wanted"
+	writeTimedSession(t, dir, priv, wanted, time.Hour, time.Hour)
+	writeTimedSession(t, dir, priv, "older", 5*time.Hour, 2*time.Hour)
+	ageSession(t, dir, wanted, 4*time.Hour) // the starts below all changed later
+	for i := range recorder.MaxEvidenceReadDirectoryEntries + 1 {
+		if err := os.WriteFile(sessionFile(dir, fmt.Sprintf("start-%d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{nil, {"--session", "older"}, {"--session", wanted}} {
+		var stdout, stderr bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs(append([]string{"view", "--receipt-dir", dir}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stdout.String(), testTarget) || strings.Contains(stderr.String(), "incomplete") {
+			t.Fatalf("%v: page holds the request = %t, note = %s", args, strings.Contains(stdout.String(), testTarget), stderr.String())
+		}
+		if args == nil && (!strings.Contains(stderr.String(), `"`+wanted+`"`) || !strings.Contains(stderr.String(), "1 session(s) whose files changed longest ago were not checked")) {
+			t.Fatalf("note = %s", stderr.String())
+		}
+	}
+}
+
 func TestIsRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name string
