@@ -323,7 +323,7 @@ type AgentSandboxOverride struct {
 }
 
 // SandboxFilesystem overrides the default Landlock policy. If nil, the
-// default policy is used (safe for Python/Node/Go agents without config).
+// sandbox uses the default workspace and runtime grants.
 //
 // Landlock is an allowlist model. Execute access is bundled with read
 // (RODirs grants execute). RWDirs grants full access including execute.

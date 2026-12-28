@@ -1930,8 +1930,9 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if target.drySource {
 		pathCheckOpts.configSource = opts.configSource
 		_, _ = fmt.Fprintf(env.out,
-			"  [INFO] dry-run config preflight: validating --config %s before it would be installed as %s\n",
-			target.checkPath, target.unitPath)
+			"  [INFO] dry-run config preflight: reading --config %s for %s\n"+
+				"  [INFO] The service check looks for relative files in %s. A dry run does not copy license or key files from your home. It can check an older copy or fail if the file is missing.\n",
+			target.checkPath, target.unitPath, filepath.Dir(target.unitPath))
 	}
 	binaryHashBefore, err := env.hashFile(env.pipelockBinary)
 	if err != nil {

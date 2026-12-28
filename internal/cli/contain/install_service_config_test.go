@@ -269,6 +269,23 @@ func TestInstallServiceConfigResolvesRelativeSelections(t *testing.T) {
 	}
 }
 
+func TestInstallPreviewExplainsUnstagedFiles(t *testing.T) {
+	env, runner, out := newPreflightInstallEnv(t)
+	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\nlicense_file: license.txt\n")
+	refusal := errors.New("service configuration validation failed")
+	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return refusal }
+	err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: src}, true)
+	if !errors.Is(err, refusal) || env.preflightBinaryHash != "" {
+		t.Fatalf("a preview must preserve the service refusal, got %v", err)
+	}
+	for _, want := range []string{src, "relative files in " + env.configDir, "does not copy", "license", "older copy"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("preview missing %q in %q", want, out.String())
+		}
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+}
+
 // The validator refuses a leaf symlink, while install hashes and copies
 // through one, so the early check must receive the resolved regular file.
 func TestInstallServiceConfigResolvesSymlinkedValidator(t *testing.T) {

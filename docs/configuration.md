@@ -4142,7 +4142,9 @@ sandbox:
 | `filesystem.allow_read` | `[]` | Additional read-only filesystem paths |
 | `filesystem.allow_write` | `[]` | Additional writable paths (workspace is always writable) |
 
-If `filesystem` is omitted, the default Landlock policy is used (safe for Python/Node/Go agents without config). Read access grants execute (Landlock bundling). Write paths are also executable.
+If you omit `filesystem`, Landlock uses the default workspace and runtime paths. Read access includes permission to execute files. Writable paths are executable too.
+
+Test the full task, including any helpers it starts. For example, a command can run directly while a Python script gets a permission error starting the same command. A successful sandbox preflight checks host capabilities. It does not run the script.
 
 **Containment layers:**
 - **Landlock LSM:** Restricts filesystem access to declared paths. Allowlist model. Protected directories (`~/.ssh`, `~/.aws`, `~/.kube`, etc.) are denied. Only dirs that exist on the system are checked.
