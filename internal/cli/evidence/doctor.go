@@ -247,10 +247,10 @@ missing genesis records, and a receipt run that closed without its signed
 native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
 
-For legacy-format action receipts, the doctor lists recorder sessions where it
-read a signed opening and no valid close. A close counts for the whole session,
-including older files that reuse one session across runs. A live proxy can have
-no close yet, so this list does not affect the verdict or exit status.
+Runs with no recorded end are listed: the doctor read a signed opening and no
+valid close. A proxy that is still running has no close yet, so the list does
+not affect the verdict or exit status. In older logs where several runs share
+one session, one close counts for all of them.
 
 Restart continuity is reported separately. Each process run writes its own
 chain; a run may leave an optional signed link file naming the exact tail of
