@@ -67,36 +67,42 @@ func requireLoggedRefusal(t *testing.T, log *bytes.Buffer, resp *httptest.Respon
 func TestReverseRefusalsAreLogged(t *testing.T) {
 	quiet := func(cfg *config.Config) {
 		cfg.CrossRequestDetection.Enabled = false
+		cfg.RequestBodyScanning.ScanHeaders = false
 	}
 	for _, tc := range []struct {
 		name, method, body string
-		afterSecretCheck   bool
+		includeSecret      bool
 		configure          func(*config.Config)
 		prepare            func(*ReverseProxyHandler)
 		want               string
 	}{
-		{name: "body too large", body: "0123456789", afterSecretCheck: true, configure: func(cfg *config.Config) {
+		{name: "body too large", body: "0123456789", configure: func(cfg *config.Config) {
 			cfg.RequestBodyScanning.Enabled = true
 			cfg.RequestBodyScanning.MaxBodyBytes = 4
 		}, want: scanner.ScannerDataBudget},
-		{name: "scan memory in use", body: "0123456789", afterSecretCheck: true, configure: func(cfg *config.Config) {
+		{name: "scan memory in use", body: "0123456789", configure: func(cfg *config.Config) {
 			cfg.RequestBodyScanning.Enabled = true
 		}, prepare: func(rp *ReverseProxyHandler) {
 			rp.requestScanBudget.inflightBytes.Store(1 << 50)
 		}, want: reverseRequestScanInflightBudgetLabel},
-		{name: "scanner unavailable", prepare: func(rp *ReverseProxyHandler) {
+		{name: "scanner unavailable", includeSecret: true, prepare: func(rp *ReverseProxyHandler) {
 			rp.scPtr.Load().Close()
 		}, want: scannerLabelUnavailable},
-		{name: "unverified envelope", prepare: func(rp *ReverseProxyHandler) {
+		{name: "unverified envelope", includeSecret: true, prepare: func(rp *ReverseProxyHandler) {
 			cfg := rp.cfgPtr.Load().Clone()
 			cfg.MediationEnvelope.VerifyInbound.Enabled = true
 			rp.cfgPtr.Store(cfg)
 		}, want: blockLayerMediationEnvelope},
-		{name: "submit path", configure: func(cfg *config.Config) {
+		{name: "submit upstream URL", configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+			cfg.ReverseProxy.AllowedPaths = []config.ReverseProxyPathRule{{Exact: "/x"}}
+			cfg.FetchProxy.Monitoring.Blocklist = []string{"127.0.0.1"}
+		}, want: scanner.ScannerBlocklist},
+		{name: "submit path", includeSecret: true, configure: func(cfg *config.Config) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 			cfg.ReverseProxy.AllowedMethods = []string{http.MethodPost}
 		}, want: scannerLabelSubmitProfile},
-		{name: "submit profile", method: "REVIEW-METHOD-MARKER", configure: func(cfg *config.Config) {
+		{name: "submit profile", includeSecret: true, method: "REVIEW-METHOD-MARKER", configure: func(cfg *config.Config) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 		}, want: scannerLabelSubmitProfile},
 	} {
@@ -116,11 +122,16 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 				method = http.MethodPost
 			}
 			target := "http://reverse.example/x"
-			if !tc.afterSecretCheck {
+			if tc.includeSecret {
 				target += "/" + refusalTestSecret + "?k=" + refusalTestSecret
 			}
-			resp := reverseParityRequest(t, rp, method, target, "192.0.2.10:5555", []byte(tc.body))
+			req := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(tc.body))
+			req.RemoteAddr = "192.0.2.10:5555"
+			req.Header.Set(edition.AgentHeader, "review-agent-marker")
+			resp := httptest.NewRecorder()
+			rp.ServeHTTP(resp, req)
 			requireLoggedRefusal(t, log, resp, tc.want)
+			requireNoCallerLabel(t, log, "review-agent-marker")
 			if tc.name == "submit profile" {
 				if resp.Code != http.StatusMethodNotAllowed || !strings.Contains(resp.Body.String(), method) {
 					t.Fatal("submit profile method refusal changed its response")
@@ -151,6 +162,28 @@ func TestReverseTaintAskIsLogged(t *testing.T) {
 	})
 	resp := reverseParityRequest(t, rp, http.MethodPost, "http://reverse.example/publish", client+":5555", []byte("x=1"))
 	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
+}
+
+func TestForwardEarlyTaintRefusalIsLogged(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.ForwardProxy.Enabled = true
+	cfg.SessionProfiling.Enabled = true
+	cfg.Taint.Policy = config.ModeStrict
+	logger, log := bufferLogger(t)
+	p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/update", strings.NewReader("x=1"))
+	req.Header.Set(edition.AgentHeader, "review-agent-marker")
+	clientIP, _ := requestMeta(req)
+	rec := p.SessionMgrPtr().Load().GetOrCreate(ceeSessionKey(cfg, "", clientIP, ""))
+	observeHTTPResponseTaint(rec, cfg, "http://api.vendor.example/source", "text/plain", "forward_response", false)
+	resp := httptest.NewRecorder()
+	p.buildHandler(http.NewServeMux()).ServeHTTP(resp, req)
+	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
+	requireNoCallerLabel(t, log, "review-agent-marker")
 }
 
 // A missing scanner or an unverified envelope refuses the request before the

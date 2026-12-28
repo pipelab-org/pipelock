@@ -90,10 +90,12 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 				}
 				if tc.name == "forward header core" {
 					req.URL.RawQuery = "token=" + core
+					req.Header.Set(AgentHeader, "review-agent-marker")
 				}
 				rig.proxy.handleForwardHTTP(w, req)
 				if tc.name == "forward header core" {
-					assertA2AHeaderRefusalContext(t, rig.logs.String(), w.Header().Get(blockreason.HeaderRequestID), upstream.URL, core)
+					assertA2AHeaderRefusalContext(t, rig.logs.String(), w.Header().Get(blockreason.HeaderRequestID), core)
+					requireNoCallerLabel(t, rig.logs, "review-agent-marker")
 				}
 			} else {
 				handler := newInterceptHandler(&InterceptContext{
@@ -121,7 +123,7 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 	}
 }
 
-func assertA2AHeaderRefusalContext(t *testing.T, logs, requestID, destination, credential string) {
+func assertA2AHeaderRefusalContext(t *testing.T, logs, requestID, credential string) {
 	t.Helper()
 	if requestID == "" {
 		t.Fatal("refusal did not return a request ID")
@@ -139,8 +141,11 @@ func assertA2AHeaderRefusalContext(t *testing.T, logs, requestID, destination, c
 			continue
 		}
 		blocked++
-		if entry["method"] != http.MethodPost || entry["url"] != destination+"/[redacted]" || entry["agent"] != agentAnonymous {
-			t.Errorf("refusal lost request context: method=%v url=%v agent=%v", entry["method"], entry["url"], entry["agent"])
+		if entry["client_ip"] == nil || entry["reason"] != "a2a: A2A-Extensions header contains blocked URI" {
+			t.Errorf("refusal lost diagnostic context: ip=%v reason=%v", entry["client_ip"], entry["reason"])
+		}
+		if entry["method"] != "" || entry["url"] != nil || entry["agent"] != nil {
+			t.Errorf("refusal logged unchecked request fields: method=%v url=%v agent=%v", entry["method"], entry["url"], entry["agent"])
 		}
 	}
 	if blocked != 1 {

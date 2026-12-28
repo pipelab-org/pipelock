@@ -1660,7 +1660,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				reason = "a2a: header finding"
 			}
 			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
-				p.logger.LogBlocked(actx, "a2a_header", reason)
+				p.logEarlyRefusal(earlyRefusal{layer: "a2a_header", reason: reason, class: "", clientIP: clientIP, requestID: requestID})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
 				// Taint fields omitted: forwardTaint is computed after A2A header scanning.
 				emitForwardReceipt(receipt.EmitOpts{
@@ -1944,7 +1944,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			blockReason := taintAskRefusalReason(forwardTaint.Result.Reason)
 			// The taint_decision line records only that approval was needed.
-			p.logger.LogBlocked(actx, scanner.AuditTaintPolicy, blockReason)
+			p.logEarlyRefusal(earlyRefusal{layer: scanner.AuditTaintPolicy, reason: blockReason, class: "", clientIP: clientIP, requestID: requestID})
 			emitForwardReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,

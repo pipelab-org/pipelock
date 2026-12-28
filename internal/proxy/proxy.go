@@ -1798,7 +1798,7 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 	return nil
 }
 
-// earlyRefusal is a request refused before its handler builds an audit context.
+// earlyRefusal is a request refused before the full request audit context is safe to log.
 type earlyRefusal struct {
 	layer, reason, class string
 	clientIP, requestID  string

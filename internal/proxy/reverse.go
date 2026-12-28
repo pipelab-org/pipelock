@@ -1206,7 +1206,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if reason == "" {
 				reason = "submit profile: upstream URL scan denied"
 			}
-			rp.logger.LogBlockedDetail(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.Scanner, reason, auditDetailFromResult(urlResult))
+			rp.logger.LogBlockedDetail(audit.NewClientRequestLogContext("", clientIP, requestID), urlResult.Scanner, reason, auditDetailFromResult(urlResult))
 			writeReverseProxyBlock(w, http.StatusForbidden,
 				blockInfoForResult(urlResult).WithRequestID(requestID),
 				reason)
@@ -1479,7 +1479,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		maxBytes := reverseRequestScanMaxBytes(cfg)
 		if r.ContentLength > int64(maxBytes) {
 			reason := fmt.Sprintf(scanner.RequestBodyTooLargePrefix+"%d exceeds max_body_bytes (%d)", r.ContentLength, maxBytes)
-			logRefusal(scanner.ScannerDataBudget, reason, audit.BlockClassProtective)
+			logEarlyRefusal(scanner.ScannerDataBudget, reason, audit.BlockClassProtective)
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(http.StatusRequestEntityTooLarge))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scanner.ScannerDataBudget)
 			emitReverseReceipt(receipt.EmitOpts{
@@ -1503,7 +1503,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		releaseRequestScan, reserved := rp.requestScanBudget.reserve(scanReserve, int64(inflightLimit))
 		if !reserved {
 			reason := fmt.Sprintf("request body scan would reserve %d bytes and exceed this reverse proxy instance's max_inflight_scan_bytes %d bytes", scanReserve, inflightLimit)
-			logRefusal(reverseRequestScanInflightBudgetLabel, reason, audit.BlockClassProtective)
+			logEarlyRefusal(reverseRequestScanInflightBudgetLabel, reason, audit.BlockClassProtective)
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(http.StatusServiceUnavailable))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, reverseRequestScanInflightBudgetLabel)
 			emitReverseReceipt(receipt.EmitOpts{
