@@ -327,12 +327,7 @@ func writeSyncClose(f *os.File, body []byte) error {
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(filepath.Clean(dir))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = d.Close() }()
-	return d.Sync()
+	return syncChainLinkDirectory(dir)
 }
 
 // linkRequest carries what publishPredecessorLink needs about the successor.
@@ -396,16 +391,23 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 	return candidates, nil
 }
 
-func (c predecessorCandidate) available(dir string) bool {
+func (c predecessorCandidate) available(dir string) (bool, error) {
 	if _, err := os.Lstat(filepath.Join(dir, ChainLinkFileName(c.session))); err == nil {
-		return false
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("inspect predecessor link: %w", err)
 	}
+	var gone bool
+	var err error
 	if strings.Contains(c.session, ".run.") {
-		gone, err := recorder.EvidenceRunWriterGone(dir, c.session)
-		return err == nil && gone
+		gone, err = recorder.EvidenceRunWriterGone(dir, c.session)
+	} else {
+		gone, err = recorder.EvidenceWriterGone(c.latest)
 	}
-	gone, err := recorder.EvidenceWriterGone(c.latest)
-	return err == nil && gone
+	if err != nil {
+		return false, fmt.Errorf("probe predecessor %q writer: %w", c.session, err)
+	}
+	return gone, nil
 }
 
 // publishPredecessorLink finds the most recent chain of base whose writer is
@@ -440,7 +442,11 @@ func publishPredecessorLinkInDir(req linkRequest, dir string, allowRecoverySeal 
 
 	for _, c := range candidates {
 		name := ChainLinkFileName(c.session)
-		if !c.available(dir) {
+		available, err := c.available(dir)
+		if err != nil {
+			return nil, false, err
+		}
+		if !available {
 			continue
 		}
 		pred, ok := claimableTail(c.files, c.session, req.notice, report...)

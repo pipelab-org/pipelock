@@ -81,7 +81,7 @@ func openRegularEvidenceFile(path string, accessErr error) (*os.File, os.FileInf
 	if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%w: evidence file is symlinked or non-regular", ErrEvidenceRefused)
 	}
-	file, err := os.OpenFile(cleanPath, os.O_RDONLY|evidenceReadNoFollowFlag|evidenceReadNonblockFlag, 0)
+	file, err := openEvidenceReadHandle(cleanPath)
 	if err != nil {
 		return nil, nil, err
 	}

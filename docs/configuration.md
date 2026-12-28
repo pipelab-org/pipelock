@@ -4358,7 +4358,7 @@ A reservation cannot guarantee a later sync, a successful file operation,
 raw escrow or delivery to Conductor. After forwarding, a missing outcome
 leaves the result unknown. Check the local chain and delivery status
 separately. This reservation applies to the legacy writer. The v3 writer
-uses a separate admission path.
+uses a separate admission path. Legacy required receipts need Linux physical reservation and rollover primitives. On Windows and macOS, this legacy combination is refused at runtime startup and when a reload enables it. Config validation remains portable: `pipelock check` warns about the local platform, while `pipelock doctor` reports the unsupported local runtime setting.
 
 Configuring an anchor point is the complete opt-in. Without `anchor.rekor_url`
 or `anchor.local_log`, the section is inert. Auto-anchor failures degrade
@@ -5324,7 +5324,7 @@ The old string form, `learn_lock.environment: production`, is not accepted by th
 Two commands compose the trust topology:
 
 - `pipelock signing key generate --purpose <purpose> --out <path>` writes a new Ed25519 keypair to a 0o600 JSON file with explicit purpose binding. Purposes cover deployment-level trust (root, activation, recovery, receipt, rules) and Conductor control-plane purpose strings; run `pipelock signing key generate --help` for the authoritative list and reserved-purpose notes. Conductor rollback, remote-kill, and trust-root-rotation are threshold key types — generate one key per approver and never deploy a single-signer authority.
-- `pipelock signing receipt-rotation endorse --chain DIR --prior-key-file OLD --new-key-file NEW --root-key ROOT --out FILE` creates an old-key-signed successor authorization only after the pinned receipt chain verifies and ends in a signed clean-shutdown seal. It holds a Unix cross-process ceremony lock through publication, fails closed on platforms without that locking support (currently Windows), and requires hard-link support for atomic create-only output. It does not replace keys or manage the Pipelock process.
+- `pipelock signing receipt-rotation endorse --chain DIR --prior-key-file OLD --new-key-file NEW --root-key ROOT --out FILE` creates an old-key-signed successor authorization only after the pinned receipt chain verifies and ends in a signed clean-shutdown seal. It holds a cross-process ceremony lock through publication, using a persistent lock file on Windows, and fails closed on platforms without that locking support, and requires hard-link support for atomic create-only output. It does not replace keys or manage the Pipelock process.
 - `pipelock signing roster build --root <root.json> --include id=,key=,purpose=,...` composes a signed `RosterEnvelope` from the root key plus a list of public-key includes. The output JSON is what `learn_lock.roster_path` consumes and what `pipelock signing roster verify` accepts.
 
 End-to-end example:

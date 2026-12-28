@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -90,6 +91,11 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// Candidate normalization and lapse must never mutate an active or caller-
 	// owned config, including when the candidate is rejected later.
 	newCfg = newCfg.Clone()
+	if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil {
+		if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+			return fmt.Errorf("rejected: %w", platformErr)
+		}
+	}
 	if credentialErr := newCfg.ResolveRuntimeCredentials(); credentialErr != nil {
 		rejectErr := fmt.Errorf("rejected: invalid config reload: %w", credentialErr)
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)

@@ -52,6 +52,9 @@ func refuseUnwiredReceiptV3(cfg *config.Config) error {
 	if useV3 {
 		return errors.New("flight_recorder.receipt_format v3 is unavailable in this runtime")
 	}
+	if cfg.FlightRecorder.RequireReceipts {
+		return recorder.RequiredStorageSupport()
+	}
 	return nil
 }
 
@@ -62,6 +65,17 @@ const receiptOperationalDirectory = "operational"
 // without duplicating the full-directory shard probe, and opens the recorder.
 func openRuntimeRecorder(cfg *config.Config, recCfg recorder.Config, sc *scanner.Scanner, privKey ed25519.PrivateKey) (*recorder.Recorder, bool, error) {
 	fr := cfg.FlightRecorder
+	if fr.RequireReceipts {
+		if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+			selected, err := receiptV3Selected(cfg)
+			if err != nil {
+				return nil, false, err
+			}
+			if !selected {
+				return nil, false, platformErr
+			}
+		}
+	}
 	openOperationalV3 := func() (*recorder.Recorder, bool, error) {
 		if err := cfg.ValidateReceiptV3(); err != nil {
 			return nil, false, err

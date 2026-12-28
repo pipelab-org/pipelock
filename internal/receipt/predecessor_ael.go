@@ -118,7 +118,11 @@ func stoppedCandidates(dir string, candidates []predecessorCandidate, options ve
 			}
 		}
 		if err := verifyEach(len(pending), func(i int) error {
-			stopped[pending[i]] = candidates[pending[i]].available(dir)
+			var err error
+			stopped[pending[i]], err = candidates[pending[i]].available(dir)
+			if err != nil {
+				return err
+			}
 			return options.Check()
 		}); err != nil {
 			return nil, err

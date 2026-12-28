@@ -1,0 +1,44 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build windows || darwin
+
+package diag
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func TestPlatformLegacyRequiredReceiptDiagnostics(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.FlightRecorder.Dir = t.TempDir()
+	cfg.FlightRecorder.SigningKeyPath = saveDoctorTestKey(t)
+	finding := checkDoctorFlightRecorder(cfg)
+	if finding.Status != doctorStatusFail || !strings.Contains(finding.Detail, "flight_recorder.require_receipts") {
+		t.Fatalf("doctor hid unsupported setting: %+v", finding)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := fmt.Sprintf("flight_recorder:\n  dir: %q\n  signing_key_path: %q\n  receipt_format: legacy\n  require_receipts: true\n", cfg.FlightRecorder.Dir, cfg.FlightRecorder.SigningKeyPath)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := CheckCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--config", path})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("portable check should warn without refusing: %v", err)
+	}
+	if !strings.Contains(out.String(), "[WARNING] flight_recorder.require_receipts") {
+		t.Fatalf("check hid platform warning: %s", out.String())
+	}
+}

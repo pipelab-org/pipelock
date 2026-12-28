@@ -1,0 +1,97 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build windows
+
+package v3
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestWindowsWriterDirectoryAncestorAccess(t *testing.T) {
+	parent := t.TempDir()
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;0x00000004;;;WD)(A;;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("flush must remain fatal")
+	for _, created := range []bool{false, true} {
+		t.Run(map[bool]string{false: "existing", true: "created"}[created], func(t *testing.T) {
+			called := false
+			err := syncWriterDirectoryParent(parent, created, func(string) error { called = true; return failure })
+			if created {
+				if !called || !errors.Is(err, failure) {
+					t.Fatalf("created parent skipped flush: %t, %v", called, err)
+				}
+			} else if called || err != nil {
+				t.Fatalf("unmodifiable ancestor was flushed: %t, %v", called, err)
+			}
+		})
+	}
+	if err := syncWriterDirectoryParent(filepath.Join(parent, "missing"), false, func(string) error { return nil }); err == nil {
+		t.Fatal("missing ancestor silently accepted")
+	}
+}
+
+func TestWindowsWriterDirectoryFlushFailure(t *testing.T) {
+	for _, created := range []bool{false, true} {
+		failure := errors.New("flush failed after access succeeded")
+		if err := syncWriterDirectoryParent(t.TempDir(), created, func(string) error { return failure }); !errors.Is(err, failure) {
+			t.Fatalf("flush failure suppressed: %v", err)
+		}
+	}
+	parent := t.TempDir()
+	path := filepath.Join(parent, "file")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWriterDirectoryParent(path, false, func(string) error { return nil }); err == nil {
+		t.Fatal("non-directory ancestor silently accepted")
+	}
+}
+
+// Exercise the existing required-receipt lifecycle and verifier while the
+// directory lock is held, then roll over and reopen the same evidence folder.
+func TestWindowsRequiredReceiptV3Lifecycle(t *testing.T) {
+	TestStreamWriterLifecycleAndRotation(t)
+}
+
+func TestWindowsWriterReflushAndTemporaryPublication(t *testing.T) {
+	dir := t.TempDir()
+	file, err := createWriterTemp(dir, writerTempPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := file.Write([]byte("receipt data")); err != nil {
+		t.Fatal(err)
+	}
+	final := filepath.Join(dir, "published.jsonl")
+	if err := os.Link(file.Name(), final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		t.Fatalf("remove temporary alias while writer is live: %v", err)
+	}
+	if err := syncWriterFile(final); err != nil {
+		t.Fatalf("reflush old artifact through writable handle: %v", err)
+	}
+	if contents, err := os.ReadFile(final); err != nil || string(contents) != "receipt data" {
+		t.Fatalf("published file unreadable: %q, %v", contents, err)
+	}
+}

@@ -20,6 +20,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
@@ -140,6 +142,15 @@ Examples:
 				if validationWarnings, _ := cfg.ValidateWithWarnings(); len(validationWarnings) > 0 {
 					for _, w := range validationWarnings {
 						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s: %s\n", w.Field, w.Message)
+					}
+				}
+			}
+
+			if cfg.FlightRecorder.RequireReceipts && cfg.FlightRecorder.EffectiveReceiptFormat() != config.ReceiptFormatV3 {
+				selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir)
+				if selectErr == nil && !selected {
+					if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s\n", platformErr)
 					}
 				}
 			}

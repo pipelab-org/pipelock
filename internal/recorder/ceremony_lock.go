@@ -124,12 +124,23 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 // must still name that directory; one swapped in while locking was neither
 // locked nor read.
 func admitLockedEvidenceDir(lock *os.File, info os.FileInfo, path string) error {
-	entries, err := lock.ReadDir(-1)
+	directory, closeDirectory, err := evidenceAdmissionDirectory(lock, path)
+	if err != nil {
+		return err
+	}
+	if closeDirectory {
+		defer func() { _ = directory.Close() }()
+	}
+	openedInfo, err := directory.Stat()
+	if err != nil || !os.SameFile(openedInfo, info) {
+		return errors.Join(errors.New("evidence directory changed while opening it"), err)
+	}
+	entries, err := directory.ReadDir(-1)
 	if err != nil {
 		return fmt.Errorf("checking legacy evidence directory format: %w", err)
 	}
 	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), lock); err != nil {
+	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), directory); err != nil {
 		return err
 	}
 	current, err := os.Stat(filepath.Clean(path))
@@ -250,5 +261,13 @@ func openEvidenceCeremonyLock(dir string) (*os.File, os.FileInfo, error) {
 		_ = file.Close()
 		return nil, nil, errors.New("receipt ceremony lock target is not an evidence directory")
 	}
-	return file, info, nil
+	lock, err := openDirectoryEvidenceLock(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if lock != file {
+		_ = file.Close()
+	}
+	return lock, info, nil
 }

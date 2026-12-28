@@ -19,9 +19,10 @@ func Sync(path string) error {
 	if err != nil {
 		return fmt.Errorf("encode directory path: %w", err)
 	}
-	// Microsoft requires FILE_FLAG_BACKUP_SEMANTICS for directory handles and
-	// GENERIC_WRITE for FlushFileBuffers.
-	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE,
+	// FILE_APPEND_DATA is FILE_ADD_SUBDIRECTORY for a directory. Request
+	// the specific write right rather than GENERIC_WRITE, which additionally
+	// demands rights ordinary users may lack on existing ancestors.
+	handle, err := windows.CreateFile(name, windows.FILE_APPEND_DATA,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
