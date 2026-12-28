@@ -866,7 +866,7 @@ func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord)
 // noteNativeRun records the run an open or close names after that receipt
 // passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
 // receipt re-signed with a different key is not caught here; use verify-receipt
-// with a trusted key. It returns true for a control accepted into the audit.
+// with a trusted key. It returns whether the run list may use the control.
 func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) bool {
 	ctrl := r.ActionRecord.SessionControl
 	if ctrl == nil || d.nativeRuns == nil {
@@ -903,7 +903,8 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) bool {
 			claim.closed = true
 		}
 		d.nativeRuns[run] = claim
-		return false
+		// The other claim may come from a damaged entry, so keep the run listed.
+		return ctrl.Kind == receipt.SessionControlOpen
 	}
 	switch ctrl.Kind {
 	case receipt.SessionControlOpen:

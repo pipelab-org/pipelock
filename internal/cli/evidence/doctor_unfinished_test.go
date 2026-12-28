@@ -149,13 +149,57 @@ func TestEvidenceDoctorListsNewestUnfinishedRunFirst(t *testing.T) {
 // Printed start times include an explicit UTC offset so local times stay
 // unambiguous across DST changes and next to UTC timestamps in findings.
 func TestEvidenceDoctorUnfinishedStartTimeIncludesOffset(t *testing.T) {
-	opened := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
-	report := evidenceDoctorReport{Runs: map[string]doctorRun{"dst-run": {opened: opened}}}
+	local := time.Local
+	time.Local = time.FixedZone("test", -5*60*60)
+	t.Cleanup(func() { time.Local = local })
+	report := evidenceDoctorReport{Runs: map[string]doctorRun{"run": {opened: time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)}}}
 	var out bytes.Buffer
 	printDoctorUnfinished(&out, report)
-	want := "  started " + opened.Local().Format("2006-01-02 15:04:05 -0700") + ": dst-run\n"
-	if !strings.Contains(out.String(), want) {
+	if want := "  started 2026-11-01 01:30:00 -0500: run\n"; !strings.Contains(out.String(), want) {
 		t.Fatalf("want %q in:\n%s", want, out.String())
+	}
+}
+
+// A damaged close can name another session and be read before the opening. The
+// opening must still list its run.
+func TestEvidenceDoctorListsRunAfterConflictingDamagedClose(t *testing.T) {
+	dir, priv := t.TempDir(), doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: "real"})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("done"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := recorder.ReadEntries(filepath.Join(dir, "evidence-real-0.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := evidenceDoctor{
+		nativeRuns: make(map[string]doctorNativeClaim), runs: make(map[string]doctorRun),
+		receiptRefs: make(map[string][]doctorChainRef),
+	}
+	var markers []recorder.Entry
+	for _, entry := range entries {
+		if raw, ok := rawEntryDetail(entry); ok && entry.Type == "action_receipt" && bytes.Contains(raw, []byte(`"session_control"`)) {
+			markers = append(markers, entry)
+		}
+	}
+	if len(markers) != 2 {
+		t.Fatalf("markers = %d, want an open and a close", len(markers))
+	}
+	damagedClose := markers[1]
+	damagedClose.SessionID = "other"
+	d.scanReceiptEntry("evidence-real-1.jsonl", damagedClose, false)
+	d.scanReceiptEntry("evidence-real-0.jsonl", markers[0], true)
+	if run, ok := d.runs["real"]; !ok || run.closed || len(d.runs) != 1 {
+		t.Fatalf("runs = %v, want real listed as unfinished", d.runs)
+	}
+	// A conflicting close, even in an intact entry, must not end the run.
+	d.scanReceiptEntry("evidence-real-2.jsonl", markers[1], true)
+	if d.runs["real"].closed {
+		t.Fatal("a conflicting close ended the run")
 	}
 }
 
