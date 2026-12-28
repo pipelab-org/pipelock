@@ -80,8 +80,20 @@ func TestServerShutdownDrainsFinalAuditBatch(t *testing.T) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			return
 		}
+		hash, err := upload.Envelope.CanonicalHash()
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		admitted.Add(1)
 		w.WriteHeader(http.StatusAccepted)
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"status": "accepted", "batch_id": upload.Envelope.BatchID, "envelope_hash": hash,
+			"seq_start": upload.Envelope.SeqStart, "seq_end": upload.Envelope.SeqEnd, "accepted_at": time.Now().UTC(),
+		}); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer upstream.Close()
 	transport, err := auditbatcher.NewTransport(auditbatcher.TransportConfig{

@@ -273,6 +273,21 @@ func TestConductorEnrollmentCorruptMarkerConsumedTokenCanRecoverWithNewToken(t *
 	if err := os.WriteFile(cfg.Conductor.EnrollmentTokenPath, []byte("pl_enroll_reissued\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A new token alone cannot replace an active server-side enrollment.
+	client = &conductorEnrollmentStubClient{status: http.StatusConflict, body: `{"error":"already enrolled"}`}
+	if ok, err := runConductorAutoEnroll(t.Context(), cfg, priv, client); ok || err == nil ||
+		!strings.Contains(err.Error(), "status=409") || client.count() != 1 {
+		t.Fatalf("conflicting enrollment succeeded or lost its error: %v", err)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("conflict should not create a marker: %v", err)
+	}
+
+	// Model the successful response after an operator has reconciled the
+	// enrollment and provided a fresh token for the replacement.
+	if err := os.WriteFile(cfg.Conductor.EnrollmentTokenPath, []byte("pl_enroll_replacement\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	client = &conductorEnrollmentStubClient{}
 	enrolled, err := runConductorAutoEnroll(t.Context(), cfg, priv, client)
 	if err != nil {

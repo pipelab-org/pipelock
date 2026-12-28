@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -53,8 +55,13 @@ func TestTransportDrain(t *testing.T) {
 				}
 			}
 			var requests atomic.Int32
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tc.statuses[requests.Add(1)-1])
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				status := tc.statuses[requests.Add(1)-1]
+				if status == http.StatusAccepted {
+					acceptTestUpload(t, w, r)
+					return
+				}
+				w.WriteHeader(status)
 			}))
 			defer srv.Close()
 			tr, err := NewTransport(TransportConfig{Queue: q, BaseURL: srv.URL, Client: srv.Client()})
@@ -111,11 +118,7 @@ func TestTransportDeliverOnceSuccessAcksRecord(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawPath = r.URL.Path == AuditBatchesPath
 		sawMethod = r.Method == http.MethodPost
-		var upload batchUpload
-		if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
-			t.Fatalf("Decode(upload) error = %v", err)
-		}
-		w.WriteHeader(http.StatusAccepted)
+		acceptTestUpload(t, w, r)
 	}))
 	defer srv.Close()
 
@@ -269,6 +272,7 @@ func TestTransportWireFormat_StableContract(t *testing.T) {
 		}
 		capturedRaw = body
 		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write(auditAckBody(t, batch.Envelope, "accepted", true))
 	}))
 	defer srv.Close()
 
@@ -326,6 +330,124 @@ type auditRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f auditRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func enqueueBatchAt(t *testing.T, q *Queue, priv ed25519.PrivateKey, id string, issued time.Time) {
+	t.Helper()
+	b := signedTestBatch(t, id, priv)
+	b.Envelope.EmittedAt = issued.UTC()
+	signed, err := SignEnvelope(b.Envelope, "audit-key-1", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Envelope = signed
+	if _, err := q.Enqueue(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Neither receiver should see a new batch age out while the sender waits
+// between distinct records that have already been rejected for clock skew.
+func TestTransportRun_ExpiredBacklog(t *testing.T) {
+	for _, status := range []int{http.StatusUnprocessableEntity, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, priv, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := openTestQueue(t, Config{})
+				// One more refusal than the number of retry delays that fit
+				// inside the receiver's freshness window.
+				const older = int(conductor.DefaultAuditMaxSkew/defaultTransportDelay) + 1
+				for i := range older {
+					enqueueBatchAt(t, q, priv, fmt.Sprintf("batch-%03d", i), time.Now().Add(-2*conductor.DefaultAuditMaxSkew))
+				}
+				enqueueBatchAt(t, q, priv, fmt.Sprintf("batch-%03d", older), time.Now())
+				var attempts, accepted int
+				client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+					defer func() { _ = r.Body.Close() }()
+					var u batchUpload
+					if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+						t.Fatal(err)
+					}
+					if u.Envelope.BatchID != fmt.Sprintf("batch-%03d", attempts) {
+						t.Fatal("unexpected attempt order")
+					}
+					attempts++
+					if err := u.Envelope.ValidateForConductorWithPayload(time.Now(), conductor.DefaultAuditMaxSkew, u.Payload); err != nil {
+						if !errors.Is(err, conductor.ErrSkewExceeded) {
+							t.Fatal(err)
+						}
+						body, err := json.Marshal(map[string]string{"error": err.Error()})
+						if err != nil {
+							t.Fatal(err)
+						}
+						return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body))}, nil
+					}
+					accepted++
+					body := auditAckBody(t, u.Envelope, "accepted", status == http.StatusBadRequest)
+					return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})}
+				tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*conductor.DefaultAuditMaxSkew)
+				defer cancel()
+				if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				if attempts != older+1 || accepted != 1 {
+					t.Fatalf("attempts=%d accepted=%d, want %d distinct uploads and one fresh acceptance", attempts, accepted, older+1)
+				}
+				assertStats(t, q, Stats{Dead: older})
+			})
+		})
+	}
+}
+
+func TestTransportRun_RefusalPacing(t *testing.T) {
+	const skew = conductor.DefaultAuditMaxSkew
+	for _, tc := range []struct {
+		status int
+		age    time.Duration
+	}{
+		{http.StatusBadRequest, skew},
+		{http.StatusUnprocessableEntity, -2 * skew},
+		{http.StatusForbidden, 2 * skew},
+		{http.StatusUnauthorized, 2 * skew},
+		{http.StatusTooManyRequests, 2 * skew},
+		{http.StatusServiceUnavailable, 2 * skew},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, priv, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := openTestQueue(t, Config{})
+				for _, id := range []string{"first", "second"} {
+					enqueueBatchAt(t, q, priv, id, time.Now().Add(-tc.age))
+				}
+				var attempts int
+				client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+					defer func() { _ = r.Body.Close() }()
+					attempts++
+					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+				})}
+				tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), defaultTransportDelay/2)
+				defer cancel()
+				if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
+					t.Fatalf("attempts=%d err=%v, want one attempt before cancellation", attempts, err)
+				}
+			})
+		})
+	}
+}
+
 // A request can expire while the worker still has time to deliver both the
 // retry and later batches. Exercise http.Client's actual timeout and wrapping
 // with a virtual clock, including the last attempt at the head of the queue.
@@ -374,7 +496,8 @@ func TestTransportRun_RequestFailure(t *testing.T) {
 							retryAfter = time.Now().Add(time.Second)
 							return nil, r.Context().Err()
 						}
-						return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+						body := auditAckBody(t, upload.Envelope, "accepted", false)
+						return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(body))}, nil
 					}),
 				}
 				tr, err := NewTransport(TransportConfig{
@@ -557,6 +680,7 @@ func TestTransportDeliverOnceDropsAfterMaxAttempts(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write(auditAckBody(t, upload.Envelope, "accepted", false))
 	}))
 	defer srv.Close()
 
@@ -618,14 +742,14 @@ func TestTransportDeliverOnceTransientRecoversBeforeCeiling(t *testing.T) {
 
 	const maxAttempts = 5
 	var attempts int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Fail the first maxAttempts-1 attempts, then succeed exactly at the
 		// last permitted attempt - the boundary that must NOT drop.
 		if atomic.AddInt32(&attempts, 1) < maxAttempts {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusAccepted)
+		acceptTestUpload(t, w, r)
 	}))
 	defer srv.Close()
 
