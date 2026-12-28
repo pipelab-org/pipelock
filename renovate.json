@@ -52,6 +52,14 @@
       "allowedVersions": "!/^3\\.10\\.3$/"
     },
     {
+      "description": "Allow security-fix proposals to override the Prettier deferral; the source-drift check still applies.",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["sdk/verifiers/ts/package.json"],
+      "matchPackageNames": ["prettier"],
+      "matchJsonata": ["isVulnerabilityAlert = true"],
+      "allowedVersions": "*"
+    },
+    {
       "description": "Keep the TypeScript verifier on the Unicode package that supplies its required property modules. Version 2.0.7 omits Binary_Property/Assigned/regex.js, preventing the verifier CLI from starting. Updates require checking the imported modules and cross-language conformance before changing this pin.",
       "matchManagers": ["npm"],
       "matchFileNames": ["sdk/verifiers/ts/**"],
