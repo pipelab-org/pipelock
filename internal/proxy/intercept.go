@@ -2993,8 +2993,13 @@ func newInterceptHandler(
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
 			sseWriter := io.Writer(httpstream.Writer{Writer: w})
-			if ic.Proxy != nil && ic.currentIssuerRuntime() != nil {
-				sseWriter = ic.Proxy.issuedOpaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
+			if ic.Proxy != nil {
+				// Wrap before checking: a reload in between then either fails
+				// the check or clears the store after the writer's start.
+				learning := ic.Proxy.issuedOpaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
+				if ic.currentIssuerRuntime() != nil {
+					sseWriter = learning
+				}
 			}
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, sseWriter, flusher, ic.Scanner, sseOpts)
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)

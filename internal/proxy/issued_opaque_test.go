@@ -40,8 +40,7 @@ func issuedExchange(t *testing.T, first, reply, contentType, second, body string
 	return issuedExchangeWith(t, io.Discard, nil, first, reply, contentType, second, body)
 }
 
-func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), first, reply, contentType, second, body string) bool {
-	t.Helper()
+func issuedConfig() *config.Config {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}, "api.other.example": {"93.184.216.35"}, "code.vendor.example": {"93.184.216.36"}, "other.vendor.example": {"93.184.216.37"}}
@@ -55,6 +54,12 @@ func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), 
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionWarn
 	cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+	return cfg
+}
+
+func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), first, reply, contentType, second, body string) bool {
+	t.Helper()
+	cfg := issuedConfig()
 	if tune != nil {
 		tune(cfg)
 	}
@@ -358,5 +363,145 @@ func TestIssuedOpaqueDensePrefixesStayCheap(t *testing.T) {
 	}
 	if masked[0] != value[0] {
 		t.Fatal("masking changed the first byte")
+	}
+}
+
+// issuedTunnel is an open intercepted connection to one endpoint whose replies
+// stream value, so a test can reload the proxy between or during requests.
+type issuedTunnel struct {
+	t        *testing.T
+	p        *Proxy
+	ic       InterceptContext
+	value    string
+	onStream func()
+}
+
+func newIssuedTunnel(t *testing.T, cfg *config.Config) *issuedTunnel {
+	t.Helper()
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	m := metrics.New()
+	p, err := New(cfg, logger, sc, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	c := &issuedTunnel{t: t, p: p, value: issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")}
+	c.ic = InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "issued", Proxy: p}
+	c.reconnect()
+	return c
+}
+
+func (c *issuedTunnel) reconnect() {
+	c.ic.Config, c.ic.Scanner, c.ic.IssuerRuntime = c.p.cfgPtr.Load(), c.p.scannerPtr.Load(), c.p.issuerCookieRuntime.Load()
+}
+
+func (c *issuedTunnel) reload(change func(*config.Config)) {
+	c.t.Helper()
+	cfg := c.p.cfgPtr.Load().Clone()
+	change(cfg)
+	if !c.p.Reload(cfg, scanner.MustNew(cfg)) {
+		c.t.Fatal("reload failed")
+	}
+}
+
+// send posts body and returns whether it reached the endpoint, and the reply.
+func (c *issuedTunnel) send(body string) (bool, string) {
+	var got []byte
+	half := len(c.value) / 2
+	rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		got, _ = io.ReadAll(r.Body)
+		reply := io.MultiReader(strings.NewReader("data: {\"done\":false}\n\ndata: {\"thoughtSignature\":\""+c.value[:half]), readerFunc(func([]byte) (int, error) {
+			if c.onStream != nil {
+				c.onStream()
+			}
+			return 0, io.EOF
+		}), strings.NewReader(c.value[half:]+"\"}\n\n"))
+		return &http.Response{StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"Content-Type": {"text/event-stream"}}, ContentLength: -1, Body: io.NopCloser(reply), Request: r}, nil
+	})
+	r := httptest.NewRequestWithContext(c.t.Context(), http.MethodPost, "https://api.vendor.example/generate", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	ic := c.ic
+	newInterceptHandler(&ic, rt).ServeHTTP(w, r)
+	return string(got) == body, w.Body.String()
+}
+
+// A reply can still be streaming when the operator turns the setting off, or
+// changes who a session belongs to. What it delivers afterwards must not count.
+func TestIssuedOpaqueStreamAcrossReload(t *testing.T) {
+	off := func(c *config.Config) { c.RequestBodyScanning.IssuerBoundSessionCookies = false }
+	on := func(c *config.Config) { c.RequestBodyScanning.IssuerBoundSessionCookies = true }
+	unrelated := func(c *config.Config) { c.FetchProxy.UserAgent += "x" }
+	identity := func(c *config.Config) {
+		c.Agents = map[string]config.AgentProfile{"other": {SourceCIDRs: []string{"198.51.100.0/24"}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		during []func(*config.Config)
+		want   bool
+	}{
+		{"no reload", nil, true},
+		{"unrelated reload", []func(*config.Config){unrelated}, true},
+		{"turned off", []func(*config.Config){off}, false},
+		{"turned off and on", []func(*config.Config){off, on}, false},
+		{"identity changed", []func(*config.Config){identity}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newIssuedTunnel(t, issuedConfig())
+			c.onStream = func() {
+				for _, change := range tc.during {
+					c.reload(change)
+				}
+			}
+			if ok, reply := c.send(`{"text":"hello"}`); !ok {
+				t.Fatalf("first request was refused: %s", reply)
+			}
+			c.onStream = nil
+			c.reconnect()
+			if ok, reply := c.send(`{"thoughtSignature":"` + c.value + `"}`); ok != tc.want {
+				t.Fatalf("delivered = %v, want %v: %s", ok, tc.want, reply)
+			}
+		})
+	}
+}
+
+// A connection opened before an identity change must not use what a newer one
+// learned, and a match excused just before the change must not be sent.
+func TestIssuedOpaqueRevokedConnection(t *testing.T) {
+	const revoked = "revoked before send"
+	c := newIssuedTunnel(t, issuedConfig())
+	body := `{"thoughtSignature":"` + c.value + `"}`
+	stale := c.ic
+	c.reload(func(cfg *config.Config) {
+		cfg.Agents = map[string]config.AgentProfile{"other": {SourceCIDRs: []string{"198.51.100.0/24"}}}
+	})
+	c.reconnect()
+	for _, b := range []string{`{"text":"hello"}`, body} {
+		if ok, reply := c.send(b); !ok {
+			t.Fatalf("current connection was refused: %s", reply)
+		}
+	}
+	current := c.ic
+	c.ic = stale
+	if ok, reply := c.send(body); ok || strings.Contains(reply, revoked) {
+		t.Fatalf("stale connection: delivered = %v, reply %q, want an ordinary refusal", ok, reply)
+	}
+	c.ic = current
+	cfg := c.p.cfgPtr.Load().Clone()
+	cfg.RequestBodyScanning.IssuerBoundSessionCookies = false
+	attachHTTPTestRunWithAuthorize(t, c.p, c.ic.Config, c.ic.Scanner, 64, func(d ev.Decision) bool {
+		if d.Authorization.Ref == issuedValueRef {
+			c.p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg})
+		}
+		return true
+	})
+	if ok, reply := c.send(body); ok || !strings.Contains(reply, revoked) {
+		t.Fatalf("revoked mid-request: delivered = %v, reply %q", ok, reply)
 	}
 }

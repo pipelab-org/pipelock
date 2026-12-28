@@ -615,19 +615,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 	// that open tunnel from learning new values or excusing matches.
 	t.Run("open_tunnel_stops_learning_and_excusing_after_disable_reload", func(t *testing.T) {
 		blob := issuedRun(7, chance)
-		cfg := testScannerConfig()
-		cfg.DLP.ScanEnv = false
-		cfg.TLSInterception.Enabled = true
-		cfg.DNS.HostOverrides = map[string][]string{host: {"93.184.216.34"}}
-		cfg.RequestBodyScanning.Enabled = true
-		cfg.RequestBodyScanning.ScanHeaders = true
-		cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
-		cfg.RequestBodyScanning.Action = config.ActionWarn
-		cfg.RequestBodyScanning.ContentEntropyEnabled = false
-		cfg.AdaptiveEnforcement.Enabled = false
-		cfg.ResponseScanning.Enabled = true
-		cfg.ResponseScanning.Action = config.ActionWarn
-		cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+		cfg := issuedConfig()
 		logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
 		if err != nil {
 			t.Fatal(err)
@@ -733,19 +721,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var log bytes.Buffer
-				cfg := testScannerConfig()
-				cfg.DLP.ScanEnv = false
-				cfg.DNS.HostOverrides = map[string][]string{host: {"93.184.216.34"}}
-				cfg.TLSInterception.Enabled = true
-				cfg.RequestBodyScanning.Enabled = true
-				cfg.RequestBodyScanning.ScanHeaders = true
-				cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
-				cfg.RequestBodyScanning.Action = config.ActionWarn
-				cfg.RequestBodyScanning.ContentEntropyEnabled = false
-				cfg.AdaptiveEnforcement.Enabled = false
-				cfg.ResponseScanning.Enabled = true
-				cfg.ResponseScanning.Action = config.ActionWarn
-				cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+				cfg := issuedConfig()
 				logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
 				if err != nil {
 					t.Fatal(err)
@@ -857,19 +833,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 		blob := issuedRun(7, chance)
 		for _, hdr := range []string{"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"} {
 			t.Run(hdr, func(t *testing.T) {
-				cfg := testScannerConfig()
-				cfg.DLP.ScanEnv = false
-				cfg.DNS.HostOverrides = map[string][]string{host: {"93.184.216.34"}}
-				cfg.TLSInterception.Enabled = true
-				cfg.RequestBodyScanning.Enabled = true
-				cfg.RequestBodyScanning.ScanHeaders = true
-				cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
-				cfg.RequestBodyScanning.Action = config.ActionWarn
-				cfg.RequestBodyScanning.ContentEntropyEnabled = false
-				cfg.AdaptiveEnforcement.Enabled = false
-				cfg.ResponseScanning.Enabled = true
-				cfg.ResponseScanning.Action = config.ActionWarn
-				cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+				cfg := issuedConfig()
 				logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
 				if err != nil {
 					t.Fatal(err)
@@ -953,19 +917,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 	// an excused request and records exactly one issuer.value exemption.
 	t.Run("signed_egress_evidence_required_end_to_end", func(t *testing.T) {
 		blob := issuedRun(7, chance)
-		cfg := testScannerConfig()
-		cfg.DLP.ScanEnv = false
-		cfg.DNS.HostOverrides = map[string][]string{host: {"93.184.216.34"}}
-		cfg.TLSInterception.Enabled = true
-		cfg.RequestBodyScanning.Enabled = true
-		cfg.RequestBodyScanning.ScanHeaders = true
-		cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
-		cfg.RequestBodyScanning.Action = config.ActionWarn
-		cfg.RequestBodyScanning.ContentEntropyEnabled = false
-		cfg.AdaptiveEnforcement.Enabled = false
-		cfg.ResponseScanning.Enabled = true
-		cfg.ResponseScanning.Action = config.ActionWarn
-		cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+		cfg := issuedConfig()
 		cfg.FlightRecorder.Enabled = true
 		cfg.FlightRecorder.Dir = t.TempDir()
 		cfg.FlightRecorder.RequireReceipts = true
@@ -1050,6 +1002,10 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 	// and bounded.
 	t.Run("store_eviction_and_concurrency", func(t *testing.T) {
 		store := newIssuedOpaqueStore()
+		remember := func(s *issuedOpaqueStore, session, endpoint, field, value string) {
+			_, start, _ := s.snapshotKey()
+			s.remember(start, session, endpoint, field, value)
+		}
 		blobs := make([]string, 8)
 		for i := range blobs {
 			blobs[i] = issuedRun(byte(20+i), chance)
@@ -1062,7 +1018,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 				ep := fmt.Sprintf("api.vendor.example:443/v%d?", id)
 				for i := range 40 {
 					b := blobs[i%len(blobs)]
-					store.remember("sess", ep, "thoughtSignature", b)
+					remember(store, "sess", ep, "thoughtSignature", b)
 					_ = store.issued("sess", ep, "thoughtSignature", b)
 					if i%15 == 0 {
 						store.clear()
@@ -1075,7 +1031,7 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 		// Bucket eviction: fill past issuedOpaqueMaxBuckets + 4 and verify bound.
 		for i := range issuedOpaqueMaxBuckets + 4 {
 			ep := fmt.Sprintf("api.vendor.example:443/ep%d?", i)
-			store.remember("sess", ep, "thoughtSignature", blobs[0])
+			remember(store, "sess", ep, "thoughtSignature", blobs[0])
 		}
 		store.mu.Lock()
 		gotBuckets := len(store.buckets)

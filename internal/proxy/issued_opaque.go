@@ -178,7 +178,9 @@ func issuedOpaqueBucketKey(sessionKey, endpoint string) string {
 	return sessionKey + "\x00" + endpoint
 }
 
-func (s *issuedOpaqueStore) remember(sessionKey, endpoint, field, value string) {
+// remember records a delivered value unless clear ran since the caller read
+// start, so a stream that outlives a policy change teaches nothing.
+func (s *issuedOpaqueStore) remember(start uint64, sessionKey, endpoint, field, value string) {
 	if s == nil || endpoint == "" || field == "" {
 		return
 	}
@@ -187,7 +189,7 @@ func (s *issuedOpaqueStore) remember(sessionKey, endpoint, field, value string) 
 		return
 	}
 	key, gen, active := s.snapshotKey()
-	if !active {
+	if !active || gen != start {
 		return
 	}
 	d := issuedOpaqueDigest(key, field, canonical)
@@ -299,7 +301,11 @@ func (s *issuedOpaqueStore) observeDelivered(sessionKey string, r *http.Request,
 	if s == nil || endpoint == "" || resp.StatusCode/100 != 2 {
 		return w
 	}
-	return &issuedOpaqueWriter{w: w, record: func(field, value string) { s.remember(sessionKey, endpoint, field, value) }}
+	_, start, active := s.snapshotKey()
+	if !active {
+		return w
+	}
+	return &issuedOpaqueWriter{w: w, record: func(field, value string) { s.remember(start, sessionKey, endpoint, field, value) }}
 }
 
 // issuedOpaqueWriter passes an event stream through and records the opaque
@@ -423,7 +429,7 @@ func (w *issuedOpaqueWriter) endEvent() {
 	ok := walkJSONStrings(w.data, func(field, value string, isField bool, _, _ int) {
 		if isField {
 			rpc = rpc || value == "jsonrpc"
-		} else if field != "" && len(value) >= providerOpaqueCiphertextMinBytes {
+		} else if len(value) >= providerOpaqueCiphertextMinBytes {
 			found = append(found, issuedValue{field, value})
 		}
 	})
