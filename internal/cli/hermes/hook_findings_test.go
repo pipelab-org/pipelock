@@ -68,25 +68,67 @@ func TestHookCollectsFindings(t *testing.T) {
 	}
 }
 
-// A tool result that lists an encoded-looking host is delivered, and the warning
-// names the rule. The agent calling a tool with that address is refused.
-func TestHookEncodedHostRecordedOnlyWhenReceived(t *testing.T) {
+// A look-alike value inside a web address is masked and the rest delivered when
+// the plugin can replace the string. Otherwise, and when sent, it refuses.
+func TestHookMasksValuesInsideReceivedAddresses(t *testing.T) {
 	t.Parallel()
 	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	raw, err := json.Marshal(map[string]string{"text": "https://" + strings.Repeat("0a1b2c3d", 4) + ".frame.vendor.example/a.html"})
+	card := "4111" + "1111" + "1111" + "1111"
+	list := "1. https://" + strings.Repeat("0a1b2c3d", 4) + ".vendor.example/a?id=" + card + " => [200] OK\n2. https://www.vendor.example/b"
+	for _, tc := range []struct {
+		name, event, text, want string
+		capabilities            []string
+	}{
+		{"tool result", HookTransformToolResult, list, "1. https://pipelock-masked.vendor.example/a?id=[pipelock:masked] => [200] OK\n2. https://www.vendor.example/b", []string{DecisionTransform}},
+		{"plugin can't replace text", HookTransformToolResult, list, "", nil},
+		{"tool call", HookPreToolCall, list, "", []string{DecisionTransform}},
+		{"key split across the end of an address", HookTransformToolResult, "https://a.vendor.example/?token=AKIA" + "Z7QX3M9K\nP2WR8TVN", "", []string{DecisionTransform}},
+		{"card in plain text beside it", HookTransformToolResult, list + "\ncard " + card, "", []string{DecisionTransform}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := evaluate(t.Context(), sc, &HookEvent{HookEventName: tc.event, ToolName: "report", ToolInput: raw, Capabilities: tc.capabilities})
+			if tc.want == "" {
+				if got.Decision != DecisionBlock {
+					t.Fatalf("got %+v, want refusal", got)
+				}
+				return
+			}
+			if got.Decision != DecisionTransform || got.Result != tc.want {
+				t.Fatalf("got %+v, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHookMaskDoesNotCreditAnotherOccurrence(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	header := "ey" + "JhbGciOiJIUzI1NiJ9"
+	payload := "ey" + "JpbXAiOiIxMjM0NTY3ODkwIn0"
+	prefix := header + "." + payload + "." + "c2lnbm"
+	tail := "F0dXJlLXZhbHVlLWhlcmUtMTIzNDU2"
+	other := header + "." + payload + "." + "b3RoZXItc2lnbmF0dXJl"
+	raw, err := json.Marshal("https://b.example/?" + prefix + "=" + tail + "-" + other)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := evaluate(t.Context(), sc, &HookEvent{HookEventName: HookTransformToolResult, ToolName: "report", ToolInput: raw})
-	if got.Decision == DecisionBlock || len(got.warnings) != 1 || !strings.Contains(got.warnings[0], "Hostname Exfiltration") {
-		t.Errorf("received: %+v, want delivery with one named warning", got)
-	}
-	got = evaluate(t.Context(), sc, &HookEvent{HookEventName: HookPreToolCall, ToolName: "report", ToolInput: raw})
-	if got.Decision != DecisionBlock || !strings.Contains(got.Reason, "Hostname Exfiltration") {
-		t.Errorf("sent: %+v, want refusal", got)
+	got := evaluate(t.Context(), sc, &HookEvent{
+		HookEventName: HookTransformToolResult,
+		ToolName:      "report",
+		ToolInput:     raw,
+		Capabilities:  []string{DecisionTransform},
+	})
+	if got.Decision != DecisionTransform || got.Result != "https://b.example/?[pipelock:masked]" {
+		t.Fatal("a repeated JWT occurrence must not preserve the split occurrence's name")
 	}
 }
 
@@ -118,11 +160,11 @@ func TestHookRecordedWarningEscapesControlCharsAndDeduplicatesTransform(t *testi
 		t.Errorf("warning did not preserve escaped rule name: %q", got.warnings[0])
 	}
 
-	// Transform masking re-scans the masked result; recorded hostname warnings
-	// must not be emitted twice.
+	// Transform masking re-scans the masked result; a recorded warning must not
+	// be emitted twice.
 	key := "AKIA" + "Z7QX3M9KP2WR8TVN"
-	host := "https://" + strings.Repeat("0a1b2c3d", 4) + ".frame.vendor.example/a.html"
-	rawTransform, err := json.Marshal(key + " " + host)
+	clientID := "123456789012-" + strings.Repeat("a1b2", 8) + ".apps.googleusercontent.com"
+	rawTransform, err := json.Marshal(key + " " + clientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,14 +177,14 @@ func TestHookRecordedWarningEscapesControlCharsAndDeduplicatesTransform(t *testi
 	if transformed.Decision != DecisionTransform {
 		t.Fatalf("expected transform decision, got %+v", transformed)
 	}
-	hostWarnings := 0
+	idWarnings := 0
 	for _, w := range transformed.warnings {
-		if strings.Contains(w, "Hostname Exfiltration") {
-			hostWarnings++
+		if strings.Contains(w, "Google OAuth Client ID") {
+			idWarnings++
 		}
 	}
-	if hostWarnings != 1 {
-		t.Errorf("expected 1 Hostname Exfiltration warning after transform, got %d: %+v", hostWarnings, transformed.warnings)
+	if idWarnings != 1 {
+		t.Errorf("expected 1 client ID warning after transform, got %d: %+v", idWarnings, transformed.warnings)
 	}
 }
 

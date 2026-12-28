@@ -508,6 +508,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	// an inbound event would run the exfil checks and emit warn telemetry before
 	// being discarded. Accumulate DLP findings without returning early so
 	// injection scanning also runs when a credential or card was found.
+	var enforced []scanner.TextDLPMatch
 	collectEnforceable := func(dlp scanner.TextDLPResult, scanned string) {
 		if err := dlp.Err(); err != nil {
 			refuse(fmt.Sprintf("pipelock scan failed on %s: %s", surface, err))
@@ -532,6 +533,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		if dir == directionInbound {
 			enforceable = scanner.EnforceableInboundTextDLPMatches(scanned, enforceable)
 		}
+		enforced = append(enforced, enforceable...)
 		for _, match := range enforceable {
 			reason := dlpBlockReason(surface, match)
 			addReason(reason)
@@ -608,6 +610,18 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 			decision = HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason}
 			decision.warnings = append(checked.warnings, reason)
 			return decision
+		}
+		if masking {
+			if masked, rules := sc.MaskReceivedURLValues(ctx, text); len(rules) > 0 && scanner.MaskCovers(enforced, rules) {
+				raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
+				checked := scanCombinedViews(ctx, sc, hookScanViews{
+					text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true,
+				}, surface, dir)
+				if checked.Decision == "" && ctx.Err() == nil {
+					reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
+					return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
+				}
+			}
 		}
 		return blockDecision(strings.Join(reasons, "; "))
 	}

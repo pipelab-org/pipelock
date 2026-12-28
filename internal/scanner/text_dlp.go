@@ -1692,19 +1692,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 			break
 		}
 		if res := s.checkSubdomainEntropy(host.host); !res.Allowed {
-			// Resolving such a name is what leaks. Reading a tool result that
-			// lists one doesn't, and ordinary pages do, so it is only recorded.
-			// The agent opening it is scanned as sent text and still refused.
-			// A streamed reply (scanSecretLeak set) can be written by the model
-			// and rendered by its client, so it keeps enforcing.
-			received := decodes.receivedText() && !opts.scanSecretLeak
 			matches = append(matches, TextDLPMatch{
-				PatternName:       textDLPHostnameExfil,
-				Severity:          "high",
-				Encoded:           "subdomain",
-				informational:     received,
-				nonSecretEvidence: received,
-				span:              newMatchSpan(host.start, host.end, host.viewLabel, textDLPHostnameExfil, "", ""),
+				PatternName: textDLPHostnameExfil,
+				Severity:    "high",
+				Encoded:     "subdomain",
+				span:        newMatchSpan(host.start, host.end, host.viewLabel, textDLPHostnameExfil, "", ""),
 			})
 			break // one hostname-exfil finding is sufficient
 		}
@@ -2013,8 +2005,8 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				Bundle:                              p.bundle,
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
-				informational:                       p.publicIdentifier && decodes.receivedText(),
-				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
+				informational:                       p.publicIdentifier,
+				nonSecretEvidence:                   p.publicIdentifier,
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
@@ -2097,8 +2089,8 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 				Bundle:                              p.bundle,
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
-				informational:                       p.publicIdentifier && decodes.receivedText(),
-				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
+				informational:                       p.publicIdentifier,
+				nonSecretEvidence:                   p.publicIdentifier,
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
@@ -2598,8 +2590,13 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 		// enforcing pattern happens to use the reserved notice name.
 		k := key{name: m.PatternName, encoded: m.Encoded, partialNotice: m.informational && m.PatternName == PartialEncodedContentPattern, nonSecret: m.nonSecretEvidence}
 		if i, ok := index[k]; ok {
+			critical := (!result[i].IsInformational() && result[i].Severity == config.SeverityCritical) || (!m.IsInformational() && m.Severity == config.SeverityCritical)
 			if result[i].IsInformational() && !m.IsInformational() {
 				result[i] = m
+			}
+			// A same-name rule must not conceal a whole-message critical veto.
+			if critical {
+				result[i].Severity = config.SeverityCritical
 			}
 			if !result[i].IsInformational() && m.IsInformational() {
 				continue

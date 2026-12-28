@@ -409,7 +409,7 @@ func TestScanGenericSSEStream_DLPSecretTerminates(t *testing.T) {
 }
 
 // A client can render an image link in a streamed reply, and looking the host up
-// is the leak. The same link in a tool result is only recorded.
+// is the leak.
 func TestScanGenericSSEStream_EncodedHostInReplyTerminates(t *testing.T) {
 	link := "![x](https://" + strings.Repeat("0a1b2c3d", 4) + ".vendor.example/p.png)"
 	sc := testA2AScanner(t)
@@ -417,10 +417,6 @@ func TestScanGenericSSEStream_EncodedHostInReplyTerminates(t *testing.T) {
 	err := ScanGenericSSEStream(t.Context(), strings.NewReader("data: {\"text\":\""+link+"\"}\n\n"), &out, nil, sc, enabledSSECfg())
 	if !errors.Is(err, ErrSSEStreamFinding) || out.Len() != 0 {
 		t.Fatalf("streamed reply: err=%v out=%q, want it terminated", err, out.String())
-	}
-	verdict := ScanResponse([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"`+link+`"}]}}`), sc)
-	if scanner.HasEnforcingMatch(verdict.DLPMatches) || !scanner.ContainsHostnameExfilMatch(verdict.DLPMatches) {
-		t.Fatalf("tool result: findings=%+v, want it recorded only", verdict.DLPMatches)
 	}
 }
 

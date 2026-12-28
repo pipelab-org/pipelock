@@ -86,7 +86,7 @@ The **full** column reflects what the plugin scans once enabled; the plugin path
 
 ### Direction-aware DLP
 
-The exfil-class DLP checks — environment-variable and file-secret **value** matching, which detect a secret the proxy holds appearing in text — run only on **outbound** surfaces, where a secret could actually leave: a tool call's arguments (`pre_tool_call`). On **inbound** surfaces — an operator→agent message (`pre_gateway_dispatch`) and a tool result flowing back to the agent (`transform_tool_result`) — those checks are skipped, because a value the agent is *receiving* is not exfiltration. Inbound surfaces still get any wording rules that are on, plus the generic DLP detectors (regex patterns, seed phrases, canary tokens). A hostname that looks encoded, such as an ad frame's, is only logged as a `Hostname Exfiltration` warning on both inbound surfaces and doesn't block, because the data would leave when the name is looked up, not when it's read. `pre_tool_call` still blocks it. A Google OAuth client ID is logged the same way. The Hermes hook also applies a narrow inbound-only precision filter for AWS Access ID matches that exist only because whitespace collapse joined lowercase OCR/prose into a key-shaped string. Other findings still enforce. The inbound masking rules below can remove eligible plaintext AWS spans; outbound findings always block. This prevents an operator message or a local file read that happens to contain an env value (a path, a config setting) from false-positively blocking the agent, without weakening exfiltration protection on the outbound path. Outbound exfil detection is unchanged.
+The exfil-class DLP checks — environment-variable and file-secret **value** matching, which detect a secret the proxy holds appearing in text — run only on **outbound** surfaces, where a secret could actually leave: a tool call's arguments (`pre_tool_call`). On **inbound** surfaces — an operator→agent message (`pre_gateway_dispatch`) and a tool result flowing back to the agent (`transform_tool_result`) — those checks are skipped, because a value the agent is *receiving* is not exfiltration. Inbound surfaces still get any wording rules that are on, plus the generic DLP detectors (regex patterns, seed phrases, canary tokens, hostname exfiltration); only the agent's-own-secret value match is direction-scoped. The Hermes hook also applies a narrow inbound-only precision filter for AWS Access ID matches that exist only because whitespace collapse joined lowercase OCR/prose into a key-shaped string. Findings outside that precision filter still enforce. The inbound masking rules below can remove eligible plaintext AWS spans; outbound findings always block. This prevents an operator message or a local file read that happens to contain an env value (a path, a config setting) from false-positively blocking the agent, without weakening exfiltration protection on the outbound path. Outbound exfil detection is unchanged.
 
 The hook runs any wording rules that are on even when DLP has already found a credential or card. A block reason lists every distinct enforceable finding returned by the scans, including DLP and injection findings together. Scan failures still block, and informational findings still produce warnings.
 
@@ -103,13 +103,18 @@ metadata is scanned separately and remains block-only.
 Masking applies when the finding comes from the plain `dlp_normalized` view of
 the exact delivered string. The hook masks every AWS-pattern match it finds in
 that raw string, line breaks included, then scans the masked string again and
-refuses the whole result if a blocking finding remains, so a key that only appears
+refuses the whole result if any finding remains, so a key that only appears
 after normalization is never masked into delivery. Structured hook values have no
 proven string replacement contract and remain block-only. Strings containing
 JSON text can be masked in place; the hook doesn't decode and re-encode that
 JSON. Encoded keys, zero-width or other normalization changes, cards, other
-credential patterns, seeds and canaries still block.
+credential patterns, seeds and canaries still block, except inside a web address as described below.
 Whitespace/subdomain siblings of a plain AWS match must disappear after masking.
+
+The hook also masks look-alike values inside web addresses, such as card-shaped
+ad IDs, `token=` parameters and encoded hostname labels, under the same rules as
+[MCP results](../configuration.md#response-scanning). A hostname finding blocks
+only when it can't be masked.
 
 The hook re-scans the entire replacement using inbound DLP enforcement and
 any wording rules that are on. Any remaining enforceable finding, scan error, or incomplete
