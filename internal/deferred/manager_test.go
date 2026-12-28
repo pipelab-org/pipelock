@@ -1965,3 +1965,72 @@ func TestJournalUnconfirmedAllowBlocksOtherAppends(t *testing.T) {
 		t.Fatalf("after correction pending=%d, err=%v", len(pending), err)
 	}
 }
+
+// A complete corrective row on a locked journal supersedes the unconfirmed allow
+// even if that correction loses only its own trailing newline.
+func TestJournalUnconfirmedAllowClearsOnUnterminatedCorrection(t *testing.T) {
+	refused := HeldAction{DeferID: "one", ActionID: "call"}
+	other := HeldAction{DeferID: "two", ActionID: "other"}
+	for _, tc := range []struct {
+		name        string
+		correction  func() journalEntry
+		wantPending int
+	}{
+		{
+			name: "refusal pending without newline",
+			correction: func() journalEntry {
+				e := journalEntryFromHeld(refused, StateAdmissionRejected, SourceCancel)
+				e.RefusalPending = true
+				return e
+			},
+			wantPending: 1,
+		},
+		{
+			name: "resolved block without newline",
+			correction: func() journalEntry {
+				return journalEntryFromHeld(refused, StateResolvedBlock, SourceCancel)
+			},
+			wantPending: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal")
+			file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			m := NewManager(Config{JournalPath: path})
+			m.UseLockedJournal(file)
+			for _, held := range []HeldAction{refused, other} {
+				if err := m.appendJournal(journalEntryFromHeld(held, StateHeld, "")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allow := journalEntryFromHeld(refused, StateResolvedAllow, SourceApproval)
+			allowRow, err := json.Marshal(allow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.writeJournalRow(shortJournalWriter{file, len(allowRow)}, allow, append(allowRow, '\n')); !errors.Is(err, io.ErrShortWrite) {
+				t.Fatalf("short allow write: %v", err)
+			}
+			corr := tc.correction()
+			corrRow, err := json.Marshal(corr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			corrData := append(append([]byte{'\n'}, corrRow...), '\n')
+			if err := m.writeJournalRow(shortJournalWriter{file, len(corrData) - 1}, corr, corrData); !errors.Is(err, io.ErrShortWrite) {
+				t.Fatalf("short correction write: %v", err)
+			}
+			if err := m.RecordRestartRecovery(other); err != nil {
+				t.Fatalf("unrelated append after unterminated correction: %v", err)
+			}
+			pending, err := PendingJournal(path)
+			if err != nil || len(pending) != tc.wantPending {
+				t.Fatalf("pending=%d, err=%v, want %d", len(pending), err, tc.wantPending)
+			}
+		})
+	}
+}

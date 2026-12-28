@@ -1126,7 +1126,8 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 // The caller holds journalMu.
 func (m *Manager) writeJournalRow(w io.Writer, entry journalEntry, data []byte) error {
 	n, err := w.Write(data)
-	if n == len(data) && m.correctsUnconfirmedAllow(entry) {
+	completeCorrection := n == len(data) || (m.journalFile != nil && n == len(data)-1)
+	if completeCorrection && m.correctsUnconfirmedAllow(entry) {
 		m.unconfirmedAllow = ""
 	}
 	if n == len(data)-1 && entry.State == StateResolvedAllow {
