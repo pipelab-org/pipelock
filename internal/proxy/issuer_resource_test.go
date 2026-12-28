@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -1237,9 +1238,13 @@ func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
 		{"hashed images", "", "", 400, 400, 400 - full},
 		{"budget still bounds late files", "", "", 3 * full, 2 * full, full},
 		{"relative to a base", `<base href="/shop/">`, "", 400, 400, 400 - full},
-		// The Location takes one path slot, so the last link has no evidence
-		// and no link may be taken as covered.
-		{"location spends the link budget", "", "/upload?part=1", full, full, full},
+		// A Location takes one path slot, and one link for each query value.
+		// The links it displaces have no evidence, so they stay candidates.
+		{"location takes a link slot", "", "/upload", full, full, 1},
+		{"location and more files", "", "/upload?part=1", 400, 400, 400 - full + 1},
+		{"location with query values", "", "/upload?part=1&part=2&part=3", 400, 400, 400 - full + 3},
+		{"location that keeps the page query", "", "#top", 400, 400, 400 - full + 2},
+		{"location spends every link", "", "/upload?" + strings.Repeat("part=1&", full), 400, full, full},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, ic := newResourceStore(t)
@@ -1253,7 +1258,7 @@ func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
 				_, _ = fmt.Fprintf(&page, `<img src="%s">`, strings.TrimPrefix(path(i), drop))
 			}
 			body := []byte(page.String())
-			resp := &http.Response{Request: &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/")}, Header: http.Header{"Content-Type": {"text/html"}}, StatusCode: http.StatusOK, Body: http.NoBody}
+			resp := &http.Response{Request: &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/?a=1&b=2")}, Header: http.Header{"Content-Type": {"text/html"}}, StatusCode: http.StatusOK, Body: http.NoBody}
 			if tc.location != "" {
 				resp.StatusCode = http.StatusCreated
 				resp.Header.Set("Location", tc.location)
@@ -1293,17 +1298,25 @@ func TestResourcePendingDeliveryNamesLateFiles(t *testing.T) {
 	proof := issuerDeliveryProof{cleanEnforced: true}
 	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
 	target := mustIssuerQueryURL(t, late)
-	finish := ic.beginResourceDelivery(resp, body, &proof)
-	if store.resourcePathIssued(session, target) {
-		t.Fatal("a pending page granted evidence")
-	}
-	got := make(chan bool, 1)
-	go func() { got <- store.resourcePathIssuedContext(t.Context(), session, target) }()
-	recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
-	finish()
-	if !<-got {
-		t.Fatal("a request for a late file did not wait for its page")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		finish := ic.beginResourceDelivery(resp, body, &proof)
+		if store.resourcePathIssued(session, target) {
+			t.Fatal("a pending page granted evidence")
+		}
+		got := make(chan bool, 1)
+		go func() { got <- store.resourcePathIssuedContext(t.Context(), session, target) }()
+		synctest.Wait() // the request is blocked, or has already answered
+		select {
+		case <-got:
+			t.Fatal("a request for a late file did not wait for its page")
+		default:
+		}
+		recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
+		finish()
+		if !<-got {
+			t.Fatal("the delivered page did not admit the waiting request")
+		}
+	})
 }
 
 func TestResourcePendingDeliveryLateFilesWithLocation(t *testing.T) {

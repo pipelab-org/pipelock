@@ -513,13 +513,21 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 }
 
 // recordedLinks returns the links whose paths the delivered recorder is certain
-// to keep as link evidence. A Location is recorded first and can spend part of
-// that budget, so a response carrying one promises none of its links.
+// to keep as link evidence. It records a Location first, which can spend one path
+// slot and, for each of its query values, one link.
 func recordedLinks(resp *http.Response, links []string) []string {
+	spent := 0
 	if location, _ := issuerLocationReference(resp); location != "" {
-		return nil
+		spent = 1
+		if ref, err := resp.Request.URL.Parse(location); err == nil {
+			values := 0
+			for _, value := range ref.Query() {
+				values += len(value)
+			}
+			spent = max(spent, values)
+		}
 	}
-	return links
+	return links[:max(0, min(len(links), issuerCookieMaxSetCookies-spent))]
 }
 
 // lateSameOriginFiles returns the files an HTML document declares on its own
