@@ -1232,6 +1232,10 @@ func TestPNGCompressedTextAllowance(t *testing.T) {
 		return slices.Concat(bare[:header], slices.Concat(chunks...), bare[header:])
 	}
 	pad := strings.Repeat("a", 30<<10)
+	var dense string // text that barely compresses
+	for sum := sha256.Sum256(nil); len(dense) < 60<<10; sum = sha256.Sum256(sum[:]) {
+		dense += base64.RawStdEncoding.EncodeToString(sum[:])
+	}
 	for _, kind := range []string{"zTXt", "iTXt"} {
 		body := build(chunk(kind, pad+"end marker"))
 		if len(body) > 2<<10 {
@@ -1242,6 +1246,9 @@ func TestPNGCompressedTextAllowance(t *testing.T) {
 		requireExtractedImageMetadata(t, build(chunk(kind, pad), chunk(kind, pad+"end marker")), "end marker")
 		plain := pngChunk(t, "iTXt", []byte("Comment\x00\x00\x00\x00\x00"+strings.Repeat("caption ", 10<<10)))
 		requireExtractedImageMetadata(t, build(plain, chunk(kind, pad+"end marker")), "end marker")
+		// Dense text adds little when unpacked, so chunk order can't matter.
+		requireExtractedImageMetadata(t, build(chunk(kind, pad), chunk(kind, dense+"end marker")), "end marker")
+		requireExtractedImageMetadata(t, build(chunk(kind, dense), chunk(kind, pad+"end marker")), "end marker")
 		many := build(chunk(kind, pad), chunk(kind, pad), chunk(kind, pad))
 		if _, _, err := responseImageMetadata(many); err == nil || !strings.Contains(err.Error(), "exceeds the inspection limit") {
 			t.Errorf("%s chunks that unpack past the shared allowance: error = %v", kind, err)

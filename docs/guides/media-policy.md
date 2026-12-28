@@ -137,8 +137,9 @@ When prompt-injection wording rules are on, Pipelock also reads the text in an
 image, including JPEG application segments and PNG text fields, and applies the
 response action to a match. The reverse proxy reads images up to
 `max_image_bytes`; with media policy off, it reads images up to 1 MiB and passes
-larger ones unread. A PNG whose compressed text unpacks to more than 64 KiB and
-more than the file's own size is refused, because Pipelock can't read all of it.
+larger ones unread. Unpacking a PNG's compressed text may add up to 64 KiB, or
+the file's own size if that's larger. Pipelock refuses a PNG that goes past that,
+because it can't read all of the text.
 WebSocket binary frames aren't read for wording.
 
 ## Image metadata stripping

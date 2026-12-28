@@ -54,14 +54,14 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 		case "tEXt", "eXIf":
 			appendImageMetadata(&metadata, payload)
 		case "zTXt":
-			decoded, err := decodePNGCompressedText(payload, remaining)
+			decoded, err := decodePNGCompressedText(payload, len(payload)+remaining)
 			if err != nil {
 				return nil, fmt.Errorf("PNG zTXt metadata: %w", err)
 			}
 			remaining -= min(remaining, max(0, len(decoded)-len(payload)))
 			appendImageMetadata(&metadata, decoded)
 		case "iTXt":
-			decoded, err := decodePNGInternationalText(payload, remaining)
+			decoded, err := decodePNGInternationalText(payload, len(payload)+remaining)
 			if err != nil {
 				return nil, fmt.Errorf("PNG iTXt metadata: %w", err)
 			}
