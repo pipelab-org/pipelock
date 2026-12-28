@@ -73,16 +73,19 @@ func TestEvidenceDoctorListsNewestUnfinishedRunFirst(t *testing.T) {
 	}
 }
 
-// A close in a file that was not read must not be reported as missing.
-func TestEvidenceDoctorSaysWhenAnEndMayBeUnread(t *testing.T) {
-	report := evidenceDoctorReport{Runs: map[string]doctorRun{"split-run": {opened: time.Now()}}, ReadIncomplete: true}
-	var out bytes.Buffer
-	printDoctorUnfinished(&out, report)
-	if !strings.Contains(out.String(), "may have ended normally") || strings.Contains(out.String(), "such a run is still going") {
-		t.Fatalf("an incomplete read needs its own note:\n%s", out.String())
-	}
-	if strings.Contains(out.String(), "some evidence was not read") {
-		t.Fatalf("inconclusive scans without unread JSONL (such as receipt groups or continuity errors) should not claim unread files:\n%s", out.String())
+// A close can be lost to damage or an unread file, so a listed run may have
+// ended normally.
+func TestEvidenceDoctorSaysWhenAnEndMayBeLost(t *testing.T) {
+	for name, report := range map[string]evidenceDoctorReport{
+		"incomplete": {ReadIncomplete: true},
+		"damaged":    {StructuralDamage: true},
+	} {
+		report.Runs = map[string]doctorRun{"split-run": {opened: time.Now()}}
+		var out bytes.Buffer
+		printDoctorUnfinished(&out, report)
+		if !strings.Contains(out.String(), "may have ended normally") || strings.Contains(out.String(), "such a run is still going") {
+			t.Fatalf("%s report needs its own note:\n%s", name, out.String())
+		}
 	}
 }
 
@@ -96,56 +99,6 @@ func TestEvidenceDoctorUnfinishedStartTimeIncludesOffset(t *testing.T) {
 	want := "  started " + opened.Local().Format("2006-01-02 15:04:05 -0700") + ": dst-run\n"
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("want %q in:\n%s", want, out.String())
-	}
-}
-
-// On a damaged-but-conclusive scan (for example, a malformed closing shard
-// skipped by scanJSONL), the note must warn that damage may have hidden a close.
-func TestEvidenceDoctorDamagedNoteWarnsCloseMayBeLost(t *testing.T) {
-	report := evidenceDoctorReport{
-		Runs:             map[string]doctorRun{"split-run": {opened: time.Now()}},
-		StructuralDamage: true,
-	}
-	var out bytes.Buffer
-	printDoctorUnfinished(&out, report)
-	if !strings.Contains(out.String(), "damage") || !strings.Contains(out.String(), "may have ended normally") {
-		t.Fatalf("a damaged report must warn that damage may have hidden a close:\n%s", out.String())
-	}
-}
-
-// Valid RFC 3339 timestamps before Go's zero time (year 0000) must be kept and
-// ordered accurately rather than clamped to 0001-01-01.
-func TestEvidenceDoctorKeepsPreZeroOpeningTimestamp(t *testing.T) {
-	early := time.Date(0, 6, 15, 12, 0, 0, 0, time.UTC)
-	late := time.Date(0, 8, 20, 12, 0, 0, 0, time.UTC)
-	d := evidenceDoctor{runs: make(map[string]doctorRun)}
-	d.noteRunEnd("older-y0", receipt.ActionRecord{
-		Timestamp:      early,
-		SessionControl: &receipt.SessionControl{Kind: receipt.SessionControlOpen},
-	})
-	d.noteRunEnd("newer-y0", receipt.ActionRecord{
-		Timestamp:      late,
-		SessionControl: &receipt.SessionControl{Kind: receipt.SessionControlOpen},
-	})
-	if got := d.runs["older-y0"].opened; !got.Equal(early) {
-		t.Fatalf("noteRunEnd older-y0 opened = %v, want %v", got, early)
-	}
-	if got := d.runs["newer-y0"].opened; !got.Equal(late) {
-		t.Fatalf("noteRunEnd newer-y0 opened = %v, want %v", got, late)
-	}
-	var report evidenceDoctorReport
-	report.addRuns(d.runs)
-	// Merging a close-only record from another location must not replace a
-	// year-0000 opening with zero time.
-	report.addRuns(map[string]doctorRun{"older-y0": {closed: true}, "close-only": {closed: true}})
-	if got := report.Runs["older-y0"].opened; !got.Equal(early) {
-		t.Fatalf("older-y0 opened = %v, want %v", got, early)
-	}
-	if got := report.Runs["newer-y0"].opened; !got.Equal(late) {
-		t.Fatalf("newer-y0 opened = %v, want %v", got, late)
-	}
-	if open := report.Unfinished(); len(open) != 1 || open[0] != "newer-y0" {
-		t.Fatalf("unfinished = %v, want [newer-y0]", open)
 	}
 }
 

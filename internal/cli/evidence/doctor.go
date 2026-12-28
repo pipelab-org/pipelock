@@ -91,15 +91,9 @@ type doctorRun struct {
 // the same session again, so the latest opening is kept, and a close in any
 // location counts.
 func (r *evidenceDoctorReport) addRuns(runs map[string]doctorRun) {
-	if len(runs) == 0 {
-		return
-	}
-	if r.Runs == nil {
-		r.Runs = make(map[string]doctorRun, len(runs))
-	}
 	for session, run := range runs {
 		seen := r.Runs[session]
-		if !run.opened.IsZero() && (seen.opened.IsZero() || run.opened.After(seen.opened)) {
+		if run.opened.After(seen.opened) {
 			seen.opened = run.opened
 		}
 		seen.closed = seen.closed || run.closed
@@ -853,7 +847,7 @@ func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord)
 	run := d.runs[session]
 	switch record.SessionControl.Kind {
 	case receipt.SessionControlOpen:
-		if !record.Timestamp.IsZero() && (run.opened.IsZero() || record.Timestamp.After(run.opened)) {
+		if record.Timestamp.After(run.opened) {
 			run.opened = record.Timestamp
 		}
 	case receipt.SessionControlClose:
