@@ -148,7 +148,7 @@ Examples:
 
 			if cfg.FlightRecorder.RequireReceipts && cfg.FlightRecorder.EffectiveReceiptFormat() != config.ReceiptFormatV3 {
 				selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir)
-				if selectErr == nil && !selected {
+				if selectErr != nil || !selected {
 					if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
 						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s\n", platformErr)
 					}

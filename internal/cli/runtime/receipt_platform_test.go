@@ -65,6 +65,11 @@ func TestPlatformLegacyRequiredReceiptStartupAndReload(t *testing.T) {
 	if s.currentConfig().FlightRecorder.RequireReceipts {
 		t.Fatal("rejected reload published required setting")
 	}
+	// Moving to v3 at the same time is a restart, not a platform limit.
+	candidate.FlightRecorder.ReceiptFormat = config.ReceiptFormatV3
+	if err := s.Reload(candidate); err == nil || !strings.Contains(err.Error(), "restart required") {
+		t.Fatalf("reload to v3 = %v, want restart required", err)
+	}
 }
 
 func TestWindowsRequiredReceiptV3Runtime(t *testing.T) {

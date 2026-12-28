@@ -303,3 +303,42 @@ func TestWindowsEvidenceMissingFileIsNotExist(t *testing.T) {
 		t.Fatalf("file in place of a directory = %v, want a visible error", err)
 	}
 }
+
+// Another start's probe holds the lock exclusively for a moment. A writer
+// waits for it; an offline ceremony still refuses at once.
+func TestWindowsEvidenceWriterWaitsForProbe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "writer.lock")
+	open := func() *os.File {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	probe, writer, ceremony := open(), open(), open()
+	if locked, err := tryLockEvidenceFileForExpiry(probe); err != nil || !locked {
+		t.Fatalf("probe lock: %t, %v", locked, err)
+	}
+	if err := tryLockEvidenceFileForCeremonyWrite(ceremony); !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		t.Fatalf("ceremony presence during a probe = %v, want an immediate refusal", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- lockEvidenceFileForWrite(writer) }()
+	select {
+	case err := <-done:
+		t.Fatalf("writer did not wait for the probe: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := unlockEvidenceFile(probe); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("writer after the probe: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("writer still waiting after the probe released its lock")
+	}
+}

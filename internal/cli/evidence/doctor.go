@@ -908,8 +908,8 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			continue
 		}
 		// A live or unprobeable writer may still be closing. A missing lock file is
-		// taken as no writer: a writer keeps its lock file, copied evidence has none,
-		// and Windows can't probe one that is present. Probe before reading, so a
+		// taken as no writer: a writer keeps its lock file and copied evidence has
+		// none. Probe before reading, so a
 		// stopped writer's bytes are final. A log that verifies has its signed close, so
 		// it needs no such proof. The snapshot is what catches a rewrite after that
 		// verify returns.

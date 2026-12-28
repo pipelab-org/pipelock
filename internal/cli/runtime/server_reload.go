@@ -91,11 +91,6 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// Candidate normalization and lapse must never mutate an active or caller-
 	// owned config, including when the candidate is rejected later.
 	newCfg = newCfg.Clone()
-	if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil {
-		if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
-			return fmt.Errorf("rejected: %w", platformErr)
-		}
-	}
 	if credentialErr := newCfg.ResolveRuntimeCredentials(); credentialErr != nil {
 		rejectErr := fmt.Errorf("rejected: invalid config reload: %w", credentialErr)
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
@@ -169,6 +164,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	if oldCfg != nil {
 		if err := checkReceiptFormatReload(oldCfg.FlightRecorder, newCfg.FlightRecorder, s.receiptWriter != nil); err != nil {
 			return err
+		}
+	}
+	// After the format check, so a reload that also asks for v3 is told to
+	// restart instead of being told that legacy receipts can't do this here.
+	if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil {
+		if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+			rejectErr := fmt.Errorf("rejected: %w", platformErr)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+			return rejectErr
 		}
 	}
 	if s.receiptWriter != nil {

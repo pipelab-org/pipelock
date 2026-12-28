@@ -454,7 +454,7 @@ an older producer.
 
 ### Windows evidence locks
 
-Windows writers and offline ceremonies coordinate through `LockFileEx`. Presence locks use a reserved byte beyond evidence data so readers can inspect a live file. Writer probes distinguish a busy writer from an unexpected lock error; an error is reported rather than silently skipping predecessor verification. After a crash, Windows may take time to release locks. A restart that encounters a held lock refuses ownership; retry after the previous process has exited and Windows has released its handles. Older evidence folders need no format migration. Stop older Windows writers before upgrading: versions without evidence ownership locks cannot participate in the new coordination.
+Windows writers and offline ceremonies coordinate through `LockFileEx`. Presence locks use a reserved byte beyond evidence data so readers can inspect a live file. Writer probes distinguish a busy writer from an unexpected lock error; an error is reported rather than silently skipping predecessor verification. After a crash, Windows may take a moment to release locks. Until then, a receipt group or v3 start refuses the folder, so retry it, and a single-chain start leaves that run unlinked. Older evidence folders need no format migration. Stop older Windows writers before upgrading: versions without evidence ownership locks cannot participate in the new coordination.
 
 ### Windows file-permission enforcement
 
@@ -542,7 +542,7 @@ The command also acquires an exclusive lock on the evidence directory from
 before verification through endorsement publication. A running recorder holds
 the conflicting writer lock, so the command refuses to proceed even if the
 chain happens to end in a close receipt. Platforms without cross-process
-ceremony locking fail closed. Windows uses a persistent `writer-evidence-directory.lock` file inside the evidence directory for this coordination; keep it in place. The output
+ceremony locking fail closed. Windows uses a persistent `writer-evidence-directory.lock` file inside the evidence directory for this coordination; keep it in place, and run the command where that folder is writable. The output
 directory must support hard links so create-only publication stays atomic and
 never exposes a partially written signed artifact.
 

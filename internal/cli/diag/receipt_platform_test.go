@@ -41,4 +41,19 @@ func TestPlatformLegacyRequiredReceiptDiagnostics(t *testing.T) {
 	if !strings.Contains(out.String(), "[WARNING] flight_recorder.require_receipts") {
 		t.Fatalf("check hid platform warning: %s", out.String())
 	}
+
+	// A folder that can't be inspected doesn't silence the warning.
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body = strings.Replace(body, fmt.Sprintf("%q", cfg.FlightRecorder.Dir), fmt.Sprintf("%q", blocked), 1)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	_ = cmd.Execute() // the unusable folder may fail the check on its own
+	if !strings.Contains(out.String(), "[WARNING] flight_recorder.require_receipts") {
+		t.Fatalf("check hid platform warning for an unreadable folder: %s", out.String())
+	}
 }

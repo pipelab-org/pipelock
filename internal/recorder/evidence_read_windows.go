@@ -22,7 +22,8 @@ func supportsEvidenceCeremonyLock() bool {
 }
 
 func tryLockEvidenceFileForCeremonyWrite(f *os.File) error {
-	return lockEvidenceFileForWrite(f)
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, evidencePresenceOffset())
 }
 
 // validateEvidenceFileAccess permits evidence access through the Windows
@@ -38,9 +39,11 @@ func evidencePresenceOffset() *windows.Overlapped {
 	return &windows.Overlapped{OffsetHigh: 0x7ffffffe}
 }
 
+// lockEvidenceFileForWrite advertises a live writer. It waits: another start's
+// probe can hold the byte exclusively for a moment, and failing there would
+// cost the writer its evidence.
 func lockEvidenceFileForWrite(f *os.File) error {
-	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY,
-		0, 1, 0, evidencePresenceOffset())
+	return windows.LockFileEx(windows.Handle(f.Fd()), 0, 0, 1, 0, evidencePresenceOffset())
 }
 
 func lockEvidenceAppend(f *os.File) error {
