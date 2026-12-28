@@ -301,7 +301,12 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 		ShellPrivateLiterals:  shellEvent,
 	})
 	if err != nil {
-		return fmt.Errorf("create scanner: %w", err)
+		const problem = "the checks could not start"
+		id := refusals.recordProblem(problem)
+		writeResponse(stdout, cursorResponse{
+			Permission: decisionDeny, UserMessage: refusals.forPerson("pipelock: "+problem, id), AgentMessage: refusals.forAgent("pipelock: "+problem, id),
+		})
+		return nil
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)

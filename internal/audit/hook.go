@@ -27,7 +27,6 @@ type HookRefusal struct {
 	Tool           string
 	Scanner        string
 	Reason         string
-	Rule           bool     // Reason names the tool policy rules that matched
 	PolicyRules    []string // deciding mcp_tool_policy.rules names, if any
 	SecretPatterns []string // deciding DLP secret pattern names, if any
 	Unfinished     bool     // DLP stopped at a decode or inspection limit, with no secret found
@@ -47,32 +46,19 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 	if err != nil {
 		return fmt.Errorf("encode hook refusal: %w", err)
 	}
-	policyRules := refusal.PolicyRules
-	if len(policyRules) == 0 && refusal.Rule && refusal.Reason != "" {
-		policyRules = []string{refusal.Reason}
-	}
-	secretPatterns := refusal.SecretPatterns
-	if len(secretPatterns) == 0 && !refusal.Unfinished && HookFoundSecret(refusal.Scanner) && refusal.Reason != "" && len(policyRules) == 0 {
-		secretPatterns = []string{refusal.Reason}
-	}
-	pattern, hint, blockClass := "", "", ""
+	// The shared advice for a secret is about web addresses, which a hook does
+	// not check, so a refused secret gets its pattern name and no advice.
+	pattern, hint, blockClass := strings.Join(refusal.SecretPatterns, ", "), "", ""
 	if refusal.Unfinished {
 		blockClass = BlockClassInfrastructureError
 	}
 	switch {
-	case len(policyRules) > 0:
-		hint = "This matched mcp_tool_policy.rules in your Pipelock config: " + strings.Join(policyRules, ", ") + ". If you did not want this action, there is nothing to change."
-		if len(secretPatterns) > 0 {
-			pattern = strings.Join(secretPatterns, ", ")
-		}
+	case len(refusal.PolicyRules) > 0:
+		hint = "This matched mcp_tool_policy.rules in your Pipelock config: " + strings.Join(refusal.PolicyRules, ", ") + ". If you did not want this action, there is nothing to change."
 	case refusal.Unfinished:
 		guidance, _ := scannerpkg.GuidanceForResultWithPatterns(refusal.Scanner, refusal.Reason, []string{refusal.Reason})
 		hint = guidance.OperatorKnob
-	case len(secretPatterns) > 0:
-		// The shared advice for a secret is about web addresses, which a hook
-		// does not check. The pattern name is what helps here.
-		pattern = strings.Join(secretPatterns, ", ")
-	default:
+	case pattern == "":
 		hint = scannerpkg.OperatorHintForResult(refusal.Scanner, refusal.Reason)
 	}
 	newLogEntry(logger.zl.Warn(), EventBlocked).

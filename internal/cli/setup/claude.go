@@ -247,7 +247,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 		ShellPrivateLiterals:  shellEvent,
 	})
 	if err != nil {
-		return fmt.Errorf("create scanner: %w", err)
+		return refuse("pipelock: the checks could not start", refusals.recordProblem("the checks could not start"))
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
