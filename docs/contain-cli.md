@@ -677,9 +677,9 @@ sudo pipelock contain doctor
 
 Read the client result and the direct network check separately. For example, the proxy can allow a request and the site can answer HTTP 404. Checks 2–4 still fail because the requested page was missing. The status alone doesn't identify who sent it. Check Pipelock logs for a matching decision and confirm the URL should return HTTP 2xx or 3xx.
 
-If a client exits before reporting an HTTP status, check gateway health (check 1), then compare the client error with the logs. For example, curl exit 60 means certificate verification failed. Exit 77 means curl couldn't read the certificate authority bundle. Check that the agent can read the configured file.
+If a client exits before reporting an HTTP status, check gateway health (check 1), then compare the client error with the logs. For example, curl exit 60 means certificate verification failed. Exit 77 means curl couldn't read the certificate authority bundle. Check that the agent can read the configured file. To rebuild it, run `sudo pipelock contain ca-refresh`.
 
-The optional `class` field gives context when a check can identify a cause or offer a compatibility hint. An unclassified failure still counts toward exit code 1.
+The optional `class` field gives context when a check can identify a cause or offer a compatibility hint. `infra` means a local setup problem, a certificate problem or a check that couldn't get enough evidence. `proxy-compat` is the hint from check 6. An unclassified failure still counts toward exit code 1.
 
 Checks:
 

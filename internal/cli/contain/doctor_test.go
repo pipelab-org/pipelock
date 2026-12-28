@@ -527,7 +527,7 @@ func TestCheckCurlThroughProxy(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (77) could not load", 77, nil })
 		res := checkCurlThroughProxy(t.Context(), env)
 		if res.status != statusFail || res.class != classInfra || !strings.Contains(res.detail, "CA bundle") ||
-			!strings.Contains(res.remediation, env.caBundlePath) {
+			!strings.Contains(res.remediation, env.caBundlePath) || !strings.Contains(res.remediation, "ca-refresh") {
 			t.Fatalf("unexpected CA file diagnosis: %+v", res)
 		}
 	})
@@ -1169,8 +1169,11 @@ func TestDoctorClientResults(t *testing.T) {
 				{"502", 0, statusFail, classNone, "HTTP 502"},
 				{"CONNECT failed\n000", 1, statusFail, classNone, "exit 1"},
 				{"error 200", 7, statusFail, classNone, "exit 7"},
-				{"weird-output", 0, statusFail, classInfra, "HTTP status"},
-				{"000", 0, statusFail, classInfra, "HTTP status"},
+				{"999", 0, statusFail, classNone, "received HTTP 999"},
+				{"weird-output", 0, statusFail, classInfra, "HTTP status code: weird-output"},
+				{"000", 0, statusFail, classInfra, "HTTP status code: 000"},
+				{"1000", 0, statusFail, classInfra, "HTTP status code: 1000"},
+				{"", 0, statusFail, classInfra, "HTTP status code: no output"},
 			} {
 				env := newDoctorEnv(t, func([]string) (string, int, error) { return tc.out, tc.exit, nil })
 				got := check.run(t.Context(), env)

@@ -864,8 +864,13 @@ func clientProbeResult(tool, route, out string, code int) doctorResult {
 			"check gateway health (check 1) and Pipelock logs for this request. For HTTPS, also check certificate trust")
 	}
 	status, ok := trailingHTTPCode(out)
-	if !ok || status < 100 || status > 599 {
-		return fail(classInfra, tool+" produced no valid HTTP status code",
+	// Some servers send codes above 599. The client still received a response.
+	if !ok || status < 100 || status > 999 {
+		output := oneLine(out)
+		if output == "" {
+			output = "no output"
+		}
+		return fail(classInfra, fmt.Sprintf("%s produced no valid HTTP status code: %s", tool, output),
 			"check the client installation and its output, then rerun the check")
 	}
 	if !is2xx3xx(status) {
@@ -915,7 +920,7 @@ func checkCurlThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	case 77:
 		return fail(classInfra,
 			fmt.Sprintf("curl could not read the CA bundle (exit 77): %s", oneLine(out)),
-			"check that the agent can read a valid CA bundle at "+env.caBundlePath)
+			"check that the agent can read a valid CA bundle at "+env.caBundlePath+". To rebuild it, run pipelock contain ca-refresh")
 	}
 	return clientProbeResult("curl", "the proxy", out, code)
 }
