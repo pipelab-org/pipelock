@@ -1,0 +1,157 @@
+// Copyright 2026 Pipelab
+// SPDX-License-Identifier: Apache-2.0
+
+package evidence
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+)
+
+func sessionFile(dir, id string) string {
+	return filepath.Join(dir, "evidence-"+id+"-000000.jsonl")
+}
+
+// ageSession makes a recording look last written some time ago.
+func ageSession(t *testing.T, dir, id string, ago time.Duration) {
+	t.Helper()
+	at := time.Now().Add(-ago)
+	if err := os.Chtimes(sessionFile(dir, id), at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeTimedSession writes a recording whose records happened at the given
+// ages. A negative request age means the record is a session start or stop.
+func writeTimedSession(t *testing.T, dir string, priv ed25519.PrivateKey, id string, changed time.Duration, requests ...time.Duration) {
+	t.Helper()
+	now, prev := time.Now().UTC(), receipt.GenesisHash
+	var out bytes.Buffer
+	if len(requests) == 0 {
+		requests = []time.Duration{-changed}
+	}
+	for i, ago := range requests {
+		ar := receipt.ActionRecord{
+			Version: receipt.ActionRecordVersion, ActionID: receipt.NewActionID(), ActionType: receipt.ActionRead,
+			Timestamp: now.Add(-ago.Abs()), Principal: testPrincipal, Actor: testActorAlpha, Target: testTarget,
+			PolicyHash: testPolicyHash, Verdict: config.ActionAllow, SessionID: id, Transport: testTransport,
+			ChainPrevHash: prev, ChainSeq: uint64(i),
+		}
+		if ago < 0 {
+			ar.SessionControl = &receipt.SessionControl{Kind: receipt.SessionControlClose, Close: &receipt.SessionClose{CloseReason: "test"}}
+		}
+		r, err := receipt.Sign(ar, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := receipt.ReceiptHash(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detail, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, err := json.Marshal(recorder.Entry{
+			Version: 1, Sequence: uint64(i), Timestamp: ar.Timestamp, SessionID: id, Type: "action_receipt",
+			Transport: testTransport, Summary: "test", Detail: json.RawMessage(detail), PrevHash: prev, Hash: hash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(&out, "%s\n", line)
+		prev = hash
+	}
+	if err := os.WriteFile(sessionFile(dir, id), out.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageSession(t, dir, id, changed)
+}
+
+func TestViewPicksTheMostRecentRequest(t *testing.T) {
+	_, priv := genKey(t)
+	const hour = time.Hour
+	for _, tc := range []struct {
+		name  string
+		setup func(dir string)
+		want  string
+		note  string
+	}{
+		{"later start without a request does not win", func(dir string) {
+			writeTimedSession(t, dir, priv, "a-empty-start", 1*hour)
+			writeTimedSession(t, dir, priv, "m-requests", 3*hour, 4*hour)
+			writeTimedSession(t, dir, priv, "z-old", 8*hour, 9*hour)
+		}, "m-requests", "most recent request"},
+		{"later write with an older request does not win", func(dir string) {
+			writeTimedSession(t, dir, priv, "long-running", 1*hour, 9*hour, -1*hour)
+			writeTimedSession(t, dir, priv, "stopped", 2*hour, 3*hour)
+		}, "stopped", "most recent request"},
+		{"no request anywhere", func(dir string) {
+			writeTimedSession(t, dir, priv, "a-older", 5*hour)
+			writeTimedSession(t, dir, priv, "b-newer", 1*hour)
+		}, "b-newer", "no session holds a request"},
+		{"unreadable recording is not picked over a readable one", func(dir string) {
+			writeTimedSession(t, dir, priv, "a-older", 5*hour)
+			if err := os.WriteFile(sessionFile(dir, "bad"), []byte("not json\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "a-older", "1 session(s) could not be read"},
+		{"unreadable recording is reported", func(dir string) {
+			writeTimedSession(t, dir, priv, "good", 3*hour, 3*hour)
+			if err := os.WriteFile(sessionFile(dir, "bad"), []byte("not json\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "good", "1 session(s) could not be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.setup(dir)
+			var note bytes.Buffer
+			cmd := Cmd()
+			cmd.SetErr(&note)
+			got, err := resolveSession(cmd, resolveTestEvidenceLocation(t, dir), "")
+			if err != nil || got != tc.want {
+				t.Fatalf("session = %q, %v, want %q", got, err, tc.want)
+			}
+			if !strings.Contains(note.String(), tc.note) || !strings.Contains(note.String(), fmt.Sprintf("%q", tc.want)) {
+				t.Fatalf("note = %s", note.String())
+			}
+			// The free viewer names the session it renders and no other.
+			for _, id := range []string{"a-empty-start", "m-requests", "z-old", "long-running", "stopped", "a-older", "b-newer", "good"} {
+				if id != tc.want && strings.Contains(note.String(), id) {
+					t.Fatalf("note names another session %q: %s", id, note.String())
+				}
+			}
+		})
+	}
+}
+
+func TestIsRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ar   receipt.ActionRecord
+		want bool
+	}{
+		{"web request", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "forward", Target: "https://api.vendor.example"}, true},
+		{"tool call", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_stdio", Target: "read_file"}, true},
+		{"client opening", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_stdio", Target: "initialize"}, false},
+		{"client listing tools", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_upstream", Target: "tools/list"}, false},
+		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
+		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
+	} {
+		if got := isRequest(tc.ar); got != tc.want {
+			t.Errorf("%s: %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}

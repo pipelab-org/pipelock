@@ -343,6 +343,7 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	t.Parallel()
 	_, priv := genKey(t)
 	dir := emitMultiSessionDir(t, priv)
+	ageSession(t, dir, "bravo", time.Hour)
 
 	var stdout, stderr bytes.Buffer
 	cmd := Cmd()
@@ -366,7 +367,6 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	}
 
 	// The rendered HTML must NOT contain the other agent's actor.
-	// "alpha" sorts first, so its actor (agent-alpha) is picked.
 	sessions, err := recorder.ListSessions(dir)
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)
@@ -374,7 +374,7 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	if len(sessions) < 2 {
 		t.Fatalf("expected 2 sessions, got %d", len(sessions))
 	}
-	// "alpha" < "bravo" alphabetically, so sessions[0]="alpha" is rendered.
+	// "bravo" changed an hour earlier, so "alpha" is rendered.
 	// agent-bravo (the other actor) must NOT appear in the HTML.
 	if strings.Contains(html, testActorBravo) {
 		t.Errorf("output should NOT contain non-selected agent %q", testActorBravo)

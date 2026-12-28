@@ -788,6 +788,8 @@ pipelock verify-receipt --chain ./recorder --whole-recorder --require-seal --key
 pipelock evidence view --receipt-dir ./recorder --trusted-signer file=./keys/flight-recorder-signing.key.pub --out office-report.html
 ```
 
+Without `--session`, the report shows the recording with the most recent request. Every proxy start makes its own recording, so a start with no requests, or an MCP client that only connected, doesn't count. The command prints which one it chose.
+
 Use a fresh output filename each time. Only open the new report in your browser if both commands succeeded. Look for a valid, sealed chain and **Signatures verify** against the trusted key. A readable report marked **Unverified** shows recorded events. It can't verify them for you. Without the trusted key or a complete check, say what you observed and leave verification open. A record marked **unverifiable** sits at or after a break in the chain. Don't rely on it.
 
 The verifier's **Anchor** line reports signed checkpoints in the recorder. The offline viewer doesn't check separate inclusion proofs, so it always shows **Not anchored**, even when the signatures verify. That label alone can't tell you whether a separate proof exists. See [Anchoring receipts](receipt-verification.md#anchoring-receipts).

@@ -90,7 +90,7 @@ cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "",
 		"flight-recorder evidence directory holding action receipts")
 	cmd.Flags().StringVar(&opts.sessionID, "session", "",
-		"session ID to render; if omitted, uses the single or first session")
+		"session ID to render; if omitted, uses the one with the most recent request")
 	cmd.Flags().StringVar(&opts.locationID, "location", "", "location path relative to the evidence directory")
 	cmd.Flags().StringArrayVar(&opts.trustedSigners, "trusted-signer", nil,
 		"trusted receipt signing key as comma-separated kv pairs: "+
@@ -474,9 +474,8 @@ func validateReceiptDir(dir string) (string, error) {
 }
 
 // resolveSession picks the single session to render. If --session is set,
-// use it. Otherwise list sessions: if exactly one, use it; if multiple,
-// pick the first alphabetically and print a note that multi-agent console
-// is available in Pro.
+// use it. Otherwise pick the one with the most recent request, and say which
+// one it is and what else is there.
 func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, explicit string) (string, error) {
 	sessionsResult, err := recorder.ListSessionsBoundedResultResolved(location, 0)
 	if err != nil {
@@ -499,13 +498,12 @@ func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, expl
 	if len(sessions) == 1 {
 		return sessions[0], nil
 	}
-	// Multiple sessions: pick the first, note multi-agent is Pro.
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-		"pipelock: note: %d sessions found in the evidence directory; "+
-			"rendering only session %q. The multi-agent cross-agent console "+
-			"is available in Pipelock Pro.\n",
-		len(sessions), sessions[0])
-	return sessions[0], nil
+	best, unread, err := latestActivity(location, sessions)
+	if err != nil {
+		return "", err
+	}
+	printSessionChoice(cmd.ErrOrStderr(), best, len(sessions), unread)
+	return best.id, nil
 }
 
 func resolveServeSession(dir, explicit string) (string, error) {
