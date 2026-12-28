@@ -5,6 +5,8 @@ package scanner
 
 import (
 	"context"
+	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
@@ -255,5 +257,44 @@ func TestAWSAccessID_JoinedUppercasePrefixRunsIntoWords(t *testing.T) {
 				t.Fatalf("Clean = %v, want %v (matches %d)", r.Clean, tc.clean, len(r.Matches))
 			}
 		})
+	}
+}
+
+func TestAWSAccessIDCapitalRegexAndFullDLPDecode(t *testing.T) {
+	t.Parallel()
+	if builtinDLPJoinedValidatorForRegex(config.AWSAccessIDCapitalRegex) == nil {
+		t.Fatal("AWSAccessIDCapitalRegex must carry the AWS joined validator")
+	}
+	const capitalRule = "AWS Access ID in capitals"
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{{
+		Name:     capitalRule,
+		Regex:    config.AWSAccessIDCapitalRegex,
+		Severity: config.SeverityCritical,
+	}}
+	// Without FullDLPDecode, a core AWS Access ID match inside URL userinfo
+	// closes the segment decode gate and hides a segment-encoded capital key.
+	// With FullDLPDecode, segment decoding stays open and finds the capital key.
+	key := "AKIA" + awsJoinedTail
+	b64PctKey := base64.StdEncoding.EncodeToString([]byte("%41%4B%49%41" + key[4:]))
+	text := "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64PctKey
+
+	full, err := NewWithOptions(cfg, Options{FullDLPDecode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	if !slices.ContainsFunc(full.ScanTextForDLP(t.Context(), text).Findings(), func(m TextDLPMatch) bool {
+		return m.PatternName == capitalRule
+	}) {
+		t.Fatalf("FullDLPDecode scanner missed segment-encoded capital key behind URL userinfo core match")
+	}
+	// Capital prose still obeys the joined-word boundary check.
+	if slices.ContainsFunc(full.ScanTextForDLP(t.Context(), "THE CANVAS RENDERING CONTEXT IS READY").Findings(), func(m TextDLPMatch) bool {
+		return m.PatternName == capitalRule
+	}) {
+		t.Fatal("capital prose falsely matched AWSAccessIDCapitalRegex")
 	}
 }

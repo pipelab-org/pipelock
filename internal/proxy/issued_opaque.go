@@ -514,7 +514,10 @@ func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool
 		if isField || !issued(field, value) {
 			return
 		}
-		canonical, _ := canonicalBase64(value)
+		canonical, valid := canonicalBase64(value)
+		if !valid {
+			return
+		}
 		raw, err := base64.RawStdEncoding.DecodeString(canonical)
 		if err != nil {
 			return
@@ -566,13 +569,22 @@ func keepOriginalOrder(masked, original []bodyDLPViews) bool {
 const capitalAWSKeyPattern = "AWS Access ID in capitals"
 
 // capitalAWSKeyScanner adds one rule to the ordinary scan: the key pattern in
-// the only letter case AWS issues.
+// the only letter case AWS issues. Unrelated heuristics (seed phrases, URL
+// userinfo entropy, subdomain entropy) stay off and FullDLPDecode keeps segment
+// and split-hex decoding running after any unrelated core or userinfo match, so
+// no decoy finding can mask a segment-encoded capital key.
 var capitalAWSKeyScanner = sync.OnceValues(func() (*scanner.Scanner, error) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
+	cfg.FetchProxy.Monitoring.EntropyThreshold = 0
+	cfg.FetchProxy.Monitoring.SubdomainEntropyThreshold = 0
+	cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
+	off := false
+	cfg.SeedPhraseDetection.Enabled = &off
+	cfg.ResponseScanning.Enabled = false
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = []config.DLPPattern{{Name: capitalAWSKeyPattern, Regex: config.AWSAccessIDCapitalRegex, Severity: config.SeverityCritical}}
-	return scanner.New(cfg)
+	return scanner.NewWithOptions(cfg, scanner.Options{FullDLPDecode: true})
 })
 
 // bodyHoldsCapitalAWSKey scans the body as it was sent, nothing masked, for a
@@ -590,11 +602,21 @@ func bodyHoldsCapitalAWSKey(ctx context.Context, req BodyScanRequest, in issuedO
 	if texts := in.original.ProviderOpaqueTexts; len(texts) > 0 {
 		views = append(slices.Clip(views), bodyDLPViews{texts: texts, cards: texts})
 	}
-	// The scan's own decoding skips text packed among binary bytes.
-	views = append(slices.Clip(views), bodyDLPViews{texts: decoded})
+	hasCapital := func(viewCtx context.Context, view bodyDLPViews, allowSigV4 bool) bool {
+		found := scanBodyTextViewsForDLPWithAudience(viewCtx, sc, view, req.suppressTarget(), nil, nil, allowSigV4, nil, in.surface, nil)
+		return scanner.HasInspectionLimit(found) || slices.ContainsFunc(found, func(m scanner.TextDLPMatch) bool { return m.PatternName == capitalAWSKeyPattern })
+	}
 	for _, view := range views {
-		found := scanBodyTextViewsForDLPWithAudience(scanCtx, sc, view, req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)
-		if scanner.HasInspectionLimit(found) || slices.ContainsFunc(found, func(m scanner.TextDLPMatch) bool { return m.PatternName == capitalAWSKeyPattern }) {
+		if hasCapital(scanCtx, view, in.allowEmbeddedSigV4) {
+			return true
+		}
+	}
+	// The scan's own decoding skips text packed among binary bytes. Embedded
+	// SigV4 routes apply only to top-level request fields, and decoded values
+	// carry their own compression carrier boundaries.
+	if len(decoded) > 0 {
+		decodedCtx := scanner.WithStructuredCompressionSources(scanCtx, decoded)
+		if hasCapital(decodedCtx, bodyDLPViews{texts: decoded}, false) {
 			return true
 		}
 	}

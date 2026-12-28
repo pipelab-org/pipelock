@@ -1302,6 +1302,9 @@ func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, op
 // not refused at a decode bound: exfiltration is an outbound threat, and
 // large legitimate downloads must keep their delivery contract.
 func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
+	if s.fullDLPDecode {
+		opts.fullDecode = true
+	}
 	if decodes == nil && s.hasDLPKeywords() {
 		decodes = &decodingMemo{scanCtx: ctx, compressionSource: &compressionSourceRef{text: text}}
 	}

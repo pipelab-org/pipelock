@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
@@ -1241,6 +1242,247 @@ func TestIssuedOpaqueRound6Regressions(t *testing.T) {
 		}
 		if elapsed > 30*time.Second {
 			t.Errorf("large hostile body took %s, expected < 30s", elapsed)
+		}
+	})
+}
+
+func TestIssuedOpaqueRound7Regressions(t *testing.T) {
+	const host = "api.vendor.example"
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	chance := "aKiA" + "q9W8e7R6t5Y4u3I2"
+	chanceBytes, err := base64.StdEncoding.DecodeString(chance + "Zm9v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noise := make([]byte, 240)
+	_, _ = rand.NewChaCha8([32]byte{31}).Read(noise)
+	doc := []byte(issuedRun(13, "")[:240] + "\naws_access_key_id=" + key + "\n")
+	encodedGzip := base64.StdEncoding.EncodeToString(makeGzipBytes(t, doc))
+	b64PctKey := base64.StdEncoding.EncodeToString([]byte("%41%4B%49%41" + key[4:]))
+	b64HTMLKey := base64.StdEncoding.EncodeToString([]byte("&#65;KIA" + key[4:]))
+	b64B64Gzip := base64.StdEncoding.EncodeToString([]byte(encodedGzip))
+	b64QPKey := base64.StdEncoding.EncodeToString([]byte("=41=4B=49=41" + key[4:]))
+	bip39 := strings.Repeat("abandon ", 11) + "about"
+
+	// 1. End-to-end bypass (both scans active, default action: block and warn):
+	// inside an issued value's decoded bytes, a URL userinfo (core AWS match or
+	// high-entropy userinfo), BIP-39 seed phrase, or high-entropy subdomain
+	// before a segment-encoded capital AWS key closes textDLPDecodeGate in
+	// capitalAWSKeyScanner and skips decodePositionedTextSegmentsSkip,
+	// delivering a real capital AWS key.
+	t.Run("end_to_end_decoded_gate_masking_must_block", func(t *testing.T) {
+		cfg := testScannerConfig()
+		cfg.DLP.ScanEnv = false
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		decoys := []struct {
+			name   string
+			prefix string
+		}{
+			{"url_userinfo_core_aws", "https://akia" + "1234567890abcdef@e.example/?a=1 "},
+			{"url_userinfo_entropy", "https://u:9xK2mP7qR4vW8nZ1bC5fJ3hL6tY0dS@e.example/?a=1 "},
+			{"bip39_seed_phrase", "k=1 " + bip39 + " "},
+			{"hostname_exfil", "https://x9k2mp7qr4vw8nz1bc5fj3hl6ty0ds.vendor.example/?a=1 "},
+		}
+		payloads := []struct {
+			name string
+			enc  string
+		}{
+			{"b64_pct_key", b64PctKey},
+			{"b64_html_key", b64HTMLKey},
+			{"b64_b64_gzip", b64B64Gzip},
+			{"b64_qp_key", b64QPKey},
+		}
+		for _, action := range []string{config.ActionWarn, config.ActionBlock} {
+			for _, d := range decoys {
+				for _, p := range payloads {
+					t.Run(action+"/"+d.name+"/"+p.name, func(t *testing.T) {
+						raw := slices.Concat(noise, chanceBytes, []byte(" "+d.prefix+p.enc+" "))
+						value := base64.StdEncoding.EncodeToString(raw)
+						if _, ok := isIssuedOpaqueCandidate(value); !ok {
+							t.Fatal("fixture is not an issued candidate")
+						}
+						_, r := scanRequestBody(t.Context(), BodyScanRequest{
+							Body: strings.NewReader(`{"sig":"` + value + `"}`), ContentType: "application/json",
+							Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: action,
+							IssuedOpaque: func(_, v string) bool { return v == value },
+						})
+						if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+							t.Errorf("real capital AWS key in decoded %s behind %s was delivered (action=%s)", p.name, d.name, action)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	// 2. Attacking scan (1) (bodyHoldsCapitalAWSKey) directly on plain JSON
+	// fields that main refuses for a capital AWS key: unrelated findings inside
+	// capitalAWSKeyScanner must not short-circuit segment decoding.
+	t.Run("capital_scan_alone_must_not_short_circuit_on_decoys", func(t *testing.T) {
+		val := issuedRun(7, chance)
+		cases := []struct {
+			name string
+			note string
+			tune func(*config.Config)
+		}{
+			{
+				name: "url_userinfo_entropy_b64_pct",
+				note: "https://u:9xK2mP7qR4vW8nZ1bC5fJ3hL6tY0dS@e.example/?a=1 " + b64PctKey,
+				tune: func(c *config.Config) { c.FetchProxy.Monitoring.EntropyThreshold = 0 },
+			},
+			{
+				name: "url_userinfo_core_aws_b64_pct",
+				note: "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64PctKey,
+			},
+			{
+				name: "bip39_seed_b64_html",
+				note: "k=1 " + bip39 + " " + b64HTMLKey,
+				tune: func(c *config.Config) { off := false; c.SeedPhraseDetection.Enabled = &off },
+			},
+			{
+				name: "hostname_exfil_b64_b64_gzip",
+				note: "https://x9k2mp7qr4vw8nz1bc5fj3hl6ty0ds.vendor.example/?a=1 " + b64B64Gzip,
+				tune: func(c *config.Config) {
+					c.FetchProxy.Monitoring.SubdomainEntropyExclusions = []string{"vendor.example"}
+				},
+			},
+			{
+				name: "url_userinfo_core_aws_b64_qp",
+				note: "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64QPKey,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testScannerConfig()
+				cfg.DLP.ScanEnv = false
+				if tc.tune != nil {
+					tc.tune(cfg)
+				}
+				sc := scanner.MustNew(cfg)
+				t.Cleanup(sc.Close)
+
+				body := []byte(`{"s":"` + val + `","note":"` + tc.note + `"}`)
+				plain := []byte(`{"s":"` + issuedRun(7, "") + `","note":"` + tc.note + `"}`)
+				req := BodyScanRequest{
+					ContentType: "application/json", Host: host, Path: "/generate",
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+				}
+				req.Body = bytes.NewReader(plain)
+				_, ordinary := scanRequestBody(t.Context(), req)
+				if !shouldHardBlockBodyCriticalDLP(ordinary, host, cfg) {
+					t.Fatalf("baseline ordinary scan did not hard-block %s", tc.name)
+				}
+				original := extractBodyTextForDLP(body, req)
+				in := issuedOpaqueRescan{buf: body, original: original, surface: "body"}
+				if !bodyHoldsCapitalAWSKey(t.Context(), req, in, bodyDLPExtractionViews(body, original, nil), nil) {
+					t.Errorf("bodyHoldsCapitalAWSKey missed capital AWS key behind %s that ordinary scan hard-blocks", tc.name)
+				}
+			})
+		}
+	})
+
+	// 3. A SigV4 presigned URL packed inside an issued value's decoded bytes
+	// must NOT inherit the outer route's allowEmbeddedSigV4 carve-out.
+	t.Run("sigv4_inside_decoded_issued_value_must_block", func(t *testing.T) {
+		cfg := testScannerConfig()
+		cfg.DLP.ScanEnv = false
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		today := time.Now().UTC()
+		sigV4URL := "https://bucket.s3.amazonaws.com/f?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" +
+			key + "/" + today.Format("20060102") + "/us-east-1/s3/aws4_request&X-Amz-Date=" +
+			today.Format("20060102") + "T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=" +
+			strings.Repeat("a", 64)
+		raw := slices.Concat(noise, chanceBytes, []byte(" "+sigV4URL+" "))
+		value := base64.StdEncoding.EncodeToString(raw)
+		if _, ok := isIssuedOpaqueCandidate(value); !ok {
+			t.Fatal("fixture is not an issued candidate")
+		}
+		route := config.RequestBodySigV4CredentialRoute{
+			Host:         host,
+			Path:         "/generate",
+			Methods:      []string{http.MethodPost},
+			ContentTypes: []string{"application/json"},
+			Expires:      today.AddDate(0, 0, 7).Format(time.DateOnly),
+			Reason:       "test route",
+			Owner:        "test",
+		}
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body:                  strings.NewReader(`{"sig":"` + value + `"}`),
+			ContentType:           "application/json",
+			Scheme:                "https",
+			Method:                http.MethodPost,
+			Host:                  host,
+			Path:                  "/generate",
+			EntropyRoutePath:      "/generate",
+			MaxBytes:              1 << 20,
+			Scanner:               sc,
+			Action:                config.ActionWarn,
+			SigV4CredentialRoutes: []config.RequestBodySigV4CredentialRoute{route},
+			IssuedOpaque:          func(_, v string) bool { return v == value },
+		})
+		if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+			t.Errorf("SigV4 presigned URL packed inside decoded bytes of issued value was excused")
+		}
+		// Directly check bodyHoldsCapitalAWSKey on decoded bytes with allowEmbeddedSigV4=true:
+		// decoded blobs are already a decoded layer and must not inherit top-level SigV4 scrubbing.
+		in := issuedOpaqueRescan{
+			buf:                []byte(`{"sig":"` + value + `"}`),
+			surface:            "body",
+			allowEmbeddedSigV4: true,
+		}
+		req := BodyScanRequest{ContentType: "application/json", Host: host, Path: "/generate", MaxBytes: 1 << 20}
+		if !bodyHoldsCapitalAWSKey(t.Context(), req, in, nil, []string{" " + sigV4URL + " "}) {
+			t.Errorf("bodyHoldsCapitalAWSKey scrubbed a SigV4 URL inside decoded issued bytes")
+		}
+	})
+
+	// 4. A sibling JSON field whose text is a prefix of an embedded TAR
+	// carrier inside an issued value's decoded bytes (TAR's ustar magic sits at
+	// byte 257, so the prefix field itself is clean) must not hide that carrier
+	// from atCarrierBoundary when scanning decoded.
+	t.Run("decoded_encoded_tar_with_prefix_sibling_field", func(t *testing.T) {
+		cfg := testScannerConfig()
+		cfg.DLP.ScanEnv = false
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		gzDoc := makeGzipBytes(t, doc)
+		var tbuf bytes.Buffer
+		tw := tar.NewWriter(&tbuf)
+		if err := tw.WriteHeader(&tar.Header{Name: "creds.txt.gz", Mode: 0o600, Size: int64(len(gzDoc))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(gzDoc); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		encodedTar := base64.StdEncoding.EncodeToString(tbuf.Bytes())
+		bigNoise := make([]byte, 6000)
+		_, _ = rand.NewChaCha8([32]byte{42}).Read(bigNoise)
+		raw := slices.Concat(bigNoise, chanceBytes, []byte(" "+encodedTar+" "))
+		value := base64.StdEncoding.EncodeToString(raw)
+		if _, ok := isIssuedOpaqueCandidate(value); !ok {
+			t.Fatalf("fixture is not an issued candidate (len=%d entropy=%.2f strict=%v ci=%v)", len(value), scanner.ShannonEntropy(value), strictIssuedAWSAccessIDRe.MatchString(value), caseInsensitiveIssuedAWSAccessIDRe.MatchString(value))
+		}
+		prefix := encodedTar[:24]
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body:         strings.NewReader(`{"p":"` + prefix + `","sig":"` + value + `"}`),
+			ContentType:  "application/json",
+			Host:         host,
+			Path:         "/generate",
+			MaxBytes:     1 << 20,
+			Scanner:      sc,
+			Action:       config.ActionWarn,
+			IssuedOpaque: func(_, v string) bool { return v == value },
+		})
+		if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+			t.Errorf("real capital AWS key in decoded encoded tar was hidden by sibling prefix field %q", prefix)
 		}
 	})
 }

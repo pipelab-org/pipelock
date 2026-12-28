@@ -376,6 +376,7 @@ type Scanner struct {
 	inertSegments             *inertSegments
 	dlpMatchingLiterals       *matchingLiterals
 	dlpCardPatternIndices     []int
+	fullDLPDecode             bool
 	entropyThreshold          float64
 	subdomainEntropyThreshold float64
 	entropyMinLen             int
@@ -665,6 +666,11 @@ type Options struct {
 	// at the core SSRF floor. The shell decision refuses a metadata or
 	// link-local literal before that scan.
 	ShellPrivateLiterals bool
+	// FullDLPDecode keeps text-DLP segment and split-hex decoding running
+	// after another detector matches. Used by callers that inspect one
+	// configured pattern alongside the immutable core floor so an unrelated
+	// core or URL-userinfo finding cannot mask a segment-encoded match.
+	FullDLPDecode bool
 }
 
 func New(cfg *config.Config) (*Scanner, error) {
@@ -741,6 +747,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		nestedURLResolveBudget:      defaultNestedURLResolveBudget,
 		pathEntropyExempt:           buildPathEntropyExempt(cfg),
 		destinationGrants:           grants,
+		fullDLPDecode:               opts.FullDLPDecode,
 	}
 	if opts.ShellPrivateLiterals {
 		s.shellPrivateCIDRs = shellPrivateLiteralNets
