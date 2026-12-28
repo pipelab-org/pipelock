@@ -1180,8 +1180,9 @@ func TestDoctorClientResults(t *testing.T) {
 				if got.status != tc.status || got.class != tc.class || !strings.Contains(got.detail, tc.detail) {
 					t.Errorf("output %q, exit %d: %+v", tc.out, tc.exit, got)
 				}
-				if tc.status == statusFail && tc.class == classNone && !strings.Contains(got.remediation, "logs") {
-					t.Errorf("unattributed failure needs a log check: %+v", got)
+				if tc.status == statusFail && tc.class == classNone &&
+					(!strings.Contains(got.remediation, "logs") || !strings.Contains(got.remediation, "URL")) {
+					t.Errorf("unattributed failure needs URL and log checks: %+v", got)
 				}
 			}
 		})

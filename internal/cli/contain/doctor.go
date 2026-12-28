@@ -861,7 +861,7 @@ func clientProbeResult(tool, route, out string, code int) doctorResult {
 	if code != 0 {
 		return fail(classNone,
 			fmt.Sprintf("%s request failed (exit %d): %s", tool, code, oneLine(out)),
-			"check gateway health (check 1) and Pipelock logs for this request. For HTTPS, also check certificate trust")
+			"check the requested URL, gateway health (check 1) and Pipelock logs for this request. For HTTPS, also check certificate trust")
 	}
 	status, ok := trailingHTTPCode(out)
 	// Some servers send codes above 599. The client still received a response.
