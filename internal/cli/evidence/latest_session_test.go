@@ -43,6 +43,12 @@ func writeTimedSession(t *testing.T, dir string, priv ed25519.PrivateKey, id str
 // writeTimedSessionAs gives the records to the named agents in turn.
 func writeTimedSessionAs(t *testing.T, dir string, priv ed25519.PrivateKey, id string, actors []string, changed time.Duration, requests ...time.Duration) {
 	t.Helper()
+	writeEditedSession(t, dir, priv, id, actors, nil, changed, requests...)
+}
+
+// writeEditedSession lets a test change each record before it is signed.
+func writeEditedSession(t *testing.T, dir string, priv ed25519.PrivateKey, id string, actors []string, edit func(*receipt.ActionRecord), changed time.Duration, requests ...time.Duration) {
+	t.Helper()
 	now, prev := time.Now().UTC(), receipt.GenesisHash
 	var out bytes.Buffer
 	if len(requests) == 0 {
@@ -57,6 +63,9 @@ func writeTimedSessionAs(t *testing.T, dir string, priv ed25519.PrivateKey, id s
 		}
 		if ago < 0 {
 			ar.SessionControl = &receipt.SessionControl{Kind: receipt.SessionControlClose, Close: &receipt.SessionClose{CloseReason: "test"}}
+		}
+		if edit != nil {
+			edit(&ar)
 		}
 		r, err := receipt.Sign(ar, priv)
 		if err != nil {
@@ -238,6 +247,23 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 	}
 	if !strings.Contains(note, `"one-agent"`) || !strings.Contains(note, "2 session(s) were passed over") || strings.Contains(note, "two-agents") {
 		t.Fatalf("note = %s", note)
+	}
+}
+
+// Unless receipts are required, a clean WebSocket connection leaves only its
+// closing receipt. A recording that holds nothing else must still be found.
+func TestViewFindsARecordingOfOnlyAWebSocket(t *testing.T) {
+	_, priv := genKey(t)
+	dir := t.TempDir()
+	const hour = time.Hour
+	writeTimedSession(t, dir, priv, "older-web", 3*hour, 4*hour)
+	webSocketOnly := func(ar *receipt.ActionRecord) {
+		ar.Transport, ar.Layer, ar.Target = "websocket", "session_close", "wss://api.vendor.example"
+	}
+	writeEditedSession(t, dir, priv, "newer-websocket", []string{testActorAlpha}, webSocketOnly, hour, 2*hour)
+	got, err := resolveSession(Cmd(), resolveTestEvidenceLocation(t, dir), "")
+	if err != nil || got != "newer-websocket" {
+		t.Fatalf("session = %q, %v, want the WebSocket recording", got, err)
 	}
 }
 
