@@ -76,13 +76,17 @@ media_policy:
 
 ### Upgrading
 
-The defaults come from the installed version, so a policy that leaves these
-fields out delivers more after an upgrade, on a single machine or through a
-Conductor bundle whose ID and hash haven't changed. To keep the earlier rule for
-raster images, set `allowed_image_types` and `strip_image_metadata` as above
-before you upgrade. Versions without `deliver_checked_svg` refuse a policy that
-names it, so publish that field only after every follower is upgraded, and
-activate a bundle without it before you downgrade one.
+The defaults come from the installed version, so a config that leaves these
+fields out delivers more after an upgrade. To keep the earlier rule for raster
+images, set `allowed_image_types` and `strip_image_metadata` as above before you
+upgrade. Versions without `deliver_checked_svg` refuse a config that names it.
+Add that field once the new version is installed but before you start it, and
+remove it before you downgrade.
+
+In a Conductor fleet, make these changes in each follower's own config file. A
+follower always uses its own `media_policy` and ignores that section of a policy
+bundle, so a bundle can't restore the earlier rule. An older follower also
+refuses a bundle that names `deliver_checked_svg`, so leave it out of bundles.
 
 ### Strict config (no media at all)
 
