@@ -400,6 +400,56 @@ func (run comparisonFixtureRun) account(r *comparisonResult, batches []fleetrece
 	return nil
 }
 
+func TestFleetCompareUncheckpointedTail(t *testing.T) {
+	// Sequence zero was left behind on restart. Only entries after the
+	// checkpoint belong to the unfinished tail.
+	detail, err := json.Marshal(recorder.CheckpointDetail{FirstSeq: 1, LastSeq: 1, EntryCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := comparisonFixtureRun{
+		entries: []recorder.Entry{{}, {Sequence: 1}, {Sequence: 2, Type: "checkpoint", RawDetail: detail}, {Sequence: 3}, {Sequence: 4}},
+		lines:   make([][]byte, 5),
+	}
+	type tailRange struct {
+		First   uint64 `json:"first_seq"`
+		Last    uint64 `json:"last_seq"`
+		Entries int    `json:"entries"`
+	}
+	for _, tc := range []struct {
+		name          string
+		length, total int
+		want          tailRange
+	}{
+		{"before first checkpoint", 1, 1, tailRange{0, 0, 1}},
+		{"interior gap only", 3, 1, tailRange{}},
+		{"gap and tail", 5, 3, tailRange{3, 4, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part := run
+			part.entries = run.entries[:tc.length]
+			var result comparisonResult
+			if err := part.account(&result, nil); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output struct {
+				Tail *tailRange `json:"uncheckpointed_tail"`
+			}
+			if err := json.Unmarshal(data, &output); err != nil {
+				t.Fatal(err)
+			}
+			if (output.Tail != nil) != (tc.want.Entries != 0) || (output.Tail != nil && *output.Tail != tc.want) ||
+				result.Uncheckpointed.Entries != tc.total || result.Status == comparisonMatched {
+				t.Fatalf("unexpected comparison: %s", data)
+			}
+		})
+	}
+}
+
 func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 	// Exercise the range join independently of the signed fixture. Five
 	// two-entry spans and a tail give both lists more than one boundary.

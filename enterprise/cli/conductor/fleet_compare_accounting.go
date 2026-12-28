@@ -50,6 +50,14 @@ type comparisonPositions struct {
 	After   comparisonCounts `json:"after"`
 }
 
+// The tail is a subset of Uncheckpointed. A later checkpoint can leave
+// earlier entries uncovered after a restart. Neither case proves delivery.
+type comparisonTail struct {
+	FirstSeq uint64 `json:"first_seq"`
+	LastSeq  uint64 `json:"last_seq"`
+	comparisonCounts
+}
+
 type comparisonResult struct {
 	Status                       string                         `json:"status"`
 	LocalEndProven               bool                           `json:"local_end_proven"`
@@ -61,6 +69,7 @@ type comparisonResult struct {
 	LocalOnlyPosition            *comparisonPositions           `json:"local_only_position,omitempty"`
 	Conflicting                  comparisonCounts               `json:"conflicting"`
 	Uncheckpointed               comparisonCounts               `json:"uncheckpointed"`
+	UncheckpointedTail           *comparisonTail                `json:"uncheckpointed_tail,omitempty"`
 	OpeningOutsideBatch          comparisonCounts               `json:"opening_outside_batch"`
 	ReportBatches                int                            `json:"report_batches"`
 	MatchedBatches               int                            `json:"matched_batches"`
@@ -185,6 +194,13 @@ func (result *comparisonResult) account(walk comparisonWalk, batches []fleetrece
 		}
 		if end == 0 || e.Sequence < span.first {
 			result.Uncheckpointed.add(record)
+			if end == 0 {
+				if result.UncheckpointedTail == nil {
+					result.UncheckpointedTail = &comparisonTail{FirstSeq: e.Sequence}
+				}
+				result.UncheckpointedTail.LastSeq = e.Sequence
+				result.UncheckpointedTail.add(record)
+			}
 			return nil
 		}
 		if e.Sequence == span.first {

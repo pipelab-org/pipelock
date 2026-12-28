@@ -942,6 +942,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// not say the startup detectors drifted, and a reload that restores their
 	// startup inputs must not say a restart is still required.
 	s.trackStartupDetectorInputs(oldCfg, newCfg)
+	// Same-path rotation can replace the receipt emitter without rebuilding
+	// the recorder or the Conductor producer. Compare published identities,
+	// since the file may have changed again during reload.
+	if startup, live := s.recorder.SigningKeyHex(), s.liveReceiptEmitter().SignerKeyHex(); startup != "" && live != "" && startup != live {
+		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: receipt signer differs from the flight recorder startup key. Signed checkpoints and Conductor audit batches, when enabled, still use the startup key. Drain and restart before retiring it.")
+	}
 	// The candidate is live now, so this is true when it is said.
 	if loopbackServicesChanged {
 		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: containment.loopback_services changed — this reload updates policy only; "+

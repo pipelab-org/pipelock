@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -1103,62 +1104,71 @@ func TestTransportNoSpaceEmptyPendingAndNonSpaceBlock(t *testing.T) {
 	})
 
 	t.Run("concurrent DeliverOnce serializes delivery attempts", func(t *testing.T) {
-		q := openTestQueue(t, Config{})
-		at := time.Now()
-		q.now = func() time.Time { return at }
-		enqueueForRecovery(t, q, "first-concurrent")
-		at = at.Add(time.Second)
-		enqueueForRecovery(t, q, "second-concurrent")
+		synctest.Test(t, func(t *testing.T) {
+			q := openTestQueue(t, Config{})
+			at := time.Now()
+			q.now = func() time.Time { return at }
+			enqueueForRecovery(t, q, "first-concurrent")
+			at = at.Add(time.Second)
+			enqueueForRecovery(t, q, "second-concurrent")
 
-		var calls atomic.Int32
-		entered := make(chan struct{}, 2)
-		release := make(chan struct{})
-		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
-			var upload batchUpload
-			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
-				return nil, err
+			var calls atomic.Int32
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+				var upload batchUpload
+				if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+					return nil, err
+				}
+				_ = r.Body.Close()
+				if calls.Add(1) == 1 {
+					entered <- struct{}{}
+					<-release
+				} else {
+					entered <- struct{}{}
+				}
+				ack := auditAckBody(t, upload.Envelope, "accepted", false)
+				return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
+			})}
+			tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
+			if err != nil {
+				t.Fatal(err)
 			}
-			_ = r.Body.Close()
-			if calls.Add(1) == 1 {
-				entered <- struct{}{}
-				<-release
-			} else {
-				entered <- struct{}{}
-			}
-			ack := auditAckBody(t, upload.Envelope, "accepted", false)
-			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
-		})}
-		tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
-		if err != nil {
-			t.Fatal(err)
-		}
 
-		errs := make(chan error, 2)
-		for range 2 {
+			errs := make(chan error, 3)
 			go func() { errs <- tr.DeliverOnce(t.Context()) }()
-		}
-		select {
-		case <-entered:
-		case <-time.After(testwait.Deadline(3 * time.Second)):
-			close(release)
-			t.Fatal("first DeliverOnce did not reach transport client")
-		}
-		select {
-		case <-entered:
-			close(release)
-			t.Fatalf("second upload started while first was in flight (calls=%d)", calls.Load())
-		case <-time.After(100 * time.Millisecond):
-		}
-		close(release)
-		for range 2 {
-			if err := <-errs; err != nil {
-				t.Fatalf("concurrent DeliverOnce = %v", err)
+			<-entered
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() { errs <- tr.DeliverOnce(ctx) }()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			select {
+			case err := <-errs:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("waiting caller: %v", err)
+				}
+			default:
+				close(release)
+				t.Fatal("waiting caller did not stop on cancellation")
 			}
-		}
-		if calls.Load() != 2 {
-			t.Fatalf("calls = %d, want 2", calls.Load())
-		}
-		assertStats(t, q, Stats{})
+			go func() { errs <- tr.DeliverOnce(t.Context()) }()
+			synctest.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("concurrent calls = %d", calls.Load())
+			}
+			close(release)
+			for range 2 {
+				if err := <-errs; err != nil {
+					t.Fatalf("concurrent DeliverOnce = %v", err)
+				}
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("calls = %d, want 2", calls.Load())
+			}
+			assertStats(t, q, Stats{})
+		})
 	})
 
 	t.Run("Run advances past aged 422 drops under ENOSPC without RetryDelay", func(t *testing.T) {
