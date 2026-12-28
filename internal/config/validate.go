@@ -4164,11 +4164,17 @@ func (c *Config) validateDoWPrincipalTrust(warnings *[]Warning) {
 	}
 }
 
+// tlsInterceptionStartupMessage is the short form printed at every start. Check
+// and doctor print the full advisory.
+const tlsInterceptionStartupMessage = "HTTPS traffic is not decrypted. Pipelock checks where it goes, but cannot see the pages, uploads or replies inside. " +
+	"To inspect them, turn on tls_interception. For the full list, run pipelock doctor with the same config."
+
 // validateTLSInterceptionCoverage surfaces TLSInterceptionCoverageAdvisory as a
-// non-fatal Validate warning. It changes no enforcement behavior.
+// non-fatal Validate warning, in its short form. It changes no enforcement
+// behavior.
 func (c *Config) validateTLSInterceptionCoverage(warnings *[]Warning) {
-	if msg, ok := c.TLSInterceptionCoverageAdvisory(); ok {
-		*warnings = append(*warnings, Warning{Field: "tls_interception", Message: msg})
+	if _, ok := c.TLSInterceptionCoverageAdvisory(); ok {
+		*warnings = append(*warnings, Warning{Field: "tls_interception", Message: tlsInterceptionStartupMessage})
 	}
 }
 

@@ -29,11 +29,21 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 		AdminAPIConfigured: &adminReady,
 	})
 	out := buf.String()
-	if !strings.Contains(out, "forward_http/taint") || !strings.Contains(out, "unreachable_fail_closed") {
-		t.Fatalf("expected headless forward_http/taint notice, got:\n%s", out)
+	short := "  Approvals: " + config.ApprovalStartupNotice + "\n"
+	if out != short {
+		t.Fatalf("default config: got\n%swant one short line\n%s", out, short)
 	}
-	if !strings.Contains(out, "connect_passthrough/transport") || !strings.Contains(out, "unsupported_opaque") {
-		t.Fatalf("expected connect_passthrough opaque notice, got:\n%s", out)
+
+	// A check the operator set to ask keeps its full notice.
+	asks := cfg.Clone()
+	asks.ResponseScanning.Enabled = true
+	asks.ResponseScanning.Action = config.ActionAsk
+	buf.Reset()
+	emitApprovalReachabilityNotices(&buf, "  Approvals: ", asks, config.ApprovalReachabilityContext{
+		RuntimeSurface: "forward_http", AdminAPIConfigured: &adminReady,
+	})
+	if out := buf.String(); !strings.Contains(out, "forward_http/response_scanning: answerability=unreachable_fail_closed") || !strings.HasSuffix(out, short) || strings.Contains(out, "forward_http/taint") {
+		t.Fatalf("explicit ask: got\n%s", out)
 	}
 
 	// Single-surface MCP stdio notice omits HTTP surfaces.
@@ -44,7 +54,7 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 		MCPDeferAPIConfigured: &adminReady,
 	})
 	mcpOut := buf.String()
-	if !strings.Contains(mcpOut, "mcp_stdio/taint") || strings.Contains(mcpOut, "forward_http/") {
-		t.Fatalf("expected scoped mcp_stdio notice only, got:\n%s", mcpOut)
+	if mcpOut != "pipelock: approvals: "+config.ApprovalStartupNotice+"\n" {
+		t.Fatalf("mcp_stdio: got\n%s", mcpOut)
 	}
 }

@@ -706,3 +706,25 @@ func FormatApprovalReachabilityNotices(assessments []ApprovalSurfaceAssessment) 
 	}
 	return lines
 }
+
+// ApprovalStartupNotice stands in for every notice about a default the operator
+// did not choose. Doctor prints each of them in full.
+const ApprovalStartupNotice = "some actions cannot wait for your approval. To see which, run pipelock doctor with the same config."
+
+// StartupApprovalNotices returns the full notice for each check the operator set
+// to ask, and one short line for all the rest.
+func StartupApprovalNotices(assessments []ApprovalSurfaceAssessment) []string {
+	var chosen, defaults []ApprovalSurfaceAssessment
+	for _, a := range assessments {
+		if a.ExplicitAskWarn {
+			chosen = append(chosen, a)
+		} else {
+			defaults = append(defaults, a)
+		}
+	}
+	lines := FormatApprovalReachabilityNotices(chosen)
+	if len(FormatApprovalReachabilityNotices(defaults)) > 0 {
+		lines = append(lines, ApprovalStartupNotice)
+	}
+	return lines
+}
