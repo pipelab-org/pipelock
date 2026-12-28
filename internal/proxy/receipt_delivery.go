@@ -67,6 +67,9 @@ func (w *v3DeliveryWriter) admit(opts receipt.EmitOpts) (*proxyEffectToken, erro
 func (w *v3DeliveryWriter) deny(err error) {
 	w.activity.refuseDelivery(w.request.Context(), err)
 	w.denied = err
+	if w.proxy != nil && w.proxy.logger != nil {
+		w.proxy.logger.LogBlocked(newHTTPAuditContext(w.request.Context(), w.proxy.logger, httpAuditEvent{Method: w.options.Method, TargetURL: w.options.Target, RequestID: w.options.RequestID, Agent: w.options.Agent}), receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
 	clear(w.Header())
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)

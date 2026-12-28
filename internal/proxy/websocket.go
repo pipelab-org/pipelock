@@ -1068,6 +1068,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		delivery := deliveryEffectOptions(admissionReceipt)
 		token, err := p.admitEffect(r.Context(), cfg, delivery, boundaryDownstreamDelivery)
 		if err != nil {
+			log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 			writeReceiptEffectRefusal(w, requestID, receiptFailure)
 			return false
 		}
@@ -1326,6 +1327,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, admissionReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
+		log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 		writeReceiptEffectRefusal(w, admissionReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
@@ -4115,7 +4117,7 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 	}
 	if scanResult.Failed() {
 		reason := "response scan failed: " + scanResult.ScanError
-		log.LogError(newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), fmt.Errorf("%s", reason))
+		logResponseScanError(log, newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), reason)
 		_ = r.emitFrameReceipt(boundaryDownstreamDelivery, r.upstreamFrameAdmission, receipt.EmitOpts{
 			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
 			Transport: TransportWS, Method: "WS", Target: r.targetURL, RequestID: r.requestID, Agent: r.agent,
@@ -4224,7 +4226,7 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 	} else {
 		err := r.proxy.confirmResponseDecision(r.cfg, decisionReceipt, ctx)
 		if err != nil {
-			r.proxy.recordRequiredReceiptBlock(err, TransportWS)
+			r.proxy.logResponseReceiptBlock(actx, err, TransportWS)
 			log.LogError(actx, fmt.Errorf("confirm WebSocket response receipt: %w", err))
 			payload := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
 			r.writeClientClose(ws.StatusPolicyViolation, payload)
@@ -4682,7 +4684,7 @@ func (r *wsRelay) upstreamToClient(ctx context.Context, cancel context.CancelFun
 				evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: r.requestActionID, Transport: TransportWS, Method: "WS", Target: r.targetURL, RequestID: r.requestID, Agent: r.agent}, firstReceiptShard(r.upstreamFrameAdmission, r.receiptShard)))
 				if r.cfg.FlightRecorder.RequireReceipts {
 					if err := r.proxy.confirmResponseDecision(r.cfg, evidence, ctx); err != nil {
-						r.proxy.recordRequiredReceiptBlock(err, TransportWS)
+						r.proxy.logResponseReceiptBlock(newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), err, TransportWS)
 						payload := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
 						r.writeClientClose(ws.StatusPolicyViolation, payload)
 						r.writeUpstreamClose(ws.StatusPolicyViolation, payload)

@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
@@ -736,7 +738,7 @@ func (t *httpEgressTracker) close() {
 	}
 }
 
-func (t *httpEgressTracker) refuse(w http.ResponseWriter, requestID string) bool {
+func (t *httpEgressTracker) refuse(w http.ResponseWriter, logger *audit.Logger, actx audit.LogContext, requestID string) bool {
 	if t == nil || !t.failed {
 		return false
 	}
@@ -748,6 +750,7 @@ func (t *httpEgressTracker) refuse(w http.ResponseWriter, requestID string) bool
 		w.Header().Set("Connection", "close")
 		reason = "egress policy reloaded; reconnect required"
 	}
+	logger.LogBlocked(actx, err.layer, reason)
 	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, err.layer).WithRequestID(requestID), reason, http.StatusForbidden)
 	return true
 }

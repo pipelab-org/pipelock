@@ -325,7 +325,12 @@ func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter
 		return false
 	}
 	if ic.Proxy != nil {
-		ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
+		ctx := context.Background()
+		if len(request) > 0 {
+			ctx = request[0]
+		}
+		actx := newHTTPAuditContext(ctx, ic.Logger, httpAuditEvent{Method: opts.Method, TargetURL: opts.Target, ClientIP: ic.ClientIP, RequestID: opts.RequestID, Agent: ic.Agent})
+		ic.Proxy.logResponseReceiptBlock(actx, err, TransportConnect)
 	}
 	writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
 	return true
@@ -2211,6 +2216,7 @@ func newInterceptHandler(
 			staleCEE := ceeEffectiveConfig(ic.Config.CrossRequestDetection, ic.Config.EnforceEnabled())
 			if !admission.Resolved && staleCEE.Enabled {
 				evidence.incomplete()
+				ic.Logger.LogBlocked(actx, scanner.AuditScannerUnavailable, "live cross-request policy unavailable")
 				writeBlockedError(w,
 					blockInfoFor(blockreason.CrossRequestDeny, "cross_request").WithRequestID(ic.RequestID),
 					"blocked: live cross-request policy unavailable", http.StatusForbidden)
@@ -2551,7 +2557,7 @@ func newInterceptHandler(
 			receiptLayer = "dlp_header"
 			receiptPattern = interceptHeaderWarningPattern
 		}
-		if evidence.refuse(w, ic.RequestID) {
+		if evidence.refuse(w, ic.Logger, actx, ic.RequestID) {
 			return
 		}
 		allowReceipt := withInterceptRedaction(receipt.EmitOpts{
@@ -2658,6 +2664,7 @@ func newInterceptHandler(
 		upstreamEffect, effectErr := ic.Proxy.admitEffect(r.Context(), ic.Config, allowReceipt, boundaryUpstreamSend)
 		ic.upstreamAdmitted = upstreamEffect != nil
 		if effectErr != nil {
+			ic.Logger.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 			writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 			return
 		}
@@ -2969,7 +2976,7 @@ func newInterceptHandler(
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {
-					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)
+					ic.Proxy.logResponseReceiptBlock(actx, streamErr, TransportConnect)
 				}
 				ic.Logger.LogError(actx, streamErr)
 				ic.Metrics.RecordTLSResponseBlocked(receiptEmissionFailedLayer)
@@ -3007,7 +3014,7 @@ func newInterceptHandler(
 				// return nil.
 				if IsSSEStreamScanError(streamErr) {
 					reason := "response scan failed: " + streamErr.Error()
-					ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
+					logResponseScanError(ic.Logger, actx, reason)
 					ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
 					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -3495,7 +3502,7 @@ func newInterceptHandler(
 							w.(*v3DeliveryWriter).card = token
 							if err != nil {
 								cardReceiptFailed = true
-								ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
+								ic.Proxy.logResponseReceiptBlock(actx, err, TransportConnect)
 								writeReceiptEffectRefusal(w, ic.RequestID, blockreason.ResponseReceiptFailed)
 							}
 							return err
@@ -3568,7 +3575,7 @@ func newInterceptHandler(
 			observeResponseFindings(responseFindingKinds)
 			if a2aRespResult.ScanError != "" {
 				reason := "response scan failed: " + a2aRespResult.ScanError
-				ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
+				logResponseScanError(ic.Logger, actx, reason)
 				ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
 				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
@@ -3695,7 +3702,7 @@ func newInterceptHandler(
 			}
 			if scanResult.Failed() {
 				reason := "response scan failed: " + scanResult.ScanError
-				ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
+				logResponseScanError(ic.Logger, actx, reason)
 				ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
 				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,

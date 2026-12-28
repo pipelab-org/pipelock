@@ -667,7 +667,9 @@ func explainEventIsTunnel(report explainEventReport) bool {
 // its action records use the same response_incomplete pattern for both.
 func explainEventResponseRefusalReason(report explainEventReport) string {
 	switch {
-	case report.Scanner == scanner.AuditA2AResponse:
+	case report.Scanner == scanner.AuditA2AResponse,
+		report.Scanner == scanner.AuditResponseScanError,
+		report.Scanner == scanner.AuditResponseReceiptFailed:
 		return explainEventFindingReason(report)
 	case report.Event != string(audit.EventBlocked) || report.Scanner != "browser_cache":
 		return ""

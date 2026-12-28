@@ -611,3 +611,34 @@ func TestReverseEarlyRefusalsKeepAgentAndTag(t *testing.T) {
 		})
 	}
 }
+
+// An intercepted request is refused when the live cross-request policy is gone.
+func TestInterceptMissingCrossRequestPolicyIsLogged(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+	cfg.CrossRequestDetection.Enabled = true
+	cfg.CrossRequestDetection.EntropyBudget.Enabled = true
+	logger, logs, _ := identityAuditLogger(t)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	p.ceeAdmissionLocked = func() { p.cfgPtr.Store(nil) }
+	h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics, ClientIP: "192.0.2.1", RequestID: "stale-policy", Proxy: p}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("the refused request was sent")
+		return nil, http.ErrAbortHandler
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/content", nil))
+	p.cfgPtr.Store(cfg)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "live cross-request policy unavailable") {
+		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+	}
+	requireOneBlockedLine(t, logs.String(), scanner.AuditScannerUnavailable)
+	if !strings.Contains(logs.String(), `"request_id":"stale-policy"`) {
+		t.Fatalf("no request ID: %s", logs.String())
+	}
+}

@@ -213,6 +213,8 @@ func TestRemediationGuidanceCoversAllLabels(t *testing.T) {
 		AuditScannerUnavailable,
 		AuditMediationEnvelope,
 		AuditReceiptEmission,
+		AuditResponseReceiptFailed,
+		AuditResponseScanError,
 		AuditReverseSubmit,
 		AuditA2AHeader,
 		AuditA2AResponse,

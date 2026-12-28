@@ -896,7 +896,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		return
 	}
 
-	if evidence.refuse(w, requestID) {
+	if evidence.refuse(w, p.logger, targetCtx, requestID) {
 		return
 	}
 	allowReceipt := withReceiptShard(receipt.EmitOpts{
@@ -970,6 +970,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	tunnelEffect, effectErr := p.admitEffect(r.Context(), cfg, allowReceipt, boundaryTunnelOpen)
 	if effectErr != nil {
+		p.logger.LogBlocked(targetCtx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 		writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
@@ -1042,6 +1043,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			if targetConn != nil {
 				reason = blockreason.ResponseReceiptFailed
 			}
+			p.logger.LogBlocked(targetCtx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 			writeReceiptEffectRefusal(w, requestID, reason)
 			return
 		}
@@ -3017,7 +3019,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTaskDenial(session.TaskApprovalStale, staleTaskDetail)
 		return
 	}
-	if evidence.refuse(w, requestID) {
+	if evidence.refuse(w, p.logger, actx, requestID) {
 		return
 	}
 	forwardAllowReceipt := withReceiptShard(withForwardRedaction(receipt.EmitOpts{
@@ -3119,6 +3121,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, forwardAllowReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
+		p.logger.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
 		writeReceiptEffectRefusal(w, forwardAllowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
@@ -3387,7 +3390,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		fwdAuthenticatedArtifact = true
 		p.logger.LogAnomaly(actx, "authenticated_artifact", "official signed artifact verified before response release", 0)
 		if err := p.confirmResponseDecision(cfg, withReceiptShard(withForwardRedaction(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionAllow, Layer: "authenticated_artifact", Pattern: "official signed artifact verified before response release", Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}), selectedReceiptShard), r.Context()); err != nil {
-			p.recordRequiredReceiptBlock(err, TransportForward)
+			p.logResponseReceiptBlock(actx, err, TransportForward)
 			writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 			outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 			return
@@ -3655,7 +3658,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
 						})
 						if err := p.confirmResponseDecision(cfg, withReceiptShard(passthroughReceipt, selectedReceiptShard), r.Context()); err != nil {
-							p.recordRequiredReceiptBlock(err, TransportForward)
+							p.logResponseReceiptBlock(actx, err, TransportForward)
 							writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 							outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 							return
@@ -3833,7 +3836,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard))
 			if cfg.FlightRecorder.RequireReceipts {
 				if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
-					p.recordRequiredReceiptBlock(err, TransportForward)
+					p.logResponseReceiptBlock(actx, err, TransportForward)
 					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
@@ -3885,7 +3888,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					delivery.completeCardAcceptance(r.Context())
 				}
 				if cardReceiptErr != nil {
-					p.recordRequiredReceiptBlock(cardReceiptErr, TransportForward)
+					p.logResponseReceiptBlock(actx, cardReceiptErr, TransportForward)
 					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
@@ -3925,7 +3928,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						if _, blocked := a2aResponseDecisionBlocks(cfg, a2aResult); blocked {
 							emitForwardReceipt(signatureReceipt)
 						} else if err := p.confirmResponseDecision(cfg, signatureReceipt, r.Context()); err != nil {
-							p.recordRequiredReceiptBlock(err, TransportForward)
+							p.logResponseReceiptBlock(actx, err, TransportForward)
 							writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 							outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 							return
@@ -3937,7 +3940,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if a2aResult.ScanError != "" {
 				reason := "response scan failed: " + a2aResult.ScanError
-				p.logger.LogError(actx, fmt.Errorf("%s", reason))
+				logResponseScanError(p.logger, actx, reason)
 				emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 					ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
 					Layer: "response_scan_error", Pattern: reason, Taint: forwardTaint,
@@ -3995,7 +3998,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				evidence := withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: a2aAction, Layer: "a2a_response", Pattern: a2aReason, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
-						p.recordRequiredReceiptBlock(err, TransportForward)
+						p.logResponseReceiptBlock(actx, err, TransportForward)
 						writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 						outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 						return
@@ -4019,7 +4022,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				p.logger.LogAnomaly(actx, structuredResponseLayer, structuredResponseEvidence, 0)
 				evidence := withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionWarn, Layer: structuredResponseLayer, Pattern: structuredResponseEvidence, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)
 				if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
-					p.recordRequiredReceiptBlock(err, TransportForward)
+					p.logResponseReceiptBlock(actx, err, TransportForward)
 					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
@@ -4068,7 +4071,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if scanResult.Failed() {
 				reason := "response scan failed: " + scanResult.ScanError
-				p.logger.LogError(actx, fmt.Errorf("%s", reason))
+				logResponseScanError(p.logger, actx, reason)
 				emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 					ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
 					Layer: "response_scan_error", Pattern: reason, Taint: forwardTaint,
@@ -4170,7 +4173,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				} else {
 					err := p.confirmResponseDecision(cfg, decisionReceipt, r.Context())
 					if err != nil {
-						p.recordRequiredReceiptBlock(err, TransportForward)
+						p.logResponseReceiptBlock(actx, err, TransportForward)
 						writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 						outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 						return

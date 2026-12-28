@@ -1074,8 +1074,9 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 			if err != nil || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
 			}
+			front.Close() // wait for the HTTP handler to finish logging
+			requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 			if tc.checkAudit {
-				front.Close() // wait for the HTTP handler to finish logging
 				checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
 			}
 			if got := arrivals.Load(); got != 1 {
@@ -2200,7 +2201,10 @@ func TestV3OptionalForwardWithholdsAfterReceiptWriteStarts(t *testing.T) {
 			}
 			rotate = func() { rec.BeginNewTask("next task") }
 			w := httptest.NewRecorder()
+			logger, logs, _ := identityAuditLogger(t)
+			p.logger = logger
 			p.handleForwardHTTP(w, req)
+			requireOneBlockedLine(t, logs.String(), scanner.AuditReceiptEmission)
 			if !attempted || w.Code != http.StatusForbidden || upstreamCalls != 0 || !strings.Contains(w.Body.String(), "receipt admission failed") {
 				t.Fatalf("write attempted=%t status=%d upstream calls=%d body=%q", attempted, w.Code, upstreamCalls, w.Body)
 			}

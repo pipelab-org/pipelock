@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -711,7 +712,7 @@ func TestHTTPProxyEgressEvidencePolicy(t *testing.T) {
 	}
 	p.SetHTTPEgressEvidenceRun(&atomic.Pointer[egresswriter.Run]{})
 	missing := begin()
-	if !missing.refuse(httptest.NewRecorder(), "") {
+	if !missing.refuse(httptest.NewRecorder(), audit.NewNop(), audit.NewRequestLogContext("req"), "") {
 		t.Fatal("missing required writer allowed")
 	}
 	missing.close()
@@ -1404,12 +1405,19 @@ func TestHTTPProxyEgressEvidenceStalePolicyClosesConnection(t *testing.T) {
 		t.Fatalf("liveCfg required half: tr=%+v interrupted=%t", tr, oldRun.Interrupted())
 	}
 	w := httptest.NewRecorder()
-	if !tr.refuse(w, "req-stale") {
+	var logs bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	if !tr.refuse(w, logger, audit.NewRequestLogContext("req-stale"), "req-stale") {
 		t.Fatal("expected refuse to block stale policy tracker")
 	}
 	if w.Code != http.StatusForbidden || w.Header().Get("Connection") != "close" || !strings.Contains(w.Body.String(), "reconnect required") {
 		t.Fatalf("stale policy response: code=%d conn=%q body=%q", w.Code, w.Header().Get("Connection"), w.Body.String())
 	}
+	requireOneBlockedLine(t, logs.String(), scanner.AuditReceiptEmission)
 	tr.close()
 
 	// Rotation guard: if rotate returns a newer required replacement run with a
@@ -1442,7 +1450,7 @@ func TestHTTPProxyEgressEvidenceStalePolicyClosesConnection(t *testing.T) {
 		t.Fatalf("matching liveCfg with mismatched run: tr=%+v, want failed=true policyStale=false", tr3)
 	}
 	w3 := httptest.NewRecorder()
-	if !tr3.refuse(w3, "req-mismatch") {
+	if !tr3.refuse(w3, audit.NewNop(), audit.NewRequestLogContext("req"), "req-mismatch") {
 		t.Fatal("expected refuse to block mismatched run")
 	}
 	if w3.Code != http.StatusForbidden || w3.Header().Get("Connection") == "close" || strings.Contains(w3.Body.String(), "reconnect required") {
@@ -2007,7 +2015,7 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 					t.Fatalf("expected failed stale tracker for %s, got %+v", mode, tr)
 				}
 				rec := httptest.NewRecorder()
-				if !tr.refuse(rec, "req-stale") {
+				if !tr.refuse(rec, audit.NewNop(), audit.NewRequestLogContext("req"), "req-stale") {
 					t.Fatal("expected refuse to write stale response")
 				}
 				if rec.Code != http.StatusForbidden || rec.Header().Get("Connection") != "close" || !strings.Contains(rec.Body.String(), "reconnect required") {
@@ -2024,7 +2032,7 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("expected generic non-stale failure, got %+v", trSame)
 		}
 		recSame := httptest.NewRecorder()
-		if !trSame.refuse(recSame, "req-same") {
+		if !trSame.refuse(recSame, audit.NewNop(), audit.NewRequestLogContext("req"), "req-same") {
 			t.Fatal("expected refuse to write generic response")
 		}
 		if recSame.Header().Get("Connection") != "" || strings.Contains(recSame.Body.String(), "reconnect required") {
@@ -2045,7 +2053,7 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("expected stale tracker after concurrent reload, got %+v", trRace)
 		}
 		recRace := httptest.NewRecorder()
-		if !trRace.refuse(recRace, "req-race") || recRace.Header().Get("Connection") != "close" {
+		if !trRace.refuse(recRace, audit.NewNop(), audit.NewRequestLogContext("req"), "req-race") || recRace.Header().Get("Connection") != "close" {
 			t.Fatalf("race stale refusal = (conn=%q body=%q)", recRace.Header().Get("Connection"), recRace.Body.String())
 		}
 	})
@@ -2543,7 +2551,7 @@ func TestHTTPProxyEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
 		t.Fatal("required stale profile request was not refused as stale")
 	}
 	w := httptest.NewRecorder()
-	if !tr.refuse(w, "req-test") || w.Header().Get("Connection") != "close" {
+	if !tr.refuse(w, audit.NewNop(), audit.NewRequestLogContext("req"), "req-test") || w.Header().Get("Connection") != "close" {
 		t.Fatal("stale refusal did not ask the client to reconnect")
 	}
 	tr.close()
