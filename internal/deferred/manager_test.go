@@ -1850,3 +1850,45 @@ func TestJournalPartialWriteStopsFurtherAppends(t *testing.T) {
 		t.Fatalf("unexpected later write: %v", err)
 	}
 }
+
+type missingNewlineWriter struct{ file *os.File }
+
+func (w missingNewlineWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p[:len(p)-1])
+	return n, errors.Join(err, io.ErrShortWrite)
+}
+
+// A failed allow can still leave a complete row. The refusal must be able to
+// reopen it, or a restart would treat the blocked call as already released.
+func TestJournalMissingNewlineKeepsRefusedReleasePending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	m := NewManager(Config{JournalPath: path})
+	m.UseLockedJournal(file)
+	held := HeldAction{DeferID: "one", ActionID: "call", AfterJournal: func(Resolution) error {
+		return errors.New("corrective receipt failed")
+	}}
+	if err := m.appendJournal(journalEntryFromHeld(held, StateHeld, "")); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal(journalEntryFromHeld(held, StateResolvedAllow, SourceApproval))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeJournalRow(missingNewlineWriter{file}, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v", err)
+	}
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+		t.Fatalf("fixture must leave a terminal allow: pending=%d, err=%v", len(pending), err)
+	}
+	if res := m.blockLateRelease(&held, Resolution{FinalDecision: config.ActionAllow}, ReasonReleaseNotJournaled); res.FinalDecision != config.ActionBlock {
+		t.Fatalf("resolution = %+v", res)
+	}
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 1 {
+		t.Fatalf("after refusal pending=%d, err=%v", len(pending), err)
+	}
+}
