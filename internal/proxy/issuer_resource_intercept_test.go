@@ -734,6 +734,28 @@ func TestInterceptCrossOriginResourceCannotDelegateLocation(t *testing.T) {
 	}
 }
 
+// TestInterceptLateSameOriginFile: a stylesheet a long page declares on its own
+// origin loads through a real tunnel and counts as that origin's root, so the
+// font it names on another origin loads too. A font that one names in turn
+// stays refused, and so does a request that isn't a plain read.
+func TestInterceptLateSameOriginFile(t *testing.T) {
+	e := newResourceEnv(t, nil)
+	sheet, second, font, far := resourcePath("late", "site.css"), resourcePath("late-second", "more.css"), resourcePath("late-font", "a.woff2"), resourcePath("late-far", "b.woff2")
+	e.a.set(sheet, resourceRoute{contentType: cssType, body: `@import url(` + e.b.URL + second + `);@font-face{src:url(` + e.b.URL + font + `)}`})
+	e.b.set(second, resourceRoute{contentType: cssType, body: `@font-face{src:url(` + e.c.URL + far + `)}`})
+	tail := `<link rel="stylesheet" href="` + sheet + `">`
+	e.expect(e.a, sheet, http.StatusForbidden, "before any page")
+	e.page(longPage(issuerCookieMaxSetCookies, tail))
+	if got := e.do(e.a, http.MethodPost, sheet, envelope.ActorAuthBound, resourceTestAgent, nil); got != http.StatusForbidden {
+		t.Errorf("POST to a late file = %d", got)
+	}
+	e.expect(e.b, font, http.StatusForbidden, "before the stylesheet")
+	e.expect(e.a, sheet, http.StatusOK, "late stylesheet")
+	e.expect(e.b, font, http.StatusOK, "font the late stylesheet declares")
+	e.expect(e.b, second, http.StatusOK, "stylesheet the late stylesheet declares")
+	e.expect(e.c, far, http.StatusForbidden, "third origin named by a derived stylesheet")
+}
+
 // TestInterceptCrossOriginResourceLifecycle: the permission lives and dies with
 // the existing issuer evidence.
 func TestInterceptCrossOriginResourceLifecycle(t *testing.T) {

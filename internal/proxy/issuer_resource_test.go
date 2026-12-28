@@ -1286,6 +1286,12 @@ func TestResourcePendingDeliveryLateFilesWithLocation(t *testing.T) {
 			if got := store.resourcePathIssued(session, target); got != tc.want {
 				t.Errorf("recorded=%v, want %v", got, tc.want)
 			}
+			// A recorder that got no pending notice selects the same files.
+			direct, directIC := newResourceStore(t)
+			recordDeliveredIssuerQueryProof(directIC, resp, body, true, issuerDeliveryProof{cleanEnforced: true})
+			if got := direct.resourcePathIssued(session, target); got != tc.want {
+				t.Errorf("recorded without a notice=%v, want %v", got, tc.want)
+			}
 		})
 	}
 }
@@ -1308,6 +1314,46 @@ func TestLateSameOriginFileProvenance(t *testing.T) {
 	}
 	if next := store.nextGeneration(); next.resourcePathIssued(session, target) || store.ownFileOnly(session, target) {
 		t.Error("late file evidence outlived its generation")
+	}
+
+	named, _ := newResourceStore(t)
+	named.rememberOwnFile(session, target, time.Now())
+	if !named.ownFileOnly(session, target) {
+		t.Fatal("control: a file only its own origin declared")
+	}
+	named.rememberDerivedPath(session, target, time.Now())
+	if named.ownFileOnly(session, target) || !named.resourceDerived(session, target) {
+		t.Error("a file a derived response also named became a root")
+	}
+	if (*issuerQueryStore)(nil).ownFileOnly(session, target) || named.ownFileOnly("", target) {
+		t.Error("a missing store or session named a root")
+	}
+}
+
+// Late files live and leave with the rest of a session's evidence: the oldest
+// go first at the cap, an evicted session keeps none, and a retired store
+// accepts none.
+func TestLateSameOriginFileRetention(t *testing.T) {
+	store, _ := newResourceStore(t)
+	now := time.Now()
+	file := func(i int) *url.URL { return mustIssuerQueryURL(t, fmt.Sprintf("%s/img/%d", lateFileOrigin, i)) }
+	for i := range issuerCookieMaxEntries + 1 {
+		store.rememberOwnFile("first", file(i), now)
+	}
+	if store.resourcePathIssued("first", file(0)) || !store.resourcePathIssued("first", file(1)) || len(store.ownFiles["first"]) != issuerCookieMaxEntries {
+		t.Errorf("kept %d late files, want the newest %d", len(store.ownFiles["first"]), issuerCookieMaxEntries)
+	}
+	store.used["first"] = now.Add(-time.Hour)
+	for i := range issuerCookieMaxSessions {
+		store.rememberOwnFile(fmt.Sprintf("session-%d", i), file(0), now)
+	}
+	if len(store.ownFiles["first"]) != 0 || len(store.ownFiles) != issuerCookieMaxSessions {
+		t.Errorf("an evicted session kept %d late files across %d sessions", len(store.ownFiles["first"]), len(store.ownFiles))
+	}
+	store.nextGeneration()
+	store.rememberOwnFile("session-1", file(5), now)
+	if len(store.ownFiles["session-1"]) != 1 {
+		t.Error("a retired store accepted a late file")
 	}
 }
 

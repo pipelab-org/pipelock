@@ -135,6 +135,10 @@ func htmlLinkScanFiltered(body []byte, limit, resourceLimit int, filter func(bas
 			continue
 		}
 		linksFull := len(out) >= limit
+		if linksFull && len(resources) >= resourceLimit {
+			// The base is already known, so nothing left can change the answer.
+			break
+		}
 		collect := resourceLimit > 0 && len(resources) < resourceLimit && htmlResourceTag(string(tag))
 		if resourceLimit > 0 && string(tag) == "picture" && tt == html.StartTagToken {
 			pictureDepth++

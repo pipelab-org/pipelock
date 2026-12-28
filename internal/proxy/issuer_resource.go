@@ -337,6 +337,9 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 // ownFileOnly reports whether the page's own origin is the only one that
 // declared target. Lost evidence answers false, which keeps the request derived.
 func (s *issuerQueryStore) ownFileOnly(session string, target *url.URL) bool {
+	if s == nil || session == "" {
+		return false
+	}
 	digest, ok := s.pathDigest(target)
 	if !ok {
 		return false
