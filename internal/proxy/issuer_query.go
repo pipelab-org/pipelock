@@ -920,7 +920,11 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 		if mintResources {
 			resourceLimit = resourceRemaining
 		}
-		links, resources, baseHref, baseKnown := htmlLinkScan(body, remaining, resourceLimit, response.Request.URL)
+		linkLimit := remaining
+		if mintResources {
+			linkLimit = issuerCookieMaxSetCookies
+		}
+		links, resources, baseHref, baseKnown := htmlLinkScan(body, linkLimit, resourceLimit, response.Request.URL)
 		docBase, usable := sameOriginBase(response.Request.URL, baseHref)
 		// usableLink reports whether the browser's resolution of a reference
 		// is known. A base Pipelock cannot honor, or cannot see, makes a
@@ -933,7 +937,9 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			ref, err := url.Parse(link)
 			return err == nil && ref.IsAbs()
 		}
-		for _, link := range links {
+		// Location can spend query slots before the body. Keep that link
+		// evidence budget, but count the page's links independently of it.
+		for _, link := range links[:min(len(links), remaining)] {
 			if !usableLink(link) {
 				continue
 			}

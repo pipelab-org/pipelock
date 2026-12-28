@@ -1243,3 +1243,49 @@ func TestResourcePendingDeliveryNamesLateFiles(t *testing.T) {
 		t.Fatal("a request for a late file did not wait for its page")
 	}
 }
+
+func TestResourcePendingDeliveryLateFilesWithLocation(t *testing.T) {
+	const late = lateFileOrigin + "/img/Zk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif"
+	for _, tc := range []struct {
+		name, location string
+		links          int
+		want           bool
+	}{
+		{"no query", "/upload", issuerCookieMaxSetCookies, true},
+		{"one query value", "/upload?part=1", issuerCookieMaxSetCookies, true},
+		{"full query budget", "/upload?" + strings.Repeat("part=1&", issuerCookieMaxSetCookies), issuerCookieMaxSetCookies, true},
+		{"short page", "/upload?part=1", issuerCookieMaxSetCookies - 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, ic := newResourceStore(t)
+			body := []byte(longPage(tc.links, `<img src="`+late+`">`))
+			resp := &http.Response{
+				Request:    &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/")},
+				Header:     http.Header{"Content-Type": {"text/html"}, "Location": {tc.location}},
+				StatusCode: http.StatusCreated,
+				Body:       http.NoBody,
+			}
+			proof := issuerDeliveryProof{cleanEnforced: true}
+			session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+			target := mustIssuerQueryURL(t, late)
+			digest, _ := store.pathDigest(target)
+			finish := ic.beginResourceDelivery(resp, body, proof)
+			store.mu.Lock()
+			pending := false
+			if bucket := store.resourceDeliveries[session]; bucket != nil {
+				for delivery := range bucket.pending {
+					pending = pending || digestListed(delivery.resourcePaths, digest)
+				}
+			}
+			store.mu.Unlock()
+			if pending != tc.want {
+				t.Errorf("pending=%v, want %v", pending, tc.want)
+			}
+			recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
+			finish()
+			if got := store.resourcePathIssued(session, target); got != tc.want {
+				t.Errorf("recorded=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
