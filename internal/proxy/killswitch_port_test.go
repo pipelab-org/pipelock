@@ -255,7 +255,11 @@ func TestKillSwitchPortIsolation_DefaultBehavior(t *testing.T) {
 	startErr := make(chan error, 1)
 	go func() { startErr <- p.StartWithListener(ctx, ln) }()
 	var consumedStart bool
+	client := &http.Client{Timeout: 5 * time.Second}
 	defer func() {
+		// The client can open a connection it never uses. Server shutdown waits
+		// five seconds for such a connection, so close it and allow for longer.
+		client.CloseIdleConnections()
 		cancel()
 		if consumedStart {
 			return
@@ -265,12 +269,11 @@ func TestKillSwitchPortIsolation_DefaultBehavior(t *testing.T) {
 			if err != nil {
 				t.Errorf("proxy.StartWithListener: %v", err)
 			}
-		case <-time.After(testwait.Deadline(5 * time.Second)):
+		case <-time.After(testwait.Deadline(15 * time.Second)):
 			t.Error("proxy.StartWithListener did not exit within deadline")
 		}
 	}()
 
-	client := &http.Client{Timeout: 5 * time.Second}
 	healthURL := fmt.Sprintf("http://%s/health", addr)
 	testwait.For(t, 2*time.Second, func() bool {
 		select {
