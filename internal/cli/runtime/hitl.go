@@ -14,7 +14,7 @@ func emitApprovalReachabilityNotices(w io.Writer, prefix string, cfg *config.Con
 	if w == nil || cfg == nil {
 		return
 	}
-	for _, line := range config.FormatApprovalReachabilityNotices(cfg.AssessApprovalReachability(ctx)) {
+	for _, line := range config.StartupApprovalNotices(cfg.AssessApprovalReachability(ctx)) {
 		_, _ = fmt.Fprintf(w, "%s%s\n", prefix, line)
 	}
 }

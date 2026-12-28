@@ -279,7 +279,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "response_scanning",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: ctx.RuntimeSurface == surface,
+				ExplicitAskWarn: runtimeScoped,
 				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks", surface),
 				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
 			})
@@ -295,7 +295,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == surface,
+				ExplicitAskWarn: mcpInputAsk || runtimeScoped,
 				AuditObserved:   auditObserved,
 				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
@@ -344,7 +344,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "response_scanning",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
+				ExplicitAskWarn: runtimeScoped,
 				Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask is deprecated (interactive traffic approval is retired) and fails closed",
 				Next:            "Set response_scanning.action to block, strip, or warn.",
 			})
@@ -360,7 +360,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_http_listener",
+				ExplicitAskWarn: mcpInputAsk || runtimeScoped,
 				AuditObserved:   auditObserved,
 				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
@@ -372,7 +372,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "defer",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
-				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
+				ExplicitAskWarn: runtimeScoped,
 				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on the MCP HTTP listener transport",
 				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules, or use block/warn on the HTTP listener.",
 			})
@@ -407,7 +407,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "response_scanning",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_ws",
+				ExplicitAskWarn: runtimeScoped,
 				Detail:          "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks",
 				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
 			})
@@ -423,7 +423,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_ws",
+				ExplicitAskWarn: mcpInputAsk || runtimeScoped,
 				AuditObserved:   auditObserved,
 				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
@@ -435,7 +435,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "defer",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
-				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_ws",
+				ExplicitAskWarn: runtimeScoped,
 				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on MCP-over-WebSocket",
 				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules.",
 			})
@@ -703,6 +703,27 @@ func FormatApprovalReachabilityNotices(assessments []ApprovalSurfaceAssessment) 
 		case ApprovalAnswerabilityUnreachableClosed, ApprovalAnswerabilityUnsupportedOpaque:
 			lines = append(lines, fmt.Sprintf("%s/%s: %s", a.Surface, a.Producer, a.Detail))
 		}
+	}
+	return lines
+}
+
+// ApprovalStartupNotice points to the config-only assessment for details.
+const ApprovalStartupNotice = "approval is unavailable for some actions. Run pipelock doctor with the same config for a config-based assessment."
+
+// StartupApprovalNotices keeps details for explicit ask warnings and configured
+// defer rules. It summarizes the remaining unavailable or opaque assessments.
+func StartupApprovalNotices(assessments []ApprovalSurfaceAssessment) []string {
+	var chosen, defaults []ApprovalSurfaceAssessment
+	for _, a := range assessments {
+		if a.ExplicitAskWarn || a.Producer == "defer" {
+			chosen = append(chosen, a)
+		} else {
+			defaults = append(defaults, a)
+		}
+	}
+	lines := FormatApprovalReachabilityNotices(chosen)
+	if len(FormatApprovalReachabilityNotices(defaults)) > 0 {
+		lines = append(lines, ApprovalStartupNotice)
 	}
 	return lines
 }

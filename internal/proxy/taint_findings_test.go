@@ -438,6 +438,44 @@ func (b *waitingBody) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// net/http names a read of a reply this side already closed differently for
+// each protocol. Each one means the client left, and only once it has.
+func TestClosedReplyReadIsStoppedByClient(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", http2), func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = http.NewResponseController(w).Flush()
+				<-r.Context().Done()
+			}))
+			srv.EnableHTTP2 = http2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			_, err = resp.Body.Read(make([]byte, 1))
+			if err == nil {
+				t.Fatal("read of a closed reply succeeded")
+			}
+			err = fmt.Errorf("SSE read: %w", err)
+			left, leave := context.WithCancel(t.Context())
+			leave()
+			if !stoppedByClient(left, err) {
+				t.Errorf("closed reply counted as unread after the client left: %v", err)
+			}
+			if stoppedByClient(t.Context(), err) {
+				t.Errorf("closed reply excused while the client was still there: %v", err)
+			}
+		})
+	}
+}
+
 // A stopped reply ends in different errors, depending on the protocol of the
 // upstream, on what the proxy was doing and on who closed the body first.
 func TestSSEStoppedRepliesOverRealConnections(t *testing.T) {
