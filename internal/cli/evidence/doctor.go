@@ -5,6 +5,7 @@ package evidence
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -75,20 +76,29 @@ type evidenceDoctorReport struct {
 	// base, kept apart from the structural findings above: sequence and hash
 	// structure says nothing about whether one run continues another.
 	Continuity []doctorContinuity
-	// Runs maps recorder sessions with valid opening or closing receipts to
-	// whether a close was seen. A live proxy has no close yet.
-	Runs map[string]bool
+	// Runs holds the recorder sessions with a valid opening or closing receipt.
+	// A live proxy has no close yet.
+	Runs map[string]doctorRun
 }
 
-// Unfinished lists the runs with no signed close.
+// doctorRun is what a session's own control receipts say about it.
+type doctorRun struct {
+	opened time.Time
+	closed bool
+}
+
+// Unfinished lists the sessions with no valid close, newest first, so a run
+// that was just killed is never behind old ones.
 func (r evidenceDoctorReport) Unfinished() []string {
 	var open []string
-	for run, closed := range r.Runs {
-		if !closed {
-			open = append(open, run)
+	for session, run := range r.Runs {
+		if !run.closed {
+			open = append(open, session)
 		}
 	}
-	sort.Strings(open)
+	slices.SortFunc(open, func(a, b string) int {
+		return cmp.Or(r.Runs[b].opened.Compare(r.Runs[a].opened), strings.Compare(a, b))
+	})
 	return open
 }
 
@@ -231,7 +241,7 @@ type evidenceDoctor struct {
 	escrowRefs       map[string][]doctorEntryRef
 	continuity       []doctorContinuity
 	skipContinuity   bool
-	runs             map[string]bool // see evidenceDoctorReport.Runs
+	runs             map[string]doctorRun // see evidenceDoctorReport.Runs
 }
 
 func doctorCmd() *cobra.Command {
@@ -413,7 +423,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
 	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
-	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int), Runs: make(map[string]bool)}
+	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int), Runs: make(map[string]doctorRun)}
 	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
 		epochDirs = append(epochDirs, location.Dir)
@@ -811,20 +821,25 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 	}
 }
 
-// noteRunEnd records whether a run that signed an opening also signed a close.
-// Files are not read in the order they were written, so a close always counts.
-func (d *evidenceDoctor) noteRunEnd(session string, ctrl *receipt.SessionControl) {
-	if ctrl == nil || d.runs == nil {
+// noteRunEnd records when a session opened and whether it closed. Files are not
+// read in the order they were written, so a close always counts. A key change
+// opens the same session again; its latest opening is kept.
+func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord) {
+	if d.runs == nil {
 		return
 	}
-	switch ctrl.Kind {
+	run := d.runs[session]
+	switch record.SessionControl.Kind {
 	case receipt.SessionControlOpen:
-		if _, seen := d.runs[session]; !seen {
-			d.runs[session] = false
+		if record.Timestamp.After(run.opened) {
+			run.opened = record.Timestamp
 		}
 	case receipt.SessionControlClose:
-		d.runs[session] = true
+		run.closed = true
+	default:
+		return
 	}
+	d.runs[session] = run
 }
 
 // noteNativeRun records the run an open or close names after that receipt
@@ -884,7 +899,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		}
 	}
 	d.nativeRuns[run] = claim
-	d.noteRunEnd(session, ctrl)
+	d.noteRunEnd(session, r.ActionRecord)
 }
 
 // nativeControlRun returns the run id from the one payload that matches kind.

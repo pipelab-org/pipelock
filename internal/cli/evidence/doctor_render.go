@@ -47,7 +47,7 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 	} else {
 		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", total)
 	}
-	printDoctorUnfinished(out, report.Unfinished())
+	printDoctorUnfinished(out, report)
 	printDoctorContinuity(out, report.Continuity)
 	if len(report.Findings) == 0 {
 		return
@@ -83,17 +83,22 @@ const maxDoctorUnfinishedShown = 10
 
 // printDoctorUnfinished names the runs that never signed a close, so "healthy"
 // is not read as "every run is complete".
-func printDoctorUnfinished(out io.Writer, runs []string) {
-	if len(runs) == 0 {
+func printDoctorUnfinished(out io.Writer, report evidenceDoctorReport) {
+	sessions := report.Unfinished()
+	if len(sessions) == 0 {
 		return
 	}
-	_, _ = fmt.Fprintf(out, "runs with no recorded end: %d\n", len(runs))
-	for i, run := range runs {
+	_, _ = fmt.Fprintf(out, "runs with no recorded end: %d\n", len(sessions))
+	for i, session := range sessions {
 		if i == maxDoctorUnfinishedShown {
-			_, _ = fmt.Fprintf(out, "  and %d more\n", len(runs)-i)
+			_, _ = fmt.Fprintf(out, "  and %d older\n", len(sessions)-i)
 			break
 		}
-		_, _ = fmt.Fprintf(out, "  %s\n", terminalSafe(run))
+		_, _ = fmt.Fprintf(out, "  started %s: %s\n", report.Runs[session].opened.Local().Format("2006-01-02 15:04:05"), terminalSafe(session))
+	}
+	if !report.Conclusive() {
+		_, _ = fmt.Fprintln(out, "  note: some evidence was not read, so a run listed here may have ended normally.")
+		return
 	}
 	_, _ = fmt.Fprintln(out, "  note: such a run is still going, or it stopped without closing its record. What it did last may be missing.")
 }

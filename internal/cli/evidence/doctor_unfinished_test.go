@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -49,17 +50,33 @@ func TestEvidenceDoctorListsRunsWithNoRecordedEnd(t *testing.T) {
 	if err != nil || !strings.Contains(out, "evidence doctor: healthy") {
 		t.Fatalf("a run with no close is not damage: err = %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "runs with no recorded end: 1\n  "+killed+"\n") || strings.Contains(out, "  "+finished+"\n  note") {
+	if !strings.Contains(out, "runs with no recorded end: 1\n  started 2") || !strings.Contains(out, ": "+killed+"\n  note: such a run") {
 		t.Fatalf("want only %s listed:\n%s", killed, out)
 	}
+}
 
-	report := evidenceDoctorReport{Runs: map[string]bool{}}
+// Old killed runs never go away, so the newest must be listed first. Its name
+// sorts last here, because run names are random.
+func TestEvidenceDoctorListsNewestUnfinishedRunFirst(t *testing.T) {
+	now := time.Now()
+	report := evidenceDoctorReport{Runs: map[string]doctorRun{"done": {opened: now, closed: true}}}
 	for i := range maxDoctorUnfinishedShown + 3 {
-		report.Runs[fmt.Sprintf("run-%02d", i)] = false
+		report.Runs[fmt.Sprintf("run-%02d", i)] = doctorRun{opened: now.Add(time.Duration(i) * time.Minute)}
 	}
-	var long bytes.Buffer
-	printDoctorUnfinished(&long, report.Unfinished())
-	if got := long.String(); !strings.Contains(got, "  and 3 more\n") || strings.Contains(got, "run-10") {
-		t.Fatalf("long list:\n%s", got)
+	var out bytes.Buffer
+	printDoctorUnfinished(&out, report)
+	lines := strings.Split(out.String(), "\n")
+	if !strings.HasSuffix(lines[1], ": run-12") || !strings.Contains(out.String(), "  and 3 older\n") || strings.Contains(out.String(), "run-02") || strings.Contains(out.String(), "done") {
+		t.Fatalf("want the newest run first and the oldest left out:\n%s", out.String())
+	}
+}
+
+// A close in a file that was not read must not be reported as missing.
+func TestEvidenceDoctorSaysWhenAnEndMayBeUnread(t *testing.T) {
+	report := evidenceDoctorReport{Runs: map[string]doctorRun{"split-run": {opened: time.Now()}}, ReadIncomplete: true}
+	var out bytes.Buffer
+	printDoctorUnfinished(&out, report)
+	if !strings.Contains(out.String(), "may have ended normally") || strings.Contains(out.String(), "such a run is still going") {
+		t.Fatalf("an incomplete read needs its own note:\n%s", out.String())
 	}
 }

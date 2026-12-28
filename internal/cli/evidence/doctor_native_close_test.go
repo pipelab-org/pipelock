@@ -908,7 +908,7 @@ func TestEvidenceDoctorOddSessionCloseCannotHideMissingNativeLog(t *testing.T) {
 			if cmdErr == nil || !strings.Contains(out, "evidence doctor: damaged") || strings.Contains(out, "evidence doctor: healthy") {
 				t.Fatalf("odd close exit session %s: %v\n%s", session, cmdErr, out)
 			}
-			if !strings.Contains(out, "runs with no recorded end: 1\n  "+session+"\n") {
+			if !strings.Contains(out, ": "+session+"\n  note: ") {
 				t.Fatalf("an invalid close should leave %s unfinished:\n%s", session, out)
 			}
 		})
