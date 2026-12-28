@@ -922,14 +922,16 @@ func checkCurlThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if isSudoTargetCommandMissing(out) {
 		return skip("curl not available for the agent", "install curl on the host")
 	}
-	switch code {
-	case 60:
+	switch {
+	case code == 60:
 		return fail(classInfra,
 			fmt.Sprintf("curl could not verify the TLS certificate (exit 60): %s", oneLine(out)),
 			"check the certificate for "+env.probeDestination()+" and the trusted CA bundle. If the Pipelock CA changed, run pipelock contain ca-refresh")
-	case 77:
+	// Some curl versions reject a missing CA file while reading their options.
+	// Exit 2 covers other startup errors too, so require the option's name.
+	case code == 77, code == 2 && strings.Contains(out, "--cacert"):
 		return fail(classInfra,
-			fmt.Sprintf("curl could not read the CA bundle (exit 77): %s", oneLine(out)),
+			fmt.Sprintf("curl could not read the CA bundle (exit %d): %s", code, oneLine(out)),
 			"check that the agent can read a valid CA bundle at "+env.caBundlePath+". To rebuild it, run pipelock contain ca-refresh")
 	}
 	return env.clientProbeResult("curl", "the proxy", out, code)

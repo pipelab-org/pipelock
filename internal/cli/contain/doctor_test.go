@@ -525,11 +525,23 @@ func TestCheckCurlThroughProxy(t *testing.T) {
 		}
 	})
 	t.Run("CA file cannot be read", func(t *testing.T) {
-		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (77) could not load", 77, nil })
+		for exit, out := range map[int]string{
+			77: "curl: (77) could not load",
+			2:  "curl: The file\ncurl: '/etc/pipelock/combined-ca.pem'\ncurl: provided to --cacert does not exist",
+		} {
+			env := newDoctorEnv(t, func([]string) (string, int, error) { return out, exit, nil })
+			res := checkCurlThroughProxy(t.Context(), env)
+			if res.status != statusFail || res.class != classInfra || !strings.Contains(res.detail, "CA bundle") ||
+				!strings.Contains(res.remediation, env.caBundlePath) || !strings.Contains(res.remediation, "ca-refresh") {
+				t.Errorf("unexpected CA file diagnosis for exit %d: %+v", exit, res)
+			}
+		}
+	})
+	t.Run("other startup error does not blame the CA file", func(t *testing.T) {
+		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (2) failed initialization", 2, nil })
 		res := checkCurlThroughProxy(t.Context(), env)
-		if res.status != statusFail || res.class != classInfra || !strings.Contains(res.detail, "CA bundle") ||
-			!strings.Contains(res.remediation, env.caBundlePath) || !strings.Contains(res.remediation, "ca-refresh") {
-			t.Fatalf("unexpected CA file diagnosis: %+v", res)
+		if res.status != statusFail || res.class != classNone || strings.Contains(res.remediation, "ca-refresh") {
+			t.Errorf("unexpected startup diagnosis: %+v", res)
 		}
 	})
 	t.Run("proxy connection failure without a verdict", func(t *testing.T) {
