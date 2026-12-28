@@ -288,7 +288,12 @@ func TestManagerReleaseCrashRecoversToBlock(t *testing.T) {
 			if len(pending) != 1 || pending[0].DeferID != "held" || pending[0].ActionID != "action-1" {
 				t.Fatalf("pending = %+v, want the released hold", pending)
 			}
-			if err := RecordRestartRecoveryJournal(path, pending[0]); err != nil {
+			file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			if err := RecordRestartRecoveryJournal(file, pending[0]); err != nil {
 				t.Fatalf("RecordRestartRecoveryJournal: %v", err)
 			}
 			if pending, err := read(path); err != nil || len(pending) != 0 {

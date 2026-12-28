@@ -472,22 +472,119 @@ func resolvedMCPDoWAgentName(requested, resolved string, found bool) string {
 	return resolved
 }
 
-func recoverDeferredActions(
-	manager *deferred.Manager,
-	journalPath string,
-	opts mcp.MCPProxyOpts,
-	logW io.Writer,
-) error {
-	if journalPath == "" && manager != nil {
-		journalPath = manager.JournalPath()
+// A legacy directory has one deferred-action journal. Only a policy that
+// can hold calls needs lifetime ownership. Other launches still have to
+// recover abandoned calls before serving, even when recording is now off.
+type legacyDeferJournal struct {
+	path    string
+	file    *os.File
+	manager *deferred.Manager
+	pending []deferred.HeldAction
+	existed bool
+}
+
+func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*legacyDeferJournal, error) {
+	path := deferJournalPath(cfg)
+	if path == "" {
+		return &legacyDeferJournal{}, nil
 	}
-	if journalPath == "" {
+	owner := manager != nil && cfg.HasMCPDeferPolicy() && cfg.FlightRecorder.Enabled
+	file, readOnly, err := recorder.LockDeferredJournal(path, owner)
+	if err != nil {
+		return nil, err
+	}
+	journal := &legacyDeferJournal{path: path, existed: file != nil}
+	if owner {
+		// Reject damage before opening a signed session. The lifetime lock
+		// keeps this snapshot current until replay, before any calls arrive.
+		journal.pending, err = deferred.ReadPendingJournal(file)
+		if err != nil {
+			_ = file.Close()
+			return nil, deferJournalReadError(path, err)
+		}
+		manager.UseLockedJournal(file)
+		journal.file, journal.manager = file, manager
+		return journal, nil
+	}
+	// Only the lifetime owner may journal live holds. In particular, legacy
+	// defer requires a receipt even when require_receipts is off. Without
+	// recording, refuse holds rather than leave an unlocked writer. Startup
+	// recovery uses its own locked handle below.
+	if manager != nil {
+		manager.CloseJournal()
+	}
+	if file == nil {
+		return journal, nil
+	}
+	// Opening a signed session can outlast the lock wait. A launch that cannot
+	// hold calls must not make its siblings wait, so it locks again to replay.
+	state, readErr := deferred.InspectJournalCutover(file)
+	closeErr := file.Close()
+	if state.Torn {
+		readErr = errors.New("incomplete entry at end of file")
+	}
+	if readErr != nil {
+		return nil, deferJournalReadError(path, readErr)
+	}
+	if state.Pending != 0 && readOnly {
+		return nil, readOnlyDeferJournalError(path)
+	}
+	return journal, closeErr
+}
+
+func deferJournalReadError(path string, err error) error {
+	return fmt.Errorf("reading deferred action journal %q: %w. Stop proxies using this directory and preserve the journal and its signed receipts for the operator. Do not trim or delete the journal", path, err)
+}
+
+// Never emit a recovery receipt we already know we cannot journal.
+func readOnlyDeferJournalError(path string) error {
+	return fmt.Errorf("pending deferred calls need recovery: restore write access to journal %q and restart with signed recording enabled", path)
+}
+
+func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) error {
+	if j.path == "" {
 		return nil
 	}
-	pending, err := deferred.PendingJournal(journalPath)
-	if err != nil {
-		return fmt.Errorf("reading deferred action journal: %w", err)
+	if j.file != nil {
+		pending := j.pending
+		j.pending = nil
+		return recoverDeferredActions(j.file, pending, opts, logW)
 	}
+	// A sibling may have left a new hold or finished recovery during setup.
+	// Read the current state under the lock, even if there was no journal.
+	file, readOnly, err := recorder.LockDeferredJournal(j.path, false)
+	if err != nil {
+		return err
+	}
+	if file == nil {
+		if j.existed {
+			return fmt.Errorf("deferred action journal %q disappeared during startup", j.path)
+		}
+		return nil
+	}
+	defer func() { _ = file.Close() }()
+	pending, err := deferred.ReadPendingJournal(file)
+	if err != nil {
+		return deferJournalReadError(j.path, err)
+	}
+	if readOnly && len(pending) > 0 {
+		return readOnlyDeferJournalError(j.path)
+	}
+	return recoverDeferredActions(file, pending, opts, logW)
+}
+
+func (j *legacyDeferJournal) close() error {
+	if j.file == nil {
+		return nil
+	}
+	j.manager.CloseJournal()
+	file := j.file
+	j.file = nil
+	return file.Close()
+}
+
+func recoverDeferredActions(file *os.File, pending []deferred.HeldAction, opts mcp.MCPProxyOpts, logW io.Writer) error {
+	journalPath := file.Name()
 	// Validate every saved selection before closing any hold. A restart must
 	// not assign an unresolved action to a different receipt shard.
 	if opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
@@ -530,11 +627,9 @@ func recoverDeferredActions(
 		}); err != nil {
 			return fmt.Errorf("emitting deferred restart recovery receipt %q: %w", held.DeferID, err)
 		}
-		if manager != nil {
-			err = manager.RecordRestartRecovery(held)
-		} else {
-			err = deferred.RecordRestartRecoveryJournal(journalPath, held)
-		}
+		err := recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
+			return deferred.RecordRestartRecoveryJournal(file, held)
+		})
 		if err != nil {
 			return fmt.Errorf("recording deferred restart recovery %q: %w", held.DeferID, err)
 		}
@@ -1038,6 +1133,9 @@ Key-free evidence capture:
 				// Store the trimmed value validation accepted; a blank flag disables the listener.
 				cfg.MetricsListen = strings.TrimSpace(metricsListen)
 			}
+			if cfg.UsesManagedMetrics() {
+				return errors.New("standalone MCP proxies cannot enforce containment.metrics_exposure. Keep the managed config unchanged. Use --metrics-listen= to run this proxy without a metrics listener or select a separate config without metrics_listen")
+			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
 					return errors.New("mcp_door requires mcp proxy --listen")
@@ -1105,6 +1203,19 @@ Key-free evidence capture:
 				ed.Close()
 				ed = nil
 				resolved = &edition.ResolvedAgent{Name: resolved.Name, Config: resolved.Config}
+			}
+			// Refuse unsupported transports before opening or recovering evidence.
+			surface := deferred.SurfaceMCPStdio
+			switch {
+			case hasListen:
+				surface = deferred.SurfaceMCPHTTPListener
+			case isWSUpstream:
+				surface = deferred.SurfaceMCPWS
+			case hasUpstream:
+				surface = deferred.SurfaceMCPHTTPUpstream
+			}
+			if err := validateMCPDeferSurface(surface, cfg); err != nil {
+				return err
 			}
 			// Checked after resolution: only the resolved profile knows whether
 			// this launch is sandboxed (default_agent_identity, --agent, or a
@@ -1395,6 +1506,8 @@ Key-free evidence capture:
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
+			var rec *recorder.Recorder
+			var recPrivKey ed25519.PrivateKey
 			if cfg.FlightRecorder.Enabled {
 				recCfg := recorder.Config{
 					Enabled:            cfg.FlightRecorder.Enabled,
@@ -1409,7 +1522,6 @@ Key-free evidence capture:
 					EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
 				}
 
-				var recPrivKey ed25519.PrivateKey
 				if cfg.FlightRecorder.SigningKeyPath != "" {
 					k, kErr := signing.LoadPrivateKeyFile(cfg.FlightRecorder.SigningKeyPath)
 					if kErr != nil {
@@ -1420,7 +1532,6 @@ Key-free evidence capture:
 
 				// The recorder owns this scanner generation as its receipt
 				// detector for its whole lifetime (see recorder.NewWithScanner).
-				var rec *recorder.Recorder
 				var recErr error
 				if strings.TrimSpace(recCfg.Dir) != "" {
 					rec, useV3, recErr = openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
@@ -1433,8 +1544,26 @@ Key-free evidence capture:
 				if recErr != nil {
 					return recErr
 				}
-				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				defer func() { _ = rec.Close() }()
+			}
+
+			// Check ownership after resolving the recorder format, before opening
+			// a signed session. Replay still needs the live receipt emitters below.
+			var deferManager *deferred.Manager
+			var journal *legacyDeferJournal
+			if cfg.FlightRecorder.Enabled && useV3 {
+				// Opening the stream recovers v3 holds.
+				deferManager = buildDeferManagerWithJournal(cfg, cmd.ErrOrStderr(), "")
+			} else {
+				deferManager = buildDeferManager(cfg, cmd.ErrOrStderr())
+				journal, err = lockLegacyDeferJournal(cfg, deferManager)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = journal.close() }()
+			}
+			if cfg.FlightRecorder.Enabled {
+				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				var runSession string
 				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
 					if len(recPrivKey) != 0 {
@@ -1491,15 +1620,6 @@ Key-free evidence capture:
 				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
 				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
-					surface := deferred.SurfaceMCPStdio
-					switch {
-					case hasListen:
-						surface = deferred.SurfaceMCPHTTPListener
-					case isWSUpstream:
-						surface = deferred.SurfaceMCPWS
-					case hasUpstream:
-						surface = deferred.SurfaceMCPHTTPUpstream
-					}
 					surfaces := []string{surface}
 					if surface == deferred.SurfaceMCPStdio && (childProxy || (runtime.GOOS == "linux" && (sandboxIntent || cfg.Sandbox.Enabled))) {
 						surfaces = append(surfaces, "connect", "forward")
@@ -1768,13 +1888,8 @@ Key-free evidence capture:
 				policyAction = policyCfg.Action
 			}
 			a2aCardBaseline := mcp.NewCardBaseline(1000)
-			var deferManager *deferred.Manager
-			if receiptWriter != nil {
-				// Opening the stream has already recovered any v3 holds.
-				deferManager = buildDeferManagerWithJournal(cfg, cmd.ErrOrStderr(), "")
-			} else {
-				deferManager = buildDeferManager(cfg, cmd.ErrOrStderr())
-				if err := recoverDeferredActions(deferManager, deferJournalPath(cfg), mcp.MCPProxyOpts{
+			if journal != nil {
+				if err := journal.recover(mcp.MCPProxyOpts{
 					Scanner: sc, ReceiptEmitter: receiptEmitter, V2ReceiptEmitter: v2ReceiptEmitter,
 					ReceiptGroup: receiptGroup, PolicyHash: captureConfigHash,
 					AuditMode: !cfg.EnforceEnabled(),
@@ -1814,9 +1929,6 @@ Key-free evidence capture:
 					return err
 				}
 				if hasListen {
-					if err := validateMCPDeferSurface(deferred.SurfaceMCPHTTPListener, cfg); err != nil {
-						return err
-					}
 					// Wrap static adaptiveCfg in a function to satisfy the
 					// AdaptiveConfigFunc signature. Short-lived: no hot-reload concern.
 					adaptiveFn := mcp.AdaptiveConfigFunc(func() *config.AdaptiveEnforcement {
@@ -1906,9 +2018,6 @@ Key-free evidence capture:
 
 				// Stdio-to-WebSocket mode: --upstream ws:// or wss://.
 				if isWSUpstream {
-					if err := validateMCPDeferSurface(deferred.SurfaceMCPWS, cfg); err != nil {
-						return err
-					}
 					wsOpts := mcp.MCPProxyOpts{
 						TaskOperatorAPI: taskOperatorAPI,
 						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
@@ -1965,9 +2074,6 @@ Key-free evidence capture:
 				}
 
 				// Stdio-to-HTTP mode: --upstream only.
-				if err := validateMCPDeferSurface(deferred.SurfaceMCPHTTPUpstream, cfg); err != nil {
-					return err
-				}
 				httpOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
 					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
@@ -2049,9 +2155,6 @@ Key-free evidence capture:
 
 			// Sandboxed MCP proxy: child in isolated namespace.
 			if useSandbox {
-				if err := validateMCPDeferSurface(deferred.SurfaceMCPStdio, cfg); err != nil {
-					return err
-				}
 				// File sentry is not yet integrated with sandbox mode.
 				// Warn explicitly so users don't lose coverage silently.
 				if cfg.FileSentry.Enabled {
@@ -2233,9 +2336,6 @@ Key-free evidence capture:
 			}
 
 			// Normal (unsandboxed) subprocess mode.
-			if err := validateMCPDeferSurface(deferred.SurfaceMCPStdio, cfg); err != nil {
-				return err
-			}
 			ctx, cancel := signal.NotifyContext(heartbeatCtx, syscall.SIGINT, syscall.SIGTERM)
 			defer cancel()
 

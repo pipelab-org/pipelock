@@ -318,6 +318,12 @@ type ContainmentMetricsExposure struct {
 	ExpiresAt          string   `yaml:"expires_at"`
 }
 
+// UsesManagedMetrics reports whether a dedicated listener depends on the
+// containment daemon's source, expiry and loopback restrictions.
+func (c *Config) UsesManagedMetrics() bool {
+	return c.MetricsListen != "" && c.Containment.MetricsExposure != nil
+}
+
 // ValidateContainmentMetricsExposure enforces the containment metrics
 // listener invariant. Loopback needs no exception. Any other numeric address
 // requires a complete, current metrics exposure policy.

@@ -140,6 +140,12 @@ func TestContinueInstallAndRemove_GlobalAndBlockFiles(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("second install changed an already wrapped config")
 	}
+	// A broken policy must not prevent restoring the original servers.
+	bad := filepath.Join(home, "broken.yaml")
+	if err := os.WriteFile(bad, []byte("mode: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", bad)
 	if err := runContinueCmd(t, "remove"); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
