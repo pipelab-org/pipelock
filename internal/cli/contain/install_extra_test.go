@@ -1351,6 +1351,41 @@ func TestStepInstallNFTRules_ValidationFailureSurfaces(t *testing.T) {
 	}
 }
 
+func TestRollbackAppliedReportsRestartRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, priorUID                  string
+		inactive, rejected, receiptHint bool
+	}{
+		{name: "previous proxy", priorUID: "988"},
+		{name: "other account", priorUID: "1000", receiptHint: true},
+		{name: "root", priorUID: "0"},
+		{name: "inactive", priorUID: "1000", inactive: true},
+		{name: "restart failed", priorUID: "1000", rejected: true, receiptHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			env.previousServiceUID, env.previousProxyUID = tc.priorUID, "988"
+			env.installServiceStateKnown, env.installServiceWasActive = true, !tc.inactive
+			if tc.rejected {
+				runner.on(argvFor(testSystemctl, "restart", "pipelock"), "start failed", 1, nil)
+			}
+			applied := []step{{name: "restore", undo: restartRestoredServiceIfNeeded}}
+			err := rollbackApplied(t.Context(), env, out, applied)
+			if (err != nil) != tc.rejected || runnerSawSystemctl(runner, "restart", "pipelock") == tc.inactive {
+				t.Fatalf("restart result %v, output %s", err, out)
+			}
+			got := out.String()
+			accepted := !tc.rejected && !tc.inactive
+			if strings.Contains(got, "[ OK ] restart") ||
+				strings.Contains(got, "systemd accepted") != accepted ||
+				strings.Contains(got, "systemctl status pipelock") != accepted ||
+				strings.Contains(got, "new receipts") != tc.receiptHint {
+				t.Errorf("misleading restart report: %s", got)
+			}
+		})
+	}
+}
+
 func TestRollbackApplied_HandlesUndoFailureNonFatally(t *testing.T) {
 	env, _, out := newFakeEnv(t)
 	applied := []step{
