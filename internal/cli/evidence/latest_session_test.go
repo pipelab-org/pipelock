@@ -146,20 +146,17 @@ func TestViewPicksTheMostRecentRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			tc.setup(dir)
-			var note bytes.Buffer
-			cmd := Cmd()
-			cmd.SetErr(&note)
-			got, err := resolveSession(cmd, resolveTestEvidenceLocation(t, dir), "")
+			got, note, err := resolveSession(resolveTestEvidenceLocation(t, dir), "")
 			if err != nil || got != tc.want {
 				t.Fatalf("session = %q, %v, want %q", got, err, tc.want)
 			}
-			if !strings.Contains(note.String(), tc.note) || !strings.Contains(note.String(), fmt.Sprintf("%q", tc.want)) {
-				t.Fatalf("note = %s", note.String())
+			if !strings.Contains(note, tc.note) || !strings.Contains(note, fmt.Sprintf("%q", tc.want)) {
+				t.Fatalf("note = %s", note)
 			}
 			// The free viewer names the session it renders and no other.
 			for _, id := range []string{"a-empty-start", "m-requests", "z-old", "long-running", "stopped", "a-older", "b-newer", "good"} {
-				if id != tc.want && strings.Contains(note.String(), id) {
-					t.Fatalf("note names another session %q: %s", id, note.String())
+				if id != tc.want && strings.Contains(note, id) {
+					t.Fatalf("note names another session %q: %s", id, note)
 				}
 			}
 		})
@@ -236,19 +233,51 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 		err := cmd.Execute()
 		return stdout.String(), stderr.String(), err
 	}
-	writeTimedSessionAs(t, dir, priv, "two-agents-older", both, 3*hour, 4*hour, 3*hour)
+	// Single mixed recording: refusal must not claim it is rendering the session.
 	page, note, err := view()
+	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering the only session") {
+		t.Fatalf("single recording of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
+	}
+	writeTimedSessionAs(t, dir, priv, "two-agents-older", both, 3*hour, 4*hour, 3*hour)
+	page, note, err = view()
 	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering only session") {
 		t.Fatalf("only recordings of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
 	}
 	diagnostic := note + err.Error()
-	if !strings.Contains(diagnostic, "2 session(s) record more than one named agent") {
-		t.Fatalf("automatic selection did not explain its refusal: %s", diagnostic)
+	if !strings.Contains(diagnostic, "2 session(s) record more than one named agent") ||
+		!strings.Contains(diagnostic, "multi-agent evidence console") ||
+		strings.Contains(diagnostic, "0 could not be read") {
+		t.Fatalf("automatic selection refusal was inaccurate or lacked guidance: %s", diagnostic)
 	}
 	for _, name := range []string{"two-agents", "two-agents-older", testActorAlpha, "agent-other"} {
 		if strings.Contains(diagnostic, name) {
 			t.Fatalf("automatic selection exposed %q in %s", name, diagnostic)
 		}
+	}
+	// Mixed recordings alongside an unreadable recording must keep the doctor remedy
+	// without exposing rejected recording identities.
+	badShard := sessionFile(dir, "corrupt-recording")
+	if err := os.WriteFile(badShard, []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	page, note, err = view()
+	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering only session") {
+		t.Fatalf("mixed and unreadable recordings: err = %v, page = %d bytes, note = %s", err, len(page), note)
+	}
+	diagnostic = note + err.Error()
+	if !strings.Contains(diagnostic, "2 session(s) record more than one named agent") ||
+		!strings.Contains(diagnostic, "1 could not be read") ||
+		!strings.Contains(diagnostic, "pipelock evidence doctor") ||
+		!strings.Contains(diagnostic, "multi-agent evidence console") {
+		t.Fatalf("mixed+unreadable refusal lacked counts or remedies: %s", diagnostic)
+	}
+	for _, name := range []string{"two-agents", "two-agents-older", "corrupt-recording", testActorAlpha, "agent-other"} {
+		if strings.Contains(diagnostic, name) {
+			t.Fatalf("mixed+unreadable refusal exposed %q in %s", name, diagnostic)
+		}
+	}
+	if err := os.Remove(badShard); err != nil {
+		t.Fatal(err)
 	}
 	writeTimedSession(t, dir, priv, "one-agent", 5*hour, 6*hour)
 	page, note, err = view()
@@ -257,6 +286,25 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 	}
 	if !strings.Contains(note, `"one-agent"`) || !strings.Contains(note, "2 session(s) were passed over") || strings.Contains(note, "two-agents") {
 		t.Fatalf("note = %s", note)
+	}
+}
+
+func TestViewSingleUnreadableSessionDoesNotClaimRender(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(sessionFile(dir, "only-bad"), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"view", "--receipt-dir", dir})
+	err := cmd.Execute()
+	if err == nil || strings.Contains(stdout.String(), "<html") {
+		t.Fatalf("single unreadable session: err = %v, html = %d bytes", err, stdout.Len())
+	}
+	if strings.Contains(stderr.String(), "rendering the only session") {
+		t.Fatalf("stderr claimed a render on failure: %s", stderr.String())
 	}
 }
 
@@ -271,7 +319,7 @@ func TestViewFindsARecordingOfOnlyAWebSocket(t *testing.T) {
 		ar.Transport, ar.Layer, ar.Target = "websocket", "session_close", "wss://api.vendor.example"
 	}
 	writeEditedSession(t, dir, priv, "newer-websocket", []string{testActorAlpha}, webSocketOnly, hour, 2*hour)
-	got, err := resolveSession(Cmd(), resolveTestEvidenceLocation(t, dir), "")
+	got, _, err := resolveSession(resolveTestEvidenceLocation(t, dir), "")
 	if err != nil || got != "newer-websocket" {
 		t.Fatalf("session = %q, %v, want the WebSocket recording", got, err)
 	}
@@ -405,10 +453,7 @@ func TestViewSkipsForwardedMCPInitializedNotification(t *testing.T) {
 	}
 	ageSession(t, dir, "idle-handshake", time.Hour)
 
-	var note bytes.Buffer
-	cmd := Cmd()
-	cmd.SetErr(&note)
-	got, err := resolveSession(cmd, resolveTestEvidenceLocation(t, dir), "")
+	got, _, err := resolveSession(resolveTestEvidenceLocation(t, dir), "")
 	if err != nil || got != "real-call" {
 		t.Fatalf("session = %q, %v, want real-call", got, err)
 	}

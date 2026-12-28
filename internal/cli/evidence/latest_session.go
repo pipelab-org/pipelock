@@ -100,7 +100,10 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		}
 	}
 	if best.id == "" && gaps.mixed > 0 {
-		return best, gaps, fmt.Errorf("no session can be shown: %d session(s) record more than one named agent and %d could not be read", gaps.mixed, gaps.unread)
+		if gaps.unread > 0 {
+			return best, gaps, fmt.Errorf("no session can be shown: %d session(s) record more than one named agent (the single-agent report does not show them; use the multi-agent evidence console) and %d could not be read (run pipelock evidence doctor on the evidence directory)", gaps.mixed, gaps.unread)
+		}
+		return best, gaps, fmt.Errorf("no session can be shown: %d session(s) record more than one named agent; the single-agent report does not show them (use the multi-agent evidence console)", gaps.mixed)
 	}
 	if best.id == "" {
 		return best, gaps, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")
