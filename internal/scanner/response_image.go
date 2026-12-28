@@ -35,8 +35,16 @@ func hasResponseImageSignature(body []byte) bool {
 		bytes.HasPrefix(body, []byte{0xff, 0xd8})
 }
 
+// pngTextAllowance is how much text the compressed chunks of a small PNG may
+// unpack to in total. Site icons commonly carry text that unpacks past their
+// own file size. JPEG caps one metadata segment at the same 64 KiB.
+const pngTextAllowance = 64 << 10
+
 func pngResponseMetadata(body []byte) ([]byte, error) {
 	var metadata bytes.Buffer
+	// The allowance covers every chunk together, so many small chunks can't each
+	// unpack to the whole of it.
+	allowance := max(len(body), pngTextAllowance)
 	for pos := 8; pos < len(body); {
 		length := int(binary.BigEndian.Uint32(body[pos : pos+4]))
 		chunkType := string(body[pos+4 : pos+8])
@@ -46,13 +54,13 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 		case "tEXt", "eXIf":
 			appendImageMetadata(&metadata, payload)
 		case "zTXt":
-			decoded, err := decodePNGCompressedText(payload, len(body))
+			decoded, err := decodePNGCompressedText(payload, &allowance)
 			if err != nil {
 				return nil, fmt.Errorf("PNG zTXt metadata: %w", err)
 			}
 			appendImageMetadata(&metadata, decoded)
 		case "iTXt":
-			decoded, err := decodePNGInternationalText(payload, len(body))
+			decoded, err := decodePNGInternationalText(payload, &allowance)
 			if err != nil {
 				return nil, fmt.Errorf("PNG iTXt metadata: %w", err)
 			}
@@ -64,12 +72,12 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 	return metadata.Bytes(), nil
 }
 
-func decodePNGCompressedText(payload []byte, limit int) ([]byte, error) {
+func decodePNGCompressedText(payload []byte, allowance *int) ([]byte, error) {
 	separator := bytes.IndexByte(payload, 0)
 	if separator < 1 || len(payload)-separator < 3 || payload[separator+1] != 0 {
 		return nil, fmt.Errorf("malformed compressed text chunk")
 	}
-	text, err := boundedZlibText(payload[separator+2:], limit)
+	text, err := boundedZlibText(payload[separator+2:], allowance)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +88,7 @@ func decodePNGCompressedText(payload []byte, limit int) ([]byte, error) {
 	return result, nil
 }
 
-func decodePNGInternationalText(payload []byte, limit int) ([]byte, error) {
+func decodePNGInternationalText(payload []byte, allowance *int) ([]byte, error) {
 	keywordEnd := bytes.IndexByte(payload, 0)
 	if keywordEnd < 1 || len(payload)-keywordEnd < 5 {
 		return nil, fmt.Errorf("malformed international text chunk")
@@ -111,7 +119,7 @@ func decodePNGInternationalText(payload []byte, limit int) ([]byte, error) {
 		if compressionMethod != 0 {
 			return nil, fmt.Errorf("unsupported compression method %d", compressionMethod)
 		}
-		decoded, err := boundedZlibText(text, limit)
+		decoded, err := boundedZlibText(text, allowance)
 		if err != nil {
 			return nil, err
 		}
@@ -128,20 +136,23 @@ func decodePNGInternationalText(payload []byte, limit int) ([]byte, error) {
 	return result.Bytes(), nil
 }
 
-func boundedZlibText(compressed []byte, limit int) ([]byte, error) {
+// boundedZlibText unpacks compressed and takes the bytes that adds from allowance.
+func boundedZlibText(compressed []byte, allowance *int) ([]byte, error) {
 	reader, err := zlib.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, fmt.Errorf("invalid compressed text: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
+	limit := len(compressed) + *allowance
 	decoded, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading compressed text: %w", err)
 	}
 	if len(decoded) > limit {
-		return nil, fmt.Errorf("decompressed text exceeds image size")
+		return nil, fmt.Errorf("decompressed text exceeds the inspection limit")
 	}
+	*allowance -= max(0, len(decoded)-len(compressed))
 	return decoded, nil
 }
 

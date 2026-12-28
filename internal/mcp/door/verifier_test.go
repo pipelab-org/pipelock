@@ -154,6 +154,10 @@ func TestJWTProfile(t *testing.T) {
 		{"wrong issuer", func(c map[string]any) { c["iss"] = "https://other.example" }, 401},
 		{"unenrolled subject", func(c map[string]any) { c["sub"] = "other" }, 403},
 		{"unenrolled client", func(c map[string]any) { c["client_id"] = "other" }, 403},
+		{"azp without client ID", func(c map[string]any) {
+			c["azp"] = c["client_id"]
+			delete(c, "client_id")
+		}, 401},
 		{"insufficient scope", func(c map[string]any) { c["scope"] = "tools:write" }, 403},
 		{"no scope", func(c map[string]any) { delete(c, "scope") }, 401},
 		{"malformed scope", func(c map[string]any) { c["scope"] = "tools:read\nextra" }, 401},

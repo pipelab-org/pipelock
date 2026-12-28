@@ -697,10 +697,10 @@ func Defaults() *Config {
 			},
 		},
 		MediaPolicy: MediaPolicy{
-			// Boolean fields left nil intentionally: all getters return the
-			// security-preserving default when unset. Explicit YAML values
-			// override, omission hits the default (enabled, strip audio+video,
-			// strip metadata, log exposure). AllowedImageTypes and
+			// Boolean fields left nil intentionally: the getters return the
+			// default when unset. Explicit YAML values override, omission
+			// hits the default (enabled, strip audio+video, keep image
+			// metadata, log exposure). AllowedImageTypes and
 			// MaxImageBytes also fall through to defaults via their getters.
 		},
 		HealthWatchdog: HealthWatchdog{

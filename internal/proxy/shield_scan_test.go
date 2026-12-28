@@ -94,6 +94,7 @@ func TestShieldImageScanScope(t *testing.T) {
 					enableShieldRewriteMarkerCategories(cfg)
 					cfg.BrowserShield.Enabled = enabled
 					cfg.MediaPolicy.Enabled = ptrBool(mediaEnabled)
+					cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 					cfg.ResponseScanning.Enabled = true
 					cfg.ResponseScanning.Action = config.ActionBlock
 					status, got := requestShieldScan(t, cfg, transport, body, "text/html")
@@ -158,6 +159,7 @@ func TestShieldImageMediaSurface(t *testing.T) {
 						enableShieldRewriteMarkerCategories(cfg)
 						cfg.BrowserShield.Enabled = shieldEnabled
 						cfg.MediaPolicy.Enabled = ptrBool(mediaEnabled)
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						cfg.ResponseScanning.Enabled = true
 						cfg.ResponseScanning.Action = config.ActionBlock
 						statuses[shieldEnabled], responses[shieldEnabled] = requestShieldScan(t, cfg, transport, body, "text/html")
@@ -194,6 +196,7 @@ func TestShieldImageMediaSurface(t *testing.T) {
 					if mediaEnabled {
 						cfg := shieldRewriteMarkerConfig()
 						cfg.MediaPolicy.Enabled = ptrBool(true)
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						surface := shieldScanSurface(cfg, "text/html", body, http.Header{"Content-Type": {"text/html"}}, "https://api.vendor.example")
 						if bytes.Equal(surface, body) || bytes.Contains(surface, []byte(shieldScanDirective)) {
 							t.Fatal("media policy scan surface retained image metadata or trailing content")
@@ -216,11 +219,11 @@ func TestShieldScanSurface(t *testing.T) {
 	trailing := append(buildValidPNG([]byte("Comment\x00ok")), []byte("tail")...)
 	enabled := config.Defaults()
 	enabled.MediaPolicy.Enabled = ptrBool(true)
+	enabled.MediaPolicy.StripImageMetadata = ptrBool(true)
 	disabled := config.Defaults()
 	disabled.MediaPolicy.Enabled = ptrBool(false)
 	noStrip := config.Defaults()
 	noStrip.MediaPolicy.Enabled = ptrBool(true)
-	noStrip.MediaPolicy.StripImageMetadata = ptrBool(false)
 	challengeHost := config.ShippedChallengeProviderHosts()[0]
 
 	tests := []struct {
@@ -233,7 +236,7 @@ func TestShieldScanSurface(t *testing.T) {
 		{"strips metadata", enabled, png, "https://api.vendor.example", false},
 		{"drops trailing bytes", enabled, trailing, "https://api.vendor.example", false},
 		{"media policy off", disabled, png, "https://api.vendor.example", true},
-		{"metadata stripping off", noStrip, png, "https://api.vendor.example", true},
+		{"metadata removal off by default", noStrip, png, "https://api.vendor.example", true},
 		{"challenge host keeps bytes", enabled, png, "https://" + challengeHost + "/challenge", true},
 		{"non-image", enabled, []byte("<p>hello</p>"), "https://api.vendor.example", true},
 	}

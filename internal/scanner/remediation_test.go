@@ -519,6 +519,8 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		want   string
 	}{
 		{"media image size", AuditMediaPolicy, "media_policy: image size 2048 exceeds limit 1024", "media_policy.max_image_bytes"},
+		{"svg not checked", AuditMediaPolicy, "media_policy: SVG requires complete browser-shield validation", "media_policy.deliver_checked_svg"},
+		{"svg refused", AuditMediaPolicy, "media_policy: SVG failed browser-shield validation: malformed SVG document", "no exemption knob"},
 		{"media audio", AuditMediaPolicy, "media_policy: audio stripped", "media_policy.strip_audio"},
 		{"media video", AuditMediaPolicy, "media_policy: video stripped", "media_policy.strip_video"},
 		{"media images", AuditMediaPolicy, "media_policy: images stripped", "media_policy.strip_images"},
@@ -835,7 +837,7 @@ func TestGuidanceForResultRemainingReasonRoutes(t *testing.T) {
 		{"media audio", AuditMediaPolicy, "audio stripped from request", "strip_audio: false"},
 		{"media video", AuditMediaPolicy, "video stripped from request", "strip_video: false"},
 		{"media images", AuditMediaPolicy, "images stripped from request", "strip_images: false"},
-		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "SVG remains unsupported"},
+		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "media_policy.deliver_checked_svg"},
 		{"media parse", AuditMediaPolicy, "media parse error", "unvalidated media payload"},
 		{"request unreadable", AuditRequestPolicy, "request body could not be inspected", "cannot be forwarded intact"},
 		{"a2a hostname", AuditA2AScan, "hostname exfiltration in card", "no A2A suppression knob"},
