@@ -281,12 +281,7 @@ func TestWSProxy_JSONFieldLimitsFailClosed(t *testing.T) {
 		sendExpectClosed(t, conn, wideJSONMessage())
 	})
 	t.Run("client wide message first passes", func(t *testing.T) {
-		backendAddr, backendCleanup := wsEchoServer(t)
-		defer backendCleanup()
-		proxyAddr, proxyCleanup := setupWSProxy(t, nil)
-		defer proxyCleanup()
-		conn := dialWS(t, proxyAddr, backendAddr)
-		defer func() { _ = conn.Close() }()
+		conn := dialBoundedEcho(t)
 		sendExpectEcho(t, conn, wideJSONMessage())
 	})
 	t.Run("upstream wide message after field content is blocked", func(t *testing.T) {
