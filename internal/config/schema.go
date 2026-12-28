@@ -2544,6 +2544,14 @@ type MediaPolicy struct {
 	// profile can change how a picture looks.
 	StripImageMetadata *bool `yaml:"strip_image_metadata,omitempty"`
 
+	// DeliverCheckedSVG delivers an SVG response that passes the strict SVG
+	// check when Browser Shield isn't rewriting that host. nil = true. The
+	// check refuses scripts, handlers, outside fetches and anything it can't
+	// parse, and the SVG is delivered byte for byte. Set false to refuse every
+	// SVG that Browser Shield doesn't handle. MCP tool results never deliver
+	// SVG.
+	DeliverCheckedSVG *bool `yaml:"deliver_checked_svg,omitempty"`
+
 	// MaxImageBytes rejects image responses larger than this size in bytes,
 	// measured at ingest before any parsing. Protects against decompression
 	// bombs and excessive memory pressure. 0 means use DefaultMaxImageBytes.
@@ -2559,8 +2567,8 @@ type MediaPolicy struct {
 // MediaPolicy.AllowedImageTypes is empty: the static formats ordinary web
 // pages use. internal/media checks that a body declared as one of these
 // carries an allowed image format, so the label can't admit other content.
-// SVG is excluded unconditionally: it is active content handled by the
-// browser shield pipeline, not a raster image safe to forward byte-for-byte.
+// SVG is never listed: it is active content, delivered only after the SVG
+// check (DeliverCheckedSVG or Browser Shield).
 var DefaultAllowedImageTypes = []string{
 	"image/png",
 	"image/jpeg",

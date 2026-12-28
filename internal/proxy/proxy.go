@@ -4580,6 +4580,7 @@ func (p *Proxy) blockShieldPartialResponse(resp *http.Response, body []byte, hos
 }
 
 type shieldResponseContext struct {
+	status                                         int
 	requestContext                                 context.Context
 	admittedScanLimit                              int
 	scanOriginal                                   func([]byte, http.Header) *scanner.ResponseScanResult
@@ -4591,21 +4592,31 @@ type shieldResponseContext struct {
 }
 
 // applyShieldResponse runs Browser Shield rewriting on a response body when
-// enabled and the hostname is not exempt. A nonnil block result prevents
+// enabled and the hostname is not exempt. Otherwise it changes nothing and only
+// checks a declared SVG. The bool reports a validated SVG. A nonnil block result prevents
 // delivery and supplies the transport's status, reason, and receipt
 // classification.
 func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders http.Header, cfg *config.Config, response shieldResponseContext) ([]byte, *receipt.ShieldSummary, bool, *shieldBlockResult) {
 	hostname, actx := response.hostname, response.actx
 	clientIP, requestID, transport := response.clientIP, response.requestID, response.transport
 
-	if p.shieldEngine == nil || !cfg.BrowserShield.Enabled {
-		return body, nil, false, nil
-	}
-
-	// Exempt domains: skip shield entirely.
-	if isShieldExempt(hostname, cfg.BrowserShield.ExemptDomains) {
+	active := p.shieldEngine != nil && cfg.BrowserShield.Enabled
+	if active && isShieldExempt(hostname, cfg.BrowserShield.ExemptDomains) {
+		// Exempt domains: skip shield rewriting entirely.
 		p.metrics.RecordShieldSkipped("exempt_domain")
-		return body, nil, false, nil
+		active = false
+	}
+	if !active {
+		limit := shieldMaxBytesForResponse(cfg, hostname, transport)
+		if response.admittedScanLimit > 0 {
+			limit = shieldMaxBytesForAdmittedResponse(cfg, hostname, transport, response.admittedScanLimit)
+		}
+		validated, refusal := checkedSVG(cfg, response.status, respHeaders, contentType, body, limit)
+		if refusal != "" {
+			p.logger.LogBlocked(actx, "media_policy", refusal)
+			return nil, nil, false, svgValidationBlock(refusal)
+		}
+		return body, nil, validated, nil
 	}
 	// The hidden-trap pass matches instruction words, so it follows the one
 	// prompt-injection wording switch; structural passes do not.
@@ -7359,7 +7370,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	var shieldSummary *receipt.ShieldSummary
 	svgShielded := false
 	if shieldBlocked == nil {
-		body, shieldSummary, svgShielded, shieldBlocked = p.applyShieldResponse(body, contentType, resp.Header, cfg, shieldResponseContext{requestContext: r.Context(), scanOriginal: scanOriginal, hostname: shieldHost, actx: actx, clientIP: clientIP, requestID: requestID, transport: TransportFetch, parentActionID: actionID, shard: selectedReceiptShard})
+		body, shieldSummary, svgShielded, shieldBlocked = p.applyShieldResponse(body, contentType, resp.Header, cfg, shieldResponseContext{status: resp.StatusCode, requestContext: r.Context(), scanOriginal: scanOriginal, hostname: shieldHost, actx: actx, clientIP: clientIP, requestID: requestID, transport: TransportFetch, parentActionID: actionID, shard: selectedReceiptShard})
 	}
 	if shieldBlocked != nil {
 		reason := shieldBlocked.reason

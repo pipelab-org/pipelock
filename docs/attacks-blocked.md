@@ -348,13 +348,12 @@ An SVG image contains embedded HTML, scripts, or hidden text designed to inject 
 
 **Config that blocks it:**
 ```yaml
-# SVG hardening is automatic when the browser shield runs on SVG content.
-# Media policy prevents SVG from being treated as an allowed image type.
-media_policy:
+# The SVG check always runs. Browser Shield also removes hidden text.
+browser_shield:
   enabled: true
 ```
 
-**Why it works:** Four independent strip passes handle SVG active content. `<foreignObject>` elements (HTML embedding vector) are removed entirely, including namespace-prefixed variants. Event handler attributes (`onload`, `onclick`, `onerror`) are stripped from all elements. External `xlink:href` and `href` references are neutralized (local fragment references like `#id` are preserved). Hidden `<text>` elements with `opacity:0`, `display:none`, or `visibility:hidden` are stripped. The media policy also rejects `image/svg+xml` in the allowed image types list, so SVG cannot bypass image-specific scanning by pretending to be a static image.
+**Why it works:** Pipelock parses the whole SVG and refuses it if it contains a script, `<foreignObject>`, an event handler, a reference that fetches something outside the document, or markup it can't parse. This check runs whether or not Browser Shield is on. With Browser Shield on, hidden `<text>` elements are removed too; without it, their text is delivered, and your wording rules read it if you have any.
 
 ---
 

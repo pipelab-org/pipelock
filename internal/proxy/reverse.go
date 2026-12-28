@@ -4249,6 +4249,9 @@ responseScanning:
 			}
 		}
 	}
+	if isSVGResponse && !shieldActiveForHost {
+		svgShielded, svgRefusal = checkedSVG(cfg, resp.StatusCode, resp.Header, responseContentType(resp.Header), body, shieldMaxBytesForAdmittedResponse(cfg, revHost, TransportReverse, admittedScanLimit))
+	}
 	if isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent})
 		verdict := applyMediaPolicy(cfg, responseContentType(resp.Header), body, mediaPolicyOptions{svgShielded: svgShielded, headers: resp.Header, host: resp.Request.URL.Hostname()})

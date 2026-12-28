@@ -144,11 +144,13 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	// values so neither one hashes like the old omitted section.
 	builtIn := c.BuiltInLanguageRulesRequested()
 	view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &builtIn, Action: c.OperatorLanguageMode()}
-	// Image admission and metadata removal defaults changed together. Hash
-	// their effective values so omission cannot retain the earlier policy's
+	// Image admission, metadata removal and SVG defaults changed together.
+	// Hash their effective values so omission cannot retain the earlier policy's
 	// identity, and spelling out today's defaults produces the same hash.
 	stripImageMetadata := c.MediaPolicy.ShouldStripImageMetadata()
 	view.MediaPolicy.StripImageMetadata = &stripImageMetadata
+	deliverCheckedSVG := c.MediaPolicy.ShouldDeliverCheckedSVG()
+	view.MediaPolicy.DeliverCheckedSVG = &deliverCheckedSVG
 	view.MediaPolicy.AllowedImageTypes = sortedCopy(c.MediaPolicy.EffectiveAllowedImageTypes())
 
 	// Transport structs (FetchProxy, ForwardProxy, WebSocketProxy,

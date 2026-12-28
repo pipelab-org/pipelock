@@ -22,6 +22,7 @@ ReceiptChains  # (A) FlightRecorder.ReceiptChainCount() schema.go:1859 -> cli/ru
 StripAudio  # (A) MediaPolicy.ShouldStripAudio() schema_receiver_methods.go:216 -> proxy+mcp media_policy
 StripVideo  # (A) MediaPolicy.ShouldStripVideo() schema_receiver_methods.go:222 -> proxy+mcp media_policy
 StripImageMetadata  # (A) MediaPolicy.ShouldStripImageMetadata() schema_receiver_methods.go:228 -> proxy+mcp media_policy
+DeliverCheckedSVG  # (A) MediaPolicy.ShouldDeliverCheckedSVG() schema_receiver_methods.go -> proxy/svg_check.go checkedSVG
 AllowedImageTypes  # (A) MediaPolicy.EffectiveAllowedImageTypes() -> IsImageTypeAllowed() -> proxy+mcp media_policy
 MaxImageBytes  # (A) MediaPolicy.EffectiveMaxImageBytes() schema_receiver_methods.go:240 -> mcp/media_policy.go:304
 SaltSource  # (A) Learn normalizer (normalize.go:16) resolves it; contract/privacy/salt.go:58 + cli/contain/config_migrate.go consume the resolved value

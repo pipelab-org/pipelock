@@ -83,7 +83,7 @@ func TestTaintFormFieldsCloneAndCanonicalPolicyHash(t *testing.T) {
 		JSONFields: map[string][]string{"channel": {"ops"}}, ExpiresAt: time.Unix(1800000000, 0).UTC(),
 	}}}}
 	// Captured before form_fields; rebaselined for effective media defaults.
-	const legacyHash = "448330c5ec75963a8c341628381edd7f7f5320132ec457f1fc8565e3f945129d"
+	const legacyHash = "a1c0d48cf1955e75c7bb0b2639377cc86d83025f45f50fd3e81875b35b4b8c07"
 	if got := cfg.CanonicalPolicyHash(); got != legacyHash {
 		t.Fatalf("canonical hash with form_fields omitted = %s, want %s", got, legacyHash)
 	}

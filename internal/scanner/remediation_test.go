@@ -519,6 +519,8 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		want   string
 	}{
 		{"media image size", AuditMediaPolicy, "media_policy: image size 2048 exceeds limit 1024", "media_policy.max_image_bytes"},
+		{"svg not checked", AuditMediaPolicy, "media_policy: SVG requires complete browser-shield validation", "media_policy.deliver_checked_svg"},
+		{"svg refused", AuditMediaPolicy, "media_policy: SVG failed browser-shield validation: malformed SVG document", "no exemption knob"},
 		{"media audio", AuditMediaPolicy, "media_policy: audio stripped", "media_policy.strip_audio"},
 		{"media video", AuditMediaPolicy, "media_policy: video stripped", "media_policy.strip_video"},
 		{"media images", AuditMediaPolicy, "media_policy: images stripped", "media_policy.strip_images"},

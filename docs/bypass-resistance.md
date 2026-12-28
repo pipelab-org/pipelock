@@ -206,12 +206,12 @@ These techniques use media responses or SVG content to deliver payloads.
 | SVG foreignObject injection | `<foreignObject>` with embedded HTML instructions | Tested | Whole SVG refused (403, `media_policy`); `<foreignObject>` is not on the drawing allowlist |
 | SVG event handler injection | `<rect onload="fetch('evil.com')">` | Tested | Whole SVG refused (403, `media_policy`); any `on*` attribute fails validation |
 | SVG external reference | `<use xlink:href="https://evil.com/x.svg">` | Tested | Whole SVG refused (403, `media_policy`); an external fetching reference fails validation, local `#id` references are accepted |
-| SVG hidden text injection | `<text style="opacity:0">injection payload</text>` | Tested | Hidden text elements with `opacity:0`, `display:none`, or `visibility:hidden` stripped |
+| SVG hidden text injection | `<text style="opacity:0">injection payload</text>` | Tested | With Browser Shield on, text elements with `opacity:0`, `display:none`, or `visibility:hidden` are removed. With it off, the text is delivered |
 | SVG script injection | `<script>evil()</script>` in SVG | Tested | Whole SVG refused (403, `media_policy`); `<script>` is an active element |
 | SVG animation injection | `<set attributeName="href" to="evil.com">` | Tested | Whole SVG refused (403, `media_policy`); an animation targeting a non-drawing attribute fails validation |
 | Audio/video as injection carrier | Prompt injection via ASR transcription of audio | Mitigated | Audio and video responses stripped by default (`strip_audio: true`, `strip_video: true`) |
 | Decompression bomb | 1KB compressed image expands to 10GB | Tested | `max_image_bytes` enforced before any parsing (default 5 MiB) |
-| SVG as image bypass | Serve SVG as `image/svg+xml` to bypass image-specific scanning | Tested | `image/svg+xml` rejected from `allowed_image_types`; SVG is delivered only after complete Browser Shield validation, and is refused whenever Shield is disabled (the default) |
+| SVG as image bypass | Serve SVG as `image/svg+xml` to bypass image-specific scanning | Tested | `image/svg+xml` rejected from `allowed_image_types`; SVG is delivered only after the complete SVG check passes, with Browser Shield on or off |
 
 ## Known Limitations
 

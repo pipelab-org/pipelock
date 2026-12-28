@@ -423,6 +423,12 @@ func (m *MediaPolicy) ShouldStripImageMetadata() bool {
 	return m.StripImageMetadata != nil && *m.StripImageMetadata
 }
 
+// ShouldDeliverCheckedSVG reports whether an SVG that passes the SVG check is
+// delivered when Browser Shield isn't rewriting its host. Defaults to true.
+func (m *MediaPolicy) ShouldDeliverCheckedSVG() bool {
+	return m.DeliverCheckedSVG == nil || *m.DeliverCheckedSVG
+}
+
 // ShouldLogExposure reports whether media_exposure events should be emitted.
 // Defaults to true when unset.
 func (m *MediaPolicy) ShouldLogExposure() bool {

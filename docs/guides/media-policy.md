@@ -41,6 +41,7 @@ media_policy:
     - image/x-icon
     - image/vnd.microsoft.icon
   strip_image_metadata: false
+  deliver_checked_svg: true
   max_image_bytes: 5242880
   log_media_exposure: true
 ```
@@ -70,6 +71,7 @@ media_policy:
     - image/png
     - image/jpeg
   strip_image_metadata: true
+  deliver_checked_svg: false
 ```
 
 ### Strict config (no media at all)
@@ -91,6 +93,7 @@ media_policy:
 | `strip_video` | `true` | Reject all `video/*` responses. |
 | `allowed_image_types` | PNG, JPEG, WebP, AVIF, GIF, icons | Image types allowed when `strip_images` is false. |
 | `strip_image_metadata` | `false` | Remove the JPEG metadata segments and PNG chunks listed below. |
+| `deliver_checked_svg` | `true` | Deliver an SVG that passes the SVG check when Browser Shield isn't handling the host. |
 | `max_image_bytes` | `5242880` (5 MiB) | Reject images larger than this before any parsing. |
 | `log_media_exposure` | `true` | Emit `media_exposure` events for allowed media. |
 
@@ -177,17 +180,22 @@ the segments and chunks listed above; other metadata can remain.
 SVG (`image/svg+xml`) is never in the allowed image types list. SVG is active
 content, not a static image.
 
-The browser shield pipeline handles SVG separately, stripping:
+Pipelock parses the whole document and refuses an SVG that contains:
 
-- `<foreignObject>` elements (HTML embedding, XSS/injection vector)
+- `<script>`, `<foreignObject>` or an embedded frame, under any namespace prefix
 - `on*` event handler attributes (`onload`, `onclick`, `onerror`, etc.)
-- External `xlink:href` and `href` references (beacon/exfiltration)
-- Hidden `<text>` elements (`opacity:0`,
-  `display:none`, or `visibility:hidden`)
-- `<script>` blocks
-- Animation injection (`<set>`, `<animate>` targeting href attributes)
+- A reference that fetches something outside the document
+- An animation that changes anything other than the drawing
+- Markup it can't parse, or an encoding other than UTF-8 or UTF-16
 
-Namespace-prefixed variants (e.g. `svg:foreignObject`) are also caught.
+An SVG that passes is delivered byte for byte. Browser Shield doesn't have to be
+on, and web pages aren't changed. When Browser Shield does handle the host, it
+also removes hidden `<text>` elements. A passing SVG can still contain text, just
+as a web page can.
+
+To refuse SVG unless Browser Shield handles it, set
+`deliver_checked_svg: false`. The [full rules](../configuration.md#svg-active-content-hardening)
+list every refused construct.
 
 ## MCP tool-result media
 

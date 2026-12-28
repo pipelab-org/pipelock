@@ -1212,6 +1212,10 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	if label == AuditMediaPolicy {
 		operatorKnob := ""
 		switch {
+		case strings.Contains(lowerReason, "svg requires complete"):
+			operatorKnob = "Pipelock delivers an SVG only after checking the whole document. If `media_policy.deliver_checked_svg` is false, set it to true or enable `browser_shield`. A partial response or one over `browser_shield.max_shield_bytes` can't be checked: request the complete file, or raise that limit."
+		case strings.Contains(lowerReason, "svg failed"):
+			operatorKnob = "The SVG contains the construct the reason names. There is no exemption knob: ask the site for an SVG without it, or for a PNG."
 		case strings.Contains(lowerReason, "audio stripped"):
 			operatorKnob = "If this agent intentionally consumes audio, set `media_policy.strip_audio: false`. This permits all otherwise-allowed audio types because Pipelock cannot inspect instructions embedded in audio."
 		case strings.Contains(lowerReason, "video stripped"):
@@ -1219,7 +1223,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		case strings.Contains(lowerReason, "images stripped"):
 			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types` and `max_image_bytes` constrained."
 		case strings.Contains(lowerReason, "not in allowed list"):
-			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG remains unsupported because it is active content."
+			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG can't be listed there: `media_policy.deliver_checked_svg` controls it."
 		case strings.Contains(lowerReason, "exceeds limit"):
 			operatorKnob = "Raise `media_policy.max_image_bytes` only to the largest verified image size the agent needs; the limit is the decompression-bomb and memory ceiling."
 		case strings.Contains(lowerReason, "parse error"),

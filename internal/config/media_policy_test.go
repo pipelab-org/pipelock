@@ -105,6 +105,7 @@ func TestMediaPolicy_YAMLStates(t *testing.T) {
 		{"strip_audio", func(m *MediaPolicy) bool { return m.ShouldStripAudio() }, true},
 		{"strip_video", func(m *MediaPolicy) bool { return m.ShouldStripVideo() }, true},
 		{"strip_image_metadata", func(m *MediaPolicy) bool { return m.ShouldStripImageMetadata() }, false},
+		{"deliver_checked_svg", func(m *MediaPolicy) bool { return m.ShouldDeliverCheckedSVG() }, true},
 		{"log_media_exposure", func(m *MediaPolicy) bool { return m.ShouldLogExposure() }, true},
 	}
 
@@ -529,6 +530,9 @@ func TestStrictPresetPinsImageRule(t *testing.T) {
 	if !cfg.MediaPolicy.ShouldStripImageMetadata() {
 		t.Error("strict preset must remove image metadata")
 	}
+	if cfg.MediaPolicy.ShouldDeliverCheckedSVG() {
+		t.Error("strict preset must refuse SVG without Browser Shield")
+	}
 	hostile, err := Load("../../configs/hostile-model.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -546,11 +550,13 @@ func TestValidateReload_ImageRuleRelaxedToDefaults(t *testing.T) {
 	old := Defaults()
 	old.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg"}
 	old.MediaPolicy.StripImageMetadata = &on
+	refuse := false
+	old.MediaPolicy.DeliverCheckedSVG = &refuse
 	got := map[string]bool{}
 	for _, w := range ValidateReload(old, Defaults()) {
 		got[w.Field] = true
 	}
-	for _, field := range []string{"media_policy.allowed_image_types", "media_policy.strip_image_metadata"} {
+	for _, field := range []string{"media_policy.allowed_image_types", "media_policy.strip_image_metadata", "media_policy.deliver_checked_svg"} {
 		if !got[field] {
 			t.Errorf("no reload warning for %s", field)
 		}

@@ -29,7 +29,7 @@ import (
 // body. Do not silently regenerate: the whole point of this test is to
 // make the drift visible in review.
 
-// Media-policy fixtures resolve image admission and metadata removal defaults
+// Media-policy fixtures resolve image admission, metadata removal and SVG defaults
 // explicitly, distinguishing them from the earlier nil/empty projection.
 const (
 	// goldenHashDefaults pins CanonicalPolicyHash for a freshly
@@ -485,7 +485,7 @@ const (
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
 	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
-	goldenHashDefaults = "7990a4c8d14be7fb084da123c428b1e5e540cfafbf236ade73dc26b8e4ea6ea8"
+	goldenHashDefaults = "15b859d0990dc9a4ae27450d7728a3e5f04bb7be69301fdb4297014d023d4cc5"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -744,7 +744,7 @@ const (
 	// default response patterns. The rich fixture inherits that set.
 	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
 	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
-	goldenHashRichConfig = "54bbd8266785e86b96489d0586e4ed51d0d8caaf892bdbb8ee963d6ce5b421ec"
+	goldenHashRichConfig = "747346c00ebf048472a5aa3870b9d16037e177cc57d8c816962f643b403c9a39"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1332,8 +1332,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
 		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "f6197994d5f93f7734a9f70810046fc1355936a1ffe2236182e393ad72742fee"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "a34a8c7f0719e6ac823052747f8e93c07b3fbe2de3e6cd344ed88747be045704"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b50c56fbb06f5601c5ce622c2e784af6547b4979fbfa22c8763a12cfcb0d45b1"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "10235738e55eb9244fb3f09977394fad5b8c1233ca3ab41c38e4f7910ca4dbf6"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

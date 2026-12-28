@@ -916,6 +916,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: "media_policy.strip_image_metadata disabled — image metadata no longer removed",
 		})
 	}
+	if !old.MediaPolicy.ShouldDeliverCheckedSVG() && updated.MediaPolicy.ShouldDeliverCheckedSVG() {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "media_policy.deliver_checked_svg",
+			Message: "media_policy.deliver_checked_svg enabled — SVG images that pass the SVG check are now delivered without Browser Shield",
+		})
+	}
 	if old.MediaPolicy.ShouldLogExposure() && !updated.MediaPolicy.ShouldLogExposure() {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "media_policy.log_media_exposure",

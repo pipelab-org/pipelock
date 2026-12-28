@@ -24,6 +24,10 @@ func TestCanonicalPolicyHash_MediaDefaults(t *testing.T) {
 			strip := false
 			c.MediaPolicy.StripImageMetadata = &strip
 		}},
+		{"explicit SVG default", func(c *Config) {
+			deliver := true
+			c.MediaPolicy.DeliverCheckedSVG = &deliver
+		}},
 		{"explicit image defaults", func(c *Config) {
 			c.MediaPolicy.AllowedImageTypes = append([]string(nil), DefaultAllowedImageTypes...)
 		}},
@@ -54,6 +58,10 @@ func TestCanonicalPolicyHash_MediaDefaults(t *testing.T) {
 		{"metadata removal", func(c *Config) {
 			strip := true
 			c.MediaPolicy.StripImageMetadata = &strip
+		}},
+		{"SVG refused", func(c *Config) {
+			deliver := false
+			c.MediaPolicy.DeliverCheckedSVG = &deliver
 		}},
 		{"narrow image list", func(c *Config) {
 			c.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg"}
