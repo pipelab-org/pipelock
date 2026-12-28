@@ -916,6 +916,7 @@ func TestScanRequestBody_JSONWithSecret(t *testing.T) {
 }
 
 func TestScanRequestBody_DisablePatternsAndPatternActions(t *testing.T) {
+	clientID := "123456789012-" + strings.Repeat("a1b2", 8) + ".apps.googleusercontent.com"
 	cases := []struct {
 		name            string
 		body            string
@@ -960,6 +961,20 @@ func TestScanRequestBody_DisablePatternsAndPatternActions(t *testing.T) {
 			patternActions: map[string]string{testBodyDLPPatternName: config.ActionWarn},
 			wantAction:     config.ActionBlock,
 			wantPatterns:   []string{testBodyDLPPatternName, "AWS Access ID"},
+		},
+		{
+			name:         "public client ID is only logged",
+			body:         `{"id":"` + clientID + `"}`,
+			wantAction:   config.ActionWarn,
+			wantPatterns: []string{"Google OAuth Client ID"},
+		},
+		{
+			name:           "public client ID set to block",
+			body:           `{"id":"` + clientID + `"}`,
+			defaultAction:  config.ActionWarn,
+			patternActions: map[string]string{"Google OAuth Client ID": config.ActionBlock},
+			wantAction:     config.ActionBlock,
+			wantPatterns:   []string{"Google OAuth Client ID"},
 		},
 	}
 

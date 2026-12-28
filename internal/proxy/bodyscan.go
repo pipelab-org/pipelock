@@ -2959,6 +2959,11 @@ func requestBodyDLPAction(matches []scanner.TextDLPMatch, defaultAction string, 
 	action := ""
 	for _, match := range matches {
 		if match.IsInformational() {
+			// A public identifier is logged by default. An operator who set the
+			// rule to block still gets the block.
+			if policyBlocksInformational(match, patternActions) {
+				return config.ActionBlock
+			}
 			action = config.ActionWarn
 			continue
 		}
@@ -2975,6 +2980,26 @@ func requestBodyDLPAction(matches []scanner.TextDLPMatch, defaultAction string, 
 		}
 	}
 	return action
+}
+
+// policyBlocksInformational reports a public identifier that is only logged by
+// default and that the operator explicitly set to block. Other informational
+// matches never gain enforcement from an override.
+func policyBlocksInformational(match scanner.TextDLPMatch, patternActions map[string]string) bool {
+	return match.IsPublicIdentifier() && patternActions[match.PatternName] == config.ActionBlock
+}
+
+// requestPolicyDLPMatches retains public identifiers explicitly configured to
+// block, even though the scanner otherwise reports them as informational.
+// Other informational matches must never acquire enforcement from an override.
+func requestPolicyDLPMatches(result scanner.TextDLPResult, patternActions map[string]string) []scanner.TextDLPMatch {
+	matches := slices.Clone(result.Matches)
+	for _, match := range result.InformationalMatches {
+		if policyBlocksInformational(match, patternActions) {
+			matches = append(matches, match)
+		}
+	}
+	return matches
 }
 
 func sortedBodyTexts(texts []string) []string {
@@ -3905,9 +3930,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		if bodyCfg.HeaderMode == config.HeaderModeAll {
 			result := sc.ScanTextForDLP(ctx, name)
 			observed.text(result)
-			if !result.Clean {
-				addMatches(name, name, result.Matches)
-			}
+			addMatches(name, name, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
 			// Include header name in joined scan to catch secrets split
 			// across the name:value boundary (e.g., X-AKIA1234: EXAMPLE).
 			joinedValues = append(joinedValues, joinedHeaderValue{name, name})
@@ -3928,18 +3951,14 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			scrubbed = scrubbed || joinedVal != scanVal
 			result := sc.ScanTextForDLP(ctx, scanVal)
 			observed.text(result)
-			if !result.Clean {
-				addMatches(name, scanVal, result.Matches)
-			}
+			addMatches(name, scanVal, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
 			// In "all" mode, scan name+value concatenation to catch secrets
 			// split across the header name:value boundary.
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
 				combined := name + scanVal
 				combinedResult := sc.ScanTextForDLP(ctx, combined)
 				observed.text(combinedResult)
-				if !combinedResult.Clean {
-					addMatches(name, scanVal, combinedResult.Matches)
-				}
+				addMatches(name, scanVal, requestPolicyDLPMatches(combinedResult, bodyCfg.PatternActions))
 			}
 		}
 	}
@@ -3950,11 +3969,11 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	scanJoined := func(joined, scrubbedJoined string) {
 		joinedResult := sc.ScanTextForDLP(ctx, joined)
 		observed.text(joinedResult)
-		matches := joinedResult.Matches
+		matches := requestPolicyDLPMatches(joinedResult, bodyCfg.PatternActions)
 		if scrubbed {
 			scrubbedResult := sc.ScanTextForDLP(ctx, scrubbedJoined)
 			observed.text(scrubbedResult)
-			scrubbedMatches := scrubbedResult.Matches
+			scrubbedMatches := requestPolicyDLPMatches(scrubbedResult, bodyCfg.PatternActions)
 			matches = scanner.MergeJoinedHeaderMatches(matches, scrubbedMatches)
 		}
 		if len(matches) > 0 {

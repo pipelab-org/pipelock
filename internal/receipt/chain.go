@@ -1181,9 +1181,24 @@ func ExtractReceiptsFromSessionDirBounded(dir, sessionID string, maxEntriesRead 
 	return ExtractReceiptsFromSessionDirWithLimits(dir, sessionID, maxEntriesRead, 0)
 }
 
-// ExtractReceiptsFromResolvedSessionDirBounded reads one already-resolved evidence location with an entry ceiling.
+// ExtractReceiptsFromResolvedSessionDirBounded reads one session in an
+// already-resolved evidence location with an entry ceiling. It has no ceiling
+// on directory entries: every proxy start adds a file, and stopping early would
+// return a session in a well-used directory as if it held nothing.
 func ExtractReceiptsFromResolvedSessionDirBounded(location recorder.EvidenceLocation, sessionID string, maxEntriesRead int) ([]Receipt, bool, error) {
-	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, 0)
+	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, math.MaxInt)
+}
+
+var errNoSessionEvidenceFiles = errors.New("no evidence files found for session")
+
+// ExtractReceiptsFromSessionFilesBounded is
+// ExtractReceiptsFromResolvedSessionDirBounded for a caller that has already
+// listed the directory and names the session's files.
+func ExtractReceiptsFromSessionFilesBounded(location recorder.EvidenceLocation, sessionID string, files []string, maxEntriesRead int) ([]Receipt, bool, error) {
+	if len(files) == 0 {
+		return nil, false, errNoSessionEvidenceFiles
+	}
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{MaxEntriesRead: maxEntriesRead, SessionFiles: files})
 }
 
 // ExtractReceiptsFromSessionDirWithLimits reads action receipts for a session
@@ -1201,12 +1216,19 @@ func ExtractReceiptsFromSessionDirWithLimits(dir, sessionID string, maxEntriesRe
 }
 
 func extractReceiptsFromResolvedSessionDirWithLimits(location recorder.EvidenceLocation, sessionID string, maxEntriesRead, maxDirectoryEntries int) ([]Receipt, bool, error) {
-	result, err := recorder.QuerySessionResolved(location, sessionID, &recorder.QueryFilter{
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{
 		MaxEntriesRead:      maxEntriesRead,
 		MaxDirectoryEntries: maxDirectoryEntries,
 	})
+}
+
+func queryResolvedSessionReceipts(location recorder.EvidenceLocation, sessionID string, filter *recorder.QueryFilter) ([]Receipt, bool, error) {
+	result, err := recorder.QuerySessionResolved(location, sessionID, filter)
 	if err != nil {
 		return nil, false, fmt.Errorf("querying session receipts: %w", err)
+	}
+	if result.TotalFiles == 0 {
+		return nil, false, errNoSessionEvidenceFiles
 	}
 	receipts, err := extractReceiptsFromEntries(result.Entries)
 	return receipts, result.Truncated, err
