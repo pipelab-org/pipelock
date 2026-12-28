@@ -140,6 +140,44 @@ func TestExecuteValidatorInstallPreview(t *testing.T) {
 	}
 }
 
+func TestInstallPreviewBeforeManagedConfigDirExists(t *testing.T) {
+	binary, err := filepath.EvalSymlinks("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := currentIdentity(t)
+	f := newFixture(t)
+	f.b.identity = func(string, string, []string) (identity, error) { return id, nil }
+	f.b.execute = executeValidator
+	opts := fixtureOptions()
+	opts.Binary, opts.AllowMissing = binary, true
+	opts.PlannedConfigDir = filepath.Join(t.TempDir(), "pipelock")
+	// Rollback can keep the service account and remove its config directory.
+	// Install creates the directory again before it validates.
+	if err := check(t.Context(), opts, f.b); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("preview before the managed directory exists: %v", err)
+	}
+	if err := os.WriteFile(opts.PlannedConfigDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t.Context(), opts, f.b); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a file at the managed directory path must refuse, got %v", err)
+	}
+	if err := os.Remove(opts.PlannedConfigDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(opts.PlannedConfigDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t.Context(), opts, f.b); err != nil {
+		t.Fatalf("preview with the managed directory in place: %v", err)
+	}
+	f.files[candidatePath] = []byte("mode: invalid\n")
+	if err := check(t.Context(), opts, f.b); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("invalid config must refuse, got %v", err)
+	}
+}
+
 func TestExecuteValidatorRejectsUnsafeBinary(t *testing.T) {
 	dir := t.TempDir()
 	regular := filepath.Join(dir, "regular")

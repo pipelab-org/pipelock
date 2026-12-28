@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -275,6 +276,13 @@ func executeValidator(ctx context.Context, opts CheckOptions, env []string, id i
 	credential, err := validatorCredential(id)
 	if err != nil {
 		return err
+	}
+	if dir := opts.PlannedConfigDir; dir != "" {
+		// Install creates a missing directory before it validates. A preview
+		// can't, so the config stays unchecked rather than failing.
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("managed config directory doesn't exist yet: %w", ErrUnavailable)
+		}
 	}
 	fd, err := unix.Open(opts.Binary, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {

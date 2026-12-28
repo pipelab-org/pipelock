@@ -65,8 +65,9 @@ type CheckOptions struct {
 	credentialUnset   []string
 }
 
-// ErrUnavailable identifies missing manager/identity privileges, not invalid config
-// or unsupported service definitions. Dry-run callers may defer this check.
+// ErrUnavailable identifies missing manager/identity privileges, or a managed
+// config directory an install preview can't use yet. It never means invalid
+// config or unsupported service definitions. Dry-run callers may defer this check.
 var ErrUnavailable = errors.New("service environment validation unavailable")
 
 // ErrStaleDefinitions means pipelock.service changed on disk since systemd last

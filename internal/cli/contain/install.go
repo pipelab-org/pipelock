@@ -1969,7 +1969,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	}
 	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
-			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and again before service start.")
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and config directory, and again before service start.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
