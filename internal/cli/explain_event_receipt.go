@@ -47,6 +47,9 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if strings.EqualFold(filepath.Ext(out), ".jsonl") {
 		return nil, errors.New("--save-receipt writes one record, and verify-receipt reads a .jsonl file as a whole chain; use a name ending in .json")
 	}
+	if report.hook {
+		return nil, errors.New("no signed record: hooks refuse tool calls without signing anything, so the audit log entry is all there is")
+	}
 	fr := cfg.FlightRecorder
 	if fr.Dir == "" || fr.SigningKeyPath == "" {
 		return nil, errors.New("no signed record: this config has no flight_recorder directory and signing key")
