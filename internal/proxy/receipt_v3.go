@@ -306,8 +306,8 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 		if boundary == boundaryDownstreamDelivery {
 			layer = receiptEmissionFailedLayer
 		}
-		if r.proxy.logger != nil && !isReceiptAdmissionClientCancel(ctx, err) && r.receiptBlockLogged.CompareAndSwap(false, true) {
-			r.proxy.logger.LogBlocked(r.receiptAuditContext(r.proxy.logger), layer, receiptEmissionBlockReason)
+		if !receiptClientCanceled(ctx, err) {
+			r.logEvidenceBlockOnce(layer, receiptEmissionBlockReason)
 		}
 		return err
 	}
@@ -317,39 +317,16 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 	return err
 }
 
-// isReceiptAdmissionClientCancel reports that an admission error reflects only
-// client cancellation (or clean post-cancel bookkeeping) with no underlying
-// writer or storage failure.
-func isReceiptAdmissionClientCancel(ctx context.Context, err error) bool {
-	return requestClientCanceled(ctx) && errors.Is(err, context.Canceled) && onlyReceiptCancelErrors(err)
-}
-
-func onlyReceiptCancelErrors(err error) bool {
-	if err == nil {
-		return true
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, sub := range joined.Unwrap() {
-			if !onlyReceiptCancelErrors(sub) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return onlyReceiptCancelErrors(wrapped)
-	}
-	return errors.Is(err, context.Canceled) ||
-		errors.Is(err, v3.ErrActionPersistStarted) ||
-		errors.Is(err, v3.ErrEffectNotReleased) ||
-		errors.Is(err, scanner.ErrTextDLPIncomplete) ||
-		errors.Is(err, mcp.ErrReceiptRequired)
+// receiptClientCanceled reports an admission that ended only because the client
+// left. A writer failure at the same moment is still a refusal.
+func receiptClientCanceled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && !errors.Is(err, v3.ErrWriterUnavailable) && requestClientCanceled(ctx)
 }
 
 // logReceiptAdmissionBlock records an admission refusal without turning an
 // ordinary client disconnect into a policy block.
 func logReceiptAdmissionBlock(ctx context.Context, logger *audit.Logger, actx audit.LogContext, err error, layer string) {
-	if logger == nil || isReceiptAdmissionClientCancel(ctx, err) {
+	if logger == nil || receiptClientCanceled(ctx, err) {
 		return
 	}
 	logger.LogBlocked(actx, layer, receiptEmissionBlockReason)

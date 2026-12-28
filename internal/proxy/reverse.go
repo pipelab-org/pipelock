@@ -3840,6 +3840,10 @@ responseScanning:
 				},
 			},
 		}
+		var delivery *v3DeliveryWriter
+		if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok {
+			delivery = effect.delivery
+		}
 		onComplete := func(err error) {
 			// Record the final finding state once the scan is done. An
 			// IsSSEStreamFinding error (block mode) adds its kinds here; inline
@@ -3852,13 +3856,7 @@ responseScanning:
 			}
 			if errors.Is(err, mcp.ErrReceiptRequired) {
 				rp.recordRequiredReceiptBlock(err, TransportReverse)
-				var delivery *v3DeliveryWriter
-				if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok {
-					delivery = effect.delivery
-				}
-				if rp != nil && rp.logger != nil && !isReceiptAdmissionClientCancel(resp.Request.Context(), err) && delivery.claimBlockLog() {
-					rp.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
-				}
+				delivery.logStreamReceiptBlock(resp.Request.Context(), rp.logger, actx, err)
 				recordReverseOutcome(resp.StatusCode, -1, receiptEmissionFailedLayer)
 				return
 			}
@@ -3877,15 +3875,7 @@ responseScanning:
 			}
 			if IsSSEStreamScanError(err) {
 				reason := "response scan failed: " + err.Error()
-				var delivery *v3DeliveryWriter
-				if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok {
-					delivery = effect.delivery
-				}
-				if delivery.claimBlockLog() {
-					logResponseScanError(rp.logger, actx, reason)
-				} else if rp != nil && rp.logger != nil {
-					rp.logger.LogError(actx, errors.New(reason))
-				}
+				delivery.logStreamScanError(rp.logger, actx, reason)
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
 				emitReverseStreamReceipt(receipt.EmitOpts{
 					ActionID:  actionID,

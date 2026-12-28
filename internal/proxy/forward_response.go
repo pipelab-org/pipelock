@@ -244,9 +244,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		if errors.Is(err, mcp.ErrReceiptRequired) {
 			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
-			if p.logger != nil && !isReceiptAdmissionClientCancel(r.Context(), err) && claimReceiptDeliveryBlockLog(w) {
-				p.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
-			}
+			v3Delivery(w).logStreamReceiptBlock(r.Context(), p.logger, actx, err)
 			*outcomeReason = receiptEmissionFailedLayer
 			_ = httpstream.Abort(r.Context(), err)
 			return
@@ -284,11 +282,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		// GenericSSEScanOptions.OnFinding and return nil.
 		if IsSSEStreamScanError(err) {
 			reason := "response scan failed: " + err.Error()
-			if claimReceiptDeliveryBlockLog(w) {
-				logResponseScanError(p.logger, actx, reason)
-			} else if p.logger != nil {
-				p.logger.LogError(actx, errors.New(reason))
-			}
+			v3Delivery(w).logStreamScanError(p.logger, actx, reason)
 			p.metrics.RecordBlocked(r.URL.Hostname(), "response_scan_error", time.Since(start), agentLabel)
 			emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 				ActionID: actionID, RequestID: requestID, Agent: agent,

@@ -107,7 +107,7 @@ type wsRelay struct {
 	// broke off. Written only by upstreamToClient, read after it returns.
 	upstreamCancelled   bool
 	panicked            atomic.Bool               // either pump can panic; read after both return
-	receiptBlockLogged  atomic.Bool               // at most one frame receipt admission block line per connection
+	evidenceBlockLogged atomic.Bool               // see logEvidenceBlockOnce
 	clientClosing       atomic.Bool               // client sent Close; only the upstream Close reply may follow
 	upstreamControlMu   sync.Mutex                // serializes relay-originated Close and Pong frames to upstream
 	clientCloseDeadline atomic.Pointer[time.Time] // one grace deadline, never renewed by discarded frames
@@ -965,9 +965,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	if evidence.refused() {
 		// This local refusal uses a plain 503 without a policy reason header.
-		log.LogBlocked(actx, blockLayerReceiptEmission, "WebSocket evidence unavailable")
+		log.LogBlocked(actx, blockLayerReceiptEmission, wsEvidenceUnavailable)
 		activity.finish(config.ActionBlock)
-		writeHTTPError(w, "WebSocket evidence unavailable", http.StatusServiceUnavailable)
+		writeHTTPError(w, wsEvidenceUnavailable, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -2083,13 +2083,13 @@ func (r *wsRelay) auditProvenanceCtx() context.Context {
 	return withCorrelation(withAgentProvenance(context.Background(), r.actorAuth, r.attribution), r.correlation)
 }
 
-func (r *wsRelay) receiptAuditContext(logger *audit.Logger) audit.LogContext {
-	if r.targetURL != "" && r.clientIP != "" && r.requestID != "" {
-		return newHTTPAuditContext(r.auditProvenanceCtx(), logger, httpAuditEvent{
-			Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent,
-		})
+// logEvidenceBlockOnce writes one blocked line when missing evidence ends the
+// connection. Both directions can hit the same failure.
+func (r *wsRelay) logEvidenceBlockOnce(layer, reason string) {
+	if r.proxy == nil || r.proxy.logger == nil || !r.evidenceBlockLogged.CompareAndSwap(false, true) {
+		return
 	}
-	return withRequestAuditFields(r.auditProvenanceCtx(), audit.NewRequestLogContext(r.requestID))
+	r.proxy.logger.LogBlocked(newHTTPAuditContext(r.auditProvenanceCtx(), r.proxy.logger, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), layer, reason)
 }
 
 func (r *wsRelay) applyFrameRequestPolicy(log *audit.Logger, msg []byte) bool {

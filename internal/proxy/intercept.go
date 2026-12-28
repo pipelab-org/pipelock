@@ -2980,9 +2980,7 @@ func newInterceptHandler(
 				if ic.Proxy != nil {
 					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)
 				}
-				if ic.Logger != nil && !isReceiptAdmissionClientCancel(r.Context(), streamErr) && claimReceiptDeliveryBlockLog(w) {
-					ic.Logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
-				}
+				v3Delivery(w).logStreamReceiptBlock(r.Context(), ic.Logger, actx, streamErr)
 				ic.Logger.LogError(actx, streamErr)
 				ic.Metrics.RecordTLSResponseBlocked(receiptEmissionFailedLayer)
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, receiptEmissionFailedLayer)
@@ -3019,11 +3017,7 @@ func newInterceptHandler(
 				// return nil.
 				if IsSSEStreamScanError(streamErr) {
 					reason := "response scan failed: " + streamErr.Error()
-					if claimReceiptDeliveryBlockLog(w) {
-						logResponseScanError(ic.Logger, actx, reason)
-					} else if ic.Logger != nil {
-						ic.Logger.LogError(actx, errors.New(reason))
-					}
+					v3Delivery(w).logStreamScanError(ic.Logger, actx, reason)
 					ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
 					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,

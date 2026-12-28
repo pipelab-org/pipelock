@@ -1086,7 +1086,7 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
 			}
 			front.Close() // wait for the HTTP handler to finish logging
-			entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || entry["request_id"] != want {
 				t.Fatalf("blocked line request ID = %v, want response ID %q", entry["request_id"], want)
 			}
@@ -2378,7 +2378,7 @@ func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
 			if boundary == boundaryDownstreamDelivery {
 				layer = receiptEmissionFailedLayer
 			}
-			entry := requireOneBlockedEntry(t, logs.String(), layer)
+			entry := requireOneBlockedLine(t, logs.String(), layer)
 			if entry["request_id"] != relay.requestID || entry["client_ip"] != testLoopbackIP || entry["url"] != "ws://api.vendor.example/[redacted]" {
 				t.Fatalf("blocked entry = %+v", entry)
 			}
@@ -2401,7 +2401,7 @@ func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
 		if err := relay.writeReceiptFrame(t.Context(), boundaryDownstreamDelivery, func() error { return nil }); err == nil {
 			t.Fatal("expected downstream frame receipt failure")
 		}
-		requireOneBlockedEntry(t, logs.String(), blockLayerReceiptEmission)
+		requireOneBlockedLine(t, logs.String(), blockLayerReceiptEmission)
 	})
 }
 
@@ -2460,7 +2460,7 @@ func TestV3SSEWarnPersistentReceiptFailureLogsOnce(t *testing.T) {
 			_ = resp.Body.Close()
 			checkResponseReceiptRefusal(t, resp)
 			front.Close()
-			entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || entry["request_id"] != want {
 				t.Fatalf("blocked entry = %+v, want request_id %q", entry, want)
 			}
@@ -2493,7 +2493,7 @@ func TestV3ReceiptAdmissionJoinedWriterErrorStillLoggedOnCancel(t *testing.T) {
 		t.Fatalf("clean client cancel logged as receipt block: %s", logs)
 	}
 	logReceiptAdmissionBlock(ctx, logger, actx, errors.Join(context.Canceled, v3.ErrWriterUnavailable), receiptEmissionFailedLayer)
-	entry := requireOneBlockedEntry(t, logs.String(), receiptEmissionFailedLayer)
+	entry := requireOneBlockedLine(t, logs.String(), receiptEmissionFailedLayer)
 	if entry["request_id"] != "req-joined" {
 		t.Fatalf("blocked entry = %+v", entry)
 	}
@@ -2534,7 +2534,7 @@ func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
 		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
 			t.Fatalf("status=%d reason=%q", w.Code, w.Header().Get(blockreason.HeaderReason))
 		}
-		entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) || entry["client_ip"] != testLoopbackIP {
 			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
 		}
@@ -2564,32 +2564,11 @@ func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
 		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
 			t.Fatalf("status=%d reason=%q body=%q", w.Code, w.Header().Get(blockreason.HeaderReason), w.Body.String())
 		}
-		entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) {
 			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
 		}
 	})
-}
-
-func requireOneBlockedEntry(t *testing.T, logs, check string) map[string]any {
-	t.Helper()
-	found := 0
-	var matched map[string]any
-	for _, line := range strings.Split(logs, "\n") {
-		var entry map[string]any
-		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
-			continue
-		}
-		found++
-		matched = entry
-		if entry["scanner"] != check {
-			t.Errorf("blocked line names %v, want %s", entry["scanner"], check)
-		}
-	}
-	if found != 1 {
-		t.Fatalf("blocked lines = %d, want 1:\n%s", found, logs)
-	}
-	return matched
 }
 
 func TestV3CanceledDeliveryIsNotLoggedAsReceiptBlock(t *testing.T) {

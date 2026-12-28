@@ -669,7 +669,7 @@ func TestInterceptResponseReceiptUsesInterceptLogger(t *testing.T) {
 	if !blocked || w.Code != http.StatusForbidden {
 		t.Fatalf("blocked=%t status=%d", blocked, w.Code)
 	}
-	entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+	entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 	if entry["request_id"] != ic.RequestID || entry["client_ip"] != ic.ClientIP {
 		t.Fatalf("blocked entry = %+v", entry)
 	}

@@ -168,17 +168,17 @@ func TestResponseScanCancellationDispositionByTransport(t *testing.T) {
 
 // requireOneBlockedLine checks that a refusal can be found by its request ID:
 // the audit log holds exactly one blocked line for it, under the given check.
-func requireOneBlockedLine(t *testing.T, logs, check string) string {
+func requireOneBlockedLine(t *testing.T, logs, check string) map[string]any {
 	t.Helper()
 	found := 0
-	var requestID string
+	var matched map[string]any
 	for _, line := range strings.Split(logs, "\n") {
 		var entry map[string]any
 		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
 			continue
 		}
 		found++
-		requestID, _ = entry["request_id"].(string)
+		matched = entry
 		if entry["scanner"] != check {
 			t.Errorf("blocked line names %v, want %s", entry["scanner"], check)
 		}
@@ -186,7 +186,7 @@ func requireOneBlockedLine(t *testing.T, logs, check string) string {
 	if found != 1 {
 		t.Fatalf("blocked lines = %d, want 1:\n%s", found, logs)
 	}
-	return requestID
+	return matched
 }
 
 func assertScanErrorEvidence(t *testing.T, obs *reverseDLPRecordObserver, rph *receiptProxyHelper) {
