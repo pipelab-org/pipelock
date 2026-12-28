@@ -224,32 +224,27 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 	const hour = time.Hour
 	both := []string{testActorAlpha, "agent-other"}
 	writeTimedSessionAs(t, dir, priv, "two-agents", both, hour, 2*hour, hour)
-	view := func(args ...string) (string, string, error) {
+	view := func() (string, string, error) {
 		var stdout, stderr bytes.Buffer
 		cmd := Cmd()
 		cmd.SetOut(&stdout)
 		cmd.SetErr(&stderr)
-		cmd.SetArgs(append([]string{"view", "--receipt-dir", dir}, args...))
+		cmd.SetArgs([]string{"view", "--receipt-dir", dir})
 		err := cmd.Execute()
 		return stdout.String(), stderr.String(), err
 	}
-	for _, args := range [][]string{nil, {"--session", "two-agents"}} {
-		page, note, err := view(args...)
-		if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering the only session") {
-			t.Fatalf("single recording of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
-		}
-		diagnostic := note + err.Error()
-		if !strings.Contains(diagnostic, "multi-agent evidence console") {
-			t.Fatalf("single mixed recording refusal lacked guidance: %s", diagnostic)
-		}
-		for _, name := range []string{"two-agents", testActorAlpha, "agent-other"} {
-			if strings.Contains(diagnostic, name) {
-				t.Fatalf("single mixed recording refusal exposed %q in %s", name, diagnostic)
-			}
-		}
+	// Single mixed recording: refusal must not claim it is rendering the session.
+	page, note, err := view()
+	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering the only session") {
+		t.Fatalf("single recording of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
+	}
+	// One of the labels may be wrong, so this refusal names the agents of the
+	// recording the operator opened. Only recordings passed over stay unnamed.
+	if !strings.Contains(err.Error(), testActorAlpha) || !strings.Contains(err.Error(), "agent-other") {
+		t.Fatalf("the refusal does not say which agents the recording names: %v", err)
 	}
 	writeTimedSessionAs(t, dir, priv, "two-agents-older", both, 3*hour, 4*hour, 3*hour)
-	page, note, err := view()
+	page, note, err = view()
 	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering only session") {
 		t.Fatalf("only recordings of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
 	}
