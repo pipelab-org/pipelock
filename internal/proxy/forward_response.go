@@ -178,12 +178,12 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		return
 	}
 	observeResponseFindings(nil)
+	// Count only writes released by the scanner. Keep the original flusher
+	// so delivery errors still reach the stream and outcome handlers.
+	delivery, written := countResponseDelivery(w)
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
-	// Count only writes released by the scanner. Keep the original flusher
-	// so delivery errors still reach the stream and outcome handlers.
-	delivery := &responseDeliveryWriter{ResponseWriter: w}
 	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: delivery}, flusher, sc, sseOpts); err != nil {
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
@@ -269,9 +269,9 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		d.activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, delivery.bytes, duration)
+		p.logger.LogForwardHTTP(actx, resp.StatusCode, written.bytes, duration)
 		*outcomeStatus = strconv.Itoa(resp.StatusCode)
-		*outcomeBytes = delivery.bytes
+		*outcomeBytes = written.bytes
 		*outcomeReason = "complete"
 		*sseDelivered = true
 		if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !structuralExemption && !redirectExempt.Load() && !policyObserved.Load() {

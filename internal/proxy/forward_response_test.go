@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -137,6 +139,46 @@ func TestForwardSSEAuditCountsWrittenEvents(t *testing.T) {
 	}
 	if logged.Size != int64(len(body)) {
 		t.Fatalf("forward audit size = %d, wrote %d bytes", logged.Size, len(body))
+	}
+}
+
+// A session can reach lockdown while the origin is replying. The refusal then
+// replaces an error response, so its body is the one the client received.
+func TestForwardSSEAuditCountsAdaptiveRefusal(t *testing.T) {
+	cfg := adaptiveConfigBlockAll()
+	cfg.Enforce = ptrBool(true)
+	cfg.ForwardProxy.Enabled = true
+	cfg.ResponseScanning.SSEStreaming.Enabled = true
+	logger, logs, _ := identityAuditLogger(t)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	events := strings.Repeat("data: ordinary event\n\n", 50)
+	origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, events)
+	}))
+	defer origin.Close()
+	w := httptest.NewRecorder()
+	p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
+	if got := w.Header().Get(blockreason.HeaderReason); w.Code != http.StatusForbidden ||
+		got != string(blockreason.EscalationLevel) || strings.Contains(w.Body.String(), "ordinary event") {
+		t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", w.Code, got, w.Body.String())
+	}
+	var logged struct {
+		Size int64 `json:"size_bytes"`
+	}
+	if err := json.Unmarshal([]byte(identityAuditLine(t, logs, string(audit.EventForwardHTTP))), &logged); err != nil {
+		t.Fatal(err)
+	}
+	if logged.Size != int64(w.Body.Len()) {
+		t.Fatalf("forward audit size = %d, client received %d bytes", logged.Size, w.Body.Len())
 	}
 }
 
