@@ -99,6 +99,7 @@ const (
 	UnboundPartialResponseReason     = "unbound partial response; request the complete resource"
 	UnboundNotModifiedResponseReason = "unbound not-modified response; request the complete resource"
 	WebSocketCapacityReason          = "too many active WebSocket connections"
+	EgressPolicyReloadedReason       = "egress policy reloaded; reconnect required"
 )
 
 // IncompleteFileGovernedSuffix is the terminal clause of an unread-upload
@@ -276,8 +277,8 @@ const (
 	scannerUnavailableOperatorKnob         = "Scanner acquisition failed closed during a reload/runtime transition. Restore scanner health or correct the rejected configuration and retry; there is no policy exemption for running without a scanner."
 	mediationEnvelopeOperatorKnob          = "The mediation envelope could not be built, injected, signed, or verified safely. Check `mediation_envelope.actor_format` and `trust_domain`, then the configured signing key or inbound trust material as applicable; retry after correcting the failed step."
 	receiptEmissionOperatorKnob            = "Required receipt emission failed closed. Restore the configured receipt sink/key and retry; there is no bypass knob while receipt-required enforcement is active."
-	responseReceiptFailedOperatorKnob      = "The request was sent, but the required receipt for its response could not be written. Check the destination before repeating the action. Restore the receipt storage or signing key; no setting skips the receipt while `flight_recorder.require_receipts` is on."
-	responseScanErrorOperatorKnob          = "The request was sent, but its response could not be fully checked. Check the destination before repeating the action. The reason says what stopped the check. No exception setting applies, because the check never finished."
+	responseReceiptFailedOperatorKnob      = "Pipelock stopped the response because it could not write its receipt. Check the destination before repeating the action, because the request may have taken effect. Then restore the receipt storage or signing key."
+	responseScanErrorOperatorKnob          = "Pipelock stopped the response because it could not finish checking it. Check the destination before repeating the action, because the request may have taken effect. The reason says what stopped the check. No exception setting applies, because the check never finished."
 	reverseSubmitOperatorKnob              = "Correct the submission to the configured `reverse_proxy` submit profile. This admission gate consults only `reverse_proxy.allowed_methods`, `reverse_proxy.allowed_paths`, and the effective minimum of `reverse_proxy.max_body_bytes` and `request_body_scanning.max_body_bytes`. Raw-path canonicality failures have no exemption."
 	tlsFailureOperatorKnob                 = "Correct the TLS handshake, certificate, or authority mismatch at the client/upstream and retry. These checks fail closed and have no per-request exemption; disabling TLS interception or SNI verification is a broad loss of visibility."
 
@@ -1153,6 +1154,14 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	case ScannerSubdomainEntropy:
 		if g, ok := subdomainReasonGuidance(reason); ok {
 			return g, true
+		}
+		return GuidanceFor(label)
+	case AuditReceiptEmission:
+		if reason == EgressPolicyReloadedReason {
+			return RemediationGuidance{
+				OperatorKnob: "The connection was opened under an older policy. Reconnect and send the request again.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
 		}
 		return GuidanceFor(label)
 	case AuditKillSwitch:

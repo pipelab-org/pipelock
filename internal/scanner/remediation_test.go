@@ -542,6 +542,8 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"request policy unreadable body", AuditRequestPolicy, "request body could not be inspected: read failed", "no exemption"},
 		{"baseline deviation", AuditSessionAnomaly, "baseline_deviation", "pipelock baseline show"},
 		{"domain burst", AuditSessionAnomaly, "ip_domain_burst", "session_profiling.domain_burst"},
+		{"stale egress policy", AuditReceiptEmission, EgressPolicyReloadedReason, "Reconnect and send the request again"},
+		{"receipt not written", AuditReceiptEmission, "receipt emission failed", "receipt sink/key"},
 		{"frozen tool is airlock", AuditFrozenTool, "tool not in frozen inventory", "airlock.timers"},
 		{"released tool scanning inspection", AuditToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},
 		{"URL tool scanning inspection", ScannerMCPToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},

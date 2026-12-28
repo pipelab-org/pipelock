@@ -748,7 +748,7 @@ func (t *httpEgressTracker) refuse(w http.ResponseWriter, logger *audit.Logger, 
 		// Close stale keep-alive connections (such as long-lived intercepted
 		// tunnels) so clients reconnect under the reloaded policy.
 		w.Header().Set("Connection", "close")
-		reason = "egress policy reloaded; reconnect required"
+		reason = scanner.EgressPolicyReloadedReason
 	}
 	if logger != nil {
 		logger.LogBlocked(actx, err.layer, reason)
