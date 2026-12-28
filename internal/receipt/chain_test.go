@@ -1753,8 +1753,29 @@ func TestExtractReceiptsFromResolvedSessionDirRejectsInvalidLocation(t *testing.
 	if _, _, err := ExtractReceiptsFromResolvedSessionDirBounded(location, "proxy", 1); err == nil {
 		t.Fatal("bounded resolved extractor accepted an invalid location")
 	}
+	if _, _, err := ExtractReceiptsFromSessionFilesBounded(location, "proxy", nil, 1); err == nil {
+		t.Fatal("bounded session-files extractor accepted empty file list and invalid location")
+	}
 	if _, err := ExtractReceiptsFromResolvedSessionDir(location, "proxy"); err == nil {
 		t.Fatal("resolved extractor accepted an invalid location")
+	}
+}
+
+func TestExtractReceiptsFromSessionFilesBoundedRejectsMissingFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	location, err := recorder.ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		t.Fatalf("ResolveEvidenceLocation: %v", err)
+	}
+	if _, _, err := ExtractReceiptsFromSessionFilesBounded(location, "proxy", nil, 10); err == nil {
+		t.Fatal("expected error for nil session file list")
+	}
+	if _, _, err := ExtractReceiptsFromSessionFilesBounded(location, "proxy", []string{}, 10); err == nil {
+		t.Fatal("expected error for empty session file list")
+	}
+	if _, _, err := ExtractReceiptsFromSessionFilesBounded(location, "proxy", []string{"evidence-other-000000.jsonl"}, 10); err == nil {
+		t.Fatal("expected error when supplied files belong to another session")
 	}
 }
 
