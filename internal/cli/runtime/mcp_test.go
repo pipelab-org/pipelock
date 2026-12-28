@@ -2549,45 +2549,34 @@ func TestMCPDeferredJournalOwnershipDisappeared(t *testing.T) {
 }
 
 func TestMCPDeferredJournalOwnershipIncompleteEntry(t *testing.T) {
-	const allow = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n" +
-		`{"defer_id":"one","action_id":"call","state":"resolved_allow"}`
-	for _, tc := range []struct {
-		name, journal string
-		owner         bool
-	}{
-		{"partial entry", `{"state":`, false},
-		{"partial entry as owner", `{"state":`, true},
-		{"unconfirmed allow", allow, false},
-		{"unconfirmed allow as owner", allow, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
-			cfg.FlightRecorder.Dir = t.TempDir()
-			cfg.FlightRecorder.Enabled = true
-			cfg.MCPToolPolicy.Enabled = true
-			cfg.MCPToolPolicy.Action = config.ActionDefer
-			cfg.Defer.Enabled = true
-			path := deferJournalPath(cfg)
-			if err := os.WriteFile(path, []byte(tc.journal), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			var manager *deferred.Manager
-			if tc.owner {
-				manager = buildDeferManager(cfg, nil)
-			}
-			journal, err := lockLegacyDeferJournal(cfg, manager)
-			if err == nil {
-				_ = journal.close()
-				t.Fatal("accepted incomplete journal before opening a signed session")
-			}
-			if !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
-				!strings.Contains(err.Error(), "preserve the journal and its signed receipts") {
-				t.Fatalf("missing recovery guidance: %v", err)
-			}
-			if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != tc.journal {
-				t.Fatalf("changed incomplete journal: %q, %v", data, err)
-			}
-		})
+	for _, owner := range []bool{false, true} {
+		cfg := config.Defaults()
+		cfg.FlightRecorder.Dir = t.TempDir()
+		cfg.FlightRecorder.Enabled = true
+		cfg.MCPToolPolicy.Enabled = true
+		cfg.MCPToolPolicy.Action = config.ActionDefer
+		cfg.Defer.Enabled = true
+		path := deferJournalPath(cfg)
+		const torn = `{"state":`
+		if err := os.WriteFile(path, []byte(torn), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var manager *deferred.Manager
+		if owner {
+			manager = buildDeferManager(cfg, nil)
+		}
+		journal, err := lockLegacyDeferJournal(cfg, manager)
+		if err == nil {
+			_ = journal.close()
+			t.Fatalf("owner=%t: accepted incomplete journal before opening a signed session", owner)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
+			!strings.Contains(err.Error(), "preserve the journal and its signed receipts") {
+			t.Fatalf("owner=%t: missing recovery guidance: %v", owner, err)
+		}
+		if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != torn {
+			t.Fatalf("owner=%t: changed incomplete journal: %q, %v", owner, data, err)
+		}
 	}
 }
 

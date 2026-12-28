@@ -5,6 +5,7 @@ package deferred
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -225,7 +226,6 @@ type Manager struct {
 	journalMu           sync.Mutex
 	journalFile         *os.File
 	journalClosed       bool
-	unconfirmedAllow    string // hold whose failed allow row still needs its correction
 	cfg                 Config
 	warningf            func(format string, args ...any)
 	holds               map[string]*HeldAction
@@ -254,8 +254,6 @@ var (
 	ErrCapacity     = errors.New("defer capacity exceeded")
 	ErrNotFound     = errors.New("defer hold not found")
 	ErrCascadeLimit = errors.New("defer cascade depth exceeded")
-
-	errUnconfirmedAllow = errors.New("deferred action journal ends in an unconfirmed allow; stop the proxy and preserve the journal and its signed receipts")
 )
 
 type CascadeLimitError struct {
@@ -1062,9 +1060,6 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 	if m.journalClosed {
 		return fmt.Errorf("deferred action journal: %w", os.ErrClosed)
 	}
-	if m.unconfirmedAllow != "" && !m.correctsUnconfirmedAllow(entry) {
-		return errUnconfirmedAllow
-	}
 
 	write := func() error {
 		path := filepath.Clean(m.cfg.JournalPath)
@@ -1092,10 +1087,10 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 				return err
 			}
 			if unterminated {
-				data = append([]byte{'\n'}, data...)
+				data = append([]byte(lateDelimiter), data...)
 			}
 		}
-		if err := m.writeJournalRow(f, entry, data); err != nil {
+		if err := m.writeJournalRow(f, data); err != nil {
 			return err
 		}
 		if err := m.syncFile(f); err != nil {
@@ -1117,24 +1112,13 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 
 // A partial row must remain at the end of the journal for recovery. Never
 // append a retry or a later hold after the fragment. On a locked journal a
-// short write can also end just before or after a row delimiter. Neither
-// leaves partial JSON, so a corrective block can still be recorded.
-//
-// An allow that lost only its newline was never confirmed, and its call was
-// refused. Finishing that row for any other entry would make it read as a
-// release, so only the refused call's correction may follow it.
-// The caller holds journalMu.
-func (m *Manager) writeJournalRow(w io.Writer, entry journalEntry, data []byte) error {
+// short write can also end just before a row's newline or within the late
+// delimiter. Neither leaves partial JSON, so a corrective block can still be
+// recorded. The caller holds journalMu.
+func (m *Manager) writeJournalRow(w io.Writer, data []byte) error {
 	n, err := w.Write(data)
-	completeCorrection := n == len(data) || (m.journalFile != nil && n == len(data)-1)
-	if completeCorrection && m.correctsUnconfirmedAllow(entry) {
-		m.unconfirmedAllow = ""
-	}
-	if n == len(data)-1 && entry.State == StateResolvedAllow {
-		m.unconfirmedAllow = entry.DeferID
-	}
 	if n != len(data) {
-		atBoundary := m.journalFile != nil && (n == len(data)-1 || (n == 1 && data[0] == '\n'))
+		atBoundary := m.journalFile != nil && (n == len(data)-1 || (n <= len(lateDelimiter) && bytes.HasPrefix(data, []byte(lateDelimiter))))
 		if n > 0 && !atBoundary {
 			m.journalClosed = true
 		}
@@ -1145,13 +1129,8 @@ func (m *Manager) writeJournalRow(w io.Writer, entry journalEntry, data []byte) 
 	return err
 }
 
-func (m *Manager) correctsUnconfirmedAllow(entry journalEntry) bool {
-	return entry.DeferID == m.unconfirmedAllow &&
-		(entry.RefusalPending || entry.State == StateResolvedBlock)
-}
-
 // lacksFinalNewline reports whether an interrupted write left the last row
-// without its newline. Replay accepts any such row but an allow, but appending straight after it
+// without its newline. Replay accepts that row, but appending straight after it
 // would join two rows and make every later start refuse the journal.
 func lacksFinalNewline(f *os.File) (bool, error) {
 	info, err := f.Stat()
@@ -1206,10 +1185,10 @@ func ReadPendingJournal(f io.Reader) ([]HeldAction, error) {
 	replay := newJournalReplay()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	delimited := false
+	var line []byte
 	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		advance, token, err := bufio.ScanLines(data, atEOF)
-		delimited = advance > 0 && data[advance-1] == '\n'
+		line = data[:advance]
 		return advance, token, err
 	})
 	for scanner.Scan() {
@@ -1217,7 +1196,7 @@ func ReadPendingJournal(f io.Reader) ([]HeldAction, error) {
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
 			return nil, fmt.Errorf("parse defer journal: %w", err)
 		}
-		if err := replay.apply(entry, delimited); err != nil {
+		if err := replay.apply(entry, line); err != nil {
 			return nil, err
 		}
 	}
