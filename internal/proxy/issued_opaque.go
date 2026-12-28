@@ -542,6 +542,30 @@ func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool
 	return rest.Bytes(), values, true
 }
 
+// keepOriginalOrder makes the sorted joins of the masked views follow the
+// original texts. Masking can move a value past a neighbor, which would hide a
+// key split between the fields on either side of it. It reports false when the
+// two extractions don't line up.
+func keepOriginalOrder(masked, original []bodyDLPViews, fileTexts int) bool {
+	if len(masked) != len(original) {
+		return false
+	}
+	for i := range masked {
+		texts, keys := masked[i].texts, original[i].texts
+		extra := len(texts) - len(keys)
+		if extra != 0 && (i != 0 || extra != fileTexts) {
+			return false
+		}
+		for j, key := range keys {
+			if len(key) != len(texts[j]) {
+				return false
+			}
+		}
+		masked[i].sortKeys = slices.Concat(keys, texts[len(keys):])
+	}
+	return true
+}
+
 type issuedOpaqueContext struct{ context.Context }
 
 func (issuedOpaqueContext) Value(any) any { return nil }
@@ -559,8 +583,8 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []by
 	if !ok {
 		return matches
 	}
-	extracted := extractBodyTextForDLP(remainder, req)
-	if extracted.Err != "" {
+	original, extracted := extractBodyTextForDLP(buf, req), extractBodyTextForDLP(remainder, req)
+	if original.Err != "" || extracted.Err != "" {
 		return matches
 	}
 	if fileinspect.Kind(remainder) != "" && !slices.Equal(extracted.GenericTexts, []string{string(remainder)}) {
@@ -591,8 +615,12 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []by
 			extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: text, Card: text})
 		}
 	}
+	views := bodyDLPExtractionViews(remainder, extracted, fileTexts)
+	if !keepOriginalOrder(views, bodyDLPExtractionViews(buf, original, nil), len(fileTexts)) {
+		return matches
+	}
 	var left []scanner.TextDLPMatch
-	for _, view := range bodyDLPExtractionViews(remainder, extracted, fileTexts) {
+	for _, view := range views {
 		if rescanCtx.Err() != nil {
 			return matches
 		}

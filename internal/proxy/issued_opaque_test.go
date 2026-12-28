@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -296,6 +298,15 @@ func TestIssuedOpaqueWriterBoundaries(t *testing.T) {
 			t.Errorf("chunks of %d: passed through %v, recorded %d values", size, out.String() == event, len(got))
 		}
 	}
+	// Part of a byte order mark is ordinary text, and a bare "data" line is an
+	// empty line of the event's data.
+	for _, stream := range []string{"\xef\xbbnote: x\n" + event, "data\n" + event} {
+		n := 0
+		w := &issuedOpaqueWriter{w: io.Discard, record: func(_, _ string) { n++ }}
+		if _, _ = io.WriteString(w, stream); n != 1 {
+			t.Errorf("stream starting %q recorded %d values, want 1", stream[:6], n)
+		}
+	}
 	recorded := 0
 	w := &issuedOpaqueWriter{w: io.Discard, record: func(_, _ string) { recorded++ }}
 	_, _ = io.WriteString(w, "data: {\"pad\":\""+strings.Repeat("x", issuedOpaqueMaxEvent)+"\",\"a\":\""+blob+"\"}\n\n")
@@ -493,15 +504,155 @@ func TestIssuedOpaqueRevokedConnection(t *testing.T) {
 		t.Fatalf("stale connection: delivered = %v, reply %q, want an ordinary refusal", ok, reply)
 	}
 	c.ic = current
+	var phases []ev.Phase
+	var releases []ev.Release
 	cfg := c.p.cfgPtr.Load().Clone()
 	cfg.RequestBodyScanning.IssuerBoundSessionCookies = false
 	attachHTTPTestRunWithAuthorize(t, c.p, c.ic.Config, c.ic.Scanner, 64, func(d ev.Decision) bool {
 		if d.Authorization.Ref == issuedValueRef {
+			phases = append(phases, d.Phase)
+			if d.Outcome != nil {
+				releases = append(releases, d.Outcome.Release)
+			}
 			c.p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg})
 		}
 		return true
 	})
 	if ok, reply := c.send(body); ok || !strings.Contains(reply, revoked) {
 		t.Fatalf("revoked mid-request: delivered = %v, reply %q", ok, reply)
+	}
+	// The signed intent precedes the last check, so its outcome must say that
+	// nothing was sent.
+	if !slices.Equal(phases, []ev.Phase{ev.PhaseIntent, ev.PhaseOutcome}) || !slices.Equal(releases, []ev.Release{ev.ReleaseNone}) {
+		t.Fatalf("signed evidence for the unsent request: phases %v, releases %v", phases, releases)
+	}
+}
+
+// Each value here carries a chance match, so it is a real candidate and only
+// the inspection of its content can refuse it.
+func TestIssuedOpaqueValueContentIsInspected(t *testing.T) {
+	const host = "api.vendor.example"
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	chance, err := base64.StdEncoding.DecodeString("aKiA" + "q9W8e7R6t5Y4u3I2" + "Zm9v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noise := make([]byte, 240)
+	_, _ = rand.NewChaCha8([32]byte{31}).Read(noise)
+	with := func(tail []byte) []byte { return slices.Concat(noise, chance, tail) }
+	doc := []byte(issuedRun(13, "")[:240] + "\naws_access_key_id=" + key + "\n")
+	archive := makeDeflatedZIPBytes(t, "creds.txt", string(doc))
+	var packed bytes.Buffer
+	zw := gzip.NewWriter(&packed)
+	zw.Extra = chance // starts at byte 12, so its encoding keeps the match
+	if _, err := zw.Write(doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// "Z5P3" encodes to "aNVAz" when Z ends a three-byte group, so the key's own
+	// encoding is the chance match and masking it damages the key.
+	under := slices.Concat(noise, []byte(" "), []byte("AKIA"+"WWWZ5P3R7T2Y4U6I"), []byte(" "), noise[:60])
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{"random bytes", with(noise[:60]), true},
+		{"key in the bytes", with([]byte(" " + key + " ")), false},
+		{"hex key", with([]byte(" " + hex.EncodeToString([]byte(key)) + " ")), false},
+		{"encoded key", with([]byte(" " + base64.StdEncoding.EncodeToString([]byte("key="+key)) + " ")), false},
+		{"key under the match", under, false},
+		{"archive behind the match", with(archive), false},
+		{"damaged archive behind the match", with(archive[:len(archive)-30]), false},
+		{"gzip around the match", packed.Bytes(), false},
+		{"encoded gzip", with([]byte(" " + base64.StdEncoding.EncodeToString(makeGzipBytes(t, doc)) + " ")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := base64.StdEncoding.EncodeToString(tc.raw)
+			if _, ok := isIssuedOpaqueCandidate(value); !ok {
+				t.Fatal("fixture is not a candidate, so nothing would inspect it")
+			}
+			for _, issued := range []bool{false, true} {
+				_, r := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(`{"sig":"` + value + `"}`), ContentType: "application/json", Host: host, Path: "/generate",
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+					IssuedOpaque: func(_, v string) bool { return issued && v == value },
+				})
+				if got := !shouldHardBlockBodyCriticalDLP(r, host, cfg); got != (issued && tc.want) {
+					t.Errorf("issued = %v: delivered = %v", issued, got)
+				}
+			}
+		})
+	}
+}
+
+func TestIssuedOpaqueStoreLimits(t *testing.T) {
+	const field = "thoughtSignature"
+	s := newIssuedOpaqueStore()
+	_, start, _ := s.snapshotKey()
+	base := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+	value := func(i int) string {
+		n := []byte(strconv.Itoa(1000000 + i))
+		return string(n) + base[len(n):]
+	}
+	s.remember(start, "one", "a", field, value(0))
+	s.remember(start, "one", "a", field, value(0))
+	if s.total != 1 {
+		t.Fatalf("a repeated value was counted %d times", s.total)
+	}
+	for i := 1; i <= issuedOpaquePerBucket; i++ {
+		s.remember(start, "one", "a", field, value(i))
+	}
+	if s.total != issuedOpaquePerBucket || s.issued("one", "a", field, value(0)) || !s.issued("one", "a", field, value(1)) {
+		t.Fatalf("one endpoint holds %d values, or did not drop its oldest first", s.total)
+	}
+	for b := range issuedOpaqueMaxTotal / issuedOpaquePerBucket {
+		for i := range issuedOpaquePerBucket {
+			s.remember(start, "one", "b"+strconv.Itoa(b), field, value(i))
+		}
+	}
+	if s.total != issuedOpaqueMaxTotal || s.issued("one", "a", field, value(1)) || !s.issued("one", "b0", field, value(0)) {
+		t.Fatalf("the store holds %d values, or did not drop the oldest endpoint first", s.total)
+	}
+}
+
+// The scan sorts fields before joining them, and masking changes how a value
+// sorts. A key split between two other fields must stay visible wherever the
+// value would have moved.
+func TestIssuedOpaqueMaskingKeepsFieldOrder(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	value := "AKiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")
+	head, tail := "AK", "IA"+"Q9W8E7R6T5Y4U3I2"
+	adjacent := 0
+	for cut := range 8 {
+		for _, next := range []string{"!", "Y", "z"} {
+			first := value[:cut] + next + "|" + head
+			order := []string{first, tail, value, "s", "x", "y"}
+			slices.Sort(order)
+			if i := slices.Index(order, first); i+1 >= len(order) || order[i+1] != tail {
+				continue
+			}
+			adjacent++
+			_, r := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: strings.NewReader(`{"x":"` + first + `","s":"` + value + `","y":"` + tail + `"}`), ContentType: "application/json",
+				Host: "api.vendor.example", Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+				IssuedOpaque: func(_, v string) bool { return v == value },
+			})
+			if !shouldHardBlockBodyCriticalDLP(r, "api.vendor.example", cfg) {
+				t.Errorf("a key split after %q was delivered", first)
+			}
+		}
+	}
+	if adjacent == 0 {
+		t.Fatal("no layout joined the two halves")
 	}
 }

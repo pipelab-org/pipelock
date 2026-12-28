@@ -2389,6 +2389,9 @@ type bodyDLPViews struct {
 	// rawDocument is scanned after the field views without a card view;
 	// card runs in raw JSON stay with ScanJSONCardRuns over rawJSON.
 	rawDocument string
+	// sortKeys, when it has one entry per text, orders the sorted join instead
+	// of the texts themselves.
+	sortKeys []string
 }
 
 func bodyDLPExtractionViews(body []byte, extracted bodyDLPTextExtraction, fileTexts []string) []bodyDLPViews {
@@ -2517,7 +2520,11 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	for i := range indices {
 		indices[i] = i
 	}
-	slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
+	sortKeys := texts
+	if len(views.sortKeys) == len(texts) {
+		sortKeys = views.sortKeys
+	}
+	slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(sortKeys[a], sortKeys[b]) })
 	sorted := make([]string, 0, len(texts))
 	for _, i := range indices {
 		sorted = append(sorted, joinTexts[i])
