@@ -102,10 +102,11 @@ Missing verifier material at startup prevents the listener from starting. Restar
 
 ## Check a signed reply
 
-Use a read-only tool with a known result. Record the request ID and check what the client received. HTTP 200 can carry a JSON-RPC error. If Pipelock withholds a reply and sends an error, delivery of that error can still count as `completed`.
+Use a read-only tool with a known result. Choose a JSON-RPC request ID that's unique within the receipt stream, or run the read once in a fresh stream. Record the ID and what the client received. HTTP 200 can carry a JSON-RPC error. If Pipelock withholds a reply and sends an error, delivery of that error can still count as `completed`.
 
 Stop the test listener cleanly to close the stream. Run `pipelock verify-receipt --chain <dir> --key <public-key>` with the recorder directory and a signer key you trusted before the test. Once [verification](receipt-verification.md#receipt-v3-readers) returns a pinned `VALID` result, inspect the matching action records in that same stream.
 
 1. Check the request ID, method and target. Match `caller.authn` to `mcp_door_verified` and compare the issuer, resource, subject and client ID with the expected enrollment. The [caller summary](receipt-verification.md#count-caller-assertions) counts records. It can't identify a particular call.
-2. For a forwarded read, find the `upstream_send` action. Match its `action_id` to the `parent_action_id` on the `downstream_delivery` records. Check every linked decision and outcome. A block followed by a completed error delivery means the original reply was withheld.
-3. Confirm the client got the expected result. A signed send or a delivery count alone can't tell you whether the tool succeeded.
+2. For a forwarded read, count distinct `action_id` values in the matching `upstream_send` records. Continue only if you find exactly one. A single send can produce multiple records.
+3. Match that `action_id` to the `parent_action_id` on the `downstream_delivery` records. Check every linked decision and outcome. A block followed by a completed error delivery means the original reply was withheld.
+4. Confirm the client got the expected result. A signed send or a delivery count alone can't tell you whether the tool succeeded.
