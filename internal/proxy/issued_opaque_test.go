@@ -23,7 +23,9 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -881,4 +883,80 @@ func TestIssuedOpaqueArchivesInsideValue(t *testing.T) {
 		t.Fatalf("%d readable and %d unreadable archives, want some of each", readable, unreadable)
 	}
 	t.Logf("checked %d readable and %d unreadable archives", readable, unreadable)
+}
+
+// Callers at one client address share an issued-value session under
+// default_agent_identity (whether or not they declare X-Pipelock-Agent); only a
+// distinct operator-bound identity separates them.
+func TestIssuedOpaqueSameAddressSessionSharing(t *testing.T) {
+	const host = "api.vendor.example"
+	blob := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+	body := `{"parts":[{"thoughtSignature":"` + blob + `"}]}`
+
+	for _, bindDefault := range []bool{false, true} {
+		t.Run("bind_default="+strconv.FormatBool(bindDefault), func(t *testing.T) {
+			cfg := issuedConfig()
+			cfg.DefaultAgentIdentity = "default-bot"
+			cfg.BindDefaultAgentIdentity = bindDefault
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			m := metrics.New()
+			p, err := New(cfg, logger, sc, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			var got []byte
+			rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+				got, _ = io.ReadAll(r.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+					Header: http.Header{"Content-Type": {"text/event-stream"}}, ContentLength: -1,
+					Body: io.NopCloser(strings.NewReader(sseReply(body))), Request: r,
+				}, nil
+			})
+			send := func(agent string, auth envelope.ActorAuth, payload string) bool {
+				got = nil
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/generate", strings.NewReader(payload))
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				newInterceptHandler(&InterceptContext{
+					TargetHost: host, TargetPort: "443", Config: cfg, Scanner: sc,
+					Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "issued",
+					Agent: agent, ActorAuth: auth, Proxy: p,
+				}, rt).ServeHTTP(w, r)
+				return bytes.Equal(got, []byte(payload))
+			}
+
+			// First caller resolves via default_agent_identity and receives the streamed value.
+			baseReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/generate", nil)
+			baseID := edition.ResolveAgentIdentity(baseReq, nil, cfg.DefaultAgentIdentity, cfg.BindDefaultAgentIdentity)
+			if !send(baseID.Name, baseID.Auth, `{"text":"hello"}`) {
+				t.Fatal("initial request failed")
+			}
+
+			// Second caller at the same IP declares X-Pipelock-Agent: it still shares the default session.
+			hdrReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/generate", nil)
+			hdrReq.Header.Set(edition.AgentHeader, "self-declared")
+			hdrID := edition.ResolveAgentIdentity(hdrReq, nil, cfg.DefaultAgentIdentity, cfg.BindDefaultAgentIdentity)
+			if !send(hdrID.Name, hdrID.Auth, body) {
+				t.Errorf("self-declared caller at the same IP did not share the default_agent_identity session (auth=%q)", hdrID.Auth)
+			}
+
+			// An operator-bound listener with the same name as default_agent_identity also shares the session.
+			if !send("default-bot", envelope.ActorAuthBound, body) {
+				t.Error("operator-bound listener matching default_agent_identity did not share the session")
+			}
+
+			// An operator-bound listener with a different agent name is separated.
+			if send("bound-other", envelope.ActorAuthBound, body) {
+				t.Error("operator-bound listener with a distinct name unexpectedly shared the default session")
+			}
+		})
+	}
 }
