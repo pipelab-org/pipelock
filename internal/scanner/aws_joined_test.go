@@ -5,7 +5,9 @@ package scanner
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"testing"
@@ -267,27 +269,164 @@ func TestAWSAccessIDSingleCaseRegexAndFullDLPDecode(t *testing.T) {
 	}
 	const singleCaseRule = "AWS Access ID in one letter case"
 	cfg := config.SingleCaseAWSKeyScan(singleCaseRule)
-	// Without FullDLPDecode, a core AWS Access ID match inside URL userinfo
-	// closes the segment decode gate and hides a segment-encoded capital key.
-	// With FullDLPDecode, segment decoding stays open and finds the capital key.
-	key := "AKIA" + awsJoinedTail
-	b64PctKey := base64.StdEncoding.EncodeToString([]byte("%41%4B%49%41" + key[4:]))
-	text := "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64PctKey
+	// Without FullDLPDecode, a mixed-case core AWS Access ID match inside URL
+	// userinfo (which matches the case-insensitive core floor but NOT
+	// AWSAccessIDSingleCaseRegex) closes the segment decode gate and hides a
+	// segment-encoded single-case key. With FullDLPDecode, segment decoding
+	// stays open and finds both capital and lowercase keys.
+	capKey := "AKIA" + awsJoinedTail
+	lowKey := strings.ToLower("ASIA" + awsJoinedTail)
+	decoy := "https://aKiA" + "1234567890aBcDeF@e.example/?a=1 "
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"capital", decoy + base64.StdEncoding.EncodeToString([]byte("%41%4B%49%41"+capKey[4:]))},
+		{"lowercase", decoy + base64.StdEncoding.EncodeToString([]byte("%61%73%69%61"+lowKey[4:]))},
+	}
 
+	withoutFull, err := NewWithOptions(cfg, Options{FullDLPDecode: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer withoutFull.Close()
 	full, err := NewWithOptions(cfg, Options{FullDLPDecode: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer full.Close()
-	if !slices.ContainsFunc(full.ScanTextForDLP(t.Context(), text).Findings(), func(m TextDLPMatch) bool {
-		return m.PatternName == singleCaseRule
-	}) {
-		t.Fatalf("FullDLPDecode scanner missed segment-encoded capital key behind URL userinfo core match")
+	hasSingleCase := func(res TextDLPResult) bool {
+		return slices.ContainsFunc(res.Findings(), func(m TextDLPMatch) bool {
+			return m.PatternName == singleCaseRule
+		})
 	}
-	// Capital prose still obeys the joined-word boundary check.
-	if slices.ContainsFunc(full.ScanTextForDLP(t.Context(), "THE CANVAS RENDERING CONTEXT IS READY").Findings(), func(m TextDLPMatch) bool {
-		return m.PatternName == singleCaseRule
-	}) {
-		t.Fatal("capital prose falsely matched AWSAccessIDSingleCaseRegex")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasSingleCase(withoutFull.ScanTextForDLP(t.Context(), tc.text)) {
+				t.Fatalf("fixture is vacuous: FullDLPDecode=false already matched %s without decoding segment", singleCaseRule)
+			}
+			if !hasSingleCase(full.ScanTextForDLP(t.Context(), tc.text)) {
+				t.Fatalf("FullDLPDecode scanner missed segment-encoded %s key behind mixed-case URL userinfo core match", tc.name)
+			}
+		})
+	}
+	// Capital and lowercase prose still obey the joined-word boundary check.
+	for _, prose := range []string{
+		"THE CANVAS RENDERING CONTEXT IS READY",
+		"southeast asia region sales",
+		"the technician vacuumed out the water",
+		"hide_canvas: add random noise to canvas operations to prevent fingerprinting",
+		"a3t is a lowercase word start: a3trial versions expire quickly for users",
+	} {
+		if hasSingleCase(full.ScanTextForDLP(t.Context(), prose)) {
+			t.Errorf("prose %q falsely matched AWSAccessIDSingleCaseRegex", prose)
+		}
+	}
+}
+
+func TestAWSAccessIDSingleCaseViewsAndReassembly(t *testing.T) {
+	t.Parallel()
+	const singleCaseRule = "AWS Access ID in one letter case"
+	cfg := config.SingleCaseAWSKeyScan(singleCaseRule)
+	full, err := NewWithOptions(cfg, Options{FullDLPDecode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+
+	// 1. Prefilter anchors match the canonical AWS Access ID anchor set and
+	// leave nothing in alwaysRun.
+	wantAnchors := []string{"a3t", "agpa", "aida", "aipa", "akia", "anpa", "anva", "aroa", "asia"}
+	var gotAnchors []string
+	for _, p := range full.dlpPreFilter.prefixes {
+		gotAnchors = append(gotAnchors, p.text)
+	}
+	if !slices.Equal(gotAnchors, wantAnchors) {
+		t.Fatalf("prefilter anchors = %v, want %v", gotAnchors, wantAnchors)
+	}
+	if len(full.dlpPreFilter.alwaysRun) != 0 {
+		t.Fatalf("alwaysRun = %v, want empty", full.dlpPreFilter.alwaysRun)
+	}
+
+	// 2. Shape gate, regexp window plan, and reassembly admission treat the
+	// lowercase akia/asia branch identically to the capital branch.
+	cp := full.dlpPatterns[0]
+	if cp.asciiFoldedRE != nil {
+		t.Fatal("AWSAccessIDSingleCaseRegex must not use ASCII-folded matching")
+	}
+	if cp.shapeGate == nil {
+		t.Fatal("AWSAccessIDSingleCaseRegex lost its shape gate")
+	}
+	if cp.regexpWindows == nil {
+		t.Fatal("AWSAccessIDSingleCaseRegex lost its regexp window plan")
+	}
+	plan := full.reassemblyPlan.assembled
+	if !plan.active[0] || !plan.decoderAllowed[0] {
+		t.Fatalf("reassembly plan inactive for single-case pattern: active=%v decoderAllowed=%v", plan.active[0], plan.decoderAllowed[0])
+	}
+	if slices.Contains(plan.unscreened, 0) {
+		t.Fatal("single-case pattern fell into reassembly unscreened list")
+	}
+
+	hasSingleCase := func(text string) bool {
+		return slices.ContainsFunc(full.ScanTextForDLP(t.Context(), text).Findings(), func(m TextDLPMatch) bool {
+			return m.PatternName == singleCaseRule
+		})
+	}
+
+	lowKeys := []string{
+		strings.ToLower("AKIA" + awsJoinedTail),
+		strings.ToLower("ASIA" + awsJoinedTail),
+		"akia" + "0123456789012345",
+		"asia" + "abcdefghijklmnop",
+	}
+	for _, k := range lowKeys {
+		if !cp.shapeGate.admits(k) {
+			t.Errorf("shapeGate rejected lowercase key %q", k)
+		}
+		if plan.verify[0] != nil && !plan.verify[0].MatchString(k) {
+			t.Errorf("reassembly verifier rejected lowercase key %q", k)
+		}
+		// Large text (> regexpWindowMinText and > cleanLarge threshold)
+		// exercises regexpWindowPlan and clean_large fast paths.
+		large := strings.Repeat("ordinary padding text without secrets; ", 2000) + k + strings.Repeat(" trailing text;", 200)
+		if !hasSingleCase(large) {
+			t.Errorf("large text missed lowercase key %q", k)
+		}
+		// Spaced and glued lowercase credentials still match in joined view.
+		if !hasSingleCase("x" + awsJoinedSpaced(k, 4)) {
+			t.Errorf("joined view missed glued spaced lowercase key %q", k)
+		}
+	}
+	if plan.verify[0] != nil && plan.verify[0].MatchString("aKiA"+"q9W8e7R6t5Y4u3I2") {
+		t.Error("reassembly verifier unexpectedly accepted mixed-case chance match")
+	}
+
+	// 3. Reassembly across all five RFC 4648 codecs and byte alignments for
+	// lowercase akia and asia keys.
+	codecs := []struct {
+		name   string
+		encode func([]byte) string
+		phases int
+	}{
+		{"hex", hex.EncodeToString, 2},
+		{"base64", base64.StdEncoding.EncodeToString, 3},
+		{"base64url", base64.RawURLEncoding.EncodeToString, 3},
+		{"base32", base32.StdEncoding.EncodeToString, 5},
+		{"base32hex", base32.HexEncoding.EncodeToString, 5},
+	}
+	for _, prefix := range []string{"akia", "asia"} {
+		k := prefix + strings.ToLower(awsJoinedTail)
+		for _, codec := range codecs {
+			for pad := range codec.phases {
+				payload := strings.Repeat("z", pad) + " " + k + " " + strings.Repeat("q", 24)
+				enc := codec.encode([]byte(payload))
+				// Split encoded payload with punctuation/whitespace to exercise reassembly lanes.
+				split := enc[:len(enc)/2] + "\n" + enc[len(enc)/2:]
+				if !hasSingleCase("prefix " + split + " suffix") {
+					t.Errorf("reassembly %s pad=%d missed lowercase %s key", codec.name, pad, prefix)
+				}
+			}
+		}
 	}
 }

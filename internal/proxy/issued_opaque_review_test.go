@@ -1280,7 +1280,7 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 			name   string
 			prefix string
 		}{
-			{"url_userinfo_core_aws", "https://akia" + "1234567890abcdef@e.example/?a=1 "},
+			{"url_userinfo_core_aws", "https://aKiA" + "1234567890aBcDeF@e.example/?a=1 "},
 			{"url_userinfo_entropy", "https://u:9xK2mP7qR4vW8nZ1bC5fJ3hL6tY0dS@e.example/?a=1 "},
 			{"bip39_seed_phrase", "k=1 " + bip39 + " "},
 			{"hostname_exfil", "https://x9k2mp7qr4vw8nz1bc5fj3hl6ty0ds.vendor.example/?a=1 "},
@@ -1334,7 +1334,7 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 			},
 			{
 				name: "url_userinfo_core_aws_b64_pct",
-				note: "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64PctKey,
+				note: "https://aKiA" + "1234567890aBcDeF@e.example/?a=1 " + b64PctKey,
 			},
 			{
 				name: "bip39_seed_b64_html",
@@ -1350,7 +1350,7 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 			},
 			{
 				name: "url_userinfo_core_aws_b64_qp",
-				note: "https://akia" + "1234567890abcdef@e.example/?a=1 " + b64QPKey,
+				note: "https://aKiA" + "1234567890aBcDeF@e.example/?a=1 " + b64QPKey,
 			},
 		}
 		for _, tc := range cases {
@@ -1483,6 +1483,128 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 		})
 		if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
 			t.Errorf("real capital AWS key in decoded encoded tar was hidden by sibling prefix field %q", prefix)
+		}
+	})
+}
+
+func TestIssuedOpaqueRound10Regressions(t *testing.T) {
+	const host = "api.vendor.example"
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	chance := "aKiA" + "q9W8e7R6t5Y4u3I2"
+
+	// 1. Lowercase prose near a returned token must never be newly refused
+	// compared with main (ordinary scan on the same body with a clean token).
+	t.Run("lowercase_prose_near_returned_token_matches_main", func(t *testing.T) {
+		phrases := []string{
+			"southeast asia region sales",
+			"southeast asia region sales forecast report",
+			"the technician vacuumed out the water",
+			"hide_canvas: add random noise to canvas operations to prevent fingerprinting",
+			"a3t is a lowercase word start: a3trial versions expire quickly for users",
+			"Southeast Asia region planning notes by random OCR context",
+		}
+		starts := []string{"A", "a", "0", "_", "+", "/"}
+		layouts := []string{
+			`{"text":"%P","s":"%V"}`,
+			`{"s":"%V","text":"%P"}`,
+			`{"parts":[{"text":"%P"},{"thoughtSignature":"%V"}]}`,
+			`{"n":1,"text":"%P","thoughtSignature":"%V"}`,
+		}
+		cleanBase := issuedRun(7, "")
+		chanceBase := issuedRun(7, chance)
+		allowed := 0
+		for _, phrase := range phrases {
+			for _, start := range starts {
+				cleanTok := start + cleanBase[1:]
+				chanceTok := start + chanceBase[1:]
+				for _, layout := range layouts {
+					cleanBody := strings.ReplaceAll(strings.ReplaceAll(layout, "%P", phrase), "%V", cleanTok)
+					chanceBody := strings.ReplaceAll(strings.ReplaceAll(layout, "%P", phrase), "%V", chanceTok)
+					_, baseRes := scanRequestBody(t.Context(), BodyScanRequest{
+						Body: strings.NewReader(cleanBody), ContentType: "application/json", Host: host, Path: "/generate",
+						MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+					})
+					baseBlocked := shouldHardBlockBodyCriticalDLP(baseRes, host, cfg)
+
+					_, issuedRes := scanRequestBody(t.Context(), BodyScanRequest{
+						Body: strings.NewReader(chanceBody), ContentType: "application/json", Host: host, Path: "/generate",
+						MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+						IssuedOpaque: func(_, v string) bool { return v == chanceTok },
+					})
+					issuedBlocked := shouldHardBlockBodyCriticalDLP(issuedRes, host, cfg)
+					if !baseBlocked {
+						allowed++
+					}
+					if !baseBlocked && issuedBlocked {
+						t.Errorf("newly refused compared with main: phrase=%q start=%q layout=%s", phrase, start, layout)
+					}
+				}
+			}
+		}
+		if allowed == 0 {
+			t.Fatal("no baseline prose cases were allowed; parity check is vacuous")
+		}
+	})
+
+	// 2. Lowercase akia/asia keys literally inside an issued value or encoded
+	// inside its decoded bytes (including behind a mixed-case URL userinfo
+	// core match) must stay refused.
+	t.Run("lowercase_akia_and_asia_inside_or_decoded_must_block", func(t *testing.T) {
+		chanceBytes, err := base64.StdEncoding.DecodeString(chance + "Zm9v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noise := make([]byte, 240)
+		for i := range noise {
+			noise[i] = byte((i*37 + 19) & 0xff)
+		}
+		decoy := "https://aKiA" + "1234567890aBcDeF@e.example/?a=1 "
+		for _, prefix := range []string{"akia", "asia"} {
+			lowKey := prefix + "q9w8e7r6t5y4u3i2"
+			// Literal lowercase key inside token: rejected as candidate and refused end-to-end.
+			litBlob := issuedRun(5, lowKey)
+			if _, ok := isIssuedOpaqueCandidate(litBlob); ok {
+				t.Errorf("isIssuedOpaqueCandidate accepted literal lowercase %s token", prefix)
+			}
+			if issuedExchange(t, host, sseReply(`{"sig":"`+litBlob+`"}`), "text/event-stream", host, `{"sig":"`+litBlob+`"}`) {
+				t.Errorf("literal lowercase %s token was excused on same-endpoint return", prefix)
+			}
+			// Encoded lowercase key inside decoded bytes of a valid candidate.
+			pctEnc := "%" + hex.EncodeToString([]byte(lowKey[:1])) + lowKey[1:]
+			b64Pct := base64.StdEncoding.EncodeToString([]byte(pctEnc))
+			doc := []byte(issuedRun(13, "")[:240] + "\naws_access_key_id=" + lowKey + "\n")
+			encodedCases := []struct {
+				name string
+				tail []byte
+			}{
+				{"plain", []byte(" " + lowKey + " ")},
+				{"hex", []byte(" " + hex.EncodeToString([]byte(lowKey)) + " ")},
+				{"base64", []byte(" " + base64.StdEncoding.EncodeToString([]byte("k="+lowKey)) + " ")},
+				{"b64_pct_behind_mixed_decoy", []byte(" " + decoy + b64Pct + " ")},
+				{"zip", makeDeflatedZIPBytes(t, "creds.txt", string(doc))},
+				{"gzip_b64", []byte(" " + base64.StdEncoding.EncodeToString(makeGzipBytes(t, doc)) + " ")},
+			}
+			for _, tc := range encodedCases {
+				t.Run(prefix+"/"+tc.name, func(t *testing.T) {
+					raw := slices.Concat(noise, chanceBytes, tc.tail)
+					val := base64.StdEncoding.EncodeToString(raw)
+					if _, ok := isIssuedOpaqueCandidate(val); !ok {
+						t.Fatal("fixture is not an issued candidate")
+					}
+					_, r := scanRequestBody(t.Context(), BodyScanRequest{
+						Body: strings.NewReader(`{"sig":"` + val + `"}`), ContentType: "application/json",
+						Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+						IssuedOpaque: func(_, v string) bool { return v == val },
+					})
+					if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+						t.Errorf("lowercase %s key (%s) inside decoded bytes was excused", prefix, tc.name)
+					}
+				})
+			}
 		}
 	})
 }
