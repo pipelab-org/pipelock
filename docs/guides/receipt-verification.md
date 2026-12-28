@@ -951,12 +951,11 @@ Before signing:
   scan bounds refuses that one receipt with `receipt content rejected`. The
   error names the field and pattern, never the value. The chain does not
   advance, and the next clean receipt succeeds.
-- The search for a secret split between fields reads the values an action
-  receipt keeps. Pipelock still checks each full address first, and a secret
-  found in one is redacted or refused as above. A piece that exists only in the
-  dropped part of an address isn't joined with other fields. When a loaded
-  pattern uses nearby keywords, the search reads the full addresses too, and a
-  match there refuses the receipt.
+- For an action receipt, Pipelock still scans each full address alone, in the
+  joined value list and as structured JSON, and redacts or refuses what it finds
+  as above. Reassembly then reads only the values the receipt keeps, so it
+  doesn't join the dropped part of an address with other fields. When a loaded
+  pattern uses nearby keywords, reassembly reads the full addresses too.
 - Transcript roots, session controls, group gates and signed decision records
   are never redacted. A match refuses them, and no seal or success is reported.
 
