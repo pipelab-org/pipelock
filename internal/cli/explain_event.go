@@ -209,7 +209,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || since != "" || until != "") {
+			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || cmd.Flags().Changed("since") || cmd.Flags().Changed("until")) {
 				return errors.New("--blocked, --limit, --since and --until list recent requests; leave out the id to use them")
 			}
 			window, err := parseEventWindow(since, until, time.Now())

@@ -86,7 +86,7 @@ func (w eventWindow) contains(raw map[string]any) (in, readable bool) {
 	if err != nil {
 		return false, false
 	}
-	return !at.Before(w.since) && (w.until.IsZero() || at.Before(w.until)), true
+	return (w.since.IsZero() || !at.Before(w.since)) && (w.until.IsZero() || at.Before(w.until)), true
 }
 
 func (w eventWindow) String() string {
@@ -117,7 +117,7 @@ func parseEventWindow(since, until string, now time.Time) (eventWindow, error) {
 		switch {
 		case dateErr == nil:
 			w.until = w.until.AddDate(0, 0, 1) // the whole of that day
-		case clockErr == nil && !w.since.IsZero() && !w.until.After(w.since):
+		case clockErr == nil && !w.since.IsZero() && w.until.Before(w.since):
 			w.until = w.until.AddDate(0, 0, 1) // the next time the clock shows it
 		}
 	}

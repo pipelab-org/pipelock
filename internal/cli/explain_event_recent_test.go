@@ -1474,14 +1474,16 @@ const hookRefusalLine = `{"level":"warn","event":"blocked","method":"TOOL","reso
 
 func TestExplainEvent_HookRefusal(t *testing.T) {
 	log := writeAuditLines(t, hookRefusalLine,
-		`{"event":"blocked","method":"TOOL","resource":"Claude Code: Write","request_id":"hook-2","scanner":"dlp","reason":"GitHub Token","pattern":"GitHub Token","protocol":"hook","time":"2026-03-01T09:31:00Z"}`)
+		`{"event":"blocked","method":"TOOL","resource":"Claude Code: Write","request_id":"hook-2","scanner":"dlp","reason":"GitHub Token","pattern":"GitHub Token","protocol":"hook","time":"2026-03-01T09:31:00Z"}`,
+		`{"event":"blocked","method":"TOOL","resource":"Claude Code: WebFetch","request_id":"hook-3","scanner":"core_dlp","reason":"core DLP inspection limit: URL encoding could not be fully decoded","block_class":"infrastructure_error","protocol":"hook","time":"2026-03-01T09:32:00Z"}`)
 	report := recentJSON(t, "--log", log, "--blocked")
-	if len(report.Events) != 2 || report.Events[1].Target != "Claude Code: Bash" || report.Events[1].Summary != "Credential File Access" {
+	if len(report.Events) != 3 || report.Events[2].Target != "Claude Code: Bash" || report.Events[2].Summary != "Credential File Access" {
 		t.Fatalf("events = %+v", report.Events)
 	}
 	for id, want := range map[string]string{
 		"hook-1": "Pipelock refused a tool call (Claude Code: Bash). Reason: Credential File Access.",
 		"hook-2": "looks like it contains a secret: GitHub Token",
+		"hook-3": "the data being sent could not be fully inspected",
 	} {
 		var out bytes.Buffer
 		cmd := explainEventCmd()
@@ -1498,6 +1500,23 @@ func TestExplainEvent_HookRefusal(t *testing.T) {
 		if id == "hook-2" && strings.Contains(got, "Remediation") {
 			t.Fatalf("%s: %s", id, got)
 		}
+		if id == "hook-3" && (strings.Contains(got, "contains a secret") || strings.Contains(got, "whoever issued it") || !strings.Contains(got, "Remediation")) {
+			t.Fatalf("%s: inspection limit misrendered as secret or lost remediation: %s", id, got)
+		}
+	}
+
+	// --save-receipt must refuse hook refusals cleanly without writing a file.
+	receiptOut := filepath.Join(t.TempDir(), "hook.json")
+	cmd := explainEventCmd()
+	cmd.SetArgs([]string{"hook-1", "--log", log, "--save-receipt", receiptOut})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "hooks refuse tool calls without signing anything") {
+		t.Fatalf("--save-receipt on hook refusal err = %v", err)
+	}
+	if _, statErr := os.Stat(receiptOut); !os.IsNotExist(statErr) {
+		t.Fatalf("unexpected receipt file created: %v", statErr)
 	}
 }
 
@@ -1506,17 +1525,17 @@ func TestExplainEventRecent_TimeWindow(t *testing.T) {
 		return `{"event":"blocked","request_id":"` + id + `","time":"` + at + `"}`
 	}
 	log := writeAuditLines(t, line("early", "2026-03-01T08:00:00Z"), line("edge", "2026-03-01T09:00:00Z"),
-		line("late", "2026-03-01T10:00:00Z"), line("undated", "soon"))
+		line("nano", "2026-03-01T09:00:00.500Z"), line("late", "2026-03-01T10:00:00Z"), line("undated", "soon"))
 	for _, tc := range []struct {
 		name    string
 		args    []string
 		want    string
 		skipped int
 	}{
-		{"no window", nil, "undated late edge early", 0},
-		{"since includes its own moment", []string{"--since", "2026-03-01T09:00:00Z"}, "late edge", 1},
-		{"until leaves its own moment out", []string{"--until", "2026-03-01T10:00:00Z"}, "edge early", 1},
-		{"both", []string{"--since", "2026-03-01T08:30:00Z", "--until", "2026-03-01T09:30:00Z"}, "edge", 1},
+		{"no window", nil, "undated late nano edge early", 0},
+		{"since includes its own moment", []string{"--since", "2026-03-01T09:00:00Z"}, "late nano edge", 1},
+		{"until leaves its own moment out", []string{"--until", "2026-03-01T10:00:00Z"}, "nano edge early", 1},
+		{"both", []string{"--since", "2026-03-01T08:30:00Z", "--until", "2026-03-01T09:30:00Z"}, "nano edge", 1},
 		{"nothing in it", []string{"--since", "2026-03-02T00:00:00Z"}, "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1529,6 +1548,14 @@ func TestExplainEventRecent_TimeWindow(t *testing.T) {
 				t.Fatalf("ids = %q skipped = %d", got, report.SkippedLines)
 			}
 		})
+	}
+
+	cmd := explainEventCmd()
+	cmd.SetArgs([]string{"edge", "--log", log, "--since", ""})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "leave out the id") {
+		t.Fatalf("id with --since err = %v", err)
 	}
 }
 
@@ -1552,6 +1579,9 @@ func TestParseEventWindow(t *testing.T) {
 		{since: "yesterday", wantErr: "cannot read"},
 		{since: "-2h", wantErr: "before now"},
 		{since: "1h", until: "2h", wantErr: "later than --since"},
+		{since: "14:00", until: "14:00", wantErr: "later than --since"},
+		{since: "23:00", until: "23:00", wantErr: "later than --since"},
+		{since: "2026-03-01 14:00", until: "14:00", wantErr: "later than --since"},
 	} {
 		got, err := parseEventWindow(tc.since, tc.until, now)
 		if tc.wantErr != "" {
@@ -1563,5 +1593,28 @@ func TestParseEventWindow(t *testing.T) {
 		if err != nil || !got.since.Equal(tc.wantSince) || !got.until.Equal(tc.wantUntil) {
 			t.Errorf("%q to %q = %v, %v", tc.since, tc.until, got, err)
 		}
+	}
+
+	// Clock window crossing midnight while now is still before midnight.
+	lateNow := time.Date(2026, 3, 1, 23, 30, 0, 0, zone)
+	got, err := parseEventWindow("23:00", "00:30", lateNow)
+	if err != nil || !got.since.Equal(at(1, 23, 0)) || !got.until.Equal(at(2, 0, 30)) {
+		t.Fatalf("late cross-midnight = %v, %v", got, err)
+	}
+
+	// Daylight saving transitions: full-day --until spans 23h (spring) and 25h (fall).
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("America/New_York tzdata unavailable: %v", err)
+	}
+	springNow := time.Date(2026, 3, 8, 12, 0, 0, 0, ny)
+	springDay, err := parseEventWindow("2026-03-08", "2026-03-08", springNow)
+	if err != nil || springDay.until.Sub(springDay.since) != 23*time.Hour {
+		t.Fatalf("spring DST day = %v (dur %v), %v", springDay, springDay.until.Sub(springDay.since), err)
+	}
+	fallNow := time.Date(2026, 11, 1, 12, 0, 0, 0, ny)
+	fallDay, err := parseEventWindow("2026-11-01", "2026-11-01", fallNow)
+	if err != nil || fallDay.until.Sub(fallDay.since) != 25*time.Hour {
+		t.Fatalf("fall DST day = %v (dur %v), %v", fallDay, fallDay.until.Sub(fallDay.since), err)
 	}
 }
