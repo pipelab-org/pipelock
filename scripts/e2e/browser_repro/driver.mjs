@@ -51,14 +51,14 @@ function routeOf(url) {
 const fixtureRoutes=new Set(['/','/app','/account','/login','/session','/bundle.js','/delayed.js','/api/data',
   '/health','/response-marker','/report.csv','/operator','/operator-event','/favicon.ico','other-origin','unknown']);
 const blockReasons=new Set([
-  'scheme_blocked','domain_blocklist','connect_port_not_allowed',
+  'scheme_blocked','domain_not_allowed','domain_blocklist','connect_port_not_allowed',
   'ssrf_private_ip','ssrf_metadata','ssrf_dns_rebind',
   'path_entropy','query_entropy','body_entropy','subdomain_entropy','url_length',
   'rate_limit','data_budget','response_size','response_incomplete',
   'dlp_match','request_body_inspection_limit','prompt_injection','redaction_failure','media_policy',
   'tool_policy_deny','tool_chain_blocked','tool_poisoning','session_binding',
   'airlock_active','kill_switch_active','envelope_verify_failed','outbound_envelope_failed',
-  'receipt_emission_failed','redirect_scan_denied','authority_mismatch','escalation_level',
+  'receipt_emission_failed','response_receipt_failed','redirect_scan_denied','authority_mismatch','escalation_level',
   'session_anomaly','cross_request_deny','compressed_response',
   'browser_shield_oversize','browser_shield_uninspectable',
   'parse_error','timeout','pattern_unavailable','not_enabled','bad_request','block_reason_overflow',

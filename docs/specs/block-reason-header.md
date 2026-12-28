@@ -31,6 +31,7 @@ The optional `X-Pipelock-Block-Reason-Layer` header reuses `internal/scanner/` `
 | Layer label (header) | Source constant | Approximate reason mapping |
 |---|---|---|
 | `scheme` | `scanner.ScannerScheme` | `scheme_blocked` |
+| `allowlist` | `scanner.ScannerAllowlist` | `domain_not_allowed` |
 | `blocklist` | `scanner.ScannerBlocklist` | `domain_blocklist` |
 | `dlp` | `scanner.ScannerDLP` | `dlp_match`, `redaction_failure` |
 | `entropy` | `scanner.ScannerEntropy` | `path_entropy`, `query_entropy` |
@@ -49,19 +50,20 @@ Layers without a `Scanner*` constant (MCP layer, posture layer) leave the layer 
 
 ## Reason vocabulary (v1)
 
-Reason codes are lowercase snake_case. The v1 set is derived from existing pipelock block paths — every code below maps to an existing block path that the follow-up transport PR will wire to emit this header.
+Reason codes use lowercase snake_case. The production-path matrix test checks for callers of these codes and lists the documented exceptions.
 
 ### Egress / network layer
 
 | Code | When | Severity | Retry |
 |---|---|---|---|
 | `scheme_blocked` | URL scheme other than http/https. | `warn` | `none` |
+| `domain_not_allowed` | Strict mode refused a destination outside the configured allowlist, including a destination in a query parameter. | `critical` | `policy` |
 | `domain_blocklist` | Hostname matched the configured blocklist. | `critical` | `policy` |
 | `connect_port_not_allowed` | A CONNECT tunnel asked for a port outside `forward_proxy.connect_ports`. Refused before DNS, scanning or dial. | `critical` | `policy` |
 | `ssrf_private_ip` | Resolved IP is in private/loopback/link-local range. Also emitted when DNS resolution fails, including when nested query-parameter destinations exceed their shared resolution budget; that case is resolver availability and a retry may succeed even though this reports `none`. | `critical` | `none` |
 | `ssrf_metadata` | Resolved IP is a cloud metadata endpoint (169.254.169.254, etc.). | `critical` | `none` |
 | `ssrf_dns_rebind` | DNS resolution flipped between scan and dial (TOCTOU). | `critical` | `transient` |
-| `path_entropy` | URL path entropy exceeded configured ceiling (covert channel signal). | `warn` | `policy` |
+| `path_entropy` | A path segment or a URL userinfo field (username or password) exceeded the configured entropy threshold. | `warn` | `policy` |
 | `query_entropy` | URL query key or value entropy exceeded the configured ceiling. | `warn` | `policy` |
 | `subdomain_entropy` | Hostname subdomain entropy exceeded configured ceiling. | `warn` | `policy` |
 | `url_length` | URL length exceeded configured ceiling. | `warn` | `policy` |
@@ -98,7 +100,8 @@ Reason codes are lowercase snake_case. The v1 set is derived from existing pipel
 | `kill_switch_active` | A kill-switch activation source is active (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). | `critical` | `transient` |
 | `envelope_verify_failed` | Inbound mediation envelope did not verify (signature / replay / trust). | `critical` | `none` |
 | `outbound_envelope_failed` | Outbound envelope injection / refresh / signing failed before the request left pipelock. Distinct from `envelope_verify_failed` so agents can tell inbound verification from outbound emission. | `critical` | `transient` |
-| `receipt_emission_failed` | `flight_recorder.require_receipts` is enabled and Pipelock could not emit the allow-path receipt before forwarding. The action is denied so there is no unreceipted upstream traffic. | `critical` | `transient` |
+| `receipt_emission_failed` | A receipt failure stopped request admission. Check that a retry is safe, especially with an older proxy. | `critical` | `transient` |
+| `response_receipt_failed` | A receipt failure prevented delivery of a response. The upstream service may already have acted. Do not repeat the request automatically. | `critical` | `none` |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline (SSRF, blocklist, etc.). Distinct from the same scanner firing pre-redirect so clients can detect open-redirect probes. | `critical` | `none` |
 | `authority_mismatch` | Posture-capsule authority did not match the request's claimed authority. | `critical` | `policy` |
 | `escalation_level` | Adaptive `block_all` applies to the session and destination scope. Refusals use this reason even when a scanner also found a problem. | `critical` | `transient` |
@@ -143,20 +146,28 @@ Warn/shadow `request_policy` telemetry is not a block surface and does not emit 
 
 ## Severity
 
-Aligns with `internal/config/schema.go` constants:
+Use the severity sent with the response. The HTTP contract gate and MCP listener mark contract refusals as `critical`, including invalid paths and non-default ports. The MCP listener also reports `critical` for upstream checks and for A2A header checks on GET and DELETE, including `parse_error`. These values can differ from the table defaults.
+
+On POST, an ordinary A2A header refusal returns JSON-RPC error `-32001` without a block reason, severity or retry hint. Adaptive enforcement can replace that reply with its own refusal.
+
+The values align with the constants in `internal/config/schema.go`.
 
 - `info` — informational; agent can ignore or surface as a status line.
 - `warn` — agent should log and continue, but the operator may want to investigate.
-- `critical` — the block represents a real security event. Agent should not retry without an operator-driven policy change.
+- `critical` — treat the refusal as a security event. Stop the current attempt and follow the retry hint. A `policy` hint requires operator review.
 
 The `info` / `warn` / `critical` values match pipelock's existing emit pipeline (`Emit.MinSeverity`, etc.). Reusing the same vocabulary lets operators correlate header-driven agent behavior with their existing emit / receipt streams.
 
 ## Retry hints
 
-- `none` — the block is permanent for the current request. Retrying without changing the input will produce the same block. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`.
-- `transient` — the underlying condition is time-bound. A retry after backoff may succeed. Examples: `rate_limit`, `airlock_active`, `kill_switch_active`, `dns_rebind` (resolver may stabilize).
+- `none` — do not automatically repeat the request. The same input may be blocked again, or the upstream service may already have acted. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`, `response_receipt_failed`.
+- `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log and verify the upstream result first. Older proxies also used this reason for a withheld response. The same receipt content can trigger `content_rejected` again.
 - `policy` — only retry after the operator changes pipelock policy. Examples: `domain_blocklist`, `tool_policy_deny`, `data_budget`.
-- `retry-with-canonical-path` — the input as posed will not succeed because it carries a non-canonical URL path. The agent SHOULD canonicalize the request path (RFC 3986 dot-segment removal, percent-encoding normalization) and retry; no operator change is required. Today emitted only by `contract_invalid_path`.
+- `retry-with-canonical-path` — check the intended destination and supply a canonical path before retrying. Only `contract_invalid_path` uses this hint. If normalizing the path could change the intended resource, stop and confirm the destination.
+
+Under adaptive `block_all`, Pipelock can return `escalation_level` with `transient` before forwarding a request or when withholding a response. The service may already have acted. Verify the outcome of a write before retrying it.
+
+An interrupted HTTP stream can keep the original status and headers, and a WebSocket close frame can omit the hint to fit its byte limit. A missing hint never authorizes an automatic retry.
 
 ## Privacy
 
@@ -191,7 +202,7 @@ The diagnostic threshold is the configured initial threshold, rather than the ne
 
 ## Transport coverage
 
-HTTP-capable block paths emit the same v1 schema; only the framing differs (HTTP headers vs WebSocket close-frame JSON). MCP JSON-RPC-only blocks preserve the same reason vocabulary in error metadata where there is no HTTP response surface.
+HTTP refusals use the v1 headers. WebSocket closes and MCP JSON-RPC errors can carry the reason in the message. An HTTP success status alone cannot establish that the requested operation succeeded.
 
 | Transport | Mechanism |
 |---|---|
@@ -199,7 +210,7 @@ HTTP-capable block paths emit the same v1 schema; only the framing differs (HTTP
 | TLS-intercept (MITM) | HTTP response headers on the synthetic block response. |
 | Fetch endpoint (`/fetch?url=...`) | HTTP response headers on the 403 JSON body. |
 | Reverse proxy (`pipelock run --reverse-listen`) | HTTP response headers on request-side blocks and on buffered response-side blocks (prompt injection, media policy, a compressed or unscannable body, a scan error, Browser Shield `browser_shield_uninspectable`). The JSON body's `block_reason` field describes the reason in prose, except the full-response policy uses the canonical `response_incomplete` code. A streaming (SSE) response block happens after the upstream headers are sent, so it carries neither the headers nor the JSON body. |
-| MCP HTTP / SSE | HTTP response headers on the 403. |
+| MCP HTTP / SSE | HTTP response headers for HTTP-level refusals. A JSON-RPC refusal can arrive with HTTP 200 or as an event. For a refused `resources/read` URL, check `error.data.block_reason` on the matching response. |
 | WebSocket | HTTP response headers when the handshake is refused before the client is upgraded; after the upgrade, the close-frame reason payload as a JSON document carrying the same fields (see below). |
 
 ### WebSocket close-frame payload
@@ -221,7 +232,7 @@ Adaptive closes use the same block category and request ID fields. Scores, thres
 
 Per RFC 6455 the close-frame reason payload is limited to 123 bytes. A block payload also carries `request_id` when its recorded ID matches the shared shape and fits alongside `block_reason`. If the JSON exceeds the limit, fields drop in this order: `receipt`, `layer`, `retry`, `severity`, `version`, `request_id`. The reason is never dropped to make room for optional metadata. The request ID locates the full explanation in the audit log. After upgrade there are no HTTP headers; when blocked events are appended to a JSON audit file, the operator can run `pipelock explain event <request_id>` with that file using the surviving ID.
 
-MCP stdio is not covered. There is no HTTP layer to attach headers to; MCP-stdio errors flow through the JSON-RPC error envelope. Block-reason taxonomy in JSON-RPC errors is tracked separately.
+MCP stdio carries refusals in the JSON-RPC error envelope. For example, an allowlist refusal for a `resources/read` URL can return `-32001` with `error.data.block_reason` set to `domain_not_allowed`. There are no HTTP headers on stdio.
 
 ## Compatibility
 

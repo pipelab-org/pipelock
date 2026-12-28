@@ -10,38 +10,18 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// reasonFromScanner maps a scanner.Scanner* layer label to the public
-// blockreason.Reason code. URL-result callers use reasonFromResult so the
-// shared entropy layer can distinguish query from path findings; label-only
-// callers preserve the historical path-entropy fallback.
-//
-// Returns blockreason.ParseError when the label is unrecognized so the helper
-// is total: a missing mapping never leaves a block path emitting an empty
-// header. New scanner labels MUST be added here when introduced.
 func reasonFromScanner(label string) blockreason.Reason {
-	switch label {
-	case scanner.ScannerScheme:
-		return blockreason.SchemeBlocked
-	case scanner.ScannerBlocklist:
-		return blockreason.DomainBlocklist
-	case scanner.ScannerSSRFMetadata:
-		return blockreason.SSRFMetadata
-	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
-		return blockreason.SSRFPrivateIP
-	case scanner.ScannerEntropy:
-		return blockreason.PathEntropy
-	case scanner.ScannerSubdomainEntropy:
-		return blockreason.SubdomainEntropy
-	case scanner.ScannerLength:
-		return blockreason.URLLength
-	case scanner.ScannerRateLimit:
-		return blockreason.RateLimit
-	case scanner.ScannerDataBudget:
-		return blockreason.DataBudget
-	case scanner.ScannerDLP, scanner.ScannerCoreDLP, scannerLabelBodyDLP, scannerLabelAddressProtection:
+	return reasonFromResult(scanner.Result{Scanner: label})
+}
+
+// Keep proxy-specific body and response layers separate from URL findings.
+func reasonFromResult(result scanner.Result) blockreason.Reason {
+	switch result.Scanner {
+	case scannerLabelBodyDLP, scannerLabelAddressProtection:
 		return blockreason.DLPMatch
 	case scannerLabelBodyEntropy:
 		return blockreason.BodyEntropy
@@ -51,22 +31,9 @@ func reasonFromScanner(label string) blockreason.Reason {
 		return blockreason.RedactionFailure
 	case scannerLabelUnavailable:
 		return blockreason.PatternUnavailable
-	case scanner.ScannerParser, scanner.ScannerContext:
-		return blockreason.ParseError
 	default:
-		// Unknown layer: keep the block fail-closed but emit a generic
-		// reason rather than an empty header. ParseError doubles as the
-		// unknown-layer sentinel because both indicate "the proxy could
-		// not parse the request shape into something it understood."
-		return blockreason.ParseError
+		return decide.URLBlockReason(result)
 	}
-}
-
-func reasonFromResult(result scanner.Result) blockreason.Reason {
-	if scanner.IsQueryEntropyResult(result) {
-		return blockreason.QueryEntropy
-	}
-	return reasonFromScanner(result.Scanner)
 }
 
 // blockInfo builds a complete blockreason.Info from a scanner label.

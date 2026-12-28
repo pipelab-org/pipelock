@@ -165,7 +165,7 @@ func TestBlockReasonRequestIDReverseResponses(t *testing.T) {
 	}
 }
 
-func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Reason, id string) {
+func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Reason, id string) map[string]string {
 	t.Helper()
 	frame, err := ws.ReadFrame(bytes.NewReader(wire))
 	if err != nil {
@@ -185,6 +185,7 @@ func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Re
 	if fields["block_reason"] != string(reason) || fields["request_id"] != id {
 		t.Fatalf("close metadata = %v, want reason=%s id=%s", fields, reason, id)
 	}
+	return fields
 }
 
 func TestWebSocketResponseCloseRequestID(t *testing.T) {

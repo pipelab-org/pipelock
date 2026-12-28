@@ -134,8 +134,10 @@ func prepareV3TransportReceipt(cfg *config.Config, opts receipt.EmitOpts, bounda
 	return action, v3.CapturePolicy(digest)
 }
 
-func writeReceiptEffectRefusal(w http.ResponseWriter, requestID string) {
-	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, "receipt").WithRequestID(requestID),
+// A response can be withheld after a successful write. Only a refusal
+// before sending the request can carry the transient admission hint.
+func writeReceiptEffectRefusal(w http.ResponseWriter, requestID string, reason blockreason.Reason) {
+	writeBlockedError(w, blockInfoFor(reason, "receipt").WithRequestID(requestID),
 		"blocked: receipt admission failed", http.StatusForbidden)
 }
 
@@ -256,7 +258,7 @@ func (t fetchReceiptTransport) RoundTrip(req *http.Request) (*http.Response, err
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
-		return nil, newReceiptEmissionBlockedRequest(err)
+		return nil, fetchReceiptBlockedRequest(req, err)
 	}
 	s.admissionID = s.p.v3AdmissionReceiptID(token, opts.ActionID)
 	defer s.p.settleEffect(ctx, opts, token)

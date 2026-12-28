@@ -334,7 +334,12 @@ Once an active manifest is promoted, the runtime gates every URL-bearing transpo
 
 **MCP upstream URL under an active contract:**
 
-The upstream rows above accept a local or private upstream without any extra setting only while no contract is active. Once a manifest is active for the agent, the configured upstream URL goes through the same scanner check as any other destination, and a scanner block wins over the contract. A scanner-blocked loopback or private upstream such as `http://127.0.0.1/mcp` is refused with block reason `parse_error` and the log line `contract upstream denied` in every contract mode, until `ssrf.ip_allowlist` covers its address (for example `127.0.0.0/8`) or, for an upstream given by hostname, `trusted_domains` names that host (an IP literal never matches `trusted_domains`). Cloud metadata addresses stay blocked either way.
+With an active manifest, the scanner checks the configured MCP upstream URL in every contract mode. A scanner refusal takes precedence over the contract.
+
+- If strict mode refuses the host, the proxy reports `domain_not_allowed`. Check the host against `api_allowlist`. Older proxies reported `parse_error` here.
+- If the host passes that check but the private-address check refuses it, the reason remains `parse_error`. Check `ssrf.ip_allowlist` for the address or `trusted_domains` for a hostname. An IP literal never matches `trusted_domains`.
+
+Without an active contract, configured local and private MCP upstreams need no extra setting. Cloud metadata addresses stay blocked in either case.
 
 If the scanner allows the URL, for example because `ssrf.ip_allowlist` covers a private upstream, contract-only denials apply only in live mode. Shadow and capture mode keep the scanner verdict, so that upstream passes there.
 

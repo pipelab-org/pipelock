@@ -327,7 +327,7 @@ func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter
 	if ic.Proxy != nil {
 		ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
 	}
-	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
+	writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
 	return true
 }
 
@@ -2657,7 +2657,7 @@ func newInterceptHandler(
 		upstreamEffect, effectErr := ic.Proxy.admitEffect(r.Context(), ic.Config, allowReceipt, boundaryUpstreamSend)
 		ic.upstreamAdmitted = upstreamEffect != nil
 		if effectErr != nil {
-			writeReceiptEffectRefusal(w, allowReceipt.RequestID)
+			writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 			return
 		}
 		defer func() { ic.Proxy.settleEffect(r.Context(), allowReceipt, upstreamEffect) }()
@@ -3495,7 +3495,7 @@ func newInterceptHandler(
 							if err != nil {
 								cardReceiptFailed = true
 								ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
-								writeReceiptEffectRefusal(w, ic.RequestID)
+								writeReceiptEffectRefusal(w, ic.RequestID, blockreason.ResponseReceiptFailed)
 							}
 							return err
 						}

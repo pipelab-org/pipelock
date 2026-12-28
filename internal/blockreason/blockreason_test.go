@@ -531,6 +531,7 @@ var specCanonicalPairs = map[Reason]struct {
 }{
 	// Egress / network layer.
 	SchemeBlocked:              {SeverityWarn, RetryNone},
+	DomainNotAllowed:           {SeverityCritical, RetryPolicy},
 	DomainBlocklist:            {SeverityCritical, RetryPolicy},
 	ConnectPortNotAllowed:      {SeverityCritical, RetryPolicy},
 	SSRFPrivateIP:              {SeverityCritical, RetryNone},
@@ -565,6 +566,7 @@ var specCanonicalPairs = map[Reason]struct {
 	EnvelopeVerifyFailed:       {SeverityCritical, RetryNone},
 	OutboundEnvelopeFailed:     {SeverityCritical, RetryTransient},
 	ReceiptEmissionFailed:      {SeverityCritical, RetryTransient},
+	ResponseReceiptFailed:      {SeverityCritical, RetryNone},
 	RedirectScanDenied:         {SeverityCritical, RetryNone},
 	AuthorityMismatch:          {SeverityCritical, RetryPolicy},
 	EscalationLevel:            {SeverityCritical, RetryTransient},

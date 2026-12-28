@@ -71,6 +71,7 @@ type Reason string
 const (
 	// Egress / network layer.
 	SchemeBlocked      Reason = "scheme_blocked"
+	DomainNotAllowed   Reason = "domain_not_allowed"
 	DomainBlocklist    Reason = "domain_blocklist"
 	SSRFPrivateIP      Reason = "ssrf_private_ip"
 	SSRFMetadata       Reason = "ssrf_metadata"
@@ -107,6 +108,7 @@ const (
 	EnvelopeVerifyFailed       Reason = "envelope_verify_failed"
 	OutboundEnvelopeFailed     Reason = "outbound_envelope_failed"
 	ReceiptEmissionFailed      Reason = "receipt_emission_failed"
+	ResponseReceiptFailed      Reason = "response_receipt_failed"
 	RedirectScanDenied         Reason = "redirect_scan_denied"
 	AuthorityMismatch          Reason = "authority_mismatch"
 	EscalationLevel            Reason = "escalation_level"
@@ -156,6 +158,7 @@ const (
 // validReasons is the fixed v1 allowlist enforced at construction.
 var validReasons = map[Reason]struct{}{
 	SchemeBlocked:              {},
+	DomainNotAllowed:           {},
 	DomainBlocklist:            {},
 	ConnectPortNotAllowed:      {},
 	SSRFPrivateIP:              {},
@@ -184,6 +187,7 @@ var validReasons = map[Reason]struct{}{
 	EnvelopeVerifyFailed:       {},
 	OutboundEnvelopeFailed:     {},
 	ReceiptEmissionFailed:      {},
+	ResponseReceiptFailed:      {},
 	RedirectScanDenied:         {},
 	AuthorityMismatch:          {},
 	EscalationLevel:            {},
@@ -237,7 +241,7 @@ var validSeverities = map[Severity]struct{}{
 type Retry string
 
 const (
-	// RetryNone means the block is permanent for this request as-is.
+	// RetryNone means the client should not automatically repeat this request.
 	RetryNone Retry = "none"
 	// RetryTransient means the condition is time-bound; backoff may help.
 	RetryTransient Retry = "transient"
@@ -700,7 +704,8 @@ func RetryFor(reason Reason) Retry {
 		SessionAnomaly,
 		BlockReasonOverflow:
 		return RetryTransient
-	case DomainBlocklist,
+	case DomainNotAllowed,
+		DomainBlocklist,
 		ConnectPortNotAllowed,
 		PathEntropy,
 		QueryEntropy,

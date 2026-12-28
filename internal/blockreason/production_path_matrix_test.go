@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,6 +23,41 @@ import (
 // stays correct under aliased imports and ignores unrelated locals named
 // `blockreason`.
 const blockreasonImportPath = "github.com/luckyPipewrench/pipelock/internal/blockreason"
+
+// The browser diagnostic drops unknown reasons to avoid recording arbitrary
+// header text. New codes should be recognizable there and in both references.
+func TestPublicReasonVocabulary(t *testing.T) {
+	t.Parallel()
+
+	root, err := repoRootFromHere()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Codes also appear in other tables and probes, so search only the part of
+	// each file that defines the vocabulary.
+	for _, tc := range []struct {
+		path, start, end, before, after string
+	}{
+		{"docs/specs/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"docs/guides/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"scripts/e2e/browser_repro/driver.mjs", "\nconst blockReasons=new Set([", "]);", "'", "'"},
+	} {
+		raw, err := fs.ReadFile(os.DirFS(root), tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, started := strings.Cut(string(raw), tc.start)
+		vocabulary, _, ended := strings.Cut(rest, tc.end)
+		if !started || !ended {
+			t.Fatalf("%s: reason vocabulary not found", tc.path)
+		}
+		for _, reason := range blockreason.AllReasons() {
+			if !strings.Contains(vocabulary, tc.before+string(reason)+tc.after) {
+				t.Errorf("%s does not list %s", tc.path, reason)
+			}
+		}
+	}
+}
 
 // TestProductionPathMatrix walks the in-tree Go source for every canonical
 // blockreason.Reason and asserts each one is referenced from at least one
@@ -122,6 +158,8 @@ func constNameForReason(r blockreason.Reason) string {
 	switch r {
 	case blockreason.SchemeBlocked:
 		return "SchemeBlocked"
+	case blockreason.DomainNotAllowed:
+		return "DomainNotAllowed"
 	case blockreason.DomainBlocklist:
 		return "DomainBlocklist"
 	case blockreason.ConnectPortNotAllowed:
@@ -178,6 +216,8 @@ func constNameForReason(r blockreason.Reason) string {
 		return "OutboundEnvelopeFailed"
 	case blockreason.ReceiptEmissionFailed:
 		return "ReceiptEmissionFailed"
+	case blockreason.ResponseReceiptFailed:
+		return "ResponseReceiptFailed"
 	case blockreason.RedirectScanDenied:
 		return "RedirectScanDenied"
 	case blockreason.AuthorityMismatch:

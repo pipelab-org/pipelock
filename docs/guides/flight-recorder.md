@@ -117,7 +117,7 @@ flight_recorder:
 | `checkpoint_interval` | 1000 | Entry count that triggers a checkpoint. [Conductor followers](conductor.md) can checkpoint earlier to fit the audit payload limit. |
 | `retention_days` | 0 | Auto-expire raw-escrow sidecars after N days. JSONL receipt-chain shards are preserved. 0 = never expire. |
 | `redact` | true | DLP scan each entry before writing. Replaces matched content with a redaction marker. |
-| `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. When true, missing or failed receipt emission blocks the action with `receipt_emission_failed`; block-path receipts remain best-effort because the action is already denied. |
+| `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. A missing request receipt stops admission with `receipt_emission_failed`. A missing response receipt can withhold a reply with `response_receipt_failed`. Receipts for blocked actions remain best-effort. |
 | `require_containment_evidence` | false | Refuse signed-receipt startup unless the process can read a containment proof that verifies with `posture_signer_key`. This setting is startup-only. |
 | `posture_signer_key` | (empty) | Pinned Ed25519 public key, as 64 hex characters or a public-key file. Required with `require_containment_evidence: true`; the key is read and pinned at startup. |
 | `sign_checkpoints` | true | Sign each checkpoint with the agent's Ed25519 private key. |
@@ -147,12 +147,11 @@ pipelock signing pubkey --key-file /etc/pipelock/keys/flight-recorder-signing.ke
 
 ### Fail-closed receipts (`require_receipts`)
 
-By default receipt emission is best-effort: if signing or the recorder fails,
-the decision is logged and traffic still flows (evidence, not enforcement). Set
-`require_receipts: true` to make an *allow-path* receipt a precondition for
-forwarding. When it is on, pipelock emits the allow receipt **before** the
-request leaves the proxy; if that emission fails it blocks with
-`receipt_emission_failed` instead of egressing. This is enforced on every
+By default, Pipelock logs receipt failures and usually lets traffic continue.
+The exceptions below depend on the recorder and the stage of the request.
+Set `require_receipts: true` to require an allow receipt before forwarding.
+If Pipelock cannot confirm that receipt, it stops the request with
+`receipt_emission_failed` before sending it. This applies to every
 egress transport — `/fetch`, forward proxy, CONNECT tunnel admission,
 TLS-intercepted CONNECT inner HTTP requests, WebSocket, reverse proxy, MCP
 stdio, and MCP HTTP. Block-path receipts stay best-effort because the action is
@@ -165,19 +164,34 @@ when receipts are optional. Already-admitted work settles under the same stop.
 Work admitted during a writer outage has no native record budget.
 
 With `receipt_format: v3`, an admission whose write started and failed can
-still withhold the action in best-effort mode. If the writer cannot establish a
-successor stream or record the required repair, later admissions require a
-verified restart.
+still withhold the action in best-effort mode. If Pipelock cannot record
+delivery of an HTTP response, it can return `response_receipt_failed`
+with the retry hint `none`. The service may already have processed the
+request. Older versions could report `receipt_emission_failed` in this
+case. Check the operation at the service before retrying a write.
 
-The same rule covers DLP's credential-audience allow and the issuer-cookie and
-issuer-query allows on TLS-intercepted requests: when DLP or entropy scanning
-lets a value through because it matches its compiled issuer audience or a value
-the destination issued, that allow is itself an allow-path record. Under
-`require_receipts` its receipt must be durably confirmed before the request is
-forwarded. A confirmation failure blocks with reason `receipt_emission_failed`.
-The layer is `credential_audience_receipt` for the credential-audience allow and
-`issuer_allow_receipt` for the issuer-cookie and issuer-query allows, so either
-can be told apart from an admission-receipt failure, which uses layer
+If the writer cannot establish a successor stream or record the required
+repair, later admissions require a verified restart.
+
+On TLS-intercepted requests, Pipelock also records credential-audience,
+issuer-cookie and issuer-query allowances. With v3, supporting decisions
+are recorded with the send they authorize. With required legacy receipts,
+Pipelock confirms the separate allow receipt before forwarding.
+
+When a client follows a redirect inside an intercepted tunnel, the
+follow-up is a new request. If Pipelock cannot confirm the required
+issuer receipt, it can return `receipt_emission_failed` before sending
+the follow-up.
+
+When the proxy itself checks a redirect during a fetch or forward request,
+the first service has already replied. If the required issuer or
+credential-audience receipt fails at that point, Pipelock can return
+`response_receipt_failed`. Check the result of the first request before
+repeating a write.
+
+For separate allow receipts, check the layer. A credential-audience failure
+uses `credential_audience_receipt`. Issuer-cookie and issuer-query failures
+use `issuer_allow_receipt`. An admission receipt failure uses
 `receipt_emission`. With `require_receipts` off, these allow records are
 best-effort subject to the v3 admission behavior above.
 
