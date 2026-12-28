@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "",
 		"flight-recorder evidence directory holding action receipts")
 	cmd.Flags().StringVar(&opts.sessionID, "session", "",
-		"session ID to render; if omitted, uses the single or first session")
+		"session ID to render; if omitted, chooses by recorded request time")
 	cmd.Flags().StringVar(&opts.locationID, "location", "", "location path relative to the evidence directory")
 	cmd.Flags().StringArrayVar(&opts.trustedSigners, "trusted-signer", nil,
 		"trusted receipt signing key as comma-separated kv pairs: "+
@@ -122,7 +123,7 @@ func runView(cmd *cobra.Command, opts viewOptions) error {
 	if err != nil {
 		return err
 	}
-	sessionID, err := resolveSession(cmd, location, opts.sessionID)
+	sessionID, note, err := resolveSession(location, opts.sessionID)
 	if err != nil {
 		return err
 	}
@@ -141,8 +142,13 @@ func runView(cmd *cobra.Command, opts viewOptions) error {
 		w = f
 	}
 
-	_, err = w.Write(html)
-	return err
+	if _, err = w.Write(html); err != nil {
+		return err
+	}
+	if note != "" {
+		_, _ = fmt.Fprint(cmd.ErrOrStderr(), note)
+	}
+	return nil
 }
 
 type serveOptions struct {
@@ -444,7 +450,7 @@ func validateSingleActorReceipts(sessionID string, receipts []receipt.Receipt) e
 	named := make([]string, 0, 2)
 	for _, key := range evidenceview.DistinctActorKeys(sessionID, receipts) {
 		if !evidenceview.IsAnonymousActorLabel(key, anonymousActor) {
-			named = append(named, key)
+			named = append(named, strconv.Quote(key)) // the file may not be ours
 		}
 	}
 	if len(named) < 2 {
@@ -473,14 +479,14 @@ func validateReceiptDir(dir string) (string, error) {
 	return cleanDir, nil
 }
 
-// resolveSession picks the single session to render. If --session is set,
-// use it. Otherwise list sessions: if exactly one, use it; if multiple,
-// pick the first alphabetically and print a note that multi-agent console
-// is available in Pro.
-func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, explicit string) (string, error) {
+// resolveSession picks the single session to render and returns the stderr note
+// to print once rendering succeeds. If --session is set, use it. Otherwise pick
+// the one with the most recent request, and say which one it is and what else
+// is there.
+func resolveSession(location recorder.EvidenceLocation, explicit string) (string, string, error) {
 	sessionsResult, err := recorder.ListSessionsBoundedResultResolved(location, 0)
 	if err != nil {
-		return "", fmt.Errorf("listing sessions: %w", err)
+		return "", "", fmt.Errorf("listing sessions: %w", err)
 	}
 	sessions := sessionsResult.Sessions
 	if explicit != "" {
@@ -488,24 +494,24 @@ func resolveSession(cmd *cobra.Command, location recorder.EvidenceLocation, expl
 		// rendering an empty report for a typo'd or nonexistent session ID.
 		for _, s := range sessions {
 			if s == explicit {
-				return explicit, nil
+				return explicit, "", nil
 			}
 		}
-		return "", fmt.Errorf("session %q not found in %q", explicit, location.Dir)
+		return "", "", fmt.Errorf("session %q not found in %q", explicit, location.Dir)
 	}
 	if len(sessions) == 0 {
-		return "", fmt.Errorf("no sessions found in %q", location.Dir)
+		return "", "", fmt.Errorf("no sessions found in %q", location.Dir)
 	}
 	if len(sessions) == 1 {
-		return sessions[0], nil
+		return sessions[0], fmt.Sprintf("pipelock: note: rendering the only session %q.\n", sessions[0]), nil
 	}
-	// Multiple sessions: pick the first, note multi-agent is Pro.
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-		"pipelock: note: %d sessions found in the evidence directory; "+
-			"rendering only session %q. The multi-agent cross-agent console "+
-			"is available in Pipelock Pro.\n",
-		len(sessions), sessions[0])
-	return sessions[0], nil
+	best, gaps, err := latestActivity(location, sessions)
+	if err != nil {
+		return "", "", err
+	}
+	var note strings.Builder
+	printSessionChoice(&note, best, len(sessions), gaps)
+	return best.id, note.String(), nil
 }
 
 func resolveServeSession(dir, explicit string) (string, error) {
