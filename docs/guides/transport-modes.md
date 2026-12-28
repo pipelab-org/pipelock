@@ -93,7 +93,29 @@ Handles plaintext HTTP requests where the client sends the full URL as the reque
 - Response body buffered (up to MaxResponseMB), checked, then forwarded; oversized buffered responses are blocked fail-closed
 - Data budget tracking on response size
 
-**What the agent receives:** Raw HTTP response from the origin server.
+**What the agent receives:** The origin response, subject to the configured checks.
+
+Pipelock handles server-sent events (`text/event-stream`) as a stream. On a
+clean completion, the `forward_http` audit event reports the response body
+bytes the writer accepted, including event framing. The legacy outcome receipt
+reports the same count when required receipts are enabled and the final flush
+succeeds. A failed final flush leaves the receipt count unknown. A byte count
+alone cannot establish that the client processed the events.
+
+If a session enters lockdown while the origin is replying, Pipelock can
+replace an upstream error with a 403 refusal. On completed forward HTTP
+responses, the audit event and the legacy outcome report the 403 and the
+size of the refusal body, which is zero for a `HEAD` request. For a buffered
+reply, byte budgets use the count returned by the original body write.
+That count can differ from the refusal size in the audit log.
+
+An interrupted event stream keeps its failure reason and unknown size.
+With v3 receipts, the upstream send and the refusal to deliver the origin
+response are separate decisions. Pipelock flushes the fixed 403 before
+closing an interrupted response. A disconnected client can still miss the
+refusal. If a required v3 receipt fails before Pipelock releases a buffered
+response, the `forward_http` event reports the status and body size of the
+refusal.
 
 **Redirects and browser sessions:** Absolute-URI forwarding returns an allowed
 origin redirect (`3xx`, `Location`, and separate `Set-Cookie` headers) to the
@@ -331,7 +353,7 @@ Receipt emission depends on the transport and enforcement path. CONNECT handshak
 | Clean WebSocket frame | no (intentional) | Per-frame allow receipts are O(n) in stream length; summarized, not emitted, to avoid a receipt-flood denial-of-service vector. |
 | Clean SSE / streamed response chunk | no (intentional) | Streamed response chunks are summarized, not receipted per chunk. |
 | WebSocket session close | yes | Session-close receipt records the close reason. |
-| Required receipt emission fails | block | Request fails closed with `receipt_emission_failed` instead of forwarding. |
+| Required receipt emission fails | block | Pipelock can stop a request with `receipt_emission_failed` or withhold an HTTP response with `response_receipt_failed`. Verify the upstream result before retrying a write. |
 
 <!-- END receipt-coverage-matrix -->
 

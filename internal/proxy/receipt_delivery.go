@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -24,6 +25,8 @@ type v3DeliveryWriter struct {
 	admissionID string
 	// activity is nil on surfaces without a listener decision.
 	activity *handlerDecision
+	// Only the forward audit needs the size of a replacement on denial.
+	forwardRefusal *responseDeliveryWriter
 
 	proxy    *Proxy
 	cfg      *config.Config
@@ -68,7 +71,12 @@ func (w *v3DeliveryWriter) deny(err error) {
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)
 	} else {
-		writeReceiptEffectRefusal(w.ResponseWriter, w.options.RequestID)
+		dst := w.ResponseWriter
+		if w.options.Transport == TransportForward {
+			w.forwardRefusal = &responseDeliveryWriter{ResponseWriter: dst}
+			dst = w.forwardRefusal
+		}
+		writeReceiptEffectRefusal(dst, w.options.RequestID, blockreason.ResponseReceiptFailed)
 	}
 	if w.cancel != nil {
 		w.cancel(err)
@@ -221,6 +229,15 @@ func (w *v3DeliveryWriter) finish() {
 		w.card = nil
 	}
 	if w.token == nil {
+		// An aborted stream makes net/http discard buffered writes. A denied
+		// delivery has written only its fixed, framed refusal, whether adaptive
+		// enforcement or receipt admission refused it. Keep the delivery blocked
+		// even if the flush succeeds.
+		if w.denied != nil {
+			if err := flushResponseBeforeOutcome(w.ResponseWriter, w.request, w.cfg); err != nil {
+				recordStreamError(ctx, w.proxy.logger, audit.NewRequestLogContext(w.options.RequestID), err)
+			}
+		}
 		return
 	}
 	complete, flushErr := w.observeDelivery()

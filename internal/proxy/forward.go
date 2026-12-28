@@ -966,7 +966,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	tunnelEffect, effectErr := p.admitEffect(r.Context(), cfg, allowReceipt, boundaryTunnelOpen)
 	if effectErr != nil {
-		writeReceiptEffectRefusal(w, allowReceipt.RequestID)
+		writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
 	defer func() { p.settleEffect(r.Context(), allowReceipt, tunnelEffect) }()
@@ -1033,7 +1033,12 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	if named == nil { // the first pass delivered and recorded the only CONNECT reply
 		deliveryEffect, effectErr = p.admitEffect(r.Context(), cfg, deliveryReceipt, boundaryDownstreamDelivery)
 		if effectErr != nil {
-			writeReceiptEffectRefusal(w, requestID)
+			// Interception defers the dial until an inner request arrives.
+			reason := blockreason.ReceiptEmissionFailed
+			if targetConn != nil {
+				reason = blockreason.ResponseReceiptFailed
+			}
+			writeReceiptEffectRefusal(w, requestID, reason)
 			return
 		}
 		defer p.settleEffect(r.Context(), deliveryReceipt, deliveryEffect)
@@ -3099,7 +3104,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, forwardAllowReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
-		writeReceiptEffectRefusal(w, forwardAllowReceipt.RequestID)
+		writeReceiptEffectRefusal(w, forwardAllowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
 	upstreamAdmitted = upstreamEffect != nil
@@ -3368,7 +3373,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogAnomaly(actx, "authenticated_artifact", "official signed artifact verified before response release", 0)
 		if err := p.confirmResponseDecision(cfg, withReceiptShard(withForwardRedaction(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionAllow, Layer: "authenticated_artifact", Pattern: "official signed artifact verified before response release", Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}), selectedReceiptShard), r.Context()); err != nil {
 			p.recordRequiredReceiptBlock(err, TransportForward)
-			writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+			writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 			outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 			return
 		}
@@ -3636,15 +3641,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						})
 						if err := p.confirmResponseDecision(cfg, withReceiptShard(passthroughReceipt, selectedReceiptShard), r.Context()); err != nil {
 							p.recordRequiredReceiptBlock(err, TransportForward)
-							writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+							writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 							outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 							return
 						}
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
 						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), memory.passthrough(respBody, resp.Body))
-						outcomeStatus = strconv.Itoa(resp.StatusCode)
-						outcomeBytes = written
+						delivery.recordProgress(written)
 						if copyErr != nil {
 							outcomeReason = finishDownloadError(copyErr)
 							sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
@@ -3672,10 +3676,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						})
 						activity.finish(config.ActionAllow)
 						p.metrics.RecordAllowed(duration, agentLabel)
-						p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-						outcomeStatus = strconv.Itoa(resp.StatusCode)
-						outcomeBytes = written
-						outcomeReason = "unscannable_passthrough"
+						delivery.recordDelivery(written, duration, "unscannable_passthrough")
 						if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !policyObserved.Load() {
 							recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
 						}
@@ -3818,7 +3819,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if cfg.FlightRecorder.RequireReceipts {
 				if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
 					p.recordRequiredReceiptBlock(err, TransportForward)
-					writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
 				}
@@ -3870,7 +3871,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				if cardReceiptErr != nil {
 					p.recordRequiredReceiptBlock(cardReceiptErr, TransportForward)
-					writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
 				}
@@ -3910,7 +3911,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							emitForwardReceipt(signatureReceipt)
 						} else if err := p.confirmResponseDecision(cfg, signatureReceipt, r.Context()); err != nil {
 							p.recordRequiredReceiptBlock(err, TransportForward)
-							writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+							writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 							outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 							return
 						}
@@ -3979,7 +3980,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
 						p.recordRequiredReceiptBlock(err, TransportForward)
-						writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+						writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 						outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 						return
 					}
@@ -4003,7 +4004,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				evidence := withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionWarn, Layer: structuredResponseLayer, Pattern: structuredResponseEvidence, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)
 				if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
 					p.recordRequiredReceiptBlock(err, TransportForward)
-					writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+					writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 					outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 					return
 				}
@@ -4154,7 +4155,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					err := p.confirmResponseDecision(cfg, decisionReceipt, r.Context())
 					if err != nil {
 						p.recordRequiredReceiptBlock(err, TransportForward)
-						writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
+						writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), receiptEmissionBlockReason, http.StatusForbidden)
 						outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
 						return
 					}
@@ -4162,7 +4163,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
-		delivery := memory.deliver(w, r, cfg)
+		writer := memory.deliver(w, r, cfg)
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any
@@ -4177,14 +4178,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
 		w.WriteHeader(resp.StatusCode)
-		n, deliveryErr := delivery.Write(respBody)
+		n, deliveryErr := writer.Write(respBody)
 		written := int64(n)
 
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 		_ = resolved.Budget.RecordBytes(written)
 
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
+		delivery.recordProgress(written)
 		if memory.held > 0 {
 			// A successful Write may leave bytes buffered in net/http.
 			// Observe the flush before releasing the body or awarding clean credit.
@@ -4193,16 +4193,15 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				bufferedFlushed = deliveryErr == nil
 			}
 			if deliveryErr != nil {
-				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				// The request was allowed and sent, whatever the client received.
 				duration := time.Since(start)
 				activity.finish(config.ActionAllow)
 				p.metrics.RecordAllowed(duration, agentLabel)
-				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+				delivery.recordDelivery(written, duration, httpstream.Cancelled)
+				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				outcomeReason = httpstream.Cancelled
 				if isNativeCapacityStop(context.Cause(r.Context())) {
 					outcomeReason = finishDownloadError(deliveryErr)
 				}
@@ -4221,11 +4220,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-		outcomeReason = "complete"
+		reason := "complete"
 		if responseBudgetTruncated {
-			outcomeReason = "budget_truncated"
+			reason = "budget_truncated"
 		}
+		delivery.recordDelivery(written, duration, reason)
 		// Neutral URL results earn no clean credit from a benign response.
 		if structured == nil && forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !result.IsAdaptiveNeutral() && !redirectExempt.Load() && !policyObserved.Load() {
 			forwardScope := adaptiveScopeForHost(fwdRespHost)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -215,18 +216,21 @@ func TestOutcomeFlushRetainsPanics(t *testing.T) {
 // whose scan succeeded but whose final flush failed records the SSE
 // cancellation reason, as the same client departure does mid-stream.
 func TestForwardOutcomeFlushKeepsSSEIdentity(t *testing.T) {
+	const events = "data: ordinary event\n\ndata: café\n\n"
 	for _, tc := range []struct {
 		name   string
+		body   string
 		flush  error
 		reason string
 	}{
-		{"failed_flush", io.ErrClosedPipe, receiptReasonSSEStreamCancelled},
-		{"delivered", nil, "complete"},
+		{"failed_flush", events, io.ErrClosedPipe, receiptReasonSSEStreamCancelled},
+		{"delivered", events, nil, "complete"},
+		{"empty", "", nil, "complete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, "data: ordinary event\n\n")
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			t.Cleanup(origin.Close)
 			rph := newReceiptProxyHelper(t)
@@ -241,8 +245,12 @@ func TestForwardOutcomeFlushKeepsSSEIdentity(t *testing.T) {
 			})
 			writer := &issuedRedirectFlushWriter{ResponseRecorder: httptest.NewRecorder(), err: tc.flush}
 			handler.ServeHTTP(writer, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
-			if !strings.Contains(writer.Body.String(), "ordinary event") {
-				t.Fatalf("event not written: %q", writer.Body.String())
+			if got := writer.Body.String(); got != tc.body {
+				t.Fatalf("event stream = %q, want %q", got, tc.body)
+			}
+			wantBytes := strconv.Itoa(writer.Body.Len())
+			if tc.flush != nil {
+				wantBytes = "unknown"
 			}
 			var outcomes int
 			for _, rcpt := range rph.findReceipts(t) {
@@ -251,8 +259,9 @@ func TestForwardOutcomeFlushKeepsSSEIdentity(t *testing.T) {
 					continue
 				}
 				outcomes++
-				if ar.Verdict != config.ActionAllow || !strings.Contains(ar.Pattern, "reason="+tc.reason) {
-					t.Fatalf("outcome verdict=%s pattern=%q, want reason=%s", ar.Verdict, ar.Pattern, tc.reason)
+				want := "status=200 bytes=" + wantBytes + " reason=" + tc.reason
+				if ar.Verdict != config.ActionAllow || ar.Pattern != want {
+					t.Fatalf("outcome verdict=%s pattern=%q, want allow %q", ar.Verdict, ar.Pattern, want)
 				}
 			}
 			if outcomes != 1 {

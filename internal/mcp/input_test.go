@@ -3281,6 +3281,39 @@ func TestScanRequest_ResourcesReadMalformedParamsFailClosed(t *testing.T) {
 	}
 }
 
+func TestForwardScannedInput_ResourcesReadDomainPolicy(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Mode = config.ModeStrict
+	cfg.APIAllowlist = []string{"api.vendor.example"}
+	cfg.FetchProxy.Monitoring.Blocklist = []string{"api.vendor.example"}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	for _, tc := range []struct {
+		uri, reason string
+	}{
+		{"https://catalogue.example/gallery", "domain_not_allowed"},
+		{"https://api.vendor.example/gallery", "domain_blocklist"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			msg := makeRequest(9, "resources/read", map[string]string{"uri": tc.uri}) + "\n"
+			var server bytes.Buffer
+			blocks := make(chan BlockedRequest, 1)
+			fwdScannedInput(strings.NewReader(msg), &server, io.Discard, sc, config.ActionBlock, config.ActionBlock, blocks)
+			block, ok := <-blocks
+			if !ok || string(block.ID) != "9" || server.Len() != 0 {
+				t.Fatalf("expected refusal for request 9 with no upstream writes, got id %s and %d bytes", block.ID, server.Len())
+			}
+			var data struct {
+				Reason string `json:"block_reason"`
+			}
+			if err := json.Unmarshal(block.ErrorData, &data); err != nil || data.Reason != tc.reason {
+				t.Fatalf("error data = %s, want reason %q (decode error %v)", block.ErrorData, tc.reason, err)
+			}
+		})
+	}
+}
+
 func TestForwardScannedInput_ResourcesReadURLBlockIncludesReasonData(t *testing.T) {
 	sc := testInputScanner(t)
 	msg := makeRequest(9, "resources/read", map[string]string{

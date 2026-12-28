@@ -100,7 +100,7 @@ func (l *Logger) LogInterceptHTTP(ctx LogContext, t InterceptTiming) {
 
 // LogForwardHTTP logs a forward proxy HTTP request (absolute-URI).
 // URL and target fields retain only the destination, never request content.
-func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, duration time.Duration) {
+func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode int, sizeBytes int64, duration time.Duration) {
 	if !l.includeAllowed {
 		return
 	}
@@ -114,7 +114,7 @@ func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, durat
 		correlationField(ctx.correlation).
 		agentContext(l, ctx).
 		intField("status_code", statusCode).
-		intField("size_bytes", sizeBytes).
+		int64Field("size_bytes", sizeBytes).
 		durMS(duration)
 	e.msg("forward proxy request")
 

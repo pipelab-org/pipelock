@@ -4056,7 +4056,8 @@ func TestEmit_LogForwardHTTP(t *testing.T) {
 	logger, sink := newLoggerWithEmitter(t)
 	defer logger.Close()
 
-	logger.LogForwardHTTP(LogContext{method: testMethodGet, url: "http://example.com/path", clientIP: testClientIP, requestID: "req-forward-http", agent: testAgentName}, 200, 2048, 100*time.Millisecond)
+	const written int64 = 1<<32 + 2048
+	logger.LogForwardHTTP(LogContext{method: testMethodGet, url: "http://example.com/path", clientIP: testClientIP, requestID: "req-forward-http", agent: testAgentName}, 200, written, 100*time.Millisecond)
 
 	ev, ok := sink.lastEvent()
 	if !ok {
@@ -4070,6 +4071,9 @@ func TestEmit_LogForwardHTTP(t *testing.T) {
 	}
 	if ev.Fields["status_code"] != 200 {
 		t.Errorf("fields[status_code] = %v, want 200", ev.Fields["status_code"])
+	}
+	if ev.Fields["size_bytes"] != written {
+		t.Errorf("fields[size_bytes] = %v, want %d", ev.Fields["size_bytes"], written)
 	}
 }
 

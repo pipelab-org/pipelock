@@ -32,6 +32,8 @@ type adaptiveRefusalWriter struct {
 	activity    *handlerDecision
 	wroteHeader bool
 	refused     bool
+	// Forward delivery reports the refusal in place of the discarded origin body.
+	forwardRefusal *responseDeliveryWriter
 }
 
 type adaptiveRefusalOptions struct {
@@ -158,6 +160,9 @@ func (w *adaptiveRefusalWriter) refuse() bool {
 	clear(w.Header())
 	info.SetHeaders(w.Header())
 	switch w.transport {
+	case TransportForward:
+		w.forwardRefusal = &responseDeliveryWriter{ResponseWriter: w.ResponseWriter}
+		writeHTTPError(w.forwardRefusal, message, http.StatusForbidden)
 	case TransportFetch:
 		writeJSON(w.ResponseWriter, http.StatusForbidden, FetchResponse{Blocked: true, BlockReason: message})
 	case TransportReverse:

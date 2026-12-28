@@ -1097,15 +1097,15 @@ func connectResponseHeaders(out string, connectCode int) http.Header {
 }
 
 func dnsFailureRemedy(reason blockreason.Reason, layer string) string {
+	// Older proxies used parse_error for allowlist refusals.
+	if reason == blockreason.DomainNotAllowed || (reason == blockreason.ParseError && layer == scanner.ScannerAllowlist) {
+		return "the strict-mode allowlist stopped the probe before DNS. Check api_allowlist or disregard this check while the probe host is blocked"
+	}
 	switch reason {
 	case blockreason.ConnectPortNotAllowed:
 		return "the probe requires port 443 in forward_proxy.connect_ports. Add 443 if intended, or disregard this check while the port is blocked"
 	case blockreason.DomainBlocklist:
 		return "the domain blocklist stopped the probe before DNS. Check fetch_proxy.monitoring.blocklist or disregard this check while the probe host is blocked"
-	case blockreason.ParseError:
-		if layer == scanner.ScannerAllowlist {
-			return "the strict-mode allowlist stopped the probe before DNS. Check api_allowlist or disregard this check while the probe host is blocked"
-		}
 	case blockreason.KillSwitchActive:
 		return "the kill switch is active. Rerun this check when normal proxy operation resumes"
 	case blockreason.RateLimit:

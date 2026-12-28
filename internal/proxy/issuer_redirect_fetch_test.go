@@ -5,12 +5,16 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -168,5 +172,62 @@ func TestFetchRedirectIssuedDelegationIsRecordedInAudit(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), issuedTestToken()) {
 		t.Fatal("the error carries the signed value")
+	}
+}
+
+// The first service has replied by the time a redirect is checked. If the
+// redirect's allow receipt fails, the client must not see a scanner denial.
+func TestRedirectAllowReceiptRefusal(t *testing.T) {
+	issued := delegationFilesURL(delegationFilesPath, delegationTicketQuery())
+	audience := delegationFilesURL("/file", "key="+audienceReceiptTestCredential)
+	for _, tc := range []struct {
+		name, transport, location, receiptKey, layer string
+	}{
+		{"fetch issuer query", TransportFetch, issued, issuerQueryReceiptExtensionKey, blockLayerIssuerAllowReceipt},
+		{"fetch credential audience", TransportFetch, audience, credentialAudienceReceiptExtensionKey, blockLayerCredentialAudienceReceipt},
+		{"forward credential audience", TransportForward, audience, credentialAudienceReceiptExtensionKey, blockLayerCredentialAudienceReceipt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := delegationFetchProxy(t, func(c *config.Config) {
+				c.FlightRecorder.RequireReceipts = true
+				c.ForwardProxy.Enabled = true
+				c.ResponseScanning.Enabled = false
+				c.DLP.Patterns = append(c.DLP.Patterns, audienceReceiptTestPattern(delegationFilesHost))
+			})
+			// The request receipt succeeds. Only the redirect allow fails.
+			var rejected, calls atomic.Int32
+			rph := newReceiptProxyHelperWithRedactor(t, p.metrics, func(_ context.Context, text string) scanner.TextDLPResult {
+				if strings.Contains(text, tc.receiptKey) {
+					rejected.Add(1)
+					return scanner.TextDLPResult{Incomplete: true}
+				}
+				return scanner.TextDLPResult{Clean: true}
+			})
+			t.Cleanup(func() { _ = rph.rec.Close() })
+			p.receiptEmitterPtr.Store(rph.emitter)
+			p.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.location}}, Body: http.NoBody, Request: r}, nil
+			})
+			w := httptest.NewRecorder()
+			if tc.transport == TransportFetch {
+				p.handleFetch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(delegationSourceURL()), nil))
+			} else {
+				p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, delegationSourceURL(), nil))
+			}
+			resp := w.Result()
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rejected.Load() == 0 || calls.Load() != 1 {
+				t.Fatalf("rejected receipts=%d upstream calls=%d, want a rejection and 1 call; body=%s", rejected.Load(), calls.Load(), body)
+			}
+			checkResponseReceiptRefusal(t, resp)
+			if got := resp.Header.Get(blockreason.HeaderLayer); got != tc.layer {
+				t.Errorf("layer=%q, want %q", got, tc.layer)
+			}
+		})
 	}
 }

@@ -1057,11 +1057,11 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	upgradeClient := func() bool {
+	upgradeClient := func(receiptFailure blockreason.Reason) bool {
 		delivery := deliveryEffectOptions(admissionReceipt)
 		token, err := p.admitEffect(r.Context(), cfg, delivery, boundaryDownstreamDelivery)
 		if err != nil {
-			writeReceiptEffectRefusal(w, requestID)
+			writeReceiptEffectRefusal(w, requestID, receiptFailure)
 			return false
 		}
 		defer p.settleEffect(r.Context(), delivery, token)
@@ -1090,7 +1090,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	if !cfg.FlightRecorder.RequireReceipts && !p.receiptEffects.enabled && !negotiateProtocol {
-		if !upgradeClient() {
+		if !upgradeClient(blockreason.ReceiptEmissionFailed) {
 			return
 		}
 		defer safeClose(clientConn, "ws.clientConn", log)
@@ -1319,7 +1319,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	upstreamEffect, effectErr := p.admitEffect(r.Context(), cfg, admissionReceipt, boundaryUpstreamSend)
 	if effectErr != nil {
-		writeReceiptEffectRefusal(w, admissionReceipt.RequestID)
+		writeReceiptEffectRefusal(w, admissionReceipt.RequestID, blockreason.ReceiptEmissionFailed)
 		return
 	}
 	upstreamAdmitted = upstreamEffect != nil
@@ -1331,7 +1331,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// not be written before fsync succeeds. With a subprotocol offer the
 		// upgrade waits further, until the upstream has made its selection.
 		if !negotiateProtocol {
-			if !upgradeClient() {
+			if !upgradeClient(blockreason.ReceiptEmissionFailed) {
 				p.refuseAdmittedEffect(r.Context(), admissionReceipt, upstreamEffect)
 				return
 			}
@@ -1394,7 +1394,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer safeClose(upstreamConn, "ws.upstreamConn", log)
 	if negotiateProtocol {
 		selectedProtocol = upstreamProtocol
-		if !upgradeClient() {
+		if !upgradeClient(blockreason.ResponseReceiptFailed) {
 			return
 		}
 		defer safeClose(clientConn, "ws.clientConn", log)
@@ -4206,7 +4206,7 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 		if err != nil {
 			r.proxy.recordRequiredReceiptBlock(err, TransportWS)
 			log.LogError(actx, fmt.Errorf("confirm WebSocket response receipt: %w", err))
-			payload := blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
+			payload := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
 			r.writeClientClose(ws.StatusPolicyViolation, payload)
 			r.writeUpstreamClose(ws.StatusPolicyViolation, payload)
 			return nil, true
@@ -4663,7 +4663,7 @@ func (r *wsRelay) upstreamToClient(ctx context.Context, cancel context.CancelFun
 				if r.cfg.FlightRecorder.RequireReceipts {
 					if err := r.proxy.confirmResponseDecision(r.cfg, evidence, ctx); err != nil {
 						r.proxy.recordRequiredReceiptBlock(err, TransportWS)
-						payload := blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
+						payload := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(r.requestID).CloseFramePayload()
 						r.writeClientClose(ws.StatusPolicyViolation, payload)
 						r.writeUpstreamClose(ws.StatusPolicyViolation, payload)
 						blocked = true

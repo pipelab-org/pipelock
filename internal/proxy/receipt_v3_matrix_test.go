@@ -351,6 +351,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 						t.Fatalf("expected one policy refusal: %+v", result)
 					}
 					if tc.fault != nil {
+						checkReceiptRefusal(t, status, headers, "receipt_emission_failed", "transient")
 						if result.Counts.Decisions == nil || !slices.Contains(*result.Counts.Decisions, v3.StateCount{State: "not_released", Count: 1}) ||
 							result.Counts.EffectsCompleted == nil || *result.Counts.EffectsCompleted != 0 {
 							t.Fatalf("expected one repaired refusal and zero completed effects: %+v", result)
@@ -368,6 +369,53 @@ func TestV3HTTPTransportParity(t *testing.T) {
 	t.Run("delivery_uncertainty", runV3MatrixDeliveryUncertainty)
 	t.Run("redirect", runV3MatrixRedirect)
 	t.Run("adaptive_refusal", runV3MatrixAdaptiveRefusal)
+}
+
+// The client upgrade can precede or follow the upstream handshake. A
+// passthrough CONNECT also dials earlier than an intercepted CONNECT.
+func TestV3ResponseReceiptRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, surface                            string
+		failAt                                   int
+		intercept, offerProtocol, redirect, sent bool
+	}{
+		{name: "fetch", surface: TransportFetch, failAt: 4, sent: true},
+		{name: "fetch redirect", surface: TransportFetch, failAt: 4, redirect: true, sent: true},
+		{name: "inspected request", surface: transportInterceptReceipt, failAt: 4, sent: true},
+		{name: "passthrough CONNECT", surface: TransportConnect, failAt: 4, sent: true},
+		{name: "intercepted CONNECT", surface: TransportConnect, failAt: 3, intercept: true},
+		{name: "client first", surface: TransportWS, failAt: 3},
+		{name: "upstream first", surface: TransportWS, failAt: 4, offerProtocol: true, sent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _, _ := newTestV3HTTPProxy(t, tc.surface, true, v3AppendFault(tc.failAt, true), func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.TLSInterception.Enabled = tc.intercept
+			})
+			var calls atomic.Int32
+			observe := func() { calls.Add(1) }
+			if tc.surface == TransportConnect {
+				// A refusal can close the listener before Accept returns.
+				p.dialer = v3ObservedDialer{contextDialer: p.dialer, beforeDial: observe}
+				observe = func() {}
+			}
+			var headers http.Header
+			status, _ := exerciseV3Transport(t, p, tc.surface, v3TransportExercise{
+				headers: &headers, offerProtocol: tc.offerProtocol, redirect: tc.redirect,
+			}, observe)
+			if tc.sent {
+				if calls.Load() != 1 {
+					t.Fatalf("upstream calls=%d, want 1", calls.Load())
+				}
+				checkReceiptRefusal(t, status, headers, "response_receipt_failed", "none")
+			} else {
+				if calls.Load() != 0 {
+					t.Fatalf("upstream calls=%d, want 0", calls.Load())
+				}
+				checkReceiptRefusal(t, status, headers, "receipt_emission_failed", "transient")
+			}
+		})
+	}
 }
 
 type v3ObservedDialer struct {
@@ -388,6 +436,7 @@ type v3TransportExercise struct {
 	policyBlock   bool
 	upstreamError bool
 	flushError    bool
+	offerProtocol bool
 	http2         bool
 	redirect      bool
 	responseBody  string
@@ -477,7 +526,11 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 			p.handleWebSocket(w, r.WithContext(ctx))
 		}))
 		t.Cleanup(server.Close)
-		reply := requestWSHandshake(t, strings.TrimPrefix(server.URL, "http://"), strings.TrimPrefix(upstream.URL, "http://"), nil)
+		var offer http.Header
+		if exercise.offerProtocol {
+			offer = http.Header{headerNameWSProtocol: {"chat"}}
+		}
+		reply := requestWSHandshake(t, strings.TrimPrefix(server.URL, "http://"), strings.TrimPrefix(upstream.URL, "http://"), offer)
 		_ = reply.Body.Close()
 		waitForV3Transport(t, done)
 		if exercise.headers != nil {
@@ -897,6 +950,141 @@ func TestV3FetchRedirectEvidence(t *testing.T) {
 	}
 }
 
+// A recorder keeps writes that net/http discards when a stream handler aborts.
+// Exercise the refusal over a real connection and verify both effect boundaries.
+func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportForward, required, nil, func(cfg *config.Config) {
+				settings := adaptiveConfigBlockAll()
+				cfg.SessionProfiling = settings.SessionProfiling
+				cfg.AdaptiveEnforcement = settings.AdaptiveEnforcement
+				cfg.FlightRecorder.RequireReceipts = required
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+			})
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
+				w.Header().Set(headerContentType, "text/event-stream")
+				w.Header().Set("X-Origin-Note", "private to origin")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "data: ordinary event\n\n")
+			}))
+			defer origin.Close()
+			front := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.RemoteAddr = net.JoinHostPort(adaptiveSessionKeyHTTPTest, "1234")
+				p.handleForwardHTTP(w, r)
+			}))
+			t.Cleanup(front.Close)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := proxyClient(front.Listener.Addr().String()).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusForbidden || resp.Header.Get(blockreason.HeaderReason) != string(blockreason.EscalationLevel) ||
+				resp.Header.Get(blockreason.HeaderRetry) != "transient" ||
+				resp.Header.Get("X-Origin-Note") != "" || resp.Header.Get(blockreason.HeaderRecordedReceipt) != "" ||
+				len(body) == 0 || bytes.Contains(body, []byte("ordinary event")) {
+				t.Fatalf("want only the adaptive refusal, got %d, retry=%q, %d bytes, err=%v", resp.StatusCode, resp.Header.Get(blockreason.HeaderRetry), len(body), err)
+			}
+			front.Close()
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+			if err != nil || result.Verdict != "VALID" {
+				t.Fatalf("verification: %+v (%v)", result, err)
+			}
+			actions := readV3TransportActions(t, dir)
+			assertV3BoundaryPair(t, actions, boundaryUpstreamSend, "", "completed")
+			if len(actions) != 3 || actions[2].Phase != "decision" || actions[2].Verdict != config.ActionBlock ||
+				actions[2].EffectBoundary != boundaryDownstreamDelivery || actions[2].ParentActionID != actions[0].ActionID {
+				t.Fatalf("want one send and one delivery refusal, got %+v", actions)
+			}
+		})
+	}
+}
+
+// The origin already acted when the required delivery record fails. The client
+// needs the refusal even on stream abort. A buffered audit must agree with it.
+func TestV3ReceiptRefusalReachesClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, surface, contentType, method string
+		exempt, checkAudit                 bool
+	}{
+		{"forward event stream", TransportForward, "text/event-stream", http.MethodPost, false, false},
+		{"forward exempt", TransportForward, "application/octet-stream", http.MethodPost, true, false},
+		{"reverse event stream", TransportReverse, "text/event-stream", http.MethodPost, false, false},
+		{"forward buffered", TransportForward, "text/plain", http.MethodPost, false, true},
+		{"forward buffered HEAD", TransportForward, "text/plain", http.MethodHead, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fourth append is the delivery decision, after the upstream send.
+			p, _, _, _ := newTestV3HTTPProxy(t, tc.surface, true, v3AppendFault(4, true), func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+				if tc.exempt {
+					cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
+				}
+			})
+			logger, logs, _ := identityAuditLogger(t)
+			p.logger = logger
+			var arrivals atomic.Int32
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				arrivals.Add(1)
+				w.Header().Set(headerContentType, tc.contentType)
+				_, _ = io.WriteString(w, "data: ordinary event\n\n")
+			}))
+			defer origin.Close()
+			var handler http.Handler = http.HandlerFunc(p.handleForwardHTTP)
+			if tc.surface == TransportReverse {
+				target, err := url.Parse(origin.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reverse := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), audit.NewNop(), metrics.New(), nil, nil, nil)
+				reverse.SetOwnerProxy(p)
+				handler = reverse
+			}
+			front := newIPv4Server(t, handler)
+			defer front.Close()
+			client, target := proxyClient(front.Listener.Addr().String()), origin.URL
+			if tc.surface == TransportReverse {
+				client, target = front.Client(), front.URL
+			}
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, target, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			checkResponseReceiptRefusal(t, resp)
+			if err != nil || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) {
+				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
+			}
+			if tc.checkAudit {
+				front.Close() // wait for the HTTP handler to finish logging
+				checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
+			}
+			if got := arrivals.Load(); got != 1 {
+				t.Errorf("origin arrivals = %d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestV3AdaptiveDeliveryRefusal(t *testing.T) {
 	for _, required := range []bool{false, true} {
 		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
@@ -1081,9 +1269,8 @@ func TestV3ReverseEarlyHintsReceiptRefusal(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 				t.Fatal(err)
 			}
-			if resp.StatusCode != http.StatusForbidden || hints != 0 ||
-				resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) ||
-				body.Direction != scanDirectionResponse || body.BlockReason != receiptEmissionBlockReason {
+			checkResponseReceiptRefusal(t, resp)
+			if hints != 0 || body.Direction != scanDirectionResponse || body.BlockReason != receiptEmissionBlockReason {
 				t.Fatalf("status=%d hints=%d body=%+v", resp.StatusCode, hints, body)
 			}
 			select {
@@ -1819,6 +2006,8 @@ func TestV3DeliveryAdaptiveRefusalAfterIntent(t *testing.T) {
 			if status >= http.StatusBadRequest {
 				wantStatus, wantOutcome = http.StatusForbidden, "not_released"
 				wantErr = errReceiptAdaptiveRefusal
+				// Even a failed refusal flush must leave the delivery blocked.
+				observer.flushErr = io.ErrClosedPipe
 			}
 			if err := delivery.FlushError(); !errors.Is(err, wantErr) {
 				t.Errorf("flush returned %v, want %v", err, wantErr)
@@ -1827,6 +2016,9 @@ func TestV3DeliveryAdaptiveRefusalAfterIntent(t *testing.T) {
 				t.Fatalf("second hijack returned %v, %v", conn, err)
 			}
 			finish()
+			if wantErr != nil && observer.flushes != 1 {
+				t.Errorf("refusal flush attempts = %d, want 1", observer.flushes)
+			}
 			if observer.Code != wantStatus || !errors.Is(context.Cause(ctx), wantErr) {
 				t.Errorf("status=%d, want %d, cancellation=%v", observer.Code, wantStatus, context.Cause(ctx))
 			}
@@ -2411,6 +2603,11 @@ func TestV3RequiredAgentCardAcceptance(t *testing.T) {
 				handler.ServeHTTP(out, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody))
 				if out.Code != want {
 					t.Fatalf("status=%d want=%d body=%q", out.Code, want, out.Body.String())
+				}
+				if want == http.StatusForbidden {
+					resp := out.Result()
+					checkResponseReceiptRefusal(t, resp)
+					_ = resp.Body.Close()
 				}
 			}
 			if err := writer.Close(t.Context(), nil); err != nil {

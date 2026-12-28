@@ -280,10 +280,13 @@ func contractBlockInfo(reason string) (blockreason.Info, bool) {
 		contractNonDefaultPortReason,
 		contractInvalidPathReason,
 		contractObservedOnlyReason:
+		// The contract gate reports critical refusals. The remedy depends
+		// on the reason, including path correction for an invalid path.
+		code := blockreason.Reason(reason)
 		return blockreason.Info{
-			Reason:   blockreason.Reason(reason),
+			Reason:   code,
 			Severity: blockreason.SeverityCritical,
-			Retry:    blockreason.RetryPolicy,
+			Retry:    blockreason.RetryFor(code),
 			Layer:    blockLayerContract,
 		}, true
 	default:

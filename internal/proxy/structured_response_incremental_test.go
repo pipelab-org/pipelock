@@ -15,7 +15,6 @@ import (
 	"testing/iotest"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
-	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -219,7 +218,10 @@ func TestStructuredResponseInterceptRequiredEvidence(t *testing.T) {
 				t.Fatal("positive control failed: request did not reach upstream")
 			}
 			if tc.required && tc.fail {
-				if w.Code != http.StatusForbidden || bytes.Contains(w.Body.Bytes(), []byte("garden")) || w.Header().Get("X-Upstream-Only") != "" || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) {
+				resp := w.Result()
+				defer func() { _ = resp.Body.Close() }()
+				checkResponseReceiptRefusal(t, resp)
+				if bytes.Contains(w.Body.Bytes(), []byte("garden")) || resp.Header.Get("X-Upstream-Only") != "" {
 					t.Fatalf("receipt failure leaked payload: status=%d body=%s", w.Code, w.Body.String())
 				}
 				return

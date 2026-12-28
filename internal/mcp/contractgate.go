@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -30,6 +31,7 @@ const (
 
 type mcpContractGateOutput struct {
 	upstreamDenial     mcpDenialAudit
+	upstreamURLReason  blockreason.Reason
 	Verdict            string
 	LiveVerdict        string
 	PolicySources      []string
@@ -78,10 +80,10 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	var scanResult scanner.Result
 	var scannerVerdict string
 	var scannerMatched bool
-	// Retain the existing scanner result for audit only. The gate continues to
-	// evaluate exactly the same result and contract precedence as before.
+	// Keep the winning URL check for audit and client reporting only.
 	defer func() {
 		if err == nil && out.Verdict == config.ActionBlock && out.WinningSource == contractruntime.WinningSourceScanner && scannerMatched {
+			out.upstreamURLReason = decide.URLBlockReason(scanResult)
 			out.upstreamDenial = mcpInputBlockAudit(InputVerdict{URLFindings: []scanner.Result{scanResult}})
 		}
 	}()
@@ -435,41 +437,11 @@ func mcpScannerBlockReason(verdict InputVerdict, policyVerdict policy.Verdict, c
 	case len(verdict.Inject) > 0:
 		return blockreason.PromptInjection
 	case len(verdict.URLFindings) > 0:
-		return mcpURLBlockReason(verdict.URLFindings[0])
+		return decide.URLBlockReason(verdict.URLFindings[0])
 	case policyVerdict.Matched:
 		return blockreason.ToolPolicyDeny
 	case chainMatched:
 		return blockreason.ToolChainBlocked
-	default:
-		return blockreason.ParseError
-	}
-}
-
-func mcpURLBlockReason(result scanner.Result) blockreason.Reason {
-	if scanner.IsQueryEntropyResult(result) {
-		return blockreason.QueryEntropy
-	}
-	switch result.Scanner {
-	case scanner.ScannerScheme:
-		return blockreason.SchemeBlocked
-	case scanner.ScannerBlocklist:
-		return blockreason.DomainBlocklist
-	case scanner.ScannerSSRFMetadata:
-		return blockreason.SSRFMetadata
-	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
-		return blockreason.SSRFPrivateIP
-	case scanner.ScannerEntropy:
-		return blockreason.PathEntropy
-	case scanner.ScannerSubdomainEntropy:
-		return blockreason.SubdomainEntropy
-	case scanner.ScannerLength:
-		return blockreason.URLLength
-	case scanner.ScannerRateLimit:
-		return blockreason.RateLimit
-	case scanner.ScannerDataBudget:
-		return blockreason.DataBudget
-	case scanner.ScannerDLP, scanner.ScannerCoreDLP:
-		return blockreason.DLPMatch
 	default:
 		return blockreason.ParseError
 	}
@@ -487,6 +459,11 @@ func mcpContractBlockReason(gate mcpContractGateOutput) blockreason.Reason {
 		return blockreason.KillSwitchActive
 	}
 	if gate.WinningSource == contractruntime.WinningSourceScanner {
+		// Other upstream scanner refusals, including private addresses,
+		// retain the documented fallback.
+		if gate.upstreamURLReason == blockreason.DomainNotAllowed {
+			return gate.upstreamURLReason
+		}
 		return blockreason.ParseError
 	}
 	if reason, ok := contractruntime.BlockReasonForDecision(gate.Reason); ok {

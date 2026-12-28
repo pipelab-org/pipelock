@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
@@ -51,11 +52,30 @@ func TestOptionalResponseDecisionPolicyHash(t *testing.T) {
 	}
 }
 
+// A retry based only on the old transient hint can repeat a completed write.
+// Check the actual response fields, without decoder defaults.
+func checkResponseReceiptRefusal(t *testing.T, resp *http.Response) {
+	t.Helper()
+	checkReceiptRefusal(t, resp.StatusCode, resp.Header, "response_receipt_failed", "none")
+}
+
+func checkReceiptRefusal(t *testing.T, status int, h http.Header, reason, retry string) {
+	t.Helper()
+	if status != http.StatusForbidden || h.Get(blockreason.HeaderReason) != reason ||
+		h.Get(blockreason.HeaderSeverity) != "critical" || h.Get(blockreason.HeaderRetry) != retry {
+		t.Errorf("receipt refusal: status=%d reason=%q severity=%q retry=%q, want 403 %q critical %q",
+			status, h.Get(blockreason.HeaderReason), h.Get(blockreason.HeaderSeverity), h.Get(blockreason.HeaderRetry), reason, retry)
+	}
+}
+
 func TestInterceptResponseConfirmationWithoutProxy(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.FlightRecorder.RequireReceipts = true
 	w := httptest.NewRecorder()
-	if !interceptConfirmResponseOrBlock(&InterceptContext{Config: cfg}, w, receipt.EmitOpts{}) || w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed" {
-		t.Fatalf("missing proxy did not fail closed: status=%d headers=%v", w.Code, w.Header())
+	if !interceptConfirmResponseOrBlock(&InterceptContext{Config: cfg}, w, receipt.EmitOpts{}) {
+		t.Fatal("missing proxy did not fail closed")
 	}
+	resp := w.Result()
+	defer func() { _ = resp.Body.Close() }()
+	checkResponseReceiptRefusal(t, resp)
 }

@@ -284,31 +284,6 @@ func TestMCPContractBlockReasonHelpers(t *testing.T) {
 	if got := mcpScannerBlockReason(InputVerdict{}, policy.Verdict{}, false); got != blockreason.ParseError {
 		t.Fatalf("default scanner reason = %s", got)
 	}
-	for _, tt := range []struct {
-		result scanner.Result
-		want   blockreason.Reason
-	}{
-		{scanner.Result{Scanner: scanner.ScannerScheme}, blockreason.SchemeBlocked},
-		{scanner.Result{Scanner: scanner.ScannerBlocklist}, blockreason.DomainBlocklist},
-		{scanner.Result{Scanner: scanner.ScannerSSRFMetadata}, blockreason.SSRFMetadata},
-		{scanner.Result{Scanner: scanner.ScannerSSRF}, blockreason.SSRFPrivateIP},
-		{scanner.Result{Scanner: scanner.ScannerCoreSSRF}, blockreason.SSRFPrivateIP},
-		{scanner.Result{Scanner: scanner.ScannerEntropy}, blockreason.PathEntropy},
-		{scanner.Result{Scanner: scanner.ScannerEntropy, Reason: `high entropy query param "sig"`}, blockreason.QueryEntropy},
-		{scanner.Result{Scanner: scanner.ScannerSubdomainEntropy}, blockreason.SubdomainEntropy},
-		{scanner.Result{Scanner: scanner.ScannerLength}, blockreason.URLLength},
-		{scanner.Result{Scanner: scanner.ScannerRateLimit}, blockreason.RateLimit},
-		{scanner.Result{Scanner: scanner.ScannerDataBudget}, blockreason.DataBudget},
-		{scanner.Result{Scanner: scanner.ScannerDLP}, blockreason.DLPMatch},
-		{scanner.Result{Scanner: scanner.ScannerCoreDLP}, blockreason.DLPMatch},
-		{scanner.Result{Scanner: "unknown"}, blockreason.ParseError},
-	} {
-		t.Run("url_reason_"+tt.result.Scanner+"_"+string(tt.want), func(t *testing.T) {
-			if got := mcpURLBlockReason(tt.result); got != tt.want {
-				t.Fatalf("mcpURLBlockReason(%#v) = %s, want %s", tt.result, got, tt.want)
-			}
-		})
-	}
 	if got := mcpContractBlockReason(mcpContractGateOutput{WinningSource: contractruntime.WinningSourceKillSwitch}); got != blockreason.KillSwitchActive {
 		t.Fatalf("kill switch contract reason = %s", got)
 	}
@@ -422,6 +397,41 @@ func TestMCPUpstreamGateMetadataHardFloorWithoutContractLoader(t *testing.T) {
 			}
 			if gate.WinningSource != contractruntime.WinningSourceScanner {
 				t.Fatalf("winning source = %q, want scanner", gate.WinningSource)
+			}
+		})
+	}
+}
+
+func TestMCPUpstreamGateStrictDomainReason(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mode = config.ModeStrict
+	cfg.APIAllowlist = []string{"listed.vendor.example"}
+	cfg.DNS.HostOverrides = map[string][]string{"listed.vendor.example": {"127.0.0.1"}}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	rule := contractruntimetest.HTTPEnforceRule("r-catalogue", "catalogue.vendor.example", "/", http.MethodPost)
+	opts := MCPProxyOpts{
+		Scanner:        sc,
+		ContractAgent:  mcpLiveLockAgent,
+		ContractLoader: mcpLiveLockLoader(t, contractruntime.ModeLive, rule),
+	}
+	for _, tc := range []struct {
+		upstream, want string
+	}{
+		{"https://catalogue.vendor.example/", "domain_not_allowed"},
+		{"wss://catalogue.vendor.example/", "domain_not_allowed"},
+		// A listed host refused by the private-address check keeps its existing reason.
+		{"https://listed.vendor.example/", "parse_error"},
+	} {
+		t.Run(tc.upstream, func(t *testing.T) {
+			gate, err := evaluateMCPUpstreamGate(t.Context(), tc.upstream, opts)
+			if err != nil || gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+				t.Fatalf("expected scanner refusal, got gate %+v, err %v", gate, err)
+			}
+			rejected := mcpContractBlockRequest(json.RawMessage("9"), gate, "")
+			var data map[string]any
+			if err := json.Unmarshal(rejected.ErrorData, &data); err != nil || data[mcpBlockReasonKey] != tc.want {
+				t.Fatalf("error data = %s, want %q (decode error %v)", rejected.ErrorData, tc.want, err)
 			}
 		})
 	}

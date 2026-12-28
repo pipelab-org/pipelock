@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -331,8 +332,14 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 								}
 							}
 							if !want {
-								if shape != "sse warn" && (w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed") {
-									t.Fatalf("untruthful failure: status=%d headers=%v", w.Code, w.Header())
+								resp := w.Result()
+								defer func() { _ = resp.Body.Close() }()
+								if shape != "sse warn" {
+									checkResponseReceiptRefusal(t, resp)
+								} else if surface == TransportForward && (resp.StatusCode != http.StatusOK ||
+									resp.Header.Get(blockreason.HeaderReason) != "" || resp.Header.Get(blockreason.HeaderRetry) != "") {
+									t.Fatalf("started SSE response changed after receipt failure: status=%d reason=%q retry=%q",
+										resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), resp.Header.Get(blockreason.HeaderRetry))
 								}
 								statsRecorder := httptest.NewRecorder()
 								p.metrics.StatsHandler()(statsRecorder, req)
@@ -505,9 +512,9 @@ func TestRequiredMediaRealImage(t *testing.T) {
 			w := &receiptDeliveryWriter{ResponseRecorder: httptest.NewRecorder(), syncs: &syncs}
 			p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/image", nil))
 			if failure {
-				if w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed" {
-					t.Fatalf("failure delivered: %d", w.Code)
-				}
+				resp := w.Result()
+				defer func() { _ = resp.Body.Close() }()
+				checkResponseReceiptRefusal(t, resp)
 				return
 			}
 			if w.syncsAtDelivery < 2 || bytes.Contains(w.Body.Bytes(), []byte("metadata-marker")) {
