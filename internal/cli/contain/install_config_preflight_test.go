@@ -363,6 +363,9 @@ func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
 			if !runnerSaw(runner, "systemctl restart pipelock") {
 				t.Error("the earlier service was not restarted")
 			}
+			if warned := strings.Contains(out.String(), "reused during staging"); warned != tc.otherGroup {
+				t.Errorf("staging ownership warning = %t, want %t\n%s", warned, tc.otherGroup, out)
+			}
 			info, err := os.Stat(path)
 			if err != nil {
 				t.Fatal(err)
@@ -395,7 +398,11 @@ func TestLateFailureRestoresContainDirectoryMode(t *testing.T) {
 	pick := func(name string) step {
 		return steps[slices.IndexFunc(steps, func(s step) bool { return s.name == name })]
 	}
-	err := runInstallSteps(t.Context(), env, []step{pick("create-dir-config"), pick("write-tools-list"), late})
+	validate := step{name: "validate", apply: func(context.Context, *installEnv) (bool, error) {
+		assertInstallDirMode(t, dir, 0o700)
+		return false, nil
+	}}
+	err := runInstallSteps(t.Context(), env, []step{pick("create-dir-config"), validate, pick("write-tools-list"), late})
 	if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
 		t.Fatalf("want the late failure and a complete rollback, got %v\n%s", err, out)
 	}

@@ -1774,9 +1774,8 @@ func (g stagingOwner) restore(f *os.File, original, current os.FileInfo) error {
 	return f.Chown(before.uid, before.gid)
 }
 
-// stepCreateConfigDir also prepares an existing contain subdirectory. Several
-// later steps set that same mode without an undo. A missing one is theirs to
-// create, and they refuse a path that isn't a directory.
+// Several later steps make the contain subdirectory traversable. Remember
+// its mode here, but leave it alone until one of those steps needs it.
 func stepCreateConfigDir() step {
 	s := stepCreateDir("config", func(e *installEnv) string { return e.configDir }, modeDirTraversable)
 	apply, undo := s.apply, s.undo
@@ -1795,8 +1794,8 @@ func stepCreateConfigDir() step {
 		if err != nil {
 			return applied, fmt.Errorf("stat %s: %w", containDir(env), err)
 		}
-		contain, err = prepareExistingDir(env, containDir(env), info, modeDirTraversable)
-		return applied || contain.pending(), err
+		contain = installAccessChange{original: info, mode: modeDirTraversable}
+		return applied || contain.pending(), nil
 	}
 	s.undo = func(ctx context.Context, env *installEnv) error {
 		return errors.Join(contain.restore(env, containDir(env)), undo(ctx, env))
@@ -1955,8 +1954,15 @@ func stepStagePipelockConfig(opts installOpts) step {
 			// The ownership steps don't record files staging had already
 			// granted. Keep those for the earlier service here.
 			if keepProxyOwnership(env) {
+				kept := 0
 				for i := range migrated {
-					migrated[i].access.grant = nil
+					if migrated[i].access.grant != nil {
+						migrated[i].access.grant = nil
+						kept++
+					}
+				}
+				if kept != 0 {
+					_, _ = fmt.Fprintf(env.out, "  [WARN] kept proxy ownership for the previously running service on paths reused during staging (count: %d)\n", kept)
 				}
 			}
 			cleanupErr := cleanupMigratedConfigArtifacts(env, migrated)
