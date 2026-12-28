@@ -541,7 +541,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 			addReason(reason)
 			// Limit this remediation to the reported AWS pattern. Other
 			// credentials, cards, canaries and inspection refusals still block.
-			if masking && scanned == text && match.PatternName == "AWS Access ID" {
+			if masking && scanned == text && match.PatternName == "AWS Access ID" && !sc.HasModifiedDLPPattern(match.PatternName) {
 				if raw := maskableInboundSpans(match, text); len(raw) > 0 {
 					spans = append(spans, raw...)
 					maskedReasons = append(maskedReasons, strings.Replace(reason, "DLP match", "DLP masked", 1))

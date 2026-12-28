@@ -213,10 +213,8 @@ func (s *Scanner) receivedURLRules(ctx context.Context, checks *int, address str
 		// Check every configured definition with this name. Match deduplication
 		// can combine a shipped rule with a customized same-name rule, and the
 		// whole-message coverage check only retains their shared display name.
-		for _, p := range s.dlpPatterns {
-			if p.name == m.PatternName && !p.urlMaskable {
-				return false
-			}
+		if s.HasModifiedDLPPattern(m.PatternName) {
+			return false
 		}
 		return m.Severity != config.SeverityCritical && !IsCoreCriticalMatch(m) && !m.IsInspectionLimit()
 	}
@@ -245,6 +243,15 @@ func (s *Scanner) receivedURLRules(ctx context.Context, checks *int, address str
 		}
 	}
 	return rules, true
+}
+
+// HasModifiedDLPPattern reports whether a configured definition sharing name
+// differs from the shipped rule. Rewriters must check every definition because
+// findings may be deduplicated. Synthetic findings have no configured definition.
+func (s *Scanner) HasModifiedDLPPattern(name string) bool {
+	return slices.ContainsFunc(s.dlpPatterns, func(p *compiledPattern) bool {
+		return p.name == name && !p.urlMaskable
+	})
 }
 
 // allIn reports whether every rule in rules is also in others.
