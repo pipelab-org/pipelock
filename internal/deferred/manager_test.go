@@ -1833,28 +1833,52 @@ func TestLockedJournalAppendsAfterUnterminatedRow(t *testing.T) {
 	}
 }
 
-type shortJournalWriter struct{}
-
-func (shortJournalWriter) Write(p []byte) (int, error) { return len(p) / 2, io.ErrShortWrite }
-
 func TestJournalPartialWriteStopsFurtherAppends(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "journal")
-	m := NewManager(Config{JournalPath: path})
-	if err := m.writeJournalRow(shortJournalWriter{}, []byte("partial row\n")); !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("partial write: %v", err)
-	}
-	if err := m.RecordRestartRecovery(HeldAction{DeferID: "late"}); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("append after partial write: %v", err)
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected later write: %v", err)
+	for _, tc := range []struct {
+		name, row string
+		wantErr   error
+	}{
+		{"fragment", "{}\n", os.ErrClosed},
+		{"delimiter only", "\n{}\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal")
+			file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			m := NewManager(Config{JournalPath: path})
+			m.UseLockedJournal(file)
+			held := HeldAction{DeferID: "late", ActionID: "call"}
+			if tc.row[0] == '\n' {
+				// The previous append lost only its final newline.
+				if _, err := file.WriteString(`{"state":"deferred_held","defer_id":"late","action_id":"call"}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.writeJournalRow(shortJournalWriter{file, 1}, []byte(tc.row)); !errors.Is(err, io.ErrShortWrite) {
+				t.Fatalf("partial write: %v", err)
+			}
+			if err := m.RecordRestartRecovery(held); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("append after partial write: %v", err)
+			}
+			if tc.wantErr == nil {
+				if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+					t.Fatalf("pending=%d after correction: %v", len(pending), err)
+				}
+			}
+		})
 	}
 }
 
-type missingNewlineWriter struct{ file *os.File }
+type shortJournalWriter struct {
+	file *os.File
+	n    int
+}
 
-func (w missingNewlineWriter) Write(p []byte) (int, error) {
-	n, err := w.file.Write(p[:len(p)-1])
+func (w shortJournalWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p[:w.n])
 	return n, errors.Join(err, io.ErrShortWrite)
 }
 
@@ -1879,7 +1903,7 @@ func TestJournalMissingNewlineKeepsRefusedReleasePending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.writeJournalRow(missingNewlineWriter{file}, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
+	if err := m.writeJournalRow(shortJournalWriter{file, len(row)}, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short write: %v", err)
 	}
 	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {

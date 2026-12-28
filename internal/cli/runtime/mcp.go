@@ -498,6 +498,7 @@ type legacyDeferJournal struct {
 	path    string
 	file    *os.File
 	manager *deferred.Manager
+	pending []deferred.HeldAction
 	existed bool
 }
 
@@ -513,6 +514,13 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 	}
 	journal := &legacyDeferJournal{path: path, existed: file != nil}
 	if owner {
+		// Reject damage before opening a signed session. The lifetime lock
+		// keeps this snapshot current until replay, before any calls arrive.
+		journal.pending, err = deferred.ReadPendingJournal(file)
+		if err != nil {
+			_ = file.Close()
+			return nil, deferJournalReadError(path, err)
+		}
 		manager.UseLockedJournal(file)
 		journal.file, journal.manager = file, manager
 		return journal, nil
@@ -557,7 +565,9 @@ func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) erro
 		return nil
 	}
 	if j.file != nil {
-		return recoverDeferredActions(j.file, false, opts, logW)
+		pending := j.pending
+		j.pending = nil
+		return recoverDeferredActions(j.file, pending, opts, logW)
 	}
 	// A sibling may have left a new hold or finished recovery during setup.
 	// Read the current state under the lock, even if there was no journal.
@@ -572,7 +582,14 @@ func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) erro
 		return nil
 	}
 	defer func() { _ = file.Close() }()
-	return recoverDeferredActions(file, readOnly, opts, logW)
+	pending, err := deferred.ReadPendingJournal(file)
+	if err != nil {
+		return deferJournalReadError(j.path, err)
+	}
+	if readOnly && len(pending) > 0 {
+		return readOnlyDeferJournalError(j.path)
+	}
+	return recoverDeferredActions(file, pending, opts, logW)
 }
 
 func (j *legacyDeferJournal) close() error {
@@ -585,15 +602,8 @@ func (j *legacyDeferJournal) close() error {
 	return file.Close()
 }
 
-func recoverDeferredActions(file *os.File, readOnly bool, opts mcp.MCPProxyOpts, logW io.Writer) error {
+func recoverDeferredActions(file *os.File, pending []deferred.HeldAction, opts mcp.MCPProxyOpts, logW io.Writer) error {
 	journalPath := file.Name()
-	pending, err := deferred.ReadPendingJournal(file)
-	if err != nil {
-		return deferJournalReadError(journalPath, err)
-	}
-	if readOnly && len(pending) > 0 {
-		return readOnlyDeferJournalError(journalPath)
-	}
 	// Validate every saved selection before closing any hold. A restart must
 	// not assign an unresolved action to a different receipt shard.
 	if opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
@@ -636,7 +646,7 @@ func recoverDeferredActions(file *os.File, readOnly bool, opts mcp.MCPProxyOpts,
 		}); err != nil {
 			return fmt.Errorf("emitting deferred restart recovery receipt %q: %w", held.DeferID, err)
 		}
-		err = recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
+		err := recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
 			return deferred.RecordRestartRecoveryJournal(file, held)
 		})
 		if err != nil {

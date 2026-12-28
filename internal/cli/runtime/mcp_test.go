@@ -2567,10 +2567,10 @@ func TestMCPDeferredJournalOwnershipIncompleteEntry(t *testing.T) {
 		}
 		journal, err := lockLegacyDeferJournal(cfg, manager)
 		if err == nil {
-			err = journal.recover(mcp.MCPProxyOpts{}, io.Discard)
 			_ = journal.close()
+			t.Fatalf("owner=%t: accepted incomplete journal before opening a signed session", owner)
 		}
-		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
+		if !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
 			!strings.Contains(err.Error(), "preserve the journal and its signed receipts") {
 			t.Fatalf("owner=%t: missing recovery guidance: %v", owner, err)
 		}

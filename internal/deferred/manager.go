@@ -1110,14 +1110,15 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 }
 
 // A partial row must remain at the end of the journal for recovery. Never
-// append a retry or a later hold after the fragment. A row missing only its
-// newline is complete, and replay will trust it. Keep a locked journal open so
-// a refused release can still correct that row. The caller holds journalMu.
+// append a retry or a later hold after the fragment. On a locked journal a
+// short write can also end just before or after a row delimiter. Neither
+// leaves partial JSON, so a corrective block can still be recorded.
+// The caller holds journalMu.
 func (m *Manager) writeJournalRow(w io.Writer, data []byte) error {
 	n, err := w.Write(data)
 	if n != len(data) {
-		onlyNewlineMissing := m.journalFile != nil && n == len(data)-1
-		if n > 0 && !onlyNewlineMissing {
+		atBoundary := m.journalFile != nil && (n == len(data)-1 || (n == 1 && data[0] == '\n'))
+		if n > 0 && !atBoundary {
 			m.journalClosed = true
 		}
 		if err == nil {
