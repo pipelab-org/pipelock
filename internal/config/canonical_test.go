@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,60 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/datalabel"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 )
+
+func TestCanonicalPolicyHash_MediaDefaults(t *testing.T) {
+	t.Parallel()
+	baseline := canonicalHashOf(t, nil)
+	for _, tc := range []struct {
+		name string
+		set  func(*Config)
+	}{
+		{"explicit metadata default", func(c *Config) {
+			strip := false
+			c.MediaPolicy.StripImageMetadata = &strip
+		}},
+		{"explicit image defaults", func(c *Config) {
+			c.MediaPolicy.AllowedImageTypes = append([]string(nil), DefaultAllowedImageTypes...)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canonicalHashOf(t, tc.set); got != baseline {
+				t.Error("explicit media default changed policy identity")
+			}
+		})
+	}
+
+	// Before these defaults changed, an omitted media policy was hashed as
+	// nil/empty fields. Keep that old projection distinct from today's policy.
+	cfg := Defaults()
+	legacy := cfg.policySemanticView()
+	legacy.MediaPolicy = cfg.MediaPolicy
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old := policyHashOrigin.Sum(data).String(); old == baseline {
+		t.Error("new media defaults retain the legacy omitted-policy identity")
+	}
+	for _, tc := range []struct {
+		name string
+		set  func(*Config)
+	}{
+		{"metadata removal", func(c *Config) {
+			strip := true
+			c.MediaPolicy.StripImageMetadata = &strip
+		}},
+		{"narrow image list", func(c *Config) {
+			c.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canonicalHashOf(t, tc.set); got == baseline {
+				t.Error("changed media enforcement retained policy identity")
+			}
+		})
+	}
+}
 
 // Test-local constants for envelope signing field values that repeat
 // across sensitivity / reload tests. goconst fires at 3+ occurrences

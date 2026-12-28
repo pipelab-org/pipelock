@@ -2537,8 +2537,8 @@ type MediaPolicy struct {
 	// browser shield pipeline, not a static image.
 	AllowedImageTypes []string `yaml:"allowed_image_types,omitempty"`
 
-	// StripImageMetadata removes EXIF/XMP/IPTC/ICC metadata from JPEG and PNG
-	// responses. nil = false (default: deliver the image unchanged). It only
+	// StripImageMetadata removes JPEG APP1/APP2/APP13 segments and PNG text/eXIf
+	// chunks. nil = false (default: deliver the image unchanged). It only
 	// touches images the agent receives, so it doesn't stop a secret leaving;
 	// request scanning does. Removing the EXIF orientation tag or color
 	// profile can change how a picture looks.

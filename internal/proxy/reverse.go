@@ -3340,7 +3340,10 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	mediaCTForPolicy := mediaCT
 	detectedMedia := false
 	scanImage := false
-	if cfg.MediaPolicy.IsEnabled() && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
+	mediaPolicyEnabled := cfg.MediaPolicy.IsEnabled()
+	responseWordingActive := cfg.ResponseScanning.Enabled && cfg.PromptInjectionMode() != config.ActionAllow
+	imageWordingActive := strings.HasPrefix(mediaCTCanon, "image/") && responseWordingActive
+	if mediaPolicyEnabled && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
 		const mediaSignatureBytes = 16
 		peeked := bufio.NewReaderSize(resp.Body, mediaSignatureBytes)
 		head, err := peeked.Peek(mediaSignatureBytes)
@@ -3381,7 +3384,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	}
 	// SVG is the one active image format. Defer it to the complete Browser
 	// Shield pass below; all other media retains the early streaming path.
-	if (isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && cfg.MediaPolicy.IsEnabled() && !isSVGResponse {
+	if ((isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && mediaPolicyEnabled || imageWordingActive) && !isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 		canonCT := mediaCTCanon
 		isImage := strings.HasPrefix(canonCT, "image/")
@@ -3421,6 +3424,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			maxRead := cfg.MediaPolicy.EffectiveMaxImageBytes()
 			if maxRead <= 0 {
 				maxRead = config.DefaultMaxImageBytes
+			}
+			if !mediaPolicyEnabled {
+				// Wording rules are independent of media admission. A disabled
+				// media policy contributes no image-size ceiling to this read.
+				maxRead = int64(responseBodyLimit)
 			}
 			// +1 so we can detect overrun via a single comparison
 			// instead of counting bytes during the read. Only metadata
@@ -3475,6 +3483,12 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			oversize := int64(len(body)) > maxRead
+			if oversize && !mediaPolicyEnabled {
+				// The wording scan cannot cover this image. Retain the unread
+				// tail and the existing binary passthrough evidence below.
+				resp.Body = keepBody(body, resp.Body)
+				goto responseScanning
+			}
 			verdict = refusePartialMediaRewrite(resp.StatusCode, verdict)
 			// If oversized, synthesize a block verdict with an
 			// explicit exposure payload so the exposure event still
@@ -3534,7 +3548,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			// transports do. A larger image than the scanner reads keeps the
 			// unscanned label below.
 			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize &&
-				len(body) <= responseBodyLimit && cfg.PromptInjectionMode() != config.ActionAllow
+				len(body) <= responseBodyLimit && responseWordingActive
 			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree || scanImage {
 				// Generic declarations may sniff as text, and SVG is shieldable
 				// even though its MIME type begins with image/. Preserve the

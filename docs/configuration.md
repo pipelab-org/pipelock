@@ -5101,7 +5101,7 @@ Omitting a field from YAML produces the default in the table below, not the Go z
 | `strip_audio` | *bool | `true` | Reject all `audio/*` responses |
 | `strip_video` | *bool | `true` | Reject all `video/*` responses |
 | `allowed_image_types` | []string | PNG, JPEG, WebP, AVIF, GIF and icons, as listed above | Image media types allowed when `strip_images` is false. A body declared as one of the default types must carry an allowed image format, or it is refused |
-| `strip_image_metadata` | *bool | `false` | Remove EXIF/XMP/IPTC/ICC metadata from JPEG and PNG images the agent receives. Other formats aren't changed. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
+| `strip_image_metadata` | *bool | `false` | Remove JPEG APP1/APP2/APP13 segments and PNG text/eXIf chunks from images the agent receives. Other metadata and formats aren't changed. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
 | `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing |
 | `log_media_exposure` | *bool | `true` | Emit `media_exposure` events for allowed media responses |
 

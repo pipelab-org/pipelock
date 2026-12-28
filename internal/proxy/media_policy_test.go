@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -1276,13 +1277,91 @@ func TestDefaultMediaPolicyScansImageText(t *testing.T) {
 		"image/webp": append([]byte("RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00"), []byte("\x00\x01\x02\x03 "+directive+" \x00\x01\x02")...),
 	} {
 		for _, transport := range []string{TransportFetch, TransportForward, TransportConnect, TransportReverse} {
-			t.Run(mt+"/"+transport, func(t *testing.T) {
-				cfg := shieldRewriteMarkerConfig()
-				cfg.BrowserShield.Enabled = false
-				cfg.ResponseScanning.Enabled = true
-				cfg.ResponseScanning.Action = config.ActionBlock
-				if status, got := requestShieldScan(t, cfg, transport, body, mt); status != http.StatusForbidden {
-					t.Fatalf("status=%d, want 403: %q", status, got)
+			for _, mediaEnabled := range []bool{true, false} {
+				t.Run(mt+"/"+transport+map[bool]string{true: "/media on", false: "/media off"}[mediaEnabled], func(t *testing.T) {
+					cfg := shieldRewriteMarkerConfig()
+					cfg.MediaPolicy.Enabled = ptrBool(mediaEnabled)
+					cfg.BrowserShield.Enabled = false
+					cfg.ResponseScanning.Enabled = true
+					cfg.ResponseScanning.Action = config.ActionBlock
+					if status, got := requestShieldScan(t, cfg, transport, body, mt); status != http.StatusForbidden {
+						t.Fatalf("status=%d, want 403: %q", status, got)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestReverseImageWordingWithoutMediaPolicy(t *testing.T) {
+	small := buildValidPNG([]byte("Comment\x00" + shieldScanDirective))
+	large := append(append([]byte(nil), small...), bytes.Repeat([]byte("padding "), reverseProxyMaxBodyBytes/8+1024)...)
+	for _, required := range []bool{false, true} {
+		for _, tc := range []struct {
+			name       string
+			body       []byte
+			wording    bool
+			exempt     bool
+			sizeExempt bool
+			action     string
+			status     int
+		}{
+			{"block", small, true, false, false, config.ActionBlock, http.StatusForbidden},
+			{"warn", small, true, false, false, config.ActionWarn, http.StatusOK},
+			{"exempt", small, true, true, false, config.ActionBlock, http.StatusOK},
+			{"wording off", small, false, false, false, config.ActionBlock, http.StatusOK},
+			{"above scan limit", large, true, false, false, config.ActionBlock, http.StatusOK},
+			{"above scan limit size exempt", large, true, false, true, config.ActionBlock, http.StatusOK},
+		} {
+			t.Run(tc.name+map[bool]string{true: "/required", false: "/best effort"}[required], func(t *testing.T) {
+				cfg := reverseTestConfig()
+				cfg.MediaPolicy.Enabled = ptrBool(false)
+				cfg.MediaPolicy.MaxImageBytes = 16 // A disabled policy must not impose this ceiling.
+				cfg.PromptInjectionDetection.Enabled = &tc.wording
+				cfg.ResponseScanning.Action = tc.action
+				cfg.FlightRecorder.RequireReceipts = required
+				if tc.exempt {
+					cfg.ResponseScanning.ExemptDomains = []string{"127.0.0.1"}
+				}
+				if tc.sizeExempt {
+					cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
+				}
+				srv, dir, closeRec := reverseReceiptParitySetup(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write(tc.body)
+				})
+				defer closeRec()
+				resp := doGet(t, srv.Client(), srv.URL)
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || resp.StatusCode != tc.status {
+					t.Fatalf("status=%d, want %d, read error=%v", resp.StatusCode, tc.status, err)
+				}
+				if tc.status == http.StatusForbidden {
+					if !strings.Contains(string(body), "injection") {
+						t.Fatalf("not a wording refusal: %s", body)
+					}
+				} else if !bytes.Equal(body, tc.body) {
+					t.Fatal("allowed image changed or lost its unread tail")
+				}
+				if !required {
+					return // Legacy best-effort mode does not emit an outcome receipt.
+				}
+				waitForReverseOutcomeReceipt(t, dir)
+				closeRec()
+				var outcomes int
+				for _, rcpt := range extractReceiptsFromDir(t, dir) {
+					if rcpt.ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome || rcpt.ActionRecord.Transport != TransportReverse {
+						continue
+					}
+					outcomes++
+					unscanned := !tc.wording || len(tc.body) > reverseProxyMaxBodyBytes
+					if strings.Contains(rcpt.ActionRecord.Pattern, "reason="+mediaUnscannedOutcome) != unscanned {
+						t.Fatalf("incorrect scan coverage: %s", rcpt.ActionRecord.Pattern)
+					}
+				}
+				if outcomes != 1 {
+					t.Fatalf("outcome receipts=%d, want 1", outcomes)
 				}
 			})
 		}

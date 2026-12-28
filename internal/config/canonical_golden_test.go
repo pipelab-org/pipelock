@@ -29,6 +29,8 @@ import (
 // body. Do not silently regenerate: the whole point of this test is to
 // make the drift visible in review.
 
+// Media-policy fixtures resolve image admission and metadata removal defaults
+// explicitly, distinguishing them from the earlier nil/empty projection.
 const (
 	// goldenHashDefaults pins CanonicalPolicyHash for a freshly
 	// constructed Defaults() config, post-ApplyDefaults + Validate.
@@ -483,7 +485,7 @@ const (
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
 	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
-	goldenHashDefaults = "74db26e16cd1de7d6ba129cf8ed4a07cbadcceccd8f6df3c176666c438c66f7b"
+	goldenHashDefaults = "7990a4c8d14be7fb084da123c428b1e5e540cfafbf236ade73dc26b8e4ea6ea8"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -742,7 +744,7 @@ const (
 	// default response patterns. The rich fixture inherits that set.
 	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
 	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
-	goldenHashRichConfig = "81acccf3b4f1a721c6138d49abab028a9d3d4467dcdbeb4d9769aa45a774c032"
+	goldenHashRichConfig = "54bbd8266785e86b96489d0586e4ed51d0d8caaf892bdbb8ee963d6ce5b421ec"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1275,9 +1277,10 @@ func loadGoldenConfig(t *testing.T, yamlSrc string) *Config {
 // policyHashGoldenHint is appended to every policy-hash golden failure. The
 // goldens pin different inputs and stay independent, but one new or changed
 // default config field usually moves all of them.
-const policyHashGoldenHint = "\n\nPolicy hashes are pinned in three places that move separately. Check each:\n" +
+const policyHashGoldenHint = "\n\nPolicy hashes are pinned in four places that move separately. Check each:\n" +
 	"  internal/config/canonical_golden_test.go (goldenHashDefaults, goldenHashRichConfig, TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden)\n" +
 	"  internal/config/dlp_keywords_test.go (TestDLPKeywordsLegacyPolicyHashGolden)\n" +
+	"  internal/config/taint_form_fields_test.go (TestTaintFormFieldsCloneAndCanonicalPolicyHash)\n" +
 	"  internal/proxy/testdata/decision-inventory-policy.golden.jsonl\n" +
 	"    regenerate: go test ./internal/proxy -run '^TestDecisionInventory$' -update-decision-inventory"
 
@@ -1329,8 +1332,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
 		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "69e81088dff7fd169d6d9b8c2915441b19082bbf0dee94d095522226a28cf4bd"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "11b019e1d799a01d99b0424112a58fdbfff6a15ca8153f5dc580347d63ba721d"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "f6197994d5f93f7734a9f70810046fc1355936a1ffe2236182e393ad72742fee"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "a34a8c7f0719e6ac823052747f8e93c07b3fbe2de3e6cd344ed88747be045704"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

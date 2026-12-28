@@ -90,7 +90,7 @@ media_policy:
 | `strip_audio` | `true` | Reject all `audio/*` responses. |
 | `strip_video` | `true` | Reject all `video/*` responses. |
 | `allowed_image_types` | PNG, JPEG, WebP, AVIF, GIF, icons | Image types allowed when `strip_images` is false. |
-| `strip_image_metadata` | `false` | Remove EXIF/XMP/IPTC/ICC from JPEG and PNG images. |
+| `strip_image_metadata` | `false` | Remove the JPEG metadata segments and PNG chunks listed below. |
 | `max_image_bytes` | `5242880` (5 MiB) | Reject images larger than this before any parsing. |
 | `log_media_exposure` | `true` | Emit `media_exposure` events for allowed media. |
 
@@ -168,9 +168,9 @@ the response at IEND and forwards the cleaned image instead of failing closed.
 
 ### Other formats
 
-Metadata removal doesn't change WebP, AVIF, GIF or icons. If you turn it on and
-want no image metadata to reach the agent, limit `allowed_image_types` to JPEG
-and PNG.
+Metadata removal doesn't change WebP, AVIF, GIF or icons. To limit allowed images
+to the formats it parses, set `allowed_image_types` to JPEG and PNG. It removes
+the segments and chunks listed above; other metadata can remain.
 
 ## SVG active content hardening
 
