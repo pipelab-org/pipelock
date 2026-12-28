@@ -222,3 +222,35 @@ func TestIsRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestLatestActivityVanishedCandidatesAreUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	location, err := recorder.ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	best, gaps, err := latestActivity(location, []string{"archived-first", "archived-second"})
+	if err == nil || gaps.unread != 2 {
+		t.Fatalf("vanished candidates must refuse selection: selected=%q unread=%d err=%v", best.id, gaps.unread, err)
+	}
+}
+
+func TestLatestActivityNonRegularShardDoesNotWinSelection(t *testing.T) {
+	dir := t.TempDir()
+	_, priv := genKey(t)
+	writeTimedSession(t, dir, priv, "older", 2*time.Hour, 2*time.Hour)
+	writeTimedSession(t, dir, priv, "newer", time.Hour, time.Hour)
+	location, err := recorder.ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shard appeared after location resolution. A symlink has the same
+	// non-regular inventory treatment as a named pipe.
+	if err := os.Symlink("missing", filepath.Join(dir, "evidence-newer-000001.jsonl")); err != nil {
+		t.Skipf("could not create fixture symlink: %v", err)
+	}
+	best, gaps, err := latestActivity(location, []string{"older", "newer"})
+	if err != nil || best.id != "older" || gaps.unread != 1 {
+		t.Fatalf("want older selected and newer unreadable: selected=%q unread=%d err=%v", best.id, gaps.unread, err)
+	}
+}

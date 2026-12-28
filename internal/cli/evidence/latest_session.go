@@ -44,10 +44,13 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 	files := make(map[string][]string, len(sessions))
 	for _, entry := range entries {
 		id, _, ok := recorder.ParseEvidenceFilename(entry.Name())
-		if !ok || !entry.Type().IsRegular() {
+		if !ok || entry.IsDir() {
 			continue
 		}
 		files[id] = append(files[id], entry.Name())
+		if !entry.Type().IsRegular() {
+			continue
+		}
 		info, infoErr := entry.Info()
 		if errors.Is(infoErr, fs.ErrNotExist) {
 			continue // rotated away since the listing
@@ -65,6 +68,10 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		if i >= maxSessionsCompared && !best.last.IsZero() {
 			gaps.unchecked = len(sessions) - i
 			break
+		}
+		if len(files[id]) == 0 {
+			gaps.unread++
+			continue
 		}
 		receipts, limited, readErr := receipt.ExtractReceiptsFromSessionFilesBounded(location, id, files[id], evidenceview.DashboardReceiptReadLimit)
 		if readErr != nil {
