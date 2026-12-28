@@ -12,10 +12,12 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"github.com/spf13/cobra"
@@ -511,6 +513,30 @@ func TestHookRecordDoesNotHoldUpTheRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHookRecordDoesNotAppendAfterConfigLookupDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stderr bytes.Buffer
+		written := false
+		h := hookRefusals{stderr: &stderr, write: func(string, audit.HookRefusal) error {
+			written = true
+			return nil
+		}}
+		release := make(chan struct{})
+		record := h.recordWithLogging(audit.HookRefusal{}, func() config.LoggingConfig {
+			<-release
+			return config.LoggingConfig{Output: "file", File: "audit.jsonl", IncludeBlocked: true}
+		})
+		close(release)
+		synctest.Wait()
+		if !record.failed || record.id != "" || !strings.Contains(stderr.String(), "took too long") {
+			t.Fatalf("record = %+v, stderr = %q", record, stderr.String())
+		}
+		if written {
+			t.Fatal("a config lookup that completed after the deadline started a write")
+		}
+	})
 }
 
 // explain event refuses names reserved for signed receipts, so an ID recorded

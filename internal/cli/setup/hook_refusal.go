@@ -4,6 +4,7 @@
 package setup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -48,7 +49,9 @@ const hookRecordDeadline = 2 * time.Second
 
 // withinHookDeadline stops waiting for a stuck disk, so the client always gets
 // the refusal. A client that hears nothing in time may run the tool call.
-func withinHookDeadline(write func() error) error {
+func withinHookDeadline(write func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), hookRecordDeadline)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
@@ -56,12 +59,12 @@ func withinHookDeadline(write func() error) error {
 				done <- errors.New("writing to the audit log failed")
 			}
 		}()
-		done <- write()
+		done <- write(ctx)
 	}()
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(hookRecordDeadline):
+	case <-ctx.Done():
 		return errors.New("writing to the audit log took too long")
 	}
 }
@@ -85,6 +88,12 @@ func (h hookRefusals) record(refusal audit.HookRefusal) hookRecord {
 	if !h.logging.RecordsBlockedToFile() {
 		return hookRecord{}
 	}
+	return h.recordWithLogging(refusal, func() config.LoggingConfig { return h.logging })
+}
+
+var errHookRecordingOff = errors.New("hook recording is off")
+
+func (h hookRefusals) recordWithLogging(refusal audit.HookRefusal, loadLogging func() config.LoggingConfig) hookRecord {
 	id := uuid.NewString()
 	refusal.RequestID = id
 	refusal.Client = h.client
@@ -93,7 +102,20 @@ func (h hookRefusals) record(refusal audit.HookRefusal) hookRecord {
 	if write == nil {
 		write = appendHookRefusal
 	}
-	if err := withinHookDeadline(func() error { return write(h.logging.File, refusal) }); err != nil {
+	err := withinHookDeadline(func(ctx context.Context) error {
+		logging := loadLogging()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !logging.RecordsBlockedToFile() {
+			return errHookRecordingOff
+		}
+		return write(logging.File, refusal)
+	})
+	if errors.Is(err, errHookRecordingOff) {
+		return hookRecord{}
+	}
+	if err != nil {
 		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
 		return hookRecord{failed: true}
 	}
@@ -123,12 +145,17 @@ func (h hookRefusals) recordProblem(reason string) hookRecord {
 // recordInputProblem records a refusal made because the hook's own input could
 // not be read. That happens before the config is loaded, so load it here.
 func (h hookRefusals) recordInputProblem(reason string) hookRecord {
-	cfg, err := loadCursorConfig(h.configFile)
-	if err != nil {
+	if h.configFile == "" {
 		return hookRecord{}
 	}
-	h.logging, h.tool = cfg.Logging, hookToolOther
-	return h.recordProblem(reason)
+	h.tool = hookToolOther
+	return h.recordWithLogging(audit.HookRefusal{Scanner: scanner.DecideStructuralLabel, Reason: reason}, func() config.LoggingConfig {
+		cfg, err := loadCursorConfig(h.configFile)
+		if err != nil {
+			return config.LoggingConfig{}
+		}
+		return cfg.Logging
+	})
 }
 
 // lookup is the command that explains one recorded refusal. It names the

@@ -1713,6 +1713,26 @@ func TestParseEventTime_ClockChanges(t *testing.T) {
 	}
 }
 
+func TestParseEventTime_HalfHourClockChange(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Skipf("no time zone data: %v", err)
+	}
+	now := time.Date(2026, 4, 4, 14, 50, 0, 0, time.UTC).In(zone)
+	got, err := parseEventTime("01:45", now)
+	const want = "2026-04-05T01:45:00+11:00"
+	if err != nil || got.Format(time.RFC3339) != want {
+		t.Fatalf("got %v, %v; want %s", got, err, want)
+	}
+
+	now = time.Date(2026, 4, 4, 14, 55, 0, 0, time.UTC).In(zone)
+	window, err := parseEventWindow("01:50", "01:45", now)
+	const wantUntil = "2026-04-05T01:45:00+10:30"
+	if err != nil || window.until.Format(time.RFC3339) != wantUntil {
+		t.Fatalf("until = %v, %v; want %s", window.until, err, wantUntil)
+	}
+}
+
 func TestExplainEventRecent_ReportsTheExactWindow(t *testing.T) {
 	report := recentJSON(t, "--log", writeAuditLines(t, recentAllowedLine), "--since", "2026-03-01T09:00:00.5Z", "--until", "2026-03-01T10:00:00.25Z")
 	if report.Since != "2026-03-01T09:00:00.5Z" || report.Until != "2026-03-01T10:00:00.25Z" {

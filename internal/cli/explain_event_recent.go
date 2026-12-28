@@ -113,12 +113,15 @@ func parseEventWindow(since, until string, now time.Time) (eventWindow, error) {
 			return w, fmt.Errorf("--until: %w", err)
 		}
 		_, dateErr := time.Parse(time.DateOnly, until)
-		_, clockErr := time.Parse("15:04", until)
+		clock, clockErr := time.Parse("15:04", until)
 		switch {
 		case dateErr == nil:
 			w.until = w.until.AddDate(0, 0, 1) // the whole of that day
 		case clockErr == nil && !w.since.IsZero() && w.until.Before(w.since):
-			w.until = w.until.AddDate(0, 0, 1) // the next time the clock shows it
+			w.until = eventClockOccurrence(clock, w.since.In(now.Location()), true)
+			if w.until.IsZero() {
+				return w, errors.New("--until: no matching local clock time")
+			}
 		}
 	}
 	if !w.since.IsZero() && !w.until.IsZero() && !w.until.After(w.since) {
@@ -145,18 +148,50 @@ func parseEventTime(value string, now time.Time) (time.Time, error) {
 		}
 	}
 	if clock, err := time.Parse("15:04", value); err == nil {
-		// A clock change repeats some times and skips others, so check what the
-		// clock really showed, latest first.
-		for daysAgo := range 3 {
-			at := time.Date(now.Year(), now.Month(), now.Day()-daysAgo, clock.Hour(), clock.Minute(), 0, 0, now.Location())
-			for _, shown := range []time.Time{at.Add(time.Hour), at, at.Add(-time.Hour)} {
-				if !shown.After(now) && shown.Hour() == clock.Hour() && shown.Minute() == clock.Minute() {
-					return shown, nil
-				}
-			}
+		if at := eventClockOccurrence(clock, now, false); !at.IsZero() {
+			return at, nil
 		}
 	}
 	return time.Time{}, fmt.Errorf("cannot read %q as a time; use 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\"", value)
+}
+
+// eventClockOccurrence finds the latest showing at or before ref, or the
+// earliest showing strictly after ref when forward is true.
+func eventClockOccurrence(clock, ref time.Time, forward bool) time.Time {
+	loc := ref.Location()
+	day := time.Date(ref.Year(), ref.Month(), ref.Day(), clock.Hour(), clock.Minute(), 0, 0, time.UTC)
+	step := -1
+	if forward {
+		step = 1
+	}
+	for dayOffset := range 3 {
+		wall := day.AddDate(0, 0, step*dayOffset)
+		// Walk the zone intervals that could contain this local time. Round
+		// trips reject skipped times and admit both sides of a repeated time.
+		var best time.Time
+		lastZone := wall.Add(24 * time.Hour)
+		for zone := wall.Add(-24 * time.Hour).In(loc); !zone.After(lastZone); {
+			_, offset := zone.Zone()
+			at := wall.Add(-time.Duration(offset) * time.Second).In(loc)
+			_, end := zone.ZoneBounds()
+			if _, actualOffset := at.Zone(); actualOffset == offset {
+				switch {
+				case forward && at.After(ref) && (best.IsZero() || at.Before(best)):
+					best = at
+				case !forward && !at.After(ref) && (best.IsZero() || at.After(best)):
+					best = at
+				}
+			}
+			if end.IsZero() || !end.After(zone) {
+				break
+			}
+			zone = end
+		}
+		if !best.IsZero() {
+			return best
+		}
+	}
+	return time.Time{}
 }
 
 func (ranks recentRanks) note(raw map[string]any, id string, seq int, blockedOnly bool) {
