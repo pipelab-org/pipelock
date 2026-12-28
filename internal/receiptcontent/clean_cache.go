@@ -142,6 +142,16 @@ func (d *CachedDetector) Scan(ctx context.Context, p *Projection) (Report, error
 	return scanWithCleanCache(ctx, d.Detect, p, d)
 }
 
+// ScanContext runs every view of Scan except fragment reconstruction. It is for
+// text the caller is about to drop: it finds a kept value that only the dropped
+// text marks as a secret. The caller must run Scan on what it keeps.
+func (d *CachedDetector) ScanContext(ctx context.Context, p *Projection) (Report, error) {
+	if d == nil {
+		return Report{}, fmt.Errorf("receiptcontent: cached detector is nil")
+	}
+	return scanViews(ctx, d.Detect, p, d, true)
+}
+
 // matchCleanSubsequence returns the coverage of parts by earlier verified
 // clean tuples of at least maxSize.
 func (d *CachedDetector) matchCleanSubsequence(parts []string, maxSize int) tupleCoverage {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -435,6 +436,21 @@ func (e *Emitter) contentProducer() *receiptcontent.Producer {
 // sanitized before signing and the template is scanned again; anything still
 // flagged is a typed content rejection that leaves the chain untouched.
 func (e *Emitter) scanActionContent(ctx context.Context, tmpl Receipt) (Receipt, *recorder.ContentScan, error) {
+	// Text that reduction drops is never signed. It matters only as context: it
+	// can mark a value as a secret on its own. Check the whole template for that
+	// once. If nothing is flagged, reduce it now, so the full scan below, with its
+	// search for a secret split between fields, reads exactly what is signed.
+	reduced := tmpl
+	reduced.ActionRecord.RecentTaintSources = slices.Clone(tmpl.ActionRecord.RecentTaintSources)
+	if reduceActionTargets(&reduced.ActionRecord) {
+		raw, err := json.Marshal(tmpl)
+		if err != nil {
+			return tmpl, nil, fmt.Errorf("marshal receipt content template: %w", err)
+		}
+		if e.recorder.ReceiptContextClean(ctx, e.contentProducer(), raw) {
+			tmpl = reduced
+		}
+	}
 	redactedOnce := false
 	for {
 		raw, err := json.Marshal(tmpl)

@@ -127,6 +127,23 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	}, nil
 }
 
+// ReceiptContextClean reports whether no view of detail except fragment
+// reconstruction finds anything. The producer uses it on text it is about to
+// drop, and must still pass what it keeps to ScanReceiptContent. False means
+// that the caller has to take the full path, never that detail holds a secret.
+// It is always false when a loaded pattern depends on nearby keywords.
+func (r *Recorder) ReceiptContextClean(ctx context.Context, p *receiptcontent.Producer, detail []byte) bool {
+	if p == nil || r == nil || r.contentCache == nil || r.contentDetector != nil || r.receiptScanner.HasKeywordDLP() {
+		return false
+	}
+	proj, err := p.Project(detail)
+	if err != nil {
+		return false
+	}
+	rep, err := r.contentCache.ScanContext(ctx, proj)
+	return err == nil && ctx.Err() == nil && rep.Clean()
+}
+
 // recorderSessionProducer classifies a recorder session handle on its own.
 // Every entry's SessionID must equal a session this recorder acquired, so the
 // handle is validated once, when it is acquired, instead of on every entry.

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"html"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -1294,4 +1295,11 @@ func (s *keywordDecodeSources) chargedIndex(haystack string, from int, needle st
 		return -1, 0, false
 	}
 	return rel, examined, true
+}
+
+// HasKeywordDLP reports whether any loaded pattern counts a match only near a
+// keyword. For such a pattern, text elsewhere in a record can decide whether a
+// kept value is a secret.
+func (s *Scanner) HasKeywordDLP() bool {
+	return s != nil && slices.ContainsFunc(s.dlpPatterns, func(p *compiledPattern) bool { return p.keywords != nil })
 }
