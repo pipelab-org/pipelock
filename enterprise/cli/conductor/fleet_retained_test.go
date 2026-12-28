@@ -29,6 +29,13 @@ import (
 
 func historyFixture(t *testing.T) (comparisonFixture, historyApproval, core.AuditBatchEnvelope) {
 	t.Helper()
+	return historyRun(t, 0, false)
+}
+
+// Attach at the requested sequence. The observer can miss the signed session
+// opening, but never an ordinary action in a checkpoint span.
+func historyRun(t *testing.T, attachAt uint64, differentBody bool) (comparisonFixture, historyApproval, core.AuditBatchEnvelope) {
+	t.Helper()
 	f := newComparisonFixture(t, 1)
 	o := &f.options
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -58,24 +65,53 @@ func historyFixture(t *testing.T) (comparisonFixture, historyApproval, core.Audi
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: o.recorderDir, SignCheckpoints: true}, nil, priv)
-	if err != nil {
+	record := func(dir, target string, observer recorder.EntryObserver) {
+		t.Helper()
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true, CheckpointInterval: 2}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attachAt == 0 {
+			rec.SetObserver(observer)
+		}
+		e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, Session: o.session, PrivKey: priv, ConfigHash: "example", Principal: "example", Actor: "example"})
+		if err = e.EmitSessionOpen(); err != nil {
+			t.Fatal(err)
+		}
+		emit := func() {
+			t.Helper()
+			if err := e.Emit(receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: "allow", Transport: "fetch", Method: http.MethodGet, Target: target}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if attachAt == 4 {
+			// Sequence 2 closes the first span. Action 3 starts the next.
+			emit()
+			emit()
+		}
+		if attachAt != 0 {
+			rec.SetObserver(observer)
+		}
+		emit()
+		if err := rec.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(o.recorderDir, "https://api.vendor.example/", producer)
+	if err := producer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rec.SetObserver(producer)
-	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, Session: o.session, PrivKey: priv, ConfigHash: "example", Principal: "example", Actor: "example"})
-	if err = e.EmitSessionOpen(); err != nil {
-		t.Fatal(err)
-	}
-	if err = e.Emit(receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: "allow", Transport: "fetch", Method: http.MethodGet, Target: "https://api.vendor.example/"}); err != nil {
-		t.Fatal(err)
-	}
-	if err = errors.Join(rec.Close(), producer.Close()); err != nil {
-		t.Fatal(err)
+	if differentBody {
+		// Another valid signed recording under the same key, session and range.
+		o.recorderDir = t.TempDir()
+		record(o.recorderDir, "https://api.vendor.example/other", nil)
 	}
 	lease, err := q.Claim()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if lease == nil || lease.Batch.Envelope.SeqStart != attachAt {
+		t.Fatal("unexpected historical range")
 	}
 	env := lease.Batch.Envelope
 	if err = env.ValidateForConductorWithPayload(time.Now(), 0, lease.Batch.Payload); !errors.Is(err, core.ErrSkewExceeded) {
@@ -155,7 +191,36 @@ func TestFleetCompareHistoryDuplicate(t *testing.T) {
 	b.BatchID = "different-batch"
 	f.statement.Subject[0].Name = "conductor-audit-batch:org-demo/fleet-demo/follower-demo/different-batch"
 	f.sign(t)
-	refuseHistory(t, f)
+	checkHistoryRefusal(t, f, "history overlaps a different reported batch")
+}
+
+func checkHistoryRefusal(t *testing.T, f comparisonFixture, want string) {
+	t.Helper()
+	_, err := f.run(t, t.Context())
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected %q without verdict, got %v", want, err)
+	}
+}
+
+func TestFleetCompareHistoryCheckpoint(t *testing.T) {
+	t.Run("different signed contents", func(t *testing.T) {
+		f, a, _ := historyRun(t, 0, true)
+		saveApproval(t, f, a)
+		checkHistoryRefusal(t, f, "history does not match the local checkpoint")
+	})
+	t.Run("missing action", func(t *testing.T) {
+		f, a, _ := historyRun(t, 4, false)
+		saveApproval(t, f, a)
+		checkHistoryRefusal(t, f, "history omits a non-opening entry")
+	})
+	t.Run("opening before observer", func(t *testing.T) {
+		f, a, _ := historyRun(t, 1, false)
+		saveApproval(t, f, a)
+		r, err := f.run(t, t.Context())
+		if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.Additional.FetchActions != 1 || r.History.Additional.SessionActions != 0 {
+			t.Fatalf("opening: %+v %v", r.History, err)
+		}
+	})
 }
 
 func refuseHistory(t *testing.T, f comparisonFixture) {
@@ -240,7 +305,7 @@ func TestFleetCompareHistoryFiles(t *testing.T) {
 	path := filepath.Join(dir, a.Records[0]+".json")
 	data := comparisonFile(t, path)
 	writeComparisonFile(t, path, append(data, ' '))
-	refuseHistory(t, f)
+	checkHistoryRefusal(t, f, "does not match the approved digest")
 	writeComparisonFile(t, path, data)
 	other := filepath.Join(t.TempDir(), "same")
 	if err := os.Rename(path, other); err != nil {

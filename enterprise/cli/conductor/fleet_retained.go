@@ -28,6 +28,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
+var (
+	errHistoryOverlap  = errors.New("history overlaps a different reported batch")
+	errHistoryOmission = errors.New("history omits a non-opening entry")
+	errHistoryMismatch = errors.New("history does not match the local checkpoint")
+)
+
 // The operator supplies the scope, current disposition, historical interval
 // and a time when these exact copies were independently observed. Neither
 // the queue nor the signer's own clock can establish those facts.
@@ -133,8 +139,11 @@ func readApprovedHistory(ctx context.Context, p fleetreceipt.Predicate, o fleetC
 			return nil, errors.New("invalid history file digest")
 		}
 		raw, err := comparisonFileBytes(filepath.Join(archive, id+".json"), remaining)
-		if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != id {
-			return nil, fmt.Errorf("cannot verify history copy %d within input limit", i+1)
+		if err != nil {
+			return nil, comparisonReadError(fmt.Sprintf("history record %d", i+1), err)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(raw)) != id {
+			return nil, fmt.Errorf("history copy %d does not match the approved digest", i+1)
 		}
 		remaining -= int64(len(raw))
 		b, err := auditbatcher.DecodeHistoryCopy(raw, ring)
@@ -223,12 +232,12 @@ func (h *verifiedHistory) observe(span comparisonSpan, e recorder.Entry, line []
 		return nil
 	}
 	if item.span.AlreadyInReport != reported {
-		return errors.New("history overlaps a different reported batch")
+		return errHistoryOverlap
 	}
 	skip := item.source.SeqStart == span.first+1
 	if skip && e.Sequence == span.first {
 		if !isSessionOpening(e) {
-			return errors.New("history omits a non-opening entry")
+			return errHistoryOmission
 		}
 		return nil
 	}
@@ -239,7 +248,7 @@ func (h *verifiedHistory) observe(span comparisonSpan, e recorder.Entry, line []
 		return nil
 	}
 	if !span.matches(item.source, skip, h.size, h.digest.Sum(nil)) {
-		return errors.New("history does not match the local checkpoint")
+		return errHistoryMismatch
 	}
 	if !reported {
 		h.Additional.add(h.counts)

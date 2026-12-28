@@ -355,6 +355,9 @@ it. To check a detached encrypted copy, add `--history-approval approval.json`
 and `--history-keyring /secure/offline/queue-keys.json` to the comparison
 above. Use a stopped archive. Keep the private keyring outside the archive.
 Do not point the command at live queue files or submit old batches again.
+If the follower wrote the batch without `conductor.durable_audit_queue_keyring`,
+the copy is plaintext. Omit both history flags and compare the recorder
+with the report directly. The history check accepts only encrypted copies.
 
 Prepare the approval yourself in a directory you control. Never accept an
 approval from the sender. Use your enrollment records to pin the audit
