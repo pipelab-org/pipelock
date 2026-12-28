@@ -656,6 +656,10 @@ func TestCheckedSVGRequiresStatusAndSupportedEncoding(t *testing.T) {
 		{"gbk non-ASCII", http.StatusOK, "image/svg+xml; charset=gbk", []byte(accented), false},
 		{"shift jis ASCII", http.StatusOK, "image/svg+xml; charset=shift_jis", []byte(benignSVGFixture), true},
 		{"shift jis non-ASCII", http.StatusOK, "image/svg+xml; charset=shift_jis", []byte(accented), false},
+		{"shift jis backslash", http.StatusOK, "image/svg+xml; charset=shift_jis", []byte(strings.Replace(benignSVGFixture, "</svg>", `<text>\</text></svg>`, 1)), false},
+		{"shift jis tilde", http.StatusOK, "image/svg+xml; charset=shift_jis", []byte(strings.Replace(benignSVGFixture, "</svg>", `<text>~</text></svg>`, 1)), false},
+		{"shift jis delete", http.StatusOK, "image/svg+xml; charset=shift_jis", []byte(strings.Replace(benignSVGFixture, "</svg>", "<text>\x7f</text></svg>", 1)), false},
+		{"shift jis alias", http.StatusOK, "image/svg+xml; charset=windows-31j", []byte(strings.Replace(benignSVGFixture, "</svg>", `<text>~</text></svg>`, 1)), false},
 		{"iso 2022 jp", 200, "image/svg+xml; charset=iso-2022-jp", []byte(benignSVGFixture), false},
 		{"us-ascii", http.StatusOK, "image/svg+xml; charset=us-ascii", []byte(benignSVGFixture), true},
 		{"latin1", http.StatusOK, `image/svg+xml; charset="ISO-8859-1"`, []byte(benignSVGFixture), true},
@@ -684,6 +688,7 @@ func TestSVGCheckedEncodingTransportParity(t *testing.T) {
 		{"unsupported charset in a later type", "text/plain, image/svg+xml; charset=utf-7", benignSVGFixture, false},
 		{"contradictory document encoding", "image/svg+xml", `<?xml version="1.0" encoding="UTF-16"?>` + benignSVGFixture, false},
 		{"legacy label on plain ASCII", "image/svg+xml; charset=iso-8859-1", benignSVGFixture, true},
+		{"ambiguous shift jis text", "image/svg+xml; charset=shift_jis", strings.Replace(benignSVGFixture, "</svg>", `<text>\~</text></svg>`, 1), false},
 		{"UTF8 BOM preserved", "image/svg+xml", "\xef\xbb\xbf" + benignSVGFixture, true},
 	} {
 		for _, path := range svgResponsePaths {

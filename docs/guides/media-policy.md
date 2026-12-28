@@ -186,9 +186,9 @@ On fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared 
 - `on*` event handler attributes (`onload`, `onclick`, `onerror`, etc.)
 - A reference that fetches something outside the document
 - An animation that changes anything other than the drawing
-- Markup it can't parse, or an encoding other than UTF-8 or UTF-16
+- Markup it can't parse, or a document encoding other than UTF-8 or UTF-16
 
-When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
+When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. Its HTTP charset must agree with the checked bytes. Plain ASCII under a supported web encoding can pass; ambiguous Shift_JIS bytes can't. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
 
 To refuse SVG unless Browser Shield handles it, set
 `deliver_checked_svg: false`. The [full rules](../configuration.md#svg-active-content-hardening)

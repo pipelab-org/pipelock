@@ -18,7 +18,7 @@ import (
 // readsAsUTF8 reports whether a client that honors an HTTP charset label reads
 // body exactly as UTF-8 does. That holds for UTF-8 itself, and for a body of
 // plain ASCII under any other encoding of the WHATWG Encoding standard that
-// gives ASCII bytes their ASCII meaning. ISO-2022-JP, UTF-16 and the standard's
+// gives the bytes in body their ASCII meaning. ISO-2022-JP, UTF-16 and the standard's
 // "replacement" encodings don't, and an unknown label such as UTF-7 proves
 // nothing about how a client decodes.
 func readsAsUTF8(label string, body []byte) bool {
@@ -32,6 +32,15 @@ func readsAsUTF8(label string, body []byte) bool {
 	for _, b := range body {
 		if b >= utf8.RuneSelf {
 			return false
+		}
+		if name == "shift_jis" {
+			// JIS X 0201 maps backslash and tilde to yen and overline in
+			// XML decoders; ICU decoders also remap these control bytes.
+			// None proves the same document across client decoders.
+			switch b {
+			case 0x1a, 0x1c, 0x5c, 0x7e, 0x7f:
+				return false
+			}
 		}
 	}
 	return true
