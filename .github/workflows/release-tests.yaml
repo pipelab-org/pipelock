@@ -151,7 +151,7 @@ jobs:
           # package list, so the first stands for all of them here; the
           # partition check below proves they divide its tests exactly.
           : > "$tmpdir/shards.txt"
-          for shard in proxy-0 scanner-0 mcp-0 mcpsub-0 runtime-0 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7; do
+          for shard in proxy-0 scanner-0 mcp-0 mcpsub-0 runtime-0 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6; do
             if [ -n "$GO_TEST_TAGS" ]; then
               python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$shard"
             else
