@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -27,6 +28,8 @@ type sessionActivity struct {
 
 // maxSessionsCompared bounds the wait in a folder with years of recordings.
 const maxSessionsCompared = 200
+
+const transportAdmissionLayer = "mcp_transport_admission"
 
 // sessionGaps counts the recordings that could hide a later request.
 type sessionGaps struct{ unread, partial, unchecked int }
@@ -77,12 +80,7 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		if limited {
 			gaps.partial++
 		}
-		candidate := sessionActivity{id: id, changed: changed[id]}
-		for _, r := range receipts {
-			if isRequest(r.ActionRecord) && r.ActionRecord.Timestamp.After(candidate.last) {
-				candidate.last = r.ActionRecord.Timestamp
-			}
-		}
+		candidate := sessionActivity{id: id, changed: changed[id], last: lastRequestTime(receipts)}
 		if best.id == "" || candidate.last.After(best.last) ||
 			(candidate.last.IsZero() && best.last.IsZero() && candidate.changed.After(best.changed)) {
 			best = candidate
@@ -92,6 +90,41 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		return best, gaps, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")
 	}
 	return best, gaps, nil
+}
+
+// lastRequestTime reads receipts in chain order. A routine stream outcome
+// follows its admission and shares its action ID, transport, method and target.
+func lastRequestTime(receipts []receipt.Receipt) time.Time {
+	type streamAction struct{ id, transport, method, target string }
+	var last time.Time
+	var admissions map[streamAction]struct{}
+	for _, r := range receipts {
+		ar := r.ActionRecord
+		if strings.HasPrefix(ar.Transport, "mcp_") {
+			action := streamAction{ar.ActionID, ar.Transport, ar.Method, ar.Target}
+			if ar.Layer == transportAdmissionLayer && ar.Verdict == config.ActionForward && ar.ActionID != "" {
+				if admissions == nil {
+					admissions = make(map[streamAction]struct{})
+				}
+				admissions[action] = struct{}{}
+			}
+			if _, admitted := admissions[action]; admitted && isRoutineStreamOutcome(ar) {
+				continue
+			}
+		}
+		if isRequest(ar) && ar.Timestamp.After(last) {
+			last = ar.Timestamp
+		}
+	}
+	return last
+}
+
+func isRoutineStreamOutcome(ar receipt.ActionRecord) bool {
+	if ar.Layer != "outcome" {
+		return false
+	}
+	return (ar.Verdict == config.ActionForward && ar.Pattern == "status=completed bytes=unknown reason=stream_completed") ||
+		(ar.Verdict == config.ActionWarn && ar.Pattern == "status=cancelled bytes=unknown reason="+httpstream.Cancelled)
 }
 
 // isRequest leaves out what Pipelock and its clients record on every start: the
@@ -104,7 +137,7 @@ func isRequest(ar receipt.ActionRecord) bool {
 	if !strings.HasPrefix(ar.Transport, "mcp_") {
 		return true
 	}
-	if ar.Layer == "mcp_transport_admission" && ar.Verdict != config.ActionBlock {
+	if ar.Layer == transportAdmissionLayer && ar.Verdict == config.ActionForward {
 		return false // a connection opened; its calls have their own receipts
 	}
 	switch ar.Target {

@@ -332,3 +332,39 @@ func TestViewSkipsForwardedMCPInitializedNotification(t *testing.T) {
 		t.Fatalf("session = %q, %v, want real-call", got, err)
 	}
 }
+
+func TestLastRequestTimeMCPStreamOutcomes(t *testing.T) {
+	requestTime := time.Now()
+	outcomeTime := requestTime.Add(time.Minute)
+	request := receipt.ActionRecord{Timestamp: requestTime, Target: "office_hours", Transport: "mcp_stdio"}
+	admission := receipt.ActionRecord{
+		ActionID: "stream", Transport: "mcp_ws", Method: "WS", Target: "wss://mcp.vendor.example",
+		Layer: transportAdmissionLayer, Verdict: config.ActionForward,
+	}
+	for _, tc := range []struct {
+		name, verdict, pattern string
+		paired                 bool
+		want                   time.Time
+	}{
+		{"normal cancellation", config.ActionWarn, "status=cancelled bytes=unknown reason=stream_cancelled", true, requestTime},
+		{"normal completion", config.ActionForward, "status=completed bytes=unknown reason=stream_completed", true, requestTime},
+		{"dial error", config.ActionWarn, "status=error bytes=unknown reason=upstream_handshake_failed", true, outcomeTime},
+		{"incomplete", config.ActionWarn, "status=incomplete bytes=unknown reason=incomplete", true, outcomeTime},
+		{"policy block", config.ActionWarn, "status=blocked bytes=unknown reason=policy_blocked", true, outcomeTime},
+		{"unknown", config.ActionWarn, "status=unknown bytes=unknown reason=complete", true, outcomeTime},
+		{"unpaired cancellation", config.ActionWarn, "status=cancelled bytes=unknown reason=stream_cancelled", false, outcomeTime},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := admission
+			outcome.Timestamp, outcome.Layer = outcomeTime, "outcome"
+			outcome.Verdict, outcome.Pattern = tc.verdict, tc.pattern
+			if !tc.paired {
+				outcome.ActionID = "other"
+			}
+			receipts := []receipt.Receipt{{ActionRecord: request}, {ActionRecord: admission}, {ActionRecord: outcome}}
+			if got := lastRequestTime(receipts); !got.Equal(tc.want) {
+				t.Fatalf("last request = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
