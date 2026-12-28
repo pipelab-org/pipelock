@@ -34,8 +34,8 @@ const (
 	// bundle but no accepted audit batch exists for this follower.
 	StateCurrentWithoutBatch FollowerState = "current_without_batch"
 
-	// StateStale means the follower's runtime status or signed applied state
-	// is older than the staleness threshold.
+	// StateStale means the follower is inactive, Conductor reports stale state
+	// or a failed policy apply, or the latest accepted batch is too old.
 	StateStale FollowerState = "stale"
 
 	// StateWrongDigest means the follower is running a bundle hash that does
@@ -187,8 +187,8 @@ type Inputs struct {
 	// Latest accepted audit batch per follower.
 	AuditBatches []controlplane.AuditBatchSummary
 
-	// StaleAfter controls the staleness threshold for runtime status.
-	// Zero means use the default (5 minutes).
+	// StaleAfter is the base interval for evidenceStaleWindow. Zero selects
+	// five minutes. FleetStatus already carries Conductor's runtime health.
 	StaleAfter time.Duration
 }
 
@@ -686,8 +686,8 @@ func batchReceivedAtCurrent(receivedAt, now time.Time, staleAfter time.Duration)
 	return now.Sub(receivedAt) <= evidenceStaleWindow(staleAfter)
 }
 
-// MaxEvidenceStaleAfter is the largest runtime staleness window that can be
-// multiplied by the evidence window without overflowing a time.Duration.
+// MaxEvidenceStaleAfter is the largest base interval that can be multiplied
+// by evidenceStaleWindowMultiple without overflowing a time.Duration.
 func MaxEvidenceStaleAfter() time.Duration {
 	return maxDuration / evidenceStaleWindowMultiple
 }

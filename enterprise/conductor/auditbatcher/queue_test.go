@@ -526,6 +526,11 @@ func TestQueueClaimDoesNotDeadLetterOperationalReadError(t *testing.T) {
 		t.Fatalf("GenerateKey() error = %v", err)
 	}
 	q := openTestQueue(t, Config{})
+	active := enqueueForRecovery(t, q, "already-issued")
+	if _, err := q.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	limit := q.maxPayloadBytes
 	id := "00000000000000000001-batch-operational.json"
 	if err := writeDiskRecord(filepath.Join(q.pendingDir, id), validDiskRecord(signedTestBatch(t, "batch-operational", priv))); err != nil {
 		t.Fatalf("writeDiskRecord() error = %v", err)
@@ -538,6 +543,18 @@ func TestQueueClaimDoesNotDeadLetterOperationalReadError(t *testing.T) {
 	}
 	if errors.Is(err, ErrCorruptRecord) {
 		t.Fatalf("Claim() = %v, must not classify operational error as corrupt", err)
+	}
+	assertStats(t, q, Stats{Inflight: 2})
+	q.maxPayloadBytes = limit
+	lease, err := q.Claim()
+	if err != nil || lease == nil || lease.ID != id {
+		t.Fatalf("unissued claim did not resume: %v", err)
+	}
+	if _, err := q.Claim(); !errors.Is(err, ErrQueueEmpty) {
+		t.Fatalf("another active lease was reclaimed: %v", err)
+	}
+	if err := q.Ack(active); err != nil {
+		t.Fatal(err)
 	}
 	assertStats(t, q, Stats{Inflight: 1})
 }
@@ -1256,7 +1273,8 @@ func TestDurableWriteAndMoveToDeadErrorPaths(t *testing.T) {
 	if err := durableWrite(existingDir, []byte("record")); err == nil || !strings.Contains(err.Error(), "rename temp") {
 		t.Fatalf("durableWrite(existing dir) = %v, want rename error", err)
 	}
-	if err := moveToDead(filepath.Join(t.TempDir(), "missing.json"), filepath.Join(t.TempDir(), "dead.json")); err == nil {
+	q := openTestQueue(t, Config{})
+	if err := q.moveToDeadLocked(filepath.Join(q.inflightDir, "missing.json"), filepath.Join(q.deadDir, "dead.json")); err == nil {
 		t.Fatal("moveToDead(missing source) error = nil, want rename error")
 	}
 }

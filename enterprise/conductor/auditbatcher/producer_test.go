@@ -941,6 +941,87 @@ func TestProducer_ReleaseDroppedPreservesConcurrentDrops(t *testing.T) {
 	}
 }
 
+func TestProducerEnqueueWriteAccounting(t *testing.T) {
+	for _, stage := range []string{"before rename", "after rename", "after rename without metrics"} {
+		t.Run(stage, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := openTestQueue(t, Config{})
+			var sink MetricsSink
+			metrics := &transportMetricsRecorder{}
+			if stage != "after rename without metrics" {
+				sink = metrics
+			}
+			p := newTestProducer(t, q, sink, priv)
+			defer func() { _ = p.Close() }()
+			p.drop(producerDropChannelFull, 1)
+			before := stage == "before rename"
+			if before {
+				restrictDirectoryWrites(t, q.pendingDir)
+				if f, err := os.CreateTemp(q.pendingDir, "probe-*"); err == nil {
+					_ = f.Close()
+					chmodTestFixture(t, q.pendingDir, dirMode)
+					t.Skip("process can write to a read-only directory")
+				} else if !errors.Is(err, os.ErrPermission) {
+					t.Fatal(err)
+				}
+			} else {
+				// Enqueue reads pending before asking for a timestamp.
+				// Permit the write and rename, then fail the directory sync.
+				now := q.now
+				q.now = func() time.Time {
+					q.now = now
+					interruptDirSync(t, q.pendingDir)
+					return now()
+				}
+			}
+			segment := checkpointSegment(0)
+			err = p.enqueueSegment(segment)
+			chmodTestFixture(t, q.pendingDir, dirMode)
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("storage error lost: %v", err)
+			}
+			wantNext := uint64(0)
+			if before {
+				assertStats(t, q, Stats{})
+				wantNext = 2 // prior drop plus this segment's one action
+				if metrics.delivery["drop:"+producerDropEnqueueError] != 1 || metrics.delivery["retry:enqueue_sync"] != 0 {
+					t.Fatalf("before rename: %v", metrics.delivery)
+				}
+			} else {
+				assertStats(t, q, Stats{Pending: 1})
+				if sink != nil && (metrics.delivery["retry:enqueue_sync"] != 1 || metrics.delivery["drop:"+producerDropEnqueueError] != 0) {
+					t.Errorf("after rename: %v", metrics.delivery)
+				}
+				lease, err := q.Claim()
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := lease.Batch.Envelope.Dropped
+				if d.Count != 1 || len(d.Reasons) != 1 || d.Reasons[0].Reason != producerDropChannelFull || lease.RetryCount != 0 {
+					t.Fatalf("first batch: drops=%+v retries=%d", d, lease.RetryCount)
+				}
+				if err := q.Ack(lease.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.enqueueSegment(checkpointSegment(2)); err != nil {
+				t.Fatal(err)
+			}
+			lease, err := q.Claim()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := lease.Batch.Envelope
+			if env.Dropped.Count != wantNext || env.Chain.PreviousSegmentTail != segment[1].Hash {
+				t.Fatalf("next batch: dropped %+v, want %d with the previous checkpoint tail", env.Dropped, wantNext)
+			}
+		})
+	}
+}
+
 func TestProducer_EnqueueSegmentDropPaths(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {

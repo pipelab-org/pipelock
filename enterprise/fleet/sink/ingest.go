@@ -167,6 +167,9 @@ func (h *Handler) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if result.Duplicate {
 		status = "duplicate"
 	}
+	// Wire contract: followers strictly decode this reply in auditbatcher
+	// (rejecting unknown fields and responses larger than maxAuditAckBytes).
+	// Keep this JSON field set fixed for compatibility with shipped followers.
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":         status,
 		"batch_id":       result.Summary.BatchID,

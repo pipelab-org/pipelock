@@ -32,6 +32,42 @@ import (
 
 var sinkTestNow = time.Date(2026, 5, 24, 12, 0, 0, 0, time.UTC)
 
+// Exercise the follower's response decoder against both replies from the
+// actual sink so a wire format change cannot silently strand batches.
+func TestHandler_ConfirmsQueuedBatchAndDuplicate(t *testing.T) {
+	handler, _, priv := testHandler(t)
+	server := httptest.NewTLSServer(handler)
+	defer server.Close()
+	ring, err := auditbatcher.NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := auditbatcher.Open(auditbatcher.Config{Dir: t.TempDir(), Keyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	tr, err := auditbatcher.NewTransport(auditbatcher.TransportConfig{
+		Queue: q, BaseURL: server.URL, Client: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"events":[{"message":"test event"}]}`)
+	env := signedEnvelope(t, "confirmed", 1, 1, payload, priv)
+	for _, name := range []string{"first receipt", "duplicate"} {
+		if _, err := q.Enqueue(auditbatcher.Batch{Envelope: env, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.DeliverOnce(t.Context()); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if s, err := q.Stats(); err != nil || s != (auditbatcher.Stats{}) {
+			t.Fatalf("%s: queue %+v, error %v", name, s, err)
+		}
+	}
+}
+
 func TestHandler_AcceptsSignedBatchAndListsMetadata(t *testing.T) {
 	handler, _, priv := testHandler(t)
 	payload := []byte(`{"events":[{"message":"clean audit event"}]}`)

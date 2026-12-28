@@ -96,3 +96,102 @@ func TestStamperRefusesDuplicatesAndUnmarshalable(t *testing.T) {
 		t.Fatalf("unmarshalable receipt error = %v", err)
 	}
 }
+
+type durablePlainRecorder struct {
+	events *[]string
+}
+
+func (r *durablePlainRecorder) Record(recorder.Entry) error {
+	*r.events = append(*r.events, "record")
+	return nil
+}
+
+func (r *durablePlainRecorder) RecordDurable(recorder.Entry) error {
+	*r.events = append(*r.events, "record_durable")
+	return nil
+}
+
+type stubContentRecorder struct {
+	events *[]string
+}
+
+func (r *stubContentRecorder) Record(recorder.Entry) error {
+	*r.events = append(*r.events, "record")
+	return nil
+}
+
+func (r *stubContentRecorder) ScanReceiptContent(context.Context, *receiptcontent.Producer, []byte) (receiptcontent.Report, *recorder.ContentScan, error) {
+	return receiptcontent.Report{}, &recorder.ContentScan{}, nil
+}
+
+func (r *stubContentRecorder) BindReceiptContent(*recorder.ContentScan, *receiptcontent.Producer, []byte) (recorder.ReceiptScan, error) {
+	return recorder.ReceiptScan{}, nil
+}
+
+func (r *stubContentRecorder) RecordWithReceiptScan(recorder.Entry, *recorder.ReceiptScan) error {
+	*r.events = append(*r.events, "record_scan")
+	return nil
+}
+
+func (r *stubContentRecorder) RecordDurableWithReceiptScan(recorder.Entry, *recorder.ReceiptScan) error {
+	*r.events = append(*r.events, "record_durable_scan")
+	return nil
+}
+
+func TestAppendPrescannedPreAdvanceFallbackRecordersAdvanceBeforeWrite(t *testing.T) {
+	ctx := context.Background()
+
+	// Non-durable plain EntryRecorder must refuse durable writes without advancing.
+	advanced := false
+	if _, err := testProducerStamper.AppendPrescannedPreAdvance(ctx, &plainRecorder{}, "s", v2Receipt(), true, nil, func() {
+		advanced = true
+	}); !errors.Is(err, ErrNoDurableRecorder) || advanced {
+		t.Fatalf("non-durable plain recorder err=%v advanced=%t, want ErrNoDurableRecorder without advance", err, advanced)
+	}
+
+	cases := []struct {
+		name      string
+		durable   bool
+		makeRec   func(*[]string) EntryRecorder
+		wantWrite string
+	}{
+		{
+			name:      "plain_buffered",
+			durable:   false,
+			makeRec:   func(ev *[]string) EntryRecorder { return &durablePlainRecorder{events: ev} },
+			wantWrite: "record",
+		},
+		{
+			name:      "plain_durable",
+			durable:   true,
+			makeRec:   func(ev *[]string) EntryRecorder { return &durablePlainRecorder{events: ev} },
+			wantWrite: "record_durable",
+		},
+		{
+			name:      "content_buffered",
+			durable:   false,
+			makeRec:   func(ev *[]string) EntryRecorder { return &stubContentRecorder{events: ev} },
+			wantWrite: "record_scan",
+		},
+		{
+			name:      "content_durable",
+			durable:   true,
+			makeRec:   func(ev *[]string) EntryRecorder { return &stubContentRecorder{events: ev} },
+			wantWrite: "record_durable_scan",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			rec := tc.makeRec(&events)
+			if _, err := testProducerStamper.AppendPrescannedPreAdvance(ctx, rec, "s", v2Receipt(), tc.durable, nil, func() {
+				events = append(events, "advance")
+			}); err != nil {
+				t.Fatalf("AppendPrescannedPreAdvance: %v", err)
+			}
+			if len(events) != 2 || events[0] != "advance" || events[1] != tc.wantWrite {
+				t.Fatalf("events = %v, want [advance %s]", events, tc.wantWrite)
+			}
+		})
+	}
+}

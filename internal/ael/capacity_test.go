@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -633,5 +635,129 @@ func TestCapacityStopPreservesFirstCause(t *testing.T) {
 		if first == nil && err.Error() != ErrCapacity.Error() {
 			t.Fatalf("unexpected stream limit diagnostic: %v", err)
 		}
+	}
+}
+
+func TestNativeUnleasedAppendReservesPastActiveLease(t *testing.T) {
+	var missingLease *Lease
+	if missingLease.ReceiptOwner() != nil {
+		t.Fatal("nil lease returned a receipt owner")
+	}
+	var nilRecord *PreparedRecord
+	if err := nilRecord.ReserveStorage(); err != nil {
+		t.Fatalf("nil prepared record reserve = %v, want nil", err)
+	}
+
+	e, dir, signer := newIncrementalRun(t)
+	activity := Activity{Class: "read", Direction: "in", ID: "example"}
+	bound := ActivityRecordLimit(len(activity.Class), len(activity.ID))
+
+	allowReserve := true
+	e.SetReserveForTest(func(_ *os.File, _, _ int64) error {
+		if !allowReserve {
+			return syscall.ENOSPC
+		}
+		return nil
+	})
+
+	lease, err := e.Reserve(3, bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	owner := lease.ReceiptOwner()
+	if owner == nil {
+		t.Fatal("active lease missing receipt owner")
+	}
+	split, err := lease.Split(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if split.ReceiptOwner() != owner {
+		t.Fatal("split lease did not share its parent receipt owner")
+	}
+	split.Release()
+
+	// Back the active lease on disk and append one slot so e.allocated > 0
+	// and e.reserved > 0 while no prepared record is pending.
+	leasedRec, err := e.PrepareActivity(activity, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leasedRec.ReserveStorage(); err != nil {
+		t.Fatalf("leased ReserveStorage: %v", err)
+	}
+	if err := leasedRec.Append(true); err != nil {
+		t.Fatalf("first leased append: %v", err)
+	}
+	if err := leasedRec.ReserveStorage(); !errors.Is(err, ErrInvalidLease) {
+		t.Fatalf("appended ReserveStorage = %v, want %v", err, ErrInvalidLease)
+	}
+
+	// An unleased record larger than the remaining slack past e.allocated must
+	// reserve past e.written + e.reserved + size + maxCloseBytes and fail
+	// closed with recorder.ErrReservation when storage is refused.
+	unleasedActivity := Activity{Class: "read", Direction: "in", ID: strings.Repeat("u", 2048)}
+	allowReserve = false
+	if _, err := e.PrepareActivity(unleasedActivity, nil); !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("unleased prepare with refused space = %v, want wrapped ErrReservation/ENOSPC", err)
+	}
+
+	allowReserve = true
+	unleasedRec, err := e.PrepareActivity(unleasedActivity, nil)
+	if err != nil {
+		t.Fatalf("unleased prepare after space returned: %v", err)
+	}
+	if err := unleasedRec.Append(true); err != nil {
+		t.Fatalf("unleased append: %v", err)
+	}
+
+	leasedRec, err = e.PrepareActivity(activity, lease)
+	if err != nil {
+		t.Fatalf("leased prepare after unleased refusal: %v", err)
+	}
+	if err := leasedRec.Append(true); err != nil {
+		t.Fatalf("leased append: %v", err)
+	}
+	lease.Release()
+	if err := e.EmitClose(); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := VerifyRun(dir, incrementalRunID, signer); err != nil || head.RecordCount != 5 {
+		t.Fatalf("verified run head=%+v err=%v", head, err)
+	}
+
+	// Unleased ReserveStorage on a fresh run must include r.size and wrap
+	// storage refusal as recorder.ErrReservation without closing the writer.
+	e2, dir2, signer2 := newIncrementalRun(t)
+	var requestedEnd int64
+	e2.SetReserveForTest(func(_ *os.File, offset, length int64) error {
+		requestedEnd = offset + length
+		return syscall.ENOSPC
+	})
+	unleased2, err := e2.PrepareActivity(activity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unleased2.ReserveStorage(); !errors.Is(err, recorder.ErrReservation) || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("unleased ReserveStorage refusal = %v, want wrapped ErrReservation/ENOSPC", err)
+	}
+	// The close allowance alone also forces an allocation, so check that
+	// the request covers this record as well.
+	if want := e2.written + unleased2.size + maxCloseBytes; requestedEnd != want {
+		t.Fatalf("unleased reservation end = %d, want %d", requestedEnd, want)
+	}
+	e2.SetReserveForTest(func(_ *os.File, _, _ int64) error { return nil })
+	if err := unleased2.ReserveStorage(); err != nil {
+		t.Fatalf("unleased ReserveStorage after space returned: %v", err)
+	}
+	if err := unleased2.Append(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e2.EmitClose(); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := VerifyRun(dir2, incrementalRunID, signer2); err != nil || head.RecordCount != 3 {
+		t.Fatalf("second verified run head=%+v err=%v", head, err)
 	}
 }
