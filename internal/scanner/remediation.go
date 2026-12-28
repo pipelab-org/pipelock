@@ -74,6 +74,8 @@ const (
 	AuditBudgetTruncated                   = "budget_truncated"
 	AuditTLSResponseBlocked                = "tls_response_blocked"
 	AuditSessionDeny                       = "session_deny"
+	AuditRequestScanCapacity               = "request_scan_inflight_budget"
+	AuditTunnelCapacity                    = "tunnel_capacity"
 	AuditTLSHandshakeError                 = "tls_handshake_error"
 	AuditTLSAuthorityMismatch              = "tls_authority_mismatch"
 )
@@ -85,6 +87,13 @@ const (
 	DecideInjectionLabel  = "injection"
 	DecidePolicyLabel     = "policy"
 	DecideStructuralLabel = "decide"
+)
+
+// These reasons share a scanner label with a per-minute ceiling but are fixed
+// by a different setting, so guidance is chosen from the whole reason prefix.
+const (
+	RequestBodyTooLargePrefix = "request body Content-Length "
+	WebSocketCapacityReason   = "too many active WebSocket connections"
 )
 
 // IncompleteFileGovernedSuffix is the terminal clause of an unread-upload
@@ -394,6 +403,14 @@ var remediationGuidance = map[string]RemediationGuidance{
 		OperatorKnob: "Core SSRF blocks private/loopback/link-local IP literals as an immutable floor. `ssrf.ip_allowlist` can exempt a specific private or loopback address, but cloud-metadata, link-local, and multicast addresses are non-overridable — no allowlist entry exempts them. There is no way to disable the floor wholesale.",
 		Immutable:    true,
 		AgentReason:  protectedAddressAgentReason,
+	},
+	AuditRequestScanCapacity: {
+		OperatorKnob: "Too many uploads were being checked at once. Retry in a moment. If this happens often, raise `reverse_proxy.max_inflight_scan_bytes`. It must be at least `request_body_scanning.max_body_bytes`, and three times that for a compressed upload.",
+		AgentReason:  protectiveCeilingAgentReason,
+	},
+	AuditTunnelCapacity: {
+		OperatorKnob: "Too many connections were open through Pipelock at once. Close some and retry. The limit is fixed; no setting changes it.",
+		AgentReason:  protectiveCeilingAgentReason,
 	},
 	ScannerRateLimit: {
 		OperatorKnob: "This is a protective ceiling, not a threat detection. It counts requests per base domain, so every subdomain of a site shares one budget. Raise `fetch_proxy.monitoring.max_requests_per_minute`, retry after the window, or with named agent profiles (Pro) raise it for one agent with `agents.<name>.rate_limit.max_requests_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings, so set `max_data_per_minute` there too if one is configured.",
@@ -988,6 +1005,18 @@ func subdomainReasonGuidance(reason string) (RemediationGuidance, bool) {
 func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	nested := reason
 	reason = stripNestedURLReasonPrefix(reason)
+	switch {
+	case label == ScannerDataBudget && strings.HasPrefix(reason, RequestBodyTooLargePrefix):
+		return RemediationGuidance{
+			OperatorKnob: "The upload is larger than Pipelock is set to check. Send it in smaller requests, or raise `request_body_scanning.max_body_bytes`.",
+			AgentReason:  protectiveCeilingAgentReason,
+		}, true
+	case label == ScannerRateLimit && reason == WebSocketCapacityReason:
+		return RemediationGuidance{
+			OperatorKnob: "Too many WebSocket connections were open at once. Close some and retry, or raise `websocket_proxy.max_concurrent_connections`.",
+			AgentReason:  protectiveCeilingAgentReason,
+		}, true
+	}
 	if label == AuditTaintPolicy {
 		code, _, _ := strings.Cut(reason, " ")
 		if code == "task_permission_required" || code == "task_action_unavailable" ||

@@ -839,7 +839,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// Check tunnel capacity
 	sem := getTunnelSemaphore()
 	if !sem.TryAcquire() {
-		p.logger.LogBlockedDetail(targetCtx, "tunnel_capacity", "too many active tunnels", audit.BlockDetail{Class: audit.BlockClassProtective})
+		p.logger.LogBlockedDetail(targetCtx, scanner.AuditTunnelCapacity, "too many active tunnels", audit.BlockDetail{Class: audit.BlockClassProtective})
 		writeBlockedError(w,
 			blockInfoFor(blockreason.RateLimit, "tunnel_capacity").WithRequestID(requestID),
 			"too many active tunnels", http.StatusServiceUnavailable)

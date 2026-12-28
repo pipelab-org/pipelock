@@ -26,6 +26,15 @@ type submitProfileGateResult struct {
 	Reason string
 }
 
+// auditReason is Reason without the request path. This gate runs before any
+// secret check, so the path may hold a secret that must not reach a log.
+func (g submitProfileGateResult) auditReason() string {
+	if strings.HasPrefix(g.Reason, submitProfilePathReason) {
+		return submitProfilePathReason + " not in allowed_paths"
+	}
+	return g.Reason
+}
+
 func submitProfileAllow() submitProfileGateResult {
 	return submitProfileGateResult{Allowed: true}
 }
@@ -117,7 +126,7 @@ func evaluateSubmitProfileGate(cfg *config.Config, r *http.Request) submitProfil
 		return submitProfileDeny(
 			http.StatusNotFound,
 			blockInfoFor(blockreason.BadRequest, scannerLabelSubmitProfile),
-			"submit profile: path "+canonicalPath+" not in allowed_paths",
+			submitProfilePathReason+" "+canonicalPath+" not in allowed_paths",
 		)
 	}
 
@@ -207,6 +216,9 @@ func submitProfileRawPathRejection(rawPath string) (string, bool) {
 	}
 	return "", true
 }
+
+// submitProfilePathReason starts the only gate reason that quotes the request.
+const submitProfilePathReason = "submit profile: path"
 
 // scannerLabelSubmitProfile is the scanner-layer label used in receipts
 // and block headers for submit-profile-originated denials.

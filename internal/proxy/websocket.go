@@ -712,10 +712,10 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Check connection semaphore.
 	sem := getWSSemaphore(cfg.WebSocketProxy.MaxConcurrentConnections)
 	if !sem.TryAcquire() {
-		log.LogBlockedDetail(actx, scanner.ScannerRateLimit, "too many active WebSocket connections", audit.BlockDetail{Class: audit.BlockClassProtective})
+		log.LogBlockedDetail(actx, scanner.ScannerRateLimit, scanner.WebSocketCapacityReason, audit.BlockDetail{Class: audit.BlockClassProtective})
 		writeBlockedError(w,
 			blockInfoFor(blockreason.RateLimit, scanner.ScannerRateLimit).WithRequestID(requestID),
-			"too many active WebSocket connections", http.StatusServiceUnavailable)
+			scanner.WebSocketCapacityReason, http.StatusServiceUnavailable)
 		return
 	}
 	defer sem.Release()

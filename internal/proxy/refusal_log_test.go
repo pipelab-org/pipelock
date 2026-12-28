@@ -22,6 +22,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
+// refusalTestSecret stands in for a credential in a refused request.
+var refusalTestSecret = "AKIA" + "IOSFODNN7" + "EXAMPLE"
+
 func bufferLogger(t *testing.T) (*audit.Logger, *bytes.Buffer) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -39,6 +42,11 @@ func requireLoggedRefusal(t *testing.T, log *bytes.Buffer, resp *httptest.Respon
 	id := resp.Header().Get(blockreason.HeaderRequestID)
 	if resp.Code < http.StatusBadRequest || id == "" {
 		t.Fatalf("status = %d, request ID = %q, want a refusal: %s", resp.Code, id, resp.Body.String())
+	}
+	// Most of these refusals come before any secret check, so nothing the
+	// caller sent may reach the log.
+	if strings.Contains(log.String(), refusalTestSecret) {
+		t.Fatalf("the log holds a secret from the request:\n%s", log.String())
 	}
 	var found []string
 	for line := range strings.Lines(log.String()) {
@@ -60,17 +68,17 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 		cfg.CrossRequestDetection.Enabled = false
 	}
 	for _, tc := range []struct {
-		name, method, target string
-		body                 string
-		configure            func(*config.Config)
-		prepare              func(*ReverseProxyHandler)
-		want                 string
+		name, method, body string
+		afterSecretCheck   bool
+		configure          func(*config.Config)
+		prepare            func(*ReverseProxyHandler)
+		want               string
 	}{
-		{name: "body too large", body: "0123456789", configure: func(cfg *config.Config) {
+		{name: "body too large", body: "0123456789", afterSecretCheck: true, configure: func(cfg *config.Config) {
 			cfg.RequestBodyScanning.Enabled = true
 			cfg.RequestBodyScanning.MaxBodyBytes = 4
 		}, want: scanner.ScannerDataBudget},
-		{name: "scan memory in use", body: "0123456789", configure: func(cfg *config.Config) {
+		{name: "scan memory in use", body: "0123456789", afterSecretCheck: true, configure: func(cfg *config.Config) {
 			cfg.RequestBodyScanning.Enabled = true
 		}, prepare: func(rp *ReverseProxyHandler) {
 			rp.requestScanBudget.inflightBytes.Store(1 << 50)
@@ -83,6 +91,10 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			cfg.MediationEnvelope.VerifyInbound.Enabled = true
 			rp.cfgPtr.Store(cfg)
 		}, want: blockLayerMediationEnvelope},
+		{name: "submit path", configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+			cfg.ReverseProxy.AllowedMethods = []string{http.MethodPost}
+		}, want: scannerLabelSubmitProfile},
 		{name: "submit profile", method: http.MethodDelete, configure: func(cfg *config.Config) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 		}, want: scannerLabelSubmitProfile},
@@ -102,7 +114,11 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			if method == "" {
 				method = http.MethodPost
 			}
-			resp := reverseParityRequest(t, rp, method, "http://reverse.example/x", "192.0.2.10:5555", []byte(tc.body))
+			target := "http://reverse.example/x"
+			if !tc.afterSecretCheck {
+				target += "/" + refusalTestSecret + "?k=" + refusalTestSecret
+			}
+			resp := reverseParityRequest(t, rp, method, target, "192.0.2.10:5555", []byte(tc.body))
 			requireLoggedRefusal(t, log, resp, tc.want)
 		})
 	}
@@ -132,10 +148,10 @@ func TestReverseTaintAskIsLogged(t *testing.T) {
 // handler looks at its target.
 func TestEarlyRefusalIsLoggedOnEveryRoute(t *testing.T) {
 	for _, tc := range []struct{ name, method, target string }{
-		{"fetch", http.MethodGet, "/fetch?url=https://api.vendor.example/"},
-		{"forward", http.MethodGet, "http://api.vendor.example/"},
+		{"fetch", http.MethodGet, "/fetch?url=https://api.vendor.example/" + refusalTestSecret},
+		{"forward", http.MethodGet, "http://api.vendor.example/" + refusalTestSecret + "?k=" + refusalTestSecret},
 		{"connect", http.MethodConnect, "api.vendor.example:443"},
-		{"websocket", http.MethodGet, "/ws?url=wss://api.vendor.example/"},
+		{"websocket", http.MethodGet, "/ws?url=wss://api.vendor.example/" + refusalTestSecret},
 	} {
 		for _, want := range []string{scannerLabelUnavailable, blockLayerMediationEnvelope} {
 			t.Run(tc.name+"/"+want, func(t *testing.T) {

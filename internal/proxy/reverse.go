@@ -59,7 +59,7 @@ const (
 	scanDirectionResponse = "response"
 
 	mediaUnscannedOutcome                 = "media_passthrough_unscanned"
-	reverseRequestScanInflightBudgetLabel = "request_scan_inflight_budget"
+	reverseRequestScanInflightBudgetLabel = scanner.AuditRequestScanCapacity
 )
 
 // ReverseProxyBlockResponse is the JSON error body returned when the reverse
@@ -1130,7 +1130,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// allowlist, exact-path match, raw-path canonicality, body cap) are
 	// applied before generic checks.
 	if gate := evaluateSubmitProfileGate(cfg, r); !gate.Allowed {
-		logRefusal(scannerLabelSubmitProfile, gate.Reason, "")
+		logRefusal(scannerLabelSubmitProfile, gate.auditReason(), "")
 		rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(gate.Status))
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scannerLabelSubmitProfile)
 		writeReverseProxyBlock(w, gate.Status, gate.Block.WithRequestID(requestID), gate.Reason)
@@ -1473,7 +1473,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if r.Body != nil && (r.ContentLength != 0 || len(r.Trailer) > 0) && cfg.RequestBodyScanning.Enabled {
 		maxBytes := reverseRequestScanMaxBytes(cfg)
 		if r.ContentLength > int64(maxBytes) {
-			reason := fmt.Sprintf("request body Content-Length %d exceeds max_body_bytes (%d)", r.ContentLength, maxBytes)
+			reason := fmt.Sprintf(scanner.RequestBodyTooLargePrefix+"%d exceeds max_body_bytes (%d)", r.ContentLength, maxBytes)
 			logRefusal(scanner.ScannerDataBudget, reason, audit.BlockClassProtective)
 			rp.metrics.RecordReverseProxyRequest(r.Method, strconv.Itoa(http.StatusRequestEntityTooLarge))
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scanner.ScannerDataBudget)
