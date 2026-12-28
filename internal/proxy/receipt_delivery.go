@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -30,20 +31,32 @@ type v3DeliveryWriter struct {
 	// Only the forward audit needs the size of a replacement on denial.
 	forwardRefusal *responseDeliveryWriter
 
-	proxy    *Proxy
-	cfg      *config.Config
-	request  *http.Request
-	options  receipt.EmitOpts
-	token    *proxyEffectToken
-	card     *proxyEffectToken
-	denied   error
-	writeErr error
-	status   int
-	length   int64
-	written  int64
-	framed   bool
-	hijacked bool
-	cancel   context.CancelCauseFunc
+	proxy       *Proxy
+	cfg         *config.Config
+	request     *http.Request
+	options     receipt.EmitOpts
+	token       *proxyEffectToken
+	card        *proxyEffectToken
+	denied      error
+	writeErr    error
+	status      int
+	length      int64
+	written     int64
+	framed      bool
+	hijacked    bool
+	blockLogged atomic.Bool
+	cancel      context.CancelCauseFunc
+}
+
+func (w *v3DeliveryWriter) claimBlockLog() bool {
+	return w == nil || w.blockLogged.CompareAndSwap(false, true)
+}
+
+func claimReceiptDeliveryBlockLog(w http.ResponseWriter) bool {
+	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		return delivery.claimBlockLog()
+	}
+	return true
 }
 
 func (p *Proxy) startReceiptDelivery(w http.ResponseWriter, r *http.Request, cfg *config.Config, source receipt.EmitOpts) (http.ResponseWriter, func()) {
@@ -72,7 +85,9 @@ func (w *v3DeliveryWriter) admit(opts receipt.EmitOpts) (*proxyEffectToken, erro
 func (w *v3DeliveryWriter) deny(err error) {
 	w.activity.refuseDelivery(w.request.Context(), err)
 	w.denied = err
-	logReceiptAdmissionBlock(w.request.Context(), w.auditLogger, w.auditContext, err, receiptEmissionFailedLayer)
+	if w.auditLogger != nil && !isReceiptAdmissionClientCancel(w.request.Context(), err) && w.claimBlockLog() {
+		w.auditLogger.LogBlocked(w.auditContext, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
 	clear(w.Header())
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)

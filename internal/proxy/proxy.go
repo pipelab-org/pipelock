@@ -2203,10 +2203,10 @@ func (p *Proxy) recordRequiredReceiptBlock(err error, transport string) {
 
 // logResponseReceiptBlock records a response withheld because its required
 // receipt could not be written. "pipelock explain event" needs the blocked line.
-func (p *Proxy) logResponseReceiptBlock(actx audit.LogContext, err error, transport string) {
+func (p *Proxy) logResponseReceiptBlock(logger *audit.Logger, actx audit.LogContext, err error, transport string) {
 	p.recordRequiredReceiptBlock(err, transport)
-	if p != nil && p.logger != nil {
-		p.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	if logger != nil {
+		logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
 	}
 }
 
@@ -5020,7 +5020,7 @@ func (p *Proxy) recordShieldIntervention(summary *receipt.ShieldSummary, cfg *co
 }
 
 func (p *Proxy) shieldReceiptBlock(actx audit.LogContext, err error, transport string) *shieldBlockResult {
-	p.logResponseReceiptBlock(actx, err, transport)
+	p.logResponseReceiptBlock(p.logger, actx, err, transport)
 	return &shieldBlockResult{info: blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
 }
 
@@ -7506,7 +7506,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportFetch, Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent}, selectedReceiptShard))
 		if cfg.FlightRecorder.RequireReceipts {
 			if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
-				p.logResponseReceiptBlock(actx, err, TransportFetch)
+				p.logResponseReceiptBlock(log, actx, err, TransportFetch)
 				writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 				outcomeStatus, outcomeReason = strconv.Itoa(http.StatusForbidden), receiptEmissionFailedLayer
 				return
@@ -8033,7 +8033,7 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if cfg.FlightRecorder.RequireReceipts {
 		err := p.confirmResponseDecision(cfg, evidence, reqCtx)
 		if err != nil {
-			p.logResponseReceiptBlock(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), err, TransportFetch)
+			p.logResponseReceiptBlock(log, newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), err, TransportFetch)
 			writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
 				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 			return true, "", true, receiptEmissionFailedLayer

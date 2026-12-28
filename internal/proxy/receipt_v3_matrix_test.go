@@ -1086,9 +1086,15 @@ func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
 			}
 			front.Close() // wait for the HTTP handler to finish logging
-			loggedID := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
-			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || loggedID != want {
-				t.Fatalf("blocked line request ID = %q, want response ID %q", loggedID, want)
+			entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || entry["request_id"] != want {
+				t.Fatalf("blocked line request ID = %v, want response ID %q", entry["request_id"], want)
+			}
+			if entry["client_ip"] != testLoopbackIP {
+				t.Fatalf("blocked line client_ip = %v, want %q", entry["client_ip"], testLoopbackIP)
+			}
+			if gotURL, _ := entry["url"].(string); !strings.HasSuffix(gotURL, "/[redacted]") {
+				t.Fatalf("blocked line url = %q, want redacted URL", gotURL)
 			}
 			if tc.checkAudit {
 				checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
@@ -2359,7 +2365,7 @@ func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
 			p.logger = logger
 			relay := &wsRelay{
 				proxy: p, cfg: p.CurrentConfig(), requestID: "req-ws-frame",
-				targetURL: "ws://api.vendor.example", clientIP: testLoopbackIP,
+				targetURL: "ws://api.vendor.example/chat?token=secret", clientIP: testLoopbackIP,
 			}
 			err := relay.writeReceiptFrame(t.Context(), boundary, func() error {
 				t.Fatal("frame was written despite the receipt failure")
@@ -2372,11 +2378,218 @@ func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
 			if boundary == boundaryDownstreamDelivery {
 				layer = receiptEmissionFailedLayer
 			}
-			if id := requireOneBlockedLine(t, logs.String(), layer); id != relay.requestID {
-				t.Fatalf("blocked line request ID = %q, want %q", id, relay.requestID)
+			entry := requireOneBlockedEntry(t, logs.String(), layer)
+			if entry["request_id"] != relay.requestID || entry["client_ip"] != testLoopbackIP || entry["url"] != "ws://api.vendor.example/[redacted]" {
+				t.Fatalf("blocked entry = %+v", entry)
 			}
 		})
 	}
+	t.Run("both directions log once", func(t *testing.T) {
+		p, writer, _, _ := newTestV3HTTPProxy(t, TransportWS, true, nil)
+		if err := writer.Close(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		logger, logs, _ := identityAuditLogger(t)
+		p.logger = logger
+		relay := &wsRelay{
+			proxy: p, cfg: p.CurrentConfig(), requestID: "req-ws-both",
+			targetURL: "ws://api.vendor.example/chat", clientIP: testLoopbackIP,
+		}
+		if err := relay.writeReceiptFrame(t.Context(), boundaryUpstreamSend, func() error { return nil }); err == nil {
+			t.Fatal("expected upstream frame receipt failure")
+		}
+		if err := relay.writeReceiptFrame(t.Context(), boundaryDownstreamDelivery, func() error { return nil }); err == nil {
+			t.Fatal("expected downstream frame receipt failure")
+		}
+		requireOneBlockedEntry(t, logs.String(), blockLayerReceiptEmission)
+	})
+}
+
+func TestV3SSEWarnPersistentReceiptFailureLogsOnce(t *testing.T) {
+	for _, surface := range []string{TransportForward, TransportReverse} {
+		t.Run(surface, func(t *testing.T) {
+			var writes atomic.Int32
+			fault := func(dir, pattern string) (v3.StreamFile, error) {
+				file, err := os.CreateTemp(dir, pattern)
+				if err != nil {
+					return nil, err
+				}
+				return &v3PersistentAppendFaultFile{File: file, writes: &writes, failFrom: 4}, nil
+			}
+			p, _, _, _ := newTestV3HTTPProxy(t, surface, true, fault, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+				cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: "POLICY_MARKER"}}
+			})
+			logger, logs, _ := identityAuditLogger(t)
+			if surface != TransportReverse {
+				p.logger = logger
+			}
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(headerContentType, "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"text\":\"POLICY_MARKER\"}\n\n")
+			}))
+			defer origin.Close()
+			var handler http.Handler = http.HandlerFunc(p.handleForwardHTTP)
+			if surface == TransportReverse {
+				target, err := url.Parse(origin.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reverse := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), logger, metrics.New(), nil, nil, nil)
+				reverse.SetOwnerProxy(p)
+				handler = reverse
+			}
+			front := newIPv4Server(t, handler)
+			defer front.Close()
+			client, target := proxyClient(front.Listener.Addr().String()), origin.URL
+			if surface == TransportReverse {
+				client, target = front.Client(), front.URL
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			checkResponseReceiptRefusal(t, resp)
+			front.Close()
+			entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+			if want := resp.Header.Get(blockreason.HeaderRequestID); want == "" || entry["request_id"] != want {
+				t.Fatalf("blocked entry = %+v, want request_id %q", entry, want)
+			}
+		})
+	}
+}
+
+type v3PersistentAppendFaultFile struct {
+	*os.File
+	writes   *atomic.Int32
+	failFrom int32
+}
+
+func (f *v3PersistentAppendFaultFile) Write(data []byte) (int, error) {
+	if f.writes.Add(1) >= f.failFrom {
+		return 0, errors.New("persistent append failed")
+	}
+	return f.File.Write(data)
+}
+
+func TestV3ReceiptAdmissionJoinedWriterErrorStillLoggedOnCancel(t *testing.T) {
+	logger, logs, _ := identityAuditLogger(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	actx := newHTTPAuditContext(ctx, logger, httpAuditEvent{
+		Method: http.MethodGet, TargetURL: "https://api.vendor.example/x", ClientIP: testLoopbackIP, RequestID: "req-joined",
+	})
+	logReceiptAdmissionBlock(ctx, logger, actx, errors.Join(context.Canceled, v3.ErrActionPersistStarted, v3.ErrEffectNotReleased), receiptEmissionFailedLayer)
+	if strings.Contains(logs.String(), `"event":"blocked"`) {
+		t.Fatalf("clean client cancel logged as receipt block: %s", logs)
+	}
+	logReceiptAdmissionBlock(ctx, logger, actx, errors.Join(context.Canceled, v3.ErrWriterUnavailable), receiptEmissionFailedLayer)
+	entry := requireOneBlockedEntry(t, logs.String(), receiptEmissionFailedLayer)
+	if entry["request_id"] != "req-joined" {
+		t.Fatalf("blocked entry = %+v", entry)
+	}
+}
+
+func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
+	t.Run("connect post-dial", func(t *testing.T) {
+		// Append 1: open, 2: tunnel_open intent, 3: tunnel_open confirmed, 4: downstream_delivery intent (fail).
+		p, _, _, _ := newTestV3HTTPProxy(t, TransportConnect, true, v3AppendFault(4, true), func(cfg *config.Config) {
+			cfg.ForwardProxy.ConnectPorts = []int{}
+		})
+		logger, logs, _ := identityAuditLogger(t)
+		p.logger = logger
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", testLoopbackIP+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			if c, err := ln.Accept(); err == nil {
+				_ = c.Close()
+			}
+		}()
+		_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+		port, _ := strconv.Atoi(portStr)
+		p.CurrentConfig().ForwardProxy.ConnectPorts = []int{port}
+		front := newIPv4Server(t, http.HandlerFunc(p.handleConnect))
+		defer front.Close()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodConnect, "http://"+front.Listener.Addr().String(), http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = ln.Addr().String()
+		req.URL.Host = ln.Addr().String()
+		req.RemoteAddr = testLoopbackIP + ":12345"
+		w := httptest.NewRecorder()
+		p.handleConnect(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
+			t.Fatalf("status=%d reason=%q", w.Code, w.Header().Get(blockreason.HeaderReason))
+		}
+		entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) || entry["client_ip"] != testLoopbackIP {
+			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
+		}
+	})
+	t.Run("ws post-handshake protocol negotiation", func(t *testing.T) {
+		// Append 1: open, 2: upstream_send intent, 3: upstream_send confirmed, 4: downstream_delivery intent (fail).
+		p, _, _, _ := newTestV3HTTPProxy(t, TransportWS, true, v3AppendFault(4, true))
+		logger, logs, _ := identityAuditLogger(t)
+		p.logger = logger
+		upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := ws.HTTPUpgrader{Protocol: func(offer string) bool { return offer == "chat" }}
+			conn, _, _, err := up.Upgrade(r, w)
+			if err == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer upstream.Close()
+		wsTarget := "ws://" + strings.TrimPrefix(upstream.URL, "http://") + "/stream"
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ws?url="+url.QueryEscape(wsTarget), http.NoBody)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Sec-WebSocket-Version", "13")
+		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		req.Header.Set("Sec-WebSocket-Protocol", "chat")
+		w := httptest.NewRecorder()
+		p.handleWebSocket(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
+			t.Fatalf("status=%d reason=%q body=%q", w.Code, w.Header().Get(blockreason.HeaderReason), w.Body.String())
+		}
+		entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) {
+			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
+		}
+	})
+}
+
+func requireOneBlockedEntry(t *testing.T, logs, check string) map[string]any {
+	t.Helper()
+	found := 0
+	var matched map[string]any
+	for _, line := range strings.Split(logs, "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
+			continue
+		}
+		found++
+		matched = entry
+		if entry["scanner"] != check {
+			t.Errorf("blocked line names %v, want %s", entry["scanner"], check)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("blocked lines = %d, want 1:\n%s", found, logs)
+	}
+	return matched
 }
 
 func TestV3CanceledDeliveryIsNotLoggedAsReceiptBlock(t *testing.T) {

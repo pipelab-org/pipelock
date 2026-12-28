@@ -612,6 +612,9 @@ func (r *wsRelay) refuseWSEgress() bool {
 	if !r.egress.refused() {
 		return false
 	}
+	if r.proxy != nil && r.proxy.logger != nil {
+		r.proxy.logger.LogBlocked(r.receiptAuditContext(r.proxy.logger), blockLayerReceiptEmission, "WebSocket evidence unavailable")
+	}
 	r.writeClientClose(ws.StatusPolicyViolation, "WebSocket evidence unavailable")
 	r.writeUpstreamClose(ws.StatusPolicyViolation, "WebSocket evidence unavailable")
 	return true

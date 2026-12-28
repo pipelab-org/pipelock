@@ -330,7 +330,7 @@ func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter
 			ctx = request[0]
 		}
 		actx := newHTTPAuditContext(ctx, ic.Logger, httpAuditEvent{Method: opts.Method, TargetURL: opts.Target, ClientIP: ic.ClientIP, RequestID: opts.RequestID, Agent: ic.Agent})
-		ic.Proxy.logResponseReceiptBlock(actx, err, TransportConnect)
+		ic.Proxy.logResponseReceiptBlock(ic.Logger, actx, err, TransportConnect)
 	}
 	writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
 	return true
@@ -2978,7 +2978,10 @@ func newInterceptHandler(
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {
-					ic.Proxy.logResponseReceiptBlock(actx, streamErr, TransportConnect)
+					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)
+				}
+				if ic.Logger != nil && !isReceiptAdmissionClientCancel(r.Context(), streamErr) && claimReceiptDeliveryBlockLog(w) {
+					ic.Logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
 				}
 				ic.Logger.LogError(actx, streamErr)
 				ic.Metrics.RecordTLSResponseBlocked(receiptEmissionFailedLayer)
@@ -3016,7 +3019,11 @@ func newInterceptHandler(
 				// return nil.
 				if IsSSEStreamScanError(streamErr) {
 					reason := "response scan failed: " + streamErr.Error()
-					logResponseScanError(ic.Logger, actx, reason)
+					if claimReceiptDeliveryBlockLog(w) {
+						logResponseScanError(ic.Logger, actx, reason)
+					} else if ic.Logger != nil {
+						ic.Logger.LogError(actx, errors.New(reason))
+					}
 					ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
 					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -3504,7 +3511,7 @@ func newInterceptHandler(
 							w.(*v3DeliveryWriter).card = token
 							if err != nil {
 								cardReceiptFailed = true
-								ic.Proxy.logResponseReceiptBlock(actx, err, TransportConnect)
+								ic.Proxy.logResponseReceiptBlock(ic.Logger, actx, err, TransportConnect)
 								writeReceiptEffectRefusal(w, ic.RequestID, blockreason.ResponseReceiptFailed)
 							}
 							return err

@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -640,5 +641,36 @@ func TestInterceptMissingCrossRequestPolicyIsLogged(t *testing.T) {
 	requireOneBlockedLine(t, logs.String(), scanner.AuditScannerUnavailable)
 	if !strings.Contains(logs.String(), `"request_id":"stale-policy"`) {
 		t.Fatalf("no request ID: %s", logs.String())
+	}
+}
+
+func TestInterceptResponseReceiptUsesInterceptLogger(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.FlightRecorder.RequireReceipts = true
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	logger, logs, _ := identityAuditLogger(t)
+	ic := &InterceptContext{
+		TargetHost: "api.vendor.example", TargetPort: "443",
+		Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics,
+		ClientIP: "192.0.2.1", RequestID: "ic-receipt", Proxy: p,
+	}
+	w := httptest.NewRecorder()
+	blocked := interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), Verdict: config.ActionAllow,
+		Transport: "intercept", Method: http.MethodGet,
+		Target: "https://api.vendor.example/data", RequestID: ic.RequestID,
+	}, t.Context())
+	if !blocked || w.Code != http.StatusForbidden {
+		t.Fatalf("blocked=%t status=%d", blocked, w.Code)
+	}
+	entry := requireOneBlockedEntry(t, logs.String(), scanner.AuditResponseReceiptFailed)
+	if entry["request_id"] != ic.RequestID || entry["client_ip"] != ic.ClientIP {
+		t.Fatalf("blocked entry = %+v", entry)
 	}
 }
