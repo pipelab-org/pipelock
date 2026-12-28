@@ -83,16 +83,18 @@ type TransportConfig struct {
 }
 
 type Transport struct {
-	endpoint    string
-	client      HTTPDoer
-	queue       *Queue
-	metrics     MetricsSink
-	retryDelay  time.Duration
-	emptyDelay  time.Duration
-	maxAttempts uint64
-	deliverMu   sync.Mutex
-	settleMu    sync.Mutex
-	unfinished  []*settlement
+	endpoint     string
+	client       HTTPDoer
+	queue        *Queue
+	metrics      MetricsSink
+	retryDelay   time.Duration
+	emptyDelay   time.Duration
+	maxAttempts  uint64
+	paceNetwork  bool
+	deliveryOnce sync.Once
+	delivery     chan struct{}
+	settleMu     sync.Mutex
+	unfinished   []*settlement
 }
 
 type batchUpload struct {
@@ -105,8 +107,9 @@ type deliveryResult struct {
 	reason        string
 	err           error
 	agedRejection bool
-	resumed       bool // an earlier attempt, finished by this call
-	spaceDeferred bool // unfinished retry/drop hit out-of-space; claiming another batch may free space
+	resumed       bool      // an earlier attempt, finished by this call
+	retryAt       time.Time // earliest next network attempt after a fast refusal
+	spaceDeferred bool      // unfinished retry/drop hit out-of-space; claiming another batch may free space
 }
 
 func NewTransport(cfg TransportConfig) (*Transport, error) {
@@ -120,6 +123,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
+	paceNetwork := cfg.RetryDelay <= 0 && cfg.MaxDeliveryAttempts <= 0
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = defaultTransportDelay
 	}
@@ -138,6 +142,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		retryDelay:  cfg.RetryDelay,
 		emptyDelay:  cfg.EmptyDelay,
 		maxAttempts: maxAttempts,
+		paceNetwork: paceNetwork,
 	}, nil
 }
 
@@ -172,7 +177,7 @@ func (t *Transport) Run(ctx context.Context) error {
 				return ctx.Err()
 			}
 		default:
-			if !t.sleep(ctx, t.retryDelay) {
+			if !t.sleep(ctx, max(t.retryDelay, time.Until(result.retryAt))) {
 				return ctx.Err()
 			}
 		}
@@ -235,8 +240,19 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 	if ctx == nil {
 		return deliveryResult{err: errors.New("auditbatcher: nil context")}
 	}
-	t.deliverMu.Lock()
-	defer t.deliverMu.Unlock()
+	t.deliveryOnce.Do(func() { t.delivery = make(chan struct{}, 1) })
+	// An uncontended caller can still finish a previous local disposition
+	// after cancellation. A caller waiting for the worker can leave promptly.
+	select {
+	case t.delivery <- struct{}{}:
+	default:
+		select {
+		case t.delivery <- struct{}{}:
+		case <-ctx.Done():
+			return deliveryResult{err: ctx.Err()}
+		}
+	}
+	defer func() { <-t.delivery }()
 	var spaceBlocked deliveryResult
 	for {
 		result, ok := t.finish(nil)
@@ -262,6 +278,9 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 		if err := ctx.Err(); err != nil {
 			return deliveryResult{err: err}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return deliveryResult{err: err}
 	}
 	lease, err := t.queue.Claim()
 	// Sample the lease before the network wait. A lone slow upload
@@ -296,6 +315,9 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 			err:     fmt.Errorf("auditbatcher: dropping batch after %d delivery attempts: %w", attempts, result.err),
 		}
 	}
+	if t.paceNetwork && result.outcome == deliveryOutcomeRetry && result.reason == deliveryReasonNetwork && !canceled {
+		result.retryAt = networkRetryAt(time.Now(), lease.Batch.Envelope.EmittedAt, lease.RetryCount)
+	}
 	change := leaseChange{id: lease.ID}
 	switch result.outcome {
 	case deliveryOutcomeSuccess:
@@ -311,6 +333,20 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 	}
 	result, _ = t.finish(&settlement{change: change, result: result})
 	return result
+}
+
+// Keep the first reconnect quick. Spread the other attempts over the
+// remaining default freshness window, leaving one retry interval for
+// delivery. Bound any one wait even after a clock jump or mixed failures.
+// Age only affects pacing. The receiver decides whether to accept a batch.
+func networkRetryAt(now, emitted time.Time, retries uint64) time.Time {
+	if retries == 0 || retries >= defaultMaxDeliveryAttempts-1 {
+		return time.Time{}
+	}
+	const maxWait = conductor.DefaultAuditMaxSkew / (defaultMaxDeliveryAttempts - 2)
+	remaining := emitted.Add(conductor.DefaultAuditMaxSkew - defaultTransportDelay).Sub(now)
+	attempts := defaultMaxDeliveryAttempts - 1 - time.Duration(retries)
+	return now.Add(min(maxWait, remaining/attempts))
 }
 
 // Only unfinished local dispositions are retained. A storage retry must

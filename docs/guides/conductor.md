@@ -205,6 +205,14 @@ A batch that ends up in the dead-letter directory may already be present
 at the receiver. Compare its scoped batch ID and digest before drawing a
 conclusion about missing evidence.
 
+If the receiver is unreachable, the running follower retries once after
+one second. It spreads the remaining attempts across the time left in
+the default 60-second freshness window. The scheduled wait between
+network retries is at most 7.5 seconds. The limit stays at ten attempts
+per batch. Slow uploads, restarts and clock differences can still leave
+gaps. HTTP responses and unconfirmed acknowledgments keep their existing
+retry timing. The receiver checks freshness on every upload.
+
 If local storage fails after an upload, the running worker retries the
 unfinished file operation. It counts a delivery outcome only after the
 local operation succeeds. A file can remain in `inflight/` during recovery.
@@ -223,8 +231,9 @@ drops the unsaved in-memory retry or drop accounting and returns those
 `inflight/` files to `pending/` for another upload attempt. A read-only
 volume, a non-space queue error, a post-rename or post-install sync error,
 an unfinished acknowledgment, or a full volume whose remaining batches can't
-be confirmed still stops uploads while the unresolved gauge stays at zero.
-Make the volume writable or add space.
+be confirmed still stops uploads. These storage errors alone leave the
+unresolved gauge at zero. It can stay at one if the worker already set
+aside a different record. Make the volume writable or add space.
 
 If the worker gets an I/O error while reading a record, it retries that
 record. Later batches can wait indefinitely if the error persists.
