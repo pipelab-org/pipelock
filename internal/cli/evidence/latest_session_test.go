@@ -219,6 +219,11 @@ func TestIsRequest(t *testing.T) {
 		{"client listing tools", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_upstream", Target: "tools/list"}, false},
 		{"connection opened", receipt.ActionRecord{Verdict: config.ActionForward, Transport: "mcp_ws", Layer: "mcp_transport_admission", Target: "wss://api.vendor.example"}, false},
 		{"connection refused", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_ws", Layer: "mcp_transport_admission", Target: "wss://api.vendor.example"}, true},
+		{"session deleted", receipt.ActionRecord{Verdict: config.ActionForward, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=completed bytes=unknown reason=session_deleted", Target: "https://mcp.vendor.example"}, false},
+		{"no stream offered", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=error bytes=unknown reason=upstream_error", Target: "https://mcp.vendor.example"}, false},
+		{"stream disconnected", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=200 bytes=unknown reason=stream_cancelled", Target: "https://mcp.vendor.example"}, false},
+		{"idle connection closed", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=cancelled bytes=unknown reason=stream_cancelled", Target: "https://mcp.vendor.example"}, false},
+		{"call refused at the end", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=blocked bytes=0 reason=policy_blocked", Target: "https://mcp.vendor.example"}, true},
 		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
 		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
 	} {
@@ -330,41 +335,5 @@ func TestViewSkipsForwardedMCPInitializedNotification(t *testing.T) {
 	got, err := resolveSession(cmd, resolveTestEvidenceLocation(t, dir), "")
 	if err != nil || got != "real-call" {
 		t.Fatalf("session = %q, %v, want real-call", got, err)
-	}
-}
-
-func TestLastRequestTimeMCPStreamOutcomes(t *testing.T) {
-	requestTime := time.Now()
-	outcomeTime := requestTime.Add(time.Minute)
-	request := receipt.ActionRecord{Timestamp: requestTime, Target: "office_hours", Transport: "mcp_stdio"}
-	admission := receipt.ActionRecord{
-		ActionID: "stream", Transport: "mcp_ws", Method: "WS", Target: "wss://mcp.vendor.example",
-		Layer: transportAdmissionLayer, Verdict: config.ActionForward,
-	}
-	for _, tc := range []struct {
-		name, verdict, pattern string
-		paired                 bool
-		want                   time.Time
-	}{
-		{"normal cancellation", config.ActionWarn, "status=cancelled bytes=unknown reason=stream_cancelled", true, requestTime},
-		{"normal completion", config.ActionForward, "status=completed bytes=unknown reason=stream_completed", true, requestTime},
-		{"dial error", config.ActionWarn, "status=error bytes=unknown reason=upstream_handshake_failed", true, outcomeTime},
-		{"incomplete", config.ActionWarn, "status=incomplete bytes=unknown reason=incomplete", true, outcomeTime},
-		{"policy block", config.ActionWarn, "status=blocked bytes=unknown reason=policy_blocked", true, outcomeTime},
-		{"unknown", config.ActionWarn, "status=unknown bytes=unknown reason=complete", true, outcomeTime},
-		{"unpaired cancellation", config.ActionWarn, "status=cancelled bytes=unknown reason=stream_cancelled", false, outcomeTime},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			outcome := admission
-			outcome.Timestamp, outcome.Layer = outcomeTime, "outcome"
-			outcome.Verdict, outcome.Pattern = tc.verdict, tc.pattern
-			if !tc.paired {
-				outcome.ActionID = "other"
-			}
-			receipts := []receipt.Receipt{{ActionRecord: request}, {ActionRecord: admission}, {ActionRecord: outcome}}
-			if got := lastRequestTime(receipts); !got.Equal(tc.want) {
-				t.Fatalf("last request = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
