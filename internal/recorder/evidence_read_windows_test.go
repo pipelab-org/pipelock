@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestWindowsEvidencePresence(t *testing.T) {
@@ -170,7 +172,7 @@ func TestWindowsEvidenceCrossProcess(t *testing.T) {
 				}
 				// Windows may release a dead process's locks asynchronously.
 				// Refusal remains safe; poll only for this crash-recovery test.
-				deadline := time.NewTimer(5 * time.Second)
+				deadline := time.NewTimer(testwait.Deadline(5 * time.Second))
 				defer deadline.Stop()
 				tick := time.NewTicker(10 * time.Millisecond)
 				defer tick.Stop()
@@ -338,7 +340,30 @@ func TestWindowsEvidenceWriterWaitsForProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("writer after the probe: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("writer still waiting after the probe released its lock")
+	}
+}
+
+// A junction needs no privilege to create, so it stands in for the symlink that
+// a standard user can't make.
+func TestWindowsEvidenceLockRefusesJunction(t *testing.T) {
+	target, link := t.TempDir(), filepath.Join(t.TempDir(), "junction")
+	if out, err := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if lock, err := AcquireEvidenceCeremonyLock(link); err == nil {
+		_ = lock.Close()
+		t.Fatal("ceremony lock followed a junction")
+	}
+	if _, err := os.Lstat(filepath.Join(target, evidenceDirectoryLockName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused lock still touched the junction's target: %v", err)
+	}
+	lock, err := AcquireEvidenceCeremonyLock(target)
+	if err != nil {
+		t.Fatalf("control: the real directory must lock: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

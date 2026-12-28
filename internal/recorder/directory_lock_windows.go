@@ -16,6 +16,28 @@ import (
 // permanently: unlinking it would let later openers lock a different object.
 const evidenceDirectoryLockName = "writer-evidence-directory.lock"
 
+// openEvidenceLockDirectory opens dir itself and refuses a symlink or junction,
+// which Go's own open would follow: Windows has no O_NOFOLLOW.
+func openEvidenceLockDirectory(dir string) (*os.File, error) {
+	path := filepath.Clean(dir)
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), path)
+	if err := validateWindowsHandle(f, true); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // evidenceSegmentAccess adds read access: an append-only handle carries neither
 // GENERIC_READ nor GENERIC_WRITE, and LockFileEx refuses it without one.
 const evidenceSegmentAccess = os.O_RDWR

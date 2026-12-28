@@ -248,7 +248,7 @@ func (r *Recorder) releaseEvidenceWriterCeremonyLock() error {
 }
 
 func openEvidenceCeremonyLock(dir string) (*os.File, os.FileInfo, error) {
-	file, err := os.OpenFile(filepath.Clean(dir), os.O_RDONLY|evidenceReadNoFollowFlag, 0)
+	file, err := openEvidenceLockDirectory(dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening evidence directory for receipt ceremony lock: %w", err)
 	}
