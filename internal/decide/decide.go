@@ -637,6 +637,10 @@ func dlpSecretPatternName(pattern string) string {
 	for _, prefix := range []string{"core DLP match: ", "DLP match: "} {
 		if rest, ok := strings.CutPrefix(pattern, prefix); ok {
 			pattern = rest
+			// A decoded match ends with how it was encoded, such as " [hex]".
+			if i := strings.LastIndex(pattern, ") ["); i > 0 && strings.HasSuffix(pattern, "]") {
+				pattern = pattern[:i+1]
+			}
 			for _, suffix := range []string{" (critical)", " (high)", " (medium)", " (low)"} {
 				if trimmed, ok := strings.CutSuffix(pattern, suffix); ok {
 					pattern = trimmed

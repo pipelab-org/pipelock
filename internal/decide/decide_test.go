@@ -1180,3 +1180,17 @@ func evidenceContainsPattern(evidence []Evidence, pattern string) bool {
 	}
 	return false
 }
+
+func TestDLPSecretPatternName(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"AWS Access ID", "AWS Access ID"},
+		{"core DLP match: AWS Access ID (critical)", "AWS Access ID"},
+		{"DLP match: Canary Token (Review marker) (critical) [hex]", "Canary Token (Review marker)"},
+		{"DLP match: Canary Token (Review marker) (critical)", "Canary Token (Review marker)"},
+		{"DLP match: Odd [name] (high)", "Odd [name]"},
+	} {
+		if got := dlpSecretPatternName(tc.in); got != tc.want {
+			t.Errorf("%q = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

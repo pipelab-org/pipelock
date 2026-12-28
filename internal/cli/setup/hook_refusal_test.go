@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -448,4 +449,38 @@ func TestHookRefusalExitCodeModeAndRelativeConfigLookup(t *testing.T) {
 			t.Fatalf("agent_message = %q", resp.AgentMessage)
 		}
 	})
+}
+
+// The checks can fail to start after the config loads. That refusal is recorded
+// without the error, which can name private files.
+func TestHookRefusalWhenChecksCannotStart(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions do not stop this user from reading")
+	}
+	for _, client := range []string{claudeClientName, cursorClientName} {
+		t.Run(client, func(t *testing.T) {
+			dir := t.TempDir()
+			secrets := filepath.Join(dir, "private-values")
+			// The config accepts this file, but reading it fails.
+			if err := os.WriteFile(secrets, []byte("a-private-value\n"), 0o200); err != nil {
+				t.Fatal(err)
+			}
+			configFile, logFile := hookLogConfig(t, "dlp:\n  secrets_file: "+secrets+"\n"+hookLogOn)
+			input := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}`
+			if client == cursorClientName {
+				input = `{"hook_event_name":"beforeShellExecution","command":"ls"}`
+			}
+			stdout, _ := runRefusalHook(t, client, configFile, input)
+			data, err := os.ReadFile(filepath.Clean(logFile))
+			if err != nil {
+				t.Fatalf("%v; answer = %s", err, stdout)
+			}
+			if !strings.Contains(stdout, `"deny"`) || hookEventID.FindString(stdout) == "" || !strings.Contains(string(data), "the checks could not start") {
+				t.Fatalf("answer = %s\nlog = %s", stdout, data)
+			}
+			if strings.Contains(stdout+string(data), "private-values") {
+				t.Fatalf("the error names a private file: %s\n%s", stdout, data)
+			}
+		})
+	}
 }

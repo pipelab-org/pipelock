@@ -112,7 +112,7 @@ func (h hookRefusals) lookup(id string) string {
 func (h hookRefusals) forPerson(message string, record hookRecord) string {
 	switch {
 	case record.failed:
-		return sentence(message) + " The refusal could not be recorded. Check that logging.file points to a writable regular file and is not a symbolic link."
+		return sentence(message) + " The refusal could not be recorded. Check that logging.file points to a regular file you can read and write and is not a symbolic link."
 	case record.id != "":
 		return sentence(message) + " To see what happened: " + h.lookup(record.id)
 	default:
@@ -164,7 +164,7 @@ func hookRecordNote(configFile, setupCommand string) string {
 	}
 	if err := audit.CheckHookAuditFile(cfg.Logging.File); err != nil {
 		return "Warning: refused tool calls will not be recorded, because the audit log cannot be written: " + err.Error() + "\nCheck that logging.file (" + cfg.Logging.File +
-			") is a writable regular file in an existing folder and is not a symbolic link, then run " + setupCommand + " again.\n"
+			") is a regular file you can read and write, in an existing folder and is not a symbolic link, then run " + setupCommand + " again.\n"
 	}
 	h := hookRefusals{configFile: configFile}
 	return "Refused tool calls are recorded in " + cfg.Logging.File + ". To see them: " + h.lookup("--blocked") + "\nAllowed tool calls are not recorded.\n"
