@@ -229,8 +229,10 @@ Check `pipelock_conductor_audit_queue_errors_total` even if the worker is
 running and the directory counts are current. An I/O error reading a
 pending or in-flight record prevents the queue from opening on restart and
 stops the follower proxy from starting until storage recovers or you
-preserve and remove the unreadable file. An unreadable file already in
-`dead/` doesn't stop startup.
+preserve and remove the unreadable file. A read-unavailable I/O error after
+`lstat` on a file already in `dead/` doesn't stop startup, though metadata
+(`lstat`), directory, missing-key, or authentication failures on `dead/`
+files still do.
 
 If the worker cannot read an unfinished record because it is damaged,
 fails authentication or is missing, it can set that record aside and

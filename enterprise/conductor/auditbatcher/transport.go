@@ -90,6 +90,7 @@ type Transport struct {
 	retryDelay  time.Duration
 	emptyDelay  time.Duration
 	maxAttempts uint64
+	deliverMu   sync.Mutex
 	settleMu    sync.Mutex
 	unfinished  []*settlement
 }
@@ -234,6 +235,8 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 	if ctx == nil {
 		return deliveryResult{err: errors.New("auditbatcher: nil context")}
 	}
+	t.deliverMu.Lock()
+	defer t.deliverMu.Unlock()
 	var spaceBlocked deliveryResult
 	for {
 		result, ok := t.finish(nil)
@@ -351,7 +354,7 @@ func (t *Transport) finish(s *settlement) (deliveryResult, bool) {
 	}
 	if err != nil {
 		setAside := errors.Is(err, errRecordSetAside)
-		noSpace := isNoSpaceError(err)
+		noSpace := isNoSpaceError(err) && !errors.Is(err, errWriteInstalled)
 		s.noSpace = noSpace
 		switch {
 		case resuming && setAside:

@@ -25,6 +25,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1066,6 +1067,87 @@ func TestTransportNoSpaceEmptyPendingAndNonSpaceBlock(t *testing.T) {
 		if !allSpaceDeferred([]*settlement{s}) {
 			t.Fatal("unrenamed no-space retry settlement should allow space-deferred claims")
 		}
+	})
+
+	t.Run("installed annotation write sync ENOSPC blocks space deferral", func(t *testing.T) {
+		q := openTestQueue(t, Config{})
+		at := time.Now()
+		q.now = func() time.Time { return at }
+		enqueueForRecovery(t, q, "installed-sync-enospc")
+		at = at.Add(time.Second)
+		enqueueForRecovery(t, q, "waiting")
+
+		q.writeFile = func(path string, _ []byte) error {
+			return fmt.Errorf("%w: %w", errWriteInstalled, &os.PathError{Op: "fsync", Path: path, Err: syscall.ENOSPC})
+		}
+		calls := 0
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			calls++
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		})}
+		tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, errWriteInstalled) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("first deliver = %v, want errWriteInstalled+ENOSPC", err)
+		}
+		if err := tr.DeliverOnce(t.Context()); !errors.Is(err, errWriteInstalled) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("second deliver = %v, want errWriteInstalled+ENOSPC", err)
+		}
+		if calls != 1 {
+			t.Fatalf("installed annotation write deferred to second batch: calls=%d", calls)
+		}
+		assertStats(t, q, Stats{Pending: 1, Inflight: 1})
+	})
+
+	t.Run("concurrent DeliverOnce serializes uncertain rename resolution", func(t *testing.T) {
+		q := openTestQueue(t, Config{})
+		id := enqueueForRecovery(t, q, "concurrent-uncertain")
+		if _, err := q.Claim(); err != nil {
+			t.Fatal(err)
+		}
+		c := leaseChange{id: id, reason: deliveryReasonServerError}
+		if err := q.annotateLocked(&c); err != nil {
+			t.Fatal(err)
+		}
+		s := &settlement{
+			change:  c,
+			result:  deliveryResult{outcome: deliveryOutcomeRetry, reason: deliveryReasonServerError, err: errors.New("status=503")},
+			noSpace: true,
+		}
+		s.change.move = recordMove{src: filepath.Join(q.inflightDir, id), dst: filepath.Join(q.pendingDir, id)}
+		uncertainMove(t, q, &s.change.move, false)
+
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			var upload batchUpload
+			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+				return nil, err
+			}
+			_ = r.Body.Close()
+			ack := auditAckBody(t, upload.Envelope, "accepted", false)
+			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
+		})}
+		tr, err := NewTransport(TransportConfig{Queue: q, Client: client, BaseURL: "https://collector.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.unfinished = []*settlement{s}
+
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = tr.DeliverOnce(t.Context())
+			}()
+		}
+		wg.Wait()
+		if err := tr.Drain(t.Context()); err != nil {
+			t.Fatalf("drain after concurrent DeliverOnce: %v", err)
+		}
+		assertStats(t, q, Stats{})
 	})
 
 	t.Run("Run advances past aged 422 drops under ENOSPC without RetryDelay", func(t *testing.T) {

@@ -427,16 +427,20 @@ record unreadable. The worker keeps retrying that record in order, so a
 permanent read failure can block later uploads. The unresolved gauge can
 stay at zero. Startup requires readable active records, so an unreadable
 `pending/` or `inflight/` file stops the follower proxy from starting
-until storage recovers or you preserve and remove that file. An unreadable
-file already in `dead/` doesn't stop startup. Preserve the queue and its
-keys and restore storage access before restarting. An I/O error alone
-doesn't establish that a file is damaged.
+until storage recovers or you preserve and remove that file. A
+read-unavailable I/O error after `lstat` on a file already in `dead/`
+doesn't stop startup, though metadata (`lstat`), directory, missing-key,
+or authentication failures on `dead/` files still do. Preserve the queue
+and its keys and restore storage access before restarting. An I/O error
+alone doesn't establish that a file is damaged.
 
 A retry or refusal that can't be saved holds later uploads the same way,
-unless the write ran out of space (`ENOSPC` or `EDQUOT`). On out-of-space
-errors, the worker still tries later pending batches so confirmed uploads
-can remove files and free space. Check that the queue volume is writable
-and has free space.
+unless the write failed before replacement with out-of-space (`ENOSPC` or
+`EDQUOT`) and no other retained settlement has a non-space error, a
+post-rename or post-install directory-sync error, or an unfinished
+acknowledgment. Only in that pre-install out-of-space state does the worker
+try later pending batches so confirmed uploads can remove files and free
+space. Check that the queue volume is writable and has free space.
 
 Fleet entitlement revocation cancels delivery immediately. Conductor still
 refuses an audit envelope outside its 60-second freshness window during
@@ -1146,9 +1150,8 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
      check `dead/` for refused old-key batches, and check that the log has no
      `final conductor audit delivery incomplete` entry. Before retiring the
      old signer at the receiver, reconcile the old signer's closing interval
-     between retained batches at the receiver (`pipelock conductor audit query`
-     or `pipelock conductor fleet report`) and the follower's local recorder
-     files. Check `pipelock_conductor_audit_deliveries_total{outcome="drop"}`
+     between retained batches at the receiver (`pipelock conductor fleet report`)
+     and the follower's local recorder files. Check `pipelock_conductor_audit_deliveries_total{outcome="drop"}`
      from scrapes taken before shutdown, since closing-checkpoint enqueue
      failures happen after metrics listeners stop and don't appear in
      `pipelock_conductor_audit_queue_errors_total`. An empty queue and a clean
