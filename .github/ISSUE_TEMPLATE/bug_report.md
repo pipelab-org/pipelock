@@ -6,6 +6,8 @@ labels: bug
 assignees: ''
 ---
 
+Suspect a vulnerability or scanner bypass? [Report it privately](https://github.com/pipelab-org/pipelock/security/advisories/new). For public bugs, remove credentials, personal data and private addresses from commands, configs, logs and screenshots.
+
 **Describe the bug**
 A clear description of what the bug is.
 
@@ -21,7 +23,7 @@ What you expected to happen.
 **Environment**
 - OS: [e.g. Linux, macOS, Windows]
 - Go version: [e.g. 1.26]
-- Pipelock version: [e.g. 0.1.0, from `pipelock --version`]
+- Pipelock version (from `pipelock --version`):
 
 **Additional context**
 Relevant log output, config snippets, or screenshots.

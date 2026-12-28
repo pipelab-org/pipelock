@@ -1,13 +1,15 @@
 # Contributing to Pipelock
 
-Thanks for your interest in making AI agents more secure.
+Pipelock checks traffic routed through it for secret leaks, blocked destinations and tool rules you set. For a change to those checks, explain which traffic Pipelock can inspect and how to reproduce the result.
+
+See [Governance](GOVERNANCE.md) for who decides on changes and the [project charter](CHARTER.md) for the license promise and public discussion process. Report suspected vulnerabilities [privately](SECURITY.md#vulnerability-reporting).
 
 ## Prerequisites
 
 - Go 1.26+ (`go version`)
 - [golangci-lint](https://golangci-lint.run/welcome/install/) at the exact version pinned in [CI](.github/workflows/ci.yaml); run `make check-lint-version` to check your installation
 - Python 3 with `venv` support and the [hash-pinned script dependencies](.github/requirements-scripts-test.txt)
-- Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for `make docs-check`
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for `make docs-check`
 - Optional: [pre-commit](https://pre-commit.com/) for local Git hooks
 
 `make fmt` uses golangci-lint's bundled gofumpt formatter. You don't need a separate gofumpt installation.
@@ -37,11 +39,11 @@ make build
 
 ## Development Workflow
 
-1. Fork the repository on GitHub
-2. Clone your fork and create a feature branch. Add the upstream remote with `git remote add upstream https://github.com/pipelab-org/pipelock.git && git fetch upstream main`; compare against it with `--base upstream/main` or `PIPELOCK_PREFLIGHT_BASE=upstream/main`.
-3. Make changes with tests
-4. Run the pre-commit checklist (below)
-5. Open a PR against `main`
+1. For an outside contribution, fork the repository and clone your fork. The Quick Start above clones the upstream repository for a local build.
+2. Create a branch from current `main`. In a fork, run `git remote add upstream https://github.com/pipelab-org/pipelock.git` once. Run `git fetch upstream main` before branching from `upstream/main`.
+3. Add tests for changed behavior. Update the affected guides and examples in the same PR. Breaking changes to the receipt format follow the [charter's public proposal process](CHARTER.md#decisions).
+4. Run the [pre-commit checklist](#pre-commit-checklist).
+5. Open a pull request against `main` in `pipelab-org/pipelock`.
 
 Branch naming:
 - `feat/` for new features
@@ -51,16 +53,9 @@ Branch naming:
 
 ### Pre-Commit Checklist
 
-Optionally install the local hooks:
+Run `make preflight` to select checks for your changes against `origin/main`. In a fork, run `git fetch upstream main` and set `export PIPELOCK_PREFLIGHT_BASE=upstream/main` in the shell you use for preflight and pushes.
 
-```bash
-pre-commit install
-make install-hooks
-```
-
-`make install-hooks` runs `scripts/install-git-hooks.sh` to install `scripts/git-pre-push.sh` (plus a fallback preflight driver in `.git/hooks/pipelock-preflight/` for pushes made from older checkouts) without overwriting an existing `pre-push` hook: if a custom or `pre-commit` hook is already present, it moves that hook to `pre-push.user` and chains stdin and arguments to it after preflight succeeds (if `pre-commit install --hook-type pre-push` was run afterward, re-running `make install-hooks` updates `pre-push.legacy` in place when `pre-push` is a delegating `pre-commit` wrapper and removes any duplicate `pre-commit` copy at `pre-push.user`; if `core.hooksPath` is set, the installer refuses to edit that directory and prints a stdin-replaying wrapper snippet to add manually). `scripts/git-pre-push.sh` runs `python3 scripts/ci_preflight.py --repo "$ROOT" --pre-push` (falling back to the installed driver if the checked-out commit predates `--pre-push`), which inspects every ref Git sends on a push against `origin/main` (or `PIPELOCK_PREFLIGHT_BASE=upstream/main` on a fork), skips remote deletes and refs already contained in the base, and validates each distinct pushed commit tip ahead of the base inside a clean temporary Git worktree snapshot (with checkout hooks disabled) so staged repairs, uncommitted edits, untracked `.go` files, and untracked `//go:embed` inputs cannot mask a broken commit (while unrelated scratch files do not block the push). `pre-commit`'s own `pre-push` stage (`pre-commit install --hook-type pre-push`) is not used for preflight; it optionally adds `go-mod-tidy` on `go.mod`/`go.sum`/`.go` changes plus push-time secret and large-file checks and works in either install order with `make install-hooks`. To reinstall `pre-commit`'s `pre-push` hook after `make install-hooks` wrapped an older `pre-commit` hook into `pre-push.user`, remove the duplicate copy (`rm -f "$(git rev-parse --git-path hooks/pre-push.user)"`) before reinstalling or re-run `make install-hooks` afterward.
-
-Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
+To see the plan without running it, use `python3 scripts/ci_preflight.py --dry-run`. For Go changes, preflight selects vet and lint checks for the open source and enterprise builds, including cross-platform vet checks. It runs race tests for selected small packages. In the heavy trees below it only compiles the tests, so run the relevant race tests yourself. For Markdown changes, preflight runs `make docs-check`.
 
 Most packages are quick, so run the whole package with `-race`. For a change confined to `internal/gitprotect`:
 
@@ -78,9 +73,7 @@ go test -race -count=1 -run 'TestRedirect' ./internal/proxy
 go test -race -count=1 -tags enterprise -run 'TestRedirect' ./internal/proxy
 ```
 
-Don't race a whole heavy tree locally. On a pull request, CI runs every test without the race detector in both build modes and races the test functions the pull request changes while its time budget lasts; changed tests in packages that only edited existing tests can go unraced when that budget runs out. The full OSS and enterprise race suites run on pushes to `main`, and pull requests that change the Go toolchain also run the Go 1.27 race suites ([Pull Requests](#pull-requests) has the details).
-
-Choose the packages and tests for your change; the examples aren't fixed lists. For workflow, script, or documentation changes, run the relevant policy checks instead of unrelated Go tests. Required CI checks must pass before merge.
+Don't race a whole heavy tree locally. Choose the packages and tests for your change. For workflow, script or documentation changes, run the relevant policy checks instead of unrelated Go tests. See [Pull Requests](#pull-requests) for the checks CI runs.
 
 Full-repository checks are optional locally. `make test` races the heavy trees too, so it takes a long time and needs a machine with plenty of memory:
 
@@ -91,6 +84,17 @@ golangci-lint run ./...
 golangci-lint run --build-tags enterprise ./...
 ```
 
+### Optional Git hooks
+
+```bash
+pre-commit install
+make install-hooks
+```
+
+`make install-hooks` installs the [pre-push hook](scripts/git-pre-push.sh) and a fallback driver for older branches. The hook checks each distinct commit tip ahead of the base in a clean temporary worktree. It skips deletions and tips already in the base. Changes you haven't committed can't fix a failing push.
+
+The [installer](scripts/install-git-hooks.sh) preserves an existing hook and passes it the original input and arguments after preflight succeeds. If you use `core.hooksPath`, follow the wrapper instructions it prints. If you also install `pre-commit install --hook-type pre-push` for dependency, secret and large-file checks, rerun `make install-hooks` afterward to reconcile the wrappers.
+
 ### Native Go fuzzing
 
 `make fuzz` runs the targets in [`.github/fuzz-targets.json`](.github/fuzz-targets.json) for 30 seconds each. Add new native Go fuzz functions to that manifest; `python3 -m unittest scripts.test_go_fuzz_workflow` checks that every function is listed and that the Makefile and workflow use the same list.
@@ -99,20 +103,17 @@ The advisory pull-request workflow runs each target in a separate job on Go 1.27
 
 ## Pull Requests
 
-Pull requests that change Go tests or test fixtures receive a report-only test evidence artifact. It records a single observed comparison for each selected test and highlights runtime skips and removed tests. Flaky tests, dependencies, or helpers can affect that comparison. Build failures, timeouts, and tests that pass on base are excluded as evidence. The report does not gate merging.
-
-1. Fill in a clear description of what changed and why
-2. CI requires eight GitHub Actions contexts: **security-scan**, **test (1.26)**, **test (1.27)**, **test-macos**, **lint**, **build**, **govulncheck**, and **codeql**. The advisory **Pipelock CI Summary** rolls them up for readability but isn't a required context. On a pull request, **test (1.26)** runs every test package without the race detector under both the OSS and enterprise build tags. A package whose code and test inputs match main's last saved run reports Go's cached result instead of running again. The race detector suite starts after merge, on each push to `main`, as **race (1.26)**. A new main run cancels the previous in-progress run, so superseded commits may have incomplete race results. Rerunning an older main commit can also cancel a newer run. Release proof must use a successful main-push run on the exact candidate commit; rerun a cancelled candidate while main is quiet. **test (1.27)** runs the replay harness on every pull request; its OSS and enterprise race matrices also run for changes to the Go toolchain, as decided by [scripts/ci_go_toolchain.py](scripts/ci_go_toolchain.py): non-dependency directives in root `go.mod`, changes to root `go.work`, a setup-go step or its matrix in a workflow, a `GOTOOLCHAIN` setting, or the scripts that check Go versions. Shard plans, test weights, test runners, the Makefile, and coverage settings are covered by the script unit tests on every pull request and by **race (1.26)** after merge. A pull request that changes only Markdown that no Go code can reach skips the Go build, test, lint, and platform jobs. Security scanning, repository policy checks (including documentation checks), config-example validation, and the replay harness still run; aggregate checks verify that the skips are allowed. When a race test fails on `main`, the job reruns the failed tests and labels each one flaky or deterministic; the job still fails. The nightly [CI flake hunter](.github/workflows/ci-flake-hunter.yaml) repeats every race shard three times to find flaky tests before they red `main`, and the weekly [CI shard drift](.github/workflows/ci-shard-drift.yaml) job flags any test over 180 seconds, before it reaches the 300-second per-test ceiling. The [release workflow](.github/workflows/release.yaml) starts after a release tag is pushed and runs the race suites on both pinned Go versions before publishing artifacts.
-3. Address reviewer feedback and automated review comments. Automated review, if used, is advisory. It doesn't replace human review of security-sensitive changes. See [Review Standard](#review-standard).
-4. PRs are squash-merged
+Describe the problem, what changed and how you tested it. Include the commands, observed results and any limits on what you checked. Address review feedback before merge. For security-sensitive work, record the human review and the disposition of each finding in the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
 ### Review Standard
 
-Every change to `main` goes through a pull request and requires approval from a
-human code owner other than the author. The main-branch ruleset dismisses stale
-approvals after a push, requires approval of the latest revision, requires all
-review threads to be resolved, and blocks merging until the required status
-checks pass.
+Every change to `main` goes through a pull request. The independent reviewer must be separate from both the author and whoever pushed the revision under review.
+
+- **Outside contributions** need approval from a human maintainer responsible for the code. If a maintainer adds changes, those changes need independent review too.
+- **Routine maintainer-authored changes** need independent review of the latest revision. An assigned automated reviewer can perform that review without a second human. Automated PR comments alone don't count.
+- **Security-sensitive changes** require human review regardless of authorship. The [project lead](GOVERNANCE.md#decision-making) must authorize the merge for changes that could affect security protections, repository permissions, required CI gates or release signing. Independent review doesn't grant merge authority.
+
+GitHub dismisses stale approvals after a push. Every PR must satisfy branch protections, including passing checks and resolved review threads. Follow the project's review standard even when GitHub doesn't prompt for approval. The merge queue checks the proposed result and squash-merges accepted changes.
 
 Reviewers check:
 
@@ -124,23 +125,30 @@ Reviewers check:
 - secret handling, authorization, path/network trust boundaries, and dependency risk;
 - backward compatibility, operator lifecycle, and recovery behavior where applicable.
 
-A change is acceptable only when the reviewer can explain the behavior, required
-tests and checks pass, security-relevant claims are supported by code or
-reproduction, no unresolved blocking feedback remains, and the latest revision
-has a human approval. Bot review may provide evidence but cannot replace that
-approval.
+Before approving, make sure you can explain the behavior and verify security claims against code or a reproduction. Required tests and checks must pass. Resolve all blocking feedback before merge.
+
+### CI checks
+
+The required checks are **security-scan**, **test (1.26)**, **test (1.27)**, **test-macos**, **lint**, **build**, **govulncheck** and **codeql**. The Pipelock CI Summary is advisory.
+
+- **Pull requests.** On Go 1.26, CI runs the open source and enterprise suites without the race detector. Go can reuse cached results for unchanged inputs. A separate job races changed tests and a sample of affected tests in the same package within a time budget. Some edited tests can go unraced. Go 1.27 runs the replay tests and adds both race suites for [toolchain changes](scripts/ci_go_toolchain.py).
+- **Documentation.** The [workflow](.github/workflows/ci.yaml) can skip build, platform, lint and test jobs for Markdown changes outside Go packages, fixtures, `.github/` and `sdk/` when Go code doesn't name the files. Security scanning, policy checks, config-example validation and replay tests still run.
+- **After merge.** Pushes to `main` run the full Go 1.26 race suites. Starting another run, even for an older commit, can cancel a run in progress. CI reruns failed race tests to classify the failure. A passing retry doesn't turn the original job green. The [nightly flake search](.github/workflows/ci-flake-hunter.yaml) repeats tests and the [weekly timing check](.github/workflows/ci-shard-drift.yaml) flags slow tests and overloaded shards.
+- **Releases.** Use a successful `main` CI run for the exact candidate commit. Separately, the [release workflow](.github/workflows/release.yaml) runs the race suites on both Go versions. It can run a shorter set only if a full [Release tests](.github/workflows/release-tests.yaml) run on that commit meets the [reuse criteria](scripts/release_test_plan.py).
+
+For changes to Go tests or fixtures, CI also publishes a report comparing selected tests against the base. It highlights skips and removed tests. A single observation can reflect a flaky test or a changed dependency. Build failures, timeouts and tests that already pass on the base don't count as evidence. The report doesn't gate merging.
 
 ## Testing
 
 ### Requirements
 
-- Local race tests use `-race -count=1`; pull-request CI uses the fast suite, while main and release CI run the race suites.
+- Use `-race -count=1` for local race tests. See the [pre-commit checklist](#pre-commit-checklist) for test selection.
 - Target **95%+ coverage** on new code where it adds meaningful behavioral or security checks (`make test-cover` for local report); Codecov patch/project checks are optional diagnostics, not required merge gates, so do not pad tests solely for coverage numbers
 - Table-driven tests where there are 3+ cases
 
 ### Patterns
 
-Disable SSRF in unit tests to avoid DNS lookups:
+Unit tests can skip DNS-based destination checks while keeping the core checks for literal IP addresses.
 
 ```go
 cfg := config.Defaults()
@@ -178,13 +186,13 @@ See [docs/benchmarks.md](docs/benchmarks.md) for methodology and results.
 - HTTP methods: `http.MethodGet` not `"GET"`
 - Source files need copyright and license headers. Use Apache-2.0 for core sources; files under `enterprise/` or with the `enterprise` build tag need the Elastic License 2.0 notice and Elastic-2.0 SPDX identifier, including integration files under `cmd/` and `internal/`. Run `make source-header-check` to verify them.
 - Run `make docs-check` for documentation accuracy and local links.
-- See [.golangci.yml](.golangci.yml) for all 19 enabled linters
+- See [.golangci.yml](.golangci.yml) for the enabled linters and exclusions
 
 ## Python dependencies
 
-Python is used across repository tooling and verification (`scripts/`, `sdk/verifiers/python/`, `sdk/conformance/`, `examples/`, `test/`, `internal/`, and `testdata/python_verifier_fixture/`). Hash-pinned `requirements*.txt` lockfiles are maintained at `.github/requirements-scripts-test.txt`, `sdk/verifiers/python/requirements.txt`, `sdk/conformance/pyverify-requirements.txt`, and `testdata/python_verifier_fixture/requirements.txt`.
+Python tooling and verification use hash-pinned lockfiles at `.github/requirements-scripts-test.txt`, `sdk/verifiers/python/requirements.txt`, `sdk/conformance/pyverify-requirements.txt` and `testdata/python_verifier_fixture/requirements.txt`.
 
-Generated Python lockfiles (`requirements*.txt`) use exact `==` versions and `--hash` entries. Source manifests (`requirements*.in`) may use version ranges; generated lockfiles may not use `>=`, `<=`, `~=`, `>`, `<`, or `===`.
+Generated Python lockfiles use exact `==` versions and `--hash` entries. Source manifests (`.in` files) may use version ranges.
 
 Exact versions and hashes make installs reproducible and let `pip install --require-hashes` reject missing pins or unexpected distributions. Exact pins also let dependency scanners assess the selected version rather than a range.
 
@@ -201,15 +209,9 @@ fixture), use `pip-compile` from `pip-tools` with a source `.in` file.
 See `testdata/python_verifier_fixture/README.md` for the regen
 command.
 
-Renovate watches both Python paths and auto-opens PRs to bump the
-locks when a new advisory drops or a fresh patch ships. Routine
-bumps wait out a 10-day cooldown; vulnerability-fix releases
-fast-track. Merge those PRs after CI is green.
+[Renovate](renovate.json) groups routine non-major updates weekly after a 10-day waiting period. Vulnerability alerts skip that delay. Dependency PRs follow the same [review standard](#review-standard).
 
-CI lint enforces the rule: `scripts/check-python-pins.sh` runs in the
-`lint` job and exits non-zero on any `requirements*.txt` line that
-contains a non-`==` operator outside of the autogenerated pip-compile
-header.
+The [Python pin check](scripts/check-python-pins.sh) checks exact versions and hashes in tracked files named `requirements.txt` or `requirements-*.txt`. The [verifier workflow](.github/workflows/verifiers.yaml) separately installs `sdk/conformance/pyverify-requirements.txt` with `--require-hashes`.
 
 ## Building
 
@@ -252,7 +254,7 @@ internal/
   seedprotect/         BIP-39 seed phrase detection (dictionary, checksum)
   shield/              Airlock, browser shield, posture capsule
   rules/               Community rule bundle loading, verification, and CLI
-enterprise/            Multi-agent features (ELv2, see enterprise/LICENSE)
+enterprise/            Paid features (ELv2, see enterprise/LICENSE)
 configs/               7 preset config files (balanced, strict, audit, claude-code, cursor, generic-agent, hostile-model)
 docs/                  Guides, OWASP mapping, comparison
 ```
@@ -291,7 +293,7 @@ Pipelock keeps its direct dependency set intentionally small. Any new dependency
 
 ## Security
 
-- **Vulnerabilities**: Report via [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories), NOT public issues
+- **Vulnerabilities**: Report via [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories/new). Keep reports out of public issues
 - **Preserve capability separation:** give the proxy only the environment and file access its configured functions need. Leak detection may retain selected environment and configured secret-file values in memory; treat those values as sensitive.
 - **Don't bypass fail-closed defaults:** if in doubt, block
 - See [SECURITY.md](SECURITY.md) for the full policy
@@ -299,14 +301,14 @@ Pipelock keeps its direct dependency set intentionally small. Any new dependency
 ## Reporting Issues
 
 - **Security issues**: See [SECURITY.md](SECURITY.md)
-- **Bugs**: Open a GitHub issue with steps to reproduce
+- **Bugs**: Open a GitHub issue with steps to reproduce. Remove credentials and private data from examples, logs and screenshots.
 - **Features**: Open a GitHub issue describing the use case
 - **Suspected scanner bypasses**: Report privately using [SECURITY.md](SECURITY.md#vulnerability-reporting); don't open a public issue.
 - **Questions and community discussion**: Join the Discord community at https://discord.gg/badNfhGKTc
 
 ## Contributor License Agreement
 
-We use a [Contributor License Agreement](https://cla-assistant.io/luckyPipewrench/pipelock) (CLA) for all contributions. When you open your first PR, the CLA Assistant bot will ask you to sign electronically. This is a one-time process that takes about 30 seconds.
+We use a [Contributor License Agreement](https://cla-assistant.io/luckyPipewrench/pipelock) (CLA) for all contributions. Follow the signing instructions on your first PR.
 
 The CLA is based on the [Apache Individual Contributor License Agreement](https://www.apache.org/licenses/icla.pdf). It grants the project the right to use your contribution under the project's license terms while you retain ownership of your work.
 
@@ -315,7 +317,7 @@ The CLA is based on the [Apache Individual Contributor License Agreement](https:
 Pipelock uses two licenses:
 
 - **Apache License 2.0** for the core (files without the `enterprise` build tag)
-- **Elastic License 2.0 (ELv2)** for paid multi-agent features (files with the `//go:build enterprise` build tag, primarily in `enterprise/` with integration code in `cmd/` and `internal/`)
+- **Elastic License 2.0 (ELv2)** for paid features (files with the `//go:build enterprise` build tag, primarily in `enterprise/` with integration code in `cmd/` and `internal/`)
 
 By contributing to the core, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE). Contributions to enterprise-licensed code are licensed under the [Elastic License 2.0](enterprise/LICENSE).
 

@@ -16,21 +16,21 @@ This is a single-project-lead project. Joshua Waldrep makes final decisions on:
 
 ## Contributions
 
-All contributions are welcome via pull request. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow, coding standards, and testing requirements.
+All changes to `main` go through pull requests. Outside contributions need human maintainer approval. For routine maintainer-authored work, the project can assign an independent automated reviewer. Security-sensitive changes require human review. See the [review standard](CONTRIBUTING.md#review-standard) for reviewer independence and changes that require the project lead's approval.
 
-Pull requests require:
+All [required checks](CONTRIBUTING.md#ci-checks) must pass and all review threads must be resolved. The merge queue squash-merges changes.
 
-- Passing every required CI context listed in [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests)
-- At least one approving review
-- All review threads resolved
+The [project charter](CHARTER.md) describes maintainer roles and the public comment process for breaking changes to the receipt format.
 
 ## Releases
 
-Releases follow [Semantic Versioning](https://semver.org/). Tags pushed to `main` trigger automated builds via GoReleaser, producing signed binaries, container images, and Homebrew formulae.
+Pipelock follows [Semantic Versioning](https://semver.org/). A Stable version tag starts the [release workflow](.github/workflows/release.yaml). It builds and checks the artifacts. Publication requires verification of the offline signature on the release manifest. Only the newest Stable release updates Homebrew and the `latest` container tag.
+
+The [Preview workflow](.github/workflows/preview.yaml) builds opt-in prereleases from `main` with a separate signing key. [Preview builds](docs/guides/preview-builds.md) leave Stable installs and distribution channels unchanged.
 
 ## Security
 
-Vulnerabilities are reported through [GitHub Security Advisories](https://github.com/luckyPipewrench/pipelock/security/advisories/new) and handled per the timeline in [SECURITY.md](SECURITY.md).
+Vulnerabilities are reported through [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories/new) and handled per the timeline in [SECURITY.md](SECURITY.md).
 
 ### Repository Access
 
@@ -50,6 +50,6 @@ representative, or project decision-maker.
 
 ## Contact
 
-- **Security issues:** [GitHub Security Advisories](https://github.com/luckyPipewrench/pipelock/security/advisories/new)
-- **Bugs and features:** [GitHub Issues](https://github.com/luckyPipewrench/pipelock/issues)
-- **General questions:** [GitHub Discussions](https://github.com/luckyPipewrench/pipelock/discussions)
+- **Security issues:** [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories/new)
+- **Bugs and features:** [GitHub Issues](https://github.com/pipelab-org/pipelock/issues)
+- **General questions:** [GitHub Discussions](https://github.com/pipelab-org/pipelock/discussions)
