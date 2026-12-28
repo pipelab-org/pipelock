@@ -531,16 +531,20 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 	// hold calls must not make its siblings wait, so it locks again to replay.
 	state, readErr := deferred.InspectJournalCutover(file)
 	closeErr := file.Close()
-	if readErr != nil {
-		return nil, fmt.Errorf("reading deferred action journal: %w", readErr)
-	}
 	if state.Torn {
-		return nil, fmt.Errorf("deferred action journal %q ends with an incomplete entry", path)
+		readErr = errors.New("incomplete entry at end of file")
+	}
+	if readErr != nil {
+		return nil, deferJournalReadError(path, readErr)
 	}
 	if state.Pending != 0 && readOnly {
 		return nil, readOnlyDeferJournalError(path)
 	}
 	return journal, closeErr
+}
+
+func deferJournalReadError(path string, err error) error {
+	return fmt.Errorf("reading deferred action journal %q: %w. Stop proxies using this directory and preserve the journal and its signed receipts for the operator. Do not trim or delete the journal", path, err)
 }
 
 // Never emit a recovery receipt we already know we cannot journal.
@@ -585,7 +589,7 @@ func recoverDeferredActions(file *os.File, readOnly bool, opts mcp.MCPProxyOpts,
 	journalPath := file.Name()
 	pending, err := deferred.ReadPendingJournal(file)
 	if err != nil {
-		return fmt.Errorf("reading deferred action journal: %w", err)
+		return deferJournalReadError(journalPath, err)
 	}
 	if readOnly && len(pending) > 0 {
 		return readOnlyDeferJournalError(journalPath)

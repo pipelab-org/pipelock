@@ -2548,6 +2548,38 @@ func TestMCPDeferredJournalOwnershipDisappeared(t *testing.T) {
 	}
 }
 
+func TestMCPDeferredJournalOwnershipIncompleteEntry(t *testing.T) {
+	for _, owner := range []bool{false, true} {
+		cfg := config.Defaults()
+		cfg.FlightRecorder.Dir = t.TempDir()
+		cfg.FlightRecorder.Enabled = true
+		cfg.MCPToolPolicy.Enabled = true
+		cfg.MCPToolPolicy.Action = config.ActionDefer
+		cfg.Defer.Enabled = true
+		path := deferJournalPath(cfg)
+		const torn = `{"state":`
+		if err := os.WriteFile(path, []byte(torn), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var manager *deferred.Manager
+		if owner {
+			manager = buildDeferManager(cfg, nil)
+		}
+		journal, err := lockLegacyDeferJournal(cfg, manager)
+		if err == nil {
+			err = journal.recover(mcp.MCPProxyOpts{}, io.Discard)
+			_ = journal.close()
+		}
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) ||
+			!strings.Contains(err.Error(), "preserve the journal and its signed receipts") {
+			t.Fatalf("owner=%t: missing recovery guidance: %v", owner, err)
+		}
+		if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != torn {
+			t.Fatalf("owner=%t: changed incomplete journal: %q, %v", owner, data, err)
+		}
+	}
+}
+
 func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 	const held = `{"defer_id":"one","action_id":"call","state":"deferred_held"}` + "\n"
 	const settled = held + `{"defer_id":"one","action_id":"call","state":"resolved_block"}` + "\n"
