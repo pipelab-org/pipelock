@@ -38,6 +38,10 @@ can use several files, so the number of runs that fit varies. If the doctor
 exceeds any of these limits, it reports an inconclusive result, exits
 nonzero and sets the integrity metric to zero.
 
+The doctor also lists runs with no recorded end. A run that is still going has
+none yet. A run that was killed never gets one, so its last events may be
+missing. Neither counts as damage or changes the exit status or the metric.
+
 Pass `--no-auditor` to `pipelock init` to skip installing it, or `--dry-run` to
 see what would be installed without installing anything. If the host has no
 usable `systemd --user` session (no `systemctl` binary, no `XDG_RUNTIME_DIR`,

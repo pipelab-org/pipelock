@@ -75,6 +75,21 @@ type evidenceDoctorReport struct {
 	// base, kept apart from the structural findings above: sequence and hash
 	// structure says nothing about whether one run continues another.
 	Continuity []doctorContinuity
+	// Runs maps each run that signed an opening to whether it also signed a
+	// close. It is information, not damage: a live proxy has no close yet.
+	Runs map[string]bool
+}
+
+// Unfinished lists the runs with no signed close.
+func (r evidenceDoctorReport) Unfinished() []string {
+	var open []string
+	for run, closed := range r.Runs {
+		if !closed {
+			open = append(open, run)
+		}
+	}
+	sort.Strings(open)
+	return open
 }
 
 // doctorContinuity is the link-file check for one base in one location.
@@ -216,6 +231,7 @@ type evidenceDoctor struct {
 	escrowRefs       map[string][]doctorEntryRef
 	continuity       []doctorContinuity
 	skipContinuity   bool
+	runs             map[string]bool // see evidenceDoctorReport.Runs
 }
 
 func doctorCmd() *cobra.Command {
@@ -230,6 +246,9 @@ receipt-chain sequence collisions, raw-escrow sidecar collisions, chain gaps,
 missing genesis records, and a receipt run that closed without its signed
 native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
+
+Runs with no recorded end are listed. That is normal while a proxy is running,
+so they do not count as damage or change the exit status.
 
 Restart continuity is reported separately. Each process run writes its own
 chain; a run may leave an optional signed link file naming the exact tail of
@@ -392,7 +411,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
 	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
-	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int)}
+	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int), Runs: make(map[string]bool)}
 	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
 		epochDirs = append(epochDirs, location.Dir)
@@ -408,6 +427,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			escrowRefs:     make(map[string][]doctorEntryRef),
 			nativeRuns:     make(map[string]doctorNativeClaim),
 			nativeRead:     nativeRead,
+			runs:           report.Runs,
 			skipContinuity: epochManaged,
 		}
 		d.scan()
@@ -675,6 +695,7 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
 		d.noteNativeRun(entry.SessionID, r)
+		d.noteRunEnd(entry.SessionID, r.ActionRecord.SessionControl)
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -786,6 +807,22 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 			"raw escrow sidecar evidence-%s-%d.raw.enc can hold only one payload but %d entries claim that session/seq: %s",
 			filepath.Base(refs[0].Session), refs[0].Seq, len(refs), formatEntryRefs(refs),
 		))
+	}
+}
+
+// noteRunEnd records whether a run that signed an opening also signed a close.
+// Files are not read in the order they were written, so a close always counts.
+func (d *evidenceDoctor) noteRunEnd(session string, ctrl *receipt.SessionControl) {
+	if ctrl == nil || d.runs == nil {
+		return
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		if _, seen := d.runs[session]; !seen {
+			d.runs[session] = false
+		}
+	case receipt.SessionControlClose:
+		d.runs[session] = true
 	}
 }
 
