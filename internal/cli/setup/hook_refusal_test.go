@@ -391,30 +391,36 @@ func TestHookRefusalExitCodeModeAndRelativeConfigLookup(t *testing.T) {
 		}
 	})
 
-	t.Run("relative config matching discovered path omits --config", func(t *testing.T) {
-		dir := t.TempDir()
-		cfg := filepath.Join(dir, "pipelock.yaml")
-		if err := os.WriteFile(cfg, []byte("mode: balanced\n"), 0o600); err != nil {
+	t.Run("lookup omits --config only when the person's terminal finds the same file", func(t *testing.T) {
+		home, xdg := t.TempDir(), t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home) // Windows
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		t.Setenv("PIPELOCK_CONFIG", "")
+		saved := filepath.Join(home, ".config", "pipelock", "pipelock.yaml")
+		if err := os.MkdirAll(filepath.Dir(saved), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PIPELOCK_CONFIG", cfg)
-		t.Chdir(dir)
+		if err := os.WriteFile(saved, []byte("mode: balanced\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Dir(saved))
 		h := hookRefusals{configFile: "pipelock.yaml"}
 		if got := h.lookup("evt-1"); got != "pipelock explain event evt-1" {
 			t.Fatalf("lookup = %q, want no --config flag", got)
 		}
-		// explain event stops at a location it cannot use, so name the config.
-		user := filepath.Join(dir, "pipelock", "pipelock.yaml")
-		if err := os.Mkdir(filepath.Dir(user), 0o750); err != nil {
+		// Only the agent's environment may have this variable.
+		t.Setenv("PIPELOCK_CONFIG", saved)
+		if got := h.lookup("evt-1"); !strings.Contains(got, "--config") {
+			t.Fatalf("with PIPELOCK_CONFIG: lookup = %q, want --config", got)
+		}
+		t.Setenv("PIPELOCK_CONFIG", "")
+		// explain event stops at an earlier location it cannot use.
+		if err := os.MkdirAll(filepath.Join(xdg, "pipelock", "pipelock.yaml"), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(user, []byte("mode: balanced\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PIPELOCK_CONFIG", dir)
-		t.Setenv("XDG_CONFIG_HOME", dir)
-		if got := (hookRefusals{configFile: user}).lookup("evt-1"); !strings.Contains(got, "--config") {
-			t.Fatalf("lookup = %q, want --config", got)
+		if got := h.lookup("evt-1"); !strings.Contains(got, "--config") {
+			t.Fatalf("with an unusable earlier location: lookup = %q, want --config", got)
 		}
 	})
 

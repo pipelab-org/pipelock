@@ -6,6 +6,7 @@ package setup
 import (
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -100,7 +101,8 @@ func (h hookRefusals) lookup(id string) string {
 	if err != nil {
 		path = h.configFile
 	}
-	if found, err := cliutil.DiscoverConfigPathStrict(); err == nil && path == found {
+	// The person's terminal may not have the agent's PIPELOCK_CONFIG.
+	if found, err := cliutil.DiscoverConfigPathStrict(); err == nil && path == found && os.Getenv("PIPELOCK_CONFIG") == "" {
 		return command
 	}
 	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
