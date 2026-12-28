@@ -128,6 +128,10 @@ func (d *forwardResponseDelivery) recordDelivery(written int64, duration time.Du
 	status, refusal := d.downstreamResponse()
 	if refusal != nil {
 		written = refusal.bytes
+		if d.r.Method == http.MethodHead {
+			// net/http accepts a HEAD response body and discards it.
+			written = 0
+		}
 	}
 	d.p.logger.LogForwardHTTP(d.actx, status, written, duration)
 	if refusal != nil && refusal.err != nil {

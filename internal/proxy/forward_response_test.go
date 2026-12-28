@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -138,13 +140,16 @@ func TestForwardSSEAuditCountsWrittenEvents(t *testing.T) {
 // upstream decision, but report the status and body written to the client.
 func TestForwardAdaptiveRefusalDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		name, contentType            string
-		escalate, exempt, incomplete bool
+		name, contentType                  string
+		escalate, exempt, incomplete, head bool
 	}{
 		{name: "event stream", contentType: "text/event-stream", escalate: true},
 		{name: "incomplete scan", contentType: "text/event-stream", escalate: true, incomplete: true},
 		{name: "buffered", contentType: "text/plain", escalate: true},
 		{name: "exempt", contentType: "application/octet-stream", escalate: true, exempt: true},
+		{name: "event stream HEAD", contentType: "text/event-stream", escalate: true, head: true},
+		{name: "buffered HEAD", contentType: "text/plain", escalate: true, head: true},
+		{name: "exempt HEAD", contentType: "application/octet-stream", escalate: true, exempt: true, head: true},
 		{name: "upstream error", contentType: "text/event-stream"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,14 +186,36 @@ func TestForwardAdaptiveRefusalDelivery(t *testing.T) {
 			}))
 			defer origin.Close()
 			w := httptest.NewRecorder()
-			if tc.incomplete {
+			switch {
+			case tc.incomplete:
 				requireOutcomeAbort(t, http.HandlerFunc(p.handleForwardHTTP), w, origin.URL)
-			} else {
+			case tc.head:
+				// A recorder keeps a HEAD body, but a real server drops it.
+				front := newIPv4Server(t, http.HandlerFunc(func(fw http.ResponseWriter, r *http.Request) {
+					r.RemoteAddr = net.JoinHostPort(adaptiveSessionKeyHTTPTest, "1234")
+					p.handleForwardHTTP(fw, r)
+				}))
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, origin.URL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := proxyClient(front.Listener.Addr().String()).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				front.Close() // wait for the outcome receipt
+				maps.Copy(w.Header(), resp.Header)
+				w.WriteHeader(resp.StatusCode)
+				if _, err := io.Copy(w, resp.Body); err != nil {
+					t.Fatal(err)
+				}
+			default:
 				p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
 			}
 			if tc.escalate {
 				if got := w.Header().Get(blockreason.HeaderReason); w.Code != http.StatusForbidden ||
-					got != string(blockreason.EscalationLevel) || w.Body.Len() == 0 || strings.Contains(w.Body.String(), "ordinary event") {
+					got != string(blockreason.EscalationLevel) || (w.Body.Len() == 0) != tc.head || strings.Contains(w.Body.String(), "ordinary event") {
 					t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", w.Code, got, w.Body.String())
 				}
 			} else if w.Code != http.StatusServiceUnavailable || w.Body.String() != events {
