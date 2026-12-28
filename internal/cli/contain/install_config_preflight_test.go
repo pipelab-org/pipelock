@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -175,6 +177,63 @@ func TestInstallDirectoryGroupRestoreRefusesReplacement(t *testing.T) {
 		t.Fatalf("expected a refused group restore, got %v", err)
 	}
 	assertInstallDirMode(t, env.integrityDir, 0o700)
+}
+
+// The other tests stub chown. Use a second group this user belongs to, so the
+// kernel really changes the directory group and undo has to put it back.
+func TestInstallDirectoryGroupUndo(t *testing.T) {
+	groups, _ := os.Getgroups()
+	for _, original := range []os.FileMode{0o700, modeDirPrivate} {
+		t.Run(fmt.Sprintf("%#o", original), func(t *testing.T) {
+			env, _, _ := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			if err := os.Mkdir(env.integrityDir, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(env.integrityDir, original); err != nil {
+				t.Fatal(err)
+			}
+			groupOf := func() int {
+				t.Helper()
+				info, err := os.Stat(env.integrityDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gid, _ := fileOwnerGID(info)
+				return int(gid)
+			}
+			before := groupOf()
+			i := slices.IndexFunc(groups, func(gid int) bool { return gid != before })
+			if i < 0 {
+				t.Skip("needs a user with a second group")
+			}
+			proxy := groups[i]
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if name == env.proxyUserName && err == nil {
+					u.Gid = strconv.Itoa(proxy)
+				}
+				return u, err
+			}
+			env.lchown = func(path string, _, gid int) error { return os.Lchown(path, -1, gid) }
+
+			s := stepStagePipelockConfig(installOpts{configSource: src})
+			if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+				t.Fatalf("stage = %v, %v", ok, err)
+			}
+			if got := groupOf(); got != proxy {
+				t.Fatalf("staged group = %d, want %d", got, proxy)
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if got := groupOf(); got != before {
+				t.Errorf("group after undo = %d, want %d", got, before)
+			}
+			assertInstallDirMode(t, env.integrityDir, original)
+		})
+	}
 }
 
 func TestInstallDirectoryModeRestoreFailure(t *testing.T) {
