@@ -235,7 +235,7 @@ func (w *storageWindow) appended(req StorageRequest, checkpoint bool) {
 func (r *Recorder) openSegment(path string) (*os.File, error) {
 	w := &r.span.storage
 	w.end = 0
-	flags := os.O_WRONLY | os.O_APPEND
+	flags := evidenceSegmentAccess | os.O_APPEND
 	open := func() (*os.File, error) {
 		return os.OpenFile(filepath.Clean(path), flags|os.O_CREATE, r.cfg.FileMode)
 	}

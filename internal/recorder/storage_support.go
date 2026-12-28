@@ -15,5 +15,5 @@ func RequiredStorageSupport() error {
 	if runtime.GOOS == "linux" {
 		return nil
 	}
-	return fmt.Errorf("flight_recorder.require_receipts with legacy receipts is unsupported on %s: physical evidence reservation and rollover require Linux; run legacy required receipts on Linux", runtime.GOOS)
+	return fmt.Errorf("flight_recorder.require_receipts with legacy receipts is unsupported on %s: reserving disk space for them needs Linux; set flight_recorder.receipt_format: v3 with a new flight_recorder.dir, or turn require_receipts off", runtime.GOOS)
 }

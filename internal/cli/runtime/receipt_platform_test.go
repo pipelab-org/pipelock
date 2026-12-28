@@ -54,6 +54,7 @@ func TestPlatformLegacyRequiredReceiptStartupAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.cleanup()
+	defer func() { _ = s.receiptEmitter.AbortNativeAEL() }()
 	candidate, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)

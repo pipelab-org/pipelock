@@ -832,7 +832,7 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 				return doctorReportCheck{
 					Name: "flight_recorder", Surface: doctorSurfaceConfig,
 					Status: doctorStatusFail, Configured: true, Detail: platformErr.Error(),
-					Next: "run legacy required receipts on Linux",
+					Next: "set flight_recorder.receipt_format: v3 with a new flight_recorder.dir, or turn require_receipts off",
 				}
 			}
 		}

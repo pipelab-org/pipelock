@@ -4358,7 +4358,11 @@ A reservation cannot guarantee a later sync, a successful file operation,
 raw escrow or delivery to Conductor. After forwarding, a missing outcome
 leaves the result unknown. Check the local chain and delivery status
 separately. This reservation applies to the legacy writer. The v3 writer
-uses a separate admission path. Legacy required receipts need Linux physical reservation and rollover primitives. On Windows and macOS, this legacy combination is refused at runtime startup and when a reload enables it. Config validation remains portable: `pipelock check` warns about the local platform, while `pipelock doctor` reports the unsupported local runtime setting.
+uses a separate admission path. On Windows and macOS, startup refuses legacy
+receipts with `require_receipts: true`, and a reload that turns it on is
+rejected. Use `receipt_format: v3` with a new `dir` there. `pipelock check`
+warns, because the config may be for another host. `pipelock doctor` reports a
+failure.
 
 Configuring an anchor point is the complete opt-in. Without `anchor.rekor_url`
 or `anchor.local_log`, the section is inert. Auto-anchor failures degrade

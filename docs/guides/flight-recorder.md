@@ -147,8 +147,7 @@ pipelock signing pubkey --key-file /etc/pipelock/keys/flight-recorder-signing.ke
 
 ### Fail-closed receipts (`require_receipts`)
 
-Legacy `require_receipts` needs Linux physical space reservation and reserved rollover files. On Windows and macOS, startup refuses this combination with a message naming `flight_recorder.require_receipts`; a reload that enables it is rejected and keeps the previous configuration. `pipelock check` warns about the local platform without rejecting a config intended for another host. `pipelock doctor` reports a failure. Receipt v3 uses a separate admission path and does not depend on the legacy reservation primitives.
-
+Legacy `require_receipts` needs Linux physical space reservation and reserved rollover files. On Windows and macOS, startup refuses this combination with a message naming `flight_recorder.require_receipts`; a reload that enables it is rejected and keeps the previous configuration. `pipelock check` warns about the local platform without rejecting a config intended for another host. `pipelock doctor` reports a failure. Receipt v3 uses a separate admission path and doesn't need that reservation. To require receipts there, set `receipt_format: v3` and point `dir` at a new, empty directory.
 
 By default, Pipelock logs receipt failures and usually lets traffic continue.
 The exceptions below depend on the recorder and the stage of the request.

@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 )
 
+// evidenceSegmentAccess is the access a writer needs to append to a segment.
+const evidenceSegmentAccess = os.O_WRONLY
+
 func openDirectoryEvidenceLock(directory *os.File) (*os.File, error) { return directory, nil }
 
 func evidenceAdmissionDirectory(lock *os.File, _ string) (*os.File, bool, error) {

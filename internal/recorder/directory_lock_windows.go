@@ -16,6 +16,10 @@ import (
 // permanently: unlinking it would let later openers lock a different object.
 const evidenceDirectoryLockName = "writer-evidence-directory.lock"
 
+// evidenceSegmentAccess adds read access: an append-only handle carries neither
+// GENERIC_READ nor GENERIC_WRITE, and LockFileEx refuses it without one.
+const evidenceSegmentAccess = os.O_RDWR
+
 func openDirectoryEvidenceLock(directory *os.File) (*os.File, error) {
 	path := filepath.Join(directory.Name(), evidenceDirectoryLockName)
 	name, err := windows.UTF16PtrFromString(path)

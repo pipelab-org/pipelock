@@ -258,3 +258,48 @@ func TestWindowsEvidenceOldFolderAndLockDiscovery(t *testing.T) {
 		t.Fatalf("old evidence changed: %q, %v", contents, err)
 	}
 }
+
+// A segment is opened to append. That handle must still be able to carry the
+// presence lock, or no evidence is written at all.
+func TestWindowsEvidenceSegmentCarriesPresence(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := New(Config{Enabled: true, Dir: dir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	if err := rec.Record(Entry{SessionID: "proxy", Type: "test", Summary: "live"}); err != nil {
+		t.Fatalf("record on a live segment: %v", err)
+	}
+	shards, err := filepath.Glob(filepath.Join(dir, "evidence-proxy-*.jsonl"))
+	if err != nil || len(shards) != 1 {
+		t.Fatalf("shards = %v, %v", shards, err)
+	}
+	if gone, err := EvidenceWriterGone(shards[0]); err != nil || gone {
+		t.Fatalf("live writer reported gone: %t, %v", gone, err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := EvidenceWriterGone(shards[0]); err != nil || !gone {
+		t.Fatalf("closed writer still reported live: %t, %v", gone, err)
+	}
+}
+
+// Optional evidence is found missing by this error alone.
+func TestWindowsEvidenceMissingFileIsNotExist(t *testing.T) {
+	directory, err := OpenEvidenceDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = directory.Close() }()
+	if _, _, err := openEvidenceFileIn(directory, "absent.jsonl"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file = %v, want not-exist", err)
+	}
+	if err := os.WriteFile(filepath.Join(directory.Name(), "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWindowsRelative(directory, "file", true, true, "file"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file in place of a directory = %v, want a visible error", err)
+	}
+}
