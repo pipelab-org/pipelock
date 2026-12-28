@@ -257,6 +257,7 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		}
 	}
 	var references []string
+	var late []*url.URL
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 	bodyEligible := asciiTransparentDocument(body, resp.Header.Get("Content-Type"))
 	switch {
@@ -265,7 +266,9 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		if proof.derived {
 			references, _, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, 0, nil)
 		} else {
-			_, references, baseHref, baseKnown = htmlLinkScan(body, 0, issuerCookieMaxSetCookies, origin)
+			var links []string
+			links, references, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, issuerCookieMaxSetCookies, origin)
+			late = lateSameOriginFiles(body, len(links), issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
 		}
 		var usable bool
 		base, usable = sameOriginBase(origin, baseHref)
@@ -286,6 +289,9 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 	}
 	for _, reference := range references {
 		observe(reference, true)
+	}
+	for _, file := range late {
+		observe(file.String(), true)
 	}
 	session := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 	if store.registerIssuerDelivery(session, d) != nil {
@@ -454,6 +460,55 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 		seen[key] = true
 		return true
 	}
+}
+
+// lateSameOriginFiles returns the files an HTML document declares on its own
+// origin whose path the entropy gate would refuse, up to limit, when the
+// document has at least as many links as one response may record. Past that
+// point a declared file has no same-origin link evidence, so a browser would be
+// refused files the page itself named. The caller spends what other origins
+// left of the declared-resource budget on them and records them as declared
+// resources: link evidence, and everything that reads it, stays as it was.
+//
+// It scores at most issuerCookieMaxEntries distinct paths, the most one caller
+// can hold, so a page of cheap references can't buy unbounded scoring.
+func lateSameOriginFiles(body []byte, links, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
+	host, port, ok := issuerCookieOrigin(origin)
+	if !ok || limit <= 0 || links < issuerCookieMaxSetCookies || refuses == nil {
+		return nil
+	}
+	var out []*url.URL
+	seen := make(map[string]bool)
+	htmlLinkScanFiltered(body, 0, limit, func(baseHref string, known bool) func(string) bool {
+		base, usable := sameOriginBase(origin, baseHref)
+		return func(value string) bool {
+			if len(seen) >= issuerCookieMaxEntries {
+				return false
+			}
+			ref, err := url.Parse(value)
+			if err != nil {
+				return false
+			}
+			if !ref.IsAbs() {
+				if !known || !usable || base == nil {
+					return false
+				}
+				ref = base.ResolveReference(ref)
+			}
+			refHost, refPort, valid := issuerCookieOrigin(ref)
+			path := issuerQueryPath(ref)
+			if !valid || refHost != host || refPort != port || len(path) > issuerCookieMaxPairBytes || seen[path] {
+				return false
+			}
+			seen[path] = true
+			if !refuses(ref) {
+				return false
+			}
+			out = append(out, ref)
+			return true
+		}
+	})
+	return out
 }
 
 // htmlResourceTags are the elements whose attributes can declare a resource.

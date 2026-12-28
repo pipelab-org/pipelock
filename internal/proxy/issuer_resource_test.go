@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1054,5 +1055,191 @@ func TestSameOriginReferenceFilter(t *testing.T) {
 	}
 	if sameOriginReferenceFilter(nil)("/font.woff2") {
 		t.Fatal("missing origin collected a reference")
+	}
+}
+
+const lateFileOrigin = "https://shop.vendor.example"
+
+// longPage is a document whose links use up the link budget before its tail.
+func longPage(links int, tail string) string {
+	var page strings.Builder
+	page.WriteString("<!doctype html><html><body>")
+	for i := range links {
+		_, _ = fmt.Fprintf(&page, `<a href="/plain/%d?page=%d">x</a>`, i, i)
+	}
+	return page.String() + tail + "</body></html>"
+}
+
+// A long page must not lose the files it declares itself. A late file whose
+// name path entropy would refuse becomes a declared resource, and nothing else
+// about the page's evidence changes.
+func TestRecordDeliveredLateSameOriginFiles(t *testing.T) {
+	const (
+		image  = "/img/Zk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif"
+		script = "/js/Ty72nR5wS8yU9cO3dM6xQ2zI7eG4hK1tRb8Vf0UoWc5Y.js"
+		anchor = "/item/Qw81kP6xV9zA0dN4eM7yR3aJ8fH5iL2uSc9Wg1VpXd6Z"
+		frame  = "/frame/Er94jO7yW0aB1eO5fN8zS4bK9gI6jM3vTd0Xh2WqYe7A"
+		text   = "/text/Rt05iN8zX1bC2fP6gO9aT5cL0hJ7kN4wUe1Yi3XrZf8B"
+	)
+	tail := `<img srcset="` + image + ` 1x"><script src="` + lateFileOrigin + script + `"></script>` +
+		`<a href="` + anchor + `">x</a><iframe src="` + frame + `"></iframe><!-- <img src="` + text + `"> --><img src="/plain.png">`
+	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+	clean := issuerDeliveryProof{cleanEnforced: true}
+	for _, tc := range []struct {
+		name  string
+		links int
+		proof issuerDeliveryProof
+		want  bool
+	}{
+		{"long page", issuerCookieMaxSetCookies + 50, clean, true},
+		{"unproven exchange", issuerCookieMaxSetCookies + 50, issuerDeliveryProof{}, false},
+		{"derived page", issuerCookieMaxSetCookies + 50, issuerDeliveryProof{cleanEnforced: true, derived: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, ic := newResourceStore(t)
+			for _, path := range []string{image, script, anchor, frame, text} {
+				if !ic.Scanner.PathEntropyRefuses(mustIssuerQueryURL(t, lateFileOrigin+path)) {
+					t.Fatalf("fixture %s must need evidence", path)
+				}
+			}
+			recordProducer(t, ic, lateFileOrigin+"/", "text/html", longPage(tc.links, tail), tc.proof)
+			for _, path := range []string{image, script} {
+				target := mustIssuerQueryURL(t, lateFileOrigin+path)
+				if got := store.resourcePathIssued(session, target); got != tc.want {
+					t.Errorf("late file %s declared=%v, want %v", path, got, tc.want)
+				}
+				if store.pathIssued(session, target) {
+					t.Errorf("late file %s became link evidence", path)
+				}
+				for name, other := range map[string]string{
+					"another host": "https://cdn.vendor.example" + path,
+					"another path": lateFileOrigin + path + "x",
+					"plain HTTP":   "http://shop.vendor.example" + path,
+				} {
+					if store.resourcePathIssued(session, mustIssuerQueryURL(t, other)) {
+						t.Errorf("%s gained evidence for %s", name, path)
+					}
+				}
+				if store.resourcePathIssued("another session", target) {
+					t.Errorf("another session gained evidence for %s", path)
+				}
+			}
+			// Navigation, frames, comments and files that need nothing.
+			for _, path := range []string{anchor, frame, text, "/plain.png"} {
+				if target := mustIssuerQueryURL(t, lateFileOrigin+path); store.pathIssued(session, target) || store.resourcePathIssued(session, target) {
+					t.Errorf("%s past the link budget gained evidence", path)
+				}
+			}
+		})
+	}
+}
+
+// Link evidence is the same with and without late files: same paths, same
+// order, same whole URLs. Other origins spend the declared-resource budget
+// first, and the total stays inside it.
+func TestLateSameOriginFilesLeaveOtherEvidenceAlone(t *testing.T) {
+	file := func(host string, i int) string {
+		return fmt.Sprintf(`<img src="%s/img/%03dZk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif">`, host, i)
+	}
+	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+	type evidence struct{ paths, urls, resources [][32]byte }
+	record := func(t *testing.T, tail string) (evidence, *issuerQueryStore) {
+		store, ic := newResourceStore(t)
+		// One key, so digests compare across stores.
+		store.key = [32]byte{1}
+		recordProducer(t, ic, lateFileOrigin+"/", "text/html", longPage(issuerCookieMaxSetCookies, tail), issuerDeliveryProof{cleanEnforced: true})
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return evidence{store.paths[session], store.urls[session], store.resources[session]}, store
+	}
+	var late, other strings.Builder
+	for i := range issuerCookieMaxSetCookies {
+		late.WriteString(file("", i))
+		if i < 10 {
+			other.WriteString(file(resourceCDN, i))
+		}
+	}
+	plain, _ := record(t, "")
+	mixed, store := record(t, late.String()+other.String())
+	if len(plain.paths) != issuerCookieMaxSetCookies || !reflect.DeepEqual(plain.paths, mixed.paths) || !reflect.DeepEqual(plain.urls, mixed.urls) {
+		t.Errorf("late files changed link evidence: %d paths and %d URLs, was %d and %d", len(mixed.paths), len(mixed.urls), len(plain.paths), len(plain.urls))
+	}
+	if len(mixed.resources) != issuerCookieMaxSetCookies {
+		t.Errorf("declared %d resources, want the budget of %d", len(mixed.resources), issuerCookieMaxSetCookies)
+	}
+	for i := range 10 {
+		target := mustIssuerQueryURL(t, fmt.Sprintf("%s/img/%03dZk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif", resourceCDN, i))
+		if !store.resourcePathIssued(session, target) {
+			t.Errorf("late files displaced a file on another origin")
+		}
+	}
+}
+
+func TestLateSameOriginFilesSelection(t *testing.T) {
+	origin := mustIssuerQueryURL(t, "https://shop.vendor.example/a/")
+	refuses := func(u *url.URL) bool { return strings.Contains(u.Path, "refused") }
+	page := func(head string) []byte {
+		return []byte(head + `<img src="/plain.png"><img src="/refused/1.png"><img src="/refused/1.png?v=2"><img src="refused/2.png">` +
+			`<img src="https://other.vendor.example/refused/3.png"><img src="http://shop.vendor.example/refused/4.png">` +
+			`<img src="https://shop.vendor.example/refused/5.png"><img src="https://shop.vendor.example:8443/refused/6.png">`)
+	}
+	const host, full = "https://shop.vendor.example", issuerCookieMaxSetCookies
+	for _, tc := range []struct {
+		name, head   string
+		links, limit int
+		want         string
+	}{
+		{"distinct refused paths on this origin", "", full, 10, host + "/refused/1.png " + host + "/a/refused/2.png " + host + "/refused/5.png"},
+		{"page inside the link budget", "", full - 1, 10, ""},
+		{"limit", "", full, 1, host + "/refused/1.png"},
+		{"no room", "", full, 0, ""},
+		{"same-origin base", `<base href="/b/">`, full, 10, host + "/refused/1.png " + host + "/b/refused/2.png " + host + "/refused/5.png"},
+		{"unknown base keeps absolute references", `<base href="/b/"><base href="/c/">`, full, 10, host + "/refused/5.png"},
+		{"base on another host keeps absolute references", `<base href="https://other.vendor.example/">`, full, 10, host + "/refused/5.png"},
+	} {
+		var out []string
+		for _, u := range lateSameOriginFiles(page(tc.head), tc.links, tc.limit, origin, refuses) {
+			out = append(out, u.String())
+		}
+		if got := strings.Join(out, " "); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := lateSameOriginFiles(page(""), full, 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
+		t.Errorf("plain-HTTP page gave evidence: %v", got)
+	}
+
+	var many strings.Builder
+	for i := range issuerCookieMaxEntries * 3 {
+		_, _ = fmt.Fprintf(&many, `<img src="/p/%d">`, i)
+	}
+	scored := 0
+	lateSameOriginFiles([]byte(many.String()), full, 10, origin, func(*url.URL) bool { scored++; return false })
+	if scored != issuerCookieMaxEntries {
+		t.Errorf("scored %d paths, want %d", scored, issuerCookieMaxEntries)
+	}
+}
+
+// A browser asks for a file while the page is still being written, so the
+// pending notice names the late files the recorder will.
+func TestResourcePendingDeliveryNamesLateFiles(t *testing.T) {
+	const late = lateFileOrigin + "/img/Zk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif"
+	body := []byte(longPage(issuerCookieMaxSetCookies, `<img src="`+late+`">`))
+	store, ic := newResourceStore(t)
+	resp := &http.Response{Request: &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/")}, Header: http.Header{"Content-Type": {"text/html"}}, StatusCode: http.StatusOK, Body: http.NoBody}
+	defer func() { _ = resp.Body.Close() }()
+	proof := issuerDeliveryProof{cleanEnforced: true}
+	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+	target := mustIssuerQueryURL(t, late)
+	finish := ic.beginResourceDelivery(resp, body, proof)
+	if store.resourcePathIssued(session, target) {
+		t.Fatal("a pending page granted evidence")
+	}
+	got := make(chan bool, 1)
+	go func() { got <- store.resourcePathIssuedContext(t.Context(), session, target) }()
+	recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
+	finish()
+	if !<-got {
+		t.Fatal("a request for a late file did not wait for its page")
 	}
 }

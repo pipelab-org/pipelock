@@ -947,6 +947,13 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			base = docBase
 			observeResource(resource)
 		}
+		if mintResources {
+			// Last, because this scores paths: a client can follow a link as
+			// soon as the page arrives.
+			for _, file := range lateSameOriginFiles(body, len(links), resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses) {
+				store.rememberResource(session, file, time.Now())
+			}
+		}
 		return
 	}
 	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
