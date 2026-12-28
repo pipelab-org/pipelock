@@ -494,30 +494,48 @@ func resolvedMCPDoWAgentName(requested, resolved string, found bool) string {
 // A legacy directory has one deferred-action journal. Only a policy that
 // can hold calls needs lifetime ownership. Other launches still have to
 // recover abandoned calls before serving, even when recording is now off.
-func startLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager, opts mcp.MCPProxyOpts, logW io.Writer) (func(), error) {
+type legacyDeferJournal struct {
+	file    *os.File
+	manager *deferred.Manager
+	owner   bool
+}
+
+func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*legacyDeferJournal, error) {
 	path := deferJournalPath(cfg)
 	if path == "" {
-		return func() {}, nil
+		return &legacyDeferJournal{}, nil
 	}
 	owner := manager != nil && cfg.HasMCPDeferPolicy() && cfg.FlightRecorder.Enabled
 	file, err := recorder.LockDeferredJournal(path, owner)
 	if err != nil {
 		return nil, err
 	}
-	if file == nil {
-		return func() {}, nil
+	return &legacyDeferJournal{file: file, manager: manager, owner: owner}, nil
+}
+
+func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) error {
+	if j.file == nil {
+		return nil
 	}
-	if err := recoverDeferredActions(manager, path, opts, logW); err != nil {
-		_ = file.Close()
-		return nil, err
+	if err := recoverDeferredActions(j.manager, j.file.Name(), opts, logW); err != nil {
+		return err
 	}
-	if !owner {
-		return func() {}, file.Close()
+	if !j.owner {
+		return j.close()
 	}
-	return func() {
-		manager.CloseJournal()
-		_ = file.Close()
-	}, nil
+	return nil
+}
+
+func (j *legacyDeferJournal) close() error {
+	if j.file == nil {
+		return nil
+	}
+	if j.owner {
+		j.manager.CloseJournal()
+	}
+	file := j.file
+	j.file = nil
+	return file.Close()
 }
 
 func recoverDeferredActions(
@@ -1465,6 +1483,8 @@ Key-free evidence capture:
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
+			var rec *recorder.Recorder
+			var recPrivKey ed25519.PrivateKey
 			if cfg.FlightRecorder.Enabled {
 				recCfg := recorder.Config{
 					Enabled:            cfg.FlightRecorder.Enabled,
@@ -1479,7 +1499,6 @@ Key-free evidence capture:
 					EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
 				}
 
-				var recPrivKey ed25519.PrivateKey
 				if cfg.FlightRecorder.SigningKeyPath != "" {
 					k, kErr := signing.LoadPrivateKeyFile(cfg.FlightRecorder.SigningKeyPath)
 					if kErr != nil {
@@ -1490,7 +1509,6 @@ Key-free evidence capture:
 
 				// The recorder owns this scanner generation as its receipt
 				// detector for its whole lifetime (see recorder.NewWithScanner).
-				var rec *recorder.Recorder
 				var recErr error
 				if strings.TrimSpace(recCfg.Dir) != "" {
 					rec, useV3, recErr = openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
@@ -1503,8 +1521,26 @@ Key-free evidence capture:
 				if recErr != nil {
 					return recErr
 				}
-				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				defer func() { _ = rec.Close() }()
+			}
+
+			// Check ownership after resolving the recorder format, before opening
+			// a signed session. Replay still needs the live receipt emitters below.
+			var deferManager *deferred.Manager
+			var journal *legacyDeferJournal
+			if cfg.FlightRecorder.Enabled && useV3 {
+				// Opening the stream recovers v3 holds.
+				deferManager = buildDeferManagerWithJournal(cfg, cmd.ErrOrStderr(), "")
+			} else {
+				deferManager = buildDeferManager(cfg, cmd.ErrOrStderr())
+				journal, err = lockLegacyDeferJournal(cfg, deferManager)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = journal.close() }()
+			}
+			if cfg.FlightRecorder.Enabled {
+				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				var runSession string
 				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
 					if len(recPrivKey) != 0 {
@@ -1829,21 +1865,14 @@ Key-free evidence capture:
 				policyAction = policyCfg.Action
 			}
 			a2aCardBaseline := mcp.NewCardBaseline(1000)
-			var deferManager *deferred.Manager
-			if receiptWriter != nil {
-				// Opening the stream has already recovered any v3 holds.
-				deferManager = buildDeferManagerWithJournal(cfg, cmd.ErrOrStderr(), "")
-			} else {
-				deferManager = buildDeferManager(cfg, cmd.ErrOrStderr())
-				releaseJournal, err := startLegacyDeferJournal(cfg, deferManager, mcp.MCPProxyOpts{
+			if journal != nil {
+				if err := journal.recover(mcp.MCPProxyOpts{
 					Scanner: sc, ReceiptEmitter: receiptEmitter, V2ReceiptEmitter: v2ReceiptEmitter,
 					ReceiptGroup: receiptGroup, PolicyHash: captureConfigHash,
 					AuditMode: !cfg.EnforceEnabled(),
-				}, cmd.ErrOrStderr())
-				if err != nil {
+				}, cmd.ErrOrStderr()); err != nil {
 					return err
 				}
-				defer releaseJournal()
 			}
 			stopOperatorAPI, operatorLn, err := startMCPOperatorAPIWithListener(heartbeatCtx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), &operatorSessions)
 			if err != nil {
