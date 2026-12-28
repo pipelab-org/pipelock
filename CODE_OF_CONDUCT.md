@@ -41,9 +41,9 @@ an individual is officially representing the community in public spaces.
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the project maintainer by [opening a GitHub issue](https://github.com/luckyPipewrench/pipelock/issues/new).
-All complaints will be reviewed and investigated promptly and fairly.
+Report abuse, harassment or other unacceptable behavior privately to security@pipelab.org. The [project charter](CHARTER.md#code-of-conduct) also allows reports to other published maintainer contacts. [GitHub issues](https://github.com/pipelab-org/pipelock/issues/new) are public. Keep personal information and sensitive reports out of issues.
+
+Project maintainers will review and investigate all complaints promptly and fairly.
 
 ## Attribution
 

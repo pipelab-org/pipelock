@@ -6,6 +6,8 @@ labels: enhancement
 assignees: ''
 ---
 
+Keep examples free of credentials and private data. [Report suspected vulnerabilities privately](https://github.com/pipelab-org/pipelock/security/advisories/new).
+
 **Use case**
 What problem does this solve? What are you trying to do?
 
