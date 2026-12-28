@@ -93,7 +93,7 @@ func TestValidate_TLSInterceptionCoverageWarningIntegration(t *testing.T) {
 	}
 	for _, w := range warnings {
 		if w.Field == "tls_interception" {
-			for _, want := range []string{"HTTPS tunnel contents are not decrypted", "checks tunnel setup and applies tunnel limits", "pipelock doctor"} {
+			for _, want := range []string{"cannot check what is sent or received inside", "checks tunnel setup and applies tunnel limits", "pipelock doctor"} {
 				if !strings.Contains(w.Message, want) {
 					t.Errorf("TLS startup warning missing %q: %s", want, w.Message)
 				}
