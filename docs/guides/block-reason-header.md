@@ -32,7 +32,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `ssrf_private_ip` | DNS resolves to a private / loopback / link-local address. Also emitted when DNS resolution fails, including when nested query-parameter destinations exceed their shared resolution budget; that case is resolver availability and a retry may succeed even though `retry` reports `none`. |
 | `ssrf_metadata` | DNS resolves to a cloud metadata endpoint (169.254.169.254, etc.). |
 | `ssrf_dns_rebind` | Hostname's DNS answer differs between resolution and connect, indicating rebinding. |
-| `path_entropy` | A path segment exceeds the entropy threshold. Ordinary repository or package names can trigger this check in strict mode. |
+| `path_entropy` | A path segment or URL userinfo field (username or password) exceeds the entropy threshold. Ordinary repository or package names can trigger this check in strict mode. |
 | `query_entropy` | URL query key or value triggers the high-entropy detector. |
 | `subdomain_entropy` | Subdomain triggers the high-entropy detector. |
 | `url_length` | URL exceeds `monitoring.max_url_length`. |

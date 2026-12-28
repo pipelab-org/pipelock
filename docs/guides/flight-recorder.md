@@ -173,17 +173,25 @@ case. Check the operation at the service before retrying a write.
 If the writer cannot establish a successor stream or record the required
 repair, later admissions require a verified restart.
 
-The same rule covers DLP's credential-audience allow and the issuer-cookie and
-issuer-query allows on TLS-intercepted requests: when DLP or entropy scanning
-lets a value through because it matches its compiled issuer audience or a value
-the destination issued, that allow is itself an allow-path record. Under
-`require_receipts` its receipt must be durably confirmed before the request is
-forwarded. A confirmation failure blocks with reason `receipt_emission_failed`.
-If it happens while checking a redirect, the reason is `response_receipt_failed`
-because the first service has already received the request.
-The layer is `credential_audience_receipt` for the credential-audience allow and
-`issuer_allow_receipt` for the issuer-cookie and issuer-query allows, so either
-can be told apart from an admission-receipt failure, which uses layer
+On TLS-intercepted requests, Pipelock also records credential-audience,
+issuer-cookie and issuer-query allowances. With v3, supporting decisions
+are recorded with the send they authorize. With required legacy receipts,
+Pipelock confirms the separate allow receipt before forwarding.
+
+When a client follows a redirect inside an intercepted tunnel, the
+follow-up is a new request. If Pipelock cannot confirm the required
+issuer receipt, it can return `receipt_emission_failed` before sending
+the follow-up.
+
+When the proxy itself checks a redirect during a fetch or forward request,
+the first service has already replied. If the required issuer or
+credential-audience receipt fails at that point, Pipelock can return
+`response_receipt_failed`. Check the result of the first request before
+repeating a write.
+
+For separate allow receipts, check the layer. A credential-audience failure
+uses `credential_audience_receipt`. Issuer-cookie and issuer-query failures
+use `issuer_allow_receipt`. An admission receipt failure uses
 `receipt_emission`. With `require_receipts` off, these allow records are
 best-effort subject to the v3 admission behavior above.
 
