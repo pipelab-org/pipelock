@@ -20,11 +20,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
-	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -506,19 +504,19 @@ func walkJSONStrings(buf []byte, visit func(field, value string, isField bool, s
 // withoutIssuedOpaqueValues masks only the case-insensitive AWS Access ID
 // chance match(es) inside whole string values that issued accepts, preserving
 // string length and outer boundary bytes so cross-field split secrets touching
-// an issued value remain detectable, and returns the rewritten body with each
-// distinct canonical value once.
+// an issued value remain detectable, and returns the rewritten body
+// with the text of each distinct value's decoded bytes.
 func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool) ([]byte, []string, bool) {
 	var rest bytes.Buffer
-	var values []string
-	seen := make(map[string]struct{})
+	var decoded []string
 	kept := 0
 	ok := walkJSONStrings(buf, func(field, value string, isField bool, start, end int) {
 		if isField || !issued(field, value) {
 			return
 		}
-		canonical, valid := canonicalBase64(value)
-		if !valid {
+		canonical, _ := canonicalBase64(value)
+		raw, err := base64.RawStdEncoding.DecodeString(canonical)
+		if err != nil {
 			return
 		}
 		masked, matched := maskIssuedOpaqueAWSMatches(value)
@@ -530,16 +528,15 @@ func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool
 		rest.WriteString(masked)
 		rest.WriteByte('"')
 		kept = end
-		if _, dup := seen[canonical]; !dup {
-			seen[canonical] = struct{}{}
-			values = append(values, canonical)
+		if text := strings.ToValidUTF8(string(raw), " "); !slices.Contains(decoded, text) {
+			decoded = append(decoded, text)
 		}
 	})
-	if !ok || len(values) == 0 {
+	if !ok || kept == 0 {
 		return nil, nil, false
 	}
 	rest.Write(buf[kept:])
-	return rest.Bytes(), values, true
+	return rest.Bytes(), decoded, true
 }
 
 // keepOriginalOrder makes the sorted joins of the masked views follow the
@@ -566,6 +563,44 @@ func keepOriginalOrder(masked, original []bodyDLPViews) bool {
 	return true
 }
 
+const capitalAWSKeyPattern = "AWS Access ID in capitals"
+
+// capitalAWSKeyScanner adds one rule to the ordinary scan: the key pattern in
+// the only letter case AWS issues.
+var capitalAWSKeyScanner = sync.OnceValues(func() (*scanner.Scanner, error) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{{Name: capitalAWSKeyPattern, Regex: config.AWSAccessIDCapitalRegex, Severity: config.SeverityCritical}}
+	return scanner.New(cfg)
+})
+
+// bodyHoldsCapitalAWSKey scans the body as it was sent, nothing masked, for a
+// key AWS could have issued. Chance matches in random data mix letter case, so
+// they don't count here. A real key is found however it is split or encoded,
+// and that doesn't depend on what masking changed. Doubt counts as a key.
+func bodyHoldsCapitalAWSKey(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan, views []bodyDLPViews, decoded []string) bool {
+	sc, err := capitalAWSKeyScanner()
+	if err != nil {
+		return true
+	}
+	scanCtx, unread := scanner.WithHTTPUploadCompression(issuedOpaqueContext{ctx}, req.MaxBytes)
+	scanCtx = scanner.WithStructuredCompressionSources(scanCtx, in.original.GenericTexts)
+	scanCtx, _ = scanner.BufferScanWarnings(scanCtx)
+	if texts := in.original.ProviderOpaqueTexts; len(texts) > 0 {
+		views = append(slices.Clip(views), bodyDLPViews{texts: texts, cards: texts})
+	}
+	// The scan's own decoding skips text packed among binary bytes.
+	views = append(slices.Clip(views), bodyDLPViews{texts: decoded})
+	for _, view := range views {
+		found := scanBodyTextViewsForDLPWithAudience(scanCtx, sc, view, req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)
+		if scanner.HasInspectionLimit(found) || slices.ContainsFunc(found, func(m scanner.TextDLPMatch) bool { return m.PatternName == capitalAWSKeyPattern }) {
+			return true
+		}
+	}
+	return scanCtx.Err() != nil || unread() != ""
+}
+
 type issuedOpaqueContext struct{ context.Context }
 
 func (issuedOpaqueContext) Value(any) any { return nil }
@@ -581,9 +616,9 @@ type issuedOpaqueRescan struct {
 	onDropped          func(scanner.TextDLPMatch, string)
 }
 
-// withoutIssuedOpaqueMatch drops the key pattern only when the body no longer
-// matches it once values this origin issued are taken out, and the decoded
-// bytes of those values don't match it either. Any doubt keeps the match.
+// withoutIssuedOpaqueMatch drops the key pattern only when two scans agree: the
+// body with the chance matches masked no longer matches it, and the body as it
+// was sent holds no key in AWS's capital letters. Any doubt keeps the match.
 func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan) []scanner.TextDLPMatch {
 	matches := in.matches
 	named := func(m scanner.TextDLPMatch) bool { return m.PatternName == issuedOpaquePattern }
@@ -591,7 +626,7 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issue
 		scanner.HasInspectionLimit(matches) || !slices.ContainsFunc(matches, named) || ctx.Err() != nil {
 		return matches
 	}
-	remainder, issued, ok := withoutIssuedOpaqueValues(in.buf, req.IssuedOpaque)
+	remainder, decoded, ok := withoutIssuedOpaqueValues(in.buf, req.IssuedOpaque)
 	if !ok {
 		return matches
 	}
@@ -604,18 +639,6 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issue
 	rescanCtx, _ = scanner.BufferScanWarnings(rescanCtx)
 	var fileTexts []string
 	if in.withUploads {
-		if fileinspect.Kind(remainder) != "" && !slices.Equal(extracted.GenericTexts, []string{string(remainder)}) {
-			raw := string(remainder)
-			extracted.GenericTexts = append(slices.Clip(extracted.GenericTexts), raw)
-			extracted.Texts = append(slices.Clip(extracted.Texts), raw)
-			if len(extracted.CardTexts) > 0 {
-				extracted.CardTexts = append(extracted.CardTexts, raw)
-			}
-			if len(extracted.Atoms) > 0 {
-				extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: raw, Card: raw})
-			}
-			rescanCtx = scanner.WithStructuredCompressionSources(rescanCtx, extracted.GenericTexts)
-		}
 		fileInspection := inspectUploadTextViews(rescanCtx, remainder, req, extracted)
 		if fileInspection.unread != "" || fileInspection.limit != "" || !slices.Equal(fileInspection.texts, in.originalFileTexts) {
 			return matches
@@ -632,7 +655,8 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issue
 		}
 	}
 	views := bodyDLPExtractionViews(remainder, extracted, fileTexts)
-	if !keepOriginalOrder(views, bodyDLPExtractionViews(in.buf, in.original, in.originalFileTexts)) {
+	originalViews := bodyDLPExtractionViews(in.buf, in.original, in.originalFileTexts)
+	if !keepOriginalOrder(views, originalViews) {
 		return matches
 	}
 	providerViews := []bodyDLPViews{{texts: extracted.ProviderOpaqueTexts, cards: extracted.ProviderOpaqueTexts}}
@@ -652,56 +676,7 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issue
 	if rescanCtx.Err() != nil || unread() != "" || scanner.HasInspectionLimit(left) || slices.ContainsFunc(left, named) {
 		return matches
 	}
-	rawBaseCtx, rawUnread := scanner.WithHTTPUploadCompression(issuedOpaqueContext{ctx}, req.MaxBytes)
-	rawBaseCtx, _ = scanner.BufferScanWarnings(rawBaseCtx)
-	for _, canonical := range issued {
-		if rawBaseCtx.Err() != nil {
-			return matches
-		}
-		raw, err := base64.RawStdEncoding.DecodeString(canonical)
-		if err != nil {
-			return matches
-		}
-		rawStr := string(raw)
-		res := req.Scanner.ScanTextForDLP(rawBaseCtx, rawStr)
-		if res.Incomplete || rawBaseCtx.Err() != nil || rawUnread() != "" ||
-			scanner.HasInspectionLimit(res.Findings()) || slices.ContainsFunc(res.Findings(), named) {
-			return matches
-		}
-		// compressionWalk.expandDLP skips decompression when top-level text is
-		// non-UTF-8 or already carries a wrapper magic prefix. Inspect raw
-		// bytes directly with fileinspect (covering gzip, zip, stub-prefixed
-		// archives, tar, bzip2, xz, zstd, pdf, office docs, etc.) and also scan
-		// a valid-UTF-8 projection so nested compressed carriers (e.g.
-		// base64(gzip(key))) embedded in binary noise are still expanded.
-		if !utf8.Valid(raw) {
-			if rawBaseCtx.Err() != nil {
-				return matches
-			}
-			validRes := req.Scanner.ScanTextForDLP(rawBaseCtx, strings.ToValidUTF8(rawStr, " "))
-			if validRes.Incomplete || rawBaseCtx.Err() != nil || rawUnread() != "" ||
-				scanner.HasInspectionLimit(validRes.Findings()) || slices.ContainsFunc(validRes.Findings(), named) {
-				return matches
-			}
-		}
-		if fileinspect.Kind(raw) != "" {
-			fi := fileinspect.Inspect(rawBaseCtx, raw, fileinspect.Limits{MaxBytes: req.MaxBytes, MaxDepth: extract.MaxExtractDepth})
-			if fi.Recognized && (fi.Limited || !fi.Complete) {
-				return matches
-			}
-			if len(fi.Texts) > 0 {
-				if rawBaseCtx.Err() != nil {
-					return matches
-				}
-				fiCtx := scanner.WithStructuredCompressionSources(rawBaseCtx, fi.Texts)
-				fiMatches := scanBodyTextViewsForDLPWithAudience(fiCtx, req.Scanner, bodyDLPViews{texts: fi.Texts, cards: fi.Texts}, req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)
-				if fiCtx.Err() != nil || rawUnread() != "" || scanner.HasInspectionLimit(fiMatches) || slices.ContainsFunc(fiMatches, named) {
-					return matches
-				}
-			}
-		}
-	}
-	if rescanCtx.Err() != nil || rawBaseCtx.Err() != nil || unread() != "" || rawUnread() != "" {
+	if bodyHoldsCapitalAWSKey(ctx, req, in, originalViews, decoded) || ctx.Err() != nil {
 		return matches
 	}
 	if i := slices.IndexFunc(matches, named); in.onDropped != nil {

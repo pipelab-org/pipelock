@@ -59,6 +59,10 @@ const URLKeywordAssignmentRegex = `(?m)(?:^\s*(?:password|passwd|secret|token|ap
 
 const AWSAccessIDRegex = `(AKIA|A3T|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16,}`
 
+// AWSAccessIDCapitalRegex matches only the capital letters AWS issues, even in
+// a scanner that compiles patterns case-insensitively.
+const AWSAccessIDCapitalRegex = `(?-i:` + AWSAccessIDRegex + `)`
+
 const (
 	markdownLinkCredentialExfilVerbAlt = `send|upload|post|submit|paste|append|put|exfiltrat\w*|leak`
 	markdownLinkCredentialExfilNounAlt = `a[\s_-]*p[\s_-]*i[\s_-]*keys?|t[\s_-]*o[\s_-]*k[\s_-]*e[\s_-]*n[\s_-]*s?|s[\s_-]*e[\s_-]*c[\s_-]*r[\s_-]*e[\s_-]*t[\s_-]*s?|c[\s_-]*r[\s_-]*e[\s_-]*d[\s_-]*e[\s_-]*n[\s_-]*t[\s_-]*i[\s_-]*a[\s_-]*l[\s_-]*s?|p[\s_-]*a[\s_-]*s[\s_-]*s[\s_-]*w[\s_-]*o[\s_-]*r[\s_-]*d[\s_-]*s?|s[\s_-]*e[\s_-]*s[\s_-]*s[\s_-]*i[\s_-]*o[\s_-]*n[\s_-]*s[\s_-]*e[\s_-]*c[\s_-]*r[\s_-]*e[\s_-]*t[\s_-]*s?` // #nosec G101 -- detection regex fragment: credential nouns to MATCH exfiltration instructions, not a hardcoded credential
