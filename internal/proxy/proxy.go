@@ -6372,7 +6372,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordBlocked(parsed.Hostname(), sessionCapacityLayer, time.Since(start), agentLabel)
 		} else {
-			logSessionProfilingRefusal(log, clientIP, requestID, sr.Detail)
+			logSessionProfilingRefusal(p.logger, clientIP, requestID, sr.Detail)
 		}
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:            receipt.NewActionID(),

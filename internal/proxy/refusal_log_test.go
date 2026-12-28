@@ -225,6 +225,7 @@ func TestSessionProfilingRefusalsAreLogged(t *testing.T) {
 			defer p.Close()
 
 			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+			req.Header.Set(edition.AgentHeader, "review-agent-marker")
 			clientIP, _ := requestMeta(req)
 			p.SessionMgrPtr().Load().RecordIPDomain(clientIP, "previous.example", &cfg.SessionProfiling)
 			mux := http.NewServeMux()
@@ -236,6 +237,53 @@ func TestSessionProfilingRefusalsAreLogged(t *testing.T) {
 				t.Fatalf("status = %d, want 403: %s", resp.Code, resp.Body.String())
 			}
 			requireLoggedRefusal(t, log, resp, scanner.AuditSessionAnomaly)
+			requireNoCallerLabel(t, log, "review-agent-marker")
+		})
+	}
+}
+
+// requireNoCallerLabel checks the refused line only. A session warning logged
+// before it names the agent whose activity it describes.
+func requireNoCallerLabel(t *testing.T, log *bytes.Buffer, label string) {
+	t.Helper()
+	for line := range strings.Lines(log.String()) {
+		if strings.Contains(line, `"event":"`+string(audit.EventBlocked)+`"`) && strings.Contains(line, label) {
+			t.Fatalf("the refused line holds the unchecked caller label: %s", line)
+		}
+	}
+}
+
+// A WebSocket over the limit is refused before its headers are checked for
+// secrets, so its caller label stays out of the log.
+func TestConnectionLimitRefusalsAreLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, target, want string
+		sem                        *tunnelSemaphore
+	}{
+		{"connect", http.MethodConnect, "api.vendor.example:443", scanner.AuditTunnelCapacity, getTunnelSemaphore()},
+		{"websocket", http.MethodGet, "/ws?url=wss://api.vendor.example/", scanner.ScannerRateLimit, getWSSemaphore(128)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.ForwardProxy.Enabled = true
+			cfg.WebSocketProxy.Enabled = true
+			logger, log := bufferLogger(t)
+			p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			for tc.sem.TryAcquire() {
+				defer tc.sem.Release()
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/ws", p.handleWebSocket)
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+			req.Header.Set(edition.AgentHeader, "review-agent-marker")
+			resp := httptest.NewRecorder()
+			p.buildHandler(mux).ServeHTTP(resp, req)
+			requireLoggedRefusal(t, log, resp, tc.want)
+			requireNoCallerLabel(t, log, "review-agent-marker")
 		})
 	}
 }

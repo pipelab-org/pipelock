@@ -646,7 +646,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordWSBlocked()
 		} else {
-			logSessionProfilingRefusal(log, clientIP, requestID, sr.Detail)
+			logSessionProfilingRefusal(p.logger, clientIP, requestID, sr.Detail)
 		}
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
@@ -714,7 +714,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Check connection semaphore.
 	sem := getWSSemaphore(cfg.WebSocketProxy.MaxConcurrentConnections)
 	if !sem.TryAcquire() {
-		log.LogBlockedDetail(audit.NewClientRequestLogContext("", clientIP, requestID), scanner.ScannerRateLimit, scanner.WebSocketCapacityReason, audit.BlockDetail{Class: audit.BlockClassProtective})
+		// The headers have not been checked yet, so leave out the caller label.
+		p.logger.LogBlockedDetail(audit.NewClientRequestLogContext("", clientIP, requestID), scanner.ScannerRateLimit, scanner.WebSocketCapacityReason, audit.BlockDetail{Class: audit.BlockClassProtective})
 		writeBlockedError(w,
 			blockInfoFor(blockreason.RateLimit, scanner.ScannerRateLimit).WithRequestID(requestID),
 			scanner.WebSocketCapacityReason, http.StatusServiceUnavailable)
@@ -812,7 +813,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if headerSR.capacityDenied {
 				log.LogBlocked(actx, sessionCapacityLayer, headerSR.Detail)
 			} else {
-				logSessionProfilingRefusal(log, clientIP, requestID, headerSR.Detail)
+				logSessionProfilingRefusal(p.logger, clientIP, requestID, headerSR.Detail)
 			}
 			p.metrics.RecordWSBlocked()
 			emitWebSocketReceipt(receipt.EmitOpts{
