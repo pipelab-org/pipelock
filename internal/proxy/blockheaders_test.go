@@ -76,9 +76,9 @@ func TestStrictDomainRefusalHeaders(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, nil)
 			w := httptest.NewRecorder()
 			p.Handler().ServeHTTP(w, req)
-			assertBlockRequestIDWithoutLookup(t, w.Header())
+			requestID := assertBlockRequestIDWithoutLookup(t, w.Header())
 			info, ok := blockreason.FromHeader(w.Header())
-			if w.Code != http.StatusForbidden || !ok || info.Reason != "domain_not_allowed" ||
+			if w.Code != http.StatusForbidden || !ok || info.RequestID != requestID || info.Reason != "domain_not_allowed" ||
 				info.Layer != scanner.ScannerAllowlist || info.Severity != blockreason.SeverityCritical || info.Retry != blockreason.RetryPolicy {
 				t.Fatalf("status %d, block info %+v, want strict domain policy refusal", w.Code, info)
 			}
