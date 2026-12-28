@@ -673,6 +673,7 @@ func TestSVGCheckedEncodingTransportParity(t *testing.T) {
 		delivered               bool
 	}{
 		{"unsupported HTTP charset", "image/svg+xml; charset=gbk", benignSVGFixture, false},
+		{"unsupported charset in a later type", "text/plain, image/svg+xml; charset=gbk", benignSVGFixture, false},
 		{"contradictory document encoding", "image/svg+xml", `<?xml version="1.0" encoding="UTF-16"?>` + benignSVGFixture, false},
 		{"UTF8 BOM preserved", "image/svg+xml", "\xef\xbb\xbf" + benignSVGFixture, true},
 	} {

@@ -2548,8 +2548,8 @@ type MediaPolicy struct {
 	// check when Browser Shield isn't rewriting that host. nil = true. The
 	// check refuses scripts, handlers, outside fetches and anything it can't
 	// parse, and the SVG is delivered byte for byte. Set false to refuse every
-	// SVG that Browser Shield doesn't handle. MCP tool results never deliver
-	// SVG.
+	// SVG that Browser Shield doesn't handle. SVG in an MCP tool result is
+	// refused either way while media policy is on.
 	DeliverCheckedSVG *bool `yaml:"deliver_checked_svg,omitempty"`
 
 	// MaxImageBytes rejects image responses larger than this size in bytes,
