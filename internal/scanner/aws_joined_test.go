@@ -349,7 +349,7 @@ func TestAWSAccessIDSingleCaseViewsAndReassembly(t *testing.T) {
 	}
 
 	// 2. Shape gate, regexp window plan, and reassembly admission treat the
-	// lowercase akia/asia branch identically to the capital branch.
+	// lowercase branch identically to the capital branch.
 	cp := full.dlpPatterns[0]
 	if cp.asciiFoldedRE != nil {
 		t.Fatal("AWSAccessIDSingleCaseRegex must not use ASCII-folded matching")

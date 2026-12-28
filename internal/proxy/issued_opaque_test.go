@@ -66,6 +66,12 @@ func issuedConfig() *config.Config {
 
 func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), first, reply, contentType, second, body string) bool {
 	t.Helper()
+	return issuedExchangeAs(t, log, tune, [2]string{}, first, reply, contentType, second, body)
+}
+
+// issuedExchangeAs also signs each of the two requests in with its own login.
+func issuedExchangeAs(t *testing.T, log io.Writer, tune func(*config.Config), logins [2]string, first, reply, contentType, second, body string) bool {
+	t.Helper()
 	cfg := issuedConfig()
 	if tune != nil {
 		tune(cfg)
@@ -89,7 +95,7 @@ func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), 
 		got, _ = io.ReadAll(r.Body)
 		return &http.Response{StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"Content-Type": {contentType}}, ContentLength: -1, Body: io.NopCloser(strings.NewReader(reply)), Request: r}, nil
 	})
-	send := func(place, body string) bool {
+	send := func(login, place, body string) bool {
 		got = nil
 		method, address := http.MethodPost, place
 		if m, rest, ok := strings.Cut(place, " "); ok {
@@ -101,15 +107,18 @@ func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), 
 		host, _, _ := strings.Cut(address, "/")
 		r := httptest.NewRequestWithContext(t.Context(), method, "https://"+address, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
+		if login != "" {
+			r.Header.Set("Authorization", "Bearer "+login)
+		}
 		w := httptest.NewRecorder()
 		newInterceptHandler(&InterceptContext{TargetHost: host, TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "issued", Proxy: p}, rt).ServeHTTP(w, r)
 		refusal = strings.TrimSpace(w.Body.String())
 		return bytes.Equal(got, []byte(body))
 	}
-	if !send(first, `{"text":"hello"}`) {
+	if !send(logins[0], first, `{"text":"hello"}`) {
 		t.Fatalf("first request was refused: %s", refusal)
 	}
-	return send(second, body)
+	return send(logins[1], second, body)
 }
 
 func TestIssuedOpaqueValueReturnsToItsOrigin(t *testing.T) {
@@ -163,6 +172,15 @@ func TestIssuedOpaqueValueReturnsToItsOrigin(t *testing.T) {
 	}
 }
 
+// issuedComparisons sizes a loop that only compares scan results. It runs on one
+// goroutine, so the race detector gets a fifth and every normal build runs it all.
+func issuedComparisons(n int) int {
+	if raceEnabled {
+		return n / 5
+	}
+	return n
+}
+
 // Excusing an issued value must change nothing else: a body carrying one gets
 // the decision it would get if that value held no chance match.
 func TestIssuedOpaqueValueHidesNothingElse(t *testing.T) {
@@ -202,7 +220,7 @@ func TestIssuedOpaqueValueHidesNothingElse(t *testing.T) {
 		`{"a":{"s":"%V"},"b":{"t":[%P]}}`, `{"a":["%V",%P,"%V"]}`,
 	}
 	caught, total := 0, 0
-	for i := range 700 {
+	for i := range issuedComparisons(700) {
 		k := []string{key, scrambled, strings.ToLower(key)}[r.IntN(3)]
 		pieces := forms[i%len(forms)](k)
 		if r.IntN(3) == 0 && len(pieces) > 1 {
@@ -225,6 +243,39 @@ func TestIssuedOpaqueValueHidesNothingElse(t *testing.T) {
 		t.Fatalf("%d of %d bodies were refused, too few or too many to compare", caught, total)
 	}
 	t.Logf("%d of %d bodies refused, none lost", caught, total)
+}
+
+// The login isn't part of the match: a client that refreshes its token mid
+// conversation must still get its values back. So a second account at the same
+// address can return a value too, and that opens nothing but the chance match.
+func TestIssuedOpaqueUnderAnotherLogin(t *testing.T) {
+	const host = "api.vendor.example"
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	blob := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+	sig := func(v string) string { return `{"parts":[{"thoughtSignature":"` + v + `"}]}` }
+	beside := func(secret string) string {
+		return `{"parts":[{"thoughtSignature":"` + blob + `"}],"note":"` + secret + `"}`
+	}
+	for _, tc := range []struct {
+		name, streamed, body string
+		delivered            bool
+	}{
+		{"streamed value", sig(blob), sig(blob), true},
+		{"value never streamed", sig(issuedRun(8, "aKiA"+"q9W8e7R6t5Y4u3I2")), sig(blob), false},
+		{"streamed value holding a capital key", sig(issuedRun(7, key)), sig(issuedRun(7, key)), false},
+		{"streamed value holding a lowercase key", sig(issuedRun(7, strings.ToLower(key))), sig(issuedRun(7, strings.ToLower(key))), false},
+		{"key beside the value", sig(blob), beside(key), false},
+		{"other secret beside the value", sig(blob), beside("ghp_" + strings.Repeat("aB3dE6gH9", 4)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, second := range []string{"first-login", "second-login"} {
+				got := issuedExchangeAs(t, io.Discard, nil, [2]string{"first-login", second}, host, sseReply(tc.streamed), "text/event-stream", host, tc.body)
+				if got != tc.delivered {
+					t.Errorf("returned under %s: delivered = %v, want %v", second, got, tc.delivered)
+				}
+			}
+		})
+	}
 }
 
 // A private value read at one address of a host must not become postable at

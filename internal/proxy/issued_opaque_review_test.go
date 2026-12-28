@@ -437,7 +437,7 @@ func TestIssuedOpaqueExtendedProperty(t *testing.T) {
 		`{"escaped":"quote \" inside","n":7,"parts":[%P],"s":"%V"}`,
 	}
 	caught, total := 0, 0
-	for i := range 200 {
+	for i := range issuedComparisons(200) {
 		k := []string{key, scrambled, strings.ToLower(key)}[r.IntN(3)]
 		pieces := forms[i%len(forms)](k)
 		if r.IntN(2) == 0 && len(pieces) > 1 {
@@ -1034,8 +1034,8 @@ func TestIssuedOpaqueRound6Regressions(t *testing.T) {
 	})
 
 	// 2. Masking with a digit ('9') preserves case validation for split uppercase
-	// IAM resource IDs (AROA/AIDA/AGPA/AIPA/ANPA/ANVA/A3T) and split lowercase
-	// akia/asia keys touching the start of an issued value.
+	// IAM resource IDs, and for split lowercase keys, that touch the start of an
+	// issued value.
 	t.Run("split_aws_ids_touching_issued_value_preserve_case_validation", func(t *testing.T) {
 		const host = "api.vendor.example"
 		for _, tc := range []struct {
@@ -1550,10 +1550,10 @@ func TestIssuedOpaqueRound10Regressions(t *testing.T) {
 		}
 	})
 
-	// 2. Lowercase akia/asia keys literally inside an issued value or encoded
-	// inside its decoded bytes (including behind a mixed-case URL userinfo
+	// 2. Lowercase keys, literally inside an issued value or encoded in its
+	// decoded bytes (including behind a mixed-case URL userinfo
 	// core match) must stay refused.
-	t.Run("lowercase_akia_and_asia_inside_or_decoded_must_block", func(t *testing.T) {
+	t.Run("lowercase_keys_inside_or_decoded_must_block", func(t *testing.T) {
 		chanceBytes, err := base64.StdEncoding.DecodeString(chance + "Zm9v")
 		if err != nil {
 			t.Fatal(err)

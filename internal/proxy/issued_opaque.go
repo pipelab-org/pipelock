@@ -155,8 +155,8 @@ func isIssuedOpaqueCandidate(value string) (string, bool) {
 // chance match inside value in place by changing the second byte of the matched
 // prefix to '9' (not any AWS prefix's second character). A digit keeps length,
 // outer boundary bytes, base64/JSON validity, and case-neutrality intact so
-// split uppercase IAM resource IDs (AROA, AIDA, etc.) and split lowercase
-// akia/asia keys touching the issued value still pass AWS case validation.
+// a split capital resource ID, or a split lowercase key, that touches the
+// issued value still passes AWS case validation.
 func maskIssuedOpaqueAWSMatches(value string) (string, bool) {
 	b := []byte(value)
 	matched := false
