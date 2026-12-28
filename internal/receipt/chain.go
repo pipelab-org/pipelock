@@ -1189,6 +1189,16 @@ func ExtractReceiptsFromResolvedSessionDirBounded(location recorder.EvidenceLoca
 	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, math.MaxInt)
 }
 
+// ExtractReceiptsFromSessionFilesBounded is
+// ExtractReceiptsFromResolvedSessionDirBounded for a caller that has already
+// listed the directory and names the session's files.
+func ExtractReceiptsFromSessionFilesBounded(location recorder.EvidenceLocation, sessionID string, files []string, maxEntriesRead int) ([]Receipt, bool, error) {
+	if len(files) == 0 {
+		return nil, false, nil
+	}
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{MaxEntriesRead: maxEntriesRead, SessionFiles: files})
+}
+
 // ExtractReceiptsFromSessionDirWithLimits reads action receipts for a session
 // with hard ceilings on parsed recorder entries and evidence directory entries.
 func ExtractReceiptsFromSessionDirWithLimits(dir, sessionID string, maxEntriesRead, maxDirectoryEntries int) ([]Receipt, bool, error) {
@@ -1204,10 +1214,14 @@ func ExtractReceiptsFromSessionDirWithLimits(dir, sessionID string, maxEntriesRe
 }
 
 func extractReceiptsFromResolvedSessionDirWithLimits(location recorder.EvidenceLocation, sessionID string, maxEntriesRead, maxDirectoryEntries int) ([]Receipt, bool, error) {
-	result, err := recorder.QuerySessionResolved(location, sessionID, &recorder.QueryFilter{
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{
 		MaxEntriesRead:      maxEntriesRead,
 		MaxDirectoryEntries: maxDirectoryEntries,
 	})
+}
+
+func queryResolvedSessionReceipts(location recorder.EvidenceLocation, sessionID string, filter *recorder.QueryFilter) ([]Receipt, bool, error) {
+	result, err := recorder.QuerySessionResolved(location, sessionID, filter)
 	if err != nil {
 		return nil, false, fmt.Errorf("querying session receipts: %w", err)
 	}

@@ -214,7 +214,7 @@ var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
 	{"internal/cli/runtime/evidence_health.go", "fileStats", "recorder.MaxEvidenceReadDirectoryEntries"}:               "health warning threshold for display readability; refuses nothing",
 
 	// The chooser applies the display budget separately to each candidate.
-	{"internal/cli/evidence/latest_session.go", "latestActivity", "receipt.ExtractReceiptsFromResolvedSessionDirBounded"}: "evidence view automatic display selection",
+	{"internal/cli/evidence/latest_session.go", "latestActivity", "receipt.ExtractReceiptsFromSessionFilesBounded"}: "evidence view automatic display selection",
 
 	// Stopped, operator-invoked offline compaction: separate input and output
 	// limits so its output stays readable by the display readers.
@@ -246,7 +246,9 @@ var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
 
 	// The receipt package's display wrappers themselves.
 	{"internal/receipt/chain.go", "ExtractReceiptsFromResolvedSessionDirBounded", "extractReceiptsFromResolvedSessionDirWithLimits"}: "display wrapper",
-	{"internal/receipt/chain.go", "extractReceiptsFromResolvedSessionDirWithLimits", "recorder.QuerySessionResolved"}:                "display wrapper",
+	{"internal/receipt/chain.go", "extractReceiptsFromResolvedSessionDirWithLimits", "queryResolvedSessionReceipts"}:                 "display wrapper",
+	{"internal/receipt/chain.go", "ExtractReceiptsFromSessionFilesBounded", "queryResolvedSessionReceipts"}:                          "display wrapper",
+	{"internal/receipt/chain.go", "queryResolvedSessionReceipts", "recorder.QuerySessionResolved"}:                                   "display wrapper",
 	{"internal/receipt/chain.go", "ExtractReceiptsFromSessionDirBounded", "ExtractReceiptsFromSessionDirWithLimits"}:                 "display wrapper",
 	{"internal/receipt/chain.go", "ExtractReceiptsFromSessionDirWithLimits", "recorder.QuerySession"}:                                "display wrapper",
 
@@ -270,6 +272,8 @@ var receiptDisplayWrappers = map[string]bool{
 	"ExtractReceiptsFromSessionDirWithLimits":         true,
 	"ExtractReceiptsFromResolvedSessionDirBounded":    true,
 	"extractReceiptsFromResolvedSessionDirWithLimits": true,
+	"ExtractReceiptsFromSessionFilesBounded":          true,
+	"queryResolvedSessionReceipts":                    true,
 }
 
 func moduleRoot(t *testing.T) string {

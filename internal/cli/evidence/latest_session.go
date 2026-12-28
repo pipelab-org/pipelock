@@ -41,11 +41,13 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		return best, gaps, fmt.Errorf("reading evidence directory: %w", err)
 	}
 	changed := make(map[string]time.Time, len(sessions))
+	files := make(map[string][]string, len(sessions))
 	for _, entry := range entries {
 		id, _, ok := recorder.ParseEvidenceFilename(entry.Name())
 		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
+		files[id] = append(files[id], entry.Name())
 		info, infoErr := entry.Info()
 		if errors.Is(infoErr, fs.ErrNotExist) {
 			continue // rotated away since the listing
@@ -64,7 +66,7 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 			gaps.unchecked = len(sessions) - i
 			break
 		}
-		receipts, limited, readErr := receipt.ExtractReceiptsFromResolvedSessionDirBounded(location, id, evidenceview.DashboardReceiptReadLimit)
+		receipts, limited, readErr := receipt.ExtractReceiptsFromSessionFilesBounded(location, id, files[id], evidenceview.DashboardReceiptReadLimit)
 		if readErr != nil {
 			gaps.unread++
 			continue
