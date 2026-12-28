@@ -180,9 +180,8 @@ type installEnv struct {
 	previousBrowserCA       []byte // Pipelock CA this attempt replaced in the agent's browser store
 	browserCAReplaced       bool   // true only after replaceManagedBrowserCA added the new CA
 	viewerAccountMarkerPath string // records whether install created pipelock-viewer
-	// evidenceACLPreexisting records that the operator evidence ACL recorded
-	// in the inventory already covered this install's operator and dirs before
-	// the grant step ran, so rolling that step back must leave it in place.
+	// evidenceACLPreexisting means the inventory covered the operator
+	// and directories and the operator still had a named parent ACL.
 	evidenceACLPreexisting bool
 	guardScriptPath        string
 	guardServiceUnit       string

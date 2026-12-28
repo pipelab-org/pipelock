@@ -1,0 +1,222 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build !windows
+
+package contain
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Exercise the real filesystem without needing root. The second group stands
+// in for the proxy's group. A changed owner is exercised by the installer.
+func installGroupFixture(t *testing.T, env *installEnv) int {
+	t.Helper()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gid := range groups {
+		if gid == os.Getegid() {
+			continue
+		}
+		lookup := env.lookupUser
+		env.lookupUser = func(name string) (*user.User, error) {
+			if name == env.proxyUserName {
+				return &user.User{Uid: strconv.Itoa(os.Geteuid()), Gid: strconv.Itoa(gid)}, nil
+			}
+			return lookup(name)
+		}
+		env.chown = os.Chown
+		return gid
+	}
+	t.Skip("needs membership in a second group")
+	return -1
+}
+
+func checkInstallGroup(t *testing.T, path string, want int) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gid, ok := fileOwnerGID(info); !ok || int(gid) != want {
+		t.Errorf("%s group = %d, known %t, want %d", path, gid, ok, want)
+	}
+}
+
+func TestInstallOwnershipUndo(t *testing.T) {
+	for _, tc := range []string{"late failure", "partial walk", "prior service running", "changed file", "replaced file", "missing file"} {
+		t.Run(tc, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			proxy := installGroupFixture(t, env)
+			original := os.Getegid()
+			dir := filepath.Join(env.dataDir, "nested")
+			kept := filepath.Join(dir, "first")
+			path := filepath.Join(dir, "second")
+			same := filepath.Join(dir, "already-owned")
+			for _, p := range []string{kept, path, same} {
+				mustWriteFile(t, p, "earlier data")
+			}
+			if err := os.Chown(same, -1, proxy); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "partial walk" {
+				env.chown = func(p string, uid, gid int) error {
+					if p == path {
+						return errors.New("chown interrupted")
+					}
+					return os.Chown(p, uid, gid)
+				}
+			}
+			chown := stepChownToProxy("data", func(e *installEnv) string { return e.dataDir })
+			late := step{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+				checkInstallGroup(t, kept, proxy)
+				checkInstallGroup(t, path, proxy)
+				// A later step may have restricted access. Undo of ownership
+				// should leave that tighter mode alone.
+				if err := os.Chmod(kept, 0o400); err != nil {
+					t.Fatal(err)
+				}
+				mustWriteFile(t, same, "service update on an already-owned file")
+				switch tc {
+				case "prior service running":
+					env.installServiceStateKnown, env.installServiceWasActive = true, true
+				case "changed file":
+					mustWriteFile(t, path, "changed during install")
+				case "replaced file":
+					if err := os.Rename(path, path+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					mustWriteFile(t, path, "replacement")
+					if err := os.Chown(path, -1, proxy); err != nil {
+						t.Fatal(err)
+					}
+				case "missing file":
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return false, errors.New("failed late")
+			}}
+			err := runInstallSteps(t.Context(), env, []step{chown, late})
+			wantErr := "failed late"
+			if tc == "partial walk" {
+				wantErr = "chown interrupted"
+			}
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("installer error = %v, want %s", err, wantErr)
+			}
+			conflict := tc == "changed file" || tc == "replaced file" || tc == "missing file"
+			if strings.Contains(err.Error(), "rollback incomplete") != conflict || (conflict && !strings.Contains(err.Error(), path)) {
+				t.Errorf("expected conflict %t, got %v", conflict, err)
+			}
+			if tc == "prior service running" {
+				original = proxy
+				if !strings.Contains(out.String(), "kept") {
+					t.Errorf("missing notice of retained ownership: %s", out)
+				}
+			}
+			for _, p := range []string{env.dataDir, dir, kept} {
+				checkInstallGroup(t, p, original)
+			}
+			if info, err := os.Stat(kept); tc != "partial walk" && (err != nil || info.Mode().Perm() != 0o400) {
+				t.Errorf("unrelated change: %v, %v", info, err)
+			}
+			checkInstallGroup(t, same, proxy)
+			if !conflict {
+				checkInstallGroup(t, path, original)
+			} else if tc != "missing file" {
+				checkInstallGroup(t, path, proxy)
+			}
+		})
+	}
+}
+
+func TestInstallReportsRetainedOwnership(t *testing.T) {
+	env, _, out := newFakeEnv(t)
+	userID := strconv.Itoa(os.Geteuid())
+	env.lookupUser = func(string) (*user.User, error) {
+		return &user.User{Uid: userID, Gid: strconv.Itoa(os.Getegid())}, nil
+	}
+	path := filepath.Join(env.dataDir, "events")
+	mustWriteFile(t, path, "new data")
+	step := stepCreateUser(true)
+	if err := step.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	for root, count := range map[string]string{env.configDir: "1", env.dataDir: "2"} {
+		want := "check ownership under " + root + " before reusing UID " + userID + " or GID " + strconv.Itoa(os.Getegid()) + " (matching paths: " + count + ")"
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Clean(path)); err != nil || string(b) != "new data" {
+		t.Errorf("service data changed: %q, %v", b, err)
+	}
+}
+
+func TestIntegrityPinUndoAccess(t *testing.T) {
+	for _, tc := range []string{"matching pin", "replaced pin", "partial mode repair"} {
+		t.Run(tc, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			mustWriteFile(t, env.pipelockTarget, "installed binary")
+			hash, err := env.hashFile(env.pipelockTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := hash + "\n"
+			if tc == "replaced pin" {
+				body = "previous pin\n"
+			}
+			mustWriteFile(t, env.integrityPin, body)
+			backup := env.integrityPin + ".bak"
+			mustWriteFile(t, backup, "earlier backup")
+			initial := map[string]os.FileMode{env.integrityDir: 0o700, env.integrityPin: 0o400}
+			for path, mode := range initial {
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "partial mode repair" {
+				env.chmod = func(path string, mode os.FileMode) error {
+					if path == env.integrityPin {
+						return errors.New("pin chmod failed")
+					}
+					return os.Chmod(path, mode)
+				}
+			}
+			s := stepWriteIntegrityPin()
+			applied, err := s.apply(t.Context(), env)
+			if !applied || (err != nil) != (tc == "partial mode repair") {
+				t.Fatalf("pin apply = %t, %v", applied, err)
+			}
+			if info, err := os.Stat(env.integrityDir); err != nil || info.Mode().Perm() != modeDirPrivate {
+				t.Fatalf("integrity directory not prepared: %v, %v", info, err)
+			}
+			for range 2 {
+				if err := s.undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path, want := range initial {
+				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+					t.Errorf("%s after undo = %v, %v, want mode %v", path, info, err, want)
+				}
+			}
+			for path, want := range map[string]string{env.integrityPin: body, backup: "earlier backup"} {
+				if got, err := os.ReadFile(filepath.Clean(path)); err != nil || string(got) != want {
+					t.Errorf("%s after undo = %q, %v, want %q", path, got, err, want)
+				}
+			}
+		})
+	}
+}
