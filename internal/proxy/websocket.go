@@ -2660,6 +2660,14 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		crossDLP = append(crossDLP, joinedDLP.Matches...)
 		crossWarns = append(crossWarns, joinedDLP.InformationalMatches...)
 	}
+	// A public identifier the operator set to block is a finding, not a warning.
+	crossWarns = slices.DeleteFunc(crossWarns, func(m scanner.TextDLPMatch) bool {
+		block := policyBlocksInformational(m, r.cfg.RequestBodyScanning.PatternActions)
+		if block {
+			crossDLP = append(crossDLP, m)
+		}
+		return block
+	})
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
 		crossWarns = r.filterClientFrameDLPMatches(crossWarns)
@@ -2845,7 +2853,10 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
 		}
 		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
-		numberOnly := scanner.OnlyInformational(dlpMatches)
+		numberOnly := scanner.OnlyInformational(dlpMatches) &&
+			!slices.ContainsFunc(dlpMatches, func(m scanner.TextDLPMatch) bool {
+				return policyBlocksInformational(m, r.cfg.RequestBodyScanning.PatternActions)
+			})
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
 			receiptPattern := fmt.Sprintf("DLP match: %s", strings.Join(names, ", "))
 			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)

@@ -2926,7 +2926,7 @@ func requestBodyDLPAction(matches []scanner.TextDLPMatch, defaultAction string, 
 		if match.IsInformational() {
 			// A public identifier is logged by default. An operator who set the
 			// rule to block still gets the block.
-			if match.IsPublicIdentifier() && patternActions[match.PatternName] == config.ActionBlock {
+			if policyBlocksInformational(match, patternActions) {
 				return config.ActionBlock
 			}
 			action = config.ActionWarn
@@ -2947,13 +2947,20 @@ func requestBodyDLPAction(matches []scanner.TextDLPMatch, defaultAction string, 
 	return action
 }
 
+// policyBlocksInformational reports a public identifier that is only logged by
+// default and that the operator explicitly set to block. Other informational
+// matches never gain enforcement from an override.
+func policyBlocksInformational(match scanner.TextDLPMatch, patternActions map[string]string) bool {
+	return match.IsPublicIdentifier() && patternActions[match.PatternName] == config.ActionBlock
+}
+
 // requestPolicyDLPMatches retains public identifiers explicitly configured to
 // block, even though the scanner otherwise reports them as informational.
 // Other informational matches must never acquire enforcement from an override.
 func requestPolicyDLPMatches(result scanner.TextDLPResult, patternActions map[string]string) []scanner.TextDLPMatch {
 	matches := slices.Clone(result.Matches)
 	for _, match := range result.InformationalMatches {
-		if match.IsPublicIdentifier() && patternActions[match.PatternName] == config.ActionBlock {
+		if policyBlocksInformational(match, patternActions) {
 			matches = append(matches, match)
 		}
 	}

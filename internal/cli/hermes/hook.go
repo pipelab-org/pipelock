@@ -510,7 +510,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	// an inbound event would run the exfil checks and emit warn telemetry before
 	// being discarded. Accumulate DLP findings without returning early so
 	// injection scanning also runs when a credential or card was found.
-	var enforced []scanner.TextDLPMatch // Findings the AWS masking doesn't handle.
+	var enforced []scanner.TextDLPMatch
 	collectEnforceable := func(dlp scanner.TextDLPResult, scanned string) {
 		if err := dlp.Err(); err != nil {
 			refuse(fmt.Sprintf("pipelock scan failed on %s: %s", surface, err))
@@ -535,6 +535,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		if dir == directionInbound {
 			enforceable = scanner.EnforceableInboundTextDLPMatches(scanned, enforceable)
 		}
+		enforced = append(enforced, enforceable...)
 		for _, match := range enforceable {
 			reason := dlpBlockReason(surface, match)
 			addReason(reason)
@@ -555,7 +556,6 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 				}
 			}
 			unmaskable = true
-			enforced = append(enforced, match)
 		}
 	}
 	var dlp scanner.TextDLPResult
@@ -617,20 +617,32 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		// JSON card scan, injection scan and scan errors, even if removing a
 		// URL value would make the replacement scan clean.
 		if masking && urlMaskable && !partialEncoded && !resp.InspectionIncomplete {
-			if masked, rules := sc.MaskReceivedURLValues(ctx, text); len(rules) > 0 && scanner.MaskCovers(enforced, rules) {
-				raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
-				// An AWS key in plain text beside the addresses is masked next,
-				// under its own checks.
-				checked := scanCombinedViews(ctx, sc, hookScanViews{
-					text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true, transform: len(spans) > 0,
-				}, surface, dir)
-				if checked.Decision == DecisionTransform {
-					masked = checked.Result
+			var masked string
+			keys := len(spans) > 0
+			if keys {
+				// Mask complete AWS keys first and judge what is left on its own.
+				// One may hide another that is split across the end of an
+				// address, and masking the address would then deliver the rest.
+				if rawSpansHideSplitAWSKey(ctx, sc, text, spans) {
+					return blockDecision(strings.Join(reasons, "; "))
 				}
-				if checked.Decision != DecisionBlock && ctx.Err() == nil {
-					reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
-					return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
+				masked = maskInboundSpans(text, spans)
+			} else {
+				var rules []string
+				if masked, rules = sc.MaskReceivedURLValues(ctx, text); len(rules) == 0 || !scanner.MaskCovers(enforced, rules) {
+					return blockDecision(strings.Join(reasons, "; "))
 				}
+			}
+			raw, _ := json.Marshal(masked) // Encoding a Go string cannot fail.
+			checked := scanCombinedViews(ctx, sc, hookScanViews{
+				text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true, transform: keys,
+			}, surface, dir)
+			if checked.Decision == DecisionTransform {
+				masked = checked.Result
+			}
+			if checked.Decision != DecisionBlock && ctx.Err() == nil {
+				reason := "masked values inside web addresses: " + strings.Join(reasons, "; ")
+				return HookDecision{Decision: DecisionTransform, Result: masked, Reason: reason, warnings: append(checked.warnings, reason)}
 			}
 		}
 		return blockDecision(strings.Join(reasons, "; "))

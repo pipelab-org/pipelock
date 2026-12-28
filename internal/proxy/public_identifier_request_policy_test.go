@@ -52,6 +52,20 @@ func TestPublicIdentifierRequestPolicyPaths(t *testing.T) {
 					t.Fatal("WebSocket header policy differs")
 				}
 			})
+			t.Run("websocket_messages", func(t *testing.T) {
+				for name, cut := range map[string]int{"early": 14, "middle": 30, "late": len(id) - 4} {
+					r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
+					if got := r.scanClientCrossMessageText(t.Context(), audit.NewNop(), []byte(id[:cut]), []byte(id[cut:])); got != block {
+						t.Errorf("split %s: blocked=%v, want %v", name, got, block)
+					}
+				}
+			})
+			t.Run("websocket_text", func(t *testing.T) {
+				r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
+				if got := r.scanClientText(t.Context(), audit.NewNop(), []byte(id)); got != block {
+					t.Fatal("WebSocket text policy differs")
+				}
+			})
 			t.Run("websocket_frame", func(t *testing.T) {
 				r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
 				_, result := r.scanClientMessageBody(t.Context(), []byte(id))
