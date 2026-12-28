@@ -29,38 +29,90 @@ const (
 // The scanner keeps one match per pattern and view, so a match inside random
 // data could stand in for a second one elsewhere. The body is therefore scanned
 // again with those runs blanked, and only a pattern that no longer matches is
-// labeled opaque_run. Nothing is recorded unless a core pattern matched or the
-// body action is block, so forwarded warn-only traffic never pays for this.
-func bodyMatchViews(ctx context.Context, req BodyScanRequest, buf []byte, matches []scanner.TextDLPMatch) map[string][]string {
-	if scanner.HasInspectionLimit(matches) ||
-		!containsCoreFloorMatch(matches) && requestBodyDLPAction(matches, req.Action, req.PatternActions) != config.ActionBlock {
+// labeled opaque_run. The diagnostic uses the original extracted views so
+// field boundaries and parsed attachments remain available.
+func bodyMatchViews(ctx context.Context, req BodyScanRequest, input bodyMatchViewInput, matches []scanner.TextDLPMatch) map[string][]string {
+	if len(matches) == 0 || ctx.Err() != nil || scanner.HasInspectionLimit(matches) ||
+		!containsCoreFloorMatch(matches) && (req.AuditMode || requestBodyDLPAction(matches, req.Action, req.PatternActions) != config.ActionBlock) {
 		return nil
 	}
-	text := string(buf)
-	blanked := blankOpaqueRuns(text)
-	if blanked == text {
+	changed := false
+	masked := make(map[string]string)
+	blank := func(s string) string {
+		if len(s) < providerOpaqueCiphertextMinBytes || ctx.Err() != nil {
+			return s
+		}
+		if out, ok := masked[s]; ok {
+			return out
+		}
+		out := blankOpaqueRuns(s)
+		masked[s] = out
+		changed = changed || out != s
+		return out
+	}
+	for i, view := range input.views {
+		input.views[i] = view.withoutOpaqueRuns(blank)
+	}
+	opaque := blankBodyDLPTexts(input.opaque, blank)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if !changed {
 		return dlpViewsByPattern(matches)
 	}
-	remainder := []byte(blanked)
-	extracted := extractBodyTextForDLP(remainder, req)
-	if extracted.Err != "" {
-		return nil
-	}
+	// Keep deadlines and the memory turn's cancellation. Isolate mutable
+	// scanner state and discard warning hooks from diagnostic-only work.
+	ctx, unread := scanner.WithHTTPUploadCompression(bodyMatchViewContext{ctx}, req.MaxBytes)
+	ctx = scanner.WithStructuredCompressionSources(ctx, input.sources)
+	ctx, _ = scanner.BufferScanWarnings(ctx)
+	disabled := bodyDLPDisabledSet(req.DisablePatterns)
 	var left []scanner.TextDLPMatch
-	for _, view := range bodyDLPExtractionViews(remainder, extracted, nil) {
-		left = append(left, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	for _, view := range input.views {
+		left = append(left, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, input.allowEmbeddedSigV4, nil, input.audienceSurface, nil)...)
 	}
-	left = append(left, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
-	if ctx.Err() != nil || scanner.HasInspectionLimit(left) {
+	left = append(left, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, opaque, req.suppressTarget(), req.Suppress, disabled, input.allowEmbeddedSigV4, nil, input.audienceSurface, nil)...)
+	if ctx.Err() != nil || unread() != "" || scanner.HasInspectionLimit(left) {
 		return nil
 	}
-	views := dlpViewsByPattern(left)
+	labels := dlpViewsByPattern(left)
 	for _, m := range matches {
-		if _, ok := views[m.PatternName]; !ok {
-			views[m.PatternName] = []string{matchViewOpaqueRun}
+		if _, ok := labels[m.PatternName]; !ok {
+			labels[m.PatternName] = []string{matchViewOpaqueRun}
 		}
 	}
-	return views
+	return labels
+}
+
+type bodyMatchViewInput struct {
+	views              []bodyDLPViews
+	opaque, sources    []string
+	audienceSurface    string
+	allowEmbeddedSigV4 bool
+}
+
+type bodyMatchViewContext struct{ context.Context }
+
+func (bodyMatchViewContext) Value(any) any { return nil }
+
+func (view bodyDLPViews) withoutOpaqueRuns(blank func(string) string) bodyDLPViews {
+	view.sortTexts = view.texts
+	view.texts = blankBodyDLPTexts(view.texts, blank)
+	view.cards = blankBodyDLPTexts(view.cards, blank)
+	view.atoms = slices.Clone(view.atoms)
+	for i := range view.atoms {
+		view.atoms[i].Text = blank(view.atoms[i].Text)
+		view.atoms[i].Card = blank(view.atoms[i].Card)
+	}
+	view.rawDocument = blank(view.rawDocument)
+	return view
+}
+
+func blankBodyDLPTexts(texts []string, blank func(string) string) []string {
+	masked := slices.Clone(texts)
+	for i, text := range texts {
+		masked[i] = blank(text)
+	}
+	return masked
 }
 
 // dlpViewsByPattern lists the views each pattern matched in. A plaintext match

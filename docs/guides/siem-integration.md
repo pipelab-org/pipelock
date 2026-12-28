@@ -99,7 +99,7 @@ on a sink to receive the info events as well.
 
 | Type | Description | Key Fields |
 |------|-------------|------------|
-| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash`. For blocks logged by the request body scanner, `body_bytes` gives the received size before decompression when the full body was read and has a nonzero length, and `match_view` says [where a credential pattern matched](../cli/explain.md#json-report-fields) |
+| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash`. For blocks logged by the request body scanner, `body_bytes` gives the received size before decompression when the full body was read and has a nonzero length. Optional `match_view` describes [where a credential pattern matched](../cli/explain.md#json-report-fields) |
 | `anomaly` | Behavioral anomaly detected | `method`, `url`, `reason`, `client_ip`, `request_id`, `score` |
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |

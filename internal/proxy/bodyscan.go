@@ -1038,6 +1038,9 @@ type BodyScanRequest struct {
 	DisablePatterns []string
 	// PatternActions maps DLP pattern names to body/header-specific actions.
 	PatternActions map[string]string
+	// AuditMatchViews enables best-effort value-free diagnostics for a
+	// transport that emits match_view on completed body refusals.
+	AuditMatchViews bool
 	// OnDroppedDLP receives a match deliberately skipped by a request-body
 	// policy. It is observational only and must never affect the verdict.
 	OnDroppedDLP func(scanner.TextDLPMatch, string)
@@ -1091,6 +1094,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	dlpFinished := false
 	received := 0
 	var endTurn func()
+	var collectMatchViews func() map[string][]string
 	defer func() {
 		if endTurn != nil {
 			endTurn() // after the check below, since it ends ctx
@@ -1117,6 +1121,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		// body whose final result is clean.
 		if req.OnCredentialAudienceAllows != nil && final.Clean && len(audienceAllows) != 0 {
 			final.CredentialAudienceReceiptErr = req.OnCredentialAudienceAllows(uniqueCredentialAudienceAllows(audienceAllows))
+		}
+		if collectMatchViews != nil && final.ScanError == "" && final.RedactionBlockReason == "" && final.FileInspectionIncomplete == "" && !final.isRequestMemoryStop() {
+			final.matchViews = collectMatchViews()
 		}
 	}()
 	audienceSurface := req.AudienceSurface
@@ -1603,7 +1610,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	var matches []scanner.TextDLPMatch
 	// Only a signature still present after redaction leaves as an exemption.
 	observed.sigV4 = false
-	for _, view := range bodyDLPExtractionViews(buf, dlpExtracted, fileTexts) {
+	dlpViews := bodyDLPExtractionViews(buf, dlpExtracted, fileTexts)
+	for _, view := range dlpViews {
 		if ctx.Err() != nil {
 			break
 		}
@@ -1616,8 +1624,17 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	matches = uniqueBodyDLPMatches(matches)
 	if len(matches) > 0 {
 		result.DLPMatches = matches
-		result.matchViews = bodyMatchViews(ctx, req, buf, matches)
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
+		// If redaction removed a pre-scan finding, the post-redaction views
+		// alone cannot rule out a matching credential elsewhere in the input.
+		if req.AuditMatchViews && (len(preRedactionDLP) == 0 || redactReport == nil || !redactReport.Applied) {
+			collectMatchViews = func() map[string][]string {
+				return bodyMatchViews(ctx, req, bodyMatchViewInput{
+					views: dlpViews, opaque: dlpExtracted.ProviderOpaqueTexts, sources: dlpExtracted.GenericTexts,
+					audienceSurface: audienceSurface, allowEmbeddedSigV4: allowEmbeddedSigV4,
+				}, matches)
+			}
+		}
 	}
 	if len(preRedactionDLP) > 0 {
 		if len(result.DLPMatches) == 0 {
@@ -2377,6 +2394,9 @@ type bodyDLPViews struct {
 	texts, cards []string
 	atoms        []extract.DLPAtom
 	rawJSON      string
+	// sortTexts preserves the original order of the alphabetically joined
+	// fields when the diagnostic scan masks opaque runs in texts.
+	sortTexts []string
 	// rawDocument is scanned after the field views without a card view;
 	// card runs in raw JSON stay with ScanJSONCardRuns over rawJSON.
 	rawDocument string
@@ -2508,7 +2528,11 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	for i := range indices {
 		indices[i] = i
 	}
-	slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
+	sortTexts := views.sortTexts
+	if sortTexts == nil {
+		sortTexts = texts
+	}
+	slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(sortTexts[a], sortTexts[b]) })
 	sorted := make([]string, 0, len(texts))
 	for _, i := range indices {
 		sorted = append(sorted, joinTexts[i])

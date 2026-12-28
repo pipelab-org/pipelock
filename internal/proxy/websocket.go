@@ -2119,6 +2119,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 	var dropped []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
 		AuditMode:       !r.cfg.EnforceEnabled(),
+		AuditMatchViews: true,
 		Body:            bytes.NewReader(msg),
 		Method:          http.MethodGet,
 		ContentType:     contentType,

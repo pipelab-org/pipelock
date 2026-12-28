@@ -1625,6 +1625,7 @@ func newInterceptHandler(
 			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
 				AuditMode:        !ic.Config.EnforceEnabled(),
+				AuditMatchViews:  true,
 				Body:             r.Body,
 				Trailer:          r.Trailer,
 				Scheme:           "https",

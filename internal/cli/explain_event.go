@@ -944,6 +944,11 @@ func explainEventTargetView(scannerName, reason, target string, raw map[string]a
 		return "resource"
 	case eventFieldString(raw, "session") != "":
 		return "session"
+	case scannerName == scanner.ScannerBodyDLP && eventFieldString(raw, "match_view") != "":
+		if eventFieldString(raw, "event") == "ws_blocked" {
+			return "websocket_frame"
+		}
+		return "body"
 	}
 	if view := explainTargetViewFromMatch(eventFieldString(raw, "match_view")); view != "" {
 		return view

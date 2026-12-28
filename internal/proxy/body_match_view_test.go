@@ -4,13 +4,120 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"math/rand/v2"
+	"mime/multipart"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+func TestBodyRefusalMatchViewPreservesOrdinaryMatch(t *testing.T) {
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	chance := randomRun("aKiA" + "q9W8e7R6t5Y4u3I2")
+	formValue := strings.NewReplacer("+", "-", "/", "_").Replace(chance)
+	escapedJSON := `{"opaque":"` + chance + `","\u0041` + key[1:] + `":"note"}`
+	splitJSON := `{"opaque":"` + chance + `","pieces":["` + key[:4] + `","` + key[4:] + `"]}`
+
+	var upload bytes.Buffer
+	writer := multipart.NewWriter(&upload)
+	if err := writer.WriteField("opaque", chance); err != nil {
+		t.Fatal(err)
+	}
+	file, err := writer.CreateFormFile("file", "note.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(gzipRequestBody(t, []byte("key "+key+" here"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, body string
+		header     http.Header
+		want       string
+	}{
+		{"form name", key + "=" + formValue, http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, "text"},
+		{"escaped JSON name", escapedJSON, nil, "text"},
+		{"split JSON", splitJSON, nil, "subdomain"},
+		{"gzip JSON", string(gzipRequestBody(t, []byte(escapedJSON))), http.Header{"Content-Encoding": {"gzip"}}, "text"},
+		{"multipart upload", upload.String(), http.Header{"Content-Type": {writer.FormDataContentType()}}, "text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := blockedBodyEvents(t, "forward", tc.body, blockedBodyTestOptions{header: tc.header, marker: key})
+			if len(events) != 1 {
+				t.Fatalf("want one refusal, got %d", len(events))
+			}
+			if got := events[0]["match_view"]; got != tc.want {
+				t.Errorf("match_view = %v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBodyRefusalConfiguredBlockHasMatchView(t *testing.T) {
+	const marker = "reviewdiagnostic12345"
+	for _, surface := range []string{"forward", "intercept", "websocket"} {
+		t.Run(surface, func(t *testing.T) {
+			events := blockedBodyEvents(t, surface, `{"note":"`+marker+`"}`, blockedBodyTestOptions{
+				marker: marker,
+				tune: func(cfg *config.Config) {
+					cfg.RequestBodyScanning.Action = config.ActionBlock
+					cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+						Name: "Synthetic configured match", Regex: "reviewdiagnostic[0-9]{5}", Severity: "low",
+					})
+				},
+			})
+			if len(events) != 1 || events[0]["match_view"] != "text" {
+				t.Fatal("want one configured DLP refusal with an ordinary-text match view")
+			}
+		})
+	}
+}
+
+func TestBodyMatchViewDiscardsScannerWarnings(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "Synthetic diagnostic warning", Regex: "reviewdiagnostic[0-9]{5}", Severity: "low", Action: config.ActionWarn,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	warnings := 0
+	sc.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
+	key := randomRun("aKiA" + "q9W8e7R6t5Y4u3I2")
+	body := `{"opaque":"` + key + `","note":"reviewdiagnostic12345"}`
+	req := BodyScanRequest{
+		Scanner: sc, ContentType: "application/json", MaxBytes: len(body), Action: config.ActionWarn,
+	}
+	extracted := extractBodyTextForDLP([]byte(body), req)
+	input := bodyMatchViewInput{
+		views: bodyDLPExtractionViews([]byte(body), extracted, nil), sources: extracted.GenericTexts,
+	}
+	matches := sc.ScanTextForDLP(t.Context(), key).Findings()
+	if !containsCoreFloorMatch(matches) {
+		t.Fatal("fixture did not produce a core match")
+	}
+	_ = sc.ScanTextForDLP(t.Context(), "reviewdiagnostic12345")
+	if warnings == 0 {
+		t.Fatal("fixture did not produce a scanner warning")
+	}
+	warnings = 0
+	if got := bodyMatchViews(t.Context(), req, input, matches); len(got) == 0 {
+		t.Fatal("fixture did not produce classification")
+	}
+	if warnings != 0 {
+		t.Fatalf("diagnostic emitted %d warning hooks", warnings)
+	}
+}
 
 // randomRun returns seeded base64 with middle placed inside it, so the run
 // stays unbroken.

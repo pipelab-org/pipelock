@@ -79,6 +79,29 @@ func TestExplainEventCmd_URLDLPMatchView(t *testing.T) {
 	}
 }
 
+func TestExplainEventCmd_BodyDLPMatchView(t *testing.T) {
+	for event, want := range map[string]string{"blocked": "body", "ws_blocked": "websocket_frame"} {
+		t.Run(event, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "audit.log")
+			line := fmt.Sprintf(`{"event":%q,"request_id":"req-1","target":"https://vendor.example/upload","scanner":"body_dlp","reason":"request body contains secret: AWS Access ID","match_view":"base64,opaque_run"}`+"\n", event)
+			if err := os.WriteFile(logPath, []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			output, err := runExplainCmd(t, "event", "req-1", "--log", logPath, "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(output), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.TargetView != want || report.MatchView != "base64,opaque_run" {
+				t.Fatalf("target view = %q, match view = %q", report.TargetView, report.MatchView)
+			}
+		})
+	}
+}
+
 func TestExplainEventCmd_JSONFallbackRemediation(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.log")
