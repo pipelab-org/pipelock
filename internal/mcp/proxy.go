@@ -1628,8 +1628,18 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		effectiveAction := action
 		var outbound []byte
 		var writeContext string
-		switch action {
-		case config.ActionBlock:
+		// An escalated session may block what it only warned about before. That
+		// refusal rests on the same findings, so masking them settles it too.
+		if (action == config.ActionBlock || action == config.ActionStrip) && !toolResult.IsToolsList && !toolPoisonDetected {
+			outbound = maskReceivedURLValues(line, verdict, sc, opts.warnContext(), respScanOpts)
+		}
+		switch {
+		case outbound != nil:
+			effectiveAction = config.ActionStrip
+			writeContext = "writing masked response"
+			_, _ = fmt.Fprintf(logW, "pipelock: line %d: masked values inside web addresses and kept the rest\n", lineNum)
+			observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
+		case action == config.ActionBlock:
 			writeContext = "writing block response"
 			// Escalation-driven blocks use -32001 (session deny code) to
 			// distinguish them from direct injection blocks (-32000).
@@ -1638,12 +1648,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			} else {
 				outbound = blockResponseForFinding(verdict)
 			}
-		case config.ActionAsk:
+		case action == config.ActionAsk:
 			_, _ = fmt.Fprintf(logW, "pipelock: line %d: legacy ask action retired, blocking\n", lineNum)
 			effectiveAction = config.ActionBlock
 			outbound = blockResponseForFinding(verdict)
 			writeContext = "writing block response"
-		case config.ActionStrip:
+		case action == config.ActionStrip:
 			if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
 				// The injection stripper has no lossless DLP rewrite for arbitrary
 				// JSON-RPC result shapes. Never forward an unredacted credential.
@@ -2382,6 +2392,54 @@ func stripResponseWithOptions(line []byte, sc *scanner.Scanner, ctx context.Cont
 		return nil, fmt.Errorf("stripped response is not clean")
 	}
 	return out, nil
+}
+
+// maskReceivedURLValues returns line with look-alike values inside web addresses
+// masked, or nil when the result must be handled as a whole. Only a refusal that
+// rests on DLP findings alone qualifies, and the rewritten message must pass the
+// same scan that refused the original.
+func maskReceivedURLValues(line []byte, verdict jsonrpc.ScanVerdict, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) []byte {
+	if len(verdict.Matches) > 0 || verdict.WordingIncomplete || verdict.FieldAware || scanner.HasInspectionLimit(verdict.DLPMatches) || !scanner.HasEnforcingMatch(verdict.DLPMatches) || !singleTextResult(line) {
+		return nil
+	}
+	var rules []string
+	out, err := stripResponseDepth(line, func(text string) scanner.ResponseScanResult {
+		masked, found := sc.MaskReceivedURLValues(ctx, text)
+		rules = append(rules, found...)
+		return scanner.ResponseScanResult{Clean: len(found) == 0, TransformedContent: masked}
+	}, 0)
+	if err != nil || !scanner.MaskCovers(verdict.DLPMatches, rules) {
+		return nil
+	}
+	opts.OnSuppressedResponse = nil
+	opts.OnObservedCoreResponse = nil
+	opts.OnDroppedDLP = nil
+	// With no masked-rule credit, coverage requires a complete replacement
+	// with no enforcing finding, including no partial-inspection notice.
+	if checked := ScanResponseOpts(out, sc, opts); checked.Error != "" || checked.WordingIncomplete || len(checked.Matches) > 0 || !scanner.MaskCovers(checked.DLPMatches, nil) {
+		return nil
+	}
+	return out
+}
+
+// singleTextResult reports a response that holds one text block and nothing else
+// a scan could join to it. A value could start in an address that ends the block
+// and go on in another field, so images, metadata and structured content refuse.
+func singleTextResult(line []byte) bool {
+	var message struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  *struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&message) == nil && message.Result != nil && len(message.Result.Content) == 1 && message.Result.Content[0].Type == "text"
 }
 
 // stripResponseString rewrites only supported string fields. Object-valued

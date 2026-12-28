@@ -1646,8 +1646,8 @@ scanHeaders:
 			if result.Err() != nil {
 				scanIncomplete = true
 			}
-			if !result.Clean {
-				matches, allows := sc.FilterHeaderDLPMatches(result.Matches, targetURL, key, scanVal)
+			if policyMatches := requestPolicyDLPMatches(result, cfg.RequestBodyScanning.PatternActions); len(policyMatches) > 0 {
+				matches, allows := sc.FilterHeaderDLPMatches(policyMatches, targetURL, key, scanVal)
 				audienceAllows = append(audienceAllows, allows...)
 				matches = filterBodyDLPMatches(matches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
 					headerObservation.drops = append(headerObservation.drops, droppedBodyDLPMatch{match: match, reason: dropReason})
@@ -2660,6 +2660,14 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		crossDLP = append(crossDLP, joinedDLP.Matches...)
 		crossWarns = append(crossWarns, joinedDLP.InformationalMatches...)
 	}
+	// A public identifier the operator set to block is a finding, not a warning.
+	crossWarns = slices.DeleteFunc(crossWarns, func(m scanner.TextDLPMatch) bool {
+		block := policyBlocksInformational(m, r.cfg.RequestBodyScanning.PatternActions)
+		if block {
+			crossDLP = append(crossDLP, m)
+		}
+		return block
+	})
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
 		crossWarns = r.filterClientFrameDLPMatches(crossWarns)
@@ -2844,7 +2852,12 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 			AddressFindings:              addrFindings,
 			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
 		}
-		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
+		// An explicit block refuses only while enforcing. In audit mode the
+		// match stays informational and can't escalate.
+		explicitBlock := r.cfg.EnforceEnabled() && slices.ContainsFunc(dlpMatches, func(m scanner.TextDLPMatch) bool {
+			return policyBlocksInformational(m, r.cfg.RequestBodyScanning.PatternActions)
+		})
+		hardBlock := explicitBlock || shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
 		numberOnly := scanner.OnlyInformational(dlpMatches)
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
 			receiptPattern := fmt.Sprintf("DLP match: %s", strings.Join(names, ", "))

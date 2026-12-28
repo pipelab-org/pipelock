@@ -551,9 +551,11 @@ type compiledPattern struct {
 	builtInCreditCard bool
 	compiled          bool
 	// publicIdentifier marks a shipped rule whose match is a complete value its
-	// issuer documents as not secret. Receiving one is informational; sending
-	// one still enforces.
+	// issuer documents as not secret. It is logged and never refuses.
 	publicIdentifier bool
+	// urlMaskable requires the exact shipped definition. A recognized display
+	// name alone cannot authorize rewriting an operator's own rule.
+	urlMaskable bool
 	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
 	wifOverlapRetry bool
 	// xprvOverlapRetry is restricted to the canonical 111-char Base58Check xprv grammar.
@@ -780,6 +782,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			compiled:      p.Compiled,
 			bundle:        p.Bundle,
 			bundleVersion: p.BundleVersion,
+			urlMaskable:   config.IsUnmodifiedShippedDLPPattern(p),
 			// Gate on the pattern's OWN compiled audience, not its name. A
 			// customized pattern that merely reuses a built-in name carries no
 			// audience, and validation accepts a warn action for it, so gating by
@@ -868,6 +871,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		// OAuth 2.0 defines a client identifier as not a secret:
 		// https://www.rfc-editor.org/rfc/rfc6749#section-2.2
 		cp.publicIdentifier = p.Name == patternNameGoogleOAuthClientID && config.IsUnmodifiedShippedDLPPattern(p)
+		// Sign-in links carry it, so opening one must not be refused either.
+		cp.warn = cp.warn || cp.publicIdentifier
 		cp.prepareASCIIFoldedRegexp()
 		s.dlpPatterns = append(s.dlpPatterns, cp)
 		s.keywordPatterns = s.keywordPatterns || keywords != nil
