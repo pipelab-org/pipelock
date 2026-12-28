@@ -520,7 +520,14 @@ func TestEarlyRefusalsKeepAgentAndTagOnEveryRoute(t *testing.T) {
 			withCorrelationHeader(cfg)
 			cfg.ForwardProxy.Enabled = true
 			cfg.WebSocketProxy.Enabled = true
-			cfg.Agents = map[string]config.AgentProfile{profile: {}}
+			ctx := t.Context()
+			if tc.closeScanner {
+				// A profile can have its own scanner, so name the agent by default.
+				cfg.DefaultAgentIdentity, cfg.BindDefaultAgentIdentity = profile, true
+			} else {
+				cfg.Agents = map[string]config.AgentProfile{profile: {}}
+				ctx = edition.WithAgentOverride(ctx, profile)
+			}
 			if tc.configure != nil {
 				tc.configure(cfg)
 			}
@@ -531,7 +538,7 @@ func TestEarlyRefusalsKeepAgentAndTagOnEveryRoute(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.Close()
-			req := httptest.NewRequestWithContext(edition.WithAgentOverride(t.Context(), profile), tc.method, tc.target, http.NoBody)
+			req := httptest.NewRequestWithContext(ctx, tc.method, tc.target, http.NoBody)
 			req.Header.Set(corrTestHeader, corrTestTag)
 			if manager := p.SessionMgrPtr().Load(); manager != nil {
 				clientIP, _ := requestMeta(req)
