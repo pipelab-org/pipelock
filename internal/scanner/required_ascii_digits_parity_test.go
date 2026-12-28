@@ -277,9 +277,6 @@ func TestRequiredASCIIDigitValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 	p.minASCIIDigits = patternMinASCIIDigits(p.re, nil)
 	p.validate = func(candidate string) bool { return candidate != "batch00" }
 	p.validateAt = func(view string, start, end int) bool { return view[start:end] != "batch11" }
-	p.validateJoined = func(joined string, start, end int, _ string, _ []int) bool {
-		return joined[start:end] != "batch22"
-	}
 	matched, missed := 0, 0
 	for _, source := range []string{"ordinary", "batch1", "batch00 batch11 batch22 batch33", "batch0 0 batch1 1 batch2 2 batch3 3"} {
 		compacted, offsets := compactTextDLPWhitespaceWithOffsets(source)

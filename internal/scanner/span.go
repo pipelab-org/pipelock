@@ -396,24 +396,7 @@ func (p *compiledPattern) matchSpanInPositionedJoinLazy(text, source string, off
 		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets, ensureOffsets: ensureOffsets}
 		return pattern.matchSpanInPositionedJoinLazy(text, source, offsets, ensureOffsets, view)
 	}
-	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
-		return p.matchSpanInPositionedView(text, source, view)
-	}
-	if p.requiresEquals && strings.IndexByte(text, '=') < 0 {
-		return 0, 0, false
-	}
-	if p.minASCIIDigits > 0 && !hasMinimumASCIIDigits(text, p.minASCIIDigits) {
-		return 0, 0, false
-	}
-	if !p.shapeGate.admits(text) {
-		return 0, 0, false
-	}
-	return p.firstAcceptedPositionedSpan(text, func(start, end int) bool {
-		if offsets == nil && ensureOffsets != nil {
-			offsets = ensureOffsets()
-		}
-		return p.validateJoined(text, start, end, source, offsets)
-	}, view)
+	return p.matchSpanInPositionedView(text, source, view)
 }
 
 func sameProviderCandidate(candidate, sourceCandidate string) bool {

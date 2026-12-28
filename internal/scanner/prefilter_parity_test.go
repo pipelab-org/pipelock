@@ -158,7 +158,7 @@ func TestMatchDLPPatternsNormalizedShapeSkipParity(t *testing.T) {
 		var names []TextDLPMatch
 		for _, idx := range sc.dlpPreFilter.patternsToCheck(text) {
 			p := sc.dlpPatterns[idx]
-			if start, end, ok := p.matchSpanInView(text, text); ok {
+			if start, end, ok := p.withAWSKeySource(text, awsKeyNormalized, nil).matchSpanInView(text, text); ok {
 				names = append(names, TextDLPMatch{PatternName: p.name, span: MatchSpan{ByteStart: start, ByteEnd: end}})
 			}
 		}

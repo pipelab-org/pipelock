@@ -3399,7 +3399,7 @@ func TestScan_DLP_HexEncodedAWSKeyInPath(t *testing.T) {
 	defer s.Close()
 
 	// hex-encode an AWS key in the path
-	key := "AKIA" + "IOSFODNN7EXAMPLE1"
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
 	hexEncoded := hex.EncodeToString([]byte(key))
 	result := s.Scan(context.Background(), "https://example.com/"+hexEncoded)
 	if result.Allowed {

@@ -251,10 +251,9 @@ func PartitionInboundTextDLPMatches(text string, matches []TextDLPMatch) (enforc
 // AWS Access ID finding produced by the whitespace-collapsed DLP view joining
 // ordinary lowercase prose into a credential-shaped token.
 //
-// Prose behind an IAM resource prefix ("AIDA in product name ...") never
-// reaches this helper: validateAWSAccessIDCandidate rejects it on every
-// surface. What remains is lowercase prose that joins into an AKIA or ASIA run
-// ("Southeast Asia region ..."). Outbound scans must still block these because
+// Most prose never reaches this helper, because the format check drops it on
+// every surface. What remains is lowercase words with a digit among them that
+// add up to the length of a key. Outbound scans must still block these because
 // an agent can leak a real key by changing case or adding spaces. Inbound
 // Hermes surfaces, however, include OCR/vision prose and operator messages,
 // where blocking such a run stops normal operation. Real contiguous
@@ -1014,6 +1013,7 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 		originalDecodes.receiptDecodes = borrowed
 	}
 	originalDecodes.scanCtx = ctx
+	originalDecodes.joinedRequests = scansJoinedRequests(ctx)
 	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
 	originalDecodes.inert, originalDecodes.inertTextLen = inert, len(text)
@@ -1309,7 +1309,7 @@ func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, op
 // large legitimate downloads must keep their delivery contract.
 func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
 	if decodes == nil && s.hasDLPKeywords() {
-		decodes = &decodingMemo{scanCtx: ctx, compressionSource: &compressionSourceRef{text: text}}
+		decodes = &decodingMemo{scanCtx: ctx, joinedRequests: scansJoinedRequests(ctx), compressionSource: &compressionSourceRef{text: text}}
 	}
 	if decodes != nil {
 		decodes.inbound = !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
@@ -1677,7 +1677,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns && len(segmentViews) > 1 {
 		compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions)
 		decodes.registerKeywordTransform(cleaned, compacted, "projection")
-		matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, nil, decodes, joined))...)
+		matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, text, nil, decodes, joined))...)
 	}
 
 	// Hostname exfiltration: extract URL hostnames from the text and run the
@@ -1905,6 +1905,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		}
 	}
 
+	awsView := awsKeyViewOf(encoding, proseSource != text)
 	var shape dlpShapeSummary
 	var candidates []int
 	if patterns == textDLPCardPatterns {
@@ -1990,7 +1991,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		if receiptCard {
 			p = p.forReceipt()
 		}
-		pattern := p
+		pattern := p.withAWSKeySource(proseSource, awsView, decodes)
 		var example *textByteSpan
 		if p.genericCard {
 			example = &textByteSpan{}
@@ -2051,7 +2052,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 // its spans for every pattern. The built-in Credential in URL grammar alone
 // rejects a match that compaction manufactured from a spaced line-start
 // assignment; this is intentionally not an operator-configurable behavior.
-func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
+func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource, raw string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
 	// text is already compacted from normalize.ForDLP(proseSource). Do not
 	// transform it again: offsets index this exact emitted view.
 	candidates := s.dlpPreFilter.patternsToCheckInView(text, view)
@@ -2076,7 +2077,7 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 		if p.genericCard {
 			continue
 		}
-		if start, end, ok := p.matchSpanInPositionedJoinLazy(text, proseSource, offsets, ensureOffsets, view); ok {
+		if start, end, ok := p.withAWSKeySource(raw, awsKeyUnspaced, decodes).matchSpanInPositionedJoinLazy(text, proseSource, offsets, ensureOffsets, view); ok {
 			if p.credentialURLWhitespaceGrammar {
 				if offsets == nil && ensureOffsets != nil {
 					offsets = ensureOffsets()

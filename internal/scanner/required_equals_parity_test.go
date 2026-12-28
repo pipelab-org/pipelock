@@ -202,9 +202,6 @@ func TestRequiredEqualsValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 	p.requiresEquals = patternRequiresEquals(p.re, p.withoutLeftBoundary)
 	p.validate = func(candidate string) bool { return candidate != "item=skip" }
 	p.validateAt = func(view string, start, end int) bool { return view[start:end] != "item=reject" }
-	p.validateJoined = func(joined string, start, end int, _ string, _ []int) bool {
-		return joined[start:end] == "item=keep"
-	}
 	matched, missed := 0, 0
 	for _, source := range []string{"ordinary text", "item=skip item=reject item=keep", "item = skip item = reject item = keep", "item=skip"} {
 		compacted, offsets := compactTextDLPWhitespaceWithOffsets(source)
@@ -318,13 +315,5 @@ func referenceRequiredEqualsMatchSpanInView(p *compiledPattern, text, source str
 }
 
 func referenceRequiredEqualsMatchSpanInJoinedView(p *compiledPattern, text, source string, offsets []int) (start, end int, ok bool) {
-	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
-		return referenceRequiredEqualsMatchSpanInView(p, text, source)
-	}
-	for _, loc := range p.re.FindAllStringIndex(text, -1) {
-		if p.accepts(text, loc[0], loc[1]) && p.validateJoined(text, loc[0], loc[1], source, offsets) {
-			return loc[0], loc[1], true
-		}
-	}
-	return 0, 0, false
+	return referenceRequiredEqualsMatchSpanInView(p, text, source)
 }

@@ -947,6 +947,7 @@ func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments [
 }
 
 func (view fragmentScanView) scanContinuity(ctx context.Context, sc *Scanner, fragments []fragment) []DLPMatch {
+	ctx = withJoinedRequests(ctx)
 	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}

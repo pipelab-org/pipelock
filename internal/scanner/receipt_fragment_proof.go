@@ -4215,7 +4215,7 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 				continue
 			}
 		}
-		if coreHits := s.matchCoreDLPDerivedPatterns(d.text, d.encoding, memo, nil, 0); len(coreHits) > 0 {
+		if coreHits := s.matchCoreDLPDerivedPatterns(d.text, d.text, d.encoding, memo, nil, 0); len(coreHits) > 0 {
 			return 0, 0, 0, false
 		}
 		if cfgHits := s.matchDLPPatternsWithDecodes(d.text, d.encoding, d.text, memo, nil, 0); len(cfgHits) > 0 {

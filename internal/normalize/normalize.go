@@ -646,6 +646,10 @@ func (p pipeline) dlpControl(r rune) bool {
 	return r <= 0x1F || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(p.invisible, r)
 }
 
+// DroppedByDLP reports a character ForDLP removes on its own, without regard to
+// the characters around it.
+func DroppedByDLP(r rune) bool { return isDLPControl(r) || isExoticWhitespace(r) }
+
 // ForDLP applies the standard DLP normalization pipeline: strip all control/
 // invisible characters, remove exotic whitespace used to split secrets, NFKC
 // decomposition, combining mark removal, confusable-to-ASCII mapping. Used

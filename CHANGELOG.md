@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The AWS access key check looks for the real format.** `AWS Access ID` used to match any run of 16 or more letters and digits behind nine prefixes, in any letter case. Pictures, tokens, sign-in forms and ordinary words set it off, and it can't be turned off. It now matches `AKIA` and `ASIA` key IDs of 20 characters that stand alone, plain, encoded, lowercase or split. It no longer matches an ID inside a longer run of letters and digits, one in scrambled letter case that is also split by spaces, or the IDs AWS gives users, roles, groups and policies. See [AWS access key IDs](docs/configuration.md#aws-access-key-ids).
+
 - **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory. The check runs when init writes or replaces a config, so `--dry-run` and an existing config that init leaves in place don't report it.
 
 ### Fixed
