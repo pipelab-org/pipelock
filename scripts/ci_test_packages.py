@@ -78,12 +78,12 @@ TREE_PREFIX_BANDS: dict[str, tuple[str, ...]] = {
 # single shard named after the tree.
 TEST_SPLITS = {
     "proxy": 9,
-    "scanner": 5,
+    "scanner": 6,
     "mcp": 6,
     "mcpsub": 2,
     "runtime": 2,
 }
-REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest-6", "rest-7")
+REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest-6")
 # Sub-shards per heavy tree in the no-race lane pull requests wait on. Without
 # -race most trees run several times faster, so they need fewer splits than the
 # race lane above; the race-measured weights still balance the buckets, since
