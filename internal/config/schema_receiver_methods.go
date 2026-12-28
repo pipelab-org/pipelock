@@ -417,10 +417,10 @@ func (m *MediaPolicy) ShouldStripVideo() bool {
 	return m.StripVideo == nil || *m.StripVideo
 }
 
-// ShouldStripImageMetadata reports whether EXIF/XMP/IPTC should be removed
-// from allowed images. Defaults to true when unset.
+// ShouldStripImageMetadata reports whether metadata should be removed from
+// JPEG and PNG images. Defaults to false when unset.
 func (m *MediaPolicy) ShouldStripImageMetadata() bool {
-	return m.StripImageMetadata == nil || *m.StripImageMetadata
+	return m.StripImageMetadata != nil && *m.StripImageMetadata
 }
 
 // ShouldLogExposure reports whether media_exposure events should be emitted.

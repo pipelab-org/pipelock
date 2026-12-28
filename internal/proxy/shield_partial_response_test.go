@@ -244,6 +244,7 @@ func TestMediaPartialResponseDecision(t *testing.T) {
 	t.Parallel()
 	jpeg := buildValidJPEG([]byte("Exif\x00\x00synthetic location"))
 	cfg := config.Defaults()
+	cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	stripped := applyMediaPolicy(cfg, "image/jpeg", jpeg)
 	if stripped.StripResult == nil || !stripped.StripResult.Changed() {
 		t.Fatal("positive control: JPEG metadata was not stripped")

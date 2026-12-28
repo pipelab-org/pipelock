@@ -93,6 +93,8 @@ func TestMCPMediaInspectionDenialWire(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sc, cfg := newMCPScannerWithMediaPolicy(t)
+			strip := true
+			cfg.MediaPolicy.StripImageMetadata = &strip
 			logger, events := newListenerEventLogger(t)
 			line := `{"jsonrpc":"2.0","id":71,"result":{"content":[` + tc.content + `]}}`
 			var out bytes.Buffer

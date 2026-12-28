@@ -1274,6 +1274,8 @@ func TestMCPV3MediaReplyStripsMetadataBeforeDelivery(t *testing.T) {
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","mimeType":"image/jpeg","data":"` +
 		base64.StdEncoding.EncodeToString(jpeg) + `"}]}}`
 	scanner, cfg := newMCPScannerWithMediaPolicy(t)
+	strip := true
+	cfg.MediaPolicy.StripImageMetadata = &strip
 	opts := MCPProxyOpts{Scanner: scanner, MediaPolicy: &cfg.MediaPolicy, Transport: transportMCPStdio}.WithV3ReceiptWriter(writer)
 	output := &mcpMatrixObserver{dir: writerOpts.Dir, checkOutcomeOrder: true}
 	cmd := []string{"sh", "-c", `IFS= read -r line || exit 1; printf '%s\n' "$1"`, "fixture", reply}

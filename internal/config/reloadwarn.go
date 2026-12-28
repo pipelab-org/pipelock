@@ -933,7 +933,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	// Allowed image types widened: warn when any effective entry is newly
 	// admitted. Compare on the EFFECTIVE list so reloading from an
 	// explicit narrow list like ["image/png"] back to "" (which falls
-	// through to DefaultAllowedImageTypes, i.e., {png, jpeg}) still
+	// through to DefaultAllowedImageTypes, a wider list) still
 	// counts as a widening. The previous guard was a raw-list length
 	// check that missed the "clear to defaults" transition.
 	oldEffective := old.MediaPolicy.EffectiveAllowedImageTypes()

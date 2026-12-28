@@ -20,7 +20,9 @@ func DetectType(body []byte) string {
 	}
 	if len(body) >= 14 && (bytes.Equal(body[:6], []byte("GIF87a")) || bytes.Equal(body[:6], []byte("GIF89a"))) &&
 		binary.LittleEndian.Uint16(body[6:8]) > 0 && binary.LittleEndian.Uint16(body[8:10]) > 0 &&
-		(body[13] == 0x2c || body[13] == 0x21 || body[13] == 0x3b) {
+		// A global color table (the high bit, which no ASCII byte has) follows
+		// the header directly, so byte 13 is a color, not a block marker.
+		(body[10]&0x80 != 0 || body[13] == 0x2c || body[13] == 0x21 || body[13] == 0x3b) {
 		return "image/gif"
 	}
 	if len(body) >= 14 && bytes.Equal(body[:2], []byte("BM")) &&
@@ -52,6 +54,9 @@ func DetectType(body []byte) string {
 		}
 	}
 	if len(body) >= 12 && binary.BigEndian.Uint32(body[:4]) >= 12 && bytes.Equal(body[4:8], []byte("ftyp")) {
+		if isAVIFBrand(body[8:12]) {
+			return "image/avif"
+		}
 		return "video/mp4"
 	}
 	if len(body) >= 4 && bytes.Equal(body[:4], []byte{0x1a, 0x45, 0xdf, 0xa3}) {
@@ -74,4 +79,32 @@ func validID3Header(body []byte) bool {
 		}
 	}
 	return true
+}
+
+// isAVIFBrand reports whether an ISO base media file brand names an AVIF still
+// image or image sequence. AVIF shares its container with MP4.
+func isAVIFBrand(brand []byte) bool {
+	return bytes.Equal(brand, []byte("avif")) || bytes.Equal(brand, []byte("avis"))
+}
+
+// declaresAVIF reports whether the leading ftyp box names an AVIF brand, either
+// as its major brand or as a compatible one. Encoders may write "mif1" first.
+func declaresAVIF(body []byte) bool {
+	if len(body) < 16 || !bytes.Equal(body[4:8], []byte("ftyp")) {
+		return false
+	}
+	size := uint64(binary.BigEndian.Uint32(body[:4]))
+	if size < 16 || size > uint64(len(body)) {
+		return false
+	}
+	if isAVIFBrand(body[8:12]) {
+		return true
+	}
+	// Bytes 12 to 16 are the minor version, not a brand.
+	for i := 16; uint64(i)+4 <= size; i += 4 {
+		if isAVIFBrand(body[i : i+4]) {
+			return true
+		}
+	}
+	return false
 }

@@ -5082,12 +5082,17 @@ media_policy:
   allowed_image_types:
     - image/png
     - image/jpeg
-  strip_image_metadata: true
+    - image/webp
+    - image/avif
+    - image/gif
+    - image/x-icon
+    - image/vnd.microsoft.icon
+  strip_image_metadata: false
   max_image_bytes: 5242880
   log_media_exposure: true
 ```
 
-All boolean fields use nil-means-security-default semantics: omitting a field from YAML produces the protective default, not the Go zero value.
+Omitting a field from YAML produces the default in the table below, not the Go zero value.
 
 | Field | Type | Default (when omitted) | Description |
 |-------|------|------------------------|-------------|
@@ -5095,14 +5100,18 @@ All boolean fields use nil-means-security-default semantics: omitting a field fr
 | `strip_images` | *bool | `false` | Reject all `image/*` responses |
 | `strip_audio` | *bool | `true` | Reject all `audio/*` responses |
 | `strip_video` | *bool | `true` | Reject all `video/*` responses |
-| `allowed_image_types` | []string | `["image/png", "image/jpeg"]` | Image media types allowed when `strip_images` is false |
-| `strip_image_metadata` | *bool | `true` | Remove EXIF/XMP/IPTC/ICC metadata from allowed images. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
-| `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing (decompression bomb defense) |
+| `allowed_image_types` | []string | PNG, JPEG, WebP, AVIF, GIF and icons, as listed above | Image media types allowed when `strip_images` is false. A body declared as one of the default types must carry an allowed image format, or it is refused |
+| `strip_image_metadata` | *bool | `false` | Remove EXIF/XMP/IPTC/ICC metadata from JPEG and PNG images the agent receives. Other formats aren't changed. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
+| `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing |
 | `log_media_exposure` | *bool | `true` | Emit `media_exposure` events for allowed media responses |
 
 Media policy blocks a partial (`206`) image response only when stripping would change its bytes. On forward, TLS-intercepted, and reverse proxy traffic, the earlier full-response policy refuses every `206`, including unchanged images and hosts exempt from Shield rewriting. Request the complete image; `media_policy.strip_image_metadata: false` does not bypass that refusal.
 
+The `strict` preset allows only PNG and JPEG and removes their metadata. The `hostile-model` preset refuses all images.
+
 ### Metadata stripping
+
+Metadata removal is off by default, so an image reaches the agent exactly as the site sent it. Turning it on can change how a picture looks: a photo that relies on its EXIF rotation tag appears unrotated, and one with a color profile can look different. It doesn't stop a secret from leaving, because it only touches images the agent receives. Request body scanning covers uploads. When `strip_image_metadata` is `true`:
 
 For JPEG images: strips APP1 (EXIF, XMP), APP2 (ICC profile, FlashPix), and APP13 (IPTC, Photoshop) marker segments. APP0 (JFIF header) is preserved. Pixel data is never decoded or re-encoded. Bytes after the canonical EOI marker are truncated and the cleaned image is forwarded instead of failing closed.
 

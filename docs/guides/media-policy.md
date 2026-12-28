@@ -8,19 +8,20 @@ SPDX-License-Identifier: Apache-2.0
 The media policy controls how pipelock handles media responses (image, audio,
 video Content-Type). Pipelock is not a multimodal inspector -- it cannot detect
 instructions embedded in pixels, audio frames, or video. Instead, the media
-policy reduces exposure by stripping unused media types, enforcing size limits,
-surgically removing metadata from allowed images, and emitting exposure events
-for downstream taint systems.
+policy refuses audio and video by default, checks that an image is the format it
+claims, enforces size limits, and emits exposure events for downstream taint
+systems. Allowed images reach the agent unchanged unless you turn on metadata
+removal.
 
 ## When to use
 
-The media policy is enabled by default with secure defaults. You only need to
+The media policy is enabled by default. You only need to
 configure it explicitly when:
 
 - You want to allow audio or video (both stripped by default).
-- You want to add image types beyond JPEG and PNG (e.g. WebP, GIF).
+- You want to allow fewer image types, or one that isn't on the default list.
 - You need to raise or lower the image size limit (default 5 MiB).
-- You want to disable metadata stripping for a specific workflow.
+- You want metadata removed from the JPEG and PNG images an agent receives.
 - You want to turn off media exposure event emission.
 
 ## Configuration
@@ -34,14 +35,18 @@ media_policy:
   allowed_image_types:
     - image/png
     - image/jpeg
-  strip_image_metadata: true
+    - image/webp
+    - image/avif
+    - image/gif
+    - image/x-icon
+    - image/vnd.microsoft.icon
+  strip_image_metadata: false
   max_image_bytes: 5242880
   log_media_exposure: true
 ```
 
-All boolean fields use nil-means-security-default semantics: omitting a field
-produces the protective default. You only need to set fields you want to
-change from the default.
+Omitting a field produces its default. You only need to set fields you want to
+change.
 
 ### Minimal config (accept all defaults)
 
@@ -49,9 +54,22 @@ change from the default.
 # media_policy section omitted entirely -- defaults apply:
 # - enabled: true
 # - strip_audio: true, strip_video: true
-# - allowed images: PNG, JPEG with metadata stripped
+# - allowed images: PNG, JPEG, WebP, AVIF, GIF, icons, delivered unchanged
 # - max_image_bytes: 5 MiB
 # - exposure events emitted
+```
+
+### Fewer image types, metadata removed
+
+The `strict` preset uses this rule. It was the default before metadata removal
+became optional.
+
+```yaml
+media_policy:
+  allowed_image_types:
+    - image/png
+    - image/jpeg
+  strip_image_metadata: true
 ```
 
 ### Strict config (no media at all)
@@ -71,8 +89,8 @@ media_policy:
 | `strip_images` | `false` | Reject all `image/*` responses. |
 | `strip_audio` | `true` | Reject all `audio/*` responses. |
 | `strip_video` | `true` | Reject all `video/*` responses. |
-| `allowed_image_types` | `[image/png, image/jpeg]` | Image types allowed when `strip_images` is false. |
-| `strip_image_metadata` | `true` | Remove EXIF/XMP/IPTC/ICC from allowed images. |
+| `allowed_image_types` | PNG, JPEG, WebP, AVIF, GIF, icons | Image types allowed when `strip_images` is false. |
+| `strip_image_metadata` | `false` | Remove EXIF/XMP/IPTC/ICC from JPEG and PNG images. |
 | `max_image_bytes` | `5242880` (5 MiB) | Reject images larger than this before any parsing. |
 | `log_media_exposure` | `true` | Emit `media_exposure` events for allowed media. |
 
@@ -88,11 +106,35 @@ text scanning for a binary media body, it does so only when every valid entry
 names the same type. A response whose entries disagree stays on the scanned
 path.
 
+## Image type checks
+
+A body declared as one of the default image types must start like that format, or
+like another image format you allow. Text, HTML, audio or video under an image
+label is refused. This checks the header, not the whole file. When the bytes are
+a different allowed format, Pipelock corrects the declared type.
+
+When prompt-injection wording rules are on, Pipelock also reads the text in an
+image, including JPEG application segments and PNG text fields, and applies the
+response action to a match. The reverse proxy reads images up to its response
+scan limit. WebSocket binary frames aren't read for wording.
+
 ## Image metadata stripping
 
-Pipelock performs byte-level surgery on image streams. It never decodes and
-re-encodes pixel data, so the forwarded image is pixel-identical to the
-original minus metadata segments.
+This is off by default. Turn it on with `strip_image_metadata: true` if a tool in
+your workflow reads image metadata and you don't want the agent to receive it.
+Know what it does and doesn't do:
+
+- It only changes images the agent receives. It doesn't stop a secret from
+  leaving in an upload; [request body
+  scanning](../configuration.md#request-body-scanning) covers that.
+- It can change how a picture looks. A photo that relies on its EXIF rotation tag
+  appears unrotated, and one with a color profile can look different.
+- It changes the file, so a checksum or signature over the original no longer
+  matches.
+- It covers JPEG and PNG only.
+
+Pipelock removes whole metadata segments. It never decodes and re-encodes pixel
+data.
 
 ### JPEG
 
@@ -126,9 +168,9 @@ the response at IEND and forwards the cleaned image instead of failing closed.
 
 ### Other formats
 
-GIF and WebP are not stripped by default because the metadata parser does not
-yet handle their chunk formats. If you add them to `allowed_image_types`, be
-aware that XMP in WebP and comment blocks in GIF will pass through unstripped.
+Metadata removal doesn't change WebP, AVIF, GIF or icons. If you turn it on and
+want no image metadata to reach the agent, limit `allowed_image_types` to JPEG
+and PNG.
 
 ## SVG active content hardening
 
@@ -186,8 +228,8 @@ That type is the declared one unless the body starts with a recognized header
 for a media format the declaration doesn't name. Only that leading header is
 checked to choose the type; it doesn't validate the rest of the body. For
 example, a body starting with a JPEG header served as `text/html` is handled
-as `image/jpeg`, and a body declared as JPEG or PNG that starts with another
-allowed image format's header is handled as that format. The label comes from
+as `image/jpeg`, and a body declared as one default image type that starts with
+another allowed image format's header is handled as that format. The label comes from
 the same effective type, and an `unknown` label doesn't mean the media was
 allowed.
 

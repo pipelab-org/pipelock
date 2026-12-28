@@ -1356,8 +1356,8 @@ func TestResponseMemoryDropsOutgrownKeptBody(t *testing.T) {
 	runtime.KeepAlive(resp)
 }
 
-// Media waits for the scan queue only when its metadata is stripped, and
-// text under a generic type still waits before it is scanned.
+// Media waits for the scan queue only when its metadata is stripped or a
+// wording rule reads an image's text, and text under a generic type still waits before it is scanned.
 func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	image := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4*responsePrefix)...)
 	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
@@ -1366,10 +1366,11 @@ func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	for _, tc := range []struct {
 		name, contentType string
 		body              []byte
-		strip             bool
+		strip, wording    bool
 		status            int
 	}{
 		{name: "image kept as is", contentType: "image/png", body: image, status: http.StatusOK},
+		{name: "image read by wording rules", contentType: "image/png", body: image, wording: true, status: http.StatusServiceUnavailable},
 		{name: "image stripped", contentType: "image/png", body: image, strip: true, status: http.StatusServiceUnavailable},
 		{name: "generic image stripped", contentType: "application/octet-stream", body: image, strip: true, status: http.StatusServiceUnavailable},
 		{name: "image format never stripped", contentType: "image/gif", body: gif, strip: true, status: http.StatusOK},
@@ -1382,6 +1383,7 @@ func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
 			cfg := reverseTestConfig()
+			cfg.PromptInjectionDetection.Enabled = &tc.wording
 			cfg.MediaPolicy.StripImageMetadata = &tc.strip
 			stripAudio := false
 			cfg.MediaPolicy.StripAudio = &stripAudio

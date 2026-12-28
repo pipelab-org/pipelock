@@ -174,6 +174,34 @@ func TestMediaUploadStillFindsCredentials(t *testing.T) {
 	}
 }
 
+// Finding a credential in an uploaded photo's metadata is request scanning's
+// job. It doesn't depend on the media policy, which only reads responses.
+func TestImageMetadataUploadStillFindsCredentials(t *testing.T) {
+	const key = "AKIA" + "Q3EGRZ7NWPXK5T2M"
+	comment := []byte{0xff, 0xfe, 0, byte(len(key) + 2)}
+	for _, tt := range []struct {
+		name, contentType string
+		data, clean       []byte
+	}{
+		{"exif.jpg", "image/jpeg", buildValidJPEG([]byte("Exif\x00\x00" + key)), buildValidJPEG([]byte("Exif\x00\x00camera notes"))},
+		{"comment.jpg", "image/jpeg", slices.Insert(buildValidJPEG([]byte("Exif\x00\x00ok")), 2, append(comment, key...)...), buildValidJPEG([]byte("Exif\x00\x00ok"))},
+		{"text.png", "image/png", buildValidPNG([]byte("Comment\x00" + key)), buildValidPNG([]byte("Comment\x00camera notes"))},
+	} {
+		for _, strip := range []bool{false, true} {
+			t.Run(tt.name+map[bool]string{false: "/kept", true: "/removed"}[strip], func(t *testing.T) {
+				cfg := mediaUploadConfig(t, "balanced.yaml")
+				cfg.MediaPolicy.StripImageMetadata = &strip
+				if result := scanMediaUpload(t, cfg, tt.name, tt.contentType, tt.data); result.Clean || len(result.DLPMatches) == 0 {
+					t.Fatal("credential in image metadata was forwarded")
+				}
+				if result := scanMediaUpload(t, cfg, tt.name, tt.contentType, tt.clean); !result.Clean {
+					t.Fatalf("ordinary photo refused: %q", result.Reason)
+				}
+			})
+		}
+	}
+}
+
 // A value or phrase split between a form field and the start or end of a large
 // file is found through the production joins, although the file's interior is
 // left out of those views.

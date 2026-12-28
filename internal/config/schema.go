@@ -2501,13 +2501,13 @@ const DefaultMaxImageBytes int64 = 5 * 1024 * 1024 // 5 MiB
 // (image/audio/video Content-Type). Pipelock is not a multimodal inspector:
 // it cannot catch instructions embedded in pixels, audio frames, or video.
 // Instead this section reduces exposure by stripping unused media types,
-// enforcing size limits (decompression bomb defense), surgically removing
-// metadata from allowed image types, and emitting exposure events so
+// checking that an image is the format it claims, enforcing size limits, and
+// emitting exposure events so
 // downstream taint / approval systems can react to rich media reaching an
 // agent before a sensitive action.
 //
-// Boolean fields use *bool with nil-means-security-default semantics: omitting
-// a field from YAML must produce the protective default, not the zero value.
+// Boolean fields use *bool so omitting a field from YAML produces the
+// documented default, not the zero value.
 // Validate 6 states per boolean per the hard rule: omitted, YAML null/blank,
 // explicit false, explicit true, reload with change, reload without change.
 type MediaPolicy struct {
@@ -2517,7 +2517,7 @@ type MediaPolicy struct {
 	Enabled *bool `yaml:"enabled,omitempty"`
 
 	// StripImages rejects all image/* Content-Type responses when true.
-	// nil = false (default: allow images, strip metadata). Set true for
+	// nil = false (default: allow images). Set true for
 	// strict-mode agents that should never receive any image content.
 	StripImages *bool `yaml:"strip_images,omitempty"`
 
@@ -2532,15 +2532,16 @@ type MediaPolicy struct {
 	StripVideo *bool `yaml:"strip_video,omitempty"`
 
 	// AllowedImageTypes limits which image media types pass when StripImages
-	// is false. Empty means the default set (PNG, JPEG). SVG is
+	// is false. Empty means DefaultAllowedImageTypes. SVG is
 	// intentionally excluded because SVG is active content handled by the
 	// browser shield pipeline, not a static image.
 	AllowedImageTypes []string `yaml:"allowed_image_types,omitempty"`
 
-	// StripImageMetadata surgically removes EXIF/XMP/IPTC/ICC metadata from
-	// allowed image responses without touching pixel data. nil = true
-	// (default: strip). Uses byte-level marker/chunk parsing, never decode
-	// + re-encode, so the forwarded image is pixel-identical.
+	// StripImageMetadata removes EXIF/XMP/IPTC/ICC metadata from JPEG and PNG
+	// responses. nil = false (default: deliver the image unchanged). It only
+	// touches images the agent receives, so it doesn't stop a secret leaving;
+	// request scanning does. Removing the EXIF orientation tag or color
+	// profile can change how a picture looks.
 	StripImageMetadata *bool `yaml:"strip_image_metadata,omitempty"`
 
 	// MaxImageBytes rejects image responses larger than this size in bytes,
@@ -2554,19 +2555,20 @@ type MediaPolicy struct {
 	LogMediaExposure *bool `yaml:"log_media_exposure,omitempty"`
 }
 
-// DefaultAllowedImageTypes is the media type whitelist applied when
-// MediaPolicy.AllowedImageTypes is empty. Scoped to the formats the
-// metadata stripper can actually sanitize (JPEG, PNG). GIF and WebP are
-// intentionally excluded by default because internal/media.StripMetadata
-// does not yet parse their chunk formats - admitting them here would
-// pass through any embedded metadata (XMP in WebP, comment blocks in
-// GIF) without stripping. Operators who accept that trade-off can add
-// them explicitly via media_policy.allowed_image_types. SVG is excluded
-// unconditionally: it is active content handled by the browser shield
-// pipeline, not a raster image safe to forward byte-for-byte.
+// DefaultAllowedImageTypes lists the image types delivered when
+// MediaPolicy.AllowedImageTypes is empty: the static formats ordinary web
+// pages use. internal/media checks that a body declared as one of these
+// carries an allowed image format, so the label can't admit other content.
+// SVG is excluded unconditionally: it is active content handled by the
+// browser shield pipeline, not a raster image safe to forward byte-for-byte.
 var DefaultAllowedImageTypes = []string{
 	"image/png",
 	"image/jpeg",
+	"image/webp",
+	"image/avif",
+	"image/gif",
+	"image/x-icon",
+	"image/vnd.microsoft.icon",
 }
 
 // ScanAPI configures the evaluation-plane HTTP listener.

@@ -1241,6 +1241,7 @@ func TestInterceptTunnel_MediaPolicyStripsJPEGMetadata(t *testing.T) {
 	defer upstream.Close()
 
 	cache, pool, cfg, sc, logger, m := testInterceptSetup(t)
+	cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	// Media policy is on by default via config.Defaults(); no extra flip
 	// needed here. We only need to confirm the wire runs on the intercept
 	// path and modifies the body.

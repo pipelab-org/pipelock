@@ -4485,6 +4485,7 @@ func TestWSProxyBinaryMediaPolicy_StripsServerImage(t *testing.T) {
 
 	proxyAddr, proxyCleanup := setupWSProxy(t, func(cfg *config.Config) {
 		cfg.WebSocketProxy.AllowBinaryFrames = true
+		cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	})
 	defer proxyCleanup()
 

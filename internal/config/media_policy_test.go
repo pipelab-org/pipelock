@@ -11,9 +11,8 @@ import (
 )
 
 // TestMediaPolicy_DefaultGetters verifies that an unconfigured MediaPolicy
-// (all nil booleans, zero ints, empty slices) returns the security-preserving
-// defaults through the accessor methods. This is the contract that omitting
-// YAML fields cannot weaken security.
+// (all nil booleans, zero ints, empty slices) returns the documented defaults
+// through the accessor methods.
 func TestMediaPolicy_DefaultGetters(t *testing.T) {
 	t.Parallel()
 	var mp MediaPolicy
@@ -30,8 +29,8 @@ func TestMediaPolicy_DefaultGetters(t *testing.T) {
 	if !mp.ShouldStripVideo() {
 		t.Error("ShouldStripVideo should default to true when StripVideo is nil")
 	}
-	if !mp.ShouldStripImageMetadata() {
-		t.Error("ShouldStripImageMetadata should default to true when StripImageMetadata is nil")
+	if mp.ShouldStripImageMetadata() {
+		t.Error("ShouldStripImageMetadata should default to false when StripImageMetadata is nil")
 	}
 	if !mp.ShouldLogExposure() {
 		t.Error("ShouldLogExposure should default to true when LogMediaExposure is nil")
@@ -105,7 +104,7 @@ func TestMediaPolicy_YAMLStates(t *testing.T) {
 		{"strip_images", func(m *MediaPolicy) bool { return m.ShouldStripImages() }, false},
 		{"strip_audio", func(m *MediaPolicy) bool { return m.ShouldStripAudio() }, true},
 		{"strip_video", func(m *MediaPolicy) bool { return m.ShouldStripVideo() }, true},
-		{"strip_image_metadata", func(m *MediaPolicy) bool { return m.ShouldStripImageMetadata() }, true},
+		{"strip_image_metadata", func(m *MediaPolicy) bool { return m.ShouldStripImageMetadata() }, false},
 		{"log_media_exposure", func(m *MediaPolicy) bool { return m.ShouldLogExposure() }, true},
 	}
 
@@ -217,11 +216,11 @@ func TestMediaPolicy_ImageTypeAllowed(t *testing.T) {
 		{"jpeg", "image/jpeg", true},
 		{"uppercase", "IMAGE/PNG", true},
 		{"whitespace", "  image/jpeg  ", true},
-		// GIF and WebP are NOT in the default allowlist because the
-		// stripper cannot sanitize them yet; admitting them would
-		// pass through any embedded metadata.
-		{"gif not default", "image/gif", false},
-		{"webp not default", "image/webp", false},
+		{"gif", "image/gif", true},
+		{"webp", "image/webp", true},
+		{"avif", "image/avif", true},
+		{"icon", "image/x-icon", true},
+		{"registered icon", "image/vnd.microsoft.icon", true},
 		{"bmp not default", "image/bmp", false},
 		{"svg not default", "image/svg+xml", false},
 		{"non-image", "audio/mpeg", false},
@@ -481,7 +480,7 @@ func TestValidateReload_MediaPolicyAllowlistClearedToDefaults(t *testing.T) {
 // shouldn't generate noise.
 func TestValidateReload_MediaPolicyAllowlistNarrowed(t *testing.T) {
 	t.Parallel()
-	oldCfg := Defaults() // default list: png + jpeg
+	oldCfg := Defaults() // default list
 	newCfg := Defaults()
 	newCfg.MediaPolicy.AllowedImageTypes = []string{"image/png"} // narrower
 
@@ -514,6 +513,52 @@ func TestValidateReload_MediaPolicyStripImagesDisabled(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("disabling strip_images should warn; got warnings: %v", warnings)
+	}
+}
+
+// The strict preset keeps the narrower image rule that used to be the default.
+func TestStrictPresetPinsImageRule(t *testing.T) {
+	t.Parallel()
+	cfg, err := Load("../../configs/strict.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.MediaPolicy.EffectiveAllowedImageTypes(); !equalStringSlices(got, []string{"image/png", "image/jpeg"}) {
+		t.Errorf("strict image types = %v", got)
+	}
+	if !cfg.MediaPolicy.ShouldStripImageMetadata() {
+		t.Error("strict preset must remove image metadata")
+	}
+	hostile, err := Load("../../configs/hostile-model.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hostile.MediaPolicy.ShouldStripImages() {
+		t.Error("hostile-model preset must refuse images")
+	}
+}
+
+// Moving from the strict image rule to the defaults loosens two settings, and
+// a reload must say so for both.
+func TestValidateReload_ImageRuleRelaxedToDefaults(t *testing.T) {
+	t.Parallel()
+	on := true
+	old := Defaults()
+	old.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg"}
+	old.MediaPolicy.StripImageMetadata = &on
+	got := map[string]bool{}
+	for _, w := range ValidateReload(old, Defaults()) {
+		got[w.Field] = true
+	}
+	for _, field := range []string{"media_policy.allowed_image_types", "media_policy.strip_image_metadata"} {
+		if !got[field] {
+			t.Errorf("no reload warning for %s", field)
+		}
+	}
+	for _, w := range ValidateReload(Defaults(), Defaults()) {
+		if strings.HasPrefix(w.Field, "media_policy.") {
+			t.Errorf("unchanged reload warned: %+v", w)
+		}
 	}
 }
 

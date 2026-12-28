@@ -3339,6 +3339,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	mediaCTCanon := canonicalContentType(mediaCT)
 	mediaCTForPolicy := mediaCT
 	detectedMedia := false
+	scanImage := false
 	if cfg.MediaPolicy.IsEnabled() && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
 		const mediaSignatureBytes = 16
 		peeked := bufio.NewReaderSize(resp.Body, mediaSignatureBytes)
@@ -3528,7 +3529,13 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				resp.Header.Del("Digest")
 				resp.Header.Del("Content-MD5")
 			}
-			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree {
+			// An image keeps its metadata unless the operator turned removal
+			// on, so when wording rules run, read its text like the other
+			// transports do. A larger image than the scanner reads keeps the
+			// unscanned label below.
+			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize &&
+				len(body) <= responseBodyLimit && cfg.PromptInjectionMode() != config.ActionAllow
+			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree || scanImage {
 				// Generic declarations may sniff as text, and SVG is shieldable
 				// even though its MIME type begins with image/. Preserve the
 				// buffered bytes and continue into response scanning and Shield.
@@ -3579,8 +3586,8 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 					outcomeReason = "unscannable_passthrough"
 				}
 			}
-			// Media responses do not go through text injection
-			// scanning - rewrap the body and return.
+			// Nothing below reads audio, video or an image over the scan
+			// limit - rewrap the body and return.
 			setBufferedReverseResponseBody(resp, body, cfg)
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method,
 				strconv.Itoa(resp.StatusCode))
@@ -3593,7 +3600,8 @@ responseScanning:
 	// Stream declared non-SVG media (image/audio/video) without text-injection
 	// scanning. isBinaryMIME matches only image/audio/video, so every response
 	// reaching here is media: declared audio/video that passed media policy
-	// above, or any declared media type when media policy is disabled. The body
+	// above, or any declared media type when media policy is disabled. An image
+	// the media branch handed over for scanning (scanImage) continues past here. The body
 	// is NOT scanned for injection, so the outcome is recorded with the honest
 	// boundary-limited label media_passthrough_unscanned - never
 	// scanned/clean/complete coverage. An upstream can serve instruction-bearing
@@ -3604,7 +3612,7 @@ responseScanning:
 	// complete Browser Shield pass and the post-shield media check that can
 	// observe the shield proof. Streaming it here would deliver unsanitised
 	// active content, because isBinaryMIME treats every image/* as opaque.
-	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree {
+	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree && !scanImage {
 		binaryOutcomeReason := mediaUnscannedOutcome
 		if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt {
 			body, err := readBuffered(int64(responseBodyLimit), false)

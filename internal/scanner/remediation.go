@@ -1217,7 +1217,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		case strings.Contains(lowerReason, "video stripped"):
 			operatorKnob = "If this agent intentionally consumes video, set `media_policy.strip_video: false`. This permits all otherwise-allowed video types because Pipelock cannot inspect instructions embedded in video."
 		case strings.Contains(lowerReason, "images stripped"):
-			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types`, metadata stripping, and `max_image_bytes` constrained."
+			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types` and `max_image_bytes` constrained."
 		case strings.Contains(lowerReason, "not in allowed list"):
 			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG remains unsupported because it is active content."
 		case strings.Contains(lowerReason, "exceeds limit"):
