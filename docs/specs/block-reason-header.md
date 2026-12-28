@@ -165,6 +165,10 @@ The `info` / `warn` / `critical` values match pipelock's existing emit pipeline 
 - `policy` — only retry after the operator changes pipelock policy. Examples: `domain_blocklist`, `tool_policy_deny`, `data_budget`.
 - `retry-with-canonical-path` — check the intended destination and supply a canonical path before retrying. Only `contract_invalid_path` uses this hint. If normalizing the path could change the intended resource, stop and confirm the destination.
 
+Under adaptive `block_all`, Pipelock can return `escalation_level` with `transient` before forwarding a request or when withholding a response. The service may already have acted. Verify the outcome of a write before retrying it.
+
+An interrupted HTTP stream can keep the original status and headers, and a WebSocket close frame can omit the hint to fit its byte limit. A missing hint never authorizes an automatic retry.
+
 ## Privacy
 
 The header is **operational metadata only**. The following must never appear in any header value:

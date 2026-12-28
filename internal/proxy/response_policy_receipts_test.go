@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -331,10 +332,14 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 								}
 							}
 							if !want {
+								resp := w.Result()
+								defer func() { _ = resp.Body.Close() }()
 								if shape != "sse warn" {
-									resp := w.Result()
-									defer func() { _ = resp.Body.Close() }()
 									checkResponseReceiptRefusal(t, resp)
+								} else if surface == TransportForward && (resp.StatusCode != http.StatusOK ||
+									resp.Header.Get(blockreason.HeaderReason) != "" || resp.Header.Get(blockreason.HeaderRetry) != "") {
+									t.Fatalf("started SSE response changed after receipt failure: status=%d reason=%q retry=%q",
+										resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), resp.Header.Get(blockreason.HeaderRetry))
 								}
 								statsRecorder := httptest.NewRecorder()
 								p.metrics.StatsHandler()(statsRecorder, req)

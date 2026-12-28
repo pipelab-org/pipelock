@@ -115,7 +115,9 @@ Four values:
 - `policy` — wait for an operator to review the policy before retrying. This applies to `domain_not_allowed`, `domain_blocklist`, and `tool_policy_deny`.
 - `retry-with-canonical-path` — for `contract_invalid_path`, check the intended resource and supply its canonical URL path. Retry only if the corrected path identifies the same resource.
 
-Agents should switch on the retry hint, not on the reason code, when deciding whether to retry. New reason codes can ship in any v1.x release; the hint vocabulary is bounded.
+Use the retry hint when present. New reason codes can ship in any v1.x release. If the hint is missing or unknown, stop for operator review.
+
+The `transient` hint describes the condition that blocked the operation. Under adaptive `block_all`, the same `escalation_level` refusal with `transient` can arrive before Pipelock sends a POST or after the service has processed it. Even after the block clears, check the result at the service before repeating a write.
 
 ## Optional fields
 
@@ -147,6 +149,8 @@ Check the response headers when Pipelock refuses an HTTP request. A refusal can 
 | WebSocket | `internal/proxy/websocket.go` | HTTP headers before upgrade, then a close-frame payload (RFC 6455 limits it to 123 bytes). |
 | MCP HTTP / SSE | `internal/mcp/mcp_http_reverse.go`, `internal/mcp/denial_listener.go` | Headers on HTTP refusals. Check `error.data.block_reason` on JSON-RPC errors, including errors delivered as events. |
 | MCP stdio (JSON-RPC) | `internal/mcp/proxy.go`, `internal/mcp/input.go` | JSON-RPC error metadata — no HTTP header surface |
+
+In a WebSocket close frame, `response_receipt_failed` and the request ID can leave too little room for `retry`. Use the request ID to check the audit log before deciding how to recover.
 
 For example, when strict mode refuses an MCP `resources/read` URL outside the allowlist, the client can receive error `-32001` with `error.data.block_reason` set to `domain_not_allowed`. The request ID identifies the refused read. The server never receives that read.
 

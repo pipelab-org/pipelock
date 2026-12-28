@@ -988,9 +988,10 @@ func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
 			defer func() { _ = resp.Body.Close() }()
 			body, err := io.ReadAll(resp.Body)
 			if err != nil || resp.StatusCode != http.StatusForbidden || resp.Header.Get(blockreason.HeaderReason) != string(blockreason.EscalationLevel) ||
+				resp.Header.Get(blockreason.HeaderRetry) != "transient" ||
 				resp.Header.Get("X-Origin-Note") != "" || resp.Header.Get(blockreason.HeaderRecordedReceipt) != "" ||
 				len(body) == 0 || bytes.Contains(body, []byte("ordinary event")) {
-				t.Fatalf("want only the adaptive refusal, got %d, %d bytes, err=%v", resp.StatusCode, len(body), err)
+				t.Fatalf("want only the adaptive refusal, got %d, retry=%q, %d bytes, err=%v", resp.StatusCode, resp.Header.Get(blockreason.HeaderRetry), len(body), err)
 			}
 			front.Close()
 			if err := writer.Close(t.Context(), nil); err != nil {
