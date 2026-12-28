@@ -157,6 +157,21 @@ func TestInstallPreviewBeforeManagedConfigDirExists(t *testing.T) {
 	if err := check(t.Context(), opts, f.b); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("preview before the managed directory exists: %v", err)
 	}
+	for _, tc := range []struct{ name, target string }{
+		{"link to directory", t.TempDir()},
+		{"dangling link", filepath.Join(t.TempDir(), "missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preview := opts
+			preview.PlannedConfigDir = filepath.Join(t.TempDir(), "managed")
+			if err := os.Symlink(tc.target, preview.PlannedConfigDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := check(t.Context(), preview, f.b); !errors.Is(err, errValidatorStart) {
+				t.Fatalf("preview must reject a linked managed directory, got %v", err)
+			}
+		})
+	}
 	if err := os.WriteFile(opts.PlannedConfigDir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}

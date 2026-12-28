@@ -328,6 +328,23 @@ func TestInstallValidatorStartFailureDoesNotBlameConfig(t *testing.T) {
 	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 }
 
+func TestInstallDryRunRejectsLinkedConfigDirBeforeDeferral(t *testing.T) {
+	env, runner, out := newPreflightInstallEnv(t)
+	writePreflightToolsList(t, env)
+	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+	link := filepath.Join(t.TempDir(), "managed")
+	if err := os.Symlink(env.configDir, link); err != nil {
+		t.Fatal(err)
+	}
+	env.configDir = link
+	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrUnavailable }
+	err := runInstall(t.Context(), env, installOpts{dryRun: true, configSource: src})
+	if err == nil || !strings.Contains(err.Error(), "symlink") || strings.Contains(out.String(), "configuration not validated") {
+		t.Fatalf("expected a directory refusal before deferred service validation, got %v, output %s", err, out)
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+}
+
 func TestInstallDryRunDefersUnavailableServiceEnvironment(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	writePreflightToolsList(t, env)

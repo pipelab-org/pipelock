@@ -129,6 +129,10 @@ func probePrivateNetwork(strict bool) error {
 	cmd.Env = []string{standaloneInitEnv + "=1"}
 	cmd.ExtraFiles = []*os.File{parent}
 	cmd.SysProcAttr = sandboxProcessAttrs(true, strict)
+	return runPrivateNetworkProbe(ctx, cmd)
+}
+
+func runPrivateNetworkProbe(ctx context.Context, cmd *exec.Cmd) error {
 	output, err := cmd.Output()
 	if ctx.Err() != nil {
 		return fmt.Errorf("private network check: %w", ctx.Err())

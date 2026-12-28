@@ -416,6 +416,51 @@ func TestNetworkProbeRequiresSeparateNamespace(t *testing.T) {
 	}
 }
 
+func TestNetworkProbeRequiresExactConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name, output string
+		wantOK       bool
+	}{
+		{"empty", "", false},
+		{"extra output", networkProbeOK + "\n", false},
+		{"confirmed", networkProbeOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "cat")
+			cmd.Stdin = strings.NewReader(tc.output)
+			err := runPrivateNetworkProbe(t.Context(), cmd)
+			if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+				t.Fatalf("expected a successful probe process, got %v", err)
+			}
+			if tc.wantOK {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "did not confirm loopback setup") {
+				t.Fatalf("probe accepted invalid confirmation or lost the reason: %v", err)
+			}
+		})
+	}
+}
+
+func TestNetworkProbeDeadlineReapsChild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Second))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "cat")
+	// Keep the pipe open so the child waits for input until the deadline.
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close() }()
+	if err := runPrivateNetworkProbe(ctx, cmd); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe lost its deadline error: %v", err)
+	}
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatalf("expected the blocked child to be terminated and reaped, got %v", cmd.ProcessState)
+	}
+}
+
 func TestNetworkProbeErrorExplainsFailure(t *testing.T) {
 	// Run the real probe without its descriptor to get a failure other than
 	// a permission denial.

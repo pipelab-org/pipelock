@@ -204,6 +204,13 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	steps := installSteps(opts)
+	// A fresh host may defer service validation before the validator runs.
+	// Still reject a config directory that install would refuse to create.
+	if opts.dryRun {
+		if err := ensureSafeDirectory(env, env.configDir); err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("check managed config directory: %w", err))
+		}
+	}
 	// Check the source before users, directories, or migration artifacts can
 	// change. The staged candidate is checked again before promotion.
 	target, err := pipelockConfigPreflightTargetFor(env, opts, true)
