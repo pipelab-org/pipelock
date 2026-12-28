@@ -346,7 +346,7 @@ For legacy receipts, an MCP proxy with recording enabled and an active `defer` p
 
 Before upgrading or rolling back, stop every proxy using that directory, including the version you are replacing. Older versions do not check the journal lock. Never replace or remove a live journal.
 
-Before rolling back, let this version close any calls left over from an interruption. With every proxy stopped, start one with signed recording on, wait until it is ready, then stop it.
+Before rolling back, let this version close any calls left over from an interruption. With every proxy stopped, start an MCP proxy (`pipelock mcp proxy`) using that `flight_recorder.dir` with signed recording on, wait until it is ready, then stop it. An HTTP proxy (`pipelock run`) does not recover held MCP calls, and a `defer` rule does not need to stay enabled for recovery.
 
 Then check how the journal ends. Older versions write straight after the last byte, so a final entry without a newline would run into the next one and make the journal unreadable. Run this in `flight_recorder.dir`:
 
@@ -355,7 +355,7 @@ tail -n 1 deferred-actions.jsonl
 tail -c 1 deferred-actions.jsonl | wc -l
 ```
 
-The second command prints `1` when the newline is there. If it prints `0` and the last entry is complete JSON, add the newline with `printf '\n' >> deferred-actions.jsonl`. If the entry is cut short, leave the file alone and follow the incomplete-entry steps below. An empty or missing journal needs no change.
+The second command prints `1` when the newline is there. If it prints `0` and the last entry is complete JSON for a settled state (not `resolved_allow`, `deferred_held`, or `refusal_pending: true`), add the newline with `printf '\n' >> deferred-actions.jsonl`. If the last entry is still `resolved_allow`, `deferred_held`, or `refusal_pending: true`, do not add a newline; recovery did not run on this journal, so repeat the MCP proxy start above with signed recording on. If the entry is cut short, leave the file alone and follow the incomplete-entry steps below. An empty or missing journal needs no change.
 
 With legacy recording and an active `defer` policy, check that the proxy can write to the journal **before startup**, even if no calls are pending. If startup fails for lack of access, restore write access for the proxy account and restart. A proxy that only checks for abandoned holds can read a settled journal without write access. It needs write access and signed recording to close pending holds.
 
