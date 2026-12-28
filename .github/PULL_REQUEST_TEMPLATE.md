@@ -20,8 +20,7 @@ Does this change what Pipelock can inspect, allow, block or record? Describe the
 
 ## Review
 
-Follow the [review standard](https://github.com/pipelab-org/pipelock/blob/main/CONTRIBUTING.md#review-standard) for the latest revision. Outside contributions need human maintainer approval. Routine maintainer-authored changes need independent review, which an assigned automated reviewer can perform.
+Follow the [review standard](https://github.com/pipelab-org/pipelock/blob/main/CONTRIBUTING.md#review-standard) for the latest revision. Outside contributions need human maintainer approval. For independent reviews, record the reviewer and the commit they reviewed.
 
-- [ ] Automated PR comments, if any, served only as advice.
-- [ ] Security-sensitive changes were **manually reviewed by a human**.
+- [ ] For security-sensitive changes, a human reviewed and approved the latest revision.
 - [ ] Each security finding was explicitly **accepted or rejected** (note disposition above).

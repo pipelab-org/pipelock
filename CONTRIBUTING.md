@@ -107,11 +107,12 @@ Describe the problem, what changed and how you tested it. Include the commands, 
 
 ### Review Standard
 
-Every change to `main` goes through a pull request. The independent reviewer must be separate from both the author and whoever pushed the revision under review.
+Every change to `main` goes through a pull request. Review and approval apply to the latest revision. Neither the author nor the person who pushed that revision can serve as its independent reviewer.
 
 - **Outside contributions** need approval from a human maintainer responsible for the code. If a maintainer adds changes, those changes need independent review too.
-- **Routine maintainer-authored changes** need independent review of the latest revision. An assigned automated reviewer can perform that review without a second human. Automated PR comments alone don't count.
-- **Security-sensitive changes** require human review regardless of authorship. The [project lead](GOVERNANCE.md#decision-making) must authorize the merge for changes that could affect security protections, repository permissions, required CI gates or release signing. Independent review doesn't grant merge authority.
+- **Routine maintainer-authored changes** need independent review. An assigned automated reviewer can perform that review without a second human. Routine bot comments alone don't count.
+- **Project automation.** Routine PRs from project bots such as Renovate need independent review, just like routine maintainer changes. The project can omit that review for a verified update limited to the commit SHA of a GitHub Actions `uses` entry in `.github/workflows/`. The action source, inputs, permissions and workflow behavior must stay the same. Security-sensitive changes still follow the rule below.
+- **Security-sensitive changes** need independent review. A human must review and approve the latest revision, regardless of who wrote it. The [project lead](GOVERNANCE.md#decision-making) must authorize the merge for changes that could affect security protections, repository permissions, required CI gates or release signing. That decision doesn't replace independent review.
 
 GitHub dismisses stale approvals after a push. Every PR must satisfy branch protections, including passing checks and resolved review threads. Follow the project's review standard even when GitHub doesn't prompt for approval. The merge queue checks the proposed result and squash-merges accepted changes.
 
@@ -308,7 +309,7 @@ Pipelock keeps its direct dependency set intentionally small. Any new dependency
 
 ## Contributor License Agreement
 
-We use a [Contributor License Agreement](https://cla-assistant.io/luckyPipewrench/pipelock) (CLA) for all contributions. Follow the signing instructions on your first PR.
+We use a [Contributor License Agreement](https://cla-assistant.io/pipelab-org/pipelock) (CLA) for all contributions. Follow the signing instructions on your first PR.
 
 The CLA is based on the [Apache Individual Contributor License Agreement](https://www.apache.org/licenses/icla.pdf). It grants the project the right to use your contribution under the project's license terms while you retain ownership of your work.
 

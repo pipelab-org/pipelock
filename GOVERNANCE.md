@@ -16,7 +16,7 @@ This is a single-project-lead project. Joshua Waldrep makes final decisions on:
 
 ## Contributions
 
-All changes to `main` go through pull requests. Outside contributions need human maintainer approval. For routine maintainer-authored work, the project can assign an independent automated reviewer. Security-sensitive changes require human review. See the [review standard](CONTRIBUTING.md#review-standard) for reviewer independence and changes that require the project lead's approval.
+All changes to `main` go through pull requests. Outside contributions need human maintainer approval. For routine maintainer-authored work, the project can assign an independent automated reviewer. For security-sensitive changes, a human must review and approve the latest revision in addition to the independent review. The [review standard](CONTRIBUTING.md#review-standard) also covers project bots and changes that require the project lead's approval.
 
 All [required checks](CONTRIBUTING.md#ci-checks) must pass and all review threads must be resolved. The merge queue squash-merges changes.
 
