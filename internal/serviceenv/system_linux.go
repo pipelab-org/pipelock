@@ -284,12 +284,23 @@ func checkPlannedConfigDir(dir string, id identity) error {
 		return errValidatorStart
 	}
 	// A private umask during tool registration can leave a directory that
-	// only its owner can search. Group bits also bound named POSIX ACLs.
-	// In ambiguous cases try the validator and keep any startup failure fatal.
-	if id.UID != 0 && id.UID != st.Uid && st.Mode&0o011 == 0 {
+	// only its owner, or its owner and group, can search. Group bits also bound
+	// named POSIX ACLs. In ambiguous cases try the validator and keep any
+	// startup failure fatal.
+	if id.UID == 0 || id.UID == st.Uid || st.Mode&0o001 != 0 {
+		return nil
+	}
+	inGroup := id.GID == st.Gid || slices.Contains(id.Groups, st.Gid)
+	if st.Mode&0o010 == 0 || !inGroup && !mayHaveAccessACL(dir) {
 		return ErrUnavailable
 	}
 	return nil
+}
+
+// mayHaveAccessACL is false only when the kernel reports no access ACL.
+func mayHaveAccessACL(path string) bool {
+	_, err := unix.Lgetxattr(path, "system.posix_acl_access", nil)
+	return !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP)
 }
 
 func executeValidator(ctx context.Context, opts CheckOptions, env []string, id identity, candidate []byte) error {

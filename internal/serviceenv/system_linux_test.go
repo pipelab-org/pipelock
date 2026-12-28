@@ -7,6 +7,7 @@ package serviceenv
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -215,6 +217,53 @@ func TestInstallPreviewConfigDirectoryAccess(t *testing.T) {
 	}
 	if err := checkPlannedConfigDir(dir, other); err != nil {
 		t.Fatalf("group search is possible, must try the actual validator: %v", err)
+	}
+	// Umask 0027 leaves group search for the owner's group. The service
+	// account isn't in that group, so only install can give it access.
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("directory has no Linux metadata")
+	}
+	outsider := identity{UID: st.Uid + 1, GID: st.Gid + 1, Groups: []uint32{st.Gid + 1}}
+	if err := os.Chmod(dir, 0o750); err != nil { // #nosec G302 -- reproduce the mode left by umask 0027.
+		t.Fatal(err)
+	}
+	if err := checkPlannedConfigDir(dir, outsider); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("directory searchable only by another group: %v", err)
+	}
+	member := outsider
+	member.Groups = append(member.Groups, st.Gid)
+	if err := checkPlannedConfigDir(dir, member); err != nil {
+		t.Fatalf("supplementary group can search, must try the actual validator: %v", err)
+	}
+	// A named ACL entry can grant search that the mode bits don't show.
+	acl := binary.LittleEndian.AppendUint32(nil, 2)
+	for _, entry := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{
+		{0x01, 7, ^uint32(0)}, {0x02, 5, outsider.UID}, {0x04, 5, ^uint32(0)}, {0x10, 5, ^uint32(0)}, {0x20, 0, ^uint32(0)},
+	} {
+		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, entry.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, entry.id)
+	}
+	if err := unix.Setxattr(dir, "system.posix_acl_access", acl, 0); errors.Is(err, unix.ENOTSUP) {
+		t.Log("filesystem has no POSIX ACL support; named entry not checked")
+	} else if err != nil {
+		t.Fatal(err)
+	} else if err := checkPlannedConfigDir(dir, outsider); err != nil {
+		t.Fatalf("named ACL grants search, must try the actual validator: %v", err)
+	}
+	if err := os.Chmod(dir, 0o751); err != nil { // #nosec G302 -- everyone can search this disposable directory.
+		t.Fatal(err)
+	}
+	if err := checkPlannedConfigDir(dir, outsider); err != nil {
+		t.Fatalf("others can search, must try the actual validator: %v", err)
 	}
 }
 
