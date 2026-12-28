@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +101,10 @@ Exit codes:
 				if err := requireContainInstallPrivilege("install"); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
+			}
+			// Linux previews can print a plan without controlling the host.
+			// Elsewhere, an operator name or elevated privileges cannot help.
+			if !opts.dryRun || runtime.GOOS != "linux" {
 				if err := requireContainInstallHost(); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
@@ -1952,11 +1957,17 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if err != nil {
 		return errors.New("cannot resolve service candidate configuration path")
 	}
-	if err := env.checkServiceConfig(ctx, serviceenv.CheckOptions{
+	check := serviceenv.CheckOptions{
 		Binary: validatorPath, ConfigFile: candidatePath, Service: serviceenv.Unit,
 		RequireBuildCompatibility: true, AllowMissing: true, PlannedUser: env.proxyUserName,
 		PlannedEnvironment: managedServiceEnvironment(env),
-	}); err != nil {
+	}
+	if target.drySource {
+		// No staged file exists yet. Keep the operator's source private and
+		// check relative companions beside the future managed config.
+		check.PlannedConfigDir = filepath.Dir(target.unitPath)
+	}
+	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and again before service start.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)

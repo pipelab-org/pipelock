@@ -34,6 +34,8 @@ Put all three best-effort fields in the same source: command-line flags or confi
 
 Dry-run checks capabilities, workspace policy, environment arguments, and override fields. `CAPABILITIES_OK` is a probe, not proof the child applied the layers. It tests private network and loopback setup. A failure there reports `ERROR`, even with best effort. Missing user namespaces report `ERROR`, or `DEGRADED` with an authorized override. The probe doesn't apply the file or system call rules, mount the strict-mode `/dev/shm`, or start the proxy bridge, and a failure there can still stop a real launch. Check the launch status line for the child's outcome.
 
+In `--dry-run --json`, check `required` and `available` on each entry in `layers`. The top-level `mode` can say `required` even with a network override because Landlock remains mandatory.
+
 | Outcome | Meaning |
 |---|---|
 | `FULL` | Landlock, seccomp, and the network namespace applied. |

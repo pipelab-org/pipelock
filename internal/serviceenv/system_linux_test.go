@@ -114,6 +114,32 @@ func TestExecuteValidatorIsolatedAndRelativeCompanion(t *testing.T) {
 	}
 }
 
+func TestExecuteValidatorInstallPreview(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, managed := t.TempDir(), t.TempDir()
+	opts := CheckOptions{
+		Binary: binary, ConfigFile: filepath.Join(source, "candidate.yaml"),
+		AllowMissing: true, PlannedConfigDir: managed,
+	}
+	id := currentIdentity(t)
+	configBytes := []byte("mode: balanced\nlicense_file: license.txt\n")
+	if err := os.WriteFile(filepath.Join(source, "license.txt"), []byte("test-license"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeValidator(t.Context(), opts, nil, id, configBytes); err == nil {
+		t.Fatal("preview accepted a companion found only beside the source")
+	}
+	if err := os.Rename(filepath.Join(source, "license.txt"), filepath.Join(managed, "license.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeValidator(t.Context(), opts, nil, id, configBytes); err != nil {
+		t.Fatalf("preview could not read the managed companion: %v", err)
+	}
+}
+
 func TestExecuteValidatorRejectsUnsafeBinary(t *testing.T) {
 	dir := t.TempDir()
 	regular := filepath.Join(dir, "regular")

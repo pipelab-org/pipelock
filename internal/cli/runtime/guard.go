@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -63,6 +64,17 @@ func GuardPreflight(cfg *config.Config, profile, workspace string, command []str
 	if err := validateGuardRuntimeObjects(cfg, profile); err != nil {
 		return sandbox.PreflightResult{}, err
 	}
+	requirements := sandbox.PreflightRequirements{
+		RequireNetNS:        true,
+		RequireProxyHandler: true,
+		RequireLandlock:     true,
+		MinimumLandlockABI:  guardfs.MinimumABI,
+	}
+	// Report the platform refusal in the usual preflight format before
+	// attempting Linux executable lookup on a native Windows path.
+	if runtime.GOOS != "linux" {
+		return sandbox.PreflightWithRequirements(resolved, command, nil, requirements), nil
+	}
 	executable, err := resolveGuardExecutable(command, resolved)
 	if err != nil {
 		return sandbox.PreflightResult{}, err
@@ -75,12 +87,7 @@ func GuardPreflight(cfg *config.Config, profile, workspace string, command []str
 		return sandbox.PreflightResult{}, err
 	}
 	policy.AllowRWDirs = existingGuardPreflightDirs(policy.AllowRWDirs)
-	result := sandbox.PreflightWithRequirements(resolved, command, &policy, sandbox.PreflightRequirements{
-		RequireNetNS:        true,
-		RequireProxyHandler: true,
-		RequireLandlock:     true,
-		MinimumLandlockABI:  guardfs.MinimumABI,
-	})
+	result := sandbox.PreflightWithRequirements(resolved, command, &policy, requirements)
 	// The workspace is always writable. A missing erratum fix withholds
 	// cross-directory rename/link without making an otherwise ready launch fail.
 	if guardReferErratumMissing() {
@@ -94,6 +101,9 @@ var guardReferErratumMissing = guardfs.ReferErratumMissing
 
 // LaunchGuard runs an operator command under the Linux HTTP/HTTPS preview.
 func LaunchGuard(opts GuardLaunchOptions) error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("%w: guard requires Linux", sandbox.ErrUnavailable)
+	}
 	return launchGuard(opts, sandbox.LaunchStandalone)
 }
 

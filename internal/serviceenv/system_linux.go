@@ -308,7 +308,7 @@ func executeValidator(ctx context.Context, opts CheckOptions, env []string, id i
 	}
 	cmd.ExtraFiles = []*os.File{binary}
 	cmd.Env = append([]string{}, env...)
-	cmd.Dir = filepath.Dir(opts.ConfigFile)
+	cmd.Dir = opts.validatorDir()
 	cmd.Stdin = bytes.NewReader(candidate)
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	cmd.WaitDelay = time.Second
@@ -323,6 +323,15 @@ func executeValidator(ctx context.Context, opts CheckOptions, env []string, id i
 		return errors.New("selected validator changed during execution")
 	}
 	return nil
+}
+
+// The validator reads the candidate on stdin. Relative companion files
+// must resolve where the service will see them, including during preview.
+func (opts CheckOptions) validatorDir() string {
+	if opts.PlannedConfigDir != "" {
+		return opts.PlannedConfigDir
+	}
+	return filepath.Dir(opts.ConfigFile)
 }
 
 // executeCredentialValidator asks PID 1 for a fresh credential, never borrowing
@@ -381,7 +390,8 @@ func (v credentialValidation) run(ctx context.Context, run func(*exec.Cmd) error
 
 func credentialValidatorArgs(opts CheckOptions, env []string, id identity, fd uintptr) ([]string, error) {
 	source := opts.credential
-	if source == nil || source.Property != "LoadCredential" && source.Property != "LoadCredentialEncrypted" || !staticCredentialPath(opts.Binary) || !staticCredentialPath(filepath.Dir(opts.ConfigFile)) || !staticCredentialPath(source.Path) {
+	dir := opts.validatorDir()
+	if source == nil || source.Property != "LoadCredential" && source.Property != "LoadCredentialEncrypted" || !staticCredentialPath(opts.Binary) || !staticCredentialPath(dir) || !staticCredentialPath(source.Path) {
 		return nil, errors.New("unsupported native credential validation paths")
 	}
 	groups := make([]string, len(id.Groups))
@@ -395,7 +405,7 @@ func credentialValidatorArgs(opts CheckOptions, env []string, id identity, fd ui
 		"--property=User=" + strconv.FormatUint(uint64(id.UID), 10),
 		"--property=Group=" + strconv.FormatUint(uint64(id.GID), 10),
 		"--property=SupplementaryGroups=" + strings.Join(groups, " "),
-		"--property=WorkingDirectory=" + filepath.Dir(opts.ConfigFile),
+		"--property=WorkingDirectory=" + dir,
 		"--property=BindReadOnlyPaths=/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.FormatUint(uint64(fd), 10) + ":" + opts.Binary,
 		"--property=" + source.Property + "=" + source.Name + ":" + source.Path,
 		"--property=RuntimeMaxSec=" + cliutil.ServiceStartTimeout.String(), "--property=TimeoutStartSec=" + cliutil.ServiceStartTimeout.String(), "--property=TimeoutStopSec=1s", "--property=LimitCORE=0",

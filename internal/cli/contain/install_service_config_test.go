@@ -259,6 +259,9 @@ func TestInstallServiceConfigResolvesRelativeSelections(t *testing.T) {
 		if opts.Binary != absBinary || opts.ConfigFile != src {
 			t.Fatal("relative selection did not resolve to absolute validator inputs")
 		}
+		if opts.PlannedConfigDir != env.configDir || !opts.AllowMissing {
+			t.Fatal("preview must resolve companion files in the managed config directory")
+		}
 		return nil
 	}
 	if err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: relSource}, true); err != nil {
