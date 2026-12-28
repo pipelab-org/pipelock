@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -854,14 +855,23 @@ func trailingHTTPCode(out string) (int, bool) {
 
 func is2xx3xx(code int) bool { return code >= 200 && code < 400 }
 
+// Show the built-in URL in full. A custom probe can carry private data in
+// the path or query, so identify its destination and point back to --url.
+func (env *doctorEnv) probeDestination() string {
+	if env.canaryURL == canaryURL {
+		return canaryURL
+	}
+	return destination.RedactURLContent(env.canaryURL, false) + " (see --url)"
+}
+
 // A client status alone doesn't identify who sent the response. A failed
 // CONNECT can likewise look the same to the client for a policy refusal and
 // an upstream connection error. Keep the failure without guessing its cause.
-func clientProbeResult(tool, route, url, out string, code int) doctorResult {
+func (env *doctorEnv) clientProbeResult(tool, route, out string, code int) doctorResult {
 	if code != 0 {
 		return fail(classNone,
 			fmt.Sprintf("%s request failed (exit %d): %s", tool, code, oneLine(out)),
-			"check the requested URL ("+url+"), gateway health (check 1) and Pipelock logs for this request. For HTTPS, also check certificate trust")
+			"check the URL and gateway health (check 1). Look in the Pipelock logs for "+env.probeDestination()+". For HTTPS, also check certificate trust")
 	}
 	status, ok := trailingHTTPCode(out)
 	// Some servers send codes above 599. The client still received a response.
@@ -875,7 +885,7 @@ func clientProbeResult(tool, route, url, out string, code int) doctorResult {
 	}
 	if !is2xx3xx(status) {
 		return fail(classNone, fmt.Sprintf("%s received HTTP %d", tool, status),
-			"check Pipelock logs for a matching decision and confirm the requested URL ("+url+") should return HTTP 2xx or 3xx")
+			"check Pipelock logs for a matching decision on "+env.probeDestination()+". Confirm the requested URL should return HTTP 2xx or 3xx")
 	}
 	return pass(fmt.Sprintf("HTTP %d via %s", status, route))
 }
@@ -916,13 +926,13 @@ func checkCurlThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	case 60:
 		return fail(classInfra,
 			fmt.Sprintf("curl could not verify the TLS certificate (exit 60): %s", oneLine(out)),
-			"check the certificate for "+env.canaryURL+" and the trusted CA bundle. If the Pipelock CA changed, run pipelock contain ca-refresh")
+			"check the certificate for "+env.probeDestination()+" and the trusted CA bundle. If the Pipelock CA changed, run pipelock contain ca-refresh")
 	case 77:
 		return fail(classInfra,
 			fmt.Sprintf("curl could not read the CA bundle (exit 77): %s", oneLine(out)),
 			"check that the agent can read a valid CA bundle at "+env.caBundlePath+". To rebuild it, run pipelock contain ca-refresh")
 	}
-	return clientProbeResult("curl", "the proxy", env.canaryURL, out, code)
+	return env.clientProbeResult("curl", "the proxy", out, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -962,7 +972,7 @@ func checkPythonThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 		out = strings.TrimSpace(out)
 		out = out[strings.LastIndexByte(out, '\n')+1:]
 	}
-	return clientProbeResult("python", "the pipelock-python wrapper", env.canaryURL, out, code)
+	return env.clientProbeResult("python", "the pipelock-python wrapper", out, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -993,7 +1003,7 @@ func checkNodeThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if code == 127 || isSudoTargetCommandMissing(out) {
 		return skip("node (or the pipelock-node wrapper) is not installed", "install node, then re-run")
 	}
-	return clientProbeResult("node", "the pipelock-node wrapper", env.canaryURL, out, code)
+	return env.clientProbeResult("node", "the pipelock-node wrapper", out, code)
 }
 
 // ---------------------------------------------------------------------------

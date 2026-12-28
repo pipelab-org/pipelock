@@ -1190,15 +1190,50 @@ func TestDoctorClientResults(t *testing.T) {
 	}
 }
 
+func TestDoctorCustomProbeAdvice(t *testing.T) {
+	const origin = "https://api.vendor.example:8443"
+	const target = origin + "/order-42?view=summary#items"
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *doctorEnv) doctorResult
+		exit int
+	}{
+		{"certificate", checkCurlThroughProxy, 60},
+		{"HTTP status", checkPythonThroughProxy, 0},
+		{"client error", checkNodeThroughProxy, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newDoctorEnv(t, func(args []string) (string, int, error) {
+				if args[len(args)-1] != target {
+					t.Fatal("client must request the full URL")
+				}
+				return "404", tc.exit, nil
+			})
+			env.canaryURL = target
+			got := tc.run(t.Context(), env)
+			if got.status != statusFail || !strings.Contains(got.remediation, origin) ||
+				strings.Contains(got.remediation, "order-42") || strings.Contains(got.remediation, "summary") ||
+				strings.Contains(got.remediation, "items") {
+				t.Errorf("advice should identify only the destination: %+v", got)
+			}
+		})
+	}
+}
+
 func TestDoctorClientFailureOutput(t *testing.T) {
 	for _, asJSON := range []bool{false, true} {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "404", 0, nil })
+		env.canaryURL = "https://api.vendor.example/orders?view=summary"
 		var buf bytes.Buffer
 		cmd := &cobra.Command{}
 		cmd.SetOut(&buf)
 		cmd.SetContext(t.Context())
 		if err := runDoctor(cmd, env, doctorOpts{jsonOutput: asJSON}); err == nil {
 			t.Fatal("a failed client check must fail the run")
+		}
+		if strings.Count(buf.String(), "https://api.vendor.example") != 3 ||
+			strings.Contains(buf.String(), "orders") || strings.Contains(buf.String(), "view=summary") {
+			t.Errorf("expected just the three probe destinations: %s", buf.String())
 		}
 		if !asJSON {
 			if !strings.Contains(buf.String(), "[FAIL] check 2") || strings.Count(buf.String(), "HTTP 404") < 3 ||
