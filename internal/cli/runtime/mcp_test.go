@@ -2609,3 +2609,41 @@ func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPDeferredJournalOwnershipRecordingOff(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Dir = t.TempDir()
+	cfg.FlightRecorder.Enabled = false
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	cfg.MCPToolPolicy.Rules = nil
+	cfg.Defer.Enabled = true
+	manager := buildDeferManager(cfg, nil)
+	first, err := lockLegacyDeferJournal(cfg, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.close() }()
+	if err := first.recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the manager directly, independently of the transport's
+	// required defer receipt. A non-owner must never publish a hold.
+	defer manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
+	err = manager.Hold(deferred.HeldAction{DeferID: "one", ActionID: "call", Resolve: func(deferred.Resolution) {}})
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("non-owner hold: %v", err)
+	}
+	if _, err := os.Stat(deferJournalPath(cfg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("non-owner wrote a journal: %v", err)
+	}
+	cfg.FlightRecorder.Enabled = true
+	second, err := lockLegacyDeferJournal(cfg, buildDeferManager(cfg, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.close() }()
+	if err := second.recover(mcp.MCPProxyOpts{}, io.Discard); err != nil {
+		t.Fatalf("unexpected recovery: %v", err)
+	}
+}

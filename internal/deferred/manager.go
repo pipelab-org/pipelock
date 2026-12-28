@@ -1089,7 +1089,7 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 				data = append([]byte{'\n'}, data...)
 			}
 		}
-		if _, err := f.Write(data); err != nil {
+		if err := m.writeJournalRow(f, data); err != nil {
 			return err
 		}
 		if err := m.syncFile(f); err != nil {
@@ -1107,6 +1107,21 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 		return m.cfg.JournalWriteGuard(write)
 	}
 	return write()
+}
+
+// A partial row must remain at the end of the journal for recovery. Never
+// append a retry or a later hold after the fragment. The caller holds journalMu.
+func (m *Manager) writeJournalRow(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if n != len(data) {
+		if n > 0 {
+			m.journalClosed = true
+		}
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return err
 }
 
 // lacksFinalNewline reports whether an interrupted write left the last row

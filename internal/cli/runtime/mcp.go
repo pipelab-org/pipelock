@@ -517,6 +517,13 @@ func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*leg
 		journal.file, journal.manager = file, manager
 		return journal, nil
 	}
+	// Only the lifetime owner may journal live holds. In particular, legacy
+	// defer requires a receipt even when require_receipts is off. Without
+	// recording, refuse holds rather than leave an unlocked writer. Startup
+	// recovery uses its own locked handle below.
+	if manager != nil {
+		manager.CloseJournal()
+	}
 	if file == nil {
 		return journal, nil
 	}

@@ -147,3 +147,32 @@ func TestWaitForDeferredJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestLockDeferredJournalSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "retained")
+	path := filepath.Join(dir, "deferred-actions.jsonl")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("cannot create test symlink: %v", err)
+	}
+	for _, exists := range []bool{false, true} {
+		if exists {
+			if err := os.WriteFile(target, []byte("saved"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, create := range []bool{false, true} {
+			file, _, err := LockDeferredJournal(path, create)
+			if file != nil {
+				_ = file.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "symbolic link") || !strings.Contains(err.Error(), "regular file") {
+				t.Fatalf("exists=%v create=%v: %v", exists, create, err)
+			}
+		}
+		data, err := os.ReadFile(filepath.Clean(target))
+		if !exists && !errors.Is(err, os.ErrNotExist) || exists && (err != nil || string(data) != "saved") {
+			t.Fatalf("target changed: %q, %v", data, err)
+		}
+	}
+}

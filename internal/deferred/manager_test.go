@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1829,5 +1830,23 @@ func TestLockedJournalAppendsAfterUnterminatedRow(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(data), rows+"\n") || strings.Count(string(data), "\n") != 4 {
 		t.Fatalf("journal = %q", data)
+	}
+}
+
+type shortJournalWriter struct{}
+
+func (shortJournalWriter) Write(p []byte) (int, error) { return len(p) / 2, io.ErrShortWrite }
+
+func TestJournalPartialWriteStopsFurtherAppends(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	m := NewManager(Config{JournalPath: path})
+	if err := m.writeJournalRow(shortJournalWriter{}, []byte("partial row\n")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("partial write: %v", err)
+	}
+	if err := m.RecordRestartRecovery(HeldAction{DeferID: "late"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("append after partial write: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected later write: %v", err)
 	}
 }

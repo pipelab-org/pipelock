@@ -131,6 +131,11 @@ func waitForDeferredJournal(f *os.File, size int64, lock func(*os.File) error) e
 // A read-only lock permits inspection only. The caller must refuse pending
 // work before it emits a resolution receipt that it cannot journal.
 func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool, err error) {
+	// Give an actionable error even for a dangling link, before a create
+	// could touch its target. Still check the opened file under the lock.
+	if link, statErr := os.Lstat(filepath.Clean(path)); statErr == nil && link.Mode()&os.ModeSymlink != 0 {
+		return nil, false, fmt.Errorf("deferred journal %q is a symbolic link. Stop all proxies using this directory, preserve the journal and its signed evidence, and restore the original journal as a regular file at this path", path)
+	}
 	flag := os.O_RDWR | os.O_APPEND | evidenceReadNoFollowFlag | evidenceReadNonblockFlag
 	if create {
 		flag |= os.O_CREATE
