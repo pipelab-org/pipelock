@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy/baseline"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -45,6 +46,13 @@ func (r SessionResult) blockResponse() (blockreason.Info, int) {
 		return blockInfoFor(blockreason.DataBudget, sessionCapacityLayer), http.StatusServiceUnavailable
 	}
 	return blockInfoFor(blockreason.SessionAnomaly, "session_profiling"), http.StatusForbidden
+}
+
+// logSessionProfilingRefusal records the terminal verdict. The same anomaly
+// can be logged when the decision is only to warn.
+func logSessionProfilingRefusal(ctx context.Context, logger *audit.Logger, f earlyRefusal) {
+	f.layer = scanner.AuditSessionAnomaly
+	logEarlyRefusal(ctx, logger, f)
 }
 
 // Anomaly represents a behavioral anomaly detected in a session.

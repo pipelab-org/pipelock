@@ -2272,7 +2272,40 @@ const ssrfLookupCeiling = 5 * time.Second
 // would race every other test in the package.
 const defaultNestedURLResolveBudget = ssrfLookupCeiling
 
-const nestedURLReasonPrefix = "nested URL in query parameter"
+const (
+	nestedURLReasonPrefix        = "nested URL in query parameter"
+	databaseURIQueryReasonPrefix = "database URI query value points to "
+)
+
+// URLAuditQueryReason describes a query-destination refusal without the
+// destination text. It reports whether the reason came from a query value.
+func URLAuditQueryReason(reason string) (string, bool) {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return strings.TrimSuffix(reason, inner) + "destination check refused the address", true
+	}
+	if strings.HasPrefix(reason, databaseURIQueryReasonPrefix) {
+		return databaseURIQueryReasonPrefix + "a restricted destination", true
+	}
+	return "", false
+}
+
+// URLQueryDestinationOrigin reports whether reason describes a URL destination
+// found in a query parameter. For nested URLs (current positional format and
+// older quoted-key logs) it returns the safe parameter description without any
+// caller-chosen key or destination text. For database URI query values it
+// returns databaseURIQueryReasonPrefix with databaseURI=true.
+func URLQueryDestinationOrigin(reason string) (string, bool, bool) {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return strings.TrimSuffix(strings.TrimSuffix(reason, inner), ": "), false, true
+	}
+	if stripNestedURLReasonPrefix(reason) != reason {
+		return nestedURLReasonPrefix, false, true
+	}
+	if strings.HasPrefix(reason, databaseURIQueryReasonPrefix) {
+		return databaseURIQueryReasonPrefix, true, true
+	}
+	return "", false, false
+}
 
 // schemeNotAllowedReason is the block text for a URL whose scheme is neither
 // http nor https. The scheme is not included: it is caller-controlled and this
@@ -7557,17 +7590,17 @@ func unsafeDatabaseURIQueryValueResult(value string) (Result, bool) {
 	}
 	if ip != nil {
 		scannerLabel := ScannerSSRF
-		reason := fmt.Sprintf("database URI query value points to IP literal host %s", host)
+		reason := databaseURIQueryReasonPrefix + "IP literal host " + host
 		if isCloudMetadataIP(ip) {
 			scannerLabel = ScannerSSRFMetadata
-			reason = fmt.Sprintf("database URI query value points to cloud metadata endpoint %s", host)
+			reason = databaseURIQueryReasonPrefix + "cloud metadata endpoint " + host
 		}
 		return Result{Allowed: false, Reason: reason, Scanner: scannerLabel, Score: 1.0}, true
 	}
 	if destination.IsCloudMetadataHost(host) {
 		return Result{
 			Allowed: false,
-			Reason:  "database URI query value points to cloud metadata hostname " + host,
+			Reason:  databaseURIQueryReasonPrefix + "cloud metadata hostname " + host,
 			Scanner: ScannerSSRFMetadata,
 			Score:   1.0,
 		}, true

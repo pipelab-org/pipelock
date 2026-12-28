@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -40,9 +41,9 @@ func applyFullResponsePolicy(req *http.Request, resp *http.Response) bool {
 // the refusal as an upstream outage or an injection finding.
 func fullResponseRefusal(resp *http.Response) string {
 	if resp.StatusCode == http.StatusPartialContent {
-		return "unbound partial response; request the complete resource"
+		return scanner.UnboundPartialResponseReason
 	}
-	return "unbound not-modified response; request the complete resource"
+	return scanner.UnboundNotModifiedResponseReason
 }
 
 // writeFullResponseBlock uses the same synthetic response as the reverse path,
