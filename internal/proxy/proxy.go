@@ -1802,13 +1802,20 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 type earlyRefusal struct {
 	layer, reason, class string
 	clientIP, requestID  string
+	checkedURL           string // set only after the URL scan; only its host is logged
 }
 
 // logEarlyRefusal writes the refusal to the audit log. The caller has the
 // request ID, and "pipelock explain event" looks it up there. The request
-// has not been inspected, so keep its target and caller label out of the event.
+// headers have not been inspected, so keep the caller label and method out of
+// the event. Name the destination host only when the URL has been scanned.
 func (p *Proxy) logEarlyRefusal(f earlyRefusal) {
 	actx := audit.NewClientRequestLogContext("", f.clientIP, f.requestID)
+	if f.checkedURL != "" {
+		if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(f.checkedURL), f.clientIP, f.requestID, ""); err == nil {
+			actx = withURL
+		}
+	}
 	p.logger.LogBlockedDetail(actx, f.layer, f.reason, audit.BlockDetail{Class: f.class})
 }
 

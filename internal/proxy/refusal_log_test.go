@@ -175,7 +175,7 @@ func TestForwardEarlyTaintRefusalIsLogged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/update", strings.NewReader("x=1"))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/private-path?q=private-query", strings.NewReader("x=1"))
 	req.Header.Set(edition.AgentHeader, "review-agent-marker")
 	clientIP, _ := requestMeta(req)
 	rec := p.SessionMgrPtr().Load().GetOrCreate(ceeSessionKey(cfg, "", clientIP, ""))
@@ -184,6 +184,10 @@ func TestForwardEarlyTaintRefusalIsLogged(t *testing.T) {
 	p.buildHandler(http.NewServeMux()).ServeHTTP(resp, req)
 	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
 	requireNoCallerLabel(t, log, "review-agent-marker")
+	requireNoCallerLabel(t, log, "private-")
+	if !strings.Contains(log.String(), `"url":"http://api.vendor.example/[redacted]"`) {
+		t.Fatalf("the refusal does not name its destination:\n%s", log.String())
+	}
 }
 
 // A missing scanner or an unverified envelope refuses the request before the
