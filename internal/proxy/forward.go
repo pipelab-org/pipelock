@@ -1660,7 +1660,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				reason = "a2a: header finding"
 			}
 			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
-				p.logger.LogBlocked(audit.NewClientRequestLogContext("", clientIP, requestID), "a2a_header", reason)
+				p.logger.LogBlocked(actx, "a2a_header", reason)
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
 				// Taint fields omitted: forwardTaint is computed after A2A header scanning.
 				emitForwardReceipt(receipt.EmitOpts{

@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -19,8 +22,9 @@ import (
 // is the subject. A core credential and an incomplete nested body stay
 // refused. A blocklisted URL inside the A2A body or extension header is
 // delivered. On the forward path a refusal increments pipelock_requests_total
-// and writes a block receipt, and logs blocked. On the intercept path the same refusals log blocked and
-// intercept_http, increment the TLS block counter, and write a block receipt.
+// and writes a block receipt and a blocked event. On the intercept path
+// the same refusals log blocked and intercept_http, increment the TLS
+// block counter, and write a block receipt.
 func TestAuditModeA2ARefusals(t *testing.T) {
 	core := auditFloorValue("core")
 	benign := `{"text":"hello"}`
@@ -84,7 +88,13 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 				if tc.header != "" {
 					req.Header.Set("A2A-Extensions", tc.header)
 				}
+				if tc.name == "forward header core" {
+					req.URL.RawQuery = "token=" + core
+				}
 				rig.proxy.handleForwardHTTP(w, req)
+				if tc.name == "forward header core" {
+					assertA2AHeaderRefusalContext(t, rig.logs.String(), w.Header().Get(blockreason.HeaderRequestID), upstream.URL, core)
+				}
 			} else {
 				handler := newInterceptHandler(&InterceptContext{
 					TargetHost: "peer.example", TargetPort: "443", Config: rig.proxy.cfgPtr.Load(),
@@ -108,6 +118,33 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 			delivered := w.Code == http.StatusOK && !strings.Contains(w.Body.String(), `"blocked":true`)
 			assertAuditMode(t, rig.observation(t, w.Code, delivered, hits.Load()), tc.want)
 		})
+	}
+}
+
+func assertA2AHeaderRefusalContext(t *testing.T, logs, requestID, destination, credential string) {
+	t.Helper()
+	if requestID == "" {
+		t.Fatal("refusal did not return a request ID")
+	}
+	if strings.Contains(logs, credential) {
+		t.Fatal("audit log contains the test credential")
+	}
+	blocked := 0
+	for line := range strings.Lines(logs) {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode audit line: %v", err)
+		}
+		if entry["event"] != string(audit.EventBlocked) || entry["scanner"] != "a2a_header" || entry["request_id"] != requestID {
+			continue
+		}
+		blocked++
+		if entry["method"] != http.MethodPost || entry["url"] != destination+"/[redacted]" || entry["agent"] != agentAnonymous {
+			t.Errorf("refusal lost request context: method=%v url=%v agent=%v", entry["method"], entry["url"], entry["agent"])
+		}
+	}
+	if blocked != 1 {
+		t.Errorf("A2A header block events for the response request ID = %d, want 1", blocked)
 	}
 }
 
