@@ -1360,8 +1360,8 @@ func TestResponseMemoryDropsOutgrownKeptBody(t *testing.T) {
 // wording rule reads an image's text, and text under a generic type still waits before it is scanned.
 func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	image := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4*responsePrefix)...)
-	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
-	audio := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
+	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c"), make([]byte, 4*responsePrefix)...)
+	audio := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00\x2c"), make([]byte, 4*responsePrefix)...)
 	text := bytes.Repeat([]byte("plain words "), responsePrefix/2)
 	for _, tc := range []struct {
 		name, contentType                     string

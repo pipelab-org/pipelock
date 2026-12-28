@@ -4,7 +4,6 @@
 package media
 
 import (
-	"bytes"
 	"net/http"
 	"strings"
 )
@@ -52,7 +51,7 @@ func carriesDeclared(mt string, body []byte) (ok, known bool) {
 	case "image/gif":
 		// Decoders take the frame size when the screen size is zero, which
 		// DetectType refuses for a body nobody declared to be a GIF.
-		return bytes.HasPrefix(body, []byte("GIF87a")) || bytes.HasPrefix(body, []byte("GIF89a")), true
+		return hasGIFHeader(body), true
 	case "image/avif":
 		return declaresAVIF(body), true
 	case "image/x-icon", "image/vnd.microsoft.icon":

@@ -2180,6 +2180,7 @@ func TestV3OptionalResponsePolicyEvidence(t *testing.T) {
 	} {
 		t.Run(tc.surface+"/"+tc.layer, func(t *testing.T) {
 			p, writer, dir, _ := newTestV3HTTPProxy(t, tc.surface, false, nil, func(cfg *config.Config) {
+				cfg.MediaPolicy.StripImageMetadata = ptrBool(tc.layer == "media_policy")
 				cfg.A2AScanning.Enabled = tc.layer == "a2a_response"
 				cfg.A2AScanning.Action = config.ActionWarn
 				cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.vendor.example"}

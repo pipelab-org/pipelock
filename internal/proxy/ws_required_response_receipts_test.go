@@ -61,6 +61,7 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 						cfg.ResponseScanning.Action = action
 						cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: "POLICY_MARKER"}}
 						cfg.FlightRecorder.RequireReceipts = failure != "optional"
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						p.cfgPtr.Store(cfg)
 						sc := scanner.MustNew(cfg)
 						defer sc.Close()

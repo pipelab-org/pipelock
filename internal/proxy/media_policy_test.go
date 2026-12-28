@@ -1228,7 +1228,7 @@ func webImages() map[string][]byte {
 		"image/png":                buildValidPNG([]byte("Comment\x00camera notes")),
 		"image/jpeg":               buildValidJPEG([]byte("Exif\x00\x00camera notes")),
 		"image/webp":               append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), pad...),
-		"image/avif":               append([]byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1miaf"), pad...),
+		"image/avif":               append([]byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avifmiaf"), pad...),
 		"image/gif":                append([]byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"), pad...),
 		"image/x-icon":             append([]byte{0, 0, 1, 0, 1, 0}, pad...),
 		"image/vnd.microsoft.icon": append([]byte{0, 0, 1, 0, 1, 0}, pad...),
@@ -1254,8 +1254,10 @@ func TestDefaultMediaPolicyDeliversWebImagesUnchanged(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
-			if status, got := requestShieldScan(t, cfg, transport, body, mt); status != http.StatusOK || got != string(body) {
-				t.Errorf("%s over %s: status=%d, unchanged=%v", mt, transport, status, got == string(body))
+			for _, declared := range []string{mt, "application/octet-stream"} {
+				if status, got := requestShieldScan(t, cfg, transport, body, declared); status != http.StatusOK || got != string(body) {
+					t.Errorf("%s declared %s over %s: status=%d, unchanged=%v", mt, declared, transport, status, got == string(body))
+				}
 			}
 		}
 	}

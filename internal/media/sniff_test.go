@@ -33,6 +33,10 @@ func TestDetectType(t *testing.T) {
 		{"csv_bmw", []byte("BMW,model,price\n"), ""},
 		{"id3_text", []byte("ID3 tagging guidance\n"), ""},
 		{"id3_invalid_synchsafe_size", []byte{'I', 'D', '3', 4, 0, 0, 0x80, 0, 0, 1}, ""},
+		{"avif under a generic image brand", []byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avifmiaf"), "image/avif"},
+		{"avif sequence under a generic brand", []byte("\x00\x00\x00\x18ftypmsf1\x00\x00\x00\x00avismiaf"), "image/avif"},
+		{"other codec under a generic image brand", []byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heicmiaf"), "video/mp4"},
+		{"mp4 that also lists avif", []byte("\x00\x00\x00\x18ftypisom\x00\x00\x00\x00avifmp42"), "video/mp4"},
 		{"gif_text", []byte("GIF89a is a file signature\n"), ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

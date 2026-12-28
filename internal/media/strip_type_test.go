@@ -114,6 +114,8 @@ func TestMislabeledDisallowedChecksEveryDefaultType(t *testing.T) {
 		"avif as version number":   []byte("\x00\x00\x00\x10ftypisomavif"),
 		"ftyp longer than body":    []byte("\x00\x00\xff\xffftypmif1\x00\x00\x00\x00avif"),
 		"ftyp shorter than header": []byte("\x00\x00\x00\x08ftypmif1\x00\x00\x00\x00avif"),
+		"gif signature then html":  []byte("GIF89a<html><body>not an image</body></html>"),
+		"gif signature alone":      []byte("GIF89a"),
 	}
 	for declared, bodies := range honest {
 		for i, body := range bodies {

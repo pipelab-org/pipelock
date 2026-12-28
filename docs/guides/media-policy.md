@@ -188,7 +188,7 @@ On fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared 
 - An animation that changes anything other than the drawing
 - Markup it can't parse, or a document encoding other than UTF-8 or UTF-16
 
-When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. Its HTTP charset, if it has one, must be UTF-8 or UTF-16, or `us-ascii`, `iso-8859-1` or `windows-1252` for a plain ASCII file. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
+When Browser Shield isn't handling the host, an SVG that passes is delivered byte for byte. Its HTTP charset, if it has one, must be UTF-8 or UTF-16, or `us-ascii`, `iso-8859-1`, `windows-1252` or an alias of them for a plain ASCII file. This check doesn't change web pages. When Browser Shield handles the host, it can rewrite the SVG and removes hidden `<text>` elements. A passing SVG can still contain text, as a web page can.
 
 To refuse SVG unless Browser Shield handles it, set
 `deliver_checked_svg: false`. The [full rules](../configuration.md#svg-active-content-hardening)
