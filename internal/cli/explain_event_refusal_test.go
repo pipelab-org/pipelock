@@ -64,6 +64,8 @@ func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","reason":"nested URL in query parameter at position 1: SSRF blocked: 192.0.2.12 is an internal IP","request_id":"forward-nested-ssrf","time":"2026-03-01T09:33:45Z"}`,
 		`{"event":"blocked","url":"http://submit.vendor.example","scanner":"ssrf","display_label":"dns_no_such_host","block_class":"infrastructure_error","reason":"nested URL in query parameter at position 2: destination check refused the address","request_id":"submit-nested-dns","time":"2026-03-01T09:33:50Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_sinkhole","block_class":"infrastructure_error","reason":"nested URL in query parameter \"next\": DNS for filtered.vendor.example answered 0.0.0.0, the address DNS filters use for a blocked name","request_id":"older-nested-dns","time":"2026-03-01T09:33:55Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_sinkhole","reason":"nested URL in query parameter \"next\": DNS for filtered.vendor.example answered 0.0.0.0, the address DNS filters use for a blocked name","request_id":"pre2215-quoted-dns","time":"2026-03-01T09:33:56Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_no_such_host","reason":"nested URL in query parameter at position 1: DNS lookup for missing.vendor.example returned no such host","request_id":"pre2215-pos-dns","time":"2026-03-01T09:33:57Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter \"next\": domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"older-quoted-nested","time":"2026-03-01T09:34:00Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"entropy","reason":"nested URL in query parameter \"redirect\": high entropy query param \"sig\"","request_id":"older-quoted-entropy","time":"2026-03-01T09:34:30Z"}`,
 		`{"event":"anomaly","action":"warn","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter at position 1: domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"warn-nested","time":"2026-03-01T09:35:00Z"}`,
@@ -84,6 +86,8 @@ func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
 		{"forward-nested-ssrf", "nested URL in query parameter at position 1: restricted destination address", "private or internal network address"},
 		{"submit-nested-dns", "nested URL in query parameter at position 2: destination could not be verified", "private or internal network address"},
 		{"older-nested-dns", "nested URL in query parameter: destination could not be verified", "private or internal network address"},
+		{"pre2215-quoted-dns", "nested URL in query parameter: destination could not be verified", "restricted destination address"},
+		{"pre2215-pos-dns", "nested URL in query parameter at position 1: destination could not be verified", "restricted destination address"},
 		{"older-quoted-nested", "nested URL in query parameter is on the blocklist", "destination is on the blocklist"},
 		{"older-quoted-entropy", "address contains random-looking text", "destination check"},
 		{"warn-nested", "nested URL in query parameter at position 1 is on the blocklist", "refused"},
@@ -112,10 +116,11 @@ func TestExplainEvent_ResponseRefusalSummary(t *testing.T) {
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"a2a_response","reason":"a2a: prompt injection finding","request_id":"a2a","time":"2026-03-01T09:30:00Z"}`,
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"response_incomplete","request_id":"partial","time":"2026-03-01T09:31:00Z"}`,
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"Finite, suffix and multiple Range requests are not supported through inspection; request the complete resource without Range","request_id":"range","time":"2026-03-01T09:32:00Z"}`,
+		`{"action_id":"act-range","request_id":"range-action","verdict":"block","method":"GET","target":"http://api.vendor.example/file","layer":"browser_cache","pattern":"response_incomplete","time":"2026-03-01T09:33:00Z"}`,
 	)
 	recent := recentJSON(t, "--log", log, "--blocked")
-	if len(recent.Events) != 3 {
-		t.Fatalf("recent events = %+v, want three refusals", recent.Events)
+	if len(recent.Events) != 4 {
+		t.Fatalf("recent events = %+v, want four refusals", recent.Events)
 	}
 	for _, event := range recent.Events {
 		t.Run(event.ID, func(t *testing.T) {
@@ -124,7 +129,7 @@ func TestExplainEvent_ResponseRefusalSummary(t *testing.T) {
 			if err != nil || json.Unmarshal([]byte(out), &report) != nil {
 				t.Fatalf("explain event %s err=%v:\n%s", event.ID, err, out)
 			}
-			if event.ID == "range" {
+			if event.ID == "range" || event.ID == "range-action" {
 				if !strings.Contains(report.Summary, "stopped a request") || strings.Contains(event.Summary, "response withheld") {
 					t.Fatalf("request refusal described incorrectly: %+v, recent %q", report, event.Summary)
 				}

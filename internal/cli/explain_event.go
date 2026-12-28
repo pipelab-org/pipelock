@@ -762,7 +762,9 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		report.unfinished = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
 	}
 	if scannerName == scanner.ScannerSSRF {
-		report.destinationUnverified = eventFieldString(raw, "block_class") == audit.BlockClassInfrastructureError
+		blockClass := eventFieldString(raw, "block_class")
+		report.destinationUnverified = blockClass == audit.BlockClassInfrastructureError ||
+			(blockClass == "" && strings.HasPrefix(eventFieldString(raw, "display_label"), "dns_"))
 	}
 	if eventName == string(audit.EventBlocked) {
 		report.mcpDirection = explainEventMCPDirection(raw, scannerName, matchedField)

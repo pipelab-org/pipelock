@@ -506,12 +506,13 @@ func explainEventIsTunnel(report explainEventReport) bool {
 	return report.Event == string(audit.EventTunnelOpen) || report.Event == string(audit.EventWSOpen)
 }
 
-// The browser-cache check also refuses some requests before sending them.
+// The browser-cache check also refuses some requests before sending them, and
+// its action records use the same response_incomplete pattern for both.
 func explainEventResponseRefusalReason(report explainEventReport) string {
 	switch {
 	case report.Scanner == scanner.AuditA2AResponse:
 		return explainEventFindingReason(report)
-	case report.Scanner == "browser_cache" && report.Reason == string(blockreason.ResponseIncomplete):
+	case report.Event == string(audit.EventBlocked) && report.Scanner == "browser_cache" && report.Reason == string(blockreason.ResponseIncomplete):
 		return "upstream response was incomplete"
 	default:
 		return ""
