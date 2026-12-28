@@ -52,7 +52,7 @@ func TestEvidenceDoctorListsRunsWithNoRecordedEnd(t *testing.T) {
 	if err != nil || !strings.Contains(out, "evidence doctor: healthy") {
 		t.Fatalf("a run with no close is not damage: err = %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "runs with no recorded end: 1\n  started 2") || !strings.Contains(out, ": "+killed+"\n  note: such a run") {
+	if !strings.Contains(out, "runs with no recorded end: 1\n  started 2") || !strings.Contains(out, ": "+killed+"\n  note: a listed run may still be going") {
 		t.Fatalf("want only %s listed:\n%s", killed, out)
 	}
 }
@@ -143,22 +143,6 @@ func TestEvidenceDoctorListsNewestUnfinishedRunFirst(t *testing.T) {
 	lines := strings.Split(out.String(), "\n")
 	if !strings.HasSuffix(lines[1], ": run-12") || !strings.Contains(out.String(), "  and 3 older\n") || strings.Contains(out.String(), "run-02") || strings.Contains(out.String(), "done") {
 		t.Fatalf("want the newest run first and the oldest left out:\n%s", out.String())
-	}
-}
-
-// A close can be lost to damage or an unread file, so a listed run may have
-// ended normally.
-func TestEvidenceDoctorSaysWhenAnEndMayBeLost(t *testing.T) {
-	for name, report := range map[string]evidenceDoctorReport{
-		"incomplete": {ReadIncomplete: true},
-		"damaged":    {StructuralDamage: true},
-	} {
-		report.Runs = map[string]doctorRun{"split-run": {opened: time.Now()}}
-		var out bytes.Buffer
-		printDoctorUnfinished(&out, report)
-		if !strings.Contains(out.String(), "may have ended normally") || strings.Contains(out.String(), "such a run is still going") {
-			t.Fatalf("%s report needs its own note:\n%s", name, out.String())
-		}
 	}
 }
 

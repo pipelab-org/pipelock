@@ -96,11 +96,7 @@ func printDoctorUnfinished(out io.Writer, report evidenceDoctorReport) {
 		}
 		_, _ = fmt.Fprintf(out, "  started %s: %s\n", report.Runs[session].opened.Local().Format("2006-01-02 15:04:05 -0700"), terminalSafe(session))
 	}
-	if !report.Conclusive() || report.Damaged() {
-		_, _ = fmt.Fprintln(out, "  note: the check was incomplete or found damage, so a run listed here may have ended normally.")
-		return
-	}
-	_, _ = fmt.Fprintln(out, "  note: such a run is still going, or it stopped without closing its record. What it did last may be missing.")
+	_, _ = fmt.Fprintln(out, "  note: a listed run may still be going, may have stopped before recording its end, or its end may be lost or unreadable. Its last events may be missing.")
 }
 
 // printDoctorContinuity prints restart continuity apart from structure. It

@@ -39,11 +39,12 @@ exceeds any of these limits, it reports an inconclusive result, exits
 nonzero and sets the integrity metric to zero.
 
 The doctor also lists runs with no recorded end, where it read a signed opening
-and no valid close. A run that is still going has no close yet. A run that was
-killed never gets one, so its last events may be missing. The newest ten are
-shown with their start times. The list does not change the verdict, the exit
-status or the metric. In older logs where several runs share one session, one
-close counts for all of them, so an unfinished run can be missed.
+and no valid close. The run may still be going, it may have been killed before it
+recorded its end, or its end may be lost or unreadable. Its last events may be
+missing. The newest ten are shown with their start times. The list does not
+change the verdict, the exit status or the metric. In older logs where several
+runs share one session, one close counts for all of them, so an unfinished run
+can be missed.
 
 Pass `--no-auditor` to `pipelock init` to skip installing it, or `--dry-run` to
 see what would be installed without installing anything. If the host has no
