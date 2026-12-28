@@ -380,6 +380,9 @@ func explainEventFindingReason(report explainEventReport) string {
 	if report.unfinished {
 		return explainEventUnfinishedSummary
 	}
+	if reason, ok := scanner.URLAuditQueryReason(report.Reason); ok {
+		return reason
+	}
 	switch report.Scanner {
 	case scanner.AuditTaintPolicy:
 		// Intercepted requests include the standard detail in parentheses.

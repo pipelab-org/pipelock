@@ -52,3 +52,16 @@ func TestExplainEvent_WebSocketCapacitySummary(t *testing.T) {
 		t.Fatalf("explain event ws-cap err=%v:\n%s", err, out)
 	}
 }
+
+func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
+	const reason = "nested URL in query parameter at position 1: destination check refused the address"
+	log := writeAuditLines(t, `{"event":"blocked","url":"http://submit.vendor.example","scanner":"blocklist","reason":"`+reason+`","request_id":"submit-query","time":"2026-03-01T09:30:00Z"}`)
+	recent := recentJSON(t, "--log", log, "--blocked")
+	if len(recent.Events) != 1 || !strings.Contains(recent.Events[0].Summary, reason) {
+		t.Fatalf("recent events = %+v, want the query destination in the summary", recent.Events)
+	}
+	out, err := runExplainCmd(t, "event", "submit-query", "--log", log)
+	if err != nil || !strings.Contains(out, reason) || strings.Contains(out, "destination is on the blocklist") {
+		t.Fatalf("explain event submit-query err=%v:\n%s", err, out)
+	}
+}

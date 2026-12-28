@@ -71,6 +71,7 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, method, body string
+		query, queryMarker string
 		includeSecret      bool
 		configure          func(*config.Config)
 		prepare            func(*ReverseProxyHandler)
@@ -98,6 +99,15 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			cfg.ReverseProxy.AllowedPaths = []config.ReverseProxyPathRule{{Exact: "/x"}}
 			cfg.FetchProxy.Monitoring.Blocklist = []string{"127.0.0.1"}
 		}, want: scanner.ScannerBlocklist},
+		{name: "submit nested destination", query: "next=https://review-nested-marker.blocked.example/", queryMarker: "review-nested-marker", configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+			cfg.ReverseProxy.AllowedPaths = []config.ReverseProxyPathRule{{Exact: "/x"}}
+			cfg.FetchProxy.Monitoring.Blocklist = []string{"*.blocked.example"}
+		}, want: scanner.ScannerBlocklist},
+		{name: "submit database URI", query: "next=postgres://192.0.2.200/db", queryMarker: "192.0.2.200", configure: func(cfg *config.Config) {
+			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+			cfg.ReverseProxy.AllowedPaths = []config.ReverseProxyPathRule{{Exact: "/x"}}
+		}, want: scanner.ScannerSSRF},
 		{name: "submit path", includeSecret: true, configure: func(cfg *config.Config) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 			cfg.ReverseProxy.AllowedMethods = []string{http.MethodPost}
@@ -125,6 +135,9 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			if tc.includeSecret {
 				target += "/" + refusalTestSecret + "?k=" + refusalTestSecret
 			}
+			if tc.query != "" {
+				target += "?" + tc.query
+			}
 			req := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(tc.body))
 			req.RemoteAddr = "192.0.2.10:5555"
 			req.Header.Set(edition.AgentHeader, "review-agent-marker")
@@ -134,6 +147,14 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			requireNoCallerLabel(t, log, "review-agent-marker")
 			if want := `"url":"http://` + upstream.Host; !strings.Contains(log.String(), want) {
 				t.Fatalf("the refusal does not name the upstream %s:\n%s", want, log.String())
+			}
+			if tc.queryMarker != "" {
+				if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), tc.queryMarker) {
+					t.Fatal("submit URL refusal changed the response")
+				}
+				if strings.Contains(log.String(), tc.queryMarker) {
+					t.Fatal("submit URL refusal logged caller query data")
+				}
 			}
 			if tc.name == "submit profile" {
 				if resp.Code != http.StatusMethodNotAllowed || !strings.Contains(resp.Body.String(), method) {

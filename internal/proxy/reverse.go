@@ -1215,7 +1215,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if reason == "" {
 				reason = "submit profile: upstream URL scan denied"
 			}
-			logEarlyRefusalDetail(urlResult.Scanner, reason, auditDetailFromResult(urlResult))
+			detail := auditDetailFromResult(urlResult)
+			auditReason := reason
+			if queryReason, ok := scanner.URLAuditQueryReason(reason); ok {
+				auditReason = queryReason
+				detail.RemediationHint = scanner.OperatorHintForResult(urlResult.Scanner, reason)
+			}
+			logEarlyRefusalDetail(urlResult.Scanner, auditReason, detail)
 			writeReverseProxyBlock(w, http.StatusForbidden,
 				blockInfoForResult(urlResult).WithRequestID(requestID),
 				reason)
