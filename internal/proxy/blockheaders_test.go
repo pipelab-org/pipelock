@@ -77,6 +77,12 @@ func TestStrictDomainRefusalHeaders(t *testing.T) {
 			w := httptest.NewRecorder()
 			p.Handler().ServeHTTP(w, req)
 			requestID := assertBlockRequestIDWithoutLookup(t, w.Header())
+			if got := w.Header().Get(blockreason.HeaderSeverity); got != string(blockreason.SeverityCritical) {
+				t.Errorf("severity header = %q, want critical", got)
+			}
+			if got := w.Header().Get(blockreason.HeaderRetry); got != string(blockreason.RetryPolicy) {
+				t.Errorf("retry header = %q, want policy", got)
+			}
 			info, ok := blockreason.FromHeader(w.Header())
 			if w.Code != http.StatusForbidden || !ok || info.RequestID != requestID || info.Reason != "domain_not_allowed" ||
 				info.Layer != scanner.ScannerAllowlist || info.Severity != blockreason.SeverityCritical || info.Retry != blockreason.RetryPolicy {

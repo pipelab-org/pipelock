@@ -70,7 +70,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `kill_switch_active` | The kill switch is asserted by an active source (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). |
 | `envelope_verify_failed` | Inbound mediation envelope verification failed. |
 | `outbound_envelope_failed` | Outbound envelope injection, refresh, or signing failed before forwarding. |
-| `receipt_emission_failed` | Pipelock could not record the required receipt before forwarding. Check the audit log for the request ID. A `content_rejected` error can recur on the same input even with a `transient` retry hint. |
+| `receipt_emission_failed` | Pipelock could not record a receipt. It may have stopped the request before sending it or withheld the response after the service received it. Use the request ID to check the audit log. Verify the result at the service before retrying a write. A `content_rejected` error can recur on the same input even with a `transient` retry hint. |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline. |
 | `authority_mismatch` | Operator authority for the requested action is missing or below threshold. |
 | `escalation_level` | Adaptive enforcement raised an escalation tier that blocks the requested action class. At a `block_all` level every refusal uses this reason, even when a scanner also found a problem. The kill switch keeps `kill_switch_active`. |
@@ -135,7 +135,7 @@ Privacy is enforced at validation, not by convention. The `New()` and `NewForRea
 
 ## Transports
 
-Check the response headers when Pipelock refuses an HTTP request. A refusal can also arrive after the headers were sent. For MCP, check the JSON-RPC reply even when the HTTP status is 200.
+Check the response headers when Pipelock refuses an HTTP request. A refusal can also arrive after the headers were sent. For MCP, check the JSON-RPC reply even when the HTTP status is 200. For example, an ordinary A2A header refusal on POST returns error `-32001` without a block reason, severity or retry hint.
 
 | Transport | Where the block happens | Surface |
 |---|---|---|

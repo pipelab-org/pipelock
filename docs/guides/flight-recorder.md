@@ -147,12 +147,11 @@ pipelock signing pubkey --key-file /etc/pipelock/keys/flight-recorder-signing.ke
 
 ### Fail-closed receipts (`require_receipts`)
 
-By default receipt emission is best-effort: if signing or the recorder fails,
-the decision is logged and traffic still flows (evidence, not enforcement). Set
-`require_receipts: true` to make an *allow-path* receipt a precondition for
-forwarding. When it is on, pipelock emits the allow receipt **before** the
-request leaves the proxy; if that emission fails it blocks with
-`receipt_emission_failed` instead of egressing. This is enforced on every
+By default, Pipelock logs receipt failures and usually lets traffic continue.
+The exceptions below depend on the recorder and the stage of the request.
+Set `require_receipts: true` to require an allow receipt before forwarding.
+If Pipelock cannot confirm that receipt, it stops the request with
+`receipt_emission_failed` before sending it. This applies to every
 egress transport — `/fetch`, forward proxy, CONNECT tunnel admission,
 TLS-intercepted CONNECT inner HTTP requests, WebSocket, reverse proxy, MCP
 stdio, and MCP HTTP. Block-path receipts stay best-effort because the action is
@@ -165,9 +164,13 @@ when receipts are optional. Already-admitted work settles under the same stop.
 Work admitted during a writer outage has no native record budget.
 
 With `receipt_format: v3`, an admission whose write started and failed can
-still withhold the action in best-effort mode. If the writer cannot establish a
-successor stream or record the required repair, later admissions require a
-verified restart.
+still withhold the action in best-effort mode. A `receipt_emission_failed`
+response can mean that Pipelock withheld the reply after the upstream service
+received the request. Check the operation at the service before retrying it.
+Recovering the recorder cannot undo an upstream write.
+
+If the writer cannot establish a successor stream or record the required
+repair, later admissions require a verified restart.
 
 The same rule covers DLP's credential-audience allow and the issuer-cookie and
 issuer-query allows on TLS-intercepted requests: when DLP or entropy scanning

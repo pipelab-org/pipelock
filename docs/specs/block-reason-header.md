@@ -100,7 +100,7 @@ Reason codes use lowercase snake_case. The production-path matrix test checks fo
 | `kill_switch_active` | A kill-switch activation source is active (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). | `critical` | `transient` |
 | `envelope_verify_failed` | Inbound mediation envelope did not verify (signature / replay / trust). | `critical` | `none` |
 | `outbound_envelope_failed` | Outbound envelope injection / refresh / signing failed before the request left pipelock. Distinct from `envelope_verify_failed` so agents can tell inbound verification from outbound emission. | `critical` | `transient` |
-| `receipt_emission_failed` | `flight_recorder.require_receipts` is enabled and Pipelock could not emit the allow-path receipt before forwarding. The action is denied so there is no unreceipted upstream traffic. | `critical` | `transient` |
+| `receipt_emission_failed` | Pipelock could not confirm a receipt. It can stop the request before sending it or withhold the response after the upstream service received the request. Check the operation at the service before retrying a write. | `critical` | `transient` |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline (SSRF, blocklist, etc.). Distinct from the same scanner firing pre-redirect so clients can detect open-redirect probes. | `critical` | `none` |
 | `authority_mismatch` | Posture-capsule authority did not match the request's claimed authority. | `critical` | `policy` |
 | `escalation_level` | Adaptive `block_all` applies to the session and destination scope. Refusals use this reason even when a scanner also found a problem. | `critical` | `transient` |
@@ -145,7 +145,9 @@ Warn/shadow `request_policy` telemetry is not a block surface and does not emit 
 
 ## Severity
 
-Use the severity sent with the response. The HTTP contract gate and MCP listener mark contract refusals as `critical`, including invalid paths and non-default ports. The MCP listener also marks refusals from its upstream and A2A header checks as `critical`, including `parse_error`. These values can differ from the table defaults. The retry hint describes what to change before another attempt.
+Use the severity sent with the response. The HTTP contract gate and MCP listener mark contract refusals as `critical`, including invalid paths and non-default ports. The MCP listener also reports `critical` for upstream checks and for A2A header checks on GET and DELETE, including `parse_error`. These values can differ from the table defaults.
+
+On POST, an ordinary A2A header refusal returns JSON-RPC error `-32001` without a block reason, severity or retry hint. Adaptive enforcement can replace that reply with its own refusal.
 
 The values align with the constants in `internal/config/schema.go`.
 
@@ -158,7 +160,7 @@ The `info` / `warn` / `critical` values match pipelock's existing emit pipeline 
 ## Retry hints
 
 - `none` — the block is permanent for the current request. Retrying without changing the input will produce the same block. Examples: `dlp_match`, `ssrf_private_ip`, `prompt_injection`.
-- `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log first. The same receipt content can trigger `content_rejected` again.
+- `transient` — a retry after backoff may succeed for temporary conditions such as `rate_limit`, `airlock_active`, `kill_switch_active` or `ssrf_dns_rebind`. Check that retrying is safe. For `receipt_emission_failed`, check the audit log and verify the upstream result first. The same receipt content can trigger `content_rejected` again.
 - `policy` — only retry after the operator changes pipelock policy. Examples: `domain_blocklist`, `tool_policy_deny`, `data_budget`.
 - `retry-with-canonical-path` — check the intended destination and supply a canonical path before retrying. Only `contract_invalid_path` uses this hint. If normalizing the path could change the intended resource, stop and confirm the destination.
 
