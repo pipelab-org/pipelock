@@ -94,10 +94,14 @@ func printDoctorUnfinished(out io.Writer, report evidenceDoctorReport) {
 			_, _ = fmt.Fprintf(out, "  and %d older\n", len(sessions)-i)
 			break
 		}
-		_, _ = fmt.Fprintf(out, "  started %s: %s\n", report.Runs[session].opened.Local().Format("2006-01-02 15:04:05"), terminalSafe(session))
+		_, _ = fmt.Fprintf(out, "  started %s: %s\n", report.Runs[session].opened.Local().Format("2006-01-02 15:04:05 -0700"), terminalSafe(session))
 	}
 	if !report.Conclusive() {
-		_, _ = fmt.Fprintln(out, "  note: some evidence was not read, so a run listed here may have ended normally.")
+		_, _ = fmt.Fprintln(out, "  note: the scan was incomplete, so a run listed here may have ended normally.")
+		return
+	}
+	if report.Damaged() {
+		_, _ = fmt.Fprintln(out, "  note: reported damage may have hidden or broken a close, so a run listed here may have ended normally. Otherwise it is still going or stopped without closing its record.")
 		return
 	}
 	_, _ = fmt.Fprintln(out, "  note: such a run is still going, or it stopped without closing its record. What it did last may be missing.")
