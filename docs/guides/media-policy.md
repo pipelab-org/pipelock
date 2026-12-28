@@ -74,6 +74,16 @@ media_policy:
   deliver_checked_svg: false
 ```
 
+### Upgrading
+
+The defaults come from the installed version, so a policy that leaves these
+fields out delivers more after an upgrade, on a single machine or through a
+Conductor bundle whose ID and hash haven't changed. To keep the earlier rule for
+raster images, set `allowed_image_types` and `strip_image_metadata` as above
+before you upgrade. Versions without `deliver_checked_svg` refuse a policy that
+names it, so publish that field only after every follower is upgraded, and
+activate a bundle without it before you downgrade one.
+
 ### Strict config (no media at all)
 
 ```yaml
