@@ -2852,14 +2852,14 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 			AddressFindings:              addrFindings,
 			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
 		}
-		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
-		numberOnly := scanner.OnlyInformational(dlpMatches)
 		// An explicit block refuses only while enforcing. In audit mode the
 		// match stays informational and can't escalate.
-		explicitBlock := slices.ContainsFunc(dlpMatches, func(m scanner.TextDLPMatch) bool {
+		explicitBlock := r.cfg.EnforceEnabled() && slices.ContainsFunc(dlpMatches, func(m scanner.TextDLPMatch) bool {
 			return policyBlocksInformational(m, r.cfg.RequestBodyScanning.PatternActions)
 		})
-		if hardBlock || (r.cfg.EnforceEnabled() && (!numberOnly || explicitBlock)) {
+		hardBlock := explicitBlock || shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
+		numberOnly := scanner.OnlyInformational(dlpMatches)
+		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
 			receiptPattern := fmt.Sprintf("DLP match: %s", strings.Join(names, ", "))
 			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)
 			r.recordFinding(session.SignalBlock, log, scanner.ScannerDLP, receiptPattern)
