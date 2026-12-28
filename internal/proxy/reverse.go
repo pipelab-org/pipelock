@@ -3339,7 +3339,14 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	mediaCTCanon := canonicalContentType(mediaCT)
 	mediaCTForPolicy := mediaCT
 	detectedMedia := false
-	if cfg.MediaPolicy.IsEnabled() && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
+	scanImage := false
+	imageBytes := 0 // what the media branch buffered for scanImage
+	mediaPolicyEnabled := cfg.MediaPolicy.IsEnabled()
+	// The scanner, not the raw flag: with wording rules on, the core rules still
+	// run when the optional response layer is off.
+	responseWordingActive := sc.ResponseScanningEnabled() && cfg.PromptInjectionMode() != config.ActionAllow
+	imageWordingActive := strings.HasPrefix(mediaCTCanon, "image/") && responseWordingActive
+	if mediaPolicyEnabled && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
 		const mediaSignatureBytes = 16
 		peeked := bufio.NewReaderSize(resp.Body, mediaSignatureBytes)
 		head, err := peeked.Peek(mediaSignatureBytes)
@@ -3380,7 +3387,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	}
 	// SVG is the one active image format. Defer it to the complete Browser
 	// Shield pass below; all other media retains the early streaming path.
-	if (isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && cfg.MediaPolicy.IsEnabled() && !isSVGResponse {
+	if ((isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && mediaPolicyEnabled || imageWordingActive) && !isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 		canonCT := mediaCTCanon
 		isImage := strings.HasPrefix(canonCT, "image/")
@@ -3420,6 +3427,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			maxRead := cfg.MediaPolicy.EffectiveMaxImageBytes()
 			if maxRead <= 0 {
 				maxRead = config.DefaultMaxImageBytes
+			}
+			if !mediaPolicyEnabled {
+				// Wording rules are independent of media admission. A disabled
+				// media policy contributes no image-size ceiling to this read.
+				maxRead = int64(responseBodyLimit)
 			}
 			// +1 so we can detect overrun via a single comparison
 			// instead of counting bytes during the read. Only metadata
@@ -3474,6 +3486,12 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			oversize := int64(len(body)) > maxRead
+			if oversize && !mediaPolicyEnabled {
+				// The wording scan cannot cover this image. Retain the unread
+				// tail and the existing binary passthrough evidence below.
+				resp.Body = keepBody(body, resp.Body)
+				goto responseScanning
+			}
 			verdict = refusePartialMediaRewrite(resp.StatusCode, verdict)
 			// If oversized, synthesize a block verdict with an
 			// explicit exposure payload so the exposure event still
@@ -3528,7 +3546,28 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				resp.Header.Del("Digest")
 				resp.Header.Del("Content-MD5")
 			}
-			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree {
+			// An image keeps its metadata unless the operator turned removal
+			// on, so when wording rules run, read its text like the other
+			// transports do. Media policy already bounded it, and it is all
+			// buffered, so the smaller ceiling for text responses doesn't apply:
+			// padding an image past that must not skip the scan. Only an exact
+			// unscannable_passthrough entry leaves a larger one unread.
+			var passthrough unscannablePassthroughMatch
+			passthroughMatched := false
+			if revRespSizeExempt && len(body) > responseBodyLimit {
+				passthrough, passthroughMatched = matchUnscannablePassthrough(unscannablePassthroughRequest{
+					Host:              revHost,
+					Path:              resp.Request.URL.EscapedPath(),
+					ContentType:       responseContentType(resp.Header),
+					Header:            resp.Header,
+					ContentLength:     resp.ContentLength,
+					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
+					Now:               responseScanNow(),
+				}, cfg.ResponseScanning.UnscannablePassthrough)
+			}
+			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize && !passthroughMatched && responseWordingActive
+			imageBytes = len(body)
+			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree || scanImage {
 				// Generic declarations may sniff as text, and SVG is shieldable
 				// even though its MIME type begins with image/. Preserve the
 				// buffered bytes and continue into response scanning and Shield.
@@ -3561,26 +3600,15 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			_ = resp.Body.Close()
 
-			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt && len(body) > responseBodyLimit {
-				if match, ok := matchUnscannablePassthrough(unscannablePassthroughRequest{
-					Host:              revHost,
-					Path:              resp.Request.URL.EscapedPath(),
-					ContentType:       responseContentType(resp.Header),
-					Header:            resp.Header,
-					ContentLength:     resp.ContentLength,
-					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
-					Now:               responseScanNow(),
-				}, cfg.ResponseScanning.UnscannablePassthrough); ok {
-					reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), match.ContentType, match.Entry.Reason)
-					rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
-					if !emitUnscannablePassthrough(reason) {
-						return nil
-					}
-					outcomeReason = "unscannable_passthrough"
+			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && passthroughMatched {
+				reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), passthrough.ContentType, passthrough.Entry.Reason)
+				rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
+				if !emitUnscannablePassthrough(reason) {
+					return nil
 				}
+				outcomeReason = "unscannable_passthrough"
 			}
-			// Media responses do not go through text injection
-			// scanning - rewrap the body and return.
+			// Nothing below reads this media - rewrap the body and return.
 			setBufferedReverseResponseBody(resp, body, cfg)
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method,
 				strconv.Itoa(resp.StatusCode))
@@ -3593,7 +3621,8 @@ responseScanning:
 	// Stream declared non-SVG media (image/audio/video) without text-injection
 	// scanning. isBinaryMIME matches only image/audio/video, so every response
 	// reaching here is media: declared audio/video that passed media policy
-	// above, or any declared media type when media policy is disabled. The body
+	// above, or any declared media type when media policy is disabled. An image
+	// the media branch handed over for scanning (scanImage) continues past here. The body
 	// is NOT scanned for injection, so the outcome is recorded with the honest
 	// boundary-limited label media_passthrough_unscanned - never
 	// scanned/clean/complete coverage. An upstream can serve instruction-bearing
@@ -3604,7 +3633,7 @@ responseScanning:
 	// complete Browser Shield pass and the post-shield media check that can
 	// observe the shield proof. Streaming it here would deliver unsanitised
 	// active content, because isBinaryMIME treats every image/* as opaque.
-	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree {
+	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree && !scanImage {
 		binaryOutcomeReason := mediaUnscannedOutcome
 		if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt {
 			body, err := readBuffered(int64(responseBodyLimit), false)
@@ -3867,6 +3896,9 @@ responseScanning:
 	// Read response body with size limit. Use a separate limited reader
 	// so the original body remains open for oversized passthrough.
 	maxBytes := responseBodyLimit
+	if scanImage {
+		maxBytes = max(maxBytes, imageBytes)
+	}
 	// Browser Shield may use its smaller read budget only when no response
 	// scanner is active. ResponseScanningEnabled includes the immutable core
 	// floor even when the optional response_scanning layer is disabled; otherwise
@@ -4226,6 +4258,9 @@ responseScanning:
 				}
 			}
 		}
+	}
+	if isSVGResponse && !shieldActiveForHost {
+		svgShielded, svgRefusal = checkedSVG(cfg, resp.StatusCode, resp.Header, responseContentType(resp.Header), body, shieldMaxBytesForAdmittedResponse(cfg, revHost, TransportReverse, admittedScanLimit))
 	}
 	if isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent})

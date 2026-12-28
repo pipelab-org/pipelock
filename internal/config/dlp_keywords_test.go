@@ -223,6 +223,7 @@ func TestDLPKeywordsDocsAndPresets(t *testing.T) {
 }
 
 func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
+	// Rebaselined for effective image admission and metadata removal defaults.
 	// Legacy values were captured from the pre-keyword policy at
 	// 06907c6982b07f25905d4d40782cb9d76badd6cb. The balanced default-corpus
 	// case was rebaselined for the Anthropic credential audience change and
@@ -243,9 +244,9 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// forwarded-header ignore defaults.
 	// Balanced mode with default DLP patterns rebaselined for Extended Private Key validator: xprv.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "db33a364cad7e54a6518cf2f257b674bb97c84c20d99b4e12898aaa2394c3174"},
-		{"mode: balanced\n", "907adfc15c3db498b28f477fdba2c66aaa51d8e404c93c32f2523700935e4fb9"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "e239def5689b04708b99f999a3340f74c5656c46bc6268b53cd66e8afa7e0644"},
+		{keywordConfigYAML(""), "af29fbf0ee708799d7a79ab5907c83f58893ff8ebc7521bef5475763ba33af78"},
+		{"mode: balanced\n", "be799c5568018afedf39d2ad4e7baa788b985e139e8b22b6c8bd534fca55f668"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "8563fb7e87a7112bab1e869d932ace1f96ffb4a4484e762644fa992cceda6744"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -435,6 +436,7 @@ func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Resp
 
 // readUnscanned is readResponse for a body that no text scan will read.
 func (b *sizeExemptScanBudget) readUnscanned(ctx context.Context, resp *http.Response, capBytes int64, cfg *config.Config, l *responseLease) ([]byte, error) {
+	capBytes = min(capBytes, math.MaxInt64-1) // leave room for the probe byte
 	if b.responses == nil {
 		return io.ReadAll(io.LimitReader(resp.Body, capBytes+1))
 	}

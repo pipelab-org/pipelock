@@ -75,11 +75,11 @@ func mediaMP4(n int) []byte {
 	return append(out, box("moov", box("mvhd", make([]byte, 100)))...)
 }
 
-// mediaUploadConfig loads a shipped preset. Every preset adds a pattern that
-// needs decoder-origin tracking, which config.Defaults does not use.
-func mediaUploadConfig(t *testing.T, preset string) *config.Config {
+// mediaUploadConfig loads the balanced preset. It adds a pattern that needs
+// decoder-origin tracking, which config.Defaults does not use.
+func mediaUploadConfig(t *testing.T) *config.Config {
 	t.Helper()
-	cfg, err := config.Load(filepath.Join("..", "..", "configs", preset))
+	cfg, err := config.Load(filepath.Join("..", "..", "configs", "balanced.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestOrdinaryMediaUploadIsInspectedCompletely(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), tt.name, tt.contentType, tt.data)
+			result := scanMediaUpload(t, mediaUploadConfig(t), tt.name, tt.contentType, tt.data)
 			if !result.Clean {
 				t.Fatalf("ordinary upload refused: reason=%q scan error=%q matches=%+v", result.Reason, result.ScanError, result.DLPMatches)
 			}
@@ -159,7 +159,7 @@ func TestMediaUploadStillFindsCredentials(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			file := slices.Concat(data[:tt.at], []byte(tt.carrier), data[tt.at:])
-			result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), "clip.mp4", "video/mp4", file)
+			result := scanMediaUpload(t, mediaUploadConfig(t), "clip.mp4", "video/mp4", file)
 			if result.Clean {
 				t.Fatal("credential in a media upload was forwarded")
 			}
@@ -171,6 +171,34 @@ func TestMediaUploadStillFindsCredentials(t *testing.T) {
 				t.Fatalf("refused only for an inspection limit, not the credential: %+v", result.DLPMatches)
 			}
 		})
+	}
+}
+
+// Finding a credential in an uploaded photo's metadata is request scanning's
+// job. It doesn't depend on the media policy, which only reads responses.
+func TestImageMetadataUploadStillFindsCredentials(t *testing.T) {
+	const key = "AKIA" + "Q3EGRZ7NWPXK5T2M"
+	comment := []byte{0xff, 0xfe, 0, byte(len(key) + 2)}
+	for _, tt := range []struct {
+		name, contentType string
+		data, clean       []byte
+	}{
+		{"exif.jpg", "image/jpeg", buildValidJPEG([]byte("Exif\x00\x00" + key)), buildValidJPEG([]byte("Exif\x00\x00camera notes"))},
+		{"comment.jpg", "image/jpeg", slices.Insert(buildValidJPEG([]byte("Exif\x00\x00ok")), 2, append(comment, key...)...), buildValidJPEG([]byte("Exif\x00\x00ok"))},
+		{"text.png", "image/png", buildValidPNG([]byte("Comment\x00" + key)), buildValidPNG([]byte("Comment\x00camera notes"))},
+	} {
+		for _, strip := range []bool{false, true} {
+			t.Run(tt.name+map[bool]string{false: "/kept", true: "/removed"}[strip], func(t *testing.T) {
+				cfg := mediaUploadConfig(t)
+				cfg.MediaPolicy.StripImageMetadata = &strip
+				if result := scanMediaUpload(t, cfg, tt.name, tt.contentType, tt.data); result.Clean || len(result.DLPMatches) == 0 {
+					t.Fatal("credential in image metadata was forwarded")
+				}
+				if result := scanMediaUpload(t, cfg, tt.name, tt.contentType, tt.clean); !result.Clean {
+					t.Fatalf("ordinary photo refused: %q", result.Reason)
+				}
+			})
+		}
 	}
 }
 
@@ -202,7 +230,7 @@ func TestMediaUploadFindsSplitsAcrossFields(t *testing.T) {
 		for _, routed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/sigv4 route %v", tt.name, routed), func(t *testing.T) {
 				t.Parallel()
-				cfg := mediaUploadConfig(t, "balanced.yaml")
+				cfg := mediaUploadConfig(t)
 				sc := scanner.MustNew(cfg)
 				t.Cleanup(sc.Close)
 				var body bytes.Buffer

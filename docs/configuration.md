@@ -5077,12 +5077,18 @@ media_policy:
   allowed_image_types:
     - image/png
     - image/jpeg
-  strip_image_metadata: true
+    - image/webp
+    - image/avif
+    - image/gif
+    - image/x-icon
+    - image/vnd.microsoft.icon
+  strip_image_metadata: false
+  deliver_checked_svg: true
   max_image_bytes: 5242880
   log_media_exposure: true
 ```
 
-All boolean fields use nil-means-security-default semantics: omitting a field from YAML produces the protective default, not the Go zero value.
+Omitting a field from YAML produces the default in the table below, not the Go zero value.
 
 | Field | Type | Default (when omitted) | Description |
 |-------|------|------------------------|-------------|
@@ -5090,14 +5096,19 @@ All boolean fields use nil-means-security-default semantics: omitting a field fr
 | `strip_images` | *bool | `false` | Reject all `image/*` responses |
 | `strip_audio` | *bool | `true` | Reject all `audio/*` responses |
 | `strip_video` | *bool | `true` | Reject all `video/*` responses |
-| `allowed_image_types` | []string | `["image/png", "image/jpeg"]` | Image media types allowed when `strip_images` is false |
-| `strip_image_metadata` | *bool | `true` | Remove EXIF/XMP/IPTC/ICC metadata from allowed images. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
-| `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing (decompression bomb defense) |
+| `allowed_image_types` | []string | PNG, JPEG, WebP, AVIF, GIF and icons, as listed above | Image media types allowed when `strip_images` is false. A body declared as one of the default types must carry an allowed image format, or it is refused |
+| `strip_image_metadata` | *bool | `false` | Remove JPEG APP1/APP2/APP13 segments and PNG text/eXIf chunks from images the agent receives. Other metadata and formats aren't changed. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
+| `deliver_checked_svg` | *bool | `true` | Deliver an SVG that passes the [SVG check](#svg-active-content-hardening) when Browser Shield isn't handling the host. `false` refuses it. A failed or incomplete check always refuses |
+| `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing |
 | `log_media_exposure` | *bool | `true` | Emit `media_exposure` events for allowed media responses |
 
 Media policy blocks a partial (`206`) image response only when stripping would change its bytes. On forward, TLS-intercepted, and reverse proxy traffic, the earlier full-response policy refuses every `206`, including unchanged images and hosts exempt from Shield rewriting. Request the complete image; `media_policy.strip_image_metadata: false` does not bypass that refusal.
 
+The `strict` preset allows only PNG and JPEG, removes their metadata, and refuses SVG unless you turn on Browser Shield. The `hostile-model` preset refuses all images.
+
 ### Metadata stripping
+
+Metadata removal is off by default, so an image reaches the agent exactly as the site sent it. Turning it on can change how a picture looks: a photo that relies on its EXIF rotation tag appears unrotated, and one with a color profile can look different. It doesn't stop a secret from leaving, because it only touches images the agent receives. Request body scanning covers uploads. When `strip_image_metadata` is `true`:
 
 For JPEG images: strips APP1 (EXIF, XMP), APP2 (ICC profile, FlashPix), and APP13 (IPTC, Photoshop) marker segments. APP0 (JFIF header) is preserved. Pixel data is never decoded or re-encoded. Bytes after the canonical EOI marker are truncated and the cleaned image is forwarded instead of failing closed.
 
@@ -5105,11 +5116,13 @@ For PNG images: strips tEXt, iTXt, zTXt (text metadata), and eXIf (EXIF) chunks.
 
 ### SVG active content hardening
 
-SVG (`image/svg+xml`) is never in the allowed image types list. SVG is active content, so its delivery is owned by Browser Shield rather than `allowed_image_types`: an SVG response reaches the client only after Browser Shield parsed and validated the complete body, and the rewritten body it delivers, as an SVG document with no active content. This applies on the fetch endpoint, the forward proxy, TLS-intercepted CONNECT, and the reverse proxy.
+SVG (`image/svg+xml`) is never in the allowed image types list. SVG is active content, so it reaches the client only after Pipelock has parsed and validated the complete body as an SVG document with no active content. When Browser Shield handles the host, it also validates the rewritten body it delivers. When Shield is off (the default) or the host is in `browser_shield.exempt_domains`, Pipelock runs only that validation and delivers the original bytes; no other part of Browser Shield runs, so web pages aren't changed. Set `media_policy.deliver_checked_svg: false` to refuse SVG in that case, as the `strict` preset does. This applies on the fetch endpoint, the forward proxy, TLS-intercepted CONNECT, and the reverse proxy. While media policy is on, SVG in an MCP tool result is refused, checked or not. The check applies to a response declared as SVG: the same document sent as `application/xml` or another type is handled as that type.
 
-Validation refuses the whole response (`403`, block reason `media_policy`) when the document contains a script, `foreignObject`, or embedded-frame element in any namespace; an animation that targets anything other than a geometry, transform, or paint attribute (for example `href`, an `on*` handler, `style`, or `xml:base`); an XHTML or MathML element; an `on*` event handler; a fetching reference (`href` on `use`, `image`, `pattern`, `feImage`, `textPath`, and similar elements) that is not an in-document `#fragment`; a hyperlink with a scheme other than `http`, `https`, or `mailto`; a CSS `url()` that is not a `#fragment` (in a `style` attribute, a presentation attribute such as `fill`, or a `<style>` element), `@import`, or a CSS escape in a stylesheet; a DOCTYPE internal subset or other directive; a processing instruction other than the XML declaration; a charset other than UTF-8 or UTF-16; or malformed XML. The block reason names the construct, never the document's content. Ordinary tool output, including namespace declarations, RDF metadata, editor namespaces, gradient `url(#id)` references, and hyperlinks, is accepted.
+Validation refuses the whole response (`403`, block reason `media_policy`) when the document contains a script, `foreignObject`, or embedded-frame element in any namespace; an animation that targets anything other than a geometry, transform, or paint attribute (for example `href`, an `on*` handler, `style`, or `xml:base`); an XHTML or MathML element; an `on*` event handler; a fetching reference (`href` on `use`, `image`, `pattern`, `feImage`, `textPath`, and similar elements) that is not an in-document `#fragment`; a hyperlink with a scheme other than `http`, `https`, or `mailto`; a CSS `url()` that is not a `#fragment` (in a `style` attribute, a presentation attribute such as `fill`, or a `<style>` element), `@import`, or a CSS escape in a stylesheet; a DOCTYPE internal subset or other directive; a processing instruction other than the XML declaration; a document charset other than UTF-8 or UTF-16; or malformed XML. The block reason names the construct, never the document's content. Ordinary tool output, including namespace declarations, RDF metadata, editor namespaces, gradient `url(#id)` references, and hyperlinks, is accepted.
 
-SVG is refused, whatever the document contains, whenever that complete validation did not happen: Browser Shield disabled (the default) or the host listed in `browser_shield.exempt_domains`, a partial (`206`) response, a body over its whole-body Shield limit under every `oversize_action` (`max_shield_bytes`, or `response_scanning.size_exempt_scan_max_bytes` for a `size_exempt_domains` host on forward, TLS-intercepted, and reverse traffic), or a compressed body that cannot be decoded. A response is treated as SVG when any `Content-Type` value a browser would use declares it, including a comma-combined or repeated header. To deliver SVG, enable Browser Shield. `media_policy.enabled: false` does not remove this requirement. With response scanning enabled, an eligible complete forward or TLS-intercepted response from a host in `response_scanning.exempt_domains` streams without inspection unless it is an event stream or declared SVG. Fetch, reverse, and WebSocket response scans still run for exempt hosts, with wording matches only warned.
+When Browser Shield isn't handling the host, the HTTP charset must also agree with the checked bytes. UTF-8 and UTF-16 are supported. A header that names `us-ascii`, `iso-8859-1`, `windows-1252` or an alias of them such as `latin1` passes when the document is plain ASCII. Any other charset is refused.
+
+SVG is refused, whatever the document contains, whenever that complete validation did not happen: a partial (`206`) response, a body over the whole-body Shield limit, with Shield on or off and under every `oversize_action` (`max_shield_bytes`, or `response_scanning.size_exempt_scan_max_bytes` for a `size_exempt_domains` host on forward, TLS-intercepted, and reverse traffic), or a compressed body that cannot be decoded. A response is treated as SVG when any `Content-Type` value a browser would use declares it, including a comma-combined or repeated header. `media_policy.enabled: false` does not remove this requirement, and `media_policy.strip_images: true` refuses SVG with the other images. With response scanning enabled, an eligible complete forward or TLS-intercepted response from a host in `response_scanning.exempt_domains` streams without inspection unless it is an event stream or declared SVG. Fetch, reverse, and WebSocket response scans still run for exempt hosts, with wording matches only warned.
 
 ### Validation
 
@@ -5265,7 +5278,7 @@ pipelock run --reverse-proxy --reverse-upstream http://localhost:7899 --reverse-
 
 ### Scanning behavior
 
-For buffered response scanning, the reverse proxy has a fixed 1 MiB ceiling. A larger response blocks unless its host is in `response_scanning.size_exempt_domains`, which uses the configured bounded scan ceiling, or it qualifies for the partial inspection described in "Oversized JSON without a host list" above. A response that exceeds that larger limit still blocks before any upstream bytes are delivered.
+For buffered response scanning, the reverse proxy has a fixed 1 MiB ceiling, except that it reads an image media policy allows up to `media_policy.max_image_bytes`. A larger response blocks unless its host is in `response_scanning.size_exempt_domains`, which uses the configured bounded scan ceiling, or it qualifies for the partial inspection described in "Oversized JSON without a host list" above. A response that exceeds that larger limit still blocks before any upstream bytes are delivered.
 
 - **Request bodies:** Scanned for DLP patterns (secret exfiltration) using the `request_body_scanning` config
 - **Request headers:** Scanned when `request_body_scanning.scan_headers` is enabled

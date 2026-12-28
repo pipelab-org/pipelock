@@ -846,6 +846,8 @@ func TestReverseProxy_RequireReceiptsMediaPassthroughLabeledUnscanned(t *testing
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// The proxy reads an image's text, so its record says so.
+			image := strings.HasSuffix(tc.name, "image")
 			var hits atomic.Int32
 			cfg := reverseTestConfig()
 			cfg.FlightRecorder.RequireReceipts = true
@@ -901,6 +903,12 @@ func TestReverseProxy_RequireReceiptsMediaPassthroughLabeledUnscanned(t *testing
 			}
 			if outcomeCount != 1 {
 				t.Fatalf("reverse outcome receipt count = %d, want 1", outcomeCount)
+			}
+			if image {
+				if !strings.Contains(outcome.ActionRecord.Pattern, "reason=complete") {
+					t.Fatalf("reverse outcome pattern = %q, want reason=complete for a scanned image", outcome.ActionRecord.Pattern)
+				}
+				return
 			}
 			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=media_passthrough_unscanned") {
 				t.Fatalf("reverse outcome pattern = %q, want reason=media_passthrough_unscanned", outcome.ActionRecord.Pattern)
