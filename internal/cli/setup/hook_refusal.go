@@ -4,12 +4,14 @@
 package setup
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -36,6 +39,40 @@ type hookRefusals struct {
 	configFile string
 	client     string
 	tool       string // a fixed name; agent-supplied names may carry data
+
+	write func(path string, refusal audit.HookRefusal) error // nil outside tests
+}
+
+// hookRecordDeadline is well inside the 10-second limit setup gives each hook.
+const hookRecordDeadline = 2 * time.Second
+
+// withinHookDeadline stops waiting for a stuck disk, so the client always gets
+// the refusal. A client that hears nothing in time may run the tool call.
+func withinHookDeadline(write func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if recover() != nil { // a crash here would also lose the refusal
+				done <- errors.New("writing to the audit log failed")
+			}
+		}()
+		done <- write()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(hookRecordDeadline):
+		return errors.New("writing to the audit log took too long")
+	}
+}
+
+// appendHookRefusal refuses a log that "pipelock explain event" will not read,
+// because its name is reserved for signed receipts.
+func appendHookRefusal(path string, refusal audit.HookRefusal) error {
+	if err := evidencename.RefuseReceiptName(path); err != nil {
+		return err
+	}
+	return audit.AppendHookRefusal(path, refusal)
 }
 
 type hookRecord struct {
@@ -52,7 +89,11 @@ func (h hookRefusals) record(refusal audit.HookRefusal) hookRecord {
 	refusal.RequestID = id
 	refusal.Client = h.client
 	refusal.Tool = h.tool
-	if err := audit.AppendHookRefusal(h.logging.File, refusal); err != nil {
+	write := h.write
+	if write == nil {
+		write = appendHookRefusal
+	}
+	if err := withinHookDeadline(func() error { return write(h.logging.File, refusal) }); err != nil {
 		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
 		return hookRecord{failed: true}
 	}
@@ -162,7 +203,11 @@ func hookRecordNote(configFile, setupCommand string) string {
 	if !cfg.Logging.RecordsBlockedToFile() {
 		return "Refused tool calls will not be recorded, because this config keeps no log of blocked requests.\n"
 	}
-	if err := audit.CheckHookAuditFile(cfg.Logging.File); err != nil {
+	err = evidencename.RefuseReceiptName(cfg.Logging.File)
+	if err == nil {
+		err = audit.CheckHookAuditFile(cfg.Logging.File)
+	}
+	if err != nil {
 		return "Warning: refused tool calls will not be recorded, because the audit log cannot be written: " + err.Error() + "\nCheck that logging.file (" + cfg.Logging.File +
 			") is a regular file you can read and write, in an existing folder and is not a symbolic link, then run " + setupCommand + " again.\n"
 	}

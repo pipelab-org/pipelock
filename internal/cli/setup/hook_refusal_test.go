@@ -12,10 +12,12 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"github.com/spf13/cobra"
 )
 
@@ -482,5 +484,48 @@ func TestHookRefusalWhenChecksCannotStart(t *testing.T) {
 				t.Fatalf("the error names a private file: %s\n%s", stdout, data)
 			}
 		})
+	}
+}
+
+// The client must hear the refusal even when the log never answers.
+func TestHookRecordDoesNotHoldUpTheRefusal(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	for name, write := range map[string]func(string, audit.HookRefusal) error{
+		"stuck": func(string, audit.HookRefusal) error { <-release; return nil },
+		"crash": func(string, audit.HookRefusal) error { panic("disk") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			h := hookRefusals{stderr: &stderr, client: claudeClientName, tool: "Bash", write: write}
+			h.logging.Output, h.logging.File, h.logging.IncludeBlocked = "file", "audit.jsonl", true
+			answered := make(chan hookRecord, 1)
+			go func() { answered <- h.recordProblem("reason") }()
+			select {
+			case record := <-answered:
+				if !record.failed || record.id != "" || !strings.Contains(stderr.String(), "could not be recorded") {
+					t.Fatalf("record = %+v, stderr = %q", record, stderr.String())
+				}
+			case <-time.After(testwait.Deadline(5 * hookRecordDeadline)):
+				t.Fatal("the refusal waited for the audit log")
+			}
+		})
+	}
+}
+
+// explain event refuses names reserved for signed receipts, so an ID recorded
+// there could never be looked up.
+func TestHookRefusalSkipsALogNamedLikeReceipts(t *testing.T) {
+	name := "audit.receipt-v3.jsonl"
+	configFile, _ := hookLogConfig(t, strings.Replace(hookLogOn, "audit.jsonl", name, 1))
+	stdout, stderr := runRefusalHook(t, claudeClientName, configFile, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_rsa"}}`)
+	if !strings.Contains(stdout, `"deny"`) || strings.Contains(stdout, "event ID") || !strings.Contains(stderr, "could not be recorded") {
+		t.Fatalf("answer = %s\nstderr = %s", stdout, stderr)
+	}
+	if note := hookRecordNote(configFile, "pipelock claude setup"); !strings.Contains(note, "will not be recorded") {
+		t.Fatalf("note = %q", note)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(configFile), name)); !os.IsNotExist(err) {
+		t.Fatalf("log file: %v", err)
 	}
 }

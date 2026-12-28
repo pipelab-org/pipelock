@@ -409,6 +409,8 @@ Keep a uniquely named copy of the damaged journal. Run these commands as the acc
 damaged=$(mktemp deferred-actions.damaged.XXXXXX) &&
   cp -p deferred-actions.jsonl "$damaged" &&
   repaired=$(mktemp deferred-actions.repaired.XXXXXX) &&
+  cp -p "$damaged" "$repaired" &&
+  chmod u+w "$repaired" &&
   sed '$d' "$damaged" > "$repaired" &&
   sync &&
   mv "$repaired" deferred-actions.jsonl &&
@@ -419,7 +421,7 @@ If a command before `mv` fails or is interrupted, the original is unchanged. Fix
 
 Start the MCP proxy with signed recording on. It never sends a call that was still waiting. It closes each one with a block receipt. If the cut-off line was closing a call, that call can have two block receipts, both true. If startup still can't read the journal, put the damaged file back the same way (copy it to a new file in this directory, then `mv` that file over the journal) and treat it as damage somewhere else.
 
-**Check approved calls against their receipts.** Pipelock can approve a call and then stop it at the last moment. If the cut-off line names a call whose last complete entry is `resolved_allow`, it was recording that stop. The repaired journal then says only that the call was approved, and the next start doesn't write a block receipt for it. Write down that the call was being stopped, and keep the damaged copy as the only record of it. A line cut off before the call's ID can't tell you which call it was. Before you rely on a `resolved_allow` near the end of the file, look for a later block receipt for the same call. If there is none, the evidence can't show whether the call went out. Keep the damaged copy with the receipts.
+**Check approved calls against their receipts.** Pipelock can approve a call and then stop it at the last moment. If the cut-off line names a call whose last complete entry is `resolved_allow`, it was recording that stop. The repaired journal then says only that the call was approved, and the next start doesn't write a block receipt for it. (If that approval has a space before its line break, it was never confirmed, and the next start does write one.) Write down that the call was being stopped, and keep the damaged copy as the only record of it. A line cut off before the call's ID can't tell you which call it was. Before you rely on a `resolved_allow` near the end of the file, look for a later block receipt for the same call. If there is none, the evidence can't show whether the call went out. Keep the damaged copy with the receipts.
 
 ### Key-free evidence capture (`--capture-output`)
 
