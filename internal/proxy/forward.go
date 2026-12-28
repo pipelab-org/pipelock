@@ -1659,7 +1659,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if reason == "" {
 				reason = "a2a: header finding"
 			}
-			p.logger.LogAnomaly(actx, "a2a_header", reason, 0)
 			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
 				p.logger.LogBlocked(audit.NewClientRequestLogContext("", clientIP, requestID), "a2a_header", reason)
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
@@ -1680,6 +1679,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					"blocked: "+reason, http.StatusForbidden)
 				return
 			}
+			p.logger.LogAnomaly(actx, "a2a_header", reason, 0)
 		}
 	}
 
@@ -3956,7 +3956,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if a2aReason == "" {
 					a2aReason = "a2a: response finding"
 				}
-				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
 				if a2aBlocked {
 					p.logger.LogBlocked(actx, "a2a_response", a2aReason)
 					p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_response", time.Since(start), agentLabel)
@@ -3988,6 +3987,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					outcomeReason = "a2a_response"
 					return
 				}
+				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
 				evidence := withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: a2aAction, Layer: "a2a_response", Pattern: a2aReason, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {

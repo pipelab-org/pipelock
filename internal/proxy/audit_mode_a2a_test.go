@@ -19,8 +19,7 @@ import (
 // is the subject. A core credential and an incomplete nested body stay
 // refused. A blocklisted URL inside the A2A body or extension header is
 // delivered. On the forward path a refusal increments pipelock_requests_total
-// and writes a block receipt. The forward response and header refusals log
-// anomaly. On the intercept path the same refusals log blocked and
+// and writes a block receipt, and logs blocked. On the intercept path the same refusals log blocked and
 // intercept_http, increment the TLS block counter, and write a block receipt.
 func TestAuditModeA2ARefusals(t *testing.T) {
 	core := auditFloorValue("core")
@@ -28,8 +27,8 @@ func TestAuditModeA2ARefusals(t *testing.T) {
 	deep := nestedAuditPayload(70)
 	policy := `{"url":"https://blocked.example/message"}`
 	forwardRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
-	forwardResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "anomaly", blockMetrics: "pipelock_requests_total", blockReceipt: true}
-	forwardHeaderRefused := auditModeObservation{status: http.StatusForbidden, events: "anomaly", blockMetrics: "pipelock_requests_total", blockReceipt: true}
+	forwardResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
+	forwardHeaderRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked", blockMetrics: "pipelock_requests_total", blockReceipt: true}
 	forwardReleased := auditModeObservation{status: http.StatusOK, delivered: true, upstream: 1, events: "anomaly,forward_http"}
 	interceptRequestRefused := auditModeObservation{status: http.StatusForbidden, events: "blocked,intercept_http", blockMetrics: "pipelock_tls_request_blocked_total", blockReceipt: true}
 	interceptResponseRefused := auditModeObservation{status: http.StatusForbidden, upstream: 1, events: "blocked,intercept_http", blockMetrics: "pipelock_tls_response_blocked_total", blockReceipt: true}
