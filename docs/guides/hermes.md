@@ -103,7 +103,7 @@ metadata is scanned separately and remains block-only.
 Masking applies when the finding comes from the plain `dlp_normalized` view of
 the exact delivered string. The hook masks every AWS-pattern match it finds in
 that raw string, line breaks included, then scans the masked string again and
-refuses the whole result if any finding remains, so a key that only appears
+refuses the whole result if an enforcing finding remains, so a key that only appears
 after normalization is never masked into delivery. Structured hook values have no
 proven string replacement contract and remain block-only. Strings containing
 JSON text can be masked in place; the hook doesn't decode and re-encode that

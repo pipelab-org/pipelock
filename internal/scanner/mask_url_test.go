@@ -51,6 +51,16 @@ func TestMaskReceivedURLValues(t *testing.T) {
 			}
 		})
 	}
+	// A rule only some presets ship is masked too, unless it was changed.
+	for _, name := range []string{"Ethereum Address", "Own address"} {
+		full := maskTestScanner(t, func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: name, Regex: `0x[0-9a-fA-F]{40}\b`, Severity: config.SeverityHigh})
+		})
+		got, rules := full.MaskReceivedURLValues(t.Context(), "https://a.vendor.example/?id=0x"+strings.Repeat("0a1b", 10))
+		if shipped := name == "Ethereum Address"; shipped != (got == "https://a.vendor.example/?id=[pipelock:masked]") || shipped != (len(rules) > 0) {
+			t.Errorf("%s: got %q rules=%v", name, got, rules)
+		}
+	}
 	// Card digits split between two parameters only join across the address.
 	if got, rules := sc.MaskReceivedURLValues(t.Context(), "https://a.vendor.example/?a="+card[:8]+"&b="+card[8:]); len(rules) > 0 && !sc.ScanTextForDLPInbound(t.Context(), got).Clean {
 		t.Errorf("split card left an enforcing address: %q", got)
@@ -141,6 +151,7 @@ func TestMaskReceivedURLValuesRefusesWhole(t *testing.T) {
 		{"key beside a maskable value", "https://a.vendor.example/?token=" + "abcd1234efgh" + "&k=" + key, nil},
 		{"key in a later address", "https://a.vendor.example/?token=" + "abcd1234efgh" + " https://b.vendor.example/" + github, nil},
 		{"rule raised to critical", "https://a.vendor.example/?token=" + "abcd1234efgh", critical},
+		{"too many parts to check", "https://a.vendor.example/?token=" + "abcd1234efgh" + strings.Repeat("&a=1", maxURLChecks), nil},
 		{"nothing to mask", "https://www.vendor.example/a.html", nil},
 		{"card in plain text", "card 4111" + "1111" + "1111" + "1111", nil},
 	} {
@@ -157,7 +168,7 @@ func TestMaskCoversWholeMessageVeto(t *testing.T) {
 		name  string
 		match TextDLPMatch
 	}{
-		{"critical", TextDLPMatch{PatternName: "Custom", Severity: config.SeverityCritical}},
+		{"critical", TextDLPMatch{PatternName: "JWT Token", Severity: config.SeverityCritical}},
 		{"core", TextDLPMatch{PatternName: patternNameAWSAccessID, Severity: config.SeverityHigh}},
 		{"inspection limit", uninspectableEncodedContentMatch()},
 		{"rule Pipelock doesn't ship", TextDLPMatch{PatternName: "Custom", Severity: config.SeverityHigh}},

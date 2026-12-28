@@ -23,6 +23,9 @@ const (
 	madeUpURLValue = "abcdefgh12345678"
 	// maxMaskedURLs bounds the extra scans one refused result can cause.
 	maxMaskedURLs = 512
+	// maxURLChecks bounds the scans of addresses and their parts for one text.
+	// Request lists of ordinary pages take a few hundred.
+	maxURLChecks = 4096
 	// maxDomainLabel is the longest label of a registered domain left visible
 	// beside masked hostname labels. A longer one could be part of the value.
 	maxDomainLabel = 24
@@ -61,12 +64,13 @@ func (s *Scanner) MaskReceivedURLValues(ctx context.Context, text string) (strin
 	var out strings.Builder
 	var rules []string
 	pos, masked := 0, 0
+	checks := new(int)
 	for i, span := range spans {
 		if span.start < pos {
 			continue
 		}
 		address := text[span.start:span.end]
-		found, ok := s.receivedURLRules(ctx, address)
+		found, ok := s.receivedURLRules(ctx, checks, address)
 		if !ok {
 			return "", nil
 		}
@@ -80,7 +84,7 @@ func (s *Scanner) MaskReceivedURLValues(ctx context.Context, text string) (strin
 		if i+1 < len(spans) && spans[i+1].start >= span.end {
 			next = text[span.end:spans[i+1].start]
 		}
-		replacement, ok := s.maskReceivedURL(ctx, address, found)
+		replacement, ok := s.maskReceivedURL(ctx, checks, address, found)
 		if !ok {
 			return "", nil
 		}
@@ -180,7 +184,10 @@ func ordinaryWord(word string) bool {
 // sent back, and reports whether they may be masked at all. Only card rules are
 // stricter on sent text, where they join digits across an address. A value only
 // that check refuses would stop the next inspected request repeating the address.
-func (s *Scanner) receivedURLRules(ctx context.Context, address string) (rules []string, maskable bool) {
+func (s *Scanner) receivedURLRules(ctx context.Context, checks *int, address string) (rules []string, maskable bool) {
+	if *checks++; *checks > maxURLChecks {
+		return nil, false
+	}
 	received := s.scanTextForDLP(ctx, address, textDLPOptions{})
 	if received.Err() != nil || HasInspectionLimit(received.Findings()) {
 		return nil, false
@@ -232,7 +239,7 @@ func allIn(rules, others []string) bool {
 // segments and parameter values, and the hostname labels before the registered
 // domain. When a value reaches across parts, everything after the host goes. One
 // that reaches into the registered domain or out of the host can't be masked.
-func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []string) (string, bool) {
+func (s *Scanner) maskReceivedURL(ctx context.Context, checks *int, address string, found []string) (string, bool) {
 	origin, rest := "", address
 	if i := strings.Index(address, textURLTokenSeparator); i >= 0 {
 		end := i + len(textURLTokenSeparator)
@@ -242,7 +249,7 @@ func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []s
 			origin, rest = address, ""
 		}
 	}
-	covered, ok := s.receivedURLRules(ctx, origin)
+	covered, ok := s.receivedURLRules(ctx, checks, origin)
 	if !ok {
 		return "", false
 	}
@@ -251,7 +258,7 @@ func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []s
 		if !ok {
 			return "", false
 		}
-		alone, ok := s.receivedURLRules(ctx, "https://"+labels+".h.invalid")
+		alone, ok := s.receivedURLRules(ctx, checks, "https://"+labels+".h.invalid")
 		if !ok || !allIn(covered, alone) {
 			return "", false
 		}
@@ -263,19 +270,19 @@ func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []s
 		}
 		origin = masked
 	}
-	parts, inParts, spans, ok := s.maskURLParts(ctx, rest)
+	parts, inParts, spans, ok := s.maskURLParts(ctx, checks, rest)
 	if !ok {
 		return "", false
 	}
 	if !allIn(found, slices.Concat(covered, inParts)) || s.matchLeavesPart(ctx, rest, spans, found, true) {
-		after, ok := s.receivedURLRules(ctx, "https://h.invalid"+rest)
+		after, ok := s.receivedURLRules(ctx, checks, "https://h.invalid"+rest)
 		if !ok || !allIn(found, slices.Concat(covered, after)) {
 			return "", false
 		}
 		parts = "/" + maskedURLValue
 	}
 	for _, masked := range []string{origin + parts, origin + "/" + maskedURLValue} {
-		if left, ok := s.receivedURLRules(ctx, masked); !ok || len(left) == 0 {
+		if left, ok := s.receivedURLRules(ctx, checks, masked); !ok || len(left) == 0 {
 			return masked, ok
 		}
 	}
@@ -349,7 +356,7 @@ func (s *Scanner) matchLeavesPart(ctx context.Context, rest string, masked []tex
 // so rules that read the name see what the page shows. It returns the rules it
 // masked and where the masked parts were. A parameter runs to the next & or ;, as it does for the credential
 // rule, so a slash, question mark or hash in it belongs to its value.
-func (s *Scanner) maskURLParts(ctx context.Context, rest string) (string, []string, []textByteSpan, bool) {
+func (s *Scanner) maskURLParts(ctx context.Context, checks *int, rest string) (string, []string, []textByteSpan, bool) {
 	var out strings.Builder
 	var rules []string
 	var spans []textByteSpan
@@ -371,7 +378,7 @@ func (s *Scanner) maskURLParts(ctx context.Context, rest string) (string, []stri
 		if part == "" {
 			continue
 		}
-		found, ok := s.receivedURLRules(ctx, probe+part)
+		found, ok := s.receivedURLRules(ctx, checks, probe+part)
 		if !ok {
 			return "", nil, nil, false
 		}
@@ -386,13 +393,13 @@ func (s *Scanner) maskURLParts(ctx context.Context, rest string) (string, []stri
 			// A name must always be short and plain. A second occurrence in the
 			// value can trip the same rule without the name while the name still
 			// holds the beginning of the first occurrence.
-			byValue, ok := s.receivedURLRules(ctx, probe+"x="+value)
+			byValue, ok := s.receivedURLRules(ctx, checks, probe+"x="+value)
 			if !ok {
 				return "", nil, nil, false
 			}
 			var byName []string
 			if plainNameRe.MatchString(name) {
-				if byName, ok = s.receivedURLRules(ctx, probe+name+"="+madeUpURLValue); !ok {
+				if byName, ok = s.receivedURLRules(ctx, checks, probe+name+"="+madeUpURLValue); !ok {
 					return "", nil, nil, false
 				}
 			}

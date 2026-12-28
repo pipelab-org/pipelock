@@ -1635,7 +1635,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		case outbound != nil:
 			effectiveAction = config.ActionStrip
 			writeContext = "writing masked response"
-			_, _ = fmt.Fprintf(logW, "pipelock: line %d: masked values inside web addresses and delivered the rest\n", lineNum)
+			_, _ = fmt.Fprintf(logW, "pipelock: line %d: masked values inside web addresses and kept the rest\n", lineNum)
 			observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
 		case action == config.ActionBlock:
 			writeContext = "writing block response"
