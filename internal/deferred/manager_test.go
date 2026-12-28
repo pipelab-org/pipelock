@@ -1954,9 +1954,11 @@ func TestJournalUnconfirmedAllowStaysPending(t *testing.T) {
 		want          int
 	}{
 		{"confirmed", string(rows), false, 1},
+		{"CRLF confirmed", strings.ReplaceAll(string(rows), "\n", "\r\n"), false, 1},
 		{"no newline", unterminated, false, 2},
 		{"part of the correction's delimiter", unterminated + " ", false, 2},
 		{"correction's delimiter only", unterminated + lateDelimiter, false, 2},
+		{"CRLF late delimiter", strings.ReplaceAll(unterminated+lateDelimiter, "\n", "\r\n"), false, 2},
 		{"another row after it", unterminated, true, 1},
 		{"refusal without its newline", unterminated + lateDelimiter + string(refusalRow), true, 1},
 		{"block without its newline", unterminated + lateDelimiter + string(blockRow), true, 0},

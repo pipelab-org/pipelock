@@ -36,11 +36,11 @@ func newJournalReplay() journalReplay {
 // whole allow row, newline included, is on disk. Without that newline the call
 // never went out, so the hold stays pending for recovery to close to block.
 func (r journalReplay) apply(entry journalEntry, line []byte) error {
-	if entry.State == StateResolvedAllow && unconfirmed(line) {
-		entry.State, entry.ReleasePending = StateHeld, true
-	}
 	if entry.ReleasePending && entry.State != StateHeld {
 		return fmt.Errorf("defer journal integrity: release_pending on state %q for defer_id %q", entry.State, entry.DeferID)
+	}
+	if entry.State == StateResolvedAllow && unconfirmed(line) {
+		entry.State, entry.ReleasePending = StateHeld, true
 	}
 	if entry.RefusalPending {
 		allow := r.terminal[entry.DeferID] == StateResolvedAllow || r.pending[entry.DeferID].ReleasePending
@@ -78,7 +78,12 @@ func (r journalReplay) apply(entry journalEntry, line []byte) error {
 }
 
 func unconfirmed(line []byte) bool {
-	return !bytes.HasSuffix(line, []byte{'\n'}) || bytes.HasSuffix(line, []byte(lateDelimiter))
+	body, ok := bytes.CutSuffix(line, []byte{'\n'})
+	if !ok {
+		return true
+	}
+	body = bytes.TrimSuffix(body, []byte{'\r'})
+	return bytes.HasSuffix(body, []byte{' '})
 }
 
 // JournalCutover describes the exact legacy journal bytes retained by a

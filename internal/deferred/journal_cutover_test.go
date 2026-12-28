@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 )
@@ -66,6 +65,8 @@ func TestInspectJournalCutoverRejectsInvalidEntries(t *testing.T) {
 		suffix, want string
 	}{
 		{name: "release on terminal", entries: []journalEntry{{DeferID: held.DeferID, State: StateResolvedAllow, ReleasePending: true}}, want: "release_pending on state"},
+		{name: "release on unconfirmed allow without newline", entries: []journalEntry{held}, suffix: `{"defer_id":"hold","state":"resolved_allow","release_pending":true}`, want: "release_pending on state"},
+		{name: "release on unconfirmed allow with late delimiter", entries: []journalEntry{held}, suffix: `{"defer_id":"hold","state":"resolved_allow","release_pending":true}` + lateDelimiter, want: "release_pending on state"},
 		{name: "release without hold", entries: []journalEntry{{DeferID: held.DeferID, State: StateHeld, ReleasePending: true}}, want: "release_pending without a prior hold"},
 		{name: "refusal without allow", entries: []journalEntry{held, {DeferID: held.DeferID, State: StateAdmissionRejected, RefusalPending: true}}, want: "refusal_pending without a prior allow"},
 		{name: "hold after terminal", entries: []journalEntry{held, allow, held}, want: "held entry after terminal state"},
@@ -75,10 +76,15 @@ func TestInspectJournalCutoverRejectsInvalidEntries(t *testing.T) {
 		{name: "oversized entry", suffix: strings.Repeat(" ", maxJournalLineBytes), want: "read defer journal for cutover"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := io.MultiReader(bytes.NewReader(cutoverJournalBytes(t, tc.entries)), strings.NewReader(tc.suffix))
-			got, err := InspectJournalCutover(source)
+			raw := append(cutoverJournalBytes(t, tc.entries), tc.suffix...)
+			got, err := InspectJournalCutover(bytes.NewReader(raw))
 			if err == nil || !strings.Contains(err.Error(), tc.want) || got != (JournalCutover{}) {
 				t.Fatalf("inspection = %+v, %v, want no cutover and error containing %q", got, err, tc.want)
+			}
+			if !strings.Contains(tc.want, "for cutover") {
+				if pending, pErr := ReadPendingJournal(bytes.NewReader(raw)); pErr == nil || !strings.Contains(pErr.Error(), tc.want) {
+					t.Fatalf("pending = %+v, %v, want error containing %q", pending, pErr, tc.want)
+				}
 			}
 		})
 	}
