@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -330,5 +331,32 @@ func TestIssuedOpaqueEvidenceIsAccepted(t *testing.T) {
 	off.RequestBodyScanning.IssuerBoundSessionCookies = false
 	if egressExemptionConfigured(cfg, claimed) || egressExemptionConfigured(&off, body) {
 		t.Error("evidence was accepted with the wrong origin or with the setting off")
+	}
+}
+
+// A server picks the streamed value, so one that repeats a key prefix must not
+// buy unbounded work. Matching greedily takes over a minute on this input.
+func TestIssuedOpaqueDensePrefixesStayCheap(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; sb.Len() < 64<<10; i++ {
+		sb.WriteString("aKiA")
+		sb.WriteByte("BCDEFGHJLMNOPQRSTUVWXYZbcdefghjlmnopqrstuvwxyz0123456789"[i*7%56])
+	}
+	value := sb.String()
+	start := time.Now()
+	masked, ok := maskIssuedOpaqueAWSMatches(value)
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("masking %d bytes took %s", len(value), elapsed)
+	}
+	if !ok || len(masked) != len(value) || caseInsensitiveIssuedAWSAccessIDRe.MatchString(masked) {
+		t.Fatal("masking left a match or changed the length")
+	}
+	// Fewer than 16 characters follow the last prefix, so it could still begin
+	// a key that the next value completes.
+	if tail := value[len(value)-5:]; !strings.HasSuffix(masked, tail) {
+		t.Fatal("masking changed a trailing prefix that is not a match on its own")
+	}
+	if masked[0] != value[0] {
+		t.Fatal("masking changed the first byte")
 	}
 }

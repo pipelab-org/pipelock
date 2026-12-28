@@ -49,8 +49,10 @@ const (
 )
 
 var (
-	strictIssuedAWSAccessIDRe          = regexp.MustCompile(config.AWSAccessIDRegex)
-	caseInsensitiveIssuedAWSAccessIDRe = regexp.MustCompile("(?i)" + config.AWSAccessIDRegex)
+	strictIssuedAWSAccessIDRe = regexp.MustCompile(config.AWSAccessIDRegex)
+	// The trailing "?" ends each match at the shortest hit, so masking a value
+	// that repeats the prefix stays linear.
+	caseInsensitiveIssuedAWSAccessIDRe = regexp.MustCompile("(?i)" + config.AWSAccessIDRegex + "?")
 	base64URLToStd                     = strings.NewReplacer("-", "+", "_", "/")
 )
 
@@ -159,16 +161,17 @@ func isIssuedOpaqueCandidate(value string) (string, bool) {
 // detection and sorted-view adjacency for any real credential touching the
 // issued value.
 func maskIssuedOpaqueAWSMatches(value string) (string, bool) {
-	loc := caseInsensitiveIssuedAWSAccessIDRe.FindStringIndex(value)
-	if loc == nil {
-		return "", false
-	}
 	b := []byte(value)
-	for loc != nil {
-		b[loc[0]+1] = 'z'
-		loc = caseInsensitiveIssuedAWSAccessIDRe.FindIndex(b)
+	matched := false
+	for at := 0; ; {
+		loc := caseInsensitiveIssuedAWSAccessIDRe.FindIndex(b[at:])
+		if loc == nil {
+			return string(b), matched
+		}
+		matched = true
+		at += loc[0] + 1
+		b[at] = 'z'
 	}
-	return string(b), true
 }
 
 func issuedOpaqueBucketKey(sessionKey, endpoint string) string {
@@ -359,7 +362,7 @@ func (w *issuedOpaqueWriter) feed(rest []byte) {
 		}
 	}
 	for len(rest) > 0 {
-		i := sseLineEndIndex(rest)
+		i := bytes.IndexAny(rest, "\r\n")
 		if i < 0 {
 			w.keep(rest)
 			break
@@ -381,20 +384,6 @@ func (w *issuedOpaqueWriter) feed(rest []byte) {
 			rest = rest[i+1:]
 		}
 	}
-}
-
-func sseLineEndIndex(b []byte) int {
-	end := len(b)
-	if lf := bytes.IndexByte(b, '\n'); lf >= 0 {
-		end = lf
-	}
-	if cr := bytes.IndexByte(b[:end], '\r'); cr >= 0 {
-		return cr
-	}
-	if end < len(b) {
-		return end
-	}
-	return -1
 }
 
 func (w *issuedOpaqueWriter) keep(b []byte) {
