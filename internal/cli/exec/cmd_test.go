@@ -420,11 +420,11 @@ func TestLaunchTellsThePersonWhereToLook(t *testing.T) {
 
 func TestExecSaysWhenTheSavedConfigIsNotUsed(t *testing.T) {
 	saved := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(saved, []byte("mode: balanced\n"), 0o600); err != nil {
+	server := healthServer(t, 200, healthyState)
+	if err := os.WriteFile(saved, []byte("mode: balanced\nfetch_proxy:\n  listen: "+strings.TrimPrefix(server.URL, "http://")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PIPELOCK_CONFIG", saved)
-	server := healthServer(t, 200, healthyState)
 	for _, tt := range []struct {
 		name     string
 		terminal bool
@@ -446,9 +446,14 @@ func TestExecSaysWhenTheSavedConfigIsNotUsed(t *testing.T) {
 			cmd.SetOut(&bytes.Buffer{})
 			cmd.SetErr(&stderr)
 			cmd.SetArgs(tt.args)
-			// Nothing has to answer on the default address: the warning comes first.
-			_ = cmd.Execute()
-			if got := strings.Contains(stderr.String(), "not your saved config"); got != tt.want {
+			// Stand in for the default address without marking the flag as given.
+			if err := cmd.Flags().Lookup("proxy-url").Value.Set(server.URL); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(stderr.String(), "not your saved config"); got != tt.want || (got && !strings.Contains(stderr.String(), " -- COMMAND\n")) {
 				t.Fatalf("warned = %t, want %t: %s", got, tt.want, stderr.String())
 			}
 		})

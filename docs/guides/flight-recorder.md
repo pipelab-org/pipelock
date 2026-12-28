@@ -401,20 +401,19 @@ tail -c 1 deferred-actions.jsonl | wc -l
 
 If it prints `1`, the last line has a newline. Don't edit the file with this procedure. Compare it with the signed receipts to find out what happened to each call.
 
-If it prints `0`, inspect the last line with `tail -n 1 deferred-actions.jsonl`. Continue only if the line is visibly cut off within its JSON. A complete final entry can lack a newline, and an empty or missing journal needs no repair.
+If it prints `0`, inspect the last line with `tail -n 1 deferred-actions.jsonl`. Continue only if the line holds a single entry that is visibly cut off within its JSON. If a complete entry comes first on that line (`}{` marks where the next one starts), stop: this procedure would remove both. A complete final entry can lack a newline, and an empty or missing journal needs no repair.
 
-Keep a uniquely named copy of the damaged journal. Write the repaired content to a separate file in the same directory before replacing the original:
+Keep a uniquely named copy of the damaged journal. Then write the repaired content back into the original file, which keeps its owner and permissions:
 
 ```bash
 damaged=$(mktemp deferred-actions.damaged.XXXXXX) &&
   cp -p deferred-actions.jsonl "$damaged" &&
-  repaired=$(mktemp deferred-actions.repaired.XXXXXX) &&
-  cp -p "$damaged" "$repaired" &&
-  sed '$d' "$damaged" > "$repaired" &&
-  mv "$repaired" deferred-actions.jsonl
+  sed '$d' "$damaged" > deferred-actions.jsonl
 ```
 
-Start the MCP proxy with signed recording on. It never sends a call that was still waiting. It closes each one with a block receipt. If the cut-off line was closing a call, that call can have two block receipts, both true. If startup still can't read the journal, copy the damaged file back over it and treat it as damage somewhere else.
+If the last command fails, the damaged copy is still complete. Fix the cause, such as a full disk, and run only the `sed` line again in the same shell.
+
+Start the MCP proxy with signed recording on. It never sends a call that was still waiting. It closes each one with a block receipt. If the cut-off line was closing a call, that call can have two block receipts, both true. If startup still can't read the journal, run `cat "$damaged" > deferred-actions.jsonl` and treat it as damage somewhere else.
 
 **Check approved calls against their receipts.** Pipelock can approve a call and then stop it at the last moment. If the cut-off line recorded that stop, the repaired journal still says `resolved_allow` for that call. Before you rely on a `resolved_allow` near the end of the file, look for a later block receipt for the same call. If there is none, the evidence can't show whether the call went out. Keep the damaged copy with the receipts.
 

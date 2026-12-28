@@ -78,6 +78,17 @@ func (h hookRefusals) recordProblem(reason string) hookRecord {
 	})
 }
 
+// recordInputProblem records a refusal made because the hook's own input could
+// not be read. That happens before the config is loaded, so load it here.
+func (h hookRefusals) recordInputProblem(reason string) hookRecord {
+	cfg, err := loadCursorConfig(h.configFile)
+	if err != nil {
+		return hookRecord{}
+	}
+	h.logging, h.tool = cfg.Logging, hookToolOther
+	return h.recordProblem(reason)
+}
+
 // lookup is the command that explains one recorded refusal. It names the
 // config only when the command would not find that config by itself.
 func (h hookRefusals) lookup(id string) string {
@@ -89,7 +100,7 @@ func (h hookRefusals) lookup(id string) string {
 	if err != nil {
 		path = h.configFile
 	}
-	if path == cliutil.DiscoverConfigPath() {
+	if found, err := cliutil.DiscoverConfigPathStrict(); err == nil && path == found {
 		return command
 	}
 	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)

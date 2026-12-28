@@ -37,6 +37,9 @@ func TestAppendHookRefusalConcurrentProcessesKeepWholeLines(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for line := range strings.Lines(string(data)) {
+		if line == "\n" {
+			continue // harmless; see AppendHookRefusal
+		}
 		var row map[string]any
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			t.Fatalf("line %q: %v", line, err)
@@ -67,5 +70,32 @@ func TestAppendHookRefusalReportsFailure(t *testing.T) {
 				t.Fatal("reported a refusal that was not recorded")
 			}
 		})
+	}
+}
+
+// A cut-off line must cost only itself, not the refusal recorded after it.
+func TestAppendHookRefusalAfterACutOffLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(path, []byte(`{"event":"allowed"}`+"\n"+`{"event":"blo`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two"} {
+		if err := AppendHookRefusal(path, HookRefusal{RequestID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 4 || lines[1] != `{"event":"blo` {
+		t.Fatalf("lines = %q", lines)
+	}
+	for i, id := range map[int]string{2: "one", 3: "two"} {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &row); err != nil || row["request_id"] != id {
+			t.Fatalf("line %d = %q: %v", i, lines[i], err)
+		}
 	}
 }

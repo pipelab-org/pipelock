@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	scannerpkg "github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -102,12 +104,43 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 			err = fmt.Errorf("close audit log: %w", closeErr)
 		}
 	}()
-	n, err := file.Write(line.Bytes())
-	if err == nil && n != line.Len() {
+	entry := line.Bytes()
+	// Another program can be part way through writing its line, so look again
+	// before deciding. Being wrong costs only a blank line, which readers skip.
+	unfinished, err := endsMidLine(file)
+	for wait := time.Millisecond; err == nil && unfinished && wait < 16*time.Millisecond; wait *= 2 {
+		time.Sleep(wait)
+		unfinished, err = endsMidLine(file)
+	}
+	if err != nil {
+		return fmt.Errorf("read audit log: %w", err)
+	}
+	if unfinished {
+		// An earlier write was cut off. Without this, both lines are unreadable.
+		entry = append([]byte("\n"), entry...)
+	}
+	n, err := file.Write(entry)
+	if err == nil && n != len(entry) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		if n > 0 {
+			_, _ = file.WriteString("\n") // keep the next entry readable if there is room
+		}
 		return fmt.Errorf("write audit log: %w", err)
 	}
 	return nil
+}
+
+// endsMidLine reports whether the log holds text after its last line break.
+func endsMidLine(file *os.File) (bool, error) {
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return false, err
+	}
+	last := make([]byte, 1)
+	if _, err := file.ReadAt(last, info.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }

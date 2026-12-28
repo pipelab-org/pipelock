@@ -608,7 +608,7 @@ func classifyDecidingEvidence(deciding []Evidence) (policyRules, secretPatterns 
 	for _, e := range deciding {
 		switch e.Scanner {
 		case scanner.DecidePolicyLabel:
-			if e.Pattern != "" && e.Pattern != policy.IncompletePairCheckRule && !slices.Contains(policyRules, e.Pattern) {
+			if e.decidingRule && e.Pattern != "" && e.Pattern != policy.IncompletePairCheckRule && !slices.Contains(policyRules, e.Pattern) {
 				policyRules = append(policyRules, e.Pattern)
 			}
 		case scanner.ScannerDLP, scanner.ScannerCoreDLP:

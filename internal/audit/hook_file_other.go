@@ -45,7 +45,7 @@ func openHookAuditFileWith(cleanPath string, create int) (*os.File, error) {
 	case !info.Mode().IsRegular():
 		return nil, errors.New("audit log is not a regular file")
 	}
-	file, err := os.OpenFile(cleanPath, os.O_APPEND|create|os.O_WRONLY, 0o600)
+	file, err := os.OpenFile(cleanPath, os.O_APPEND|create|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}

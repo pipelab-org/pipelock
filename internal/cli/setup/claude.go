@@ -171,17 +171,17 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	reader := io.LimitReader(cmd.InOrStdin(), maxStdinBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil || len(data) == 0 {
-		return refuse(claudeHookEventPreToolUse, "pipelock: failed to read stdin", hookRecord{})
+		return refuse(claudeHookEventPreToolUse, "pipelock: failed to read stdin", refusals.recordInputProblem("the hook input could not be read"))
 	}
 
 	if len(data) > maxStdinBytes {
-		return refuse(claudeHookEventPreToolUse, "pipelock: input too large", hookRecord{})
+		return refuse(claudeHookEventPreToolUse, "pipelock: input too large", refusals.recordInputProblem("the hook input was too large"))
 	}
 
 	// Parse the hook payload.
 	var payload claudeCodePayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return refuse(claudeHookEventPreToolUse, "pipelock: invalid JSON input", hookRecord{})
+		return refuse(claudeHookEventPreToolUse, "pipelock: invalid JSON input", refusals.recordInputProblem("the hook input was not valid JSON"))
 	}
 
 	// Fail-closed on unsupported hook events. Today pipelock only scans PreToolUse;
@@ -192,7 +192,7 @@ func runClaudeHook(cmd *cobra.Command, configFile, settingsDir string, exitCodeM
 	// this check.
 	if payload.HookEventName != "" && payload.HookEventName != claudeHookEventPreToolUse {
 		return refuse(payload.HookEventName,
-			"pipelock: hook event "+payload.HookEventName+" is not supported by pipelock claude hook; remove this hook entry or upgrade pipelock when support lands", hookRecord{})
+			"pipelock: hook event "+payload.HookEventName+" is not supported by pipelock claude hook; remove this hook entry or upgrade pipelock when support lands", refusals.recordInputProblem("the hook event is not supported"))
 	}
 
 	// Load or build config (reuses cursor hook config defaults).

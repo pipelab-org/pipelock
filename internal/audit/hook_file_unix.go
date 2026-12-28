@@ -18,7 +18,7 @@ import (
 // openHookAuditFile opens the final path component without following symlinks
 // or blocking on a FIFO, and checks that the open descriptor is a regular file.
 func openHookAuditFile(cleanPath string) (*os.File, error) {
-	flags := syscall.O_APPEND | syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	flags := syscall.O_APPEND | syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	fd, err := syscall.Open(cleanPath, flags, 0o600)
 	if errors.Is(err, fs.ErrExist) {
 		return openExistingHookAuditFile(cleanPath)
@@ -28,7 +28,7 @@ func openHookAuditFile(cleanPath string) (*os.File, error) {
 
 // openExistingHookAuditFile is openHookAuditFile without creating the file.
 func openExistingHookAuditFile(cleanPath string) (*os.File, error) {
-	fd, err := syscall.Open(cleanPath, syscall.O_APPEND|syscall.O_WRONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(cleanPath, syscall.O_APPEND|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	return regularHookAuditFile(fd, err, cleanPath)
 }
 

@@ -145,11 +145,16 @@ func parseEventTime(value string, now time.Time) (time.Time, error) {
 		}
 	}
 	if clock, err := time.Parse("15:04", value); err == nil {
-		at := time.Date(now.Year(), now.Month(), now.Day(), clock.Hour(), clock.Minute(), 0, 0, now.Location())
-		if at.After(now) {
-			at = at.AddDate(0, 0, -1)
+		// A clock change repeats some times and skips others, so check what the
+		// clock really showed, latest first.
+		for daysAgo := range 3 {
+			at := time.Date(now.Year(), now.Month(), now.Day()-daysAgo, clock.Hour(), clock.Minute(), 0, 0, now.Location())
+			for _, shown := range []time.Time{at.Add(time.Hour), at, at.Add(-time.Hour)} {
+				if !shown.After(now) && shown.Hour() == clock.Hour() && shown.Minute() == clock.Minute() {
+					return shown, nil
+				}
+			}
 		}
-		return at, nil
 	}
 	return time.Time{}, fmt.Errorf("cannot read %q as a time; use 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\"", value)
 }
@@ -670,10 +675,10 @@ func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
 		BlockedOnly: opts.blockedOnly, Events: events, SkippedLines: skipped, AllowedNotLogged: opts.allowedOff, Note: opts.note,
 	}
 	if !opts.window.since.IsZero() {
-		report.Since = opts.window.since.Format(time.RFC3339)
+		report.Since = opts.window.since.Format(time.RFC3339Nano)
 	}
 	if !opts.window.until.IsZero() {
-		report.Until = opts.window.until.Format(time.RFC3339)
+		report.Until = opts.window.until.Format(time.RFC3339Nano)
 	}
 	report.window = opts.window
 	if opts.jsonOutput {

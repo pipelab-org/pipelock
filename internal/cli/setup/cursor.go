@@ -238,19 +238,19 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	reader := io.LimitReader(cmd.InOrStdin(), maxStdinBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		refuse("pipelock: failed to read stdin", "", hookRecord{})
+		refuse("pipelock: failed to read stdin", "", refusals.recordInputProblem("the hook input could not be read"))
 		return nil //nolint:nilerr // always exit 0
 	}
 
 	if len(data) > maxStdinBytes {
-		refuse("pipelock: input too large", "", hookRecord{})
+		refuse("pipelock: input too large", "", refusals.recordInputProblem("the hook input was too large"))
 		return nil
 	}
 
 	// Parse the hook payload.
 	var payload cursorHookPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		refuse("pipelock: invalid JSON input", "", hookRecord{})
+		refuse("pipelock: invalid JSON input", "", refusals.recordInputProblem("the hook input was not valid JSON"))
 		return nil
 	}
 

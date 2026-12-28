@@ -68,6 +68,12 @@ func TestHookRefusalIsRecordedWithoutAgentText(t *testing.T) {
 		{"claude other tool", claudeClientName, claude("Tool"+secret, `{"text":"`+secret+`"}`), "Claude Code: tool", "GitHub Token"},
 		{"claude unreadable input", claudeClientName, claude("Bash", `{"command":["`+secret+`"]}`), "Claude Code: Bash", "the tool input could not be read"},
 		{"cursor shell", cursorClientName, `{"hook_event_name":"beforeShellExecution","command":"cat ~/.ssh/id_rsa"}`, "Cursor: shell command", "Credential File Access"},
+		{"claude broken input", claudeClientName, "{" + secret, "Claude Code: tool", "the hook input was not valid JSON"},
+		{"claude no input", claudeClientName, "", "Claude Code: tool", "the hook input could not be read"},
+		{"claude oversized input", claudeClientName, strings.Repeat(" ", maxStdinBytes+1), "Claude Code: tool", "the hook input was too large"},
+		{"claude other event", claudeClientName, `{"hook_event_name":"Stop"}`, "Claude Code: tool", "the hook event is not supported"},
+		{"cursor broken input", cursorClientName, "{" + secret, "Cursor: tool", "the hook input was not valid JSON"},
+		{"cursor oversized input", cursorClientName, strings.Repeat(" ", maxStdinBytes+1), "Cursor: tool", "the hook input was too large"},
 		{"cursor unknown event", cursorClientName, `{"hook_event_name":"` + secret + `"}`, "Cursor: tool", "the tool call could not be checked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,6 +183,31 @@ func TestHookRecordNote(t *testing.T) {
 	}
 	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
 		t.Fatalf("setup created the log: %v", err)
+	}
+}
+
+// A rule that only warns did not refuse the call, so the advice must not name it.
+func TestHookRefusalLeavesOutWarnOnlyRules(t *testing.T) {
+	configFile, logFile := hookLogConfig(t, hookLogOn)
+	data, err := os.ReadFile(filepath.Clean(configFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWarn := strings.Replace(string(data), "  rules:\n", "  rules:\n    - name: Only A Warning\n      tool_pattern: .*\n      arg_pattern: ssh\n      action: warn\n", 1)
+	if err := os.WriteFile(configFile, []byte(withWarn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRefusalHook(t, claudeClientName, configFile, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_rsa"}}`)
+	line, err := os.ReadFile(filepath.Clean(logFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(line, &row); err != nil {
+		t.Fatal(err)
+	}
+	if hint, _ := row["remediation_hint"].(string); !strings.Contains(hint, "Credential File Access") || strings.Contains(hint, "Only A Warning") {
+		t.Fatalf("hint = %q", hint)
 	}
 }
 
@@ -301,12 +332,16 @@ func TestHookRefusalMixedAndInspectionLimitClassification(t *testing.T) {
 	t.Run("grep over credential dir records accurate reason without path", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home) // Windows
 		if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		configFile, logFile := hookLogConfig(t, hookLogOn)
-		input := `{"hook_event_name":"PreToolUse","tool_name":"Grep","tool_input":{"path":"` + home + `"}}`
-		stdout, _ := runRefusalHook(t, claudeClientName, configFile, input)
+		input, err := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": map[string]string{"path": home}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, _ := runRefusalHook(t, claudeClientName, configFile, string(input))
 		if !strings.Contains(stdout, `"deny"`) || hookEventID.FindStringSubmatch(stdout) == nil {
 			t.Fatalf("answer = %s", stdout)
 		}
@@ -367,6 +402,19 @@ func TestHookRefusalExitCodeModeAndRelativeConfigLookup(t *testing.T) {
 		h := hookRefusals{configFile: "pipelock.yaml"}
 		if got := h.lookup("evt-1"); got != "pipelock explain event evt-1" {
 			t.Fatalf("lookup = %q, want no --config flag", got)
+		}
+		// explain event stops at a location it cannot use, so name the config.
+		user := filepath.Join(dir, "pipelock", "pipelock.yaml")
+		if err := os.Mkdir(filepath.Dir(user), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(user, []byte("mode: balanced\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PIPELOCK_CONFIG", dir)
+		t.Setenv("XDG_CONFIG_HOME", dir)
+		if got := (hookRefusals{configFile: user}).lookup("evt-1"); !strings.Contains(got, "--config") {
+			t.Fatalf("lookup = %q, want --config", got)
 		}
 	})
 

@@ -1686,3 +1686,36 @@ func TestParseEventWindow(t *testing.T) {
 		t.Fatalf("fall DST day = %v (dur %v), %v", fallDay, fallDay.until.Sub(fallDay.since), err)
 	}
 }
+
+// Clock changes repeat an hour and skip another.
+func TestParseEventTime_ClockChanges(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("no time zone data: %v", err)
+	}
+	for _, tc := range []struct{ name, now, value, want string }{
+		{"repeated time, second showing", "2026-11-01T01:45:00-05:00", "01:30", "2026-11-01T01:30:00-05:00"},
+		{"repeated time, first showing", "2026-11-01T01:45:00-04:00", "01:30", "2026-11-01T01:30:00-04:00"},
+		{"second showing still to come", "2026-11-01T01:15:00-05:00", "01:30", "2026-11-01T01:30:00-04:00"},
+		{"skipped time", "2026-03-08T12:00:00-04:00", "02:30", "2026-03-07T02:30:00-05:00"},
+		{"ordinary day", "2026-06-10T12:00:00-04:00", "14:30", "2026-06-09T14:30:00-04:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now, err := time.Parse(time.RFC3339, tc.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parseEventTime(tc.value, now.In(zone))
+			if err != nil || got.Format(time.RFC3339) != tc.want {
+				t.Fatalf("got %v, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExplainEventRecent_ReportsTheExactWindow(t *testing.T) {
+	report := recentJSON(t, "--log", writeAuditLines(t, recentAllowedLine), "--since", "2026-03-01T09:00:00.5Z", "--until", "2026-03-01T10:00:00.25Z")
+	if report.Since != "2026-03-01T09:00:00.5Z" || report.Until != "2026-03-01T10:00:00.25Z" {
+		t.Fatalf("since = %q until = %q", report.Since, report.Until)
+	}
+}
