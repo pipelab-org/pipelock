@@ -2499,6 +2499,35 @@ func TestV3ReceiptAdmissionJoinedWriterErrorStillLoggedOnCancel(t *testing.T) {
 	}
 }
 
+func TestV3ReceiptAdmissionRecoverableWriterErrorStillLoggedOnCancel(t *testing.T) {
+	p, _, _, _ := newTestV3HTTPProxy(t, TransportForward, true, v3AppendFault(3, true))
+	logger, logs, _ := identityAuditLogger(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: TransportForward,
+		Method: http.MethodGet, Target: "https://api.vendor.example/x", RequestID: "req-recoverable",
+	}
+	token, err := p.admitEffect(ctx, p.CurrentConfig(), opts, boundaryUpstreamSend)
+	if err != nil || token == nil {
+		t.Fatalf("admit effect: token=%v err=%v", token, err)
+	}
+	cancel()
+	refuseErr := token.Refuse(ctx)
+	if !errors.Is(refuseErr, v3.ErrActionPersistStarted) || errors.Is(refuseErr, v3.ErrWriterUnavailable) {
+		t.Fatalf("refuse error = %v, want a recoverable persistence failure", refuseErr)
+	}
+	actx := newHTTPAuditContext(ctx, logger, httpAuditEvent{
+		Method: opts.Method, TargetURL: opts.Target, ClientIP: testLoopbackIP, RequestID: opts.RequestID,
+	})
+	// The effect gate joins the client's cancellation with refusal settlement.
+	logReceiptAdmissionBlock(ctx, logger, actx, errors.Join(ctx.Err(), refuseErr), blockLayerReceiptEmission)
+	entry := requireOneBlockedLine(t, logs.String(), blockLayerReceiptEmission)
+	if entry["request_id"] != opts.RequestID {
+		t.Fatalf("blocked entry = %+v", entry)
+	}
+}
+
 func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
 	t.Run("connect post-dial", func(t *testing.T) {
 		// Append 1: open, 2: tunnel_open intent, 3: tunnel_open confirmed, 4: downstream_delivery intent (fail).

@@ -318,9 +318,27 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 }
 
 // receiptClientCanceled reports an admission that ended only because the client
-// left. A writer failure at the same moment is still a refusal.
+// left. The gate can join cancellation with a recoverable failure to write the
+// refusal outcome, which does not carry ErrWriterUnavailable.
 func receiptClientCanceled(ctx context.Context, err error) bool {
-	return errors.Is(err, context.Canceled) && !errors.Is(err, v3.ErrWriterUnavailable) && requestClientCanceled(ctx)
+	return requestClientCanceled(ctx) && errors.Is(err, context.Canceled) && onlyReceiptCancelErrors(err)
+}
+
+func onlyReceiptCancelErrors(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !onlyReceiptCancelErrors(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyReceiptCancelErrors(cause)
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, v3.ErrActionPersistStarted) ||
+		errors.Is(err, v3.ErrEffectNotReleased) || errors.Is(err, scanner.ErrTextDLPIncomplete) ||
+		errors.Is(err, mcp.ErrReceiptRequired)
 }
 
 // logReceiptAdmissionBlock records an admission refusal without turning an
