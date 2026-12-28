@@ -951,6 +951,11 @@ Before signing:
   scan bounds refuses that one receipt with `receipt content rejected`. The
   error names the field and pattern, never the value. The chain does not
   advance, and the next clean receipt succeeds.
+- The search for a secret split between fields reads the values the receipt
+  keeps. The dropped part of an address is still checked, and a secret found
+  there by itself removes that value from the receipt, but a piece that exists only
+  there is not joined with other fields. If a loaded pattern uses nearby
+  keywords, the search reads the full addresses as well.
 - Transcript roots, session controls, group gates and signed decision records
   are never redacted. A match refuses them, and no seal or success is reported.
 
