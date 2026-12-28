@@ -72,6 +72,7 @@ func TestInspectJournalCutoverRejectsInvalidEntries(t *testing.T) {
 		{name: "unknown state", entries: []journalEntry{{DeferID: held.DeferID, State: "unknown"}}, want: "unknown state"},
 		{name: "malformed complete line", entries: []journalEntry{held}, suffix: "{\n", want: "parse defer journal for cutover"},
 		{name: "invalid undelimited suffix", entries: []journalEntry{held}, suffix: "!", want: "parse defer journal for cutover"},
+		{name: "allow without newline", entries: []journalEntry{held}, suffix: `{"defer_id":"hold","state":"resolved_allow"}`, want: "never confirmed"},
 		{name: "oversized entry", suffix: strings.Repeat(" ", maxJournalLineBytes), want: "read defer journal for cutover"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

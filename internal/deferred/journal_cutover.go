@@ -25,7 +25,12 @@ func newJournalReplay() journalReplay {
 	return journalReplay{pending: map[string]journalEntry{}, terminal: map[string]string{}}
 }
 
-func (r journalReplay) apply(entry journalEntry) error {
+// apply replays one entry. Every append ends with a newline, so a final allow
+// without one failed or was interrupted before its call could be sent.
+func (r journalReplay) apply(entry journalEntry, delimited bool) error {
+	if entry.State == StateResolvedAllow && !delimited {
+		return fmt.Errorf("defer journal integrity: final resolved_allow entry for defer_id %q has no newline, so its release was never confirmed", entry.DeferID)
+	}
 	if entry.ReleasePending && entry.State != StateHeld {
 		return fmt.Errorf("defer journal integrity: release_pending on state %q for defer_id %q", entry.State, entry.DeferID)
 	}
@@ -95,7 +100,7 @@ func InspectJournalCutover(source io.Reader) (JournalCutover, error) {
 				}
 				result.Torn = true
 			} else {
-				if applyErr := replay.apply(entry); applyErr != nil {
+				if applyErr := replay.apply(entry, !last); applyErr != nil {
 					return JournalCutover{}, applyErr
 				}
 				_, _ = hash.Write(line)

@@ -1857,7 +1857,7 @@ func TestJournalPartialWriteStopsFurtherAppends(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := m.writeJournalRow(shortJournalWriter{file, 1}, []byte(tc.row)); !errors.Is(err, io.ErrShortWrite) {
+			if err := m.writeJournalRow(shortJournalWriter{file, 1}, journalEntry{}, []byte(tc.row)); !errors.Is(err, io.ErrShortWrite) {
 				t.Fatalf("partial write: %v", err)
 			}
 			if err := m.RecordRestartRecovery(held); !errors.Is(err, tc.wantErr) {
@@ -1903,16 +1903,65 @@ func TestJournalMissingNewlineKeepsRefusedReleasePending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.writeJournalRow(shortJournalWriter{file, len(row)}, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
+	if err := m.writeJournalRow(shortJournalWriter{file, len(row)}, journalEntryFromHeld(held, StateResolvedAllow, SourceApproval), append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short write: %v", err)
 	}
-	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
-		t.Fatalf("fixture must leave a terminal allow: pending=%d, err=%v", len(pending), err)
+	if _, err := PendingJournal(path); err == nil || !strings.Contains(err.Error(), "never confirmed") {
+		t.Fatalf("read an unconfirmed allow as released: %v", err)
 	}
 	if res := m.blockLateRelease(&held, Resolution{FinalDecision: config.ActionAllow}, ReasonReleaseNotJournaled); res.FinalDecision != config.ActionBlock {
 		t.Fatalf("resolution = %+v", res)
 	}
 	if pending, err := PendingJournal(path); err != nil || len(pending) != 1 {
 		t.Fatalf("after refusal pending=%d, err=%v", len(pending), err)
+	}
+}
+
+// When storage rejects both corrections, no later append may finish the allow
+// row for the refused call. A restart must refuse the journal instead.
+func TestJournalUnconfirmedAllowBlocksOtherAppends(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	m := NewManager(Config{JournalPath: path})
+	m.UseLockedJournal(file)
+	refused := HeldAction{DeferID: "one", ActionID: "call"}
+	other := HeldAction{DeferID: "two", ActionID: "other"}
+	for _, held := range []HeldAction{refused, other} {
+		if err := m.appendJournal(journalEntryFromHeld(held, StateHeld, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allow := journalEntryFromHeld(refused, StateResolvedAllow, SourceApproval)
+	row, err := json.Marshal(allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeJournalRow(shortJournalWriter{file, len(row)}, allow, append(row, '\n')); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v", err)
+	}
+	m.cfg.JournalWriteGuard = func(func() error) error { return errors.New("disk full") }
+	if res := m.blockLateRelease(&refused, Resolution{FinalDecision: config.ActionAllow}, ReasonReleaseNotJournaled); res.FinalDecision != config.ActionBlock {
+		t.Fatalf("resolution = %+v", res)
+	}
+	m.cfg.JournalWriteGuard = nil
+
+	if err := m.RecordRestartRecovery(other); !errors.Is(err, errUnconfirmedAllow) {
+		t.Fatalf("unrelated append after unconfirmed allow: %v", err)
+	}
+	if pending, err := PendingJournal(path); err == nil || !strings.Contains(err.Error(), "never confirmed") {
+		t.Fatalf("restart read the refused call as released: pending=%d, err=%v", len(pending), err)
+	}
+	// Once the refused call's own correction lands, other holds can continue.
+	for _, held := range []HeldAction{refused, other} {
+		if err := m.RecordRestartRecovery(held); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending, err := PendingJournal(path); err != nil || len(pending) != 0 {
+		t.Fatalf("after correction pending=%d, err=%v", len(pending), err)
 	}
 }
