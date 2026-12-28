@@ -38,6 +38,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `url_length` | URL exceeds `monitoring.max_url_length`. |
 | `rate_limit` | Per-session, tunnel-capacity, or per-base-domain rate ceiling exceeded; every subdomain of a site shares the URL scanner's budget. |
 | `data_budget` | Per-session data or capacity budget exhausted, or the URL scanner's per-base-domain `max_data_per_minute` ceiling reached (shared by all subdomains). |
+| `response_size` | The response exceeded the configured scan limit. Check the applicable [transport limits](../specs/block-reason-header.md#egress--network-layer). |
 | `response_incomplete` | Forward, TLS-intercepted, or reverse proxy refused a partial (`206`) or not-modified (`304`) origin response. Request the complete resource; Browser Shield exemptions skip rewriting only and cannot bypass this refusal. |
 
 ### Content / payload
@@ -45,6 +46,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | Reason | When |
 |---|---|
 | `dlp_match` | DLP pattern matched in body, header, or URL. |
+| `request_body_inspection_limit` | Inspection of encoded content or structured numbers hit a limit. Reduce the size or encoding of the request body before trying again. |
 | `body_entropy` | A request body, WebSocket frame or A2A payload triggered the content entropy detector. Ordinary prose can exceed the blocking thresholds in the `strict` and `hostile-model` presets. |
 | `prompt_injection` | Response body, or an outbound request body, matched an injection pattern. |
 | `request_policy_deny` | A `request_policy` rule denied a named-dangerous outbound API operation. |
@@ -68,18 +70,28 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `kill_switch_active` | The kill switch is asserted by an active source (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file). |
 | `envelope_verify_failed` | Inbound mediation envelope verification failed. |
 | `outbound_envelope_failed` | Outbound envelope injection, refresh, or signing failed before forwarding. |
-| `receipt_emission_failed` | `flight_recorder.require_receipts` is enabled and the required allow-path receipt could not be emitted before forwarding. |
+| `receipt_emission_failed` | Pipelock could not record the required receipt before forwarding. Check the audit log for the request ID. A `content_rejected` error can recur on the same input even with a `transient` retry hint. |
 | `redirect_scan_denied` | A followed redirect target was denied by the scanner pipeline. |
 | `authority_mismatch` | Operator authority for the requested action is missing or below threshold. |
 | `escalation_level` | Adaptive enforcement raised an escalation tier that blocks the requested action class. At a `block_all` level every refusal uses this reason, even when a scanner also found a problem. The kill switch keeps `kill_switch_active`. |
 | `session_anomaly` | Session profiling rejected the request because anomaly action is `block`. |
 | `cross_request_deny` | Cross-request entropy or fragment reassembly denied the request as exfiltration. |
 
+### Contracts
+
+| Reason | When |
+|---|---|
+| `contract_default_deny` | An active contract covers this request and no rule allows it. |
+| `contract_enforce_default` | An enforcing rule covers the host but no rule matches the requested method, path or action. |
+| `contract_non_default_port` | The host matched an enforcing rule that excludes the requested non-default port. |
+| `contract_invalid_path` | Pipelock could not canonicalize the path. Check the [retry hint](#retry-hints). |
+| `contract_observed_only` | Shadow or capture mode recorded what the contract would have blocked. This annotation appears in receipts and drift telemetry only. |
+
 ### Generic
 
 | Reason | When |
 |---|---|
-| `parse_error` | Pipelock could not parse the request safely; fail-closed. Also emitted when a response could not be fully scanned (layer `response_scan_error`); fetch and forward proxy return `503` in that case rather than `403`. |
+| `parse_error` | Check the layer. This includes malformed input and refusals without a dedicated reason, such as `path_traversal` and `crlf_injection`. For `response_scan_error`, fetch and forward proxy return `503` because the response scan failed. |
 | `timeout` | A scanner or upstream operation timed out; fail-closed. |
 | `pattern_unavailable` | A configured pattern set is not loaded; fail-closed. |
 | `not_enabled` | The requested feature is disabled by config. |

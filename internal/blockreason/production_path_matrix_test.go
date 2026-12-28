@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,6 +23,38 @@ import (
 // stays correct under aliased imports and ignores unrelated locals named
 // `blockreason`.
 const blockreasonImportPath = "github.com/luckyPipewrench/pipelock/internal/blockreason"
+
+// The browser diagnostic drops unknown reasons to avoid recording arbitrary
+// header text. New codes should be recognizable there and in both references.
+func TestPublicReasonVocabulary(t *testing.T) {
+	t.Parallel()
+
+	root, err := repoRootFromHere()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"docs/specs/block-reason-header.md",
+		"docs/guides/block-reason-header.md",
+		"scripts/e2e/browser_repro/driver.mjs",
+	} {
+		raw, err := fs.ReadFile(os.DirFS(root), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		for _, reason := range blockreason.AllReasons() {
+			code := string(reason)
+			if strings.HasSuffix(path, ".md") {
+				if !strings.Contains(text, "| `"+code+"` |") {
+					t.Errorf("%s lacks a row for %s", path, code)
+				}
+			} else if !strings.Contains(text, "'"+code+"'") && !strings.Contains(text, strconv.Quote(code)) {
+				t.Errorf("%s does not recognize %s", path, code)
+			}
+		}
+	}
+}
 
 // TestProductionPathMatrix walks the in-tree Go source for every canonical
 // blockreason.Reason and asserts each one is referenced from at least one
