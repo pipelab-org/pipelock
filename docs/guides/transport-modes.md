@@ -105,14 +105,17 @@ alone cannot establish that the client processed the events.
 If a session enters lockdown while the origin is replying, Pipelock can
 replace an upstream error with a 403 refusal. On completed forward HTTP
 responses, the audit event and the legacy outcome report the 403 and the
-size of the refusal body, which is zero for a `HEAD` request. The download
-still counts toward the same budgets. An interrupted event stream keeps its
-failure reason and unknown size. With v3 receipts, the upstream send and
-the refusal to deliver the origin response are separate decisions. Pipelock
-flushes the fixed 403 before closing an interrupted response. A disconnected
-client can still miss the refusal. If a required v3 receipt fails before
-Pipelock releases a buffered response, the `forward_http` event reports the
-status and body size of the refusal.
+size of the refusal body, which is zero for a `HEAD` request. For a buffered
+reply, byte budgets use the count returned by the original body write.
+That count can differ from the refusal size in the audit log.
+
+An interrupted event stream keeps its failure reason and unknown size.
+With v3 receipts, the upstream send and the refusal to deliver the origin
+response are separate decisions. Pipelock flushes the fixed 403 before
+closing an interrupted response. A disconnected client can still miss the
+refusal. If a required v3 receipt fails before Pipelock releases a buffered
+response, the `forward_http` event reports the status and body size of the
+refusal.
 
 **Redirects and browser sessions:** Absolute-URI forwarding returns an allowed
 origin redirect (`3xx`, `Location`, and separate `Set-Cookie` headers) to the

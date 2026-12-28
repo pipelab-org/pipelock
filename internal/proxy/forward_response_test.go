@@ -214,9 +214,11 @@ func TestForwardAdaptiveRefusalDelivery(t *testing.T) {
 				p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
 			}
 			if tc.escalate {
-				if got := w.Header().Get(blockreason.HeaderReason); w.Code != http.StatusForbidden ||
+				resp := w.Result()
+				defer func() { _ = resp.Body.Close() }()
+				if got := resp.Header.Get(blockreason.HeaderReason); resp.StatusCode != http.StatusForbidden ||
 					got != string(blockreason.EscalationLevel) || (w.Body.Len() == 0) != tc.head || strings.Contains(w.Body.String(), "ordinary event") {
-					t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", w.Code, got, w.Body.String())
+					t.Fatalf("status %d, reason %q, body %q, want the adaptive refusal", resp.StatusCode, got, w.Body.String())
 				}
 			} else if w.Code != http.StatusServiceUnavailable || w.Body.String() != events {
 				t.Fatalf("upstream response changed: status %d, body %q", w.Code, w.Body.String())

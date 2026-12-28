@@ -126,8 +126,8 @@ func (d *forwardResponseDelivery) recordProgress(written int64) {
 	*d.outcomeBytes = written
 }
 
-// recordDelivery reports what the downstream writer accepted. The original
-// download still counts toward the request's byte budgets.
+// recordDelivery reports what the downstream writer accepted. It does
+// not change the byte counts passed to the budget trackers.
 func (d *forwardResponseDelivery) recordDelivery(written int64, duration time.Duration, reason string) {
 	status, refusal := d.downstreamResponse()
 	if refusal != nil {

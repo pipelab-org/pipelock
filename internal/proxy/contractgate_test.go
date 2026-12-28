@@ -390,14 +390,16 @@ func TestWriteGateBlockedError_RoutesByGateShape(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			writeGateBlockedError(rec, tc.gate, "blocked", "")
-			if got := rec.Header().Get(blockreason.HeaderReason); got != string(tc.want) {
+			resp := rec.Result()
+			defer func() { _ = resp.Body.Close() }()
+			if got := resp.Header.Get(blockreason.HeaderReason); got != string(tc.want) {
 				t.Fatalf("header reason = %q, want %q", got, string(tc.want))
 			}
-			if got, want := rec.Header().Get(blockreason.HeaderRetry), string(blockreason.RetryFor(tc.want)); got != want {
+			if got, want := resp.Header.Get(blockreason.HeaderRetry), string(blockreason.RetryFor(tc.want)); got != want {
 				t.Fatalf("header retry = %q, want %q", got, want)
 			}
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("status = %d, want 403", rec.Code)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", resp.StatusCode)
 			}
 		})
 	}

@@ -76,17 +76,19 @@ func TestStrictDomainRefusalHeaders(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, nil)
 			w := httptest.NewRecorder()
 			p.Handler().ServeHTTP(w, req)
-			requestID := assertBlockRequestIDWithoutLookup(t, w.Header())
-			if got := w.Header().Get(blockreason.HeaderSeverity); got != string(blockreason.SeverityCritical) {
+			resp := w.Result()
+			defer func() { _ = resp.Body.Close() }()
+			requestID := assertBlockRequestIDWithoutLookup(t, resp.Header)
+			if got := resp.Header.Get(blockreason.HeaderSeverity); got != string(blockreason.SeverityCritical) {
 				t.Errorf("severity header = %q, want critical", got)
 			}
-			if got := w.Header().Get(blockreason.HeaderRetry); got != string(blockreason.RetryPolicy) {
+			if got := resp.Header.Get(blockreason.HeaderRetry); got != string(blockreason.RetryPolicy) {
 				t.Errorf("retry header = %q, want policy", got)
 			}
-			info, ok := blockreason.FromHeader(w.Header())
-			if w.Code != http.StatusForbidden || !ok || info.RequestID != requestID || info.Reason != "domain_not_allowed" ||
+			info, ok := blockreason.FromHeader(resp.Header)
+			if resp.StatusCode != http.StatusForbidden || !ok || info.RequestID != requestID || info.Reason != "domain_not_allowed" ||
 				info.Layer != scanner.ScannerAllowlist || info.Severity != blockreason.SeverityCritical || info.Retry != blockreason.RetryPolicy {
-				t.Fatalf("status %d, block info %+v, want strict domain policy refusal", w.Code, info)
+				t.Fatalf("status %d, block info %+v, want strict domain policy refusal", resp.StatusCode, info)
 			}
 		})
 	}
