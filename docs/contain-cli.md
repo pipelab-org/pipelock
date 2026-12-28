@@ -267,7 +267,9 @@ If a step fails, `install` runs the undo steps in reverse order. For example, if
 
 If a later step fails, setup restores the owners and groups it changed under the configuration and data directories. Once setup has confirmed that the earlier service was running under the existing proxy account, it keeps the ownership changes that let that service restart. It reports this exception. A service that used a different account gets its earlier file access back.
 
-Setup keeps new log entries and receipts. If an existing managed audit log or receipt stream grew, setup can undo an ownership change after checking that the file still starts with all its original bytes. If setup removes a new proxy account, check any warning about files that still have its user or group ID before reusing those IDs.
+Setup keeps new log entries and receipts. If an existing audit log or receipt stream of the managed service or the service it replaced grew, setup can undo an ownership change after checking that the file still starts with all its original bytes. For the earlier service, this covers its own files at the paths in the managed configuration that setup replaced. A relative receipt directory isn't covered.
+
+Setup doesn't reassign new files the replacement service wrote. If both services kept receipts in the same directory under different accounts, the earlier service can fail to start because it can't read the new ones. Check that it's running. If it isn't, give its account ownership of those receipt files, then start it again. If setup removes a new proxy account, check any warning about files that still have its user or group ID before reusing those IDs.
 
 After `contain rollback` keeps the data, the saved record of operator access can outlast the permission itself. Before granting access again, setup checks for the operator's named entry on the data directory. If removal cleared that entry, a failed reinstall revokes the new grant. The installer doesn't take a snapshot of the host's access control lists. Masks and default entries can remain after removal of the operator's grant.
 

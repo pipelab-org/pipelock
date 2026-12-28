@@ -22,11 +22,14 @@ func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
 		name             string
 		priorUID         uint32
 		newAccount, keep bool
+		restartFails     bool
 	}{
 		{name: "existing proxy", priorUID: 988, keep: true},
 		{name: "ordinary account", priorUID: 1000},
 		{name: "system account", priorUID: 0},
 		{name: "new proxy", priorUID: 988, newAccount: true},
+		{name: "existing proxy restart fails", priorUID: 988, keep: true, restartFails: true},
+		{name: "ordinary account restart fails", priorUID: 1000, restartFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, _ := newPreflightInstallEnv(t)
@@ -61,9 +64,13 @@ func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
 			}
 			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			if tc.restartFails {
+				// systemd can keep retrying a unit whose start job failed.
+				runner.on(argvFor(testSystemctl, "restart", "pipelock"), "start failed", 1, nil)
+			}
 			env.serviceUnitChanged = true
 			enable := stepEnableSystemUnit()
-			if applied, err := enable.apply(t.Context(), env); err != nil || !applied {
+			if applied, err := enable.apply(t.Context(), env); (err != nil) != tc.restartFails || !applied {
 				t.Fatalf("replace service: %t, %v", applied, err)
 			}
 			if err := enable.undo(t.Context(), env); err != nil {

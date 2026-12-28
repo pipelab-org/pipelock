@@ -275,6 +275,7 @@ type installEnv struct {
 	previousProxyUID         string
 	previousServiceUID       string
 	previousAuditLog         string
+	previousRecorderDir      string
 	serviceAuditLog          string
 	deferServiceRestart      bool
 	serviceRestartPending    bool

@@ -270,6 +270,91 @@ func TestInstallUndoAfterServiceHandover(t *testing.T) {
 	}
 }
 
+func TestInstallUndoAfterBrowserDefaultsRewrite(t *testing.T) {
+	env, _, path, record := browserDefaultsEnv(t)
+	installGroupFixture(t, env)
+	defaults := stepWriteAgentBrowserDefaults()
+	if _, err := defaults.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Clean(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The agent can drop the launch flag. The next install adds it again and
+	// replaces the ownership record.
+	writeAgentBrowserConfigFixture(t, path, `{"args": "--mine"}`)
+	own := stepChownToProxy("config", func(e *installEnv) string { return e.configDir })
+	if _, err := own.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := defaults.apply(t.Context(), env); err != nil || !changed {
+		t.Fatalf("expected a new record, changed=%t err=%v", changed, err)
+	}
+	if err := defaults.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(filepath.Clean(record)); err != nil || string(after) != string(before) {
+		t.Fatalf("ownership record was not restored: %q, %v", after, err)
+	}
+	checkInstallGroup(t, record, os.Getegid())
+}
+
+func TestInstallUndoAfterRecorderHandover(t *testing.T) {
+	const shard = "evidence-session-1.jsonl"
+	for _, tc := range []struct {
+		name, path, contents string
+		disabled, otherUID   bool
+		conflict             bool
+	}{
+		{name: "previous recorder", path: "evidence/" + shard, contents: "first\nlast\n"},
+		{name: "previous epoch", path: "evidence/epochs/000001/" + shard, contents: "first\nlast\n"},
+		{name: "managed epoch", path: "recorder/epochs/000001/" + shard, contents: "first\nlast\n", otherUID: true},
+		{name: "rewritten shard", path: "evidence/" + shard, contents: "replacement\n", conflict: true},
+		{name: "ordinary file", path: "evidence/notes.txt", contents: "first\nlast\n", conflict: true},
+		{name: "sibling directory", path: "evidence-old/" + shard, contents: "first\nlast\n", conflict: true},
+		{name: "different owner", path: "evidence/" + shard, contents: "first\nlast\n", otherUID: true, conflict: true},
+		{name: "recorder off", path: "evidence/" + shard, contents: "first\nlast\n", disabled: true, conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			proxy := installGroupFixture(t, env)
+			env.previousServiceUID = strconv.Itoa(os.Geteuid())
+			if tc.otherUID {
+				env.previousServiceUID = strconv.Itoa(os.Geteuid() + 1)
+			}
+			path := filepath.Join(env.dataDir, tc.path)
+			mustWriteFile(t, path, "first\n")
+			mustWriteFile(t, managedPipelockConfigPath(env), "flight_recorder:\n  enabled: "+strconv.FormatBool(!tc.disabled)+
+				"\n  dir: "+filepath.Join(env.dataDir, "evidence")+"\n")
+			mustWriteFile(t, stagedPipelockConfigPath(env), "flight_recorder:\n  enabled: true\n  dir: "+env.recorderDir()+"\n")
+			if _, err := stepPromotePipelockConfig(installOpts{configSource: "updated.yaml"}).apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			own := stepChownToProxy("data", func(e *installEnv) string { return e.dataDir })
+			if _, err := own.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			checkInstallGroup(t, path, proxy)
+			mustWriteFile(t, path, tc.contents)
+			if err := own.undo(t.Context(), env); (err != nil) != tc.conflict {
+				t.Fatalf("expected conflict=%t, got %v", tc.conflict, err)
+			}
+			want := os.Getegid()
+			if tc.conflict {
+				want = proxy
+			}
+			checkInstallGroup(t, path, want)
+			if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != tc.contents {
+				t.Fatalf("evidence changed on undo: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestInstallReportsRetainedOwnership(t *testing.T) {
 	env, _, out := newFakeEnv(t)
 	userID := strconv.Itoa(os.Geteuid())

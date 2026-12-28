@@ -159,6 +159,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.previousProxyUID = ""
 	env.previousServiceUID = ""
 	env.previousAuditLog = ""
+	env.previousRecorderDir = ""
 	env.serviceAuditLog = ""
 	env.serviceReadOnlyPaths = nil
 	if opts.operatorUser != "" {
@@ -1764,12 +1765,14 @@ func (d *installAccessChange) rememberEvidence(env *installEnv, path string) {
 	if !d.original.Mode().IsRegular() || d.mode&0o111 != 0 {
 		return
 	}
-	// On a handover the old process may log one last message as it
-	// stops. Only recognize its own file at the old configured path.
+	// On a handover the old process may write a last log message and close
+	// its receipts as it stops. Only recognize its own files at the old
+	// configured paths. A recorder can keep its shards in epoch directories.
 	uid, known := fileOwnerUID(d.original)
-	previousLog := path == env.previousAuditLog && known && strconv.FormatUint(uint64(uid), 10) == env.previousServiceUID
-	if path != env.serviceAuditLog && !previousLog {
-		if filepath.Dir(path) != env.recorderDir() {
+	previousOwned := known && strconv.FormatUint(uint64(uid), 10) == env.previousServiceUID
+	if path != env.serviceAuditLog && (!previousOwned || path != env.previousAuditLog) {
+		if !pathWithin(env.recorderDir(), path) &&
+			(!previousOwned || env.previousRecorderDir == "" || !pathWithin(env.previousRecorderDir, path)) {
 			return
 		}
 		name := filepath.Base(path)
@@ -2143,10 +2146,18 @@ func stepPromotePipelockConfig(opts installOpts) step {
 				}
 				if env.previousServiceUID != "" {
 					var previous struct {
-						Logging config.LoggingConfig `yaml:"logging"`
+						Logging        config.LoggingConfig `yaml:"logging"`
+						FlightRecorder struct {
+							Enabled bool   `yaml:"enabled"`
+							Dir     string `yaml:"dir"`
+						} `yaml:"flight_recorder"`
 					}
 					if yaml.Unmarshal(existing, &previous) == nil {
 						env.previousAuditLog = env.auditLogPath(previous.Logging)
+						// A relative directory depends on the old unit.
+						if previous.FlightRecorder.Enabled && filepath.IsAbs(previous.FlightRecorder.Dir) {
+							env.previousRecorderDir = filepath.Clean(previous.FlightRecorder.Dir)
+						}
 					}
 				}
 				_, _ = fmt.Fprintf(env.out,
@@ -2508,7 +2519,7 @@ func walkAndChown(env *installEnv, root string, uid, gid int) error {
 
 func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]installedOwnerChange) error {
 	root = filepath.Clean(root)
-	marker := browserCAMarkerPath(env)
+	marker, record := browserCAMarkerPath(env), agentBrowserDefaultsRecordPath(env)
 	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("walk %s: %w", p, err)
@@ -2521,9 +2532,9 @@ func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]in
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		// Only the browser trust step needs this record. It replaces the
-		// marker atomically on rotation and restores it on failure.
-		if p == marker && d.Type().IsRegular() {
+		// Only the root-run browser steps read these ownership records. They
+		// replace them atomically and restore the contents on failure.
+		if (p == marker || p == record) && d.Type().IsRegular() {
 			return nil
 		}
 		if changed != nil {
@@ -3004,10 +3015,12 @@ func stepEnableSystemUnit() step {
 			if !runtimeChanged {
 				return !wasEnabled, nil
 			}
+			// The replacement can run, or keep retrying, after a failed or
+			// interrupted restart. Undo has to stop it then as well.
+			restarted = true
 			if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
 				return true, err
 			}
-			restarted = true
 			env.pendingServiceRestarted = pendingOnlyRestart
 			return true, nil
 		},
