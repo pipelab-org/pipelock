@@ -2480,7 +2480,7 @@ func newInterceptHandler(
 		}
 		removeHopByHopHeaders(r.Header)
 		stripInternalIdentity(r)
-		applyFullResponsePolicy(r.Header, nil)
+		applyFullResponsePolicy(r, nil)
 		if !admitInterceptTaint(ic, w, &interceptBodyBytes, interceptTaintAdmissionOptions{request: r, logContext: actx, actionID: actionID, wrapReceipt: withInterceptRedaction}) {
 			return
 		}

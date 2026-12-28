@@ -3649,8 +3649,8 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 // (including CONNECT and /fetch inbound headers) cannot earn method-bound grants.
 type headerDLPMethodKey struct{}
 
-// headerDLPReverseKey marks a header scan on the reverse proxy, which strips
-// fewer headers than the forward and intercepting proxies.
+// headerDLPReverseKey carries the reverse proxy method for predicting which
+// headers reach the origin. It does not grant method-bound DLP exceptions.
 type headerDLPReverseKey struct{}
 
 // headerDLPSentOnlyKey limits a header scan to the bytes sent upstream.
@@ -3658,7 +3658,7 @@ type headerDLPSentOnlyKey struct{}
 
 // sentRequestHeaders returns the client's headers that go on to the upstream,
 // using the same helpers that strip them from the outgoing request.
-func sentRequestHeaders(headers http.Header, reverse bool) http.Header {
+func sentRequestHeaders(headers http.Header, method string, reverse bool) http.Header {
 	out := make(http.Header, len(headers))
 	for name, values := range headers {
 		canonical := http.CanonicalHeaderKey(name)
@@ -3675,7 +3675,7 @@ func sentRequestHeaders(headers http.Header, reverse bool) http.Header {
 	} else {
 		stripClientIdentityHeaders(out)
 	}
-	applyFullResponsePolicy(out, nil)
+	applyFullResponsePolicy(&http.Request{Method: method, Header: out}, nil)
 	for _, name := range []string{"Host", "Content-Length", "Accept-Encoding"} {
 		out.Del(name)
 	}
@@ -3743,10 +3743,13 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		result.CredentialAudienceReceiptErr = audienceErr
 	}()
 	rewritten := rewrittenRequestHeaders(headers)
-	reverse, _ := ctx.Value(headerDLPReverseKey{}).(bool)
-	sentOnly, _ := ctx.Value(headerDLPSentOnlyKey{}).(bool)
-	sent := sentRequestHeaders(headers, reverse)
 	requestMethod, _ := ctx.Value(headerDLPMethodKey{}).(string)
+	sentMethod, reverse := ctx.Value(headerDLPReverseKey{}).(string)
+	if !reverse {
+		sentMethod = requestMethod
+	}
+	sentOnly, _ := ctx.Value(headerDLPSentOnlyKey{}).(bool)
+	sent := sentRequestHeaders(headers, sentMethod, reverse)
 	matchedHeaders := map[string]struct{}{}
 	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
 		matches, allows := sc.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, requestMethod)

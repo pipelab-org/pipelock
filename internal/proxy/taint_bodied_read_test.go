@@ -308,7 +308,7 @@ func TestInterceptTaintBodiedGETHostileExactPermission(t *testing.T) {
 	responseencoding.RequestIdentity(approvedReq.Header)
 	removeHopByHopHeaders(approvedReq.Header)
 	stripInternalIdentity(approvedReq)
-	applyFullResponsePolicy(approvedReq.Header, nil)
+	applyFullResponsePolicy(approvedReq, nil)
 	action := forwardRequestTaskAction(approvedReq, []byte("approved notes"))
 	if err := shared.installTaskPermission(shared.TaskSnapshot().CurrentTaskID, session.TaskPermission{
 		Action:    action,
@@ -769,7 +769,7 @@ func TestTaintLateExactGrantSurvivesEnvelopeInjection(t *testing.T) {
 		twin.Header.Set("Content-Type", "text/plain")
 		stripInternalIdentity(twin)
 		removeHopByHopHeaders(twin.Header)
-		applyFullResponsePolicy(twin.Header, nil)
+		applyFullResponsePolicy(twin, nil)
 		responseencoding.RequestIdentity(twin.Header)
 		if err := rec.installTaskPermission(rec.TaskSnapshot().CurrentTaskID, session.TaskPermission{Action: forwardRequestTaskAction(twin, body), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 			t.Fatal(err)
@@ -974,7 +974,7 @@ func TestForwardTaintLiveRequirementBindsFullBody(t *testing.T) {
 			twin.Header.Set("Content-Type", "text/plain")
 			stripInternalIdentity(twin)
 			removeHopByHopHeaders(twin.Header)
-			applyFullResponsePolicy(twin.Header, nil)
+			applyFullResponsePolicy(twin, nil)
 			responseencoding.RequestIdentity(twin.Header)
 			if err := base.installTaskPermission(base.TaskSnapshot().CurrentTaskID, session.TaskPermission{Action: forwardRequestTaskAction(twin, []byte(tc.grant)), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 				t.Fatal(err)

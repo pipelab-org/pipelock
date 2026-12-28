@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 func TestFullResponsePolicyTransports(t *testing.T) {
@@ -177,7 +179,7 @@ func TestFullResponsePolicyTransports(t *testing.T) {
 
 func TestFullResponsePolicyWebSocketUpgrade(t *testing.T) {
 	headers := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "If-None-Match": {`"origin"`}, "Range": {"bytes=0-3"}}
-	if !applyFullResponsePolicy(headers, nil) || !applyFullResponsePolicy(nil, &http.Response{StatusCode: http.StatusSwitchingProtocols}) {
+	if !applyFullResponsePolicy(&http.Request{Method: http.MethodGet, Header: headers}, nil) || !applyFullResponsePolicy(nil, &http.Response{StatusCode: http.StatusSwitchingProtocols}) {
 		t.Fatal("WebSocket upgrade refused by full-response policy")
 	}
 	if headers.Get("Connection") != "Upgrade" || headers.Get("Upgrade") != "websocket" {
@@ -264,6 +266,7 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 	full := "PART " + marker
 	type originObs struct {
 		rangeVals []string
+		ifNone    []string
 		ifMatch   string
 		ifUnmod   string
 		acceptEnc string
@@ -277,7 +280,15 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 			mode        string
 			wantStatus  int
 			wantIfMatch bool
+			keepIfNone  bool
 		}{
+			{name: "conditional query needs full reply", method: session.HTTPMethodQuery, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "query", wantStatus: http.StatusOK},
+			{name: "create only put", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
+			{name: "matching post", method: http.MethodPost, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
+			{name: "nonmatching delete", method: http.MethodDelete, headers: http.Header{"If-None-Match": {`"old"`, `"older"`}}, mode: "full-ok", wantStatus: http.StatusOK, keepIfNone: true},
+			{name: "conditional patch reply scanned", method: http.MethodPatch, headers: http.Header{"If-None-Match": {"*"}}, mode: "412-marker", wantStatus: http.StatusForbidden, keepIfNone: true},
+			{name: "conditional put unexpected 304", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "304-body", wantStatus: http.StatusForbidden, keepIfNone: true},
+			{name: "conditional put unexpected 206", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "always-206-clean", wantStatus: http.StatusForbidden, keepIfNone: true},
 			{name: "if-match kept and full body scanned", method: http.MethodGet, headers: http.Header{"If-Match": {`"other"`}}, mode: "if-match-412", wantStatus: http.StatusForbidden, wantIfMatch: true},
 			{name: "if-unmodified-since kept", method: http.MethodGet, headers: http.Header{"If-Unmodified-Since": {"Wed, 01 Oct 2025 12:00:00 GMT"}}, mode: "full-marker", wantStatus: http.StatusForbidden},
 			{name: "post range stripped", method: http.MethodPost, headers: http.Header{"Range": {"bytes=0-3"}}, mode: "full-ok", wantStatus: http.StatusOK},
@@ -298,6 +309,7 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					obs <- originObs{
 						rangeVals: append([]string(nil), r.Header.Values("Range")...),
+						ifNone:    slices.Clone(r.Header.Values("If-None-Match")),
 						ifMatch:   r.Header.Get("If-Match"),
 						ifUnmod:   r.Header.Get("If-Unmodified-Since"),
 						acceptEnc: r.Header.Get("Accept-Encoding"),
@@ -307,6 +319,19 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 					w.Header().Set("ETag", `"origin"`)
 					w.Header().Set("Cache-Control", "public, max-age=60")
 					switch tc.mode {
+					case "query":
+						if r.Header.Get("If-None-Match") == `"origin"` {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+						_, _ = io.WriteString(w, "query results")
+					case "existing":
+						if tag := r.Header.Get("If-None-Match"); tag == "*" || tag == `"origin"` {
+							w.WriteHeader(http.StatusPreconditionFailed)
+							_, _ = io.WriteString(w, "already exists")
+							return
+						}
+						w.WriteHeader(http.StatusOK)
 					case "always-206-clean":
 						w.Header().Set("Content-Range", "bytes 0-3/24")
 						w.Header().Set("Vary", "Accept-Encoding")
@@ -414,12 +439,27 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				seen := <-obs
+				var seen originObs
+				select {
+				case seen = <-obs:
+				default:
+					t.Fatalf("request did not reach origin: status=%d", resp.StatusCode)
+				}
 				if seen.method != tc.method || seen.acceptEnc != "identity" {
 					t.Errorf("upstream method/encoding = %s/%s", seen.method, seen.acceptEnc)
 				}
 				if seen.ifUnmod != tc.headers.Get("If-Unmodified-Since") {
 					t.Error("upstream lost If-Unmodified-Since")
+				}
+				var wantIfNone []string
+				if tc.keepIfNone {
+					wantIfNone = tc.headers.Values("If-None-Match")
+				}
+				if !slices.Equal(seen.ifNone, wantIfNone) {
+					t.Errorf("upstream If-None-Match = %q, want %q", seen.ifNone, wantIfNone)
+				}
+				if tc.mode == "existing" && (string(body) != "already exists" || resp.Header.Get(blockreason.HeaderReason) != "") {
+					t.Errorf("expected the origin's precondition failure, got %d %q", resp.StatusCode, body)
 				}
 				var parsed struct {
 					Error   string `json:"error"`

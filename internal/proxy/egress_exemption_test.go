@@ -217,6 +217,33 @@ func connectWithHeader(t *testing.T, p *Proxy, target, value string) int {
 	return resp.StatusCode
 }
 
+func runRequiredInterceptExemption(t *testing.T, reject bool, request func(string) *http.Request) exemptOutcome {
+	t.Helper()
+	p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+		cfg.FlightRecorder.RequireReceipts = true
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.RequestBodyScanning.ScanHeaders = true
+		cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+		cfg.RequestBodyScanning.Action = config.ActionBlock
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+		disableBenignMarker(cfg)
+	})
+	ic.Scanner = scanner.MustNew(ic.Config)
+	t.Cleanup(ic.Scanner.Close)
+	p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+	run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, reject)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request(target))
+	out := exemptOutcome{code: w.Code}
+	if w.Body.String() == "reference material" {
+		out.hits = 1
+	}
+	if !reject {
+		out.ds = httpDecisions(t, run, dir, 1)
+	}
+	return out
+}
+
 // Each path must let an exempt value through with a signed record, and refuse
 // it when receipts are required and the record can't be written.
 func TestRequiredReceiptsCoverExemptions(t *testing.T) {
@@ -250,6 +277,15 @@ func TestRequiredReceiptsCoverExemptions(t *testing.T) {
 				return w.Code
 			})
 		}},
+		{"forward_write_condition", httpHeaders, ev.TransportForward, ev.ByteFormOriginal, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredExemption(t, reject, disableBenignMarker, func(p *Proxy, target string) int {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, target, nil)
+				req.Header.Set("If-None-Match", `"`+httpMarker+`"`)
+				w := httptest.NewRecorder()
+				p.handleForwardHTTP(w, req)
+				return w.Code
+			})
+		}},
 		{"fetch_header", httpHeaders, ev.TransportFetch, ev.ByteFormNone, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
 			return runRequiredExemption(t, reject, disableBenignMarker, func(p *Proxy, target string) int {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(target), nil)
@@ -265,29 +301,18 @@ func TestRequiredReceiptsCoverExemptions(t *testing.T) {
 			})
 		}},
 		{"intercept_body", httpBodyOriginal, ev.TransportIntercept, ev.ByteFormOriginal, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
-			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
-				cfg.FlightRecorder.RequireReceipts = true
-				cfg.RequestBodyScanning.Enabled = true
-				cfg.RequestBodyScanning.Action = config.ActionBlock
-				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
-				disableBenignMarker(cfg)
+			return runRequiredInterceptExemption(t, reject, func(target string) *http.Request {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(httpMarker))
+				req.Header.Set("Content-Type", "text/plain")
+				return req
 			})
-			ic.Scanner = scanner.MustNew(ic.Config)
-			t.Cleanup(ic.Scanner.Close)
-			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
-			run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, reject)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(httpMarker))
-			req.Header.Set("Content-Type", "text/plain")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			out := exemptOutcome{code: w.Code}
-			if w.Body.String() == "reference material" {
-				out.hits = 1
-			}
-			if !reject {
-				out.ds = httpDecisions(t, run, dir, 1)
-			}
-			return out
+		}},
+		{"intercept_write_condition", httpHeaders, ev.TransportIntercept, ev.ByteFormOriginal, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredInterceptExemption(t, reject, func(target string) *http.Request {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, target, nil)
+				req.Header.Set("If-None-Match", `"`+httpMarker+`"`)
+				return req
+			})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -345,7 +370,7 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 	cfg.RequestBodyScanning.Enabled = true
 	cfg.RequestBodyScanning.ScanHeaders = true
 	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeSensitive
-	cfg.RequestBodyScanning.SensitiveHeaders = []string{"Authorization", "Upgrade", "X-Api-Key"}
+	cfg.RequestBodyScanning.SensitiveHeaders = []string{"Authorization", "Upgrade", "X-Api-Key", "If-None-Match"}
 	disableBenignMarker(cfg)
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -356,6 +381,7 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 		want    []string
 	}{
 		{"sent", http.Header{"Authorization": {httpMarker}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
+		{"stripped_validator", http.Header{"If-None-Match": {`"` + httpMarker + `"`}}, nil},
 		{"stripped", http.Header{"Connection": {"Authorization"}, "Authorization": {httpMarker}}, nil},
 		{"stripped_beside_clean_header", http.Header{"Connection": {"Authorization"}, "Authorization": {httpMarker}, "X-Api-Key": {"plain"}}, nil},
 		{"stripped_and_also_sent", http.Header{"Connection": {"Authorization"}, "Authorization": {httpMarker}, "X-Api-Key": {httpMarker}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
@@ -375,7 +401,7 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 			var observed httpEgressObservation
 			ctx := observed.withContext(t.Context())
 			if strings.HasPrefix(tc.name, "reverse_") {
-				ctx = context.WithValue(ctx, headerDLPReverseKey{}, true)
+				ctx = context.WithValue(ctx, headerDLPReverseKey{}, http.MethodGet)
 			}
 			if got := scanRequestHeadersForTarget(ctx, tc.headers, cfg, sc, sigV4HeaderAWSTarget); got != nil && !got.Clean {
 				t.Fatalf("headers were not clean: %+v", got)
@@ -443,7 +469,7 @@ func TestSentRequestHeadersMatchTheUpstream(t *testing.T) {
 			if got == nil {
 				t.Fatalf("nothing reached the upstream: %d %s", w.Code, w.Body)
 			}
-			want := sentRequestHeaders(client, reverse)
+			want := sentRequestHeaders(client, req.Method, reverse)
 			for name := range client {
 				received := got[http.CanonicalHeaderKey(name)]
 				if name == "Accept-Encoding" || name == "Connection" {
@@ -891,9 +917,10 @@ func TestRedirectHeaderExemptionIsRecorded(t *testing.T) {
 // Its URL check ignores exempt_domains, so an exempt URL value is refused anyway.
 func TestReverseProxyRefusesUnrecordedExemption(t *testing.T) {
 	for _, tc := range []struct {
-		name, method, header, body string
+		name, method, header, value, body string
 	}{
-		{name: "header", method: http.MethodGet, header: httpMarker},
+		{name: "header", method: http.MethodGet, header: "X-Note", value: httpMarker},
+		{name: "write condition", method: http.MethodPut, header: "If-None-Match", value: `"` + httpMarker + `"`},
 		{name: "body", method: http.MethodPost, body: httpMarker},
 	} {
 		for _, writerWorks := range []bool{true, false} {
@@ -909,7 +936,7 @@ func TestReverseProxyRefusesUnrecordedExemption(t *testing.T) {
 				req := httptest.NewRequestWithContext(t.Context(), tc.method, "/", strings.NewReader(tc.body))
 				req.Header.Set("Content-Type", "text/plain")
 				if tc.header != "" {
-					req.Header.Set("X-Note", tc.header)
+					req.Header.Set(tc.header, tc.value)
 				}
 				w := httptest.NewRecorder()
 				rp.ServeHTTP(w, req)
