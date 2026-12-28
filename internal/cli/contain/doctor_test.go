@@ -715,10 +715,14 @@ func TestCheckDNSFailure(t *testing.T) {
 	})
 	t.Run("unattributed nonzero exits are unknown", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			out  string
-			code int
+			name         string
+			out          string
+			code         int
+			bundleAdvice bool
 		}{
+			{name: "missing CA file", out: "curl: file provided to --cacert does not exist", code: 2, bundleAdvice: true},
+			{name: "unreadable CA file", out: "curl: (77) could not load\n000", code: 77, bundleAdvice: true},
+			{name: "other startup error", out: "curl: (2) failed initialization", code: 2},
 			{name: "proxy unavailable", out: "curl: (7) Failed to connect\n000", code: 7},
 			{name: "TLS failure after CONNECT", out: "curl: (35) TLS error\n200", code: 35},
 			{name: "proxy authentication required", out: "curl: (56) CONNECT failed\n407", code: 56},
@@ -733,6 +737,10 @@ func TestCheckDNSFailure(t *testing.T) {
 				res := checkDNSFailure(context.Background(), env)
 				if res.status != statusUnknown || res.class != classInfra {
 					t.Fatalf("got status=%q class=%q detail=%q", res.status, res.class, res.detail)
+				}
+				if strings.Contains(res.remediation, "ca-refresh") != tc.bundleAdvice ||
+					strings.Contains(res.remediation, env.caBundlePath) != tc.bundleAdvice {
+					t.Errorf("unexpected DNS probe advice: %s", res.remediation)
 				}
 			})
 		}

@@ -838,6 +838,15 @@ func (env *doctorEnv) curlProxyArgsWithWriteOut(url, writeOut string) []string {
 	}
 }
 
+// Some curl versions reject a missing CA file while reading their options.
+// Exit 2 covers other startup errors too, so require the option's name.
+func (env *doctorEnv) curlBundleRemedy(out string, code int) string {
+	if code == 77 || (code == 2 && strings.Contains(out, "--cacert")) {
+		return "check that the agent can read a valid CA bundle at " + env.caBundlePath + ". To rebuild it, run pipelock contain ca-refresh"
+	}
+	return ""
+}
+
 // trailingHTTPCode extracts curl's `-w %{http_code}` value, which is the last
 // whitespace-separated token (sudo/PAM warnings merged from stderr can precede
 // it). Returns (code, true) when a numeric code is present.
@@ -922,17 +931,14 @@ func checkCurlThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if isSudoTargetCommandMissing(out) {
 		return skip("curl not available for the agent", "install curl on the host")
 	}
-	switch {
-	case code == 60:
+	if code == 60 {
 		return fail(classInfra,
 			fmt.Sprintf("curl could not verify the TLS certificate (exit 60): %s", oneLine(out)),
 			"check the certificate for "+env.probeDestination()+" and the trusted CA bundle. If the Pipelock CA changed, run pipelock contain ca-refresh")
-	// Some curl versions reject a missing CA file while reading their options.
-	// Exit 2 covers other startup errors too, so require the option's name.
-	case code == 77, code == 2 && strings.Contains(out, "--cacert"):
+	}
+	if remedy := env.curlBundleRemedy(out, code); remedy != "" {
 		return fail(classInfra,
-			fmt.Sprintf("curl could not read the CA bundle (exit %d): %s", code, oneLine(out)),
-			"check that the agent can read a valid CA bundle at "+env.caBundlePath+". To rebuild it, run pipelock contain ca-refresh")
+			fmt.Sprintf("curl could not read the CA bundle (exit %d): %s", code, oneLine(out)), remedy)
 	}
 	return env.clientProbeResult("curl", "the proxy", out, code)
 }
@@ -1058,16 +1064,20 @@ func checkDNSFailure(ctx context.Context, env *doctorEnv) doctorResult {
 			return pass(fmt.Sprintf("proxy CONNECT returned HTTP %d for the unresolvable host (upstream dial failed, curl exit %d)", connectCode, code))
 		}
 	}
+	remedy := dnsFailureRemedy(reason, layer)
 	observedReason := string(reason)
 	if headers == nil {
 		observedReason = "unavailable"
+		if advice := env.curlBundleRemedy(out, code); advice != "" {
+			remedy = advice
+		}
 	} else if len(reasons) == 0 {
 		observedReason = "none"
 	}
 	return unknown(
 		fmt.Sprintf("DNS-failure probe was inconclusive (curl exit %d, proxy CONNECT status %s, block reason %q, layer %q)",
 			code, formatObservedHTTPCode(connectCode, ok), observedReason, layer),
-		dnsFailureRemedy(reason, layer))
+		remedy)
 }
 
 // connectResponseHeaders reads the first response block (CONNECT), skipping

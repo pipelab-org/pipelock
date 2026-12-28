@@ -679,7 +679,7 @@ Read the client result and the direct network check separately. For example, the
 
 If a client reports an error, check the requested URL and gateway health (check 1), then compare the error with the logs. For a custom `--url`, the advice identifies the destination. The client's own error can include more of the URL. For example, Python's standard library can report a missing page as an exception.
 
-Curl exit 60 means certificate verification failed. Exit 77 means curl couldn't read the certificate authority bundle. Some curl versions report a missing bundle with exit 2 instead. Check that the agent can read the configured file. To rebuild it, run `sudo pipelock contain ca-refresh`.
+Curl exit 60 means certificate verification failed. Exit 77 means curl couldn't read the certificate authority bundle. Some curl versions report a missing bundle with exit 2 instead. If curl stops before contacting the proxy, the DNS check (check 5) stays inconclusive. Check that the agent can read the configured file. To rebuild it, run `sudo pipelock contain ca-refresh`.
 
 The optional `class` field gives context when a check can identify a cause or offer a compatibility hint. `infra` means a local setup problem, a certificate problem or a check that couldn't get enough evidence. `proxy-compat` is the hint from check 6. An unclassified failure still counts toward exit code 1.
 
