@@ -1111,8 +1111,9 @@ func newInterceptHandler(
 					resourceUsed = true
 					// Keep the provenance with the decision that consumed the
 					// permission. Eviction during the rest of the rescan or its
-					// receipt must not promote this request to a fresh root.
-					issuerProof.derived = true
+					// receipt must not promote this request to a fresh root. A
+					// file only its own origin declared is a root already.
+					issuerProof.derived = !store.ownFileOnly(session, r.URL)
 					allowed = true
 					return true
 				})

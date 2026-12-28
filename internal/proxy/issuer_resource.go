@@ -115,6 +115,33 @@ func (s *issuerQueryStore) rememberDerivedPath(session string, target *url.URL, 
 	s.appendDigestLocked(s.derivedPaths, session, digest, now)
 }
 
+// rememberOwnFile records a file a clean root page declared on its own origin
+// past its link budget. The origin vouches for its own file as it does for a
+// link, so a response served from it stays a root.
+func (s *issuerQueryStore) rememberOwnFile(session string, target *url.URL, now time.Time) {
+	if s == nil || session == "" {
+		return
+	}
+	digest, ok := s.pathDigest(target)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disabled || s.retired {
+		return
+	}
+	s.appendDigestLocked(s.ownFiles, session, digest, now)
+}
+
+// resourceListedLocked reports whether any declaration covers digest: by
+// another origin, by a derived response, or by the page's own origin. The
+// caller holds the ledger lock.
+func (s *issuerQueryStore) resourceListedLocked(session string, digest [32]byte) bool {
+	return digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) ||
+		digestListed(s.ownFiles[session], digest)
+}
+
 // resourcePathIssued reports whether target's exact path was declared as a
 // resource, directly or by a response reached through such a declaration.
 func (s *issuerQueryStore) resourcePathIssued(session string, target *url.URL) bool {
@@ -130,7 +157,7 @@ func (s *issuerQueryStore) resourcePathIssued(session string, target *url.URL) b
 	if s.disabled || s.retired {
 		return false
 	}
-	if digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) {
+	if s.resourceListedLocked(session, digest) {
 		s.used[session] = time.Now()
 		return true
 	}
@@ -154,7 +181,7 @@ func (s *issuerQueryStore) resourcePathIssuedContext(ctx context.Context, sessio
 			s.mu.Unlock()
 			return false
 		}
-		if digestListed(s.resources[session], digest) || digestListed(s.derivedPaths[session], digest) {
+		if s.resourceListedLocked(session, digest) {
 			s.used[session] = time.Now()
 			s.mu.Unlock()
 			return true
@@ -298,6 +325,19 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		return noop
 	}
 	return sync.OnceFunc(func() { store.finishIssuedRedirectDelivery(session, d) })
+}
+
+// ownFileOnly reports whether the page's own origin is the only one that
+// declared target. Lost evidence answers false, which keeps the request derived.
+func (s *issuerQueryStore) ownFileOnly(session string, target *url.URL) bool {
+	digest, ok := s.pathDigest(target)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.disabled && !s.retired && digestListed(s.ownFiles[session], digest) &&
+		!digestListed(s.resources[session], digest) && !digestListed(s.derivedPaths[session], digest)
 }
 
 // resourceDerived reports whether target is known only through cross-origin
@@ -467,8 +507,9 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 // document has at least as many links as one response may record. Past that
 // point a declared file has no same-origin link evidence, so a browser would be
 // refused files the page itself named. The caller spends what other origins
-// left of the declared-resource budget on them and records them as declared
-// resources: link evidence, and everything that reads it, stays as it was.
+// left of the declared-resource budget on them and records them apart, as the
+// origin's own files: link evidence, resource evidence, and everything that
+// reads either stays as it was.
 //
 // It scores at most issuerCookieMaxEntries distinct paths, the most one caller
 // can hold, so a page of cheap references can't buy unbounded scoring.

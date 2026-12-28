@@ -116,6 +116,11 @@ type issuerQueryStore struct {
 	// cross-origin permission into a fresh root.
 	resources    map[string][][32]byte
 	derivedPaths map[string][][32]byte
+	// ownFiles holds files a root page declared on its own origin after its
+	// link budget ran out (lateSameOriginFiles). They get a declared resource's
+	// narrow relief, but they aren't a grant from another origin, so
+	// resourceDerived never reads them.
+	ownFiles map[string][][32]byte
 	// documents holds keyed digests of the origins that served the session an
 	// HTML document. A request's page-origin value is accepted only for an
 	// origin in this list, so a header the agent wrote cannot name one.
@@ -172,6 +177,7 @@ func newIssuerQueryGeneration(ledger *issuerIDLedger, numericLedger *issuerNumer
 		urls:           make(map[string][][32]byte),
 		resources:      make(map[string][][32]byte),
 		derivedPaths:   make(map[string][][32]byte),
+		ownFiles:       make(map[string][][32]byte),
 		documents:      make(map[string][][32]byte),
 		locations:      make(map[string][]issuedLocationEntry),
 		ids:            make(map[string]*issuerIDCache),
@@ -279,6 +285,7 @@ func (s *issuerQueryStore) admitSessionLocked(session string) {
 	delete(s.urls, oldest)
 	delete(s.resources, oldest)
 	delete(s.derivedPaths, oldest)
+	delete(s.ownFiles, oldest)
 	delete(s.documents, oldest)
 	delete(s.locations, oldest)
 	// ID history has its own bounded admission and must outlive query LRU
@@ -957,7 +964,7 @@ func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Respon
 			// Last, because this scores paths: a client can follow a link as
 			// soon as the page arrives.
 			for _, file := range lateSameOriginFiles(body, len(links), resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses) {
-				store.rememberResource(session, file, time.Now())
+				store.rememberOwnFile(session, file, time.Now())
 			}
 		}
 		return

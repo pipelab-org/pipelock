@@ -1142,7 +1142,7 @@ func TestLateSameOriginFilesLeaveOtherEvidenceAlone(t *testing.T) {
 		return fmt.Sprintf(`<img src="%s/img/%03dZk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif">`, host, i)
 	}
 	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
-	type evidence struct{ paths, urls, resources [][32]byte }
+	type evidence struct{ paths, urls, resources, own [][32]byte }
 	record := func(t *testing.T, tail string) (evidence, *issuerQueryStore) {
 		store, ic := newResourceStore(t)
 		// One key, so digests compare across stores.
@@ -1150,7 +1150,7 @@ func TestLateSameOriginFilesLeaveOtherEvidenceAlone(t *testing.T) {
 		recordProducer(t, ic, lateFileOrigin+"/", "text/html", longPage(issuerCookieMaxSetCookies, tail), issuerDeliveryProof{cleanEnforced: true})
 		store.mu.Lock()
 		defer store.mu.Unlock()
-		return evidence{store.paths[session], store.urls[session], store.resources[session]}, store
+		return evidence{store.paths[session], store.urls[session], store.resources[session], store.ownFiles[session]}, store
 	}
 	var late, other strings.Builder
 	for i := range issuerCookieMaxSetCookies {
@@ -1164,8 +1164,8 @@ func TestLateSameOriginFilesLeaveOtherEvidenceAlone(t *testing.T) {
 	if len(plain.paths) != issuerCookieMaxSetCookies || !reflect.DeepEqual(plain.paths, mixed.paths) || !reflect.DeepEqual(plain.urls, mixed.urls) {
 		t.Errorf("late files changed link evidence: %d paths and %d URLs, was %d and %d", len(mixed.paths), len(mixed.urls), len(plain.paths), len(plain.urls))
 	}
-	if len(mixed.resources) != issuerCookieMaxSetCookies {
-		t.Errorf("declared %d resources, want the budget of %d", len(mixed.resources), issuerCookieMaxSetCookies)
+	if len(mixed.resources) != 10 || len(mixed.resources)+len(mixed.own) != issuerCookieMaxSetCookies {
+		t.Errorf("declared %d files on another origin and %d late files, want 10 inside a budget of %d", len(mixed.resources), len(mixed.own), issuerCookieMaxSetCookies)
 	}
 	for i := range 10 {
 		target := mustIssuerQueryURL(t, fmt.Sprintf("%s/img/%03dZk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif", resourceCDN, i))
@@ -1287,5 +1287,26 @@ func TestResourcePendingDeliveryLateFilesWithLocation(t *testing.T) {
 				t.Errorf("recorded=%v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A late file on the page's own origin is that origin's root, as a link is. One
+// that another origin also declared stays derived, as it was before.
+func TestLateSameOriginFileProvenance(t *testing.T) {
+	const sheet = "/css/Ty72nR5wS8yU9cO3dM6xQ2zI7eG4hK1tRb8Vf0UoWc5Y.css"
+	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+	target := mustIssuerQueryURL(t, lateFileOrigin+sheet)
+	clean := issuerDeliveryProof{cleanEnforced: true}
+	store, ic := newResourceStore(t)
+	recordProducer(t, ic, lateFileOrigin+"/", "text/html", longPage(issuerCookieMaxSetCookies, `<link rel="stylesheet" href="`+sheet+`">`), clean)
+	if !store.resourcePathIssued(session, target) || store.resourceDerived(session, target) || !store.ownFileOnly(session, target) {
+		t.Error("a late file on the page's own origin was not a root")
+	}
+	recordProducer(t, ic, "https://other.vendor.example/", "text/html", `<link rel="stylesheet" href="`+lateFileOrigin+sheet+`">`, clean)
+	if !store.resourceDerived(session, target) || store.ownFileOnly(session, target) {
+		t.Error("another origin's declaration stopped making the file derived")
+	}
+	if next := store.nextGeneration(); next.resourcePathIssued(session, target) || store.ownFileOnly(session, target) {
+		t.Error("late file evidence outlived its generation")
 	}
 }
