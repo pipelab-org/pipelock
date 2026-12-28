@@ -100,6 +100,7 @@ const (
 	UnboundNotModifiedResponseReason = "unbound not-modified response; request the complete resource"
 	WebSocketCapacityReason          = "too many active WebSocket connections"
 	EgressPolicyReloadedReason       = "egress policy reloaded; reconnect required"
+	WebSocketEvidenceReason          = "WebSocket evidence unavailable"
 )
 
 // IncompleteFileGovernedSuffix is the terminal clause of an unread-upload
@@ -1157,9 +1158,15 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		}
 		return GuidanceFor(label)
 	case AuditReceiptEmission:
-		if reason == EgressPolicyReloadedReason {
+		switch reason {
+		case EgressPolicyReloadedReason:
 			return RemediationGuidance{
 				OperatorKnob: "The connection was opened under an older policy. Reconnect and send the request again.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		case WebSocketEvidenceReason:
+			return RemediationGuidance{
+				OperatorKnob: "Pipelock must record evidence for this connection and could not. Reconnect, because the policy may have changed. If it still fails, check that the evidence storage works and that its authorization covers this connection. Check what the destination received before sending messages again.",
 				AgentReason:  auditRuntimeAgentReason,
 			}, true
 		}

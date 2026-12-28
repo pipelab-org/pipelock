@@ -608,7 +608,7 @@ func (c *wsUpgradeWrite) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
-const wsEvidenceUnavailable = "WebSocket evidence unavailable"
+const wsEvidenceUnavailable = scanner.WebSocketEvidenceReason
 
 func (r *wsRelay) refuseWSEgress() bool {
 	if !r.egress.refused() {

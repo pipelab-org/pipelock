@@ -543,6 +543,7 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"baseline deviation", AuditSessionAnomaly, "baseline_deviation", "pipelock baseline show"},
 		{"domain burst", AuditSessionAnomaly, "ip_domain_burst", "session_profiling.domain_burst"},
 		{"stale egress policy", AuditReceiptEmission, EgressPolicyReloadedReason, "Reconnect and send the request again"},
+		{"websocket evidence", AuditReceiptEmission, WebSocketEvidenceReason, "check that the evidence storage works"},
 		{"receipt not written", AuditReceiptEmission, "receipt emission failed", "receipt sink/key"},
 		{"frozen tool is airlock", AuditFrozenTool, "tool not in frozen inventory", "airlock.timers"},
 		{"released tool scanning inspection", AuditToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},
