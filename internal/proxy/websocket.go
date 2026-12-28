@@ -413,7 +413,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected WebSocket: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportWS, requestID)
-		p.logEarlyRefusal(r, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID, agent: agent})
+		p.logEarlyRefusal(earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -439,7 +439,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportWS, requestID)
-		p.logEarlyRefusal(r, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID, agent: agent})
+		p.logEarlyRefusal(earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -645,6 +645,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if sr.capacityDenied {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordWSBlocked()
+		} else {
+			logSessionProfilingRefusal(log, clientIP, requestID, sr.Detail)
 		}
 		emitWebSocketReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
@@ -712,7 +714,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Check connection semaphore.
 	sem := getWSSemaphore(cfg.WebSocketProxy.MaxConcurrentConnections)
 	if !sem.TryAcquire() {
-		log.LogBlockedDetail(actx, scanner.ScannerRateLimit, scanner.WebSocketCapacityReason, audit.BlockDetail{Class: audit.BlockClassProtective})
+		log.LogBlockedDetail(audit.NewClientRequestLogContext("", clientIP, requestID), scanner.ScannerRateLimit, scanner.WebSocketCapacityReason, audit.BlockDetail{Class: audit.BlockClassProtective})
 		writeBlockedError(w,
 			blockInfoFor(blockreason.RateLimit, scanner.ScannerRateLimit).WithRequestID(requestID),
 			scanner.WebSocketCapacityReason, http.StatusServiceUnavailable)
@@ -809,6 +811,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			info, status := headerSR.blockResponse()
 			if headerSR.capacityDenied {
 				log.LogBlocked(actx, sessionCapacityLayer, headerSR.Detail)
+			} else {
+				logSessionProfilingRefusal(log, clientIP, requestID, headerSR.Detail)
 			}
 			p.metrics.RecordWSBlocked()
 			emitWebSocketReceipt(receipt.EmitOpts{

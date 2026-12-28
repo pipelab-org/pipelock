@@ -810,7 +810,10 @@ func explainEventIsBlocking(eventName, action string, raw map[string]any) bool {
 // how a finding is treated, and the finding has its own line.
 func explainEventVerdict(raw map[string]any) string {
 	if eventFieldString(raw, "event") == string(audit.EventAdaptiveUpgrade) && eventFieldString(raw, "scanner") == scanner.AuditSessionDeny {
-		return eventFieldString(raw, "to_action")
+		if eventFieldString(raw, "to_action") == config.ActionBlock {
+			return config.ActionBlock
+		}
+		return ""
 	}
 	return firstEventField(raw, "action", "verdict", "decision")
 }

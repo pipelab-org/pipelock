@@ -1485,3 +1485,11 @@ func TestExplainEvent_LockedSessionIsARefusal(t *testing.T) {
 		t.Fatalf("err = %v: %s", err, out)
 	}
 }
+
+func TestExplainEvent_LockedSessionRejectsUnexpectedTransition(t *testing.T) {
+	log := writeAuditLines(t, `{"event":"adaptive_upgrade","scanner":"session_deny","to_action":"allow","request_id":"unexpected","time":"2026-03-01T09:30:00Z"}`)
+	report := recentJSON(t, "--log", log)
+	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown {
+		t.Fatalf("unexpected session transition must be unknown: %+v", report.Events)
+	}
+}

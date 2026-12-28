@@ -1013,7 +1013,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		}, true
 	case label == ScannerRateLimit && reason == WebSocketCapacityReason:
 		return RemediationGuidance{
-			OperatorKnob: "Too many WebSocket connections were open at once. Close some and retry, or raise `websocket_proxy.max_concurrent_connections`.",
+			OperatorKnob: "Too many WebSocket connections were open at once. Close some and retry, or raise `websocket_proxy.max_concurrent_connections` and restart Pipelock.",
 			AgentReason:  protectiveCeilingAgentReason,
 		}, true
 	}

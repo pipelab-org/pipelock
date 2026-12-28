@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -95,7 +96,7 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 			cfg.ReverseProxy.AllowedMethods = []string{http.MethodPost}
 		}, want: scannerLabelSubmitProfile},
-		{name: "submit profile", method: http.MethodDelete, configure: func(cfg *config.Config) {
+		{name: "submit profile", method: "REVIEW-METHOD-MARKER", configure: func(cfg *config.Config) {
 			cfg.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
 		}, want: scannerLabelSubmitProfile},
 	} {
@@ -120,6 +121,14 @@ func TestReverseRefusalsAreLogged(t *testing.T) {
 			}
 			resp := reverseParityRequest(t, rp, method, target, "192.0.2.10:5555", []byte(tc.body))
 			requireLoggedRefusal(t, log, resp, tc.want)
+			if tc.name == "submit profile" {
+				if resp.Code != http.StatusMethodNotAllowed || !strings.Contains(resp.Body.String(), method) {
+					t.Fatal("submit profile method refusal changed its response")
+				}
+				if strings.Contains(log.String(), method) {
+					t.Fatal("submit profile refusal logged the caller's method")
+				}
+			}
 		})
 	}
 }
@@ -182,10 +191,51 @@ func TestEarlyRefusalIsLoggedOnEveryRoute(t *testing.T) {
 				mux.HandleFunc("/fetch", p.handleFetch)
 				mux.HandleFunc("/ws", p.handleWebSocket)
 				req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+				req.Header.Set(edition.AgentHeader, "review-agent-marker")
 				resp := httptest.NewRecorder()
 				p.buildHandler(mux).ServeHTTP(resp, req)
 				requireLoggedRefusal(t, log, resp, want)
+				if strings.Contains(log.String(), "review-agent-marker") {
+					t.Fatal("early refusal logged the unverified caller label")
+				}
 			})
 		}
+	}
+}
+
+func TestSessionProfilingRefusalsAreLogged(t *testing.T) {
+	for _, tc := range []struct{ name, method, target string }{
+		{"fetch", http.MethodGet, "/fetch?url=https://api.vendor.example/"},
+		{"forward", http.MethodGet, "http://api.vendor.example/"},
+		{"connect", http.MethodConnect, "api.vendor.example:443"},
+		{"websocket", http.MethodGet, "/ws?url=wss://api.vendor.example/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.ForwardProxy.Enabled = true
+			cfg.WebSocketProxy.Enabled = true
+			cfg.SessionProfiling.Enabled = true
+			cfg.SessionProfiling.DomainBurst = 1
+			cfg.SessionProfiling.AnomalyAction = config.ActionBlock
+			logger, log := bufferLogger(t)
+			p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+			clientIP, _ := requestMeta(req)
+			p.SessionMgrPtr().Load().RecordIPDomain(clientIP, "previous.example", &cfg.SessionProfiling)
+			mux := http.NewServeMux()
+			mux.HandleFunc("/fetch", p.handleFetch)
+			mux.HandleFunc("/ws", p.handleWebSocket)
+			resp := httptest.NewRecorder()
+			p.buildHandler(mux).ServeHTTP(resp, req)
+			if resp.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403: %s", resp.Code, resp.Body.String())
+			}
+			requireLoggedRefusal(t, log, resp, scanner.AuditSessionAnomaly)
+		})
 	}
 }

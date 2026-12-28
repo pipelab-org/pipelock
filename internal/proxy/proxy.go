@@ -1800,14 +1800,15 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 
 // earlyRefusal is a request refused before its handler builds an audit context.
 type earlyRefusal struct {
-	layer, reason, class       string
-	clientIP, requestID, agent string
+	layer, reason, class string
+	clientIP, requestID  string
 }
 
 // logEarlyRefusal writes the refusal to the audit log. The caller has the
-// request ID, and "pipelock explain event" looks it up there.
-func (p *Proxy) logEarlyRefusal(r *http.Request, f earlyRefusal) {
-	actx := newHTTPAuditContext(r.Context(), p.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: f.clientIP, RequestID: f.requestID, Agent: f.agent})
+// request ID, and "pipelock explain event" looks it up there. The request
+// has not been inspected, so keep its target and caller label out of the event.
+func (p *Proxy) logEarlyRefusal(f earlyRefusal) {
+	actx := audit.NewClientRequestLogContext("", f.clientIP, f.requestID)
 	p.logger.LogBlockedDetail(actx, f.layer, f.reason, audit.BlockDetail{Class: f.class})
 }
 
@@ -5995,7 +5996,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportFetch, requestID)
-		p.logEarlyRefusal(r, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID, agent: agent})
+		p.logEarlyRefusal(earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, class: "", clientIP: clientIP, requestID: requestID})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -6034,7 +6035,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportFetch, requestID)
-		p.logEarlyRefusal(r, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID, agent: agent})
+		p.logEarlyRefusal(earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, class: audit.BlockClassInfrastructureError, clientIP: clientIP, requestID: requestID})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -6370,6 +6371,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if sr.capacityDenied {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordBlocked(parsed.Hostname(), sessionCapacityLayer, time.Since(start), agentLabel)
+		} else {
+			logSessionProfilingRefusal(log, clientIP, requestID, sr.Detail)
 		}
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:            receipt.NewActionID(),

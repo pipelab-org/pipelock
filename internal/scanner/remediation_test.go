@@ -1276,7 +1276,7 @@ func TestCapacityRefusalsNameTheirOwnSetting(t *testing.T) {
 	for _, tc := range []struct{ label, reason, want string }{
 		{ScannerDataBudget, RequestBodyTooLargePrefix + "5000 exceeds max_body_bytes (1024)", "request_body_scanning.max_body_bytes"},
 		{ScannerDataBudget, "per-minute data limit", "max_data_per_minute"},
-		{ScannerRateLimit, WebSocketCapacityReason, "websocket_proxy.max_concurrent_connections"},
+		{ScannerRateLimit, WebSocketCapacityReason, "websocket_proxy.max_concurrent_connections` and restart Pipelock"},
 		{ScannerRateLimit, "rate limit exceeded", "max_requests_per_minute"},
 		{AuditRequestScanCapacity, "", "reverse_proxy.max_inflight_scan_bytes"},
 		{AuditTunnelCapacity, "", "no setting changes it"},
