@@ -90,6 +90,7 @@ func TestInstallOwnershipUndo(t *testing.T) {
 				switch tc {
 				case "prior service running":
 					env.installServiceStateKnown, env.installServiceWasActive = true, true
+					env.previousServiceUID, env.previousProxyUID = "988", "988"
 				case "changed file":
 					mustWriteFile(t, path, "changed during install")
 				case "replaced file":
@@ -137,6 +138,134 @@ func TestInstallOwnershipUndo(t *testing.T) {
 			} else if tc != "missing file" {
 				checkInstallGroup(t, path, proxy)
 			}
+		})
+	}
+}
+
+func TestInstallUndoAfterBrowserCARotation(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	installGroupFixture(t, env)
+	trust := stepEstablishBrowserCATrust()
+	if _, err := trust.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	marker := browserCAMarkerPath(env)
+	before, err := os.ReadFile(filepath.Clean(marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := nss.entries[browserCANSSNickname]
+	if err := os.WriteFile(env.caExportPath, []byte(testPEMCA(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	own := stepChownToProxy("config", func(e *installEnv) string { return e.configDir })
+	if _, err := own.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	checkInstallGroup(t, marker, os.Getegid())
+	if changed, err := trust.apply(t.Context(), env); err != nil || !changed || nss.entries[browserCANSSNickname] == first {
+		t.Fatalf("expected certificate replacement, changed=%t err=%v", changed, err)
+	}
+	if err := trust.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(filepath.Clean(marker)); err != nil || string(after) != string(before) || nss.entries[browserCANSSNickname] != first {
+		t.Fatalf("browser trust or ownership marker was not restored: %v", err)
+	}
+	checkInstallGroup(t, marker, os.Getegid())
+}
+
+func TestInstallUndoAfterEvidenceWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, contents string
+		conflict             bool
+	}{
+		{"appended log", "logs/custom.jsonl", "first\nsecond\n", false},
+		{"inactive log", "logs/audit.log", "first\nsecond\n", true},
+		{"appended receipt", "recorder/run.receipt-v3.jsonl", "first\nsecond\n", false},
+		{"appended shard", "recorder/evidence-session-1.jsonl", "first\nsecond\n", false},
+		{"rewritten log", "logs/custom.jsonl", "replacement\n", true},
+		{"truncated log", "logs/custom.jsonl", "", true},
+		{"unrelated receipt", "elsewhere/run.receipt-v3.jsonl", "first\nsecond\n", true},
+		{"ordinary recorder file", "recorder/notes.txt", "first\nsecond\n", true},
+		{"ordinary file", "logs/notes.txt", "first\nsecond\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			proxy := installGroupFixture(t, env)
+			path := filepath.Join(env.dataDir, tc.path)
+			env.serviceAuditLog = filepath.Join(env.logsDir(), "custom.jsonl")
+			mustWriteFile(t, path, "first\n")
+			own := stepChownToProxy("data", func(e *installEnv) string { return e.dataDir })
+			if _, err := own.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			checkInstallGroup(t, path, proxy)
+			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := own.undo(t.Context(), env); (err != nil) != tc.conflict {
+				t.Fatalf("expected conflict=%t, got %v", tc.conflict, err)
+			}
+			want := os.Getegid()
+			if tc.conflict {
+				want = proxy
+			}
+			checkInstallGroup(t, path, want)
+			if data, err := os.ReadFile(filepath.Clean(path)); err != nil || string(data) != tc.contents {
+				t.Fatalf("evidence changed on undo: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestInstallUndoAfterServiceHandover(t *testing.T) {
+	for _, tc := range []struct {
+		name, output string
+		differentUID bool
+	}{
+		{"previous writer", "both", false},
+		{"unused file", "stdout", false},
+		{"different owner", "file", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			proxy := installGroupFixture(t, env)
+			env.previousServiceUID = strconv.Itoa(os.Geteuid())
+			if tc.differentUID {
+				env.previousServiceUID = strconv.Itoa(os.Geteuid() + 1)
+			}
+			path := filepath.Join(env.configDir, "earlier.jsonl")
+			mustWriteFile(t, path, "startup\n")
+			mustWriteFile(t, managedPipelockConfigPath(env), "logging:\n  output: "+tc.output+"\n  file: ./earlier.jsonl\n")
+			staged := stagedPipelockConfigPath(env)
+			log := filepath.Join(env.dataDir, "custom.jsonl")
+			mustWriteFile(t, staged, "forward_proxy:\n  enabled: true\nlogging:\n  output: file\n  file: "+log+"\n")
+			if err := requireContainForwardProxy(env, staged, staged, installOpts{}); err != nil || env.serviceAuditLog != log {
+				t.Fatalf("staged audit log = %q, %v", env.serviceAuditLog, err)
+			}
+			promote := stepPromotePipelockConfig(installOpts{configSource: "updated.yaml"})
+			if _, err := promote.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			own := stepChownToProxy("config", func(e *installEnv) string { return e.configDir })
+			if _, err := own.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			checkInstallGroup(t, path, proxy)
+			mustWriteFile(t, path, "startup\nshutdown\n")
+			conflict := tc.output == "stdout" || tc.differentUID
+			if err := own.undo(t.Context(), env); (err != nil) != conflict {
+				t.Fatalf("expected conflict=%t, got %v", conflict, err)
+			}
+			want := os.Getegid()
+			if conflict {
+				want = proxy
+			}
+			checkInstallGroup(t, path, want)
 		})
 	}
 }

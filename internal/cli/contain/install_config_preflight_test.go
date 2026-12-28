@@ -330,6 +330,7 @@ func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
 			}
 			env.lchown = os.Lchown
 			env.installServiceStateKnown, env.installServiceWasActive = true, true
+			env.previousServiceUID, env.previousProxyUID = "988", "988"
 
 			wantBody, wantMode := "{}\n", tc.original
 			if tc.aclMask {

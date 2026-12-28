@@ -61,8 +61,11 @@ type CheckOptions struct {
 	// ExpectedExecStart binds installer validation to the loaded managed command.
 	// Unset for standalone checks, which may validate a different candidate.
 	ExpectedExecStart []string
-	credential        *credentialSource
-	credentialUnset   []string
+	// OnLoadedUID receives the verified user of an existing unit after a
+	// successful check. A planned first-install identity is never reported.
+	OnLoadedUID     func(uint32)
+	credential      *credentialSource
+	credentialUnset []string
 }
 
 // ErrUnavailable identifies missing manager/identity privileges, or a managed
@@ -156,6 +159,9 @@ func check(ctx context.Context, opts CheckOptions, b backend) error {
 	}
 	if !reflect.DeepEqual(before, after) {
 		return errors.New("service configuration inputs changed during validation; retry")
+	}
+	if opts.OnLoadedUID != nil && after.Properties["LoadState"] == "loaded" {
+		opts.OnLoadedUID(after.Identity.UID)
 	}
 	return nil
 }

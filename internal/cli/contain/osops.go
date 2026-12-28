@@ -272,6 +272,10 @@ type installEnv struct {
 	systemdVersion           int
 	installServiceWasActive  bool
 	installServiceStateKnown bool
+	previousProxyUID         string
+	previousServiceUID       string
+	previousAuditLog         string
+	serviceAuditLog          string
 	deferServiceRestart      bool
 	serviceRestartPending    bool
 	serviceReadOnlyPaths     []string

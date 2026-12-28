@@ -17,6 +17,65 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
 )
 
+func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		priorUID         uint32
+		newAccount, keep bool
+	}{
+		{name: "existing proxy", priorUID: 988, keep: true},
+		{name: "ordinary account", priorUID: 1000},
+		{name: "system account", priorUID: 0},
+		{name: "new proxy", priorUID: 988, newAccount: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newPreflightInstallEnv(t)
+			seedManagedConfig(t, env)
+			seedProspectiveServiceBinary(t, env)
+			if tc.newAccount {
+				lookup := env.lookupUser
+				env.lookupUser = func(name string) (*user.User, error) {
+					if name == env.proxyUserName {
+						return nil, user.UnknownUserError(name)
+					}
+					return lookup(name)
+				}
+			}
+			if created, err := stepCreateUser(true).apply(t.Context(), env); err != nil || created != tc.newAccount {
+				t.Fatalf("create proxy: %t, %v", created, err)
+			}
+			env.checkServiceConfig = func(_ context.Context, opts serviceenv.CheckOptions) error {
+				if opts.OnLoadedUID != nil {
+					if !opts.AllowMissing {
+						t.Fatal("prospective service would overwrite the earlier identity")
+					}
+					opts.OnLoadedUID(tc.priorUID)
+				}
+				return nil
+			}
+			if err := preflightPipelockConfig(t.Context(), env, installOpts{}, false); err != nil {
+				t.Fatal(err)
+			}
+			if keepProxyOwnership(env) {
+				t.Fatal("service activity not observed yet")
+			}
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			env.serviceUnitChanged = true
+			enable := stepEnableSystemUnit()
+			if applied, err := enable.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("replace service: %t, %v", applied, err)
+			}
+			if err := enable.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if keepProxyOwnership(env) != tc.keep || runnerSawSystemctl(runner, "stop", "pipelock") == tc.keep {
+				t.Fatalf("keep=%t, calls=%v", keepProxyOwnership(env), runner.calls)
+			}
+		})
+	}
+}
+
 func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	seedManagedConfig(t, env)

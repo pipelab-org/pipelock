@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
 )
 
@@ -154,6 +156,10 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.serviceUnitChanged = false
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
+	env.previousProxyUID = ""
+	env.previousServiceUID = ""
+	env.previousAuditLog = ""
+	env.serviceAuditLog = ""
 	env.serviceReadOnlyPaths = nil
 	if opts.operatorUser != "" {
 		env.operatorUser = opts.operatorUser
@@ -1550,7 +1556,10 @@ func stepCreateUser(proxyUser bool) step {
 		}(),
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			name, shell, home := pick(env)
-			if _, err := env.lookupUser(name); err == nil {
+			if existing, err := env.lookupUser(name); err == nil {
+				if proxyUser {
+					env.previousProxyUID = existing.Uid
+				}
 				return false, nil // already exists
 			} else if !errors.As(err, new(user.UnknownUserError)) {
 				return false, fmt.Errorf("user lookup %s: %w", name, err)
@@ -1648,9 +1657,10 @@ const installModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSti
 // Retain the identity and access rights of inputs that stay in place during
 // installation. New files and replaced contents use the normal backup path.
 type installAccessChange struct {
-	original os.FileInfo
-	mode     os.FileMode
-	grant    *stagingOwner
+	original       os.FileInfo
+	mode           os.FileMode
+	grant          *stagingOwner
+	evidencePrefix []byte
 }
 
 type stagingOwner struct {
@@ -1683,7 +1693,7 @@ func (d *installAccessChange) restore(env *installEnv, path string) error {
 }
 
 // Check and change the same object. Do not apply the earlier permissions
-// to a replacement, a file edited since staging, or an unrelated mode change.
+// to a replacement, an edited input, or an unrelated mode change.
 func (d *installAccessChange) update(env *installEnv, path string, from, to os.FileMode) error {
 	if !d.original.IsDir() && !d.original.Mode().IsRegular() {
 		return fmt.Errorf("cannot restore access to special file %s", path)
@@ -1711,7 +1721,7 @@ func (d *installAccessChange) update(env *installEnv, path string, from, to os.F
 		return nil
 	}
 	if !current.IsDir() {
-		if !current.Mode().IsRegular() || current.Size() != d.original.Size() || !current.ModTime().Equal(d.original.ModTime()) {
+		if !current.Mode().IsRegular() || !d.contentsPreserved(f, current) {
 			return fmt.Errorf("%s changed since staging", path)
 		}
 		if (mode|to)&(os.ModeSetuid|os.ModeSetgid) != 0 {
@@ -1744,6 +1754,55 @@ func (d *installAccessChange) recordGrant(uid, gid int) {
 	if before, known := grant.of(d.original); !known || before != grant {
 		d.grant = &grant
 	}
+}
+
+// The service can append to an existing audit log or receipt stream between
+// startup and a later failure. Read only outputs whose ownership is changing,
+// never a whole evidence tree on an ordinary reinstall. If the original bytes
+// can't be confirmed, undo still refuses a changed file.
+func (d *installAccessChange) rememberEvidence(env *installEnv, path string) {
+	if !d.original.Mode().IsRegular() || d.mode&0o111 != 0 {
+		return
+	}
+	// On a handover the old process may log one last message as it
+	// stops. Only recognize its own file at the old configured path.
+	uid, known := fileOwnerUID(d.original)
+	previousLog := path == env.previousAuditLog && known && strconv.FormatUint(uint64(uid), 10) == env.previousServiceUID
+	if path != env.serviceAuditLog && !previousLog {
+		if filepath.Dir(path) != env.recorderDir() {
+			return
+		}
+		name := filepath.Base(path)
+		if _, _, ok := evidencename.Parse(name); !ok && !evidencename.ClaimsReceiptName(name) {
+			return
+		}
+	}
+	f, err := openInstallPathNoFollow(path, false)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err == nil && os.SameFile(d.original, info) &&
+		info.Size() == d.original.Size() && info.ModTime().Equal(d.original.ModTime()) {
+		d.evidencePrefix = evidencePrefix(f, d.original.Size())
+	}
+}
+
+func evidencePrefix(f *os.File, size int64) []byte {
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, f, size); err != nil {
+		return nil
+	}
+	return hash.Sum(nil)
+}
+
+func (d *installAccessChange) contentsPreserved(f *os.File, current os.FileInfo) bool {
+	unchanged := current.Size() == d.original.Size() && current.ModTime().Equal(d.original.ModTime())
+	if d.evidencePrefix == nil {
+		return unchanged
+	}
+	return current.Mode()&0o111 == 0 && (unchanged || current.Size() > d.original.Size()) &&
+		bytes.Equal(d.evidencePrefix, evidencePrefix(f, d.original.Size()))
 }
 
 // of returns the IDs affected by a grant. Staging changes just the group on
@@ -2082,6 +2141,14 @@ func stepPromotePipelockConfig(opts installOpts) step {
 				if bytesEqual(existing, data) {
 					return false, discardStagedPipelockConfig(env)
 				}
+				if env.previousServiceUID != "" {
+					var previous struct {
+						Logging config.LoggingConfig `yaml:"logging"`
+					}
+					if yaml.Unmarshal(existing, &previous) == nil {
+						env.previousAuditLog = env.auditLogPath(previous.Logging)
+					}
+				}
 				_, _ = fmt.Fprintf(env.out,
 					"  WARN: --config %s differs from existing %s; overwriting (prior content saved to %s.bak)\n",
 					opts.configSource, dst, dst)
@@ -2214,6 +2281,12 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 		// --config. No staged file exists yet, so keep the operator's source
 		// private and check relative companions beside the managed config.
 		check.PlannedConfigDir = filepath.Dir(target.unitPath)
+	} else {
+		// This check sees the original unit. The later validation after
+		// writing the new unit would tell us only who will run next.
+		check.OnLoadedUID = func(uid uint32) {
+			env.previousServiceUID = strconv.FormatUint(uint64(uid), 10)
+		}
 	}
 	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
@@ -2279,7 +2352,13 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	if !cfg.ForwardProxy.Enabled {
 		return fmt.Errorf("contain install config preflight failed for %s: containment requires forward_proxy.enabled: true for CONNECT and absolute-URI requests; set forward_proxy.enabled: true in this config and rerun contain install; refusing config promotion, binary installation, service restart, or nftables loading", displayPath)
 	}
-	return requireContainWritePaths(env, cfg, displayPath, opts.dryRun)
+	if err := requireContainWritePaths(env, cfg, displayPath, opts.dryRun); err != nil {
+		return err
+	}
+	if !opts.dryRun {
+		env.serviceAuditLog = env.auditLogPath(cfg.Logging)
+	}
+	return nil
 }
 
 // pipelockConfigPreflightTargetFor resolves which config path preflight checks
@@ -2365,7 +2444,8 @@ func bytesEqual(a, b []byte) bool {
 // The prior service can need them to reopen its config and evidence on restart.
 // Its account predates this attempt.
 func keepProxyOwnership(env *installEnv) bool {
-	return env.installServiceStateKnown && env.installServiceWasActive
+	return env.installServiceStateKnown && env.installServiceWasActive &&
+		env.previousProxyUID != "" && env.previousServiceUID == env.previousProxyUID
 }
 
 type installedOwnerChange struct {
@@ -2428,6 +2508,7 @@ func walkAndChown(env *installEnv, root string, uid, gid int) error {
 
 func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]installedOwnerChange) error {
 	root = filepath.Clean(root)
+	marker := browserCAMarkerPath(env)
 	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("walk %s: %w", p, err)
@@ -2440,6 +2521,11 @@ func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]in
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		// Only the browser trust step needs this record. It replaces the
+		// marker atomically on rotation and restores it on failure.
+		if p == marker && d.Type().IsRegular() {
+			return nil
+		}
 		if changed != nil {
 			info, err := d.Info()
 			if err != nil {
@@ -2450,6 +2536,7 @@ func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]in
 			access := installAccessChange{original: info, mode: info.Mode() & installModeBits}
 			access.recordGrant(uid, gid)
 			if access.pending() {
+				access.rememberEvidence(env, p)
 				*changed = append(*changed, installedOwnerChange{p, access})
 			}
 		}
@@ -2866,6 +2953,7 @@ func stepEnableSystemUnit() step {
 	var preStateKnown bool
 	var wasActive bool
 	var wasEnabled bool
+	var restarted bool
 	return step{
 		name: "enable-system-pipelock",
 		desc: "systemctl daemon-reload + enable --now pipelock.service",
@@ -2905,29 +2993,23 @@ func stepEnableSystemUnit() step {
 			}
 			pendingOnlyRestart := pending && !env.serviceConfigChanged && !env.serviceFilesChanged
 			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
-			if wasActive && wasEnabled {
-				if !runtimeChanged {
-					return false, nil
-				}
-				if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
-					return true, err
-				}
-				env.pendingServiceRestarted = pendingOnlyRestart
-				return true, nil
+			if !wasActive {
+				return true, runOrErr(ctx, env, "systemctl", "enable", "--now", "pipelock")
 			}
-			if wasActive {
+			if !wasEnabled {
 				if err := runOrErr(ctx, env, "systemctl", "enable", "pipelock"); err != nil {
 					return true, err
 				}
-				if runtimeChanged {
-					if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
-						return true, err
-					}
-					env.pendingServiceRestarted = pendingOnlyRestart
-				}
-				return true, nil
 			}
-			return true, runOrErr(ctx, env, "systemctl", "enable", "--now", "pipelock")
+			if !runtimeChanged {
+				return !wasEnabled, nil
+			}
+			if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
+				return true, err
+			}
+			restarted = true
+			env.pendingServiceRestarted = pendingOnlyRestart
+			return true, nil
 		},
 		undo: func(ctx context.Context, env *installEnv) error {
 			if !preStateKnown {
@@ -2946,9 +3028,12 @@ func stepEnableSystemUnit() step {
 					return fmt.Errorf("restore disabled pipelock state: %w", err)
 				}
 			}
-			if !wasActive {
+			// Stop a replacement running under a different account before
+			// restoring file access and removing any user we just created.
+			// The original unit restarts after its files have been restored.
+			if !wasActive || (restarted && env.serviceUnitChanged && !keepProxyOwnership(env)) {
 				if err := runSystemctlCleanupUnit(ctx, env, "stop", "pipelock"); err != nil {
-					return fmt.Errorf("restore inactive pipelock state: %w", err)
+					return fmt.Errorf("stop pipelock during rollback: %w", err)
 				}
 			}
 			if err := runOrErr(ctx, env, "systemctl", "daemon-reload"); err != nil {
