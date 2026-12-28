@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -221,6 +222,14 @@ func (w *v3DeliveryWriter) finish() {
 		w.card = nil
 	}
 	if w.token == nil {
+		// An aborted stream makes net/http discard buffered writes. In this
+		// case the only response is the fixed refusal, already framed by the
+		// adaptive writer. Keep the delivery blocked even if the flush succeeds.
+		if errors.Is(w.denied, errReceiptAdaptiveRefusal) {
+			if err := flushResponseBeforeOutcome(w.ResponseWriter, w.request, w.cfg); err != nil {
+				recordStreamError(ctx, w.proxy.logger, audit.NewRequestLogContext(w.options.RequestID), err)
+			}
+		}
 		return
 	}
 	complete, flushErr := w.observeDelivery()

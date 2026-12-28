@@ -897,6 +897,66 @@ func TestV3FetchRedirectEvidence(t *testing.T) {
 	}
 }
 
+// A recorder keeps writes that net/http discards when a stream handler aborts.
+// Exercise the refusal over a real connection and verify both effect boundaries.
+func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportForward, required, nil, func(cfg *config.Config) {
+				settings := adaptiveConfigBlockAll()
+				cfg.SessionProfiling = settings.SessionProfiling
+				cfg.AdaptiveEnforcement = settings.AdaptiveEnforcement
+				cfg.FlightRecorder.RequireReceipts = required
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Enabled = true
+				cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+			})
+			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
+				w.Header().Set(headerContentType, "text/event-stream")
+				w.Header().Set("X-Origin-Note", "private to origin")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "data: ordinary event\n\n")
+			}))
+			defer origin.Close()
+			front := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.RemoteAddr = net.JoinHostPort(adaptiveSessionKeyHTTPTest, "1234")
+				p.handleForwardHTTP(w, r)
+			}))
+			t.Cleanup(front.Close)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := proxyClient(front.Listener.Addr().String()).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusForbidden || resp.Header.Get(blockreason.HeaderReason) != string(blockreason.EscalationLevel) ||
+				resp.Header.Get("X-Origin-Note") != "" || resp.Header.Get(blockreason.HeaderRecordedReceipt) != "" ||
+				len(body) == 0 || bytes.Contains(body, []byte("ordinary event")) {
+				t.Fatalf("want only the adaptive refusal, got %d, %d bytes, err=%v", resp.StatusCode, len(body), err)
+			}
+			front.Close()
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+			if err != nil || result.Verdict != "VALID" {
+				t.Fatalf("verification: %+v (%v)", result, err)
+			}
+			actions := readV3TransportActions(t, dir)
+			assertV3BoundaryPair(t, actions, boundaryUpstreamSend, "", "completed")
+			if len(actions) != 3 || actions[2].Phase != "decision" || actions[2].Verdict != config.ActionBlock ||
+				actions[2].EffectBoundary != boundaryDownstreamDelivery || actions[2].ParentActionID != actions[0].ActionID {
+				t.Fatalf("want one send and one delivery refusal, got %+v", actions)
+			}
+		})
+	}
+}
+
 func TestV3AdaptiveDeliveryRefusal(t *testing.T) {
 	for _, required := range []bool{false, true} {
 		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
@@ -1819,6 +1879,8 @@ func TestV3DeliveryAdaptiveRefusalAfterIntent(t *testing.T) {
 			if status >= http.StatusBadRequest {
 				wantStatus, wantOutcome = http.StatusForbidden, "not_released"
 				wantErr = errReceiptAdaptiveRefusal
+				// Even a failed refusal flush must leave the delivery blocked.
+				observer.flushErr = io.ErrClosedPipe
 			}
 			if err := delivery.FlushError(); !errors.Is(err, wantErr) {
 				t.Errorf("flush returned %v, want %v", err, wantErr)
@@ -1827,6 +1889,9 @@ func TestV3DeliveryAdaptiveRefusalAfterIntent(t *testing.T) {
 				t.Fatalf("second hijack returned %v, %v", conn, err)
 			}
 			finish()
+			if wantErr != nil && observer.flushes != 1 {
+				t.Errorf("refusal flush attempts = %d, want 1", observer.flushes)
+			}
 			if observer.Code != wantStatus || !errors.Is(context.Cause(ctx), wantErr) {
 				t.Errorf("status=%d, want %d, cancellation=%v", observer.Code, wantStatus, context.Cause(ctx))
 			}

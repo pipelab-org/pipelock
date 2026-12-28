@@ -107,7 +107,10 @@ replace an upstream error with a 403 refusal. On completed forward HTTP
 responses, the audit event and the legacy outcome report the 403 and the
 size of the refusal body, which is zero for a `HEAD` request. The download
 still counts toward the same budgets. An interrupted event stream keeps its
-failure reason and unknown size.
+failure reason and unknown size. With v3 receipts, the upstream send and
+the refusal to deliver the origin response are separate decisions. Pipelock
+flushes the fixed 403 before closing an interrupted response. A disconnected
+client can still miss the refusal.
 
 **Redirects and browser sessions:** Absolute-URI forwarding returns an allowed
 origin redirect (`3xx`, `Location`, and separate `Set-Cookie` headers) to the
