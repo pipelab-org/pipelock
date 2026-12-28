@@ -183,8 +183,17 @@ func (ranks recentRanks) trim(limit int) {
 	maps.DeleteFunc(ranks, func(id string, _ int) bool { return !keep[id] })
 }
 
+// recentFilter chooses which audit lines a list is about.
+type recentFilter struct {
+	window      eventWindow
+	blockedOnly bool
+	// proxiedOnly leaves out agent hook refusals, which say nothing about
+	// whether a client's traffic reaches Pipelock.
+	proxiedOnly bool
+}
+
 // readRecentEvents lists the requests with the latest activity, latest first.
-func readRecentEvents(path string, limit int, window eventWindow, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+func readRecentEvents(path string, limit int, filter recentFilter, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	resolved, err := filepath.Abs(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve audit log path: %w", err)
@@ -197,7 +206,7 @@ func readRecentEvents(path string, limit int, window eventWindow, blockedOnly bo
 		return nil, 0, fmt.Errorf("open audit log %s: %w", resolved, err)
 	}
 	defer func() { _ = f.Close() }()
-	return scanRecentEvents(f, limit, window, blockedOnly, sanitizer)
+	return scanRecentEvents(f, limit, filter, sanitizer)
 }
 
 // eachAuditRequestLine calls visit for every readable line that has a request
@@ -235,21 +244,24 @@ func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string,
 }
 
 // scanRecentEvents reads the log twice. The first pass chooses requests with
-// bounded memory. The second gives every line of the chosen requests to the
-// correlation a single lookup uses. Both passes must see the same file prefix.
-func scanRecentEvents(r io.ReadSeeker, limit int, window eventWindow, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+// bounded memory. The second gives the chosen requests' lines inside the window
+// to the correlation a single lookup uses. Both passes must see the same file prefix.
+func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	ranks := recentRanks{}
 	checksum := sha256.New()
 	undated := 0
 	skipped, err := eachAuditRequestLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
-		in, readable := window.contains(raw)
+		if filter.proxiedOnly && raw["protocol"] == audit.ProtocolHook {
+			return
+		}
+		in, readable := filter.window.contains(raw)
 		if !readable {
 			undated++
 		}
 		if !in {
 			return
 		}
-		ranks.note(raw, id, seq, blockedOnly)
+		ranks.note(raw, id, seq, filter.blockedOnly)
 		if len(ranks) > 8*limit {
 			ranks.trim(limit)
 		}
@@ -274,8 +286,14 @@ func scanRecentEvents(r io.ReadSeeker, limit int, window eventWindow, blockedOnl
 	checksum.Reset()
 	prefix := &io.LimitedReader{R: r, N: prefixSize}
 	if _, err := eachAuditRequestLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, _ int) {
-		if corr := chosen[id]; corr != nil {
+		corr := chosen[id]
+		if corr == nil {
+			return
+		}
+		if in, _ := filter.window.contains(raw); in {
 			corr.add(raw, id, sanitizer)
+		} else {
+			corr.addOutside(raw)
 		}
 	}); err != nil {
 		return nil, skipped, err
@@ -286,7 +304,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, window eventWindow, blockedOnl
 
 	events := make([]recentEvent, 0, len(picked))
 	for _, id := range picked {
-		report := chosen[id].finish(skipped)
+		report := chosen[id].finish(skipped + chosen[id].outside)
 		outcome := report.Outcome
 		if outcome == "" {
 			outcome = explainEventOutcomeUnknown
@@ -643,7 +661,7 @@ type recentEventsOptions struct {
 }
 
 func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
-	events, skipped, err := readRecentEvents(opts.logPath, opts.limit, opts.window, opts.blockedOnly, opts.sanitizer)
+	events, skipped, err := readRecentEvents(opts.logPath, opts.limit, recentFilter{window: opts.window, blockedOnly: opts.blockedOnly}, opts.sanitizer)
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}

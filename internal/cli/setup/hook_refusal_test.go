@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/spf13/cobra"
 )
 
@@ -157,15 +158,53 @@ func TestHookRecordNote(t *testing.T) {
 	on, logFile := hookLogConfig(t, hookLogOn)
 	off, _ := hookLogConfig(t, "logging:\n  output: stdout\n")
 	broken, _ := hookLogConfig(t, "logging:\n  output: nowhere\n")
+	noFolder, _ := hookLogConfig(t, "logging:\n  output: file\n  file: missing/audit.jsonl\n  include_blocked: true\n")
+	notAFile, folder := hookLogConfig(t, hookLogOn)
+	if err := os.Mkdir(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ name, config, want string }{
 		{"recorded", on, "recorded in " + logFile},
 		{"config keeps no log", off, "will not be recorded, because this config"},
+		{"missing folder", noFolder, "cannot be written"},
+		{"log is a folder", notAFile, "cannot be written"},
 		{"broken config", broken, "will refuse every tool call"},
 		{"no saved config", "", "run pipelock init, then pipelock claude setup again"},
 	} {
 		if got := hookRecordNote(tc.config, "pipelock claude setup"); !strings.Contains(got, tc.want) {
 			t.Errorf("%s: %q", tc.name, got)
 		}
+	}
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Fatalf("setup created the log: %v", err)
+	}
+}
+
+// When a secret and another check both refuse a call, changing the other
+// check's setting cannot lift the refusal, so it must not be the advice.
+func TestHookRefusalNamesTheSecretBeforeAnotherCheck(t *testing.T) {
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	for _, tc := range []struct{ name, query, wantScanner string }{
+		{"secret", "k=" + awsKey, scanner.ScannerCoreDLP},
+		{"decode limit", "x=%" + strings.Repeat("25", 505) + "41", scanner.ScannerCoreDLP},
+		{"neither", "q=1", scanner.ScannerAllowlist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configFile, logFile := hookLogConfig(t, "mode: strict\napi_allowlist:\n  - other.vendor.example\n"+hookLogOn)
+			runRefusalHook(t, claudeClientName, configFile, `{"hook_event_name":"PreToolUse","tool_name":"WebFetch","tool_input":{"url":"https://api.vendor.example/?`+tc.query+`"}}`)
+			data, err := os.ReadFile(filepath.Clean(logFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row map[string]any
+			if err := json.Unmarshal(data, &row); err != nil {
+				t.Fatal(err)
+			}
+			hint, _ := row["remediation_hint"].(string)
+			if row["scanner"] != tc.wantScanner || strings.Contains(hint, "allowlist") != (tc.wantScanner == scanner.ScannerAllowlist) {
+				t.Fatalf("row = %v", row)
+			}
+		})
 	}
 }
 

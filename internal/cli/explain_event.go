@@ -462,11 +462,25 @@ type explainEventCorrelation struct {
 	mayHaveSent            bool
 	sawRequestCancellation bool
 
+	// A list limited to a time window describes only the lines inside it.
+	// outside counts this request's other lines, and openedOutside is set when
+	// one of them opened an encrypted connection.
+	outside       int
+	openedOutside bool
+
 	// warned is the first flagged event and delivered the first intercepted
 	// request that reached its destination. Either describes the request better
 	// than an opening line does, so a finding is never hidden behind an allow.
 	warned, delivered               *explainEventReport
 	warnedSummary, deliveredSummary explainEventCorrelatedEvent
+}
+
+// addOutside notes a line of this request that is outside the listed window. It
+// never supplies the result, but it can rule out a claim that nothing was sent.
+func (c *explainEventCorrelation) addOutside(raw map[string]any) {
+	c.outside++
+	c.mayHaveSent = true
+	c.openedOutside = c.openedOutside || eventFieldString(raw, "event") == string(audit.EventTunnelOpen)
 }
 
 func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer explainEventSanitizer) {
@@ -598,7 +612,7 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		primary = c.blockSummary
 	case c.warned != nil:
 		report, primary = *c.warned, c.warnedSummary
-	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
+	case c.delivered != nil && (c.openedOutside || explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
 	}
 	// Without timing, a cancellation can describe the handshake or an inner

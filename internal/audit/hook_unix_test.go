@@ -88,3 +88,52 @@ func TestAppendHookRefusalRefusesSymlinkAndActivePipe(t *testing.T) {
 		}
 	})
 }
+
+// Setup promises a record only when a hook could write one, and looking must
+// not create the log.
+func TestCheckHookAuditFile(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	if err := os.WriteFile(path("log"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path("log"), path("link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(path("pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path("read-only"), nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path("closed"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		writable, asOwner bool
+	}{
+		{"log", true, false},
+		{"new", true, false},
+		{"link", false, false},
+		{"pipe", false, false},
+		{"missing/new", false, false},
+		{"read-only", false, true},
+		{"closed/new", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.asOwner && os.Geteuid() == 0 {
+				t.Skip("root ignores file permissions")
+			}
+			if err := CheckHookAuditFile(path(tc.name)); (err == nil) != tc.writable {
+				t.Fatalf("err = %v, want writable = %t", err, tc.writable)
+			}
+		})
+	}
+	if _, err := os.Stat(path("new")); !os.IsNotExist(err) {
+		t.Fatalf("the check created the log: %v", err)
+	}
+	if got, err := os.ReadFile(path("log")); err != nil || string(got) != "keep\n" {
+		t.Fatalf("log = %q, %v", got, err)
+	}
+}

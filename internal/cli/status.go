@@ -294,7 +294,8 @@ func killSwitchDetail(cfg *config.Config) string {
 
 // statusLastRequest reads the newest request from the configured audit log. It
 // is the only evidence status has that a client's traffic reaches Pipelock, so
-// an empty or unreadable log is reported as such and never as healthy.
+// an empty or unreadable log is reported as such and never as healthy. Agent hook
+// refusals do not count: no request passed through Pipelock.
 func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	logPath, err := resolveExplainEventLogPath(cfg, "", true)
 	if err != nil {
@@ -304,7 +305,7 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	if err != nil {
 		return nil, "unknown; " + err.Error()
 	}
-	events, skipped, err := readRecentEvents(logPath, 1, eventWindow{}, false, sanitizer)
+	events, skipped, err := readRecentEvents(logPath, 1, recentFilter{proxiedOnly: true}, sanitizer)
 	if err != nil {
 		return nil, "unknown; " + err.Error()
 	}

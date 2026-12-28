@@ -734,7 +734,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 	}
 	t.Run("append", func(t *testing.T) {
 		r := &changingAuditLog{strings.NewReader(old), old + newLine}
-		events, _, err := scanRecentEvents(r, 2, eventWindow{}, false, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, recentFilter{}, sanitizer)
 		if err != nil || len(events) != 1 || events[0].Outcome != explainEventOutcomeBlocked {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -745,7 +745,7 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 		replacement = strings.TrimSpace(replacement)
 		replacement += strings.Repeat(" ", len(old)-len(replacement)-1) + "\n"
 		r := &changingAuditLog{strings.NewReader(old), replacement}
-		events, _, err := scanRecentEvents(r, 2, eventWindow{}, true, sanitizer)
+		events, _, err := scanRecentEvents(r, 2, recentFilter{blockedOnly: true}, sanitizer)
 		if err == nil || !strings.Contains(err.Error(), "audit log changed") || len(events) != 0 {
 			t.Fatalf("events=%+v err=%v", events, err)
 		}
@@ -1556,6 +1556,74 @@ func TestExplainEventRecent_TimeWindow(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "leave out the id") {
 		t.Fatalf("id with --since err = %v", err)
+	}
+}
+
+// One request can have lines on both sides of a window. The list must describe
+// only what happened inside it.
+func TestExplainEventRecent_WindowLimitsTheResultToo(t *testing.T) {
+	line := func(event, at, target string) string {
+		return `{"event":"` + event + `","request_id":"shared","url":"https://` + target + `/","scanner":"blocklist","reason":"r","time":"` + at + `"}`
+	}
+	log := writeAuditLines(t,
+		line("tunnel_open", "2026-03-01T07:00:00Z", "open.vendor.example"),
+		line("blocked", "2026-03-01T08:00:00Z", "first.vendor.example"),
+		line("blocked", "2026-03-01T10:00:00Z", "second.vendor.example"),
+		`{"event":"intercept_http","request_id":"shared","url":"https://refused.vendor.example/","time":"2026-03-01T11:00:00Z"}`,
+		`{"event":"intercept_http","request_id":"shared","url":"https://sent.vendor.example/","upstream_ms":4,"time":"2026-03-01T11:01:00Z"}`)
+	for _, tc := range []struct {
+		name          string
+		args          []string
+		outcome, host string
+		sent          bool
+	}{
+		{"no window", nil, "blocked", "first.", false},
+		{"earlier block left out", []string{"--blocked", "--since", "2026-03-01T09:00:00Z"}, "blocked", "second.", false},
+		{"later block left out", []string{"--until", "2026-03-01T07:30:00Z"}, "allowed", "open.", false},
+		{"both blocks left out", []string{"--since", "2026-03-01T10:30:00Z"}, "unknown", "sent.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := recentJSON(t, append([]string{"--log", log}, tc.args...)...)
+			if len(report.Events) != 1 {
+				t.Fatalf("events = %+v", report.Events)
+			}
+			if ev := report.Events[0]; ev.Outcome != tc.outcome || !strings.Contains(ev.Target, tc.host) || ev.Sent != tc.sent {
+				t.Fatalf("event = %+v", ev)
+			}
+		})
+	}
+}
+
+// A lone line in the window cannot show that nothing was sent earlier.
+func TestExplainEventRecent_WindowMakesNoNotSentClaim(t *testing.T) {
+	block := `{"event":"blocked","request_id":"m","method":"MCP","resource":"tool","scanner":"mcp_tool_policy","reason":"rule","protocol":"mcp","direction":"input","transport":"stdio","time":"2026-03-01T10:00:00Z"}`
+	alone := recentJSON(t, "--log", writeAuditLines(t, block), "--since", "2026-03-01T09:00:00Z")
+	shared := recentJSON(t, "--log", writeAuditLines(t, `{"event":"allowed","request_id":"m","time":"2026-03-01T08:00:00Z"}`, block), "--since", "2026-03-01T09:00:00Z")
+	if len(alone.Events) != 1 || len(shared.Events) != 1 || alone.Events[0].Summary == shared.Events[0].Summary {
+		t.Fatalf("alone = %+v shared = %+v", alone.Events, shared.Events)
+	}
+}
+
+// A hook refuses a call before any request exists, so status must not offer it
+// as evidence that a client's traffic reaches Pipelock.
+func TestStatus_HookRefusalIsNotARequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines []string
+		want  string
+	}{
+		"only a hook refusal": {[]string{hookRefusalLine}, "Last request: none recorded"},
+		"an earlier request":  {[]string{recentAllowedLine, hookRefusalLine}, "Last request: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newReceiptFixture(t, nil, tc.lines...)
+			out, err := runStatusCmd(t, "--config", fx.cfgPath)
+			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "Claude Code") {
+				t.Fatalf("err = %v, want %q in\n%s", err, tc.want, out)
+			}
+			if name == "an earlier request" && !strings.Contains(out, "ALLOWED") {
+				t.Fatalf("the real request is missing:\n%s", out)
+			}
+		})
 	}
 }
 

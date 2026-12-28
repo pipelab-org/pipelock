@@ -583,12 +583,24 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		UserMessage:        "pipelock: blocked (" + summary + ")" + guidance,
 		AgentMessage:       blockedAgentMessage(names) + guidance,
 		safeUserMessage:    safeDecisionMessage("blocked", names) + guidance,
-		refusedBy:          deciding[0].Scanner,
+		refusedBy:          refusingScanner(deciding, len(secretPatterns) > 0),
 		refusedFor:         strings.Join(names, ", "),
 		refusedPolicyRules: policyRules,
 		refusedSecrets:     secretPatterns,
 		refusedUnfinished:  unfinished,
 	}
+}
+
+// refusingScanner names the check to record for a refusal. A secret, or content
+// that could not be fully inspected, stays refused whatever another check's
+// setting says, so it comes before a check the person could be told to change.
+func refusingScanner(deciding []Evidence, foundSecret bool) string {
+	for _, e := range deciding {
+		if (e.Scanner == scanner.ScannerDLP || e.Scanner == scanner.ScannerCoreDLP) && isDLPInspectionLimitEvidence(e) != foundSecret {
+			return e.Scanner
+		}
+	}
+	return deciding[0].Scanner
 }
 
 func classifyDecidingEvidence(deciding []Evidence) (policyRules, secretPatterns []string, unfinished bool) {

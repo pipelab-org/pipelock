@@ -149,6 +149,10 @@ func hookRecordNote(configFile, setupCommand string) string {
 	if !cfg.Logging.RecordsBlockedToFile() {
 		return "Refused tool calls will not be recorded, because this config keeps no log of blocked requests.\n"
 	}
+	if err := audit.CheckHookAuditFile(cfg.Logging.File); err != nil {
+		return "Warning: refused tool calls will not be recorded, because the audit log cannot be written: " + err.Error() + "\nCheck that logging.file (" + cfg.Logging.File +
+			") is a writable regular file in an existing folder and is not a symbolic link, then run " + setupCommand + " again.\n"
+	}
 	h := hookRefusals{configFile: configFile}
 	return "Refused tool calls are recorded in " + cfg.Logging.File + ". To see them: " + h.lookup("--blocked") + "\nAllowed tool calls are not recorded.\n"
 }

@@ -5,8 +5,10 @@ package audit
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -35,6 +37,23 @@ type HookRefusal struct {
 // HookFoundSecret reports whether a hook refused a tool call over its content.
 func HookFoundSecret(scanner string) bool {
 	return scanner == scannerpkg.ScannerDLP || scanner == scannerpkg.ScannerCoreDLP
+}
+
+// CheckHookAuditFile reports why a hook run by this user could not record a
+// refusal at path. It creates and changes nothing.
+func CheckHookAuditFile(path string) error {
+	clean := filepath.Clean(path)
+	file, err := openExistingHookAuditFile(clean)
+	if errors.Is(err, fs.ErrNotExist) {
+		return checkHookAuditDir(filepath.Dir(clean))
+	}
+	if err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close audit log: %w", err)
+	}
+	return nil
 }
 
 // AppendHookRefusal adds one refusal to the local audit log. Each hook runs in
