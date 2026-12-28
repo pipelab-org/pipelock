@@ -213,6 +213,9 @@ func TestIsRequest(t *testing.T) {
 		{"web request", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "forward", Target: "https://api.vendor.example"}, true},
 		{"tool call", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_stdio", Target: "read_file"}, true},
 		{"client opening", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_stdio", Target: "initialize"}, false},
+		{"client initialized notification forwarded", receipt.ActionRecord{Verdict: config.ActionForward, Transport: "mcp_stdio", Target: "notifications/initialized"}, false},
+		{"client initialized notification warned", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_upstream", Target: "notifications/initialized"}, true},
+		{"client initialized notification blocked", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "notifications/initialized"}, true},
 		{"client listing tools", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "mcp_http_upstream", Target: "tools/list"}, false},
 		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
 		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
@@ -280,5 +283,50 @@ func TestRenderSessionRefusesRecordingGoneAfterSelection(t *testing.T) {
 	html, err := renderSessionHTML(loc, best.id, nil, "")
 	if err == nil || len(html) != 0 {
 		t.Fatalf("render after deleting all selected shards returned %d HTML bytes and error %v", len(html), err)
+	}
+}
+
+func TestViewSkipsForwardedMCPInitializedNotification(t *testing.T) {
+	dir := t.TempDir()
+	_, priv := genKey(t)
+	writeTimedSession(t, dir, priv, "real-call", 2*time.Hour, 2*time.Hour)
+
+	now := time.Now().UTC()
+	ar := receipt.ActionRecord{
+		Version: receipt.ActionRecordVersion, ActionID: receipt.NewActionID(), ActionType: receipt.ActionUnclassified,
+		Timestamp: now.Add(-time.Hour), Principal: testPrincipal, Actor: testActorAlpha, Target: "notifications/initialized",
+		PolicyHash: testPolicyHash, Verdict: config.ActionForward, SessionID: "idle-handshake", Transport: "mcp_stdio",
+		ChainPrevHash: receipt.GenesisHash, ChainSeq: 0,
+	}
+	r, err := receipt.Sign(ar, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := receipt.ReceiptHash(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := json.Marshal(recorder.Entry{
+		Version: 1, Sequence: 0, Timestamp: ar.Timestamp, SessionID: "idle-handshake", Type: "action_receipt",
+		Transport: "mcp_stdio", Summary: "handshake", Detail: json.RawMessage(detail), PrevHash: receipt.GenesisHash, Hash: hash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionFile(dir, "idle-handshake"), append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageSession(t, dir, "idle-handshake", time.Hour)
+
+	var note bytes.Buffer
+	cmd := Cmd()
+	cmd.SetErr(&note)
+	got, err := resolveSession(cmd, resolveTestEvidenceLocation(t, dir), "")
+	if err != nil || got != "real-call" {
+		t.Fatalf("session = %q, %v, want real-call", got, err)
 	}
 }

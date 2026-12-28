@@ -1189,12 +1189,14 @@ func ExtractReceiptsFromResolvedSessionDirBounded(location recorder.EvidenceLoca
 	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, math.MaxInt)
 }
 
+var errNoSessionEvidenceFiles = errors.New("no evidence files found for session")
+
 // ExtractReceiptsFromSessionFilesBounded is
 // ExtractReceiptsFromResolvedSessionDirBounded for a caller that has already
 // listed the directory and names the session's files.
 func ExtractReceiptsFromSessionFilesBounded(location recorder.EvidenceLocation, sessionID string, files []string, maxEntriesRead int) ([]Receipt, bool, error) {
 	if len(files) == 0 {
-		return nil, false, nil
+		return nil, false, errNoSessionEvidenceFiles
 	}
 	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{MaxEntriesRead: maxEntriesRead, SessionFiles: files})
 }
@@ -1226,7 +1228,7 @@ func queryResolvedSessionReceipts(location recorder.EvidenceLocation, sessionID 
 		return nil, false, fmt.Errorf("querying session receipts: %w", err)
 	}
 	if result.TotalFiles == 0 {
-		return nil, false, errors.New("no evidence files found for session")
+		return nil, false, errNoSessionEvidenceFiles
 	}
 	receipts, err := extractReceiptsFromEntries(result.Entries)
 	return receipts, result.Truncated, err

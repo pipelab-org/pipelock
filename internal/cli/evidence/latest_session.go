@@ -69,10 +69,6 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 			gaps.unchecked = len(sessions) - i
 			break
 		}
-		if len(files[id]) == 0 {
-			gaps.unread++
-			continue
-		}
 		receipts, limited, readErr := receipt.ExtractReceiptsFromSessionFilesBounded(location, id, files[id], evidenceview.DashboardReceiptReadLimit)
 		if readErr != nil {
 			gaps.unread++
@@ -105,12 +101,14 @@ func isRequest(ar receipt.ActionRecord) bool {
 	if ar.SessionControl != nil {
 		return false
 	}
-	if ar.Verdict != config.ActionAllow || !strings.HasPrefix(ar.Transport, "mcp_") {
+	if !strings.HasPrefix(ar.Transport, "mcp_") {
 		return true
 	}
 	switch ar.Target {
-	case "initialize", "notifications/initialized", "tools/list":
-		return false
+	case "initialize", "tools/list":
+		return ar.Verdict != config.ActionAllow
+	case "notifications/initialized":
+		return ar.Verdict != config.ActionAllow && ar.Verdict != config.ActionForward
 	}
 	return true
 }
