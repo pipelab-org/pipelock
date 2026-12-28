@@ -294,6 +294,21 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 	}
 }
 
+// Pipelock cleans the labels it records, but a recording can come from elsewhere.
+func TestViewQuotesAgentLabelsInARefusal(t *testing.T) {
+	dir := t.TempDir()
+	_, priv := genKey(t)
+	writeTimedSessionAs(t, dir, priv, "edited", []string{testActorAlpha, "x\x1b[2J\r\nforged"}, time.Hour, 2*time.Hour, time.Hour)
+	cmd := Cmd()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"view", "--receipt-dir", dir})
+	err := cmd.Execute()
+	if err == nil || strings.ContainsAny(err.Error(), "\x1b\r\n") || !strings.Contains(err.Error(), "forged") {
+		t.Fatalf("refusal = %q, want the label quoted", err)
+	}
+}
+
 func TestViewSingleUnreadableSessionDoesNotClaimRender(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(sessionFile(dir, "only-bad"), []byte("not json\n"), 0o600); err != nil {

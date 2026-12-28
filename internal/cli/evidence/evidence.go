@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -449,7 +450,7 @@ func validateSingleActorReceipts(sessionID string, receipts []receipt.Receipt) e
 	named := make([]string, 0, 2)
 	for _, key := range evidenceview.DistinctActorKeys(sessionID, receipts) {
 		if !evidenceview.IsAnonymousActorLabel(key, anonymousActor) {
-			named = append(named, key)
+			named = append(named, strconv.Quote(key)) // the file may not be ours
 		}
 	}
 	if len(named) < 2 {
