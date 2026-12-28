@@ -838,5 +838,5 @@ func TestIssuedOpaqueArchivesInsideValue(t *testing.T) {
 	if readable == 0 || unreadable == 0 {
 		t.Fatalf("%d readable and %d unreadable archives, want some of each", readable, unreadable)
 	}
-	t.Logf("%d readable and %d unreadable archives, all refused", readable, unreadable)
+	t.Logf("checked %d readable and %d unreadable archives", readable, unreadable)
 }
