@@ -113,7 +113,9 @@ func readApprovedHistory(ctx context.Context, p fleetreceipt.Predicate, o fleetC
 	if err != nil {
 		return nil, errors.New("invalid history keyring path")
 	}
-	archive, err := filepath.Abs(filepath.Dir(o.historyApproval))
+	// Anchor the copies and keyring check to the same physical working
+	// directory as the approval, even when the shell's PWD names a link.
+	archive, err := recorder.ResolveEvidenceRoot(filepath.Dir(o.historyApproval))
 	if err != nil {
 		return nil, errors.New("invalid history directory")
 	}

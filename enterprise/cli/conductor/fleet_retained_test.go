@@ -389,6 +389,45 @@ func TestFleetCompareHistoryReadBudget(t *testing.T) {
 	}
 }
 
+func TestFleetCompareHistoryRelativeApproval(t *testing.T) {
+	f, a, _ := historyFixture(t)
+	saveApproval(t, f, a)
+	archive := filepath.Dir(f.options.historyApproval)
+	if err := os.Mkdir(filepath.Join(archive, "child"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeComparisonFile(t, filepath.Join(archive, "keys.json"), comparisonFile(t, f.options.historyKeyring))
+	alias := filepath.Join(t.TempDir(), "work")
+	if err := os.Symlink(archive, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	childAlias := filepath.Join(t.TempDir(), "nested")
+	if err := os.Symlink(filepath.Join(archive, "child"), childAlias); err != nil {
+		t.Fatal(err)
+	}
+	// The shell entered through a link, but the supplied path must not
+	// traverse one. Parent references start at the physical directory.
+	for _, tc := range []struct{ cwd, approval string }{
+		{alias, "approval.json"},
+		{childAlias, filepath.Join("..", "approval.json")},
+	} {
+		t.Run(tc.approval, func(t *testing.T) {
+			t.Chdir(tc.cwd)
+			t.Setenv("PWD", tc.cwd)
+			local := f
+			local.options.historyApproval = tc.approval
+			r, err := local.run(t, t.Context())
+			if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.Additional.FetchActions != 1 {
+				t.Errorf("relative approval: %+v %v", r.History, err)
+			}
+			local.options.historyKeyring = filepath.Join(archive, "keys.json")
+			checkHistoryRefusal(t, local, "keep the history keyring outside the archive")
+		})
+	}
+	f.options.historyApproval = filepath.Join(alias, "approval.json")
+	refuseHistory(t, f)
+}
+
 func TestFleetCompareHistoryFiles(t *testing.T) {
 	f, a, _ := historyFixture(t)
 	saveApproval(t, f, a)
