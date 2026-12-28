@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 // applyFullResponsePolicy prepares an outbound request when req is supplied,
@@ -20,10 +21,12 @@ import (
 // This does not alter WebSocket upgrade headers.
 func applyFullResponsePolicy(req *http.Request, resp *http.Response) bool {
 	if req != nil {
-		// Only GET and HEAD can use If-None-Match for a 304. On other
-		// methods it guards the write, e.g. PUT with "*" creates only if
-		// absent (RFC 9110 section 13.1.2). An empty method means GET.
-		if req.Method == "" || req.Method == http.MethodGet || req.Method == http.MethodHead {
+		// Request a full representation for conditional reads, including
+		// QUERY (RFC 10008 section 2.6). An empty method means GET.
+		// On writes, If-None-Match can prevent an overwrite (RFC 9110
+		// section 13.1.2). Preserve it for the origin to evaluate.
+		switch req.Method {
+		case "", http.MethodGet, http.MethodHead, session.HTTPMethodQuery:
 			req.Header.Del("If-None-Match")
 		}
 		for _, name := range []string{"If-Modified-Since", "If-Range", "Range"} {

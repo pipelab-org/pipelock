@@ -20,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 func TestFullResponsePolicyTransports(t *testing.T) {
@@ -281,6 +282,7 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 			wantIfMatch bool
 			keepIfNone  bool
 		}{
+			{name: "conditional query needs full reply", method: session.HTTPMethodQuery, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "query", wantStatus: http.StatusOK},
 			{name: "create only put", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
 			{name: "matching post", method: http.MethodPost, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
 			{name: "nonmatching delete", method: http.MethodDelete, headers: http.Header{"If-None-Match": {`"old"`, `"older"`}}, mode: "full-ok", wantStatus: http.StatusOK, keepIfNone: true},
@@ -317,6 +319,12 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 					w.Header().Set("ETag", `"origin"`)
 					w.Header().Set("Cache-Control", "public, max-age=60")
 					switch tc.mode {
+					case "query":
+						if r.Header.Get("If-None-Match") == `"origin"` {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+						_, _ = io.WriteString(w, "query results")
 					case "existing":
 						if tag := r.Header.Get("If-None-Match"); tag == "*" || tag == `"origin"` {
 							w.WriteHeader(http.StatusPreconditionFailed)
