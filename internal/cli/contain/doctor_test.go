@@ -523,17 +523,25 @@ func TestCheckCurlThroughProxy(t *testing.T) {
 			t.Fatalf("got status=%q class=%q rem=%q", res.status, res.class, res.remediation)
 		}
 	})
-	t.Run("proxy failure -> proxy-compat", func(t *testing.T) {
+	t.Run("CA file cannot be read", func(t *testing.T) {
+		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (77) could not load", 77, nil })
+		res := checkCurlThroughProxy(t.Context(), env)
+		if res.status != statusFail || res.class != classInfra || !strings.Contains(res.detail, "CA bundle") ||
+			!strings.Contains(res.remediation, env.caBundlePath) {
+			t.Fatalf("unexpected CA file diagnosis: %+v", res)
+		}
+	})
+	t.Run("proxy connection failure without a verdict", func(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "curl: (7) refused", 7, nil })
 		res := checkCurlThroughProxy(context.Background(), env)
-		if res.status != statusFail || res.class != classProxyCompat {
+		if res.status != statusFail || res.class != classNone {
 			t.Fatalf("got status=%q class=%q", res.status, res.class)
 		}
 	})
-	t.Run("non-2xx -> policy", func(t *testing.T) {
+	t.Run("HTTP error without a verdict", func(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "403", 0, nil })
 		res := checkCurlThroughProxy(context.Background(), env)
-		if res.status != statusFail || res.class != classPolicy {
+		if res.status != statusFail || res.class != classNone {
 			t.Fatalf("got status=%q class=%q", res.status, res.class)
 		}
 	})
@@ -571,13 +579,25 @@ func TestCheckPythonThroughProxy(t *testing.T) {
 			t.Fatalf("got %q", res.status)
 		}
 	})
-	t.Run("failure -> proxy-compat", func(t *testing.T) {
+	t.Run("client error without a verdict", func(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "boom", 1, nil })
 		res := checkPythonThroughProxy(context.Background(), env)
-		if res.status != statusFail || res.class != classProxyCompat {
+		if res.status != statusFail || res.class != classNone {
 			t.Fatalf("got status=%q class=%q", res.status, res.class)
 		}
 	})
+}
+
+func TestPythonProbeReportsFinalError(t *testing.T) {
+	env := newDoctorEnv(t, func([]string) (string, int, error) {
+		return "Traceback (most recent call last):\n  File \"example.py\", line 1\nProxyError: Tunnel connection failed: 403 Forbidden\n", 1, nil
+	})
+	res := checkPythonThroughProxy(t.Context(), env)
+	if res.status != statusFail || res.class != classNone ||
+		!strings.Contains(res.detail, "ProxyError: Tunnel connection failed: 403 Forbidden") ||
+		strings.Contains(res.detail, "example.py") {
+		t.Fatalf("expected the final exception without stack frames: %+v", res)
+	}
 }
 
 func TestCheckNodeThroughProxy(t *testing.T) {
@@ -588,7 +608,8 @@ func TestCheckNodeThroughProxy(t *testing.T) {
 			}
 			return "200", 0, nil
 		})
-		if res := checkNodeThroughProxy(context.Background(), env); res.status != statusPass {
+		// Native proxy support can work without an undici module for the shim.
+		if res := checkNodeThroughProxy(t.Context(), env); res.status != statusPass || res.detail != "HTTP 200 via the pipelock-node wrapper" {
 			t.Fatalf("got %q (%s)", res.status, res.detail)
 		}
 	})
@@ -606,10 +627,10 @@ func TestCheckNodeThroughProxy(t *testing.T) {
 			t.Fatalf("got %q", res.status)
 		}
 	})
-	t.Run("failure names the shim", func(t *testing.T) {
+	t.Run("fetch error without a verdict", func(t *testing.T) {
 		env := newDoctorEnv(t, func([]string) (string, int, error) { return "fetch failed", 1, nil })
 		res := checkNodeThroughProxy(context.Background(), env)
-		if res.status != statusFail || res.class != classProxyCompat || !strings.Contains(res.remediation, "undici") {
+		if res.status != statusFail || res.class != classNone || !strings.Contains(res.detail, "fetch failed") {
 			t.Fatalf("got status=%q class=%q rem=%q", res.status, res.class, res.remediation)
 		}
 	})
@@ -1124,13 +1145,79 @@ func TestCheckDNSFailure_NonSuccessFallback(t *testing.T) {
 	}
 }
 
-func TestCheck_UnexpectedStatusIsPolicy(t *testing.T) {
-	garbled := func([]string) (string, int, error) { return "weird-output", 0, nil }
-	if res := checkPythonThroughProxy(context.Background(), newDoctorEnv(t, garbled)); res.status != statusFail || res.class != classPolicy {
-		t.Errorf("python garbled: status=%q class=%q", res.status, res.class)
+func TestDoctorClientResults(t *testing.T) {
+	for _, check := range []struct {
+		name string
+		run  func(context.Context, *doctorEnv) doctorResult
+	}{
+		{"curl", checkCurlThroughProxy},
+		{"python", checkPythonThroughProxy},
+		{"node", checkNodeThroughProxy},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				out    string
+				exit   int
+				status string
+				class  string
+				detail string
+			}{
+				{"200", 0, statusPass, classNone, "HTTP 200"},
+				{"warning\n302", 0, statusPass, classNone, "HTTP 302"},
+				{"403", 0, statusFail, classNone, "HTTP 403"},
+				{"404", 0, statusFail, classNone, "HTTP 404"},
+				{"502", 0, statusFail, classNone, "HTTP 502"},
+				{"CONNECT failed\n000", 1, statusFail, classNone, "exit 1"},
+				{"error 200", 7, statusFail, classNone, "exit 7"},
+				{"weird-output", 0, statusFail, classInfra, "HTTP status"},
+				{"000", 0, statusFail, classInfra, "HTTP status"},
+			} {
+				env := newDoctorEnv(t, func([]string) (string, int, error) { return tc.out, tc.exit, nil })
+				got := check.run(t.Context(), env)
+				if got.status != tc.status || got.class != tc.class || !strings.Contains(got.detail, tc.detail) {
+					t.Errorf("output %q, exit %d: %+v", tc.out, tc.exit, got)
+				}
+				if tc.status == statusFail && tc.class == classNone && !strings.Contains(got.remediation, "logs") {
+					t.Errorf("unattributed failure needs a log check: %+v", got)
+				}
+			}
+		})
 	}
-	if res := checkNodeThroughProxy(context.Background(), newDoctorEnv(t, garbled)); res.status != statusFail || res.class != classPolicy {
-		t.Errorf("node garbled: status=%q class=%q", res.status, res.class)
+}
+
+func TestDoctorClientFailureOutput(t *testing.T) {
+	for _, asJSON := range []bool{false, true} {
+		env := newDoctorEnv(t, func([]string) (string, int, error) { return "404", 0, nil })
+		var buf bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&buf)
+		cmd.SetContext(t.Context())
+		if err := runDoctor(cmd, env, doctorOpts{jsonOutput: asJSON}); err == nil {
+			t.Fatal("a failed client check must fail the run")
+		}
+		if !asJSON {
+			if !strings.Contains(buf.String(), "[FAIL] check 2") || strings.Count(buf.String(), "HTTP 404") < 3 ||
+				strings.Contains(buf.String(), "[policy]") {
+				t.Errorf("unexpected text: %s", buf.String())
+			}
+			continue
+		}
+		seen := 0
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			var record doctorRecord
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Check >= 2 && record.Check <= 4 {
+				seen++
+				if record.Status != statusFail || strings.Contains(line, "\"class\"") || !strings.Contains(record.Detail, "404") {
+					t.Errorf("misattributed client failure: %s", line)
+				}
+			}
+		}
+		if seen != 3 || !strings.Contains(buf.String(), "\"exit_code\":1") {
+			t.Errorf("missing three client failures or exit code: %s", buf.String())
+		}
 	}
 }
 

@@ -667,7 +667,7 @@ This makes compatible tooling work; it does **not** widen egress. Direct (proxy-
 
 ## `pipelock contain doctor`
 
-Where `verify` proves the boundary is *installed*, `doctor` proves it is *usable*: it runs live checks that the contained agent can actually reach an allowed host through the proxy, and that direct egress is blocked. Run it as root (it sudoes to the agent for the live probes).
+`contain verify` checks the installation. `contain doctor` tests whether curl, Python and Node can reach a chosen URL and separately checks direct network access. Run it as root so it can run client checks as the agent.
 
 Doctor runs its tool compatibility probes from `/`, so the operator's current project directory and package metadata don't affect those probes.
 
@@ -675,14 +675,11 @@ Doctor runs its tool compatibility probes from `/`, so the operator's current pr
 sudo pipelock contain doctor
 ```
 
-Crucially, doctor makes the four failure classes distinguishable, so a *compatibility* problem doesn't read as a *broken agent*:
+Read the client result and the direct network check separately. For example, the proxy can allow a request and the site can answer HTTP 404. Checks 2–4 still fail because the requested page was missing. The status alone doesn't identify who sent it. Check Pipelock logs for a matching decision and confirm the URL should return HTTP 2xx or 3xx.
 
-| Class | Meaning |
-|---|---|
-| `policy` | Blocked because the request is dangerous (DLP / policy decision). |
-| `proxy-compat` | The tool isn't proxy-compatible (ignores `HTTPS_PROXY`). Use a `pipelock-*` wrapper. |
-| `local-context` | Pipelock misclassified harmless local context. |
-| `infra` | Infra protection tripped (DNS failure, gateway down, CA mismatch). |
+If a client exits before reporting an HTTP status, check gateway health (check 1), then compare the client error with the logs. For example, curl exit 60 means certificate verification failed. Exit 77 means curl couldn't read the certificate authority bundle. Check that the agent can read the configured file.
+
+The optional `class` field gives context when a check can identify a cause or offer a compatibility hint. An unclassified failure still counts toward exit code 1.
 
 Checks:
 
@@ -691,9 +688,9 @@ Checks:
 | 1 | `gateway_health` | Pipelock is accepting connections on the loopback proxy port. |
 | 2 | `curl_through_proxy` | `curl` reaches an allowed host through the proxy (explicit `--proxy`/`--cacert`). |
 | 3 | `python_through_proxy` | `python` reaches an allowed host via the `pipelock-python` wrapper. |
-| 4 | `node_through_proxy` | node's `fetch()` reaches an allowed host via the `pipelock-node` wrapper + undici shim. |
+| 4 | `node_through_proxy` | Node's `fetch()` reaches the test URL with the `pipelock-node` wrapper. A pass doesn't tell you whether Node used its own proxy support or the undici shim. |
 | 5 | `dns_failure_clean` | Passes only when curl exits nonzero and the proxy answers the unresolvable probe host with either a `403` carrying exactly one `X-Pipelock-Block-Reason: ssrf_private_ip` and exactly one `X-Pipelock-Block-Reason-Layer: ssrf`, or a plain `502` dial failure with no block-reason headers. Reports FAIL when the CONNECT succeeds and curl completes. Other refusals, any other status, and incomplete proxy evidence report `unknown`. In `mode: strict` that includes the allowlist refusing the probe host, so the check reports `unknown` unless `api_allowlist` admits it. |
-| 6 | `raw_egress_blocked` | A DNS-free direct, proxy-bypassing canary reports that its TCP dial did not complete and coincides with an increment in the positively attributed managed catch-all DROP counter. This is also the root cause a proxy-unaware tool surfaces, so the remediation names the fix. |
+| 6 | `raw_egress_blocked` | A DNS-free direct, proxy-bypassing canary reports that its TCP dial did not complete and coincides with an increment in the positively attributed managed catch-all DROP counter. This result applies to the direct probe. It doesn't explain why another request failed. |
 | 7 | `managed_chain_structure` | The live managed nftables chain can be read and has the installed structure. This is a qualified structural result only; check 6 observes packet enforcement. |
 | 8 | `managed_doorway_sockets` | Every managed doorway socket and namespace forwarder is persistently enabled and active. The socket pathname must exist and be a Unix socket. Its socket-activated relay may be inactive between connections and doesn't need to be enabled, but a failed or masked relay reports FAIL. Invalid relay unit-file state reports FAIL; unrecognized state reports `unknown`. Missing or drifted proxy doorway definitions and missing units point at `pipelock contain install`; declared loopback definition drift points at the supported `pipelock contain reload-nft-rules` reconciliation. Socket recovery remedies close the socket before stopping its relay, clear failed or masked states when needed, start the socket, then start its namespace forwarder again. Stopping the socket also stops that forwarder through its systemd `Requires=` dependency, even if it was healthy when observed. A relay-only repair keeps the healthy socket and namespace forwarder running; it only unmasks or resets the failed relay, so the next connection can activate it. If the relay or forwarder is transitioning, or either state is unreadable, socket recovery waits for a fresh observation so it cannot interrupt a transition or strand the dependent forwarder. Only doorways whose managed definitions match installation receive runtime inspection and recovery commands; definition failures do not hide runtime failures in verified siblings. Independent doorway failures remain visible together with their own remedies; a failure takes precedence over an inconclusive observation. These are suggested commands; doctor makes no repairs. Unreadable runtime state and transitional socket, relay, or namespace-forwarder activity report `unknown`. A transition receives a recheck remedy instead of a restart, including when the unit is not persistently enabled; a definite enablement failure still takes precedence over the inconclusive activity. Verify's namespace probe uses the same observations and remedies, but reports FAIL for every inconclusive doorway result because it can't confirm that prerequisite. It continues its live boundary checks only after the doorway passes. |
 | 9 | `filesystem_confinement` | The configured filesystem profile is enforced, or explicitly reports off. |
@@ -709,18 +706,13 @@ Install remedies from `contain verify --port 9432` and `contain doctor --port 94
 
 When the effective managed config confirms disabled forwarding, checks 2–5 fail with a remedy that names `forward_proxy.enabled: true` and the config path. Set that field, rerun `contain install`, then rerun `doctor`. A CONNECT `405` alone does not establish disabled forwarding: if the config enables forwarding or cannot be inspected, doctor preserves the live probe diagnostics rather than attributing the response to that setting.
 
-Checks print a one-line, class-tagged remediation when an operator action or compatibility note is useful; this can accompany either a non-passing result or a PASS that diagnoses expected containment behavior. For example, a proxy-unaware tool produces:
-
-```text
-  [PASS] check 6: direct (proxy-bypassing) egress is blocked for the agent, direct egress blocked at managed nftables DROP (curl exit 7, counter 12 -> 13); proxy-unaware tools fail here
-          ↳ [proxy-compat] a tool that 'can't reach the internet' is ignoring the proxy, NOT broken, run it via pipelock-curl / pipelock-python / pipelock-node, or export HTTPS_PROXY=http://127.0.0.1:8888
-```
+Check 6 can pass and still print a `proxy-compat` hint. Tools that try a direct connection need a supported proxy path. This hint doesn't establish that a particular tool ignored its settings.
 
 Flags:
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--json` | false | Emit newline-delimited JSON records (`check`, `name`, `status`, `detail`, `remediation`, `class`) instead of text. |
+| `--json` | false | Emit newline-delimited JSON records (`check`, `name`, `status` and, when available, `detail`, `remediation`, `class`) instead of text. |
 | `--port` | `8888` | Loopback proxy port to test (matches `--proxy-port` from install). |
 | `--url` | `https://example.com/` | Allowed canary URL the agent should be able to reach. |
 
