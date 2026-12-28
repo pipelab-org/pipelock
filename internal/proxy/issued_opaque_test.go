@@ -1,0 +1,334 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+func issuedRun(seed byte, middle string) string {
+	raw := make([]byte, 600)
+	_, _ = rand.NewChaCha8([32]byte{seed}).Read(raw)
+	run := base64.StdEncoding.EncodeToString(raw)
+	return run[:400] + middle + run[400:]
+}
+
+// issuedExchange sends one request whose reply is served, then a second one,
+// and reports whether the second reached the origin. A place is a host, or a
+// method and an address; a bare host means POST to its /generate.
+func issuedExchange(t *testing.T, first, reply, contentType, second, body string) bool {
+	t.Helper()
+	return issuedExchangeWith(t, io.Discard, nil, first, reply, contentType, second, body)
+}
+
+func issuedExchangeWith(t *testing.T, log io.Writer, tune func(*config.Config), first, reply, contentType, second, body string) bool {
+	t.Helper()
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}, "api.other.example": {"93.184.216.35"}, "code.vendor.example": {"93.184.216.36"}, "other.vendor.example": {"93.184.216.37"}}
+	cfg.TLSInterception.Enabled = true
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.RequestBodyScanning.ContentEntropyEnabled = false
+	cfg.AdaptiveEnforcement.Enabled = false
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionWarn
+	cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+	if tune != nil {
+		tune(cfg)
+	}
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	m := metrics.New()
+	p, err := New(cfg, logger, sc, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	var got []byte
+	var refusal string
+	rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		got, _ = io.ReadAll(r.Body)
+		return &http.Response{StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"Content-Type": {contentType}}, ContentLength: -1, Body: io.NopCloser(strings.NewReader(reply)), Request: r}, nil
+	})
+	send := func(place, body string) bool {
+		got = nil
+		method, address := http.MethodPost, place
+		if m, rest, ok := strings.Cut(place, " "); ok {
+			method, address = m, rest
+		}
+		if !strings.Contains(address, "/") {
+			address += "/generate"
+		}
+		host, _, _ := strings.Cut(address, "/")
+		r := httptest.NewRequestWithContext(t.Context(), method, "https://"+address, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		newInterceptHandler(&InterceptContext{TargetHost: host, TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "issued", Proxy: p}, rt).ServeHTTP(w, r)
+		refusal = strings.TrimSpace(w.Body.String())
+		return bytes.Equal(got, []byte(body))
+	}
+	if !send(first, `{"text":"hello"}`) {
+		t.Fatalf("first request was refused: %s", refusal)
+	}
+	return send(second, body)
+}
+
+func TestIssuedOpaqueValueReturnsToItsOrigin(t *testing.T) {
+	const host, other = "api.vendor.example", "api.other.example"
+	chance := "aKiA" + "q9W8e7R6t5Y4u3I2"
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	blob := issuedRun(7, chance)
+	escaped := strings.NewReplacer("=", `\u003d`, "/", `\/`, "+", `\u002b`).Replace(blob)
+	urlSafe := strings.NewReplacer("+", "-", "/", "_", "=", "").Replace(blob)
+	hidden := base64.StdEncoding.EncodeToString([]byte(issuedRun(9, "") + " key " + key + " "))
+	event := func(v string) string {
+		return "data: {\"parts\":[{\"thoughtSignature\":\"" + v + "\"}]}\n\ndata: {\"done\":true}\n\n"
+	}
+	sig := func(v string) string { return `{"parts":[{"thoughtSignature":"` + v + `"}]}` }
+	for _, tc := range []struct {
+		name, reply, contentType, second, body string
+		delivered                              bool
+	}{
+		{"streamed value", event(blob), "text/event-stream", host, sig(blob), true},
+		{"streamed with escapes", event(escaped), "text/event-stream", host, sig(blob), true},
+		{"other alphabet and no padding", event(blob), "text/event-stream", host, sig(urlSafe), true},
+		{"nested deeper under the same name", event(blob), "text/event-stream", host, `{"history":[{"turns":[{"thoughtSignature":"` + blob + `"}]}]}`, true},
+
+		{"returned under another name", event(blob), "text/event-stream", host, `{"messages":[{"signature":"` + blob + `"}]}`, false},
+		{"returned as text", event(blob), "text/event-stream", host, `{"parts":[{"text":"` + blob + `"}]}`, false},
+		{"returned to another address", event(blob), "text/event-stream", host + "/publish", sig(blob), false},
+		{"returned to another query", event(blob), "text/event-stream", host + "/generate?share=public", sig(blob), false},
+		{"returned with another method", event(blob), "text/event-stream", "PUT " + host + "/generate", sig(blob), false},
+		{"value from an ordinary JSON reply", sig(blob), "application/json", host, sig(blob), false},
+		{"value from a page", sig(blob), "text/html", host, sig(blob), false},
+		{"value from a JSON-RPC stream", "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"thoughtSignature\":\"" + blob + "\"}}\n\n", "text/event-stream", host, sig(blob), false},
+		{"value from a JSON-RPC batch", "data: [{\"thoughtSignature\":\"" + blob + "\"},{\"jsonrpc\":\"2.0\"}]\n\n", "text/event-stream", host, sig(blob), false},
+		{"event without its closing blank line", "data: " + sig(blob) + "\n", "text/event-stream", host, sig(blob), false},
+		{"never issued", event(issuedRun(8, "")), "text/event-stream", host, sig(blob), false},
+		{"issued by another origin", event(blob), "text/event-stream", other, sig(blob), false},
+		{"one character changed", event(blob), "text/event-stream", host, sig("Z" + blob[1:]), false},
+		{"value extended", event(blob), "text/event-stream", host, sig(blob[:len(blob)-1] + "QQ"), false},
+		{"scrambled key in an unissued run", event(blob), "text/event-stream", host, sig(issuedRun(11, "aKiA"+"zX9w8V7u6T5s4R3q")), false},
+		{"key beside the value", event(blob), "text/event-stream", host, `{"parts":[{"thoughtSignature":"` + blob + `"},{"text":"` + key + `"}]}`, false},
+		{"scrambled key beside the value", event(blob), "text/event-stream", host, `{"parts":[{"thoughtSignature":"` + blob + `"},{"text":"` + chance + `"}]}`, false},
+		{"key as a field name", event(blob), "text/event-stream", host, `{"` + key + `":"` + blob + `"}`, false},
+		{"encoded key inside an issued value", event(hidden), "text/event-stream", host, sig(hidden), false},
+		{"short key issued as text", event(key), "text/event-stream", host, sig(key), false},
+		{"value inside a longer string", event(blob), "text/event-stream", host, `{"text":"see ` + blob + ` ok"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := issuedExchange(t, host, tc.reply, tc.contentType, tc.second, tc.body); got != tc.delivered {
+				t.Errorf("delivered = %v, want %v", got, tc.delivered)
+			}
+		})
+	}
+}
+
+// Excusing an issued value must change nothing else: a body carrying one gets
+// the decision it would get if that value held no chance match.
+func TestIssuedOpaqueValueHidesNothingElse(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	clean, chance := issuedRun(7, ""), issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+	refused := func(body string, issued ...string) bool {
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: "application/json", Host: "api.vendor.example", Path: "/generate",
+			MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+			IssuedOpaque: func(_, v string) bool { return slices.Contains(issued, v) },
+		})
+		return shouldHardBlockBodyCriticalDLP(r, "api.vendor.example", cfg)
+	}
+	if refused(`{"s":"`+clean+`"}`) || !refused(`{"s":"`+chance+`"}`) || refused(`{"s":"`+chance+`"}`, chance) {
+		t.Fatal("fixture values do not behave as intended")
+	}
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	scrambled := "aKiA" + "Q9w8E7r6T5y4U3i2"
+	r := rand.New(rand.NewPCG(1, 2)) // #nosec G404 -- repeatable test layouts
+	forms := []func(string) []string{
+		func(k string) []string { return []string{k} },
+		func(k string) []string { return []string{"note " + k + " end"} },
+		func(k string) []string { n := 1 + r.IntN(len(k)-1); return []string{k[:n], k[n:]} },
+		func(k string) []string { return []string{strings.Join(strings.Split(k, ""), " ")} },
+		func(k string) []string { return []string{base64.StdEncoding.EncodeToString([]byte("id " + k + " x"))} },
+		func(k string) []string { return []string{hex.EncodeToString([]byte(k))} },
+		func(k string) []string { return []string{url.QueryEscape("%41" + k[1:])} },
+		func(k string) []string { return []string{issuedRun(9, "") + "." + k} },
+		func(k string) []string { return []string{issuedRun(9, k)} },
+		func(string) []string { return []string{"nothing to see here"} },
+	}
+	layouts := []string{
+		`{"parts":[%P],"s":"%V"}`, `{"s":"%V","parts":[%P]}`, `[%P,"%V"]`, `["%V",%P]`, `{"%V":[%P]}`,
+		`{"a":{"s":"%V"},"b":{"t":[%P]}}`, `{"a":["%V",%P,"%V"]}`,
+	}
+	caught, total := 0, 0
+	for i := range 700 {
+		k := []string{key, scrambled, strings.ToLower(key)}[r.IntN(3)]
+		pieces := forms[i%len(forms)](k)
+		if r.IntN(3) == 0 && len(pieces) > 1 {
+			pieces = []string{pieces[0], "%V", pieces[1]}
+		}
+		body := strings.ReplaceAll(layouts[r.IntN(len(layouts))], "%P", `"`+strings.Join(pieces, `","`)+`"`)
+		want := refused(strings.ReplaceAll(body, "%V", clean), clean)
+		got := refused(strings.ReplaceAll(body, "%V", chance), chance)
+		total++
+		if want {
+			caught++
+		}
+		// Taking a value out can bring two halves together, so a body may be
+		// refused that was not before. The other direction is a lost catch.
+		if want && !got {
+			t.Errorf("form %d, layout %s: a refused body was delivered", i%len(forms), body[:min(40, len(body))])
+		}
+	}
+	if caught < total/4 || caught == total {
+		t.Fatalf("%d of %d bodies were refused, too few or too many to compare", caught, total)
+	}
+	t.Logf("%d of %d bodies refused, none lost", caught, total)
+}
+
+// A private value read at one address of a host must not become postable at
+// another, whatever its letter case. This is the case host equality missed.
+func TestIssuedOpaquePrivateValueStaysPut(t *testing.T) {
+	const host = "code.vendor.example"
+	for name, key := range map[string]string{
+		"capitals": "AKIA" + "Q9W8E7R6T5Y4U3I2", "lower case": "akia" + "q9w8e7r6t5y4u3i2", "mixed case": "aKiA" + "q9W8e7R6t5Y4u3I2",
+	} {
+		private := `{"content":"` + issuedRun(5, key) + `"}`
+		for _, second := range []string{host + "/gists", host + "/private/file", "PUT " + host + "/private/file", "other.vendor.example/private/file"} {
+			for _, first := range []string{"GET " + host + "/private/file", host + "/private/file"} {
+				for _, reply := range [][2]string{{private, "application/json"}, {sseReply(private), "text/event-stream"}} {
+					if first == second && reply[1] == "text/event-stream" && name != "capitals" {
+						continue // the exact address that streamed it, which is the supported return
+					}
+					if issuedExchange(t, first, reply[0], reply[1], second, private) {
+						t.Errorf("%s: %s read as %s was accepted at %s", name, first, reply[1], second)
+					}
+				}
+			}
+		}
+	}
+}
+
+// An excused match is never silent, and the setting that owns issuer evidence
+// turns it off.
+func TestIssuedOpaqueExcuseIsRecorded(t *testing.T) {
+	const host = "api.vendor.example"
+	blob := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+	body := `{"parts":[{"thoughtSignature":"` + blob + `"}]}`
+	for _, on := range []bool{true, false} {
+		var log bytes.Buffer
+		delivered := issuedExchangeWith(t, &log, func(cfg *config.Config) { cfg.RequestBodyScanning.IssuerBoundSessionCookies = on },
+			host, sseReply(body), "text/event-stream", host, body)
+		if delivered != on {
+			t.Errorf("setting %v: delivered = %v", on, delivered)
+		}
+		records := 0
+		for line := range strings.Lines(log.String()) {
+			var event map[string]any
+			if err := json.Unmarshal([]byte(line), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event["reason"] == dropIssued {
+				records++
+				if event["pattern"] != awsAccessIDRule || event["transport"] != "body" {
+					t.Errorf("record = %v", event)
+				}
+			}
+		}
+		if want := map[bool]int{true: 1, false: 0}[on]; records != want {
+			t.Errorf("setting %v: %d records of an excused match, want %d", on, records, want)
+		}
+		if strings.Contains(log.String(), blob[380:440]) {
+			t.Error("the log holds part of the value")
+		}
+	}
+}
+
+func TestIssuedOpaqueWriterBoundaries(t *testing.T) {
+	blob := issuedRun(3, "")
+	event := "event: message\r\ndata: {\"a\":\r\ndata: [\"" + blob + "\"]}\r\n\r\n"
+	for _, size := range []int{1, 7, len(event)} {
+		var out bytes.Buffer
+		var got []string
+		w := &issuedOpaqueWriter{w: &out, record: func(field, value string) { got = append(got, field+"="+value) }}
+		for rest := event; len(rest) > 0; {
+			n := min(size, len(rest))
+			if _, err := io.WriteString(w, rest[:n]); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[n:]
+		}
+		if out.String() != event || !slices.Equal(got, []string{"a=" + blob}) {
+			t.Errorf("chunks of %d: passed through %v, recorded %d values", size, out.String() == event, len(got))
+		}
+	}
+	recorded := 0
+	w := &issuedOpaqueWriter{w: io.Discard, record: func(_, _ string) { recorded++ }}
+	_, _ = io.WriteString(w, "data: {\"pad\":\""+strings.Repeat("x", issuedOpaqueMaxEvent)+"\",\"a\":\""+blob+"\"}\n\n")
+	if recorded != 0 || cap(w.line)+cap(w.data) > 3*issuedOpaqueMaxEvent {
+		t.Errorf("oversized event recorded %d values, holding %d bytes", recorded, cap(w.line)+cap(w.data))
+	}
+	_, _ = io.WriteString(w, event)
+	if recorded != 1 {
+		t.Errorf("the event after an oversized one recorded %d values, want 1", recorded)
+	}
+}
+
+func TestIssuedOpaqueEvidenceIsAccepted(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.TLSInterception.Enabled = true
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
+	xs := droppedExemptions([]droppedBodyDLPMatch{{match: scanner.TextDLPMatch{PatternName: awsAccessIDRule}, reason: dropIssued}})
+	if len(xs) != 1 {
+		t.Fatalf("exemptions = %+v, want one", xs)
+	}
+	decision := func(site ev.Site) ev.Decision {
+		d := httpTestDecision(site)
+		d.PatternClass, d.RuleID, d.FindingDisposition, d.PlannedByteForm, d.Authorization = xs[0].class, egressRuleID(xs[0].rule), ev.FindingExempt, xs[0].form, xs[0].auth
+		return d
+	}
+	body := decision(httpBodyOriginal.site(ev.TransportIntercept))
+	if !egressExemptionConfigured(cfg, body) {
+		t.Error("the evidence for an excused match was not accepted")
+	}
+	if egressExemptionConfigured(cfg, decision(httpBodyOriginal.site(ev.TransportForward))) || egressExemptionConfigured(cfg, decision(httpHeaders.site(ev.TransportIntercept))) {
+		t.Error("evidence was accepted where nothing can be excused")
+	}
+	claimed := body
+	claimed.Authorization.Origin = ev.PolicyOriginOperator
+	off := *cfg
+	off.RequestBodyScanning.IssuerBoundSessionCookies = false
+	if egressExemptionConfigured(cfg, claimed) || egressExemptionConfigured(&off, body) {
+		t.Error("evidence was accepted with the wrong origin or with the setting off")
+	}
+}

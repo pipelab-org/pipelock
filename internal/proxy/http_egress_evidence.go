@@ -59,10 +59,16 @@ const (
 	sigV4ExemptionRef = "exemption.sigv4"
 	sigV4RouteRef     = "exemption.sigv4_route"
 	awsAccessIDRule   = "AWS Access ID"
+	// issuedValueRef names the built-in allowance for an opaque value returned
+	// to the endpoint that streamed it.
+	issuedValueRef = "issuer.value"
 
 	// Reasons a scan hands to a dropped-match callback.
 	dropSuppressed = "suppressed"
 	dropDisabled   = "disabled"
+	// dropIssued marks a chance match inside a value the same endpoint streamed
+	// to the same session (issued_opaque.go).
+	dropIssued = "issued_value"
 
 	// HTTPProxyEgressScope labels operator reports emitted by the fetch,
 	// forward, CONNECT, and TLS-intercept wiring.
@@ -249,6 +255,10 @@ func egressExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 		return false
 	}
 	if d.PatternClass == ev.PatternCoreFloor {
+		if d.Authorization.Ref == issuedValueRef {
+			return issuerCookieEnabled(cfg) && d.Authorization.Origin == ev.PolicyOriginBuiltin && d.RuleID == egressRuleID(awsAccessIDRule) &&
+				d.PlannedByteForm == ev.ByteFormOriginal && d.Transport == ev.TransportIntercept && d.SiteID == httpBodyOriginal.site(d.Transport).ID
+		}
 		return sigV4ExemptionConfigured(cfg, d)
 	}
 	operator := d.Authorization.Origin == ev.PolicyOriginOperator
@@ -593,6 +603,10 @@ func droppedExemptions(dropped []droppedBodyDLPMatch) []egressExemption {
 			x = operatorExemption("suppress", drop.match.PatternName)
 		case dropDisabled:
 			x = operatorExemption("disabled", drop.match.PatternName)
+		case dropIssued:
+			x = egressExemption{class: ev.PatternCoreFloor, rule: awsAccessIDRule, form: ev.ByteFormOriginal, auth: ev.Authorization{
+				Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginBuiltin, Ref: issuedValueRef,
+			}}
 		default:
 			continue
 		}

@@ -1035,6 +1035,9 @@ type BodyScanRequest struct {
 	DisablePatterns []string
 	// PatternActions maps DLP pattern names to body/header-specific actions.
 	PatternActions map[string]string
+	// IssuedOpaque reports whether this request's exact endpoint streamed value
+	// to this session under the same JSON field.
+	IssuedOpaque func(field, value string) bool
 	// OnDroppedDLP receives a match deliberately skipped by a request-body
 	// policy. It is observational only and must never affect the verdict.
 	OnDroppedDLP func(scanner.TextDLPMatch, string)
@@ -1316,6 +1319,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 				preRedactionDLP = append(preRedactionDLP, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
 			}
 			preRedactionDLP = append(preRedactionDLP, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
+			preRedactionDLP = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(preRedactionDLP), audienceSurface, allowEmbeddedSigV4, nil)
 		}
 	}
 
@@ -1610,7 +1614,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, dlpExtracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, postRedactionOnDropped, audienceSurface, collectAudienceAllow)...)
 	}
 	applyUnreadUpload()
-	matches = uniqueBodyDLPMatches(matches)
+	matches = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(matches), audienceSurface, allowEmbeddedSigV4, postRedactionOnDropped)
 	if len(matches) > 0 {
 		result.DLPMatches = matches
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))

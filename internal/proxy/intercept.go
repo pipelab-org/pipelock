@@ -1624,7 +1624,15 @@ func newInterceptHandler(
 				}
 			}
 			var droppedBody []droppedBodyDLPMatch
+			var issuedOpaque func(field, value string) bool
+			if endpoint := issuedOpaqueEndpoint(r); ic.Proxy != nil && endpoint != "" && issuerCookieEnabled(ic.Config) {
+				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
+				issuedOpaque = func(field, value string) bool {
+					return ic.Proxy.issuedOpaque.issued(sessionKey, endpoint, field, value)
+				}
+			}
 			bodyReq := BodyScanRequest{
+				IssuedOpaque:     issuedOpaque,
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
 				Trailer:          r.Trailer,
@@ -2964,7 +2972,11 @@ func newInterceptHandler(
 			if !ok {
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
-			streamErr := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, ic.Scanner, sseOpts)
+			sseWriter := io.Writer(httpstream.Writer{Writer: w})
+			if ic.Proxy != nil && issuerCookieEnabled(ic.Config) {
+				sseWriter = ic.Proxy.issuedOpaque.observeDelivered(sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r, resp, sseWriter)
+			}
+			streamErr := DispatchSSEScan(r.Context(), resp.Body, sseWriter, flusher, ic.Scanner, sseOpts)
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {

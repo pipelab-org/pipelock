@@ -731,6 +731,7 @@ type Proxy struct {
 	receiptEffects       proxyReceiptEffects
 	cfgPtr               atomic.Pointer[config.Config]
 	issuerCookieRuntime  atomic.Pointer[issuerCookieRuntime]
+	issuedOpaque         *issuedOpaqueStore
 	scannerPtr           atomic.Pointer[scanner.Scanner]
 	editionPtr           atomic.Pointer[editionSnapshot]
 	sessionMgrPtr        atomic.Pointer[SessionManager] // nil when taint and profiling are both disabled
@@ -1002,6 +1003,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 		return nil, err
 	}
 	p := &Proxy{
+		issuedOpaque:         newIssuedOpaqueStore(),
 		sizeExemptScanBudget: sizeExemptScanBudget{responses: processResponses.Load()},
 		logger:               logger,
 		metrics:              m,
@@ -3152,6 +3154,9 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 		cfg: cfg, store: issuerStore, query: queryStore, identityGeneration: identityGeneration,
 		replay: nextIssuerQueryReplayStore(oldIssuer, cfg, identityGeneration),
 	})
+	if !issuerCookieEnabled(cfg) || (oldCfg != nil && issuerIdentitySettingsChanged(oldCfg, cfg)) {
+		p.issuedOpaque.clear()
+	}
 	p.refreshMetricsDialTarget(cfg.MetricsListen)
 	p.disableCEE(&cfg.CrossRequestDetection)
 	if p.wd != nil {
