@@ -254,3 +254,31 @@ func TestLatestActivityNonRegularShardDoesNotWinSelection(t *testing.T) {
 		t.Fatalf("want older selected and newer unreadable: selected=%q unread=%d err=%v", best.id, gaps.unread, err)
 	}
 }
+
+func TestRenderSessionRefusesRecordingGoneAfterSelection(t *testing.T) {
+	dir := t.TempDir()
+	_, priv := genKey(t)
+	writeTimedSession(t, dir, priv, "older", 2*time.Hour, 2*time.Hour)
+	writeTimedSession(t, dir, priv, "newer", time.Hour, time.Hour)
+	loc, err := recorder.ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	best, _, err := latestActivity(loc, []string{"older", "newer"})
+	if err != nil || best.id != "newer" {
+		t.Fatalf("selection: best=%q err=%v", best.id, err)
+	}
+	shards, err := filepath.Glob(filepath.Join(dir, "evidence-newer-*.jsonl"))
+	if err != nil || len(shards) == 0 {
+		t.Fatalf("shards: %v, %v", shards, err)
+	}
+	for _, shard := range shards {
+		if err := os.Remove(shard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	html, err := renderSessionHTML(loc, best.id, nil, "")
+	if err == nil || len(html) != 0 {
+		t.Fatalf("render after deleting all selected shards returned %d HTML bytes and error %v", len(html), err)
+	}
+}

@@ -1225,6 +1225,9 @@ func queryResolvedSessionReceipts(location recorder.EvidenceLocation, sessionID 
 	if err != nil {
 		return nil, false, fmt.Errorf("querying session receipts: %w", err)
 	}
+	if result.TotalFiles == 0 {
+		return nil, false, errors.New("no evidence files found for session")
+	}
 	receipts, err := extractReceiptsFromEntries(result.Entries)
 	return receipts, result.Truncated, err
 }
