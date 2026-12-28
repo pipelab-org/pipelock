@@ -99,11 +99,11 @@ on a sink to receive the info events as well.
 
 | Type | Description | Key Fields |
 |------|-------------|------------|
-| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash`. For blocks logged by the request body scanner, `body_bytes` gives the received size before decompression when the full body was read and has a nonzero length |
+| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash`. For blocks logged by the request body scanner, `body_bytes` gives the received size before decompression when the full body was read and has a nonzero length, and `match_view` says [where a credential pattern matched](../cli/explain.md#json-report-fields) |
 | `anomaly` | Behavioral anomaly detected | `method`, `url`, `reason`, `client_ip`, `request_id`, `score` |
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |
-| `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id`, and `body_bytes` when the request body scanner refuses a nonempty client message that it read in full. A message over its size limit has no `body_bytes` |
+| `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id`, and `body_bytes` when the request body scanner refuses a nonempty client message that it read in full. A message over its size limit has no `body_bytes`. `match_view` is as for `blocked` |
 | `response_scan` | A wording finding (including warn-only matches in MCP tool definitions), a warning about a secret in an MCP result, an event-stream secret finding, or an uninspectable response. MCP response refusals are logged as `blocked` | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
 | `ws_scan` | WebSocket scan event, such as a wording match, a secret, a suspicious crypto address, high entropy, or an inspection warning with the pattern `cross_message_inspection_incomplete` | `target`, `direction`, `client_ip`, `request_id`, `action`, `scanner`, `match_count`, `patterns` |
 | `adaptive_escalation`* | Session threat score escalated (not to block level) | `session`, `from`, `to`, `client_ip`, `request_id`, `score` |

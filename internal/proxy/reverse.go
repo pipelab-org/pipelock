@@ -2769,7 +2769,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		// Record the refusal alongside any finding events already logged.
 		if isFailClosedBodyResult(result, bodyBytes) {
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
-			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyBlockDetail(result))
+			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyRefusalDetail(result, rp.upstream.Hostname(), cfg))
 		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)

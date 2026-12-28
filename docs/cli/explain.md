@@ -268,6 +268,16 @@ be a disclaimer rather than a disclosure.
 
 For URL DLP, `match_view` is the scanner's view label when a match span is available. For example, `dlp_normalized:query_subsequence` means the match came from joining selected query values. The field also appears on new URL DLP audit blocks and in `pipelock explain event` when present in the audit record. It carries neither the matched text nor its offsets.
 
+When a credential pattern in a request body or WebSocket message stops the request, `match_view` on the `blocked` or `ws_blocked` record describes the patterns named as the cause:
+
+| Value | Meaning |
+|---|---|
+| `text` | At least one match was in ordinary text. |
+| `opaque_run` | The pattern matched only because of unbroken base64 runs of 256 or more characters that look random, such as an encoded image or a model provider's reasoning data. With those runs removed, it no longer matched. |
+| Another label, such as `base64`, `hex` or `env` | The match came only from that decoded view, or it was a value in Pipelock's own environment. |
+
+Several values are separated by commas. The field is recorded for core credential patterns, and for any pattern when the body action is `block`. It is left out when the scan or the second check couldn't finish. `opaque_run` is a clue that a match may be chance. It doesn't prove a false alarm, because a real credential can sit inside random-looking data. The value never changes what is blocked.
+
 ## See also
 
 - [`pipelock doctor`](doctor.md) — audits whether configured protections are actually enforceable.

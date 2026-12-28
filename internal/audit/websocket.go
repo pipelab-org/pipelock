@@ -87,6 +87,8 @@ type WSBlockedEvent struct {
 	// BodyBytes is the size of a refused client message. Zero omits the field.
 	BodyBytes int
 	Class     string
+	// MatchView names where the scanner found the match, without matched bytes.
+	MatchView string
 }
 
 // LogWSBlocked logs a blocked WebSocket frame or connection.
@@ -109,6 +111,7 @@ func (l *Logger) LogWSBlocked(ev WSBlockedEvent) {
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerName, reason)).
 		optStr("mitre_technique", technique).
 		optStr("block_class", ev.Class).
+		optStr("match_view", ev.MatchView).
 		bodyBytes(ev.BodyBytes)
 
 	// includeBlocked gates local audit log only - external emission always fires.

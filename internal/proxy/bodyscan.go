@@ -882,6 +882,9 @@ type BodyScanResult struct {
 	memoryStopHadEntropy bool
 	// neverScanned marks, for audit only, a request that ended before its turn to be scanned.
 	neverScanned bool
+	// matchViews is audit-only: where each refusable pattern matched, by
+	// pattern name. It never holds matched bytes.
+	matchViews map[string][]string
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -1613,6 +1616,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	matches = uniqueBodyDLPMatches(matches)
 	if len(matches) > 0 {
 		result.DLPMatches = matches
+		result.matchViews = bodyMatchViews(ctx, req, buf, matches)
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
 	}
 	if len(preRedactionDLP) > 0 {
