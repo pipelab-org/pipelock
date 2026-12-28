@@ -391,13 +391,14 @@ Grouped receipts also persist each held call's selected shard in the journal. Re
 
 #### Repair a cut-off journal
 
-A disk error or power loss can leave a half-written last line in `deferred-actions.jsonl`. Pipelock acts on an entry only after writing all of it, so a cut-off line was never acted on. An earlier line still records any call that is waiting. With every proxy stopped, run this in `flight_recorder.dir`:
+A disk error or power loss can leave a half-written last line in `deferred-actions.jsonl`. For holds and releases, Pipelock acts on an entry only after writing all of it, and an earlier line still records any call that is waiting. The exception is a late release refusal (`refusal_pending: true`), which reopens an already-written `resolved_allow` row: Pipelock still blocks that call even if that line is cut off, and deleting the cut-off line leaves `resolved_allow` as the last entry for that call, so restart recovery won't close it. With every proxy stopped, run this in `flight_recorder.dir`:
 
 ```bash
+tail -n 2 deferred-actions.jsonl
 tail -c 1 deferred-actions.jsonl | wc -l
 ```
 
-If it prints `1`, the last line is whole and the damage is somewhere else. Don't edit the file. Compare it with the signed receipts to find out what happened to each call.
+If the second command prints `1`, the last line is whole and the damage is somewhere else. Don't edit the file. Compare it with the signed receipts to find out what happened to each call.
 
 If it prints `0` and startup says it can't read the journal, keep the damaged file and remove only the cut-off line:
 
@@ -408,7 +409,7 @@ sed '$d' deferred-actions.damaged > deferred-actions.jsonl
 
 If startup still can't read the journal, copy `deferred-actions.damaged` back over it and treat it as damage somewhere else.
 
-Start the MCP proxy with signed recording on. It closes any call that was still waiting with a block receipt and never sends it. If the cut-off line was closing a call, that call can end up with two block receipts, both true. Keep `deferred-actions.damaged` with the receipts.
+Start the MCP proxy with signed recording on. It closes any call that was still waiting with a block receipt and never sends it. If the cut-off line was closing a call, that call can end up with two block receipts, both true. If the cut-off line carried `refusal_pending` or followed a `resolved_allow` for the same `defer_id`, compare `deferred-actions.damaged` with the signed receipts to check whether a corrective block receipt was written for that call. Keep `deferred-actions.damaged` with the receipts.
 
 ### Key-free evidence capture (`--capture-output`)
 
