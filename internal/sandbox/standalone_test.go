@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -223,7 +224,8 @@ func TestReadGuardExecutionProofRejectsExecFailureAndTrailingSuccess(t *testing.
 		raw  string
 		want string
 	}{
-		{name: "empty", raw: "", want: "reading enforced record"},
+		{name: "empty", raw: "", want: "no confirmation of file restrictions"},
+		{name: "malformed first record", raw: "{", want: "reading enforced record"},
 		{name: "wrong JSON type", raw: "1", want: "decoding enforced record"},
 		{name: "truncated trailing record", raw: success + "\n{", want: "status completion"},
 		{name: "first record is failure", raw: `{"exec_error":"refused"}`, want: "refused"},
@@ -346,6 +348,90 @@ func TestLaunchStandalone_ControlDirectoryIsPrivate(t *testing.T) {
 	if dir2 == dir {
 		t.Fatalf("two control directories share a predictable path: %s", dir)
 	}
+}
+
+func TestPreflightPrivateNetworkRequirements(t *testing.T) {
+	denied := errors.New("loopback not permitted")
+	for _, tc := range []struct {
+		name                       string
+		userNS, required, strict   bool
+		probeErr                   error
+		status                     string
+		wantAvailable, wantWarning bool
+	}{
+		{"ready", true, true, false, nil, StatusReady, true, false},
+		{"strict", true, true, true, nil, StatusReady, true, false},
+		{"no_user_namespace", false, true, false, nil, StatusError, false, false},
+		{"explicit_fallback", false, false, false, nil, StatusDegraded, false, true},
+		{"loopback_denied", true, true, false, denied, StatusError, false, false},
+		{"strict_loopback_denied", true, true, true, denied, StatusError, false, false},
+		{"fallback_cannot_recover_setup_failure", true, false, false, denied, StatusError, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var result PreflightResult
+			result.applyCapabilities(Capabilities{LandlockABI: 9, UserNamespaces: tc.userNS, Seccomp: true},
+				PreflightRequirements{RequireNetNS: tc.required}, tc.strict, tc.probeErr)
+			if result.Status != tc.status || result.PrivateShm != (tc.strict && tc.wantAvailable) ||
+				(len(result.Errors) != 0) != (tc.status == StatusError) || (len(result.Warnings) != 0) != tc.wantWarning {
+				t.Fatalf("incorrect preflight decision: %+v", result)
+			}
+			for _, layer := range result.Layers {
+				if layer.Name == LayerNetNS {
+					if layer.Available != tc.wantAvailable || layer.Required != tc.required ||
+						(tc.probeErr != nil && layer.Reason != tc.probeErr.Error()) {
+						t.Fatalf("network layer: %+v", layer)
+					}
+					return
+				}
+			}
+			t.Fatal("missing network layer")
+		})
+	}
+}
+
+func TestNetworkProbeRequiresSeparateNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, descriptor, want string
+	}{
+		{"missing", "", "missing parent network namespace"},
+		{"not_namespace", os.DevNull, "missing parent network namespace"},
+		{"same_network", selfNetNS, "separate network namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "/proc/self/exe", networkProbeArg)
+			cmd.Env = []string{standaloneInitEnv + "=1"}
+			if tc.descriptor != "" {
+				f, err := os.Open(tc.descriptor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = f.Close() })
+				cmd.ExtraFiles = []*os.File{f}
+			}
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), networkProbeOK) {
+				t.Fatalf("probe without an isolated network: %v, %s", err, out)
+			}
+		})
+	}
+}
+
+func TestPreflightChecksPrivateLoopback(t *testing.T) {
+	result := PreflightWithRequirements(t.TempDir(), []string{"true"}, nil, PreflightRequirements{RequireNetNS: true})
+	for _, layer := range result.Layers {
+		if layer.Name != LayerNetNS {
+			continue
+		}
+		if layer.Available {
+			if !strings.Contains(layer.Detail, "loopback") {
+				t.Fatalf("network available without a loopback check: %+v", layer)
+			}
+		} else if layer.Reason == "" || result.Status != StatusError {
+			t.Fatalf("unavailable private network must explain the refusal: %+v", result)
+		}
+		return
+	}
+	t.Fatal("network not checked")
 }
 
 func TestPreflightWithRequirements_IndependentlyReportsNetworkAndHandler(t *testing.T) {

@@ -7,6 +7,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -70,6 +71,8 @@ func Detect() Capabilities {
 	return c
 }
 
+const namespaceProbeTimeout = 2 * time.Second
+
 // probeUserNamespace attempts to create a user namespace via clone.
 // Returns true if the kernel allows unprivileged user namespace creation.
 func probeUserNamespace() bool {
@@ -87,7 +90,7 @@ func probeUserNamespace() bool {
 		// Child: exit immediately.
 		syscall.Exit(0)
 	}
-	return waitForUserNamespaceProbeChild(int(r), 2*time.Second) //nolint:gosec // G115: clone returns pid which fits in int
+	return waitForUserNamespaceProbeChild(int(r), namespaceProbeTimeout) //nolint:gosec // G115: clone returns pid which fits in int
 }
 
 func waitForUserNamespaceProbeChild(pid int, timeout time.Duration) bool {
@@ -109,6 +112,37 @@ func waitForUserNamespaceProbeChild(pid int, timeout time.Duration) bool {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// probePrivateNetwork exercises the launcher's namespace setup without a
+// workspace, workload, proxy listener, or any caller-supplied environment.
+func probePrivateNetwork(strict bool) error {
+	parent, err := os.Open(selfNetNS)
+	if err != nil {
+		return fmt.Errorf("open parent network namespace: %w", err)
+	}
+	defer func() { _ = parent.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), namespaceProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/proc/self/exe", networkProbeArg)
+	cmd.Env = []string{standaloneInitEnv + "=1"}
+	cmd.ExtraFiles = []*os.File{parent}
+	cmd.SysProcAttr = sandboxProcessAttrs(true, strict)
+	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		return fmt.Errorf("private network check: %w", ctx.Err())
+	}
+	if err != nil {
+		if string(output) == networkProbeDenied {
+			return errors.New("the host denied loopback setup in the private network (check AppArmor or container policy)")
+		}
+		return fmt.Errorf("private network and loopback setup failed: %w", err)
+	}
+	if string(output) != networkProbeOK {
+		return errors.New("private network check did not confirm loopback setup")
+	}
+	return nil
 }
 
 // Summary returns a human-readable summary of available capabilities.

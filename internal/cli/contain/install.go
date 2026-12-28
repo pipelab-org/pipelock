@@ -166,7 +166,13 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("lookup operator user %s: %w", env.operatorUser, err))
 	}
 	if opts.configSource != "" {
-		opts.configSource = filepath.Clean(opts.configSource)
+		// Both preview and staging resolve config-relative paths against this
+		// directory before comparing them with the operator's absolute home.
+		source, err := filepath.Abs(opts.configSource)
+		if err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve --config %q: %w", opts.configSource, err))
+		}
+		opts.configSource = source
 		if info, err := env.stat(opts.configSource); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("--config %q: %w", opts.configSource, err))
 		} else if info.IsDir() {
@@ -1960,7 +1966,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
-			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules; fix the config and rerun install",
+			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules. Resolve the reported error and rerun install",
 			target.unitPath, env.pipelockBinary, err)
 	}
 	binaryHashAfter, err := env.hashFile(env.pipelockBinary)

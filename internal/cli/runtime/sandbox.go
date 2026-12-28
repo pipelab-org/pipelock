@@ -47,19 +47,18 @@ func sandboxCmd(launchStandalone func(sandbox.StandaloneLaunchConfig) error) *co
 	cmd := &cobra.Command{
 		Use:   "sandbox [flags] -- COMMAND [ARGS...]",
 		Short: "Run a command in an unprivileged sandbox (Linux only)",
-		Long: `Runs a command with up to three layers of unprivileged containment:
+		Long: `Runs a command with its own proxy on Linux. No running Pipelock service or
+managed account is required. Landlock restricts file access. On linux/amd64,
+seccomp also restricts system calls.
 
-  - Landlock: restricts filesystem access (read, write, exec)
-  - seccomp (linux/amd64): blocks dangerous syscalls (ptrace, mount, io_uring)
-  - Network namespace: isolates network (traffic routed through pipelock scanner)
+The private network blocks direct connections to the internet. Programs
+must use the proxy for HTTP and HTTPS. Pipelock checks tunnel destinations.
+Reading HTTPS content requires TLS interception and a client that trusts it.
 
-Agent HTTP/HTTPS traffic is routed through pipelock's full scanner pipeline
-(DLP, SSRF, blocklist, rate limiting, entropy analysis) via a bridge proxy.
-
-Use --best-effort inside containers where user namespace creation is blocked
-(e.g. Kubernetes with default seccomp). Landlock remains mandatory. On
-linux/amd64, seccomp is also applied. Network scanning uses proxy-based routing
-instead of kernel-enforced isolation and may be bypassed by direct egress.
+Use --dry-run to check private network and loopback setup without starting
+the command. If user namespaces are unavailable, --best-effort can authorize
+proxy settings alone for networking. Programs can ignore those settings.
+If setup fails after namespace creation, the command still won't start.
 
 Examples:
   pipelock sandbox -- python agent.py
@@ -180,7 +179,7 @@ Examples:
 
 			// Dry-run: preflight check without launching.
 			if dryRun {
-				result := sandbox.Preflight(workspace, command, launchCfg.Policy, useStrict)
+				result := launchCfg.Preflight()
 				if jsonOutput {
 					if err := printJSON(cmd.OutOrStdout(), result); err != nil {
 						return err
@@ -291,7 +290,7 @@ Examples:
 	cmd.Flags().StringVar(&workspace, "workspace", "", "sandbox workspace directory (default: current directory)")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path")
 	cmd.Flags().BoolVar(&strict, "strict", false, "strict mode: error if any containment layer is unavailable, mount private /dev/shm, block clone3")
-	cmd.Flags().BoolVar(&bestEffort, "best-effort", false, "degrade gracefully when namespace isolation is unavailable (e.g. inside containers)")
+	cmd.Flags().BoolVar(&bestEffort, "best-effort", false, "allow advisory proxy settings if user namespaces are unavailable (requires reason and expiry)")
 	cmd.Flags().StringVar(&bestEffortReason, "best-effort-reason", "", "reason for a command-line best-effort override (must be supplied with --best-effort)")
 	cmd.Flags().StringVar(&bestEffortExpiry, "best-effort-expiry", "", "admission-time duration or RFC3339 expiry for a command-line best-effort override; does not stop a running child; later launches require re-authorization")
 	cmd.Flags().StringArrayVar(&envVars, "env", nil, "pass environment variable to sandboxed process (KEY or KEY=VALUE, repeatable)")
@@ -347,10 +346,18 @@ func printPreflightText(w io.Writer, r sandbox.PreflightResult) {
 	if len(r.Command) > 0 {
 		_, _ = fmt.Fprintf(w, "  Command:      %s\n", strings.Join(r.Command, " "))
 	}
-	_, _ = fmt.Fprintf(w, "  Mode:         %s\n\n", r.Mode)
+	if r.Mode == "strict" {
+		_, _ = fmt.Fprintln(w, "  Mode:         strict")
+	}
 
-	_, _ = fmt.Fprintf(w, "  Layers:\n")
+	_, _ = fmt.Fprintln(w, "\n  Layers:")
 	for _, l := range r.Layers {
+		requirement := "optional"
+		if l.Required {
+			requirement = "required"
+		} else if l.Name == sandbox.LayerNetNS {
+			requirement = "best-effort"
+		}
 		state := "available"
 		if !l.Available {
 			state = stateUnavailable
@@ -363,7 +370,10 @@ func printPreflightText(w io.Writer, r sandbox.PreflightResult) {
 		if l.Reason != "" {
 			reason = " — " + l.Reason
 		}
-		_, _ = fmt.Fprintf(w, "    %s:  %s%s%s\n", l.Name, state, detail, reason)
+		_, _ = fmt.Fprintf(w, "    %s [%s]: %s%s%s\n", l.Name, requirement, state, detail, reason)
+		if l.Name == sandbox.LayerNetNS && !l.Required {
+			_, _ = fmt.Fprintln(w, "      If user namespaces are unavailable, proxy settings alone apply. Programs can ignore them.")
+		}
 	}
 
 	for _, e := range r.Errors {

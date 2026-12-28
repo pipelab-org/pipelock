@@ -16,6 +16,10 @@ func standaloneChildTempDir(pid int) string {
 	return "/tmp/pipelock-sandbox-" + strconv.Itoa(pid)
 }
 
+func (cfg StandaloneLaunchConfig) requiresNetworkNamespace() bool {
+	return cfg.RequireNetNS || !cfg.BestEffort
+}
+
 // StandaloneLaunchConfig configures the standalone sandbox launcher.
 type StandaloneLaunchConfig struct {
 	// Ctx controls the child's lifetime.

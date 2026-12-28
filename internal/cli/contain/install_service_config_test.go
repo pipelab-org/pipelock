@@ -293,6 +293,21 @@ func TestInstallServiceConfigResolvesSymlinkedValidator(t *testing.T) {
 	}
 }
 
+func TestInstallValidatorStartFailureDoesNotBlameConfig(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+	startErr := errors.New("cannot run validator under the service identity")
+	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return startErr }
+	err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: src}, true)
+	if !errors.Is(err, startErr) || strings.Contains(err.Error(), "fix the config") {
+		t.Fatalf("expected the validator startup error without config advice, got %v", err)
+	}
+	if env.preflightBinaryHash != "" {
+		t.Fatal("validator startup failure recorded an assurance hash")
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+}
+
 func TestInstallDryRunDefersUnavailableServiceEnvironment(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	writePreflightToolsList(t, env)

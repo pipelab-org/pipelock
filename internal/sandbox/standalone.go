@@ -12,6 +12,14 @@ import (
 // (with bridge proxy, unlike MCP mode which uses syscall.Exec).
 const standaloneInitEnv = "__PIPELOCK_SANDBOX_STANDALONE"
 
+// The probe uses the standalone init entry point without a target command.
+const (
+	networkProbeArg    = "--pipelock-check-private-network"
+	networkProbeOK     = "loopback ready"
+	networkProbeDenied = "loopback denied"
+	selfNetNS          = "/proc/self/ns/net"
+)
+
 const (
 	standaloneGuardDeclarationEnv = "__PIPELOCK_SANDBOX_GUARD_DECLARATION"
 	standaloneGuardProfileEnv     = "__PIPELOCK_SANDBOX_GUARD_PROFILE"

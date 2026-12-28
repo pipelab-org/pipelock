@@ -12,7 +12,7 @@ The subcommands are:
 | `audit-workspace` | Compare workspace control paths with a host-local baseline | only with `--record` (root only) |
 | `verify` | Read-only probes that report pass / fail / skip for the invariants below | no |
 | `doctor` | Live self-test that proves common tooling reaches the internet *through* the proxy, with per-check remediation | no |
-| `rollback` | Idempotently undo `install`. Restores the prior state and removes wrappers, users, unit, rules | yes (root only) |
+| `rollback` | Remove host containment and the deployed Pipelock executable. Keeps config and data by default. | yes (root only) |
 | `add-tool` | Register an additional tool wrapper under `/usr/local/bin/plk-<name>` after install | yes (root only) |
 | `explain` | Explain a contain egress block event and print remediation | no |
 | `grant-workspace` | Grant the contained agent user ACL access to one project workspace | yes (root only) |
@@ -241,14 +241,12 @@ account can alter them and is outside this check's threat model.
 
 Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. A `--dry-run` run as root reports the same refusals. A dry run without root can't read every path the install reads, so it marks a check it can't complete as `[DEFERRED]` and the install repeats it: a path it isn't allowed to search, or a command missing from its own `PATH` that sudo's default `secure_path` would find. Run the dry run as root when you need a definite answer. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
 
-On a first install, run `pipelock init` as the operator and save the config under your home directory. Use that path for `--config` so install can migrate the generated recorder, signing key, and audit log paths to the managed locations.
-
-Run as root (typically via `sudo`):
+On a first install, run `pipelock init` as the operator in a private directory under your home, outside the workspace. Pass that file to both the preview and the install. The installer resolves a relative `--config` from the current directory and migrates the generated recorder, signing key and audit log paths to managed locations. It leaves the source file in place.
 
 ```bash
-sudo pipelock contain install \
-  --config /etc/pipelock/pipelock.yaml \
-  --pipelock-binary /usr/local/bin/pipelock
+pipelock init --output ./pipelock.yaml
+sudo pipelock contain install --config ./pipelock.yaml --dry-run
+sudo pipelock contain install --config ./pipelock.yaml
 ```
 
 Flags:
@@ -759,9 +757,10 @@ By default the command reads `/var/lib/pipelock/contain/egress-events.jsonl`; pa
 
 ## `pipelock contain rollback`
 
-Idempotently undoes `install`. Safe to re-run on a partial install, every step checks state before mutating.
+Rollback removes `/usr/local/bin/pipelock` even with `--keep-data`, including when you ran the installer from that path. Keep a separate copy if you need to use Pipelock afterward. You can rerun rollback with that copy after a partial cleanup.
 
 ```bash
+sudo pipelock contain rollback --dry-run
 sudo pipelock contain rollback
 ```
 

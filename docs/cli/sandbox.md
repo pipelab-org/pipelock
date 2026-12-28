@@ -10,6 +10,8 @@ pipelock sandbox --env API_KEY -- python agent.py
 
 The `--` separator and command are required, including for a dry run. Arguments after it go to the command.
 
+A dry run tries to create the private network and bring up its local interface (loopback) in a temporary process. It doesn't start your command or test a request through the proxy. When the host refuses loopback setup, both the dry run and a normal launch fail. See [Ubuntu and AppArmor](../guides/sandbox.md#ubuntu-and-apparmor-user-namespace-restriction).
+
 ## Flags
 
 | Flag | Behavior |
@@ -17,7 +19,7 @@ The `--` separator and command are required, including for a dry run. Arguments 
 | `--workspace DIR` | Writable workspace and working directory. Defaults to `sandbox.workspace` in the config, then the current directory. |
 | `-c, --config FILE` | Load scanner and sandbox settings from a config file. Without one, use defaults. |
 | `--strict` | Require all layers and descendant cleanup, mount private `/dev/shm`, and block `clone3`. Incompatible with best effort. |
-| `--best-effort` | Authorize an advisory network fallback if namespaces aren't available. Requires a reason and expiry; Landlock remains mandatory. |
+| `--best-effort` | Allow proxy settings alone for networking if user namespaces are unavailable. Programs can ignore these settings. Requires a reason and expiry. Landlock stays mandatory. |
 | `--best-effort-reason TEXT` | Reason for the command-line override. |
 | `--best-effort-expiry DURATION_OR_TIME` | Admission expiry as a duration or RFC3339 timestamp. It doesn't stop an already running child. |
 | `--env KEY` or `--env KEY=VALUE` | Pass an inherited value or an explicit value; repeatable. An unset bare name is omitted. Some names are refused. |
