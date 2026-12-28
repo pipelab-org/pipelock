@@ -553,6 +553,9 @@ func explainEventFindingReason(report explainEventReport) string {
 	case scanner.ScannerSSRFMetadata:
 		return "cloud credential service address"
 	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+		if report.destinationUnverified {
+			return "destination could not be verified"
+		}
 		return "private or internal network address"
 	case scanner.ScannerBlocklist:
 		return "destination is on the blocklist"
@@ -666,8 +669,12 @@ func explainEventResponseRefusalReason(report explainEventReport) string {
 	switch {
 	case report.Scanner == scanner.AuditA2AResponse:
 		return explainEventFindingReason(report)
-	case report.Event == string(audit.EventBlocked) && report.Scanner == "browser_cache" && report.Reason == string(blockreason.ResponseIncomplete):
+	case report.Event != string(audit.EventBlocked) || report.Scanner != "browser_cache":
+		return ""
+	case report.Reason == string(blockreason.ResponseIncomplete):
 		return "upstream response was incomplete"
+	case report.Reason == scanner.UnboundPartialResponseReason, report.Reason == scanner.UnboundNotModifiedResponseReason:
+		return report.Reason
 	default:
 		return ""
 	}

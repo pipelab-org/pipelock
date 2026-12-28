@@ -18,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -375,4 +376,77 @@ func TestForwardTaskDenialLogsOnce(t *testing.T) {
 		t.Fatalf("status = %d body = %q, want 403 task_approval_unavailable", resp.Code, resp.Body.String())
 	}
 	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
+}
+
+// Exports can select one agent, so an early refusal keeps a name the operator
+// configured and drops one the caller made up.
+func TestEarlyRefusalNamesOnlyConfiguredAgents(t *testing.T) {
+	const profile = "configured-agent"
+	for _, tc := range []struct {
+		name, header string
+		bound        bool
+		want         any
+	}{
+		{name: "bound", bound: true, want: profile},
+		{name: "made up", header: "review-agent-marker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.ForwardProxy.Enabled = true
+			cfg.A2AScanning.Enabled = true
+			cfg.A2AScanning.Action = config.ActionBlock
+			cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.example"}
+			cfg.Agents = map[string]config.AgentProfile{profile: {}}
+			logger, log := bufferLogger(t)
+			p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			ctx := t.Context()
+			if tc.bound {
+				ctx = edition.WithAgentOverride(ctx, profile)
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://api.vendor.example/message:send", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/a2a+json")
+			req.Header.Set("A2A-Extensions", "https://blocked.example/v1")
+			if tc.header != "" {
+				req.Header.Set(edition.AgentHeader, tc.header)
+			}
+			resp := httptest.NewRecorder()
+			p.buildHandler(http.NewServeMux()).ServeHTTP(resp, req)
+			requireLoggedRefusal(t, log, resp, scanner.AuditA2AHeader)
+			for line := range strings.Lines(log.String()) {
+				var row map[string]any
+				if err := json.Unmarshal([]byte(line), &row); err != nil {
+					t.Fatal(err)
+				}
+				if row["event"] == string(audit.EventBlocked) && (row["agent"] != tc.want || (row["agent_auth"] == nil) != (tc.want == nil)) {
+					t.Fatalf("agent = %v, grade = %v, want %v", row["agent"], row["agent_auth"], tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestEarlyRefusalAgentGrades(t *testing.T) {
+	for auth, want := range map[envelope.ActorAuth]bool{
+		envelope.ActorAuthBound:         true,
+		envelope.ActorAuthMatched:       true,
+		envelope.ActorAuthConfigDefault: true,
+		envelope.ActorAuthSelfDeclared:  false,
+		envelope.ActorAuthUnknown:       false,
+		"":                              false,
+	} {
+		t.Run(string(auth), func(t *testing.T) {
+			logger, log := bufferLogger(t)
+			(&Proxy{logger: logger}).logEarlyRefusal(earlyRefusal{
+				layer: scanner.AuditA2AHeader, reason: "fixed reason", class: "",
+				clientIP: "192.0.2.10", requestID: "req-1", agent: "review-agent", agentAuth: string(auth),
+			})
+			if got := strings.Contains(log.String(), "review-agent"); got != want {
+				t.Fatalf("agent logged = %t, want %t: %s", got, want, log.String())
+			}
+		})
+	}
 }

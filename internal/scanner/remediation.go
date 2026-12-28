@@ -93,7 +93,10 @@ const (
 // by a different setting, so guidance is chosen from the whole reason prefix.
 const (
 	RequestBodyTooLargePrefix = "request body Content-Length "
-	WebSocketCapacityReason   = "too many active WebSocket connections"
+	// Reasons for withholding a partial or not-modified upstream response.
+	UnboundPartialResponseReason     = "unbound partial response; request the complete resource"
+	UnboundNotModifiedResponseReason = "unbound not-modified response; request the complete resource"
+	WebSocketCapacityReason          = "too many active WebSocket connections"
 )
 
 // IncompleteFileGovernedSuffix is the terminal clause of an unread-upload

@@ -1803,6 +1803,7 @@ type earlyRefusal struct {
 	layer, reason, class string
 	clientIP, requestID  string
 	checkedURL           string // set only if the URL scan passed; only its host is logged
+	agent, agentAuth     string // logged only if the operator configured the name
 }
 
 // logEarlyRefusal writes the refusal to the audit log. The caller has the
@@ -1815,6 +1816,12 @@ func (p *Proxy) logEarlyRefusal(f earlyRefusal) {
 		if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(f.checkedURL), f.clientIP, f.requestID, ""); err == nil {
 			actx = withURL
 		}
+	}
+	// A name from the operator's configuration is not caller text, and exports
+	// that select one agent need it.
+	switch envelope.ActorAuth(f.agentAuth) {
+	case envelope.ActorAuthBound, envelope.ActorAuthMatched, envelope.ActorAuthConfigDefault:
+		actx = actx.WithAgent(f.agent, f.agentAuth)
 	}
 	p.logger.LogBlockedDetail(actx, f.layer, f.reason, audit.BlockDetail{Class: f.class})
 }

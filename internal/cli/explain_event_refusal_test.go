@@ -66,6 +66,7 @@ func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_sinkhole","block_class":"infrastructure_error","reason":"nested URL in query parameter \"next\": DNS for filtered.vendor.example answered 0.0.0.0, the address DNS filters use for a blocked name","request_id":"older-nested-dns","time":"2026-03-01T09:33:55Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_sinkhole","reason":"nested URL in query parameter \"next\": DNS for filtered.vendor.example answered 0.0.0.0, the address DNS filters use for a blocked name","request_id":"pre2215-quoted-dns","time":"2026-03-01T09:33:56Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","display_label":"dns_no_such_host","reason":"nested URL in query parameter at position 1: DNS lookup for missing.vendor.example returned no such host","request_id":"pre2215-pos-dns","time":"2026-03-01T09:33:57Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://missing.vendor.example","scanner":"ssrf","display_label":"dns_no_such_host","block_class":"infrastructure_error","reason":"DNS lookup for missing.vendor.example returned no such host","request_id":"direct-dns","time":"2026-03-01T09:33:58Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter \"next\": domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"older-quoted-nested","time":"2026-03-01T09:34:00Z"}`,
 		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"entropy","reason":"nested URL in query parameter \"redirect\": high entropy query param \"sig\"","request_id":"older-quoted-entropy","time":"2026-03-01T09:34:30Z"}`,
 		`{"event":"anomaly","action":"warn","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter at position 1: domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"warn-nested","time":"2026-03-01T09:35:00Z"}`,
@@ -88,6 +89,7 @@ func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
 		{"older-nested-dns", "nested URL in query parameter: destination could not be verified", "private or internal network address"},
 		{"pre2215-quoted-dns", "nested URL in query parameter: destination could not be verified", "restricted destination address"},
 		{"pre2215-pos-dns", "nested URL in query parameter at position 1: destination could not be verified", "restricted destination address"},
+		{"direct-dns", "destination could not be verified", "private or internal network address"},
 		{"older-quoted-nested", "nested URL in query parameter is on the blocklist", "destination is on the blocklist"},
 		{"older-quoted-entropy", "address contains random-looking text", "destination check"},
 		{"warn-nested", "nested URL in query parameter at position 1 is on the blocklist", "refused"},
@@ -115,12 +117,14 @@ func TestExplainEvent_ResponseRefusalSummary(t *testing.T) {
 	log := writeAuditLines(t,
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"a2a_response","reason":"a2a: prompt injection finding","request_id":"a2a","time":"2026-03-01T09:30:00Z"}`,
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"response_incomplete","request_id":"partial","time":"2026-03-01T09:31:00Z"}`,
+		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"`+scanner.UnboundPartialResponseReason+`","request_id":"forward-206","time":"2026-03-01T09:31:10Z"}`,
+		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"`+scanner.UnboundNotModifiedResponseReason+`","request_id":"forward-304","time":"2026-03-01T09:31:20Z"}`,
 		`{"event":"blocked","url":"http://api.vendor.example","scanner":"browser_cache","reason":"Finite, suffix and multiple Range requests are not supported through inspection; request the complete resource without Range","request_id":"range","time":"2026-03-01T09:32:00Z"}`,
 		`{"action_id":"act-range","request_id":"range-action","verdict":"block","method":"GET","target":"http://api.vendor.example/file","layer":"browser_cache","pattern":"response_incomplete","time":"2026-03-01T09:33:00Z"}`,
 	)
 	recent := recentJSON(t, "--log", log, "--blocked")
-	if len(recent.Events) != 4 {
-		t.Fatalf("recent events = %+v, want four refusals", recent.Events)
+	if len(recent.Events) != 6 {
+		t.Fatalf("recent events = %+v, want six refusals", recent.Events)
 	}
 	for _, event := range recent.Events {
 		t.Run(event.ID, func(t *testing.T) {
