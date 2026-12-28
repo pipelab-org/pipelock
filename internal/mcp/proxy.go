@@ -2399,7 +2399,7 @@ func stripResponseWithOptions(line []byte, sc *scanner.Scanner, ctx context.Cont
 // rests on DLP findings alone qualifies, and the rewritten message must pass the
 // same scan that refused the original.
 func maskReceivedURLValues(line []byte, verdict jsonrpc.ScanVerdict, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) []byte {
-	if len(verdict.Matches) > 0 || verdict.WordingIncomplete || scanner.HasInspectionLimit(verdict.DLPMatches) || !scanner.HasEnforcingMatch(verdict.DLPMatches) || !singleTextResult(line) {
+	if len(verdict.Matches) > 0 || verdict.WordingIncomplete || verdict.FieldAware || scanner.HasInspectionLimit(verdict.DLPMatches) || !scanner.HasEnforcingMatch(verdict.DLPMatches) || !singleTextResult(line) {
 		return nil
 	}
 	var rules []string

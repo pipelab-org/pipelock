@@ -159,3 +159,21 @@ func TestMaskNeedsCompleteWordingScan(t *testing.T) {
 		t.Fatalf("delivered %s", out.String())
 	}
 }
+
+// The A2A scan judges a reply by its fields, and a rewrite is only checked by
+// the generic scan, so an A2A reply is refused as a whole.
+func TestMaskSkipsA2AReplies(t *testing.T) {
+	sc := testScannerWithAction(t, config.ActionBlock)
+	line := []byte(makeResponse(9, "https://b.example/?token="+"abcdefgh1234"))
+	cfg := config.Defaults()
+	cfg.A2AScanning.Enabled = true
+	for method, masked := range map[string]bool{"": true, "tools/call": true, "SendMessage": false, "message/send": false} {
+		verdict := ScanResponseA2A(line, sc, &A2AResponseOpts{Cfg: &cfg.A2AScanning, Method: method})
+		if verdict.Clean || verdict.Error != "" || len(verdict.DLPMatches) == 0 {
+			t.Fatalf("%q: want a DLP refusal, got %+v", method, verdict)
+		}
+		if out := maskReceivedURLValues(line, verdict, sc, t.Context(), ResponseScanOptions{}); (out != nil) != masked {
+			t.Errorf("%q: masked=%v, want %v", method, out != nil, masked)
+		}
+	}
+}

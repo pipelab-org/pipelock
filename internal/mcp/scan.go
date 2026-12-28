@@ -1364,6 +1364,7 @@ func ScanResponseA2A(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts)
 				verdict.Action = config.StricterAction(responseScanAction(sc, a2aOpts.ScanOpts), verdict.Action)
 			}
 		}
+		verdict.FieldAware = true
 		return verdict
 	}
 
