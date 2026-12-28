@@ -255,13 +255,19 @@ func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []s
 		if !ok || !allIn(covered, alone) {
 			return "", false
 		}
+		// Another occurrence in the masked labels cannot vouch for one that
+		// reaches into the registered domain, userinfo or port left visible.
+		start := strings.Index(origin, textURLTokenSeparator) + len(textURLTokenSeparator)
+		if s.matchLeavesPart(ctx, origin, []textByteSpan{{start, start + len(labels)}}, covered, false) {
+			return "", false
+		}
 		origin = masked
 	}
 	parts, inParts, spans, ok := s.maskURLParts(ctx, rest)
 	if !ok {
 		return "", false
 	}
-	if !allIn(found, slices.Concat(covered, inParts)) || s.matchLeavesPart(ctx, rest, spans, found) {
+	if !allIn(found, slices.Concat(covered, inParts)) || s.matchLeavesPart(ctx, rest, spans, found, true) {
 		after, ok := s.receivedURLRules(ctx, "https://h.invalid"+rest)
 		if !ok || !allIn(found, slices.Concat(covered, after)) {
 			return "", false
@@ -281,7 +287,9 @@ func (s *Scanner) maskReceivedURL(ctx context.Context, address string, found []s
 // A part no match touches as written was only found by decoding, where its value
 // ends isn't known, and counts too. Raw positions use shapes only; decoded
 // comparisons retain the rule's checksum validation.
-func (s *Scanner) matchLeavesPart(ctx context.Context, rest string, masked []textByteSpan, rules []string) bool {
+// requireLocated is false for host labels, which can be masked solely for the
+// hostname entropy detector rather than a regex match.
+func (s *Scanner) matchLeavesPart(ctx context.Context, rest string, masked []textByteSpan, rules []string, requireLocated bool) bool {
 	located := make([]bool, len(masked))
 	for _, p := range s.dlpPatterns {
 		if p.re == nil || !slices.Contains(rules, p.name) {
@@ -300,7 +308,7 @@ func (s *Scanner) matchLeavesPart(ctx context.Context, rest string, masked []tex
 			}
 		}
 	}
-	if slices.Contains(located, false) {
+	if requireLocated && slices.Contains(located, false) {
 		return true
 	}
 	// With one part covering every suffix byte except its leading delimiters,
