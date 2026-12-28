@@ -380,8 +380,8 @@ func explainEventFindingReason(report explainEventReport) string {
 	if report.unfinished {
 		return explainEventUnfinishedSummary
 	}
-	if reason, ok := scanner.URLAuditQueryReason(report.Reason); ok {
-		return reason
+	if summary, ok := explainEventQueryDestinationReason(report); ok {
+		return summary
 	}
 	switch report.Scanner {
 	case scanner.AuditTaintPolicy:
@@ -415,6 +415,35 @@ func explainEventFindingReason(report explainEventReport) string {
 		return report.Reason
 	}
 	return "no reason recorded"
+}
+
+func explainEventQueryDestinationReason(report explainEventReport) (string, bool) {
+	origin, databaseURI, ok := scanner.URLQueryDestinationOrigin(report.Reason)
+	if !ok {
+		return "", false
+	}
+	if databaseURI {
+		switch report.Scanner {
+		case scanner.ScannerSSRFMetadata:
+			return origin + "a cloud credential service address", true
+		case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+			return origin + "a restricted destination", true
+		default:
+			return "", false
+		}
+	}
+	switch report.Scanner {
+	case scanner.ScannerSSRFMetadata:
+		return origin + ": cloud credential service address", true
+	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
+		return origin + ": private or internal network address", true
+	case scanner.ScannerBlocklist:
+		return origin + " is on the blocklist", true
+	case scanner.ScannerAllowlist:
+		return origin + " is not on the allowlist", true
+	default:
+		return "", false
+	}
 }
 
 // A response block says what Pipelock withheld. It cannot establish whether

@@ -55,13 +55,50 @@ func TestExplainEvent_WebSocketCapacitySummary(t *testing.T) {
 
 func TestExplainEvent_SubmitQueryDestinationSummary(t *testing.T) {
 	const reason = "nested URL in query parameter at position 1: destination check refused the address"
-	log := writeAuditLines(t, `{"event":"blocked","url":"http://submit.vendor.example","scanner":"blocklist","reason":"`+reason+`","request_id":"submit-query","time":"2026-03-01T09:30:00Z"}`)
-	recent := recentJSON(t, "--log", log, "--blocked")
-	if len(recent.Events) != 1 || !strings.Contains(recent.Events[0].Summary, reason) {
-		t.Fatalf("recent events = %+v, want the query destination in the summary", recent.Events)
+	log := writeAuditLines(t,
+		`{"event":"blocked","url":"http://submit.vendor.example","scanner":"blocklist","reason":"`+reason+`","request_id":"submit-query","time":"2026-03-01T09:30:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf_metadata","reason":"nested URL in query parameter at position 1: SSRF blocked: 169.254.169.254 is a cloud metadata endpoint","request_id":"forward-nested-meta","time":"2026-03-01T09:31:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf_metadata","reason":"database URI query value points to cloud metadata endpoint 169.254.169.254","request_id":"forward-db-meta","time":"2026-03-01T09:32:00Z"}`,
+		`{"event":"blocked","url":"http://submit.vendor.example","scanner":"ssrf","reason":"database URI query value points to a restricted destination","request_id":"submit-db-ip","time":"2026-03-01T09:33:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"allowlist","reason":"nested URL in query parameter at position 2: domain not in allowlist: blocked.vendor.example","request_id":"forward-nested-allow","time":"2026-03-01T09:33:30Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"ssrf","reason":"nested URL in query parameter at position 1: SSRF blocked: 10.0.0.12 is an internal IP","request_id":"forward-nested-ssrf","time":"2026-03-01T09:33:45Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter \"next\": domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"older-quoted-nested","time":"2026-03-01T09:34:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"entropy","reason":"nested URL in query parameter \"redirect\": high entropy query param \"sig\"","request_id":"older-quoted-entropy","time":"2026-03-01T09:34:30Z"}`,
+		`{"event":"anomaly","action":"warn","method":"GET","url":"https://api.vendor.example","scanner":"blocklist","reason":"nested URL in query parameter at position 1: domain blocked: blocked.vendor.example matches blocked.vendor.example","request_id":"warn-nested","time":"2026-03-01T09:35:00Z"}`,
+	)
+	recent := recentJSON(t, "--log", log)
+	byID := map[string]recentEvent{}
+	for _, ev := range recent.Events {
+		byID[ev.ID] = ev
 	}
-	out, err := runExplainCmd(t, "event", "submit-query", "--log", log)
-	if err != nil || !strings.Contains(out, reason) || strings.Contains(out, "destination is on the blocklist") {
-		t.Fatalf("explain event submit-query err=%v:\n%s", err, out)
+	for _, tc := range []struct {
+		id, want, forbid string
+	}{
+		{"submit-query", "nested URL in query parameter at position 1 is on the blocklist", "destination is on the blocklist"},
+		{"forward-nested-meta", "nested URL in query parameter at position 1: cloud credential service address", "destination check refused"},
+		{"forward-db-meta", "database URI query value points to a cloud credential service address", "restricted destination"},
+		{"submit-db-ip", "database URI query value points to a restricted destination", "private or internal network address"},
+		{"forward-nested-allow", "nested URL in query parameter at position 2 is not on the allowlist", "destination is not on the allowlist"},
+		{"forward-nested-ssrf", "nested URL in query parameter at position 1: private or internal network address", "destination check refused"},
+		{"older-quoted-nested", "nested URL in query parameter is on the blocklist", "destination is on the blocklist"},
+		{"older-quoted-entropy", "address contains random-looking text", "destination check"},
+		{"warn-nested", "nested URL in query parameter at position 1 is on the blocklist", "refused"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			ev, ok := byID[tc.id]
+			if !ok {
+				t.Fatalf("missing recent event %s in %+v", tc.id, recent.Events)
+			}
+			if !strings.Contains(ev.Summary, tc.want) || strings.Contains(ev.Summary, tc.forbid) {
+				t.Fatalf("recent summary = %q, want %q without %q", ev.Summary, tc.want, tc.forbid)
+			}
+			if tc.id == "older-quoted-nested" && strings.Contains(ev.Summary, `"next"`) {
+				t.Fatalf("recent summary echoed quoted query key: %q", ev.Summary)
+			}
+			out, err := runExplainCmd(t, "event", tc.id, "--log", log)
+			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, tc.forbid) {
+				t.Fatalf("explain event %s err=%v:\n%s", tc.id, err, out)
+			}
+		})
 	}
 }

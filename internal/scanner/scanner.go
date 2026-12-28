@@ -2284,6 +2284,24 @@ func URLAuditQueryReason(reason string) (string, bool) {
 	return "", false
 }
 
+// URLQueryDestinationOrigin reports whether reason describes a URL destination
+// found in a query parameter. For nested URLs (current positional format and
+// older quoted-key logs) it returns the safe parameter description without any
+// caller-chosen key or destination text. For database URI query values it
+// returns databaseURIQueryReasonPrefix with databaseURI=true.
+func URLQueryDestinationOrigin(reason string) (string, bool, bool) {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return strings.TrimSuffix(strings.TrimSuffix(reason, inner), ": "), false, true
+	}
+	if stripNestedURLReasonPrefix(reason) != reason {
+		return nestedURLReasonPrefix, false, true
+	}
+	if strings.HasPrefix(reason, databaseURIQueryReasonPrefix) {
+		return databaseURIQueryReasonPrefix, true, true
+	}
+	return "", false, false
+}
+
 // schemeNotAllowedReason is the block text for a URL whose scheme is neither
 // http nor https. The scheme is not included: it is caller-controlled and this
 // string is copied into receipts and block responses.
