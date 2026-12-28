@@ -295,10 +295,13 @@ func TestForwardShortRefusalKeepsStreamCancellation(t *testing.T) {
 	a := d.p.withAdaptiveRefusal(&shortResponseWriter{ResponseWriter: w, accept: 1}, adaptiveRefusalOptions{
 		config: adaptiveConfigBlockAll(), transport: TransportForward, level: func() int { return 1 },
 	})
-	a.WriteHeader(http.StatusServiceUnavailable)
+	// If lockdown takes effect while the receipt refusal is being written,
+	// only the adaptive writer sees the short write to the client.
+	delivery := &v3DeliveryWriter{ResponseWriter: a, request: d.r, options: receipt.EmitOpts{Transport: TransportForward}}
+	delivery.deny(io.ErrClosedPipe)
 	// A final SSE flush can succeed after the synthetic body write failed.
 	out.sseDelivered = true
-	d.w = &v3DeliveryWriter{ResponseWriter: a}
+	d.w = delivery
 	d.recordDelivery(0, time.Second, "complete")
 	if out.reason != receiptReasonSSEStreamCancelled || out.bytes != -1 || out.status != "403" {
 		t.Fatalf("short refusal outcome = %q %d %q", out.status, out.bytes, out.reason)

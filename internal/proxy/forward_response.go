@@ -98,15 +98,19 @@ type forwardResponseDelivery struct {
 	responseFindingKinds *[]session.HostileFindingKind
 }
 
-// The adaptive writer can replace an upstream error at WriteHeader. It
-// accepts the discarded origin body so the scanner can finish its work.
+// Either writer can replace the origin response. The adaptive writer is
+// closer to the client and can also replace a receipt admission refusal.
 func (d *forwardResponseDelivery) downstreamResponse() (int, *responseDeliveryWriter) {
+	var refusal *responseDeliveryWriter
 	w := d.w
 	if v3, ok := w.(*v3DeliveryWriter); ok {
-		w = v3.ResponseWriter
+		w, refusal = v3.ResponseWriter, v3.forwardRefusal
 	}
 	if a, ok := w.(*adaptiveRefusalWriter); ok && a.forwardRefusal != nil {
-		return http.StatusForbidden, a.forwardRefusal
+		refusal = a.forwardRefusal
+	}
+	if refusal != nil {
+		return http.StatusForbidden, refusal
 	}
 	return d.resp.StatusCode, nil
 }

@@ -957,16 +957,18 @@ func TestV3ForwardStreamAdaptiveRefusal(t *testing.T) {
 	}
 }
 
-// A stream handler also aborts when required evidence for the delivery cannot
-// be recorded. The origin already acted, so the client needs the refusal.
-func TestV3StreamReceiptRefusalReachesClient(t *testing.T) {
+// The origin already acted when the required delivery record fails. The client
+// needs the refusal even on stream abort. A buffered audit must agree with it.
+func TestV3ReceiptRefusalReachesClient(t *testing.T) {
 	for _, tc := range []struct {
-		name, surface, contentType string
-		exempt                     bool
+		name, surface, contentType, method string
+		exempt, checkAudit                 bool
 	}{
-		{"forward event stream", TransportForward, "text/event-stream", false},
-		{"forward exempt", TransportForward, "application/octet-stream", true},
-		{"reverse event stream", TransportReverse, "text/event-stream", false},
+		{"forward event stream", TransportForward, "text/event-stream", http.MethodPost, false, false},
+		{"forward exempt", TransportForward, "application/octet-stream", http.MethodPost, true, false},
+		{"reverse event stream", TransportReverse, "text/event-stream", http.MethodPost, false, false},
+		{"forward buffered", TransportForward, "text/plain", http.MethodPost, false, true},
+		{"forward buffered HEAD", TransportForward, "text/plain", http.MethodHead, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The fourth append is the delivery decision, after the upstream send.
@@ -979,6 +981,8 @@ func TestV3StreamReceiptRefusalReachesClient(t *testing.T) {
 					cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
 				}
 			})
+			logger, logs, _ := identityAuditLogger(t)
+			p.logger = logger
 			var arrivals atomic.Int32
 			origin := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				arrivals.Add(1)
@@ -1002,7 +1006,7 @@ func TestV3StreamReceiptRefusalReachesClient(t *testing.T) {
 			if tc.surface == TransportReverse {
 				client, target = front.Client(), front.URL
 			}
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target, http.NoBody)
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, target, http.NoBody)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1012,9 +1016,13 @@ func TestV3StreamReceiptRefusalReachesClient(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			body, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != http.StatusForbidden || len(body) == 0 || bytes.Contains(body, []byte("ordinary event")) ||
+			if err != nil || resp.StatusCode != http.StatusForbidden || (len(body) == 0) != (tc.method == http.MethodHead) || bytes.Contains(body, []byte("ordinary event")) ||
 				resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) {
 				t.Fatalf("want only the receipt refusal, got %d %q, err=%v", resp.StatusCode, body, err)
+			}
+			if tc.checkAudit {
+				front.Close() // wait for the HTTP handler to finish logging
+				checkForwardAuditDelivery(t, logs, resp.StatusCode, int64(len(body)))
 			}
 			if got := arrivals.Load(); got != 1 {
 				t.Errorf("origin arrivals = %d, want 1", got)

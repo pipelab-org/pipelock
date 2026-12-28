@@ -25,6 +25,8 @@ type v3DeliveryWriter struct {
 	admissionID string
 	// activity is nil on surfaces without a listener decision.
 	activity *handlerDecision
+	// Only the forward audit needs the size of a replacement on denial.
+	forwardRefusal *responseDeliveryWriter
 
 	proxy    *Proxy
 	cfg      *config.Config
@@ -69,7 +71,12 @@ func (w *v3DeliveryWriter) deny(err error) {
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)
 	} else {
-		writeReceiptEffectRefusal(w.ResponseWriter, w.options.RequestID)
+		dst := w.ResponseWriter
+		if w.options.Transport == TransportForward {
+			w.forwardRefusal = &responseDeliveryWriter{ResponseWriter: dst}
+			dst = w.forwardRefusal
+		}
+		writeReceiptEffectRefusal(dst, w.options.RequestID)
 	}
 	if w.cancel != nil {
 		w.cancel(err)
