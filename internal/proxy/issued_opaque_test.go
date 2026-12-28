@@ -23,6 +23,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -760,4 +762,81 @@ func TestSingleCaseAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
 		t.Fatalf("only %d bodies were refused by the ordinary scan", refused)
 	}
 	t.Logf("%d refused bodies, all found by the single-case scan", refused)
+}
+
+// An archive inside a returned value must be refused whenever a file reader
+// finds the key in it or can't finish reading it, wherever the chance match
+// and the archive sit.
+func TestIssuedOpaqueArchivesInsideValue(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	chance, err := base64.StdEncoding.DecodeString("aKiA" + "q9W8e7R6t5Y4u3I2" + "Zm9v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noise := make([]byte, 600)
+	_, _ = rand.NewChaCha8([32]byte{31}).Read(noise)
+	capital := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	readable, unreadable := 0, 0
+	for _, key := range []string{capital, strings.ToLower(capital)} {
+		doc := issuedRun(13, "")[:240] + "\nid=" + key + "\n"
+		plain := makeDeflatedZIPBytes(t, "a.txt", doc)
+		archives := map[string][]byte{
+			"zip":       plain,
+			"zip(zip)":  makeDeflatedZIPBytes(t, "b.zip", string(plain)),
+			"zip(gzip)": makeDeflatedZIPBytes(t, "b.gz", string(makeGzipBytes(t, []byte(doc)))),
+			"cut zip":   plain[:len(plain)-30],
+			"7z":        slices.Concat([]byte("7z\xbc\xaf\x27\x1c\x00\x04"), noise[:300]),
+			"rar":       slices.Concat([]byte("Rar!\x1a\x07\x01\x00"), noise[:300]),
+			"gzip":      makeGzipBytes(t, []byte(doc)),
+			"gzip(zip)": makeGzipBytes(t, plain),
+		}
+		for name, archive := range archives {
+			front := slices.Clone(archive)
+			for len(front)%3 != 0 {
+				front = append(front, 'x') // keep the chance match on a base64 group
+			}
+			places := map[string][]byte{
+				"after":   slices.Concat(noise[:240], chance, archive),
+				"between": slices.Concat(noise[:240], chance, archive, noise[:200]),
+				"before":  slices.Concat(front, chance, noise[:240]),
+			}
+			if tail := len(archive) - 2; strings.HasPrefix(name, "zip") {
+				// A ZIP file ends with its comment, after a two-byte length.
+				comment := slices.Concat(noise[:(3-len(archive)%3)%3], chance, noise[:240])
+				places["in its comment"] = slices.Concat(archive[:tail], []byte{byte(len(comment)), byte(len(comment) >> 8)}, comment) // #nosec G115 -- the comment is under 300 bytes
+			}
+			for place, raw := range places {
+				value := base64.StdEncoding.EncodeToString(raw)
+				if _, ok := isIssuedOpaqueCandidate(value); !ok {
+					t.Fatalf("%s %s: fixture is not a candidate", name, place)
+				}
+				if fileinspect.Kind(raw) == "" {
+					continue // no file reader claims these bytes
+				}
+				read := fileinspect.Inspect(t.Context(), raw, fileinspect.Limits{MaxBytes: 1 << 20, MaxDepth: extract.MaxExtractDepth})
+				switch {
+				case read.Recognized && (read.Limited || !read.Complete):
+					unreadable++
+				case strings.Contains(strings.Join(read.Texts, "\n"), key):
+					readable++
+				default:
+					continue
+				}
+				_, r := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(`{"sig":"` + value + `"}`), ContentType: "application/json", Host: "api.vendor.example", Path: "/generate",
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn, IssuedOpaque: func(_, v string) bool { return v == value },
+				})
+				if !shouldHardBlockBodyCriticalDLP(r, "api.vendor.example", cfg) {
+					t.Errorf("%s %s the match was excused", name, place)
+				}
+			}
+		}
+	}
+	if readable == 0 || unreadable == 0 {
+		t.Fatalf("%d readable and %d unreadable archives, want some of each", readable, unreadable)
+	}
+	t.Logf("%d readable and %d unreadable archives, all refused", readable, unreadable)
 }
