@@ -302,6 +302,7 @@ func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
 		{name: "service appended", original: modeConfigSecret, appended: true},
 		{name: "both", original: 0o640, aclMask: true, appended: true},
 		{name: "another group", original: modeConfigSecret, aclMask: true, otherGroup: true},
+		{name: "another group, appended", original: modeConfigSecret, appended: true, otherGroup: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newPreflightInstallEnv(t)
@@ -366,13 +367,40 @@ func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gid, _ := fileOwnerGID(info); int(gid) != group || info.Mode().Perm() != wantMode {
-				t.Errorf("companion after undo: group %d mode %v, want %d %v", gid, info.Mode(), group, wantMode)
+			// The restarted service has to read this file, so it keeps the
+			// proxy's group like everything else under the config directory.
+			if gid, _ := fileOwnerGID(info); int(gid) != os.Getegid() || info.Mode().Perm() != wantMode {
+				t.Errorf("companion after undo: group %d mode %v, want %d %v", gid, info.Mode(), os.Getegid(), wantMode)
 			}
 			if body, err := os.ReadFile(filepath.Clean(path)); err != nil || string(body) != wantBody {
 				t.Errorf("companion contents = %q, %v, want %q", body, err, wantBody)
 			}
 		})
+	}
+}
+
+func TestLateFailureRestoresContainDirectoryMode(t *testing.T) {
+	env, _, out := newPreflightInstallEnv(t)
+	dir := filepath.Dir(env.toolsListPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	late := step{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != modeDirTraversable {
+			t.Errorf("contain directory not prepared: %v, %v", info, err)
+		}
+		return false, errors.New("late failure")
+	}}
+	steps := installSteps(installOpts{})
+	pick := func(name string) step {
+		return steps[slices.IndexFunc(steps, func(s step) bool { return s.name == name })]
+	}
+	err := runInstallSteps(t.Context(), env, []step{pick("create-dir-config"), pick("write-tools-list"), late})
+	if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
+		t.Fatalf("want the late failure and a complete rollback, got %v\n%s", err, out)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("contain directory after undo = %v, %v, want 0700", info, err)
 	}
 }
 

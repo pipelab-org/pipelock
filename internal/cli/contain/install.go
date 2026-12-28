@@ -475,7 +475,7 @@ func installSteps(opts installOpts) []step {
 		// /etc/pipelock must be traversable by pipelock-agent so the wrappers
 		// can reach /etc/pipelock/{ca.pem,combined-ca.pem,contain/tools.list}.
 		// /var/lib/pipelock holds capture data and stays pipelock-proxy-private.
-		stepCreateDir("config", func(e *installEnv) string { return e.configDir }, modeDirTraversable),
+		stepCreateConfigDir(),
 		stepCreateDir("data", func(e *installEnv) string { return e.dataDir }, modeDirPrivate),
 		stepStagePipelockConfig(opts),
 		stepPreflightPipelockConfig(opts),
@@ -1774,6 +1774,36 @@ func (g stagingOwner) restore(f *os.File, original, current os.FileInfo) error {
 	return f.Chown(before.uid, before.gid)
 }
 
+// stepCreateConfigDir also prepares an existing contain subdirectory. Several
+// later steps set that same mode without an undo. A missing one is theirs to
+// create, and they refuse a path that isn't a directory.
+func stepCreateConfigDir() step {
+	s := stepCreateDir("config", func(e *installEnv) string { return e.configDir }, modeDirTraversable)
+	apply, undo := s.apply, s.undo
+	containDir := func(env *installEnv) string { return filepath.Dir(env.toolsListPath) }
+	var contain installAccessChange
+	s.apply = func(ctx context.Context, env *installEnv) (bool, error) {
+		contain = installAccessChange{}
+		applied, err := apply(ctx, env)
+		if err != nil {
+			return applied, err
+		}
+		info, err := env.lstat(containDir(env))
+		if errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir()) {
+			return applied, nil
+		}
+		if err != nil {
+			return applied, fmt.Errorf("stat %s: %w", containDir(env), err)
+		}
+		contain, err = prepareExistingDir(env, containDir(env), info, modeDirTraversable)
+		return applied || contain.pending(), err
+	}
+	s.undo = func(ctx context.Context, env *installEnv) error {
+		return errors.Join(contain.restore(env, containDir(env)), undo(ctx, env))
+	}
+	return s
+}
+
 func stepCreateDir(label string, pathFn func(*installEnv) string, mode os.FileMode) step {
 	var changed installAccessChange
 	var created bool
@@ -1920,6 +1950,13 @@ func stepStagePipelockConfig(opts installOpts) step {
 			if staged {
 				if err := env.removeFile(stagedPipelockConfigPath(env)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					stagedErr = err
+				}
+			}
+			// The ownership steps don't record files staging had already
+			// granted. Keep those for the earlier service here.
+			if keepProxyOwnership(env) {
+				for i := range migrated {
+					migrated[i].access.grant = nil
 				}
 			}
 			cleanupErr := cleanupMigratedConfigArtifacts(env, migrated)
@@ -2318,6 +2355,13 @@ func bytesEqual(a, b []byte) bool {
 // Step 7/8: chown dirs to pipelock-proxy
 // ---------------------------------------------------------------------------
 
+// keepProxyOwnership reports whether undo leaves files with the proxy account.
+// The prior service can need them to reopen its config and evidence on restart.
+// Its account predates this attempt.
+func keepProxyOwnership(env *installEnv) bool {
+	return env.installServiceStateKnown && env.installServiceWasActive
+}
+
 type installedOwnerChange struct {
 	path   string
 	access installAccessChange
@@ -2339,9 +2383,7 @@ func stepChownToProxy(label string, pathFn func(*installEnv) string) step {
 			return len(changed) != 0, err
 		},
 		undo: func(_ context.Context, env *installEnv) error {
-			// The prior service can need these repairs to reopen its config
-			// and evidence on restart. Its account predates this attempt.
-			if env.installServiceStateKnown && env.installServiceWasActive {
+			if keepProxyOwnership(env) {
 				_, _ = fmt.Fprintf(env.out, "  [WARN] kept proxy ownership under %s for the previously running service\n", pathFn(env))
 				return nil
 			}
