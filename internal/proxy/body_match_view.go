@@ -22,6 +22,15 @@ const (
 	matchViewText      = "text"
 )
 
+func shouldCollectBodyMatchViews(req BodyScanRequest, matches []scanner.TextDLPMatch) bool {
+	if !req.AuditMatchViews || scanner.HasInspectionLimit(matches) {
+		return false
+	}
+	return containsCoreFloorMatch(matches) || !req.AuditMode &&
+		(hasEnforcingCriticalDLP(matches, req.PatternActions) ||
+			requestBodyDLPAction(matches, req.Action, req.PatternActions) == config.ActionBlock)
+}
+
 // bodyMatchViews records, for each matched pattern, where it matched: text for
 // a plaintext match, otherwise the scanner's decoded-view labels. When every
 // match of a pattern depends on random-looking runs, the label is opaque_run.
@@ -32,9 +41,7 @@ const (
 // labeled opaque_run. The diagnostic uses the original extracted views so
 // field boundaries and parsed attachments remain available.
 func bodyMatchViews(ctx context.Context, req BodyScanRequest, input bodyMatchViewInput, matches []scanner.TextDLPMatch) map[string][]string {
-	if len(matches) == 0 || ctx.Err() != nil || scanner.HasInspectionLimit(matches) ||
-		!containsCoreFloorMatch(matches) && (req.AuditMode || !shouldHardBlockCriticalDLP(matches, true) &&
-			requestBodyDLPAction(matches, req.Action, req.PatternActions) != config.ActionBlock) {
+	if ctx.Err() != nil {
 		return nil
 	}
 	changed := false

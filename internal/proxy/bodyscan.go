@@ -476,15 +476,7 @@ func shouldHardBlockCriticalDLP(matches []scanner.TextDLPMatch, enforceEnabled b
 	if !enforceEnabled {
 		return containsCoreFloorMatch(matches)
 	}
-	for _, match := range matches {
-		if match.Warn {
-			continue
-		}
-		if strings.EqualFold(match.Severity, config.SeverityCritical) {
-			return true
-		}
-	}
-	return false
+	return hasEnforcingCriticalDLP(matches, nil)
 }
 
 func shouldHardBlockRequestDLP(matches []scanner.TextDLPMatch, cfg *config.Config) bool {
@@ -497,6 +489,10 @@ func shouldHardBlockRequestDLP(matches []scanner.TextDLPMatch, cfg *config.Confi
 	if !cfg.EnforceEnabled() {
 		return enforcedBlock(cfg, config.ActionWarn, containsCoreFloorMatch(matches))
 	}
+	return hasEnforcingCriticalDLP(matches, cfg.RequestBodyScanning.PatternActions)
+}
+
+func hasEnforcingCriticalDLP(matches []scanner.TextDLPMatch, patternActions map[string]string) bool {
 	for _, match := range matches {
 		if match.Warn {
 			continue
@@ -504,7 +500,7 @@ func shouldHardBlockRequestDLP(matches []scanner.TextDLPMatch, cfg *config.Confi
 		if !strings.EqualFold(match.Severity, config.SeverityCritical) {
 			continue
 		}
-		if cfg.RequestBodyScanning.PatternActions[match.PatternName] == config.ActionWarn &&
+		if patternActions[match.PatternName] == config.ActionWarn &&
 			!config.IsCoreDLPPatternName(match.PatternName) {
 			continue
 		}
@@ -1633,7 +1629,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
 		// If redaction removed a pre-scan finding, the post-redaction views
 		// alone cannot rule out a matching credential elsewhere in the input.
-		if req.AuditMatchViews && (len(preRedactionDLP) == 0 || redactReport == nil || !redactReport.Applied) {
+		if shouldCollectBodyMatchViews(req, matches) && (len(preRedactionDLP) == 0 || redactReport == nil || !redactReport.Applied) {
 			collectMatchViews = func() map[string][]string {
 				return bodyMatchViews(ctx, req, bodyMatchViewInput{
 					views: dlpViews, opaque: dlpExtracted.ProviderOpaqueTexts, sources: dlpExtracted.GenericTexts,

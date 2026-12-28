@@ -143,6 +143,35 @@ func TestWebSocketRefusalSurvivesCancelDuringMatchView(t *testing.T) {
 	}
 }
 
+func TestBodyMatchViewSkipsCriticalPatternWithWarnOverride(t *testing.T) {
+	const pattern = "Synthetic critical warning"
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: pattern, Regex: "reviewdiagnostic[0-9]{5}", Severity: config.SeverityCritical,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	body := `{"attachment":"` + randomRun("reviewdiagnostic12345") + `"}`
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	replay, result := scanRequestBody(matchViewCancelContext{ctx, cancel}, BodyScanRequest{
+		AuditMatchViews: true,
+		Body:            strings.NewReader(body),
+		ContentType:     contentTypeJSON,
+		MaxBytes:        len(body),
+		Scanner:         sc,
+		Action:          config.ActionBlock,
+		PatternActions:  map[string]string{pattern: config.ActionWarn},
+	})
+	if result.Action != config.ActionWarn || len(result.DLPMatches) == 0 || string(replay) != body {
+		t.Fatal("fixture did not produce a replayable warning")
+	}
+	if ctx.Err() != nil || result.canceledInMatchView || len(result.matchViews) != 0 {
+		t.Fatal("warn-only critical match ran the refusal diagnostic")
+	}
+}
+
 func TestBodyMatchViewDiscardsScannerWarnings(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
