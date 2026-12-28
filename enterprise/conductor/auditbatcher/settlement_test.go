@@ -1102,30 +1102,29 @@ func TestTransportNoSpaceEmptyPendingAndNonSpaceBlock(t *testing.T) {
 		assertStats(t, q, Stats{Pending: 1, Inflight: 1})
 	})
 
-	t.Run("concurrent DeliverOnce serializes uncertain rename resolution", func(t *testing.T) {
+	t.Run("concurrent DeliverOnce serializes delivery attempts", func(t *testing.T) {
 		q := openTestQueue(t, Config{})
-		id := enqueueForRecovery(t, q, "concurrent-uncertain")
-		if _, err := q.Claim(); err != nil {
-			t.Fatal(err)
-		}
-		c := leaseChange{id: id, reason: deliveryReasonServerError}
-		if err := q.annotateLocked(&c); err != nil {
-			t.Fatal(err)
-		}
-		s := &settlement{
-			change:  c,
-			result:  deliveryResult{outcome: deliveryOutcomeRetry, reason: deliveryReasonServerError, err: errors.New("status=503")},
-			noSpace: true,
-		}
-		s.change.move = recordMove{src: filepath.Join(q.inflightDir, id), dst: filepath.Join(q.pendingDir, id)}
-		uncertainMove(t, q, &s.change.move, false)
+		at := time.Now()
+		q.now = func() time.Time { return at }
+		enqueueForRecovery(t, q, "first-concurrent")
+		at = at.Add(time.Second)
+		enqueueForRecovery(t, q, "second-concurrent")
 
+		var calls atomic.Int32
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
 		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
 			var upload batchUpload
 			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
 				return nil, err
 			}
 			_ = r.Body.Close()
+			if calls.Add(1) == 1 {
+				entered <- struct{}{}
+				<-release
+			} else {
+				entered <- struct{}{}
+			}
 			ack := auditAckBody(t, upload.Envelope, "accepted", false)
 			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(ack))}, nil
 		})}
@@ -1133,19 +1132,31 @@ func TestTransportNoSpaceEmptyPendingAndNonSpaceBlock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tr.unfinished = []*settlement{s}
 
-		var wg sync.WaitGroup
+		errs := make(chan error, 2)
 		for range 2 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_ = tr.DeliverOnce(t.Context())
-			}()
+			go func() { errs <- tr.DeliverOnce(t.Context()) }()
 		}
-		wg.Wait()
-		if err := tr.Drain(t.Context()); err != nil {
-			t.Fatalf("drain after concurrent DeliverOnce: %v", err)
+		select {
+		case <-entered:
+		case <-time.After(testwait.Deadline(3 * time.Second)):
+			close(release)
+			t.Fatal("first DeliverOnce did not reach transport client")
+		}
+		select {
+		case <-entered:
+			close(release)
+			t.Fatalf("second upload started while first was in flight (calls=%d)", calls.Load())
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(release)
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("concurrent DeliverOnce = %v", err)
+			}
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("calls = %d, want 2", calls.Load())
 		}
 		assertStats(t, q, Stats{})
 	})
