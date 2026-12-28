@@ -1990,9 +1990,10 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 		RequireBuildCompatibility: true, AllowMissing: true, PlannedUser: env.proxyUserName,
 		PlannedEnvironment: managedServiceEnvironment(env),
 	}
-	if target.drySource {
-		// No staged file exists yet. Keep the operator's source private and
-		// check relative companions beside the future managed config.
+	if dryRun {
+		// Install sets this directory's mode before validating, with or without
+		// --config. No staged file exists yet, so keep the operator's source
+		// private and check relative companions beside the managed config.
 		check.PlannedConfigDir = filepath.Dir(target.unitPath)
 	}
 	if err := env.checkServiceConfig(ctx, check); err != nil {

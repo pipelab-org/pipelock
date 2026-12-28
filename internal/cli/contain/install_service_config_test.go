@@ -269,6 +269,38 @@ func TestInstallServiceConfigResolvesRelativeSelections(t *testing.T) {
 	}
 }
 
+// Without --config, install still sets the managed directory's mode before it
+// validates. Only a preview may defer when the service can't enter it yet.
+func TestInstallPreviewOfExistingConfigUsesManagedDirectory(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	seedManagedConfig(t, env)
+	for _, tc := range []struct {
+		name   string
+		dryRun bool
+		want   string
+	}{
+		{"preview", true, env.configDir},
+		{"install", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks := 0
+			env.checkServiceConfig = func(_ context.Context, opts serviceenv.CheckOptions) error {
+				checks++
+				if opts.PlannedConfigDir != tc.want {
+					t.Fatalf("planned config directory = %q, want %q", opts.PlannedConfigDir, tc.want)
+				}
+				return nil
+			}
+			if err := preflightPipelockConfig(t.Context(), env, installOpts{}, tc.dryRun); err != nil {
+				t.Fatal(err)
+			}
+			if checks != 1 {
+				t.Fatalf("service checks = %d, want 1", checks)
+			}
+		})
+	}
+}
+
 func TestInstallPreviewExplainsUnstagedFiles(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\nlicense_file: license.txt\n")
