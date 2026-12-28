@@ -26,6 +26,19 @@ type submitProfileGateResult struct {
 	Reason string
 }
 
+// auditReason omits caller-supplied text from the explanation because this
+// gate runs before request inspection.
+func (g submitProfileGateResult) auditReason() string {
+	switch g.Status {
+	case http.StatusMethodNotAllowed:
+		return "submit profile: method not in allowed_methods"
+	case http.StatusNotFound:
+		return "submit profile: path not in allowed_paths"
+	default:
+		return g.Reason
+	}
+}
+
 func submitProfileAllow() submitProfileGateResult {
 	return submitProfileGateResult{Allowed: true}
 }

@@ -1798,6 +1798,36 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 	return nil
 }
 
+// earlyRefusal is a request refused before its full audit context is safe to log.
+type earlyRefusal struct {
+	layer, reason       string
+	detail              audit.BlockDetail
+	clientIP, requestID string
+	agent               string // logged only if the operator configured the name
+	checkedURL          string // set only if the URL scan passed or the operator configured it; only its host is logged
+}
+
+// logEarlyRefusal writes the refusal to the audit log. The caller has the
+// request ID, and "pipelock explain event" looks it up there. Every such
+// refusal goes through here, so they all leave out what the caller sent and
+// keep what an export selects or joins on.
+func logEarlyRefusal(ctx context.Context, logger *audit.Logger, f earlyRefusal) {
+	actx := audit.NewClientRequestLogContext("", f.clientIP, f.requestID)
+	if f.checkedURL != "" {
+		if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(f.checkedURL), f.clientIP, f.requestID, ""); err == nil {
+			actx = withURL
+		}
+	}
+	// A name from the operator's configuration is not caller text.
+	switch envelope.ActorAuth(agentAuthFromContext(ctx)) {
+	case envelope.ActorAuthBound, envelope.ActorAuthMatched, envelope.ActorAuthConfigDefault:
+		actx = actx.WithAgent(f.agent)
+	}
+	// The rest is safe to add: a grade, fixed routing terms, and the correlation
+	// tag, which reaches the context only after it has been vetted.
+	logger.LogBlockedDetail(withRequestAuditFields(ctx, actx), f.layer, f.reason, f.detail)
+}
+
 // recordDecision writes an enforcement verdict to the flight recorder if enabled.
 // Uses Record (not RecordDecision) so entries are hash-chained without requiring
 // an Ed25519 signing key. Checkpoints are still signed when sign_checkpoints is
@@ -5983,6 +6013,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportFetch, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -6021,6 +6052,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportFetch, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, detail: audit.BlockDetail{Class: audit.BlockClassInfrastructureError}, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -6356,6 +6388,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if sr.capacityDenied {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordBlocked(parsed.Hostname(), sessionCapacityLayer, time.Since(start), agentLabel)
+		} else {
+			logSessionProfilingRefusal(r.Context(), p.logger, earlyRefusal{reason: sr.Detail, clientIP: clientIP, requestID: requestID, agent: agent})
 		}
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:            receipt.NewActionID(),
