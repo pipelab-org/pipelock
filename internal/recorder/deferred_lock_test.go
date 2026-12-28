@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLockDeferredJournal(t *testing.T) {
@@ -71,6 +72,21 @@ func TestLockDeferredJournalReadOnlyInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if f, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0); err == nil {
+		_ = f.Close()
+		t.Skip("test user can write read-only files")
+	}
+
+	if err := lockEvidenceAppend(writer); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LockDeferredJournal(path, false); err == nil || !strings.Contains(err.Error(), "another proxy") {
+		t.Fatalf("inspection ignored a live owner: %v", err)
+	}
+	if err := unlockEvidenceAppend(writer); err != nil {
+		t.Fatal(err)
+	}
+
 	// Two read-only inspections can coexist, but neither may race a writer.
 	for range 2 {
 		reader, readOnly, err := LockDeferredJournal(path, false)
@@ -79,10 +95,54 @@ func TestLockDeferredJournalReadOnlyInspection(t *testing.T) {
 		}
 		defer func() { _ = reader.Close() }()
 		if !readOnly {
-			t.Skip("test user can write read-only files")
+			t.Fatal("expected a read-only inspection")
 		}
 		if err := lockEvidenceAppend(writer); !errors.Is(err, errAppendLockBusy) {
 			t.Fatalf("expected writer exclusion during inspection, got %v", err)
 		}
+	}
+}
+
+// A sibling replaying many calls holds the lock past one wait. Its new rows
+// tell it apart from an owner that is only holding calls.
+func TestWaitForDeferredJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		grow      bool
+		freeAfter int
+		wantWaits int
+		wantErr   error
+	}{
+		{"idle owner", false, 8, 1, ErrAppendLockTimeout}, // must give up before 8 waits
+		{"replay finishes", true, 3, 3, nil},
+		{"busy owner", true, 0, maxDeferredJournalWaits, ErrAppendLockTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.OpenFile(filepath.Join(t.TempDir(), "journal"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			const wait = 50 * time.Millisecond
+			started := time.Now()
+			// Every wait calls lock first, so a growing journal always adds a row.
+			err = waitForDeferredJournal(f, 0, wait, func(f *os.File) error {
+				if tc.freeAfter > 0 && time.Since(started) >= time.Duration(tc.freeAfter)*wait {
+					return nil
+				}
+				if tc.grow {
+					if _, err := f.WriteString("row\n"); err != nil {
+						return err
+					}
+				}
+				return errAppendLockBusy
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			if got := time.Since(started); got < time.Duration(tc.wantWaits)*wait {
+				t.Fatalf("returned after %v, want at least %d waits", got, tc.wantWaits)
+			}
+		})
 	}
 }

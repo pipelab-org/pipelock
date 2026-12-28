@@ -20,6 +20,9 @@ const AppendLockFileName = ".append.lock"
 // defaultAppendLockWait keeps a request from waiting long on another writer.
 const defaultAppendLockWait = time.Second
 
+// maxDeferredJournalWaits bounds how long a start waits on a growing journal.
+const maxDeferredJournalWaits = 10
+
 var errAppendLockBusy = errors.New("evidence append lock busy")
 
 // ErrAppendLockTimeout means receipt persistence could not acquire its append
@@ -101,6 +104,27 @@ func (r *Recorder) InspectSession(_ string, inspect func() error) error {
 	return inspect()
 }
 
+// waitForDeferredJournal waits again while the journal grows. A sibling's replay
+// syncs a row per call and can outlast one wait, while an idle owner writes
+// nothing. The cap still refuses a start if a live owner keeps adding calls.
+func waitForDeferredJournal(f *os.File, size int64, wait time.Duration, lock func(*os.File) error) error {
+	for range maxDeferredJournalWaits {
+		err := waitForFileLock(f, wait, lock)
+		if !errors.Is(err, ErrAppendLockTimeout) {
+			return err
+		}
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if info.Size() == size {
+			return err
+		}
+		size = info.Size()
+	}
+	return ErrAppendLockTimeout
+}
+
 // LockDeferredJournal excludes competing restart recovery and new holds.
 // The journal itself is stable across recorder session and epoch changes.
 // A recovery-only caller gets nil if there is no journal to read. It must
@@ -129,7 +153,7 @@ func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool
 	}
 	if err == nil {
 		// Concurrent starts may briefly inspect the same settled journal.
-		err = waitForFileLock(file, defaultAppendLockWait, func(f *os.File) error {
+		err = waitForDeferredJournal(file, info.Size(), defaultAppendLockWait, func(f *os.File) error {
 			return lockDeferredFile(f, readOnly)
 		})
 	}
