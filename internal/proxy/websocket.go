@@ -1646,8 +1646,8 @@ scanHeaders:
 			if result.Err() != nil {
 				scanIncomplete = true
 			}
-			if !result.Clean {
-				matches, allows := sc.FilterHeaderDLPMatches(result.Matches, targetURL, key, scanVal)
+			if policyMatches := requestPolicyDLPMatches(result, cfg.RequestBodyScanning.PatternActions); len(policyMatches) > 0 {
+				matches, allows := sc.FilterHeaderDLPMatches(policyMatches, targetURL, key, scanVal)
 				audienceAllows = append(audienceAllows, allows...)
 				matches = filterBodyDLPMatches(matches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
 					headerObservation.drops = append(headerObservation.drops, droppedBodyDLPMatch{match: match, reason: dropReason})

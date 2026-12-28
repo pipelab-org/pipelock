@@ -59,11 +59,7 @@ var openEntityRe = regexp.MustCompile(`&#?[0-9A-Za-z]+$`)
 // must also refuse with MaskCovers and scan the complete message again.
 func (s *Scanner) MaskReceivedURLValues(ctx context.Context, text string) (string, []string) {
 	spans := textURLTokens(text)
-	for _, loc := range relativeURLRe.FindAllStringSubmatchIndex(text, -1) {
-		if end := carddlp.URLTokenEnd(text, loc[2]); end > loc[2]+1 {
-			spans = append(spans, textByteSpan{loc[2], end})
-		}
-	}
+	spans = append(spans, relativeURLTokens(text)...)
 	slices.SortFunc(spans, func(a, b textByteSpan) int { return a.start - b.start })
 	var out strings.Builder
 	var rules []string
@@ -105,6 +101,23 @@ func (s *Scanner) MaskReceivedURLValues(ctx context.Context, text string) (strin
 	}
 	out.WriteString(text[pos:])
 	return out.String(), rules
+}
+
+func relativeURLTokens(text string) []textByteSpan {
+	var spans []textByteSpan
+	end := 0
+	for _, loc := range relativeURLRe.FindAllStringSubmatchIndex(text, -1) {
+		// Parentheses can contain another apparent start. It belongs to the
+		// same token; rescanning every suffix would make tokenization quadratic.
+		if loc[2] < end {
+			continue
+		}
+		end = carddlp.URLTokenEnd(text, loc[2])
+		if end > loc[2]+1 {
+			spans = append(spans, textByteSpan{loc[2], end})
+		}
+	}
+	return spans
 }
 
 // hardStops can't be part of a value in a web address, and no scan view joins
