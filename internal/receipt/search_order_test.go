@@ -19,8 +19,8 @@ import (
 )
 
 // The split-secret search reads what a receipt signs, once. It also reads the part
-// of an address that is cut off when a pattern depends on nearby keywords, or when
-// that part is a secret by itself, which must still remove the whole source.
+// of an address that is cut off when a pattern depends on nearby keywords. A
+// secret in that part alone removes the whole source, without another search.
 func TestReceiptSearchReadsWhatItSigns(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -32,7 +32,7 @@ func TestReceiptSearchReadsWhatItSigns(t *testing.T) {
 	}{
 		{"ordinary patterns", nil, "chair.avif", 1, false, false},
 		{"keyword pattern", []string{"account"}, "chair.avif", 2, true, false},
-		{"secret in the dropped path", nil, "serial123456", 2, true, true},
+		{"secret in the dropped path", nil, "serial123456", 1, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()

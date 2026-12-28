@@ -243,9 +243,9 @@ func TestSetContentScanHoldForTestInstallsAndRemoves(t *testing.T) {
 	}
 }
 
-// The check of text that is about to be dropped waits for an inspection slot
+// The check without the split search waits for an inspection slot
 // like the full scan, and gives it back.
-func TestReceiptContextCheckWaitsForInspectionSlot(t *testing.T) {
+func TestScanReceiptValuesWaitsForInspectionSlot(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
@@ -263,8 +263,9 @@ func TestReceiptContextCheckWaitsForInspectionSlot(t *testing.T) {
 	waited := false
 	rec.SetContentScanWaitForTest(func() { waited = true; <-slots })
 	detail := []byte(`{"session_id":"ordinary receipt"}`)
-	if !rec.ReceiptContextClean(t.Context(), recorderSessionProducer, detail) || !waited {
-		t.Fatalf("ordinary text not reported clean after waiting; waited = %v", waited)
+	rep, cs, err := rec.ScanReceiptValues(t.Context(), recorderSessionProducer, detail)
+	if err != nil || !rep.Clean() || cs != nil || !waited {
+		t.Fatalf("clean = %v, content scan = %v, waited = %v, err = %v; want clean text, no content scan, after waiting", rep.Clean(), cs != nil, waited, err)
 	}
 	if got := len(slots); got != cap(slots)-1 {
 		t.Fatalf("%d of %d slots held after the check, want one free", got, cap(slots))
@@ -272,8 +273,8 @@ func TestReceiptContextCheckWaitsForInspectionSlot(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	slots <- struct{}{}
 	rec.SetContentScanWaitForTest(cancel)
-	if rec.ReceiptContextClean(canceled, recorderSessionProducer, detail) {
-		t.Error("a check canceled while waiting reported clean text")
+	if _, _, err := rec.ScanReceiptValues(canceled, recorderSessionProducer, detail); !errors.Is(err, context.Canceled) {
+		t.Errorf("a check canceled while waiting returned %v", err)
 	}
 	if got := len(slots); got != cap(slots) {
 		t.Errorf("a canceled check changed the slots in use to %d, want %d", got, cap(slots))

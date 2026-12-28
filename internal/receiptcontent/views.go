@@ -150,9 +150,9 @@ func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanC
 	return scanViews(ctx, det, p, cleanCache, false)
 }
 
-// scanViews runs every view, or with contextOnly every view but fragment
+// scanViews runs every view, or with valuesOnly every view but fragment
 // reconstruction.
-func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, contextOnly bool) (Report, error) {
+func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, valuesOnly bool) (Report, error) {
 	rep := Report{kind: p.kind}
 	if det == nil {
 		return rep, errors.New("receiptcontent: scan requires a detector")
@@ -229,7 +229,7 @@ func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *Cac
 		}
 	}
 
-	if contextOnly {
+	if valuesOnly {
 		return rep, nil
 	}
 

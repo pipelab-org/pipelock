@@ -95,6 +95,10 @@ func (r *Recorder) admitContentScan(ctx context.Context) (context.Context, func(
 // *receiptcontent.RejectionError. With redaction disabled nothing is scanned
 // and the returned scan binds no content.
 func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Producer, detail []byte) (receiptcontent.Report, *ContentScan, error) {
+	return r.scanReceipt(ctx, p, detail, false)
+}
+
+func (r *Recorder) scanReceipt(ctx context.Context, p *receiptcontent.Producer, detail []byte, valuesOnly bool) (receiptcontent.Report, *ContentScan, error) {
 	if p == nil {
 		return receiptcontent.Report{}, nil, errors.New("recorder: receipt content scan requires a registered producer")
 	}
@@ -112,9 +116,12 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 		return receiptcontent.Report{}, nil, err
 	}
 	var rep receiptcontent.Report
-	if r.contentDetector == nil && r.contentCache != nil {
+	switch {
+	case r.contentDetector == nil && r.contentCache != nil && valuesOnly:
+		rep, err = r.contentCache.ScanValues(ctx, proj)
+	case r.contentDetector == nil && r.contentCache != nil:
 		rep, err = r.contentCache.Scan(ctx, proj)
-	} else {
+	default:
 		rep, err = receiptcontent.Scan(ctx, det, proj)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -135,26 +142,20 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	}, nil
 }
 
-// ReceiptContextClean reports whether no view of detail except fragment
-// reconstruction finds anything. The producer uses it on text it is about to
-// drop, and must still pass what it keeps to ScanReceiptContent. False means
-// that the caller has to take the full path, never that detail holds a secret.
-// It is always false when a loaded pattern depends on nearby keywords.
-func (r *Recorder) ReceiptContextClean(ctx context.Context, p *receiptcontent.Producer, detail []byte) bool {
-	if p == nil || r == nil || r.contentCache == nil || r.contentDetector != nil || r.receiptScanner.HasKeywordDLP() {
-		return false
-	}
-	ctx, release, err := r.admitContentScan(ctx)
-	if err != nil {
-		return false
-	}
-	defer release()
-	proj, err := p.Project(detail)
-	if err != nil {
-		return false
-	}
-	rep, err := r.contentCache.ScanContext(ctx, proj)
-	return err == nil && ctx.Err() == nil && rep.Clean()
+// ScanReceiptValues is ScanReceiptContent without the search for a secret split
+// between fields. It is for detail the producer will shorten before signing, so
+// it never returns a ContentScan: the producer must still pass what it keeps to
+// ScanReceiptContent.
+func (r *Recorder) ScanReceiptValues(ctx context.Context, p *receiptcontent.Producer, detail []byte) (receiptcontent.Report, *ContentScan, error) {
+	rep, _, err := r.scanReceipt(ctx, p, detail, true)
+	return rep, nil, err
+}
+
+// ReceiptSearchNeedsContext reports whether the split search must also read text
+// the producer is about to drop: a loaded pattern counts only near a keyword, or
+// the detector is a caller's own function that can't be asked.
+func (r *Recorder) ReceiptSearchNeedsContext() bool {
+	return r != nil && (r.contentCache == nil || r.contentDetector != nil || r.receiptScanner.HasKeywordDLP())
 }
 
 // recorderSessionProducer classifies a recorder session handle on its own.
