@@ -202,16 +202,26 @@ delivery uncertain. The follower retries the original signed batch under
 the existing attempt and freshness limits. Check
 `pipelock_conductor_audit_deliveries_total{outcome="retry",reason="ack_unconfirmed"}`.
 A batch that ends up in the dead-letter directory may already be present
-at the receiver. Compare its scoped batch ID and digest before drawing a
-conclusion about missing evidence.
+at the receiver. For Conductor, use `pipelock conductor audit query`
+with `--org-id`, `--fleet-id`, `--instance-id` and `--batch-id`.
+Compare the returned `envelope_hash` with the expected envelope digest
+if you have it. An ID alone cannot confirm an exact match. The hash of
+an encrypted queue file is not the envelope digest. A missing result
+can also mean the receiver no longer retains that batch.
 
-If the receiver is unreachable, the running follower retries once after
-one second. It spreads the remaining attempts across the time left in
-the default 60-second freshness window. The scheduled wait between
-network retries is at most 7.5 seconds. The limit stays at ten attempts
-per batch. Slow uploads, restarts and clock differences can still leave
-gaps. HTTP responses and unconfirmed acknowledgments keep their existing
-retry timing. The receiver checks freshness on every upload.
+To check which recorded actions and decisions a signed report covers,
+[compare a stopped recorder copy with the report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report).
+Keep the original queue intact, including any unconfirmed batches.
+
+If the connection fails or the follower receives HTTP 502, 503 or 504,
+the running follower retries once after one second. It spreads the
+remaining attempts across the time left in the default 60-second
+freshness window. The scheduled wait between retries is at most
+7.5 seconds. The limit stays at ten attempts per batch. Slow uploads,
+restarts and clock differences can still leave gaps. If only one
+batch gets these errors, later batches can wait behind it. Other
+HTTP responses and unconfirmed acknowledgments keep their
+existing retry timing. The receiver checks freshness on every upload.
 
 If local storage fails after an upload, the running worker retries the
 unfinished file operation. It counts a delivery outcome only after the

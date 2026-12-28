@@ -90,7 +90,7 @@ type Transport struct {
 	retryDelay   time.Duration
 	emptyDelay   time.Duration
 	maxAttempts  uint64
-	paceNetwork  bool
+	paceOutages  bool
 	deliveryOnce sync.Once
 	delivery     chan struct{}
 	settleMu     sync.Mutex
@@ -108,7 +108,8 @@ type deliveryResult struct {
 	err           error
 	agedRejection bool
 	resumed       bool      // an earlier attempt, finished by this call
-	retryAt       time.Time // earliest next network attempt after a fast refusal
+	outage        bool      // connection failure or unavailable gateway
+	retryAt       time.Time // earliest next attempt after an outage
 	spaceDeferred bool      // unfinished retry/drop hit out-of-space; claiming another batch may free space
 }
 
@@ -123,7 +124,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	paceNetwork := cfg.RetryDelay <= 0 && cfg.MaxDeliveryAttempts <= 0
+	paceOutages := cfg.RetryDelay <= 0 && cfg.MaxDeliveryAttempts <= 0
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = defaultTransportDelay
 	}
@@ -142,7 +143,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		retryDelay:  cfg.RetryDelay,
 		emptyDelay:  cfg.EmptyDelay,
 		maxAttempts: maxAttempts,
-		paceNetwork: paceNetwork,
+		paceOutages: paceOutages,
 	}, nil
 }
 
@@ -315,8 +316,8 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 			err:     fmt.Errorf("auditbatcher: dropping batch after %d delivery attempts: %w", attempts, result.err),
 		}
 	}
-	if t.paceNetwork && result.outcome == deliveryOutcomeRetry && result.reason == deliveryReasonNetwork && !canceled {
-		result.retryAt = networkRetryAt(time.Now(), lease.Batch.Envelope.EmittedAt, lease.RetryCount)
+	if t.paceOutages && result.outcome == deliveryOutcomeRetry && result.outage && !canceled {
+		result.retryAt = outageRetryAt(time.Now(), lease.Batch.Envelope.EmittedAt, lease.RetryCount)
 	}
 	change := leaseChange{id: lease.ID}
 	switch result.outcome {
@@ -339,7 +340,7 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 // remaining default freshness window, leaving one retry interval for
 // delivery. Bound any one wait even after a clock jump or mixed failures.
 // Age only affects pacing. The receiver decides whether to accept a batch.
-func networkRetryAt(now, emitted time.Time, retries uint64) time.Time {
+func outageRetryAt(now, emitted time.Time, retries uint64) time.Time {
 	if retries == 0 || retries >= defaultMaxDeliveryAttempts-1 {
 		return time.Time{}
 	}
@@ -448,7 +449,7 @@ func (t *Transport) send(ctx context.Context, batch Batch) deliveryResult {
 		if ctx.Err() != nil {
 			return deliveryResult{outcome: deliveryOutcomeRetry, reason: deliveryReasonNetwork, err: ctx.Err()}
 		}
-		return deliveryResult{outcome: deliveryOutcomeRetry, reason: deliveryReasonNetwork, err: err}
+		return deliveryResult{outcome: deliveryOutcomeRetry, reason: deliveryReasonNetwork, err: err, outage: true}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
@@ -464,7 +465,11 @@ func (t *Transport) send(ctx context.Context, batch Batch) deliveryResult {
 	reason := statusReason(resp.StatusCode)
 	err = fmt.Errorf("conductor audit batch upload status=%d", resp.StatusCode)
 	if isRetryableStatus(resp.StatusCode) {
-		return deliveryResult{outcome: deliveryOutcomeRetry, reason: reason, err: err}
+		// A gateway may answer immediately while the receiver is down.
+		// Keep the HTTP reason for accounting. Other server failures can
+		// be specific to this batch and retain the short retry interval.
+		outage := resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout
+		return deliveryResult{outcome: deliveryOutcomeRetry, reason: reason, err: err, outage: outage}
 	}
 	// Both receivers reject out-of-window uploads (400 or 422). Only
 	// after a terminal response use the local age as a pacing hint.

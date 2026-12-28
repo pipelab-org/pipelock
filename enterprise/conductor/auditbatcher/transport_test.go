@@ -872,12 +872,17 @@ func TestTransportNetworkOutage(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		outage   time.Duration
+		status   int
 		wantDead int
 	}{
-		{"brief", 2 * time.Second, 0},
-		{"half window", conductor.DefaultAuditMaxSkew / 2, 0},
-		{"near end", conductor.DefaultAuditMaxSkew - 3*time.Second, 0},
-		{"unreachable", 2 * conductor.DefaultAuditMaxSkew, 1},
+		{"brief", 2 * time.Second, 0, 0},
+		{"half window", conductor.DefaultAuditMaxSkew / 2, 0, 0},
+		{"bad gateway", conductor.DefaultAuditMaxSkew / 2, http.StatusBadGateway, 0},
+		{"service unavailable", conductor.DefaultAuditMaxSkew / 2, http.StatusServiceUnavailable, 0},
+		{"gateway timeout", conductor.DefaultAuditMaxSkew / 2, http.StatusGatewayTimeout, 0},
+		{"near end", conductor.DefaultAuditMaxSkew - 3*time.Second, 0, 0},
+		{"unreachable", 2 * conductor.DefaultAuditMaxSkew, 0, 1},
+		{"persistent gateway failure", 2 * conductor.DefaultAuditMaxSkew, http.StatusBadGateway, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -905,6 +910,9 @@ func TestTransportNetworkOutage(t *testing.T) {
 					}
 					last = time.Now()
 					if time.Since(start) < tc.outage {
+						if tc.status != 0 {
+							return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+						}
 						return nil, errors.New("receiver unavailable")
 					}
 					if err := u.Envelope.ValidateForConductorWithPayload(time.Now(), conductor.DefaultAuditMaxSkew, u.Payload); err != nil {
@@ -935,8 +943,8 @@ func TestTransportNetworkOutage(t *testing.T) {
 	}
 }
 
-// Only network failures on default settings are spread out. HTTP responses
-// and explicit settings keep their schedule, and no clock can stretch a wait.
+// Only transport and gateway outages on default settings are spread out.
+// Explicit settings retain their schedule, and no clock can stretch a wait.
 func TestTransportRetrySchedule(t *testing.T) {
 	const maxWait = conductor.DefaultAuditMaxSkew / (defaultMaxDeliveryAttempts - 2)
 	for _, tc := range []struct {
@@ -948,7 +956,9 @@ func TestTransportRetrySchedule(t *testing.T) {
 		wantAttempts int
 		wantWait     time.Duration // every wait after the first
 	}{
-		{name: "server error", status: http.StatusServiceUnavailable, wantAttempts: defaultMaxDeliveryAttempts, wantWait: defaultTransportDelay},
+		{name: "server error", status: http.StatusInternalServerError, wantAttempts: defaultMaxDeliveryAttempts, wantWait: defaultTransportDelay},
+		{name: "explicit gateway delay", status: http.StatusBadGateway, retryDelay: 2 * defaultTransportDelay, wantAttempts: defaultMaxDeliveryAttempts, wantWait: 2 * defaultTransportDelay},
+		{name: "unconfirmed", status: http.StatusAccepted, wantAttempts: defaultMaxDeliveryAttempts, wantWait: defaultTransportDelay},
 		{name: "rate limited", status: http.StatusTooManyRequests, wantAttempts: defaultMaxDeliveryAttempts, wantWait: defaultTransportDelay},
 		{name: "refused", status: http.StatusUnauthorized, wantAttempts: 1},
 		{name: "explicit delay", retryDelay: 2 * defaultTransportDelay, wantAttempts: defaultMaxDeliveryAttempts, wantWait: 2 * defaultTransportDelay},
