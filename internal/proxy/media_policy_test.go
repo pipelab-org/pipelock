@@ -1230,8 +1230,8 @@ func webImages() map[string][]byte {
 		"image/webp":               append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), pad...),
 		"image/avif":               append([]byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avifmiaf"), pad...),
 		"image/gif":                append([]byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"), pad...),
-		"image/x-icon":             append([]byte{0, 0, 1, 0, 1, 0}, pad...),
-		"image/vnd.microsoft.icon": append([]byte{0, 0, 1, 0, 1, 0}, pad...),
+		"image/x-icon":             append([]byte("\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00\x08\x00\x00\x00\x16\x00\x00\x00"), pad...),
+		"image/vnd.microsoft.icon": append([]byte("\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00\x08\x00\x00\x00\x16\x00\x00\x00"), pad...),
 	}
 }
 

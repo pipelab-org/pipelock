@@ -90,6 +90,19 @@ func hasGIFHeader(body []byte) bool {
 		(body[10]&0x80 != 0 || body[13] == 0x2c || body[13] == 0x21 || body[13] == 0x3b)
 }
 
+// hasIconDirectory reports whether body is an ICO or CUR file whose directory
+// fits in it and whose first image starts after the directory and inside body.
+// The four-byte signature alone could lead into anything.
+func hasIconDirectory(body []byte) bool {
+	const header, entry = 6, 16
+	if DetectType(body) != "image/x-icon" || len(body) < header+entry {
+		return false
+	}
+	end := header + entry*int(binary.LittleEndian.Uint16(body[4:6]))
+	first := uint64(binary.LittleEndian.Uint32(body[header+12 : header+entry]))
+	return end > header && first >= uint64(end) && first < uint64(len(body))
+}
+
 // isHEIFBrand reports whether a brand names the container AVIF shares with
 // other still image codecs, without naming the codec.
 func isHEIFBrand(brand []byte) bool {
@@ -103,7 +116,8 @@ func isAVIFBrand(brand []byte) bool {
 }
 
 // declaresAVIF reports whether the leading ftyp box names an AVIF brand, either
-// as its major brand or as a compatible one. Encoders may write "mif1" first.
+// as its major brand or, after a generic image brand, as a compatible one. A
+// video that also lists an AVIF brand stays video.
 func declaresAVIF(body []byte) bool {
 	if len(body) < 16 || !bytes.Equal(body[4:8], []byte("ftyp")) {
 		return false
@@ -116,7 +130,7 @@ func declaresAVIF(body []byte) bool {
 		return true
 	}
 	// Bytes 12 to 16 are the minor version, not a brand.
-	for i := 16; uint64(i)+4 <= size; i += 4 {
+	for i := 16; isHEIFBrand(body[8:12]) && uint64(i)+4 <= size; i += 4 {
 		if isAVIFBrand(body[i : i+4]) {
 			return true
 		}

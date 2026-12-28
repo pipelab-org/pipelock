@@ -55,10 +55,17 @@ func carriesDeclared(mt string, body []byte) (ok, known bool) {
 	case "image/avif":
 		return declaresAVIF(body), true
 	case "image/x-icon", "image/vnd.microsoft.icon":
-		return DetectType(body) == "image/x-icon", true
+		return hasIconDirectory(body), true
 	default:
 		return false, false
 	}
+}
+
+// provenRaster reports whether a body that DetectType called sniffed may stand
+// in for another declared image type. DetectType names an AVIF from a prefix;
+// a whole body must also hold the box that prefix declares.
+func provenRaster(sniffed string, body []byte) bool {
+	return sniffableRasterTypes[sniffed] && (sniffed != "image/avif" || declaresAVIF(body))
 }
 
 // StripType returns the media type to handle a body as. Some CDNs serve one
@@ -77,7 +84,7 @@ func StripType(declared string, body []byte, allowed func(string) bool) string {
 	// that any payload can begin with. A relabeled body is therefore treated
 	// exactly like an honestly labeled one of the proven type, never looser.
 	sniffed := DetectType(body)
-	if !sniffableRasterTypes[sniffed] || allowed == nil || !allowed(sniffed) {
+	if !provenRaster(sniffed, body) || allowed == nil || !allowed(sniffed) {
 		return declared
 	}
 	return sniffed
@@ -95,7 +102,7 @@ func MislabeledDisallowed(declared string, body []byte, allowed func(string) boo
 		return "", false
 	}
 	sniffed := DetectType(body)
-	if sniffableRasterTypes[sniffed] && allowed != nil && allowed(sniffed) {
+	if provenRaster(sniffed, body) && allowed != nil && allowed(sniffed) {
 		return "", false
 	}
 	if sniffed == "" {
