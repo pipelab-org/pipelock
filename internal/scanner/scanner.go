@@ -634,11 +634,18 @@ func (p *compiledPattern) accepts(view string, start, end int) bool {
 	return true
 }
 
-// acceptedSpan returns the finding span of one regex hit. For every pattern
-// but the canonical card rule that is the hit itself, when accepts takes it.
-// The card rule may instead accept a shorter candidate with the same start,
-// so the returned span, not the hit, is the evidence to report.
+// acceptedSpan returns the finding span of one regex hit. AWS source-aware
+// matching reports the accepted key inside a greedy candidate; other patterns
+// retain the hit itself. Consumers must use the accepted span as evidence.
 func (p *compiledPattern) acceptedSpan(view string, start, end int) (int, int, bool) {
+	if p.awsKey != nil {
+		for i := start; i+awsKeyIDLen <= end; i++ {
+			if isAWSKeyIDPrefix(view[i:end]) && p.accepts(view, i, i+awsKeyIDLen) {
+				return i, i + awsKeyIDLen, true
+			}
+		}
+		return 0, 0, false
+	}
 	return start, end, p.accepts(view, start, end)
 }
 

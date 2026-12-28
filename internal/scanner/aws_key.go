@@ -48,7 +48,8 @@ type awsKeyContext struct {
 	view    awsKeyView
 	scanned bool
 	keys    map[string]struct{} // the key IDs in source
-	split   bool                // the view alone puts a candidate together
+	runs    map[string]int      // candidate occurrences already present in pieces
+	rebuilt map[string]int      // candidate occurrences in the reconstructed view
 }
 
 // withAWSKeySource returns p ready to judge candidates in a view of source,
@@ -100,16 +101,31 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		if !c.scanned {
 			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.scrambled())
-			// A candidate that no piece holds exists only because the pieces
-			// were put together, which is how a split key reads. Chance text
-			// matches inside one piece, and there that piece needs a real key.
-			c.split = c.view == awsKeyRebuilt && !awsKeyIDRunRe.MatchString(normalize.ForDLP(c.source))
+			if c.view == awsKeyRebuilt {
+				c.runs = awsKeyRunCounts(normalize.ForDLP(c.source))
+				c.rebuilt = awsKeyRunCounts(view)
+			}
 		}
-		if _, ok := c.keys[id]; ok || c.split {
+		// Only this candidate's presence in a piece can require source edges.
+		// An unrelated chance match must not hide a reconstructed key.
+		if _, ok := c.keys[id]; ok || c.view == awsKeyRebuilt && c.rebuilt[id] > c.runs[id] {
 			return true
 		}
 	}
 	return false
+}
+
+// Count every candidate, including overlapping ones. A second occurrence made
+// by joining pieces must not be hidden by a complete copy in an opaque run.
+func awsKeyRunCounts(text string) map[string]int {
+	counts := make(map[string]int)
+	for i := 0; i+awsKeyIDLen <= len(text); i++ {
+		candidate := text[i : i+awsKeyIDLen]
+		if isAWSKeyIDPrefix(candidate) && awsKeyIDRunRe.MatchString(candidate) {
+			counts[candidate]++
+		}
+	}
+	return counts
 }
 
 // scrambled reports whether a key in scrambled letter case counts in the view.
