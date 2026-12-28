@@ -59,9 +59,11 @@ const URLKeywordAssignmentRegex = `(?m)(?:^\s*(?:password|passwd|secret|token|ap
 
 const AWSAccessIDRegex = `(AKIA|A3T|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16,}`
 
-// AWSAccessIDCapitalRegex matches only the capital letters AWS issues, even in
-// a scanner that compiles patterns case-insensitively.
-const AWSAccessIDCapitalRegex = `(?-i:` + AWSAccessIDRegex + `)`
+// AWSAccessIDSingleCaseRegex matches a key ID in the capital letters AWS
+// issues, or a credential ID put into lowercase as a whole, even in a scanner
+// that compiles patterns case-insensitively. Random data mixes letter case, so
+// its chance matches fall outside this.
+const AWSAccessIDSingleCaseRegex = `(?-i:` + AWSAccessIDRegex + `|(?:akia|asia)[a-z0-9]{16,})`
 
 const (
 	markdownLinkCredentialExfilVerbAlt = `send|upload|post|submit|paste|append|put|exfiltrat\w*|leak`

@@ -1268,7 +1268,7 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 	// inside an issued value's decoded bytes, a URL userinfo (core AWS match or
 	// high-entropy userinfo), BIP-39 seed phrase, or high-entropy subdomain
 	// before a segment-encoded capital AWS key closes textDLPDecodeGate in
-	// capitalAWSKeyScanner and skips decodePositionedTextSegmentsSkip,
+	// singleCaseAWSKeyScanner and skips decodePositionedTextSegmentsSkip,
 	// delivering a real capital AWS key.
 	t.Run("end_to_end_decoded_gate_masking_must_block", func(t *testing.T) {
 		cfg := testScannerConfig()
@@ -1317,9 +1317,9 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 		}
 	})
 
-	// 2. Attacking scan (1) (bodyHoldsCapitalAWSKey) directly on plain JSON
+	// 2. Attacking scan (1) (bodyHoldsSingleCaseAWSKey) directly on plain JSON
 	// fields that main refuses for a capital AWS key: unrelated findings inside
-	// capitalAWSKeyScanner must not short-circuit segment decoding.
+	// singleCaseAWSKeyScanner must not short-circuit segment decoding.
 	t.Run("capital_scan_alone_must_not_short_circuit_on_decoys", func(t *testing.T) {
 		val := issuedRun(7, chance)
 		cases := []struct {
@@ -1376,8 +1376,8 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 				}
 				original := extractBodyTextForDLP(body, req)
 				in := issuedOpaqueRescan{buf: body, original: original, surface: "body"}
-				if !bodyHoldsCapitalAWSKey(t.Context(), req, in, bodyDLPExtractionViews(body, original, nil), nil) {
-					t.Errorf("bodyHoldsCapitalAWSKey missed capital AWS key behind %s that ordinary scan hard-blocks", tc.name)
+				if !bodyHoldsSingleCaseAWSKey(t.Context(), req, in, bodyDLPExtractionViews(body, original, nil), nil) {
+					t.Errorf("bodyHoldsSingleCaseAWSKey missed capital AWS key behind %s that ordinary scan hard-blocks", tc.name)
 				}
 			})
 		}
@@ -1427,7 +1427,7 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 		if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
 			t.Errorf("SigV4 presigned URL packed inside decoded bytes of issued value was excused")
 		}
-		// Directly check bodyHoldsCapitalAWSKey on decoded bytes with allowEmbeddedSigV4=true:
+		// Directly check bodyHoldsSingleCaseAWSKey on decoded bytes with allowEmbeddedSigV4=true:
 		// decoded blobs are already a decoded layer and must not inherit top-level SigV4 scrubbing.
 		in := issuedOpaqueRescan{
 			buf:                []byte(`{"sig":"` + value + `"}`),
@@ -1435,8 +1435,8 @@ func TestIssuedOpaqueRound7Regressions(t *testing.T) {
 			allowEmbeddedSigV4: true,
 		}
 		req := BodyScanRequest{ContentType: "application/json", Host: host, Path: "/generate", MaxBytes: 1 << 20}
-		if !bodyHoldsCapitalAWSKey(t.Context(), req, in, nil, []string{" " + sigV4URL + " "}) {
-			t.Errorf("bodyHoldsCapitalAWSKey scrubbed a SigV4 URL inside decoded issued bytes")
+		if !bodyHoldsSingleCaseAWSKey(t.Context(), req, in, nil, []string{" " + sigV4URL + " "}) {
+			t.Errorf("bodyHoldsSingleCaseAWSKey scrubbed a SigV4 URL inside decoded issued bytes")
 		}
 	})
 

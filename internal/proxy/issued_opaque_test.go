@@ -233,7 +233,7 @@ func TestIssuedOpaquePrivateValueStaysPut(t *testing.T) {
 		for _, second := range []string{host + "/gists", host + "/private/file", "PUT " + host + "/private/file", "other.vendor.example/private/file"} {
 			for _, first := range []string{"GET " + host + "/private/file", host + "/private/file"} {
 				for _, reply := range [][2]string{{private, "application/json"}, {sseReply(private), "text/event-stream"}} {
-					if first == second && reply[1] == "text/event-stream" && name != "capitals" {
+					if first == second && reply[1] == "text/event-stream" && name == "mixed case" {
 						continue // the exact address that streamed it, which is the supported return
 					}
 					if issuedExchange(t, first, reply[0], reply[1], second, private) {
@@ -565,6 +565,7 @@ func TestIssuedOpaqueValueContentIsInspected(t *testing.T) {
 	}{
 		{"random bytes", with(noise[:60]), true},
 		{"key in the bytes", with([]byte(" " + key + " ")), false},
+		{"lowercase key in the bytes", with([]byte(" " + strings.ToLower(key) + " ")), false},
 		{"hex key", with([]byte(" " + hex.EncodeToString([]byte(key)) + " ")), false},
 		{"encoded key", with([]byte(" " + base64.StdEncoding.EncodeToString([]byte("key="+key)) + " ")), false},
 		{"key under the match", under, false},
@@ -680,15 +681,15 @@ func TestIssuedOpaqueMaskingKeepsFieldOrder(t *testing.T) {
 	}
 }
 
-// The scan for capital keys must find every capital key the ordinary scan
+// The scan for keys in one letter case must find every one the ordinary scan
 // refuses, because it is what holds when masking hides something.
-func TestCapitalAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
+func TestSingleCaseAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	// Fields around the key start with "_", which no key can contain, so an
-	// ordinary refusal here always means the capital key itself.
+	// ordinary refusal here always means the key itself.
 	value := "_" + issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")[1:]
 	quiet := "_" + issuedRun(7, "")[1:]
 	r := rand.New(rand.NewPCG(5, 6)) // #nosec G404 -- repeatable test layouts
@@ -699,17 +700,22 @@ func TestCapitalAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
 		func(k string) []string { return []string{k[:4] + "\\u200b" + k[4:]} },
 		func(k string) []string { return []string{base64.StdEncoding.EncodeToString([]byte("id " + k + " x"))} },
 		func(k string) []string { return []string{hex.EncodeToString([]byte(k))} },
-		func(k string) []string { return []string{url.QueryEscape("%41" + k[1:])} },
+		func(k string) []string {
+			return []string{url.QueryEscape("%" + hex.EncodeToString([]byte(k[:1])) + k[1:])}
+		},
 		func(k string) []string {
 			return []string{base64.StdEncoding.EncodeToString(makeGzipBytes(t, []byte(issuedRun(9, "")+" "+k+" ")))}
 		},
 		func(k string) []string { return []string{issuedRun(9, k)} },
 	}
 	layouts := []string{`{"_parts":[%P],"_s":"%V"}`, `{"_n":1,"_s":"%V","_parts":[%P]}`, `[%P,"%V"]`, `{"%P":"%V"}`}
-	prefixes := []string{"AKIA", "ASIA", "AROA", "AIDA", "AGPA", "AIPA", "ANPA", "ANVA", "A3T"}
+	prefixes := []string{"AKIA", "ASIA", "AROA", "AIDA", "AGPA", "AIPA", "ANPA", "ANVA", "A3T", "akia", "asia"}
 	refused := 0
 	for i := range 40 * len(forms) {
 		k := prefixes[i%len(prefixes)] + "Q9W8E7R6T5Y4U3I2"
+		if k[0] == 'a' {
+			k = strings.ToLower(k)
+		}
 		pieces := forms[r.IntN(len(forms))](k)
 		sep := `","`
 		layout := layouts[r.IntN(len(layouts))]
@@ -725,11 +731,11 @@ func TestCapitalAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
 		_, ordinary := scanRequestBody(t.Context(), req)
 		original := extractBodyTextForDLP([]byte(body), req)
 		in := issuedOpaqueRescan{buf: []byte(body), original: original, surface: "body"}
-		found := bodyHoldsCapitalAWSKey(t.Context(), req, in, bodyDLPExtractionViews(in.buf, original, nil), nil)
+		found := bodyHoldsSingleCaseAWSKey(t.Context(), req, in, bodyDLPExtractionViews(in.buf, original, nil), nil)
 		if shouldHardBlockBodyCriticalDLP(ordinary, req.Host, cfg) {
 			refused++
 			if !found {
-				t.Errorf("the capital scan missed a key the ordinary scan refuses: %s", body[:min(90, len(body))])
+				t.Errorf("the single-case scan missed a key the ordinary scan refuses: %s", body[:min(90, len(body))])
 			}
 		}
 	}
@@ -737,21 +743,21 @@ func TestCapitalAWSKeyScanMatchesOrdinaryScan(t *testing.T) {
 		body := []byte(`{"text":"` + text + `","s":"` + value + `"}`)
 		req := BodyScanRequest{ContentType: "application/json", MaxBytes: 1 << 20}
 		original := extractBodyTextForDLP(body, req)
-		if bodyHoldsCapitalAWSKey(t.Context(), req, issuedOpaqueRescan{buf: body, original: original, surface: "body"}, bodyDLPExtractionViews(body, original, nil), nil) {
-			t.Errorf("ordinary text %q beside a token was read as a capital key", text)
+		if bodyHoldsSingleCaseAWSKey(t.Context(), req, issuedOpaqueRescan{buf: body, original: original, surface: "body"}, bodyDLPExtractionViews(body, original, nil), nil) {
+			t.Errorf("ordinary text %q beside a token was read as a key", text)
 		}
 	}
 	// Capital prose joins into a key shape once spaces go. Both scans apply the
 	// same rule against starting in the middle of a word.
-	capital, err := capitalAWSKeyScanner()
+	single, err := singleCaseAWSKeyScanner()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prose := "THE CANVAS RENDERING CONTEXT IS READY"; len(capital.ScanTextForDLP(t.Context(), prose).Findings()) != 0 {
-		t.Errorf("%q was read as a capital key", prose)
+	if prose := "THE CANVAS RENDERING CONTEXT IS READY"; len(single.ScanTextForDLP(t.Context(), prose).Findings()) != 0 {
+		t.Errorf("%q was read as a key", prose)
 	}
 	if refused < 90 {
 		t.Fatalf("only %d bodies were refused by the ordinary scan", refused)
 	}
-	t.Logf("%d refused bodies, all found by the capital scan", refused)
+	t.Logf("%d refused bodies, all found by the single-case scan", refused)
 }

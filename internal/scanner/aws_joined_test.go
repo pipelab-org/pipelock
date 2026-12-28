@@ -260,13 +260,13 @@ func TestAWSAccessID_JoinedUppercasePrefixRunsIntoWords(t *testing.T) {
 	}
 }
 
-func TestAWSAccessIDCapitalRegexAndFullDLPDecode(t *testing.T) {
+func TestAWSAccessIDSingleCaseRegexAndFullDLPDecode(t *testing.T) {
 	t.Parallel()
-	if builtinDLPJoinedValidatorForRegex(config.AWSAccessIDCapitalRegex) == nil {
-		t.Fatal("AWSAccessIDCapitalRegex must carry the AWS joined validator")
+	if builtinDLPJoinedValidatorForRegex(config.AWSAccessIDSingleCaseRegex) == nil {
+		t.Fatal("AWSAccessIDSingleCaseRegex must carry the AWS joined validator")
 	}
-	const capitalRule = "AWS Access ID in capitals"
-	cfg := config.CapitalAWSKeyScan(capitalRule)
+	const singleCaseRule = "AWS Access ID in one letter case"
+	cfg := config.SingleCaseAWSKeyScan(singleCaseRule)
 	// Without FullDLPDecode, a core AWS Access ID match inside URL userinfo
 	// closes the segment decode gate and hides a segment-encoded capital key.
 	// With FullDLPDecode, segment decoding stays open and finds the capital key.
@@ -280,14 +280,14 @@ func TestAWSAccessIDCapitalRegexAndFullDLPDecode(t *testing.T) {
 	}
 	defer full.Close()
 	if !slices.ContainsFunc(full.ScanTextForDLP(t.Context(), text).Findings(), func(m TextDLPMatch) bool {
-		return m.PatternName == capitalRule
+		return m.PatternName == singleCaseRule
 	}) {
 		t.Fatalf("FullDLPDecode scanner missed segment-encoded capital key behind URL userinfo core match")
 	}
 	// Capital prose still obeys the joined-word boundary check.
 	if slices.ContainsFunc(full.ScanTextForDLP(t.Context(), "THE CANVAS RENDERING CONTEXT IS READY").Findings(), func(m TextDLPMatch) bool {
-		return m.PatternName == capitalRule
+		return m.PatternName == singleCaseRule
 	}) {
-		t.Fatal("capital prose falsely matched AWSAccessIDCapitalRegex")
+		t.Fatal("capital prose falsely matched AWSAccessIDSingleCaseRegex")
 	}
 }

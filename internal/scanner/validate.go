@@ -70,7 +70,7 @@ func builtinDLPValidatorForRegex(regex string) func(string) bool {
 // builtinDLPJoinedValidatorForRegex returns the extra check a built-in
 // detector applies only to matches found in the whitespace-joined view.
 func builtinDLPJoinedValidatorForRegex(regex string) func(string, int, int, string, []int) bool {
-	if regex == config.AWSAccessIDRegex || regex == config.AWSAccessIDCapitalRegex {
+	if regex == config.AWSAccessIDRegex || regex == config.AWSAccessIDSingleCaseRegex {
 		return validateAWSAccessIDJoined
 	}
 	return nil

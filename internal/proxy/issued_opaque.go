@@ -47,7 +47,7 @@ const (
 )
 
 var (
-	strictIssuedAWSAccessIDRe = regexp.MustCompile(config.AWSAccessIDRegex)
+	strictIssuedAWSAccessIDRe = regexp.MustCompile(config.AWSAccessIDSingleCaseRegex)
 	// The trailing "?" ends each match at the shortest hit, so masking a value
 	// that repeats the prefix stays linear.
 	caseInsensitiveIssuedAWSAccessIDRe = regexp.MustCompile("(?i)" + config.AWSAccessIDRegex + "?")
@@ -138,10 +138,9 @@ func isBase64DataByte(b byte) bool {
 
 // isIssuedOpaqueCandidate verifies that value looks like provider-issued
 // base64/base64url ciphertext carrying a case-insensitive chance match of the
-// AWS Access ID pattern, and does NOT literally contain an uppercase AWS Access
-// ID in AWS's issued format (which has ~4e-10 chance probability in random
-// base64, whereas an actual private key read on a multi-tenant origin uses that
-// format).
+// AWS Access ID pattern, and does NOT contain one written in a single letter
+// case. AWS issues capitals, and a key put into lowercase keeps one case too.
+// Chance matches in random base64 mix it.
 func isIssuedOpaqueCandidate(value string) (string, bool) {
 	if len(value) > issuedOpaqueMaxValue || !isProviderOpaqueCiphertext(value) {
 		return "", false
@@ -566,22 +565,22 @@ func keepOriginalOrder(masked, original []bodyDLPViews) bool {
 	return true
 }
 
-const capitalAWSKeyPattern = "AWS Access ID in capitals"
+const singleCaseAWSKeyPattern = "AWS Access ID in one letter case"
 
-// capitalAWSKeyScanner adds one rule to the ordinary scan: the key pattern in
-// the only letter case AWS issues. FullDLPDecode keeps segment and split-hex
-// decoding running after any other match, so no decoy finding can hide an
-// encoded key.
-var capitalAWSKeyScanner = sync.OnceValues(func() (*scanner.Scanner, error) {
-	return scanner.NewWithOptions(config.CapitalAWSKeyScan(capitalAWSKeyPattern), scanner.Options{FullDLPDecode: true})
+// singleCaseAWSKeyScanner adds one rule to the ordinary scan: the key pattern in
+// one letter case, capitals as AWS issues it or lowercase throughout.
+// FullDLPDecode keeps segment and split-hex decoding running after any other
+// match, so no decoy finding can hide an encoded key.
+var singleCaseAWSKeyScanner = sync.OnceValues(func() (*scanner.Scanner, error) {
+	return scanner.NewWithOptions(config.SingleCaseAWSKeyScan(singleCaseAWSKeyPattern), scanner.Options{FullDLPDecode: true})
 })
 
-// bodyHoldsCapitalAWSKey scans the body as it was sent, nothing masked, for a
-// key AWS could have issued. Chance matches in random data mix letter case, so
+// bodyHoldsSingleCaseAWSKey scans the body as it was sent, nothing masked, for a
+// key in one letter case. Chance matches in random data mix letter case, so
 // they don't count here. A real key is found however it is split or encoded,
 // and that doesn't depend on what masking changed. Doubt counts as a key.
-func bodyHoldsCapitalAWSKey(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan, views []bodyDLPViews, decoded []string) bool {
-	sc, err := capitalAWSKeyScanner()
+func bodyHoldsSingleCaseAWSKey(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan, views []bodyDLPViews, decoded []string) bool {
+	sc, err := singleCaseAWSKeyScanner()
 	if err != nil {
 		return true
 	}
@@ -593,7 +592,7 @@ func bodyHoldsCapitalAWSKey(ctx context.Context, req BodyScanRequest, in issuedO
 	}
 	hasCapital := func(viewCtx context.Context, view bodyDLPViews, allowSigV4 bool) bool {
 		found := scanBodyTextViewsForDLPWithAudience(viewCtx, sc, view, req.suppressTarget(), nil, nil, allowSigV4, nil, in.surface, nil)
-		return scanner.HasInspectionLimit(found) || slices.ContainsFunc(found, func(m scanner.TextDLPMatch) bool { return m.PatternName == capitalAWSKeyPattern })
+		return scanner.HasInspectionLimit(found) || slices.ContainsFunc(found, func(m scanner.TextDLPMatch) bool { return m.PatternName == singleCaseAWSKeyPattern })
 	}
 	for _, view := range views {
 		if hasCapital(scanCtx, view, in.allowEmbeddedSigV4) {
@@ -629,7 +628,7 @@ type issuedOpaqueRescan struct {
 
 // withoutIssuedOpaqueMatch drops the key pattern only when two scans agree: the
 // body with the chance matches masked no longer matches it, and the body as it
-// was sent holds no key in AWS's capital letters. Any doubt keeps the match.
+// was sent holds no key written in one letter case. Any doubt keeps the match.
 func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan) []scanner.TextDLPMatch {
 	matches := in.matches
 	named := func(m scanner.TextDLPMatch) bool { return m.PatternName == issuedOpaquePattern }
@@ -687,7 +686,7 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issue
 	if rescanCtx.Err() != nil || unread() != "" || scanner.HasInspectionLimit(left) || slices.ContainsFunc(left, named) {
 		return matches
 	}
-	if bodyHoldsCapitalAWSKey(ctx, req, in, originalViews, decoded) || ctx.Err() != nil {
+	if bodyHoldsSingleCaseAWSKey(ctx, req, in, originalViews, decoded) || ctx.Err() != nil {
 		return matches
 	}
 	if i := slices.IndexFunc(matches, named); in.onDropped != nil {
