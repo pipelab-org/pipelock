@@ -219,8 +219,10 @@ remaining attempts across the time left in the default 60-second
 freshness window. The scheduled wait between retries is at most
 7.5 seconds. The limit stays at ten attempts per batch. Slow uploads,
 restarts and clock differences can still leave gaps. If only one
-batch gets these errors, later batches can wait behind it. Other
-HTTP responses and unconfirmed acknowledgments keep their
+batch gets these errors, later batches can wait behind it for about
+a minute. Once the worker saves the last failed attempt, it tries
+the next batch immediately. The receiver can still refuse late batches.
+Other retryable responses and unconfirmed acknowledgments keep their
 existing retry timing. The receiver checks freshness on every upload.
 
 If local storage fails after an upload, the running worker retries the
@@ -272,11 +274,12 @@ saved retry counts. A crash before the follower saves the outcome can
 cause another attempt, even if the receiver already accepted the batch.
 
 After a long outage, the follower still submits batches in queue order.
-If the receiver returns HTTP 400 or 422 for a batch older than the
-default 60-second freshness window, the worker preserves it in the
-dead-letter directory and moves on without a retry delay. The status
-alone cannot establish why the receiver refused a batch. Network errors
-and retryable responses still back off.
+If the receiver returns HTTP 400 or 422, the worker preserves the batch
+in the dead-letter directory. For batches more than 30 seconds old on
+the follower, the default worker then moves to the next batch without
+waiting. This lets it catch up when the receiver's clock runs ahead.
+The status alone cannot establish why the receiver refused a batch.
+Network errors and retryable responses still back off.
 
 ## Trying it locally (`pipelock conductor bootstrap`)
 

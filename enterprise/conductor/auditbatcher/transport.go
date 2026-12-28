@@ -173,6 +173,10 @@ func (t *Transport) Run(ctx context.Context) error {
 		switch {
 		case result.err == nil || (result.outcome == deliveryOutcomeDrop && result.agedRejection) || (result.spaceDeferred && result.agedRejection):
 			continue
+		case t.paceOutages && result.outcome == deliveryOutcomeDrop && result.outage:
+			// The failed batch already used its entire retry budget.
+			// A further wait can expire the next batch in line.
+			continue
 		case errors.Is(result.err, ErrQueueEmpty):
 			if !t.sleep(ctx, t.emptyDelay) {
 				return ctx.Err()
@@ -313,6 +317,7 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 		result = deliveryResult{
 			outcome: deliveryOutcomeDrop,
 			reason:  dropReasonMaxRetries,
+			outage:  result.outage,
 			err:     fmt.Errorf("auditbatcher: dropping batch after %d delivery attempts: %w", attempts, result.err),
 		}
 	}
@@ -475,8 +480,15 @@ func (t *Transport) send(ctx context.Context, batch Batch) deliveryResult {
 	// after a terminal response use the local age as a pacing hint.
 	// Never skip an upload or infer the cause of the refusal. Waiting
 	// one retry delay per old batch can expire fresh work behind it.
+	// A receiver whose clock runs ahead can reject a whole backlog
+	// before it looks expired here. Keep the first half of the window
+	// throttled, then let the default worker catch up with new batches.
+	waitThrough := conductor.DefaultAuditMaxSkew
+	if t.paceOutages {
+		waitThrough /= 2
+	}
 	aged := (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
-		time.Since(batch.Envelope.EmittedAt) > conductor.DefaultAuditMaxSkew
+		time.Since(batch.Envelope.EmittedAt) > waitThrough
 	return deliveryResult{outcome: deliveryOutcomeDrop, reason: reason, err: err, agedRejection: aged}
 }
 

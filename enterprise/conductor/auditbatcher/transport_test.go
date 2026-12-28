@@ -410,13 +410,19 @@ func TestTransportRun_RefusalPacing(t *testing.T) {
 	for _, tc := range []struct {
 		status int
 		age    time.Duration
+		delay  time.Duration
+		want   int
 	}{
-		{http.StatusBadRequest, skew},
-		{http.StatusUnprocessableEntity, -2 * skew},
-		{http.StatusForbidden, 2 * skew},
-		{http.StatusUnauthorized, 2 * skew},
-		{http.StatusTooManyRequests, 2 * skew},
-		{http.StatusServiceUnavailable, 2 * skew},
+		{http.StatusBadRequest, skew / 2, 0, 1},
+		{http.StatusBadRequest, skew/2 + time.Nanosecond, 0, 2},
+		{http.StatusUnprocessableEntity, skew, 0, 2},
+		{http.StatusBadRequest, skew, defaultTransportDelay, 1},
+		{http.StatusBadRequest, skew + time.Nanosecond, defaultTransportDelay, 2},
+		{http.StatusUnprocessableEntity, -2 * skew, 0, 1},
+		{http.StatusForbidden, 2 * skew, 0, 1},
+		{http.StatusUnauthorized, 2 * skew, 0, 1},
+		{http.StatusTooManyRequests, 2 * skew, 0, 1},
+		{http.StatusServiceUnavailable, 2 * skew, 0, 1},
 	} {
 		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -434,14 +440,14 @@ func TestTransportRun_RefusalPacing(t *testing.T) {
 					attempts++
 					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
 				})}
-				tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+				tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client, RetryDelay: tc.delay})
 				if err != nil {
 					t.Fatal(err)
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), defaultTransportDelay/2)
 				defer cancel()
-				if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
-					t.Fatalf("attempts=%d err=%v, want one attempt before cancellation", attempts, err)
+				if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts != tc.want {
+					t.Fatalf("attempts=%d err=%v, want %d attempts before cancellation", attempts, err, tc.want)
 				}
 			})
 		})
@@ -1032,4 +1038,118 @@ func TestTransportCanceledBeforeClaim(t *testing.T) {
 		t.Fatalf("canceled delivery recorded an outcome: %v", metrics.delivery)
 	}
 	assertStats(t, q, Stats{Pending: 1})
+}
+
+// Finishing a delayed local write must keep the outage schedule and must
+// not upload the batch again or charge another attempt.
+func TestTransportOutagePacingAfterStorageRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := openTestQueue(t, Config{})
+		start := time.Now()
+		enqueueBatchAt(t, q, priv, "storage", start)
+		var sent []time.Duration
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			sent = append(sent, time.Since(start))
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		})}
+		failed := false
+		q.writeFile = func(path string, data []byte) error {
+			if len(sent) == 2 && !failed {
+				failed = true
+				return errors.New("storage unavailable")
+			}
+			return durableWrite(path, data)
+		}
+		tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), conductor.DefaultAuditMaxSkew+time.Second)
+		defer cancel()
+		if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if !failed || len(sent) != defaultMaxDeliveryAttempts {
+			t.Fatalf("storage failed=%t, attempts=%d", failed, len(sent))
+		}
+		// The second failure leaves 58 seconds for eight more attempts.
+		if want := defaultTransportDelay + 58*time.Second/8; sent[2] != want {
+			t.Fatalf("third attempt after %s, want %s", sent[2], want)
+		}
+		assertStats(t, q, Stats{Dead: 1})
+	})
+}
+
+// One failing batch or a long outage can leave steady traffic near the end
+// of the freshness window. A receiver clock slightly ahead must not keep
+// the worker behind after the cause has gone.
+func TestTransportCatchesUpWithClockDifference(t *testing.T) {
+	const batches = 120
+	for _, tc := range []struct {
+		name   string
+		outage time.Duration // zero: only the first batch fails
+	}{
+		{name: "one failing batch"},
+		{name: "long outage", outage: conductor.DefaultAuditMaxSkew + 30*time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, priv, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := openTestQueue(t, Config{})
+				start := time.Now()
+				accepted := 0
+				lastAccepted := false
+				client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+					defer func() { _ = r.Body.Close() }()
+					var u batchUpload
+					if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+						return nil, err
+					}
+					<-time.After(defaultTransportDelay / 5)
+					if (tc.outage == 0 && u.Envelope.BatchID == "batch-000") || time.Since(start) < tc.outage {
+						return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody}, nil
+					}
+					receiverNow := time.Now().Add(defaultTransportDelay)
+					if err := u.Envelope.ValidateForConductorWithPayload(receiverNow, conductor.DefaultAuditMaxSkew, u.Payload); err != nil {
+						return &http.Response{StatusCode: http.StatusUnprocessableEntity, Body: http.NoBody}, nil
+					}
+					accepted++
+					lastAccepted = u.Envelope.BatchID == fmt.Sprintf("batch-%03d", batches-1)
+					body := auditAckBody(t, u.Envelope, "accepted", false)
+					return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})}
+				tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*conductor.DefaultAuditMaxSkew)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- tr.Run(ctx) }()
+				for i := range batches {
+					enqueueBatchAt(t, q, priv, fmt.Sprintf("batch-%03d", i), time.Now())
+					<-time.After(defaultTransportDelay)
+				}
+				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				assertStats(t, q, Stats{Dead: batches - accepted})
+				t.Logf("accepted=%d retained=%d", accepted, batches-accepted)
+				if tc.outage == 0 && accepted != batches-1 {
+					t.Fatalf("one unavailable batch cost %d batches", batches-accepted)
+				}
+				if !lastAccepted || accepted == batches {
+					t.Fatal("expected the last batch to arrive and earlier refusals to remain visible")
+				}
+			})
+		})
+	}
 }
