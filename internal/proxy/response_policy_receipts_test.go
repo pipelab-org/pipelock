@@ -80,6 +80,7 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 						t.Run(map[bool]string{false: "single", true: "group"}[grouped]+"/"+failure, func(t *testing.T) {
 							t.Parallel()
 							cfg := config.Defaults()
+							cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 							cfg.Internal = nil
 							cfg.Taint.Enabled = false
 							if shape == "media relabel" {
@@ -489,6 +490,7 @@ func TestRequiredMediaRealImage(t *testing.T) {
 		t.Run(map[bool]string{false: "healthy", true: "v2 outage"}[failure], func(t *testing.T) {
 			f := newDualEmitFixture(t, false)
 			cfg := config.Defaults()
+			cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 			cfg.Internal = nil
 			cfg.FlightRecorder.RequireReceipts = true
 			cfg.ForwardProxy.Enabled = true

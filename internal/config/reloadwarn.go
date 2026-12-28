@@ -910,6 +910,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: "media_policy.strip_image_metadata disabled — image metadata no longer removed",
 		})
 	}
+	if !old.MediaPolicy.ShouldDeliverCheckedSVG() && updated.MediaPolicy.ShouldDeliverCheckedSVG() {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "media_policy.deliver_checked_svg",
+			Message: "media_policy.deliver_checked_svg enabled — SVG images that pass the SVG check are now delivered without Browser Shield",
+		})
+	}
 	if old.MediaPolicy.ShouldLogExposure() && !updated.MediaPolicy.ShouldLogExposure() {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "media_policy.log_media_exposure",
@@ -927,7 +933,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	// Allowed image types widened: warn when any effective entry is newly
 	// admitted. Compare on the EFFECTIVE list so reloading from an
 	// explicit narrow list like ["image/png"] back to "" (which falls
-	// through to DefaultAllowedImageTypes, i.e., {png, jpeg}) still
+	// through to DefaultAllowedImageTypes, a wider list) still
 	// counts as a widening. The previous guard was a raw-list length
 	// check that missed the "clear to defaults" transition.
 	oldEffective := old.MediaPolicy.EffectiveAllowedImageTypes()
