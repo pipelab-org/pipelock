@@ -31,7 +31,6 @@ const maxSessionsCompared = 200
 const (
 	transportAdmissionLayer = "mcp_transport_admission"
 	outcomeLayer            = "outcome"
-	streamCloseLayer        = "session_close"
 )
 
 // sessionGaps counts the recordings that could hide a later request.
@@ -118,11 +117,13 @@ func isRequest(ar receipt.ActionRecord) bool {
 	if ar.SessionControl != nil {
 		return false
 	}
-	// An MCP connection opening, or how anything ended, is not a request. Each
-	// request has its own receipt, and a refusal has a block verdict.
+	// An MCP connection opening, or an outcome, is not a request. Each request
+	// has its own receipt, and a refusal has a block verdict. A WebSocket's
+	// session_close does count: unless receipts are required, it is the only
+	// receipt that connection leaves.
 	if ar.Verdict != config.ActionBlock {
 		switch ar.Layer {
-		case transportAdmissionLayer, outcomeLayer, streamCloseLayer:
+		case transportAdmissionLayer, outcomeLayer:
 			return false
 		}
 	}

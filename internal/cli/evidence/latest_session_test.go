@@ -262,7 +262,7 @@ func TestIsRequest(t *testing.T) {
 		{"idle connection closed", receipt.ActionRecord{Verdict: config.ActionWarn, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=cancelled bytes=unknown reason=stream_cancelled", Target: "https://mcp.vendor.example"}, false},
 		{"call refused at the end", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_http_listener", Layer: "outcome", Pattern: "status=blocked bytes=0 reason=policy_blocked", Target: "https://mcp.vendor.example"}, true},
 		{"web request ended", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "forward", Layer: "outcome", Target: "https://api.vendor.example"}, false},
-		{"WebSocket closed", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "websocket", Layer: "session_close", Target: "wss://api.vendor.example"}, false},
+		{"WebSocket used", receipt.ActionRecord{Verdict: config.ActionAllow, Transport: "websocket", Layer: "session_close", Target: "wss://api.vendor.example"}, true},
 		{"WebSocket closed by a refusal", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "websocket", Layer: "session_close", Target: "wss://api.vendor.example"}, true},
 		{"refused opening", receipt.ActionRecord{Verdict: config.ActionBlock, Transport: "mcp_stdio", Target: "initialize"}, true},
 		{"session record", receipt.ActionRecord{Verdict: config.ActionAllow, SessionControl: &receipt.SessionControl{}}, false},
