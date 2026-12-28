@@ -2849,7 +2849,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if hint != "" {
 			detail += "; " + hint
 		}
-		p.logger.LogBlocked(actx, scanner.AuditTaintPolicy, reason)
 		forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 		emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 			ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,

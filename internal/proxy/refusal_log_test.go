@@ -239,3 +239,31 @@ func TestSessionProfilingRefusalsAreLogged(t *testing.T) {
 		})
 	}
 }
+
+// Forward task denials already log through writeTaskDenialResponse, so
+// writeTaskDenial must not write a second blocked line for the same request.
+func TestForwardTaskDenialLogsOnce(t *testing.T) {
+	const actor = "bound-worker"
+	logger, log := bufferLogger(t)
+	_, p, stop := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+		cfg.SessionProfiling.Enabled = true
+		cfg.RequestBodyScanning.Enabled = false
+		cfg.KillSwitch.APIToken = "test-operator"
+		cfg.Agents = map[string]config.AgentProfile{actor: {}}
+	})
+	t.Cleanup(stop)
+
+	req := httptest.NewRequestWithContext(edition.WithAgentOverride(t.Context(), actor), http.MethodPost, "http://peer.vendor.example/update", strings.NewReader("ready"))
+	_, id := p.resolveAgentFromRequest(req)
+	clientIP, _ := requestMeta(req)
+	cfg := p.cfgPtr.Load()
+	rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
+	observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
+
+	resp := httptest.NewRecorder()
+	p.handleForwardHTTP(resp, req)
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "task_approval_unavailable") {
+		t.Fatalf("status = %d body = %q, want 403 task_approval_unavailable", resp.Code, resp.Body.String())
+	}
+	requireLoggedRefusal(t, log, resp, scanner.AuditTaintPolicy)
+}

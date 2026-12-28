@@ -1493,3 +1493,28 @@ func TestExplainEvent_LockedSessionRejectsUnexpectedTransition(t *testing.T) {
 		t.Fatalf("unexpected session transition must be unknown: %+v", report.Events)
 	}
 }
+
+func TestExplainEvent_WebSocketCapacitySummary(t *testing.T) {
+	log := writeAuditLines(t,
+		`{"event":"blocked","scanner":"`+scanner.ScannerRateLimit+`","reason":"`+scanner.WebSocketCapacityReason+`","request_id":"ws-cap","time":"2026-03-01T09:30:00Z"}`,
+		`{"event":"blocked","scanner":"`+scanner.ScannerRateLimit+`","reason":"rate limit exceeded","request_id":"rpm-cap","time":"2026-03-01T09:31:00Z"}`,
+	)
+	report := recentJSON(t, "--log", log, "--blocked")
+	if len(report.Events) != 2 {
+		t.Fatalf("events = %+v", report.Events)
+	}
+	byID := map[string]recentEvent{}
+	for _, ev := range report.Events {
+		byID[ev.ID] = ev
+	}
+	if !strings.Contains(byID["ws-cap"].Summary, scanner.WebSocketCapacityReason) || strings.Contains(byID["ws-cap"].Summary, "too many requests in a short time") {
+		t.Fatalf("ws-cap summary = %q, want %q without rate-limit wording", byID["ws-cap"].Summary, scanner.WebSocketCapacityReason)
+	}
+	if !strings.Contains(byID["rpm-cap"].Summary, "too many requests in a short time") {
+		t.Fatalf("rpm-cap summary = %q, want rate-limit wording", byID["rpm-cap"].Summary)
+	}
+	out, err := runExplainCmd(t, "event", "ws-cap", "--log", log)
+	if err != nil || !strings.Contains(out, scanner.WebSocketCapacityReason) || strings.Contains(out, "too many requests in a short time") || !strings.Contains(out, "websocket_proxy.max_concurrent_connections") {
+		t.Fatalf("explain event ws-cap err=%v:\n%s", err, out)
+	}
+}

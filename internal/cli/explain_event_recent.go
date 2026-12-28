@@ -399,6 +399,9 @@ func explainEventFindingReason(report explainEventReport) string {
 	case scanner.ScannerAllowlist:
 		return "destination is not on the allowlist"
 	case scanner.ScannerRateLimit:
+		if report.Reason == scanner.WebSocketCapacityReason {
+			return report.Reason
+		}
 		return "too many requests in a short time"
 	case scanner.ScannerDataBudget:
 		if report.mcpDirection == "input" {
