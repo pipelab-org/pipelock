@@ -99,3 +99,14 @@ func TestAppendHookRefusalAfterACutOffLine(t *testing.T) {
 		}
 	}
 }
+
+// One line the reader cannot take would hide every other event in the log.
+func TestAppendHookRefusalRefusesALineTooLongToRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := AppendHookRefusal(path, HookRefusal{RequestID: "id", PolicyRules: []string{strings.Repeat("r", MaxLogLineBytes)}}); err == nil {
+		t.Fatal("recorded a line that explain event cannot read")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("log file: %v", err)
+	}
+}

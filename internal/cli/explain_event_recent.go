@@ -33,7 +33,7 @@ import (
 const (
 	recentEventsDefaultLimit = 10
 	recentEventsMaxLimit     = 1000
-	maxAuditLineBytes        = 1 << 20
+	maxAuditLineBytes        = audit.MaxLogLineBytes
 )
 
 // recentEvent is one request in the recent-activity list.

@@ -22,6 +22,10 @@ import (
 // call before the agent runs it. No request passed through Pipelock.
 const ProtocolHook = "hook"
 
+// MaxLogLineBytes is the longest audit log line that "pipelock explain event"
+// reads. One longer line would stop it from reading the whole log.
+const MaxLogLineBytes = 1 << 20
+
 // HookRefusal is one tool call an agent hook refused. Tool and Reason must be
 // fixed names, never text the agent supplied: a command or path can hold the
 // very secret that caused the refusal.
@@ -94,6 +98,10 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 		str("protocol", ProtocolHook).
 		msg("tool call refused")
 
+	entry := line.Bytes()
+	if len(entry) >= MaxLogLineBytes {
+		return errors.New("the entry is too long for the audit log")
+	}
 	clean := filepath.Clean(path)
 	file, err := openHookAuditFile(clean)
 	if err != nil {
@@ -104,7 +112,6 @@ func AppendHookRefusal(path string, refusal HookRefusal) (err error) {
 			err = fmt.Errorf("close audit log: %w", closeErr)
 		}
 	}()
-	entry := line.Bytes()
 	// Another program can be part way through writing its line, so look again
 	// before deciding. Being wrong costs only a blank line, which readers skip.
 	unfinished, err := endsMidLine(file)
