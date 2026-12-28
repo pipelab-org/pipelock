@@ -6,12 +6,22 @@ Thanks for your interest in making AI agents more secure.
 
 - Go 1.26+ (`go version`)
 - [golangci-lint](https://golangci-lint.run/welcome/install/) at the exact version pinned in [CI](.github/workflows/ci.yaml); run `make check-lint-version` to check your installation
-- Python 3 with the hash-pinned dependencies in [`.github/requirements-scripts-test.txt`](.github/requirements-scripts-test.txt), installed with `python3 -m pip install --require-hashes -r .github/requirements-scripts-test.txt` in a virtual environment
-
+- Python 3 with `venv` support and the [hash-pinned script dependencies](.github/requirements-scripts-test.txt)
 - Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for `make docs-check`
 - Optional: [pre-commit](https://pre-commit.com/) for local Git hooks
 
-`make fmt` uses golangci-lint's bundled gofumpt formatter. You don't need a separate gofumpt installation. The linter version check uses the Python dependencies above.
+`make fmt` uses golangci-lint's bundled gofumpt formatter. You don't need a separate gofumpt installation.
+
+From the repository root, create and activate a virtual environment, install the pinned dependencies, and check that `python3` can import PyYAML.
+
+```bash
+python3 -m venv "$HOME/.venvs/pipelock"
+source "$HOME/.venvs/pipelock/bin/activate"
+python3 -m pip install --require-hashes -r .github/requirements-scripts-test.txt
+python3 -c "import yaml"
+```
+
+In a new shell, run the `source` command again before `make check-lint-version`.
 
 ## Quick Start
 
