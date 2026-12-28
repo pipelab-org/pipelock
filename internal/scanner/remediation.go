@@ -1215,7 +1215,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		case strings.Contains(lowerReason, "svg requires complete"):
 			operatorKnob = "Pipelock delivers an SVG only after checking the whole document. If `media_policy.deliver_checked_svg` is false, set it to true or enable `browser_shield`. A partial response or one over `browser_shield.max_shield_bytes` can't be checked: request the complete file, or raise that limit."
 		case strings.Contains(lowerReason, "svg failed"):
-			operatorKnob = "The SVG contains the construct the reason names. There is no exemption knob: ask the site for an SVG without it, or for a PNG."
+			operatorKnob = "The SVG has the problem the reason names. There is no exemption knob for active content or malformed markup: ask the site for an SVG without it, or for a PNG. For a character set problem, the document must be UTF-8 or UTF-16, and the header must agree."
 		case strings.Contains(lowerReason, "audio stripped"):
 			operatorKnob = "If this agent intentionally consumes audio, set `media_policy.strip_audio: false`. This permits all otherwise-allowed audio types because Pipelock cannot inspect instructions embedded in audio."
 		case strings.Contains(lowerReason, "video stripped"):

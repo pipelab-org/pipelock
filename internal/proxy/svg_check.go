@@ -7,10 +7,35 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/html/charset"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
 )
+
+// readsAsUTF8 reports whether a client that honors an HTTP charset label reads
+// body exactly as UTF-8 does. That holds for UTF-8 itself, and for a body of
+// plain ASCII under any other encoding of the WHATWG Encoding standard that
+// gives ASCII bytes their ASCII meaning. ISO-2022-JP, UTF-16 and the standard's
+// "replacement" encodings don't, and an unknown label such as UTF-7 proves
+// nothing about how a client decodes.
+func readsAsUTF8(label string, body []byte) bool {
+	_, name := charset.Lookup(label)
+	switch name {
+	case "utf-8":
+		return true
+	case "", "replacement", "iso-2022-jp", "utf-16be", "utf-16le":
+		return false
+	}
+	for _, b := range body {
+		if b >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
 
 // checkedSVG runs Browser Shield's SVG check, and nothing else of Shield, on a
 // response that Shield isn't rewriting. validated is the same proof
@@ -36,9 +61,10 @@ func checkedSVG(cfg *config.Config, status int, headers http.Header, contentType
 		return true, ""
 	}
 	// The HTTP charset controls the client's decoding too. The shared decoder
-	// recognizes UTF-16; it deliberately does not decode other legacy charsets.
+	// recognizes UTF-16; it deliberately does not decode other legacy charsets,
+	// which are accepted only when every one of them reads the bytes alike.
 	declared, err := shieldDeclaredCharset(contentType)
-	if err != nil || (declared != "" && declared != "utf-8" && declared != "utf8" && !isUTF16Charset(declared)) {
+	if err != nil || (declared != "" && !isUTF16Charset(declared) && !readsAsUTF8(declared, body)) {
 		return false, svgValidationRefusal(errors.New("unsupported SVG charset declaration"))
 	}
 	content, utf16, err := decodeShieldUTF16(body, contentType, shield.PipelineSVG)
