@@ -95,11 +95,12 @@ Three values: `info`, `warn`, `critical`. Severity is hardcoded per reason — o
 
 ## Retry hints
 
-Three values:
+Four values:
 
 - `none` — do not retry the same request. This applies to `dlp_match` and `ssrf_private_ip`.
 - `transient` — a temporary condition such as `rate_limit`, `airlock_active`, or `kill_switch_active` may clear. Check that retrying is safe and use backoff.
 - `policy` — wait for an operator to review the policy before retrying. This applies to `domain_not_allowed`, `domain_blocklist`, and `tool_policy_deny`.
+- `retry-with-canonical-path` — normalize the URL path, then retry. This applies to `contract_invalid_path` and needs no operator change.
 
 Agents should switch on the retry hint, not on the reason code, when deciding whether to retry. New reason codes can ship in any v1.x release; the hint vocabulary is bounded.
 
@@ -164,7 +165,8 @@ def retry_hint(headers):
     if headers.get("X-Pipelock-Block-Reason-Version") != "1":
         return "policy"
     hint = headers.get("X-Pipelock-Block-Reason-Retry")
-    return hint if hint in ("none", "transient", "policy") else "policy"
+    known = ("none", "transient", "policy", "retry-with-canonical-path")
+    return hint if hint in known else "policy"
 ```
 
 ## Versioning policy
