@@ -204,7 +204,7 @@ func TestMaskReceivedURLValuesRejectsUnparsedLinkAfterLabel(t *testing.T) {
 		"//" + strings.Repeat("abcdefgh12345678", 3),
 		"other://" + strings.Repeat("abcdefgh12345678", 3),
 	} {
-		text := "https://b.example/?token=abcdefgh\n\nNote: " + continuation
+		text := "https://b.example/?token=" + "abcdefgh\n\nNote: " + continuation
 		if got := sc.ScanTextForDLPInbound(t.Context(), text); got.Clean {
 			t.Fatal("original continuation must be detected")
 		}
@@ -217,7 +217,7 @@ func TestMaskReceivedURLValuesRejectsUnparsedLinkAfterLabel(t *testing.T) {
 		"https://c.example/" + strings.Repeat("abcdefgh", 3),
 		"/" + strings.Repeat("abcdefgh", 3),
 	} {
-		text := "https://b.example/?token=abcdefgh\n\nNote: " + link
+		text := "https://b.example/?token=" + "abcdefgh\n\nNote: " + link
 		masked, rules := sc.MaskReceivedURLValues(t.Context(), text)
 		if len(rules) == 0 || !strings.Contains(masked, link) || !sc.ScanTextForDLPInbound(t.Context(), masked).Clean {
 			t.Fatal("recognized link after a label must remain usable")

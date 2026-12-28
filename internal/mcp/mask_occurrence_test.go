@@ -48,7 +48,7 @@ func TestForwardScanned_MaskRejectsUnparsedLinkAfterLabel(t *testing.T) {
 		"//" + strings.Repeat("abcdefgh12345678", 3),
 		"other://" + strings.Repeat("abcdefgh12345678", 3),
 	} {
-		line := makeResponse(9, "https://b.example/?token=abcdefgh\n\nNote: "+continuation)
+		line := makeResponse(9, "https://b.example/?token="+"abcdefgh\n\nNote: "+continuation)
 		if v := ScanResponse([]byte(line), sc); v.Clean {
 			t.Fatal("original continuation must be detected")
 		}

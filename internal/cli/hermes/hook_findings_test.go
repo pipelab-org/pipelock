@@ -85,7 +85,7 @@ func TestHookMasksValuesInsideReceivedAddresses(t *testing.T) {
 		{"tool result", HookTransformToolResult, list, "1. https://pipelock-masked.vendor.example/a?id=[pipelock:masked] => [200] OK\n2. https://www.vendor.example/b", []string{DecisionTransform}},
 		{"plugin can't replace text", HookTransformToolResult, list, "", nil},
 		{"tool call", HookPreToolCall, list, "", []string{DecisionTransform}},
-		{"key split across the end of an address", HookTransformToolResult, "https://a.vendor.example/?token=AKIA" + "Z7QX3M9K\nP2WR8TVN", "", []string{DecisionTransform}},
+		{"key split across the end of an address", HookTransformToolResult, "https://a.vendor.example/?token=" + "AKIA" + "Z7QX3M9K\nP2WR8TVN", "", []string{DecisionTransform}},
 		{"card in plain text beside it", HookTransformToolResult, list + "\ncard " + card, "", []string{DecisionTransform}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
