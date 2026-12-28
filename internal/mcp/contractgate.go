@@ -31,6 +31,7 @@ const (
 
 type mcpContractGateOutput struct {
 	upstreamDenial     mcpDenialAudit
+	upstreamURLReason  blockreason.Reason
 	Verdict            string
 	LiveVerdict        string
 	PolicySources      []string
@@ -79,10 +80,10 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	var scanResult scanner.Result
 	var scannerVerdict string
 	var scannerMatched bool
-	// Retain the existing scanner result for audit only. The gate continues to
-	// evaluate exactly the same result and contract precedence as before.
+	// Keep the winning URL check for audit and client reporting only.
 	defer func() {
 		if err == nil && out.Verdict == config.ActionBlock && out.WinningSource == contractruntime.WinningSourceScanner && scannerMatched {
+			out.upstreamURLReason = decide.URLBlockReason(scanResult)
 			out.upstreamDenial = mcpInputBlockAudit(InputVerdict{URLFindings: []scanner.Result{scanResult}})
 		}
 	}()
@@ -458,6 +459,11 @@ func mcpContractBlockReason(gate mcpContractGateOutput) blockreason.Reason {
 		return blockreason.KillSwitchActive
 	}
 	if gate.WinningSource == contractruntime.WinningSourceScanner {
+		// Other upstream scanner refusals, including private addresses,
+		// retain the documented fallback.
+		if gate.upstreamURLReason == blockreason.DomainNotAllowed {
+			return gate.upstreamURLReason
+		}
 		return blockreason.ParseError
 	}
 	if reason, ok := contractruntime.BlockReasonForDecision(gate.Reason); ok {

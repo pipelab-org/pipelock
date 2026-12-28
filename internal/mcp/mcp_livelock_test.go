@@ -402,6 +402,41 @@ func TestMCPUpstreamGateMetadataHardFloorWithoutContractLoader(t *testing.T) {
 	}
 }
 
+func TestMCPUpstreamGateStrictDomainReason(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mode = config.ModeStrict
+	cfg.APIAllowlist = []string{"listed.vendor.example"}
+	cfg.DNS.HostOverrides = map[string][]string{"listed.vendor.example": {"127.0.0.1"}}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	rule := contractruntimetest.HTTPEnforceRule("r-catalogue", "catalogue.vendor.example", "/", http.MethodPost)
+	opts := MCPProxyOpts{
+		Scanner:        sc,
+		ContractAgent:  mcpLiveLockAgent,
+		ContractLoader: mcpLiveLockLoader(t, contractruntime.ModeLive, rule),
+	}
+	for _, tc := range []struct {
+		upstream, want string
+	}{
+		{"https://catalogue.vendor.example/", "domain_not_allowed"},
+		{"wss://catalogue.vendor.example/", "domain_not_allowed"},
+		// A listed host refused by the private-address check keeps its existing reason.
+		{"https://listed.vendor.example/", "parse_error"},
+	} {
+		t.Run(tc.upstream, func(t *testing.T) {
+			gate, err := evaluateMCPUpstreamGate(t.Context(), tc.upstream, opts)
+			if err != nil || gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+				t.Fatalf("expected scanner refusal, got gate %+v, err %v", gate, err)
+			}
+			rejected := mcpContractBlockRequest(json.RawMessage("9"), gate, "")
+			var data map[string]any
+			if err := json.Unmarshal(rejected.ErrorData, &data); err != nil || data[mcpBlockReasonKey] != tc.want {
+				t.Fatalf("error data = %s, want %q (decode error %v)", rejected.ErrorData, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestMCPUpstreamGateForMethodRejectsGETWithPOSTOnlyContract(t *testing.T) {
 	opts := mcpLiveLockOpts(t, contractruntime.ModeLive,
 		contractruntimetest.HTTPEnforceRule("r-post-only", "api.example.com", "/", http.MethodPost))
