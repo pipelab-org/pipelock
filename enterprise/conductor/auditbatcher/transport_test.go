@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -413,12 +414,12 @@ func TestTransportRun_RefusalPacing(t *testing.T) {
 		delay  time.Duration
 		want   int
 	}{
-		{http.StatusBadRequest, skew / 2, 0, 1},
-		{http.StatusBadRequest, skew/2 + time.Nanosecond, 0, 2},
+		{http.StatusBadRequest, 0, 0, 2},
+		{http.StatusBadRequest, -2 * skew, 0, 2},
 		{http.StatusUnprocessableEntity, skew, 0, 2},
 		{http.StatusBadRequest, skew, defaultTransportDelay, 1},
 		{http.StatusBadRequest, skew + time.Nanosecond, defaultTransportDelay, 2},
-		{http.StatusUnprocessableEntity, -2 * skew, 0, 1},
+		{http.StatusUnprocessableEntity, 0, 0, 2},
 		{http.StatusForbidden, 2 * skew, 0, 1},
 		{http.StatusUnauthorized, 2 * skew, 0, 1},
 		{http.StatusTooManyRequests, 2 * skew, 0, 1},
@@ -1040,6 +1041,38 @@ func TestTransportCanceledBeforeClaim(t *testing.T) {
 	assertStats(t, q, Stats{Pending: 1})
 }
 
+// Skipping a delay after a saved refusal must not bypass a failed
+// disposition. The existing exception for expired records is separate.
+func TestTransportFreshRefusalOnFullVolume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := openTestQueue(t, Config{})
+		for _, id := range []string{"first", "second"} {
+			enqueueBatchAt(t, q, priv, id, time.Now())
+		}
+		q.writeFile = func(string, []byte) error { return syscall.ENOSPC }
+		attempts := 0
+		client := &http.Client{Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			attempts++
+			return &http.Response{StatusCode: http.StatusUnprocessableEntity, Body: http.NoBody}, nil
+		})}
+		tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Queue: q, Client: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), defaultTransportDelay/2)
+		defer cancel()
+		if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
+			t.Fatalf("attempts=%d err=%v, want one attempt before cancellation", attempts, err)
+		}
+		assertStats(t, q, Stats{Pending: 1, Inflight: 1})
+	})
+}
+
 // Finishing a delayed local write must keep the outage schedule and must
 // not upload the batch again or charge another attempt.
 func TestTransportOutagePacingAfterStorageRecovery(t *testing.T) {
@@ -1086,16 +1119,19 @@ func TestTransportOutagePacingAfterStorageRecovery(t *testing.T) {
 }
 
 // One failing batch or a long outage can leave steady traffic near the end
-// of the freshness window. A receiver clock slightly ahead must not keep
+// of the freshness window. A receiver clock running ahead must not keep
 // the worker behind after the cause has gone.
 func TestTransportCatchesUpWithClockDifference(t *testing.T) {
 	const batches = 120
 	for _, tc := range []struct {
 		name   string
 		outage time.Duration // zero: only the first batch fails
+		ahead  time.Duration
 	}{
-		{name: "one failing batch"},
-		{name: "long outage", outage: conductor.DefaultAuditMaxSkew + 30*time.Second},
+		{name: "one failing batch", ahead: time.Second},
+		{name: "long outage", outage: 90 * time.Second, ahead: time.Second},
+		{name: "one failing batch far ahead", ahead: 45 * time.Second},
+		{name: "long outage far ahead", outage: 90 * time.Second, ahead: 55 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1117,7 +1153,7 @@ func TestTransportCatchesUpWithClockDifference(t *testing.T) {
 					if (tc.outage == 0 && u.Envelope.BatchID == "batch-000") || time.Since(start) < tc.outage {
 						return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody}, nil
 					}
-					receiverNow := time.Now().Add(defaultTransportDelay)
+					receiverNow := time.Now().Add(tc.ahead)
 					if err := u.Envelope.ValidateForConductorWithPayload(receiverNow, conductor.DefaultAuditMaxSkew, u.Payload); err != nil {
 						return &http.Response{StatusCode: http.StatusUnprocessableEntity, Body: http.NoBody}, nil
 					}
@@ -1143,7 +1179,7 @@ func TestTransportCatchesUpWithClockDifference(t *testing.T) {
 				}
 				assertStats(t, q, Stats{Dead: batches - accepted})
 				t.Logf("accepted=%d retained=%d", accepted, batches-accepted)
-				if tc.outage == 0 && accepted != batches-1 {
+				if tc.outage == 0 && tc.ahead == time.Second && accepted != batches-1 {
 					t.Fatalf("one unavailable batch cost %d batches", batches-accepted)
 				}
 				if !lastAccepted || accepted == batches {

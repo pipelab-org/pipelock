@@ -106,7 +106,8 @@ type deliveryResult struct {
 	outcome       string
 	reason        string
 	err           error
-	agedRejection bool
+	agedRejection bool      // only for the existing out-of-space exception
+	advance       bool      // move to the next record without an extra retry delay
 	resumed       bool      // an earlier attempt, finished by this call
 	outage        bool      // connection failure or unavailable gateway
 	retryAt       time.Time // earliest next attempt after an outage
@@ -171,11 +172,7 @@ func (t *Transport) Run(ctx context.Context) error {
 		}
 		result := t.deliverOnce(ctx)
 		switch {
-		case result.err == nil || (result.outcome == deliveryOutcomeDrop && result.agedRejection) || (result.spaceDeferred && result.agedRejection):
-			continue
-		case t.paceOutages && result.outcome == deliveryOutcomeDrop && result.outage:
-			// The failed batch already used its entire retry budget.
-			// A further wait can expire the next batch in line.
+		case result.err == nil || result.advance:
 			continue
 		case errors.Is(result.err, ErrQueueEmpty):
 			if !t.sleep(ctx, t.emptyDelay) {
@@ -317,7 +314,7 @@ func (t *Transport) deliverOnce(ctx context.Context) deliveryResult {
 		result = deliveryResult{
 			outcome: deliveryOutcomeDrop,
 			reason:  dropReasonMaxRetries,
-			outage:  result.outage,
+			advance: t.paceOutages && result.outage,
 			err:     fmt.Errorf("auditbatcher: dropping batch after %d delivery attempts: %w", attempts, result.err),
 		}
 	}
@@ -417,7 +414,7 @@ func (t *Transport) finish(s *settlement) (deliveryResult, bool) {
 				res.spaceDeferred = true
 			} else if s.result.outcome == deliveryOutcomeDrop && s.result.agedRejection {
 				res.spaceDeferred = true
-				res.agedRejection = true
+				res.advance = true
 			}
 		}
 		return res, true
@@ -476,20 +473,18 @@ func (t *Transport) send(ctx context.Context, batch Batch) deliveryResult {
 		outage := resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout
 		return deliveryResult{outcome: deliveryOutcomeRetry, reason: reason, err: err, outage: outage}
 	}
-	// Both receivers reject out-of-window uploads (400 or 422). Only
-	// after a terminal response use the local age as a pacing hint.
-	// Never skip an upload or infer the cause of the refusal. Waiting
-	// one retry delay per old batch can expire fresh work behind it.
-	// A receiver whose clock runs ahead can reject a whole backlog
-	// before it looks expired here. Keep the first half of the window
-	// throttled, then let the default worker catch up with new batches.
-	waitThrough := conductor.DefaultAuditMaxSkew
-	if t.paceOutages {
-		waitThrough /= 2
+	// Both receivers use 400 or 422 for stale uploads, among other
+	// reasons. After saving a terminal refusal, move on to the next
+	// distinct batch. Local age cannot tell us the receiver's clock,
+	// and a delay per refusal can keep steady traffic behind forever.
+	refused := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+	// Keep the previous age check for explicit schedules and for
+	// advancing past an unfinished disposition on a full volume.
+	aged := refused && time.Since(batch.Envelope.EmittedAt) > conductor.DefaultAuditMaxSkew
+	return deliveryResult{
+		outcome: deliveryOutcomeDrop, reason: reason, err: err,
+		agedRejection: aged, advance: aged || (t.paceOutages && refused),
 	}
-	aged := (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
-		time.Since(batch.Envelope.EmittedAt) > waitThrough
-	return deliveryResult{outcome: deliveryOutcomeDrop, reason: reason, err: err, agedRejection: aged}
 }
 
 func (t *Transport) sleep(ctx context.Context, d time.Duration) bool {
