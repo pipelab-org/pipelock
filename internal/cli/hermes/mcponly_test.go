@@ -227,7 +227,7 @@ func TestMCPOnly_DiscoversPipelockConfig(t *testing.T) {
 
 	tmp := t.TempDir()
 	configPath := filepath.Join(tmp, "pipelock.yaml")
-	if err := os.WriteFile(configPath, []byte("mode: monitor\n"), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte("mode: audit\n"), 0o600); err != nil {
 		t.Fatalf("seed pipelock config: %v", err)
 	}
 	t.Setenv("PIPELOCK_CONFIG", configPath)
@@ -298,4 +298,25 @@ func sidecarPathFromArgs(t *testing.T, args []string) string {
 	}
 	t.Fatalf("no --header-file in args: %v", args)
 	return ""
+}
+
+func TestMCPOnly_RefuseManagedMetrics(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	opts := fullOpts(tmp)
+	opts.Mode = ModeMCPOnly
+	opts.PipelockConfig = filepath.Join(tmp, "managed.yaml")
+	if err := os.WriteFile(opts.PipelockConfig, []byte("metrics_listen: 127.0.0.1:9091\ncontainment:\n  metrics_exposure:\n    owner: private-owner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const original = "mcp_servers:\n  demo:\n    command: demo\n"
+	if err := os.WriteFile(opts.HermesConfig, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInstall(installCmd(), opts); err == nil || !strings.Contains(err.Error(), "containment.metrics_exposure") || !strings.Contains(err.Error(), "--pipelock-config") {
+		t.Errorf("expected refusal with Hermes recovery flag, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Clean(opts.HermesConfig)); err != nil || string(got) != original {
+		t.Errorf("refused install changed the client file: %v", err)
+	}
 }

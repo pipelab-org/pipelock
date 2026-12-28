@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
@@ -159,7 +160,10 @@ func runOpenCodeInstall(cmd *cobra.Command, override string, dryRun bool, config
 		return err
 	}
 
-	configFile = discoverConfigForWrap(cmd, configFile)
+	configFile, err = cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), configFile, "--config")
+	if err != nil {
+		return err
+	}
 
 	existingData, readErr := os.ReadFile(filepath.Clean(targetPath))
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {

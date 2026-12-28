@@ -62,7 +62,7 @@ MCP connection.
 For shell-executed HTTP (curl, wget, fetch), run pipelock as a forward proxy:
 
 ```bash
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml &
 export HTTPS_PROXY=http://127.0.0.1:8888
 export HTTP_PROXY=http://127.0.0.1:8888

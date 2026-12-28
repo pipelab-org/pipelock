@@ -14,7 +14,7 @@ git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Generate a config (or copy a preset)
-pipelock generate config --preset generic-agent > pipelock.yaml
+pipelock generate config --preset generic-agent -o pipelock.yaml
 
 # 3. Install the MCP adapter
 pip install langchain-mcp-adapters langgraph

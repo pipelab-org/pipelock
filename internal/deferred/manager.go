@@ -5,10 +5,12 @@ package deferred
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -222,6 +224,8 @@ type Resolution struct {
 type Manager struct {
 	mu                  sync.Mutex
 	journalMu           sync.Mutex
+	journalFile         *os.File
+	journalClosed       bool
 	cfg                 Config
 	warningf            func(format string, args ...any)
 	holds               map[string]*HeldAction
@@ -696,12 +700,10 @@ func (m *Manager) RecordRestartRecovery(held HeldAction) error {
 	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
 }
 
-func RecordRestartRecoveryJournal(path string, held HeldAction) error {
-	if path == "" {
-		return nil
-	}
-	m := &Manager{cfg: Config{JournalPath: path}}
-	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
+// RecordRestartRecoveryJournal closes a call through the locked append handle.
+func RecordRestartRecoveryJournal(file *os.File, held HeldAction) error {
+	m := &Manager{cfg: Config{JournalPath: file.Name()}, journalFile: file}
+	return m.RecordRestartRecovery(held)
 }
 
 func (m *Manager) Snapshot() []HeldAction {
@@ -1028,6 +1030,23 @@ func releasePendingEntry(held HeldAction, source string) journalEntry {
 	return entry
 }
 
+// UseLockedJournal binds the manager to the caller's locked append handle
+// before it starts accepting holds. A second open can conflict with the
+// owner's own lock on filesystems with mandatory locking.
+func (m *Manager) UseLockedJournal(file *os.File) {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalFile = file
+}
+
+// CloseJournal waits for any in-flight append and prevents late callbacks
+// from modifying the journal after the proxy gives up its directory lock.
+func (m *Manager) CloseJournal() {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalClosed = true
+}
+
 // appendJournal writes one entry and returns only after it is on stable
 // storage. Recovery trusts the journal's ordering against the receipt chain,
 // whose own writes for these resolutions are fsync-confirmed, so an entry
@@ -1038,23 +1057,40 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 	}
 	m.journalMu.Lock()
 	defer m.journalMu.Unlock()
+	if m.journalClosed {
+		return fmt.Errorf("deferred action journal: %w", os.ErrClosed)
+	}
 
 	write := func() error {
 		path := filepath.Clean(m.cfg.JournalPath)
 		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return err
+		f := m.journalFile
+		if f == nil {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return err
+			}
+			var err error
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(append(data, '\n')); err != nil {
+		data = append(data, '\n')
+		if m.journalFile != nil {
+			unterminated, err := lacksFinalNewline(f)
+			if err != nil {
+				return err
+			}
+			if unterminated {
+				data = append([]byte(lateDelimiter), data...)
+			}
+		}
+		if err := m.writeJournalRow(f, data); err != nil {
 			return err
 		}
 		if err := m.syncFile(f); err != nil {
@@ -1072,6 +1108,43 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 		return m.cfg.JournalWriteGuard(write)
 	}
 	return write()
+}
+
+// A partial row must remain at the end of the journal for recovery. Never
+// append a retry or a later hold after the fragment. On a locked journal a
+// short write can also end just before a row's newline or within the late
+// delimiter. Neither leaves partial JSON, so a corrective block can still be
+// recorded. The caller holds journalMu.
+func (m *Manager) writeJournalRow(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if n != len(data) {
+		atBoundary := m.journalFile != nil && (n == len(data)-1 || (n <= len(lateDelimiter) && bytes.HasPrefix(data, []byte(lateDelimiter))))
+		if n > 0 && !atBoundary {
+			m.journalClosed = true
+		}
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return err
+}
+
+// lacksFinalNewline reports whether an interrupted write left the last row
+// without its newline. Replay accepts that row, but appending straight after it
+// would join two rows and make every later start refuse the journal.
+func lacksFinalNewline(f *os.File) (bool, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat defer journal: %w", err)
+	}
+	if info.Size() == 0 {
+		return false, nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return false, fmt.Errorf("read end of defer journal: %w", err)
+	}
+	return last[0] != '\n', nil
 }
 
 // syncDir makes the journal's directory entry durable.
@@ -1104,15 +1177,26 @@ func PendingJournal(path string) ([]HeldAction, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	return ReadPendingJournal(f)
+}
+
+// ReadPendingJournal reads the provided journal without reopening its path.
+func ReadPendingJournal(f io.Reader) ([]HeldAction, error) {
 	replay := newJournalReplay()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var line []byte
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		line = data[:advance]
+		return advance, token, err
+	})
 	for scanner.Scan() {
 		var entry journalEntry
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
 			return nil, fmt.Errorf("parse defer journal: %w", err)
 		}
-		if err := replay.apply(entry); err != nil {
+		if err := replay.apply(entry, line); err != nil {
 			return nil, err
 		}
 	}

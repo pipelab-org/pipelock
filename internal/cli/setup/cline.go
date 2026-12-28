@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // Cline integration wraps the MCP servers declared in Cline's mcp.json file
@@ -150,7 +152,10 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 		return fmt.Errorf("resolving pipelock binary path: %w", err)
 	}
 
-	configFile = discoverConfigForWrap(cmd, configFile)
+	configFile, err = cliutil.ResolveMCPWrapperPath(cmd.ErrOrStderr(), configFile, "--config")
+	if err != nil {
+		return err
+	}
 
 	existingData, readErr := os.ReadFile(filepath.Clean(targetPath))
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
