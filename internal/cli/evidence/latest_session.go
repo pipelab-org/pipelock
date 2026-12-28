@@ -69,7 +69,6 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 	}
 	sessions = slices.Clone(sessions)
 	slices.SortStableFunc(sessions, func(a, b string) int { return changed[b].Compare(changed[a]) })
-	var mixedErr error
 	for i, id := range sessions {
 		if i >= maxSessionsCompared && !best.last.IsZero() {
 			gaps.unchecked = len(sessions) - i
@@ -84,7 +83,6 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 		// would show nothing.
 		if err := validateSingleActorReceipts(id, receipts); err != nil {
 			gaps.mixed++
-			mixedErr = err
 			continue
 		}
 		if limited {
@@ -101,8 +99,8 @@ func latestActivity(location recorder.EvidenceLocation, sessions []string) (best
 			best = candidate
 		}
 	}
-	if best.id == "" && mixedErr != nil {
-		return best, gaps, mixedErr
+	if best.id == "" && gaps.mixed > 0 {
+		return best, gaps, fmt.Errorf("no session can be shown: %d session(s) record more than one named agent and %d could not be read", gaps.mixed, gaps.unread)
 	}
 	if best.id == "" {
 		return best, gaps, errors.New("no readable sessions found; run pipelock evidence doctor on the evidence directory")

@@ -237,11 +237,21 @@ func TestViewPassesOverARecordingOfTwoAgents(t *testing.T) {
 		return stdout.String(), stderr.String(), err
 	}
 	writeTimedSessionAs(t, dir, priv, "two-agents-older", both, 3*hour, 4*hour, 3*hour)
-	if page, _, err := view(); err == nil || strings.Contains(page, "<html") {
-		t.Fatalf("only recordings of two agents: err = %v, page = %d bytes", err, len(page))
+	page, note, err := view()
+	if err == nil || strings.Contains(page, "<html") || strings.Contains(note, "rendering only session") {
+		t.Fatalf("only recordings of two agents: err = %v, page = %d bytes, note = %s", err, len(page), note)
+	}
+	diagnostic := note + err.Error()
+	if !strings.Contains(diagnostic, "2 session(s) record more than one named agent") {
+		t.Fatalf("automatic selection did not explain its refusal: %s", diagnostic)
+	}
+	for _, name := range []string{"two-agents", "two-agents-older", testActorAlpha, "agent-other"} {
+		if strings.Contains(diagnostic, name) {
+			t.Fatalf("automatic selection exposed %q in %s", name, diagnostic)
+		}
 	}
 	writeTimedSession(t, dir, priv, "one-agent", 5*hour, 6*hour)
-	page, note, err := view()
+	page, note, err = view()
 	if err != nil || !strings.Contains(page, testTarget) || strings.Contains(page+note, "agent-other") {
 		t.Fatalf("err = %v, page = %d bytes, note = %s", err, len(page), note)
 	}
