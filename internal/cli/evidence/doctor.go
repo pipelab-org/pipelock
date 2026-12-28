@@ -665,7 +665,8 @@ func (d *evidenceDoctor) scanJSONL(name string) {
 		// edited record whose hash field was left intact would otherwise be
 		// reported healthy whenever no later record happens to reference it.
 		computed := recorder.ComputeHash(entry)
-		if computed != entry.Hash {
+		entryHashMatches := computed == entry.Hash
+		if !entryHashMatches {
 			d.addFinding("entry_hash_mismatch", fmt.Sprintf(
 				"%s seq %d: stored hash %s does not match contents (computed %s)",
 				name, entry.Sequence, shortDoctorHash(entry.Hash), shortDoctorHash(computed)))
@@ -684,11 +685,11 @@ func (d *evidenceDoctor) scanJSONL(name string) {
 		if entry.RawRef != "" {
 			d.escrowRefs[entry.RawRef] = append(d.escrowRefs[entry.RawRef], ref)
 		}
-		d.scanReceiptEntry(name, entry)
+		d.scanReceiptEntry(name, entry, entryHashMatches)
 	}
 }
 
-func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
+func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry, entryHashMatches bool) {
 	switch entry.Type {
 	case "action_receipt":
 		raw, ok := rawEntryDetail(entry)
@@ -722,7 +723,11 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Hash:     hash,
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
-		d.noteNativeRun(entry.SessionID, r)
+		// The run list uses the session label from the containing entry.
+		// Keep auditing damaged entries without drawing run observations from them.
+		if d.noteNativeRun(entry.SessionID, r) && entryHashMatches {
+			d.noteRunEnd(entry.SessionID, r.ActionRecord)
+		}
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -861,32 +866,32 @@ func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord)
 // noteNativeRun records the run an open or close names after that receipt
 // passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
 // receipt re-signed with a different key is not caught here; use verify-receipt
-// with a trusted key.
-func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
+// with a trusted key. It returns true for a control accepted into the audit.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) bool {
 	ctrl := r.ActionRecord.SessionControl
 	if ctrl == nil || d.nativeRuns == nil {
-		return
+		return false
 	}
 	// A heartbeat names no run to audit. One that carries another payload does,
 	// and must not hide it behind its kind.
 	if ctrl.Kind == receipt.SessionControlHeartbeat && ctrl.Heartbeat != nil && ctrl.Open == nil && ctrl.Close == nil {
-		return
+		return false
 	}
 	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
-		return
+		return false
 	}
 	run, shapeErr := nativeControlRun(ctrl)
 	if shapeErr != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, shapeErr))
-		return
+		return false
 	}
 	// The run ID becomes a directory name. Any other form, including an empty
 	// one, would skip the audit or look in the wrong place and could pass for
 	// a run from before native evidence.
 	if r.ActionRecord.RunNonce != run || !ael.ValidRunID(run) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
-		return
+		return false
 	}
 	claim := d.nativeRuns[run]
 	if nativeClaimDisagrees(claim, ctrl.Kind, session, r) {
@@ -898,7 +903,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 			claim.closed = true
 		}
 		d.nativeRuns[run] = claim
-		return
+		return false
 	}
 	switch ctrl.Kind {
 	case receipt.SessionControlOpen:
@@ -915,7 +920,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		}
 	}
 	d.nativeRuns[run] = claim
-	d.noteRunEnd(session, r.ActionRecord)
+	return true
 }
 
 // nativeControlRun returns the run id from the one payload that matches kind.

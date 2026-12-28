@@ -57,6 +57,79 @@ func TestEvidenceDoctorListsRunsWithNoRecordedEnd(t *testing.T) {
 	}
 }
 
+func TestEvidenceDoctorIgnoresRunMarkersInDamagedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		kind        receipt.SessionControlKind
+		wantRunList bool
+	}{
+		{name: "opening", kind: receipt.SessionControlOpen},
+		{name: "closing", kind: receipt.SessionControlClose, wantRunList: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, priv := t.TempDir(), doctorKey(t)
+			rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			emitter := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session})
+			if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("done"), rec.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			path := filepath.Join(dir, "evidence-"+session+"-0.jsonl")
+			data, err := os.ReadFile(filepath.Clean(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := bytes.Split(data, []byte("\n"))
+			marker := []byte(`"kind":"` + string(tc.kind) + `"`)
+			field := []byte(`"session_id":"`)
+			if tc.wantRunList {
+				field = []byte(`"hash":"`)
+			}
+			changed := false
+			for _, line := range lines {
+				if !bytes.Contains(line, marker) {
+					continue
+				}
+				index := bytes.Index(line, field)
+				if index < 0 {
+					t.Fatalf("missing %s field in %s marker", field, tc.kind)
+				}
+				index += len(field)
+				if line[index] == '0' {
+					line[index] = '1'
+				} else {
+					line[index] = '0'
+				}
+				changed = true
+				break
+			}
+			if !changed {
+				t.Fatalf("no %s marker in recorder entries", tc.kind)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := runDoctorCmd(t, dir)
+			if err == nil || !strings.Contains(out, "evidence doctor: damaged") ||
+				!strings.Contains(out, "entry_hash_mismatch: 1") {
+				t.Fatalf("want damaged verdict: err = %v\n%s", err, out)
+			}
+			if strings.Contains(out, "runs with no recorded end:") != tc.wantRunList ||
+				(tc.wantRunList && !strings.Contains(out, ": "+session+"\n")) {
+				t.Fatalf("want run list = %v:\n%s", tc.wantRunList, out)
+			}
+		})
+	}
+}
+
 // Old killed runs never go away, so the newest must be listed first. Its name
 // sorts last here, because run names are random.
 func TestEvidenceDoctorListsNewestUnfinishedRunFirst(t *testing.T) {
