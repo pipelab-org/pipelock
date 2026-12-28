@@ -86,6 +86,14 @@ Examples:
 			if err != nil {
 				return err
 			}
+			// Whatever answers on the default address may not be the proxy the
+			// person set up. Say so to a person, not to a program reading this.
+			person := opts.dryRun || opts.printEnv != "" || (deps.terminal != nil && deps.terminal())
+			if person && opts.configFile == "" && !cmd.Flags().Changed("proxy-url") {
+				if saved := cliutil.DiscoverConfigPath(); saved != "" {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: using the proxy at %s, not your saved config.\n         To use the saved config: pipelock exec --config %s\n", resolved.proxyURL, cliutil.QuoteCommandArg(saved, runtime.GOOS))
+				}
+			}
 			vars, err := prepare(cmd.Context(), resolved, deps)
 			if err != nil {
 				return err

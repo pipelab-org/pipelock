@@ -417,3 +417,40 @@ func TestLaunchTellsThePersonWhereToLook(t *testing.T) {
 		})
 	}
 }
+
+func TestExecSaysWhenTheSavedConfigIsNotUsed(t *testing.T) {
+	saved := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(saved, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", saved)
+	server := healthServer(t, 200, healthyState)
+	for _, tt := range []struct {
+		name     string
+		terminal bool
+		args     []string
+		want     bool
+	}{
+		{"person at a terminal", true, []string{"--", "command"}, true},
+		{"dry run", false, []string{"--dry-run"}, true},
+		{"output a program may read", false, []string{"--", "command"}, false},
+		{"proxy named", true, []string{"--proxy-url", server.URL, "--", "command"}, false},
+		{"config named", true, []string{"--config", saved, "--", "command"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			cmd := newCmd(dependencies{
+				launch:   func(*cobra.Command, []string, []string) error { return nil },
+				terminal: func() bool { return tt.terminal },
+			})
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&stderr)
+			cmd.SetArgs(tt.args)
+			// Nothing has to answer on the default address: the warning comes first.
+			_ = cmd.Execute()
+			if got := strings.Contains(stderr.String(), "not your saved config"); got != tt.want {
+				t.Fatalf("warned = %t, want %t: %s", got, tt.want, stderr.String())
+			}
+		})
+	}
+}

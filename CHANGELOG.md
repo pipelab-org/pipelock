@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Look up what a Claude Code or Cursor hook refused.** Hook refusals are now added to the config's audit log when it keeps blocked requests in a file, and the refusal gives the `pipelock explain event` command that explains it. The entry names the tool type and rule, not the command, and is not signed. Setup says whether refusals will be recorded. `pipelock explain event` also takes `--since` and `--until`.
+- **Look up what a Claude Code or Cursor hook refused.** Hook refusals are now added to the config's audit log when it keeps blocked requests in a file, and the refusal gives the `pipelock explain event` command that explains it. The entry names the tool type and rule, not the command, and is not signed. Setup says whether refusals will be recorded. `pipelock explain event` also takes `--since` and `--until`. `pipelock exec` now tells you when it is not using your saved config.
 
 - **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.
 
