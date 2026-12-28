@@ -1,0 +1,267 @@
+//go:build enterprise
+
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Elastic-2.0
+// Licensed under the Elastic License 2.0. See enterprise/LICENSE.
+
+package conductor
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	core "github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+)
+
+func historyFixture(t *testing.T) (comparisonFixture, historyApproval, core.AuditBatchEnvelope) {
+	t.Helper()
+	f := newComparisonFixture(t, 1)
+	o := &f.options
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.recorderDir, o.session = t.TempDir(), "history-run"
+	writeComparisonFile(t, o.recorderKey, []byte(hex.EncodeToString(pub)))
+	dir := t.TempDir()
+	ring, err := auditbatcher.NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.historyKeyring = filepath.Join(t.TempDir(), "keys.json")
+	if err = ring.Save(o.historyKeyring); err != nil {
+		t.Fatal(err)
+	}
+	q, err := auditbatcher.Open(auditbatcher.Config{Dir: dir, Keyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(-24 * time.Hour)
+	producer, err := auditbatcher.NewProducer(auditbatcher.ProducerConfig{
+		Queue: q, OrgID: o.orgID, FleetID: o.fleetID, InstanceID: o.instanceID, AuditSignerKeyID: "audit-key", RecorderKeyID: "recorder-key",
+		AuditSigner: priv, RecorderPublicKey: pub, Now: func() time.Time { return at },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: o.recorderDir, SignCheckpoints: true}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetObserver(producer)
+	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, Session: o.session, PrivKey: priv, ConfigHash: "example", Principal: "example", Actor: "example"})
+	if err = e.EmitSessionOpen(); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Emit(receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: "allow", Transport: "fetch", Method: http.MethodGet, Target: "https://api.vendor.example/"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = errors.Join(rec.Close(), producer.Close()); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := q.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := lease.Batch.Envelope
+	if err = env.ValidateForConductorWithPayload(time.Now(), 0, lease.Batch.Payload); !errors.Is(err, core.ErrSkewExceeded) {
+		t.Fatalf("live admission: %v", err)
+	}
+	if err = q.Drop(lease.ID, "expired"); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	records, err := filepath.Glob(filepath.Join(dir, "dead", "*.json"))
+	if err != nil || len(records) != 1 {
+		t.Fatal("expected one retained record")
+	}
+	data := comparisonFile(t, records[0])
+	digest := sha256.Sum256(data)
+	id := hex.EncodeToString(digest[:])
+	archive := t.TempDir()
+	o.historyApproval = filepath.Join(archive, "approval.json")
+	writeComparisonFile(t, filepath.Join(archive, id+".json"), data)
+	a := historyApproval{OrgID: o.orgID, FleetID: o.fleetID, InstanceID: o.instanceID, Session: o.session, SignerID: "audit-key", PublicKey: hex.EncodeToString(pub), Status: "retired", ValidFrom: at.Add(-time.Hour), ValidUntil: at.Add(time.Hour), ObservedAt: at.Add(time.Minute), Records: []string{id}}
+	f.sign(t)
+	return f, a, env
+}
+
+func saveApproval(t *testing.T, f comparisonFixture, a historyApproval) {
+	t.Helper()
+	data, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeComparisonFile(t, f.options.historyApproval, data)
+}
+
+func TestFleetCompareHistory(t *testing.T) {
+	f, a, env := historyFixture(t)
+	saveApproval(t, f, a)
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.MatchedBatches != 0 || r.LocalOnly.FetchActions != 1 || r.History == nil || len(r.History.Spans) != 1 || r.History.Additional.FetchActions != 1 || !r.History.Spans[0].EmittedAt.Equal(env.EmittedAt) {
+		t.Fatalf("result %+v: %v", r, err)
+	}
+}
+
+func TestFleetCompareHistoryDuplicate(t *testing.T) {
+	f, a, e := historyFixture(t)
+	a.Records = append(a.Records, a.Records[0])
+	saveApproval(t, f, a)
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.History == nil || r.History.DuplicateCopies != 1 || r.History.Additional.FetchActions != 1 || len(r.History.Spans) != 1 {
+		t.Fatalf("duplicate copy: %+v %v", r.History, err)
+	}
+	// Lost acknowledgement: the receiver had committed the very same batch.
+	digest, err := e.CanonicalHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &f.statement.Predicate.SourceBatches[0]
+	b.BatchID = e.BatchID
+	b.Chain.SessionID = f.options.session
+	b.SeqStart, b.SeqEnd, b.EventCount = e.SeqStart, e.SeqEnd, e.EventCount
+	b.PayloadSHA256, b.PayloadBytes, b.SegmentTailHash = e.PayloadSHA256, e.PayloadBytes, e.Chain.SegmentTailHash
+	b.EnvelopeHash = digest
+	b.EmittedAt = e.EmittedAt.UTC().Format(time.RFC3339)
+	b.ReceivedAt = b.EmittedAt
+	f.statement.Subject[0].Name = "conductor-audit-batch:org-demo/fleet-demo/follower-demo/" + e.BatchID
+	f.statement.Subject[0].Digest.SHA256 = digest
+	f.sign(t)
+	r, err = f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.MatchedBatches != 1 || r.Matched.FetchActions != 1 || r.History == nil || r.History.Additional.Entries != 0 || !r.History.Spans[0].AlreadyInReport {
+		t.Fatalf("lost acknowledgement: %+v %v", r, err)
+	}
+	b.PayloadBytes++
+	f.sign(t)
+	refuseHistory(t, f)
+	b.PayloadBytes--
+	b.BatchID = "different-batch"
+	f.statement.Subject[0].Name = "conductor-audit-batch:org-demo/fleet-demo/follower-demo/different-batch"
+	f.sign(t)
+	refuseHistory(t, f)
+}
+
+func refuseHistory(t *testing.T, f comparisonFixture) {
+	t.Helper()
+	if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
+		t.Fatal("published a verdict for untrusted history")
+	}
+}
+
+func TestFleetCompareHistoryAuthority(t *testing.T) {
+	f, a, e := historyFixture(t)
+	for _, tc := range []struct {
+		name   string
+		change func(*historyApproval)
+	}{
+		{"revoked", func(h *historyApproval) { h.Status = "revoked" }},
+		{"missing disposition", func(h *historyApproval) { h.Status = "" }},
+		{"expired active", func(h *historyApproval) { h.Status = "active" }},
+		{"early retirement", func(h *historyApproval) { h.ValidUntil = time.Now().Add(time.Hour) }},
+		{"before enrollment", func(h *historyApproval) { h.ValidFrom = e.EmittedAt.Add(time.Second) }},
+		{"custody after retirement", func(h *historyApproval) { h.ObservedAt = h.ValidUntil }},
+		{"custody before emission", func(h *historyApproval) { h.ObservedAt = e.EmittedAt.Add(-time.Second) }},
+		{"future custody", func(h *historyApproval) {
+			h.Status = "active"
+			h.ObservedAt = time.Now().Add(time.Hour)
+			h.ValidUntil = h.ObservedAt.Add(time.Hour)
+		}},
+		{"wrong org", func(h *historyApproval) { h.OrgID = "another" }},
+		{"wrong fleet", func(h *historyApproval) { h.FleetID = "another" }},
+		{"wrong instance", func(h *historyApproval) { h.InstanceID = "another" }},
+		{"wrong run", func(h *historyApproval) { h.Session = "another" }},
+		{"wrong signer", func(h *historyApproval) { h.SignerID = "another" }},
+		{"wrong pin", func(h *historyApproval) { h.PublicKey = strings.Repeat("a", 64) }},
+		{"no files", func(h *historyApproval) { h.Records = nil }},
+		{"not digest", func(h *historyApproval) { h.Records = []string{strings.Repeat("/", 64)} }},
+		{"missing second copy", func(h *historyApproval) { h.Records = []string{a.Records[0], strings.Repeat("b", 64)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { bad := a; tc.change(&bad); saveApproval(t, f, bad); refuseHistory(t, f) })
+	}
+	saveApproval(t, f, a)
+	raw := comparisonFile(t, f.options.historyApproval)
+	for _, prefix := range []string{`{"status":"revoked",`, `{"Status":"revoked",`, `{"revoked":true,`} {
+		writeComparisonFile(t, f.options.historyApproval, append([]byte(prefix), raw[1:]...))
+		refuseHistory(t, f)
+	}
+	a.Status = "active"
+	a.ValidUntil = time.Now().Add(time.Hour)
+	saveApproval(t, f, a)
+	if r, err := f.run(t, t.Context()); !errors.Is(err, errComparisonPartial) || r.History == nil {
+		t.Fatalf("active: %v", err)
+	}
+	f.options.session = "different-session"
+	a.Session = f.options.session
+	saveApproval(t, f, a)
+	refuseHistory(t, f)
+}
+
+func TestFleetCompareHistoryFiles(t *testing.T) {
+	f, a, _ := historyFixture(t)
+	saveApproval(t, f, a)
+	for _, field := range []*string{&f.options.historyApproval, &f.options.historyKeyring} {
+		old := *field
+		*field = ""
+		refuseHistory(t, f)
+		*field = old
+	}
+	old := f.options.historyKeyring
+	dir := filepath.Dir(f.options.historyApproval)
+	f.options.historyKeyring = filepath.Join(dir, "ring")
+	writeComparisonFile(t, f.options.historyKeyring, comparisonFile(t, old))
+	refuseHistory(t, f)
+	ring, err := auditbatcher.NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.options.historyKeyring = filepath.Join(t.TempDir(), "other")
+	if err = ring.Save(f.options.historyKeyring); err != nil {
+		t.Fatal(err)
+	}
+	refuseHistory(t, f)
+	f.options.historyKeyring = old
+	path := filepath.Join(dir, a.Records[0]+".json")
+	data := comparisonFile(t, path)
+	writeComparisonFile(t, path, append(data, ' '))
+	refuseHistory(t, f)
+	writeComparisonFile(t, path, data)
+	other := filepath.Join(t.TempDir(), "same")
+	if err := os.Rename(path, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, path); err == nil {
+		refuseHistory(t, f)
+	}
+}
+
+func TestFleetCompareHistoryCrash(t *testing.T) {
+	f, a, _ := historyFixture(t)
+	saveApproval(t, f, a)
+	path := filepath.Join(f.options.recorderDir, "evidence-"+f.options.session+"-0.jsonl")
+	data := comparisonFile(t, path)
+	last := bytes.LastIndexByte(data[:len(data)-1], '\n')
+	writeComparisonFile(t, path, data[:last+1])
+	refuseHistory(t, f)
+	f.options.historyApproval, f.options.historyKeyring = "", ""
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.History != nil || r.Uncheckpointed.FetchActions != 1 || r.LocalEndProven {
+		t.Fatalf("unsigned tail %+v: %v", r, err)
+	}
+}

@@ -348,6 +348,45 @@ digests. It cannot identify which delivery attempt was accepted, verify what
 a caller received, prove the end of a fleet report or establish continuity
 between runs. Repeat the comparison separately for each run.
 
+#### Checking a retained batch after an outage
+
+An expired batch can survive on the sender even when the receiver refused
+it. To check a detached encrypted copy, add `--history-approval approval.json`
+and `--history-keyring /secure/offline/queue-keys.json` to the comparison
+above. Use a stopped archive. Keep the private keyring outside the archive.
+Do not point the command at live queue files or submit old batches again.
+
+Prepare the approval yourself in a directory you control. Never accept an
+approval from the sender. Use your enrollment records to pin the audit
+signer and its validity interval. Check current revocation records before
+each use. The command has no live roster connection. It trusts your
+disposition and custody time. If either is unknown, omit both flags.
+
+The approval is one JSON object. Include all of these fields.
+
+| Fields | Value |
+|---|---|
+| `org_id`, `fleet_id`, `instance_id`, `session` | The exact scope of this comparison. |
+| `signer_id`, `public_key` | The enrolled audit signing key ID and public key string. This check supports one signer using the same key as the recorder. |
+| `valid_from`, `valid_until` | RFC 3339 times for the start and exclusive end of that key's authorization. |
+| `status` | `active` during the interval or `retired` after it ends. Never use a revoked key. |
+| `observed_at` | RFC 3339 time when you independently held all the listed ciphertexts. It must fall inside the interval and at or after each signed emission. A sender timestamp alone cannot establish custody. |
+| `records` | Nonempty array of lowercase SHA-256 hex digests of the encrypted files. Place each copy beside the approval as `<digest>.json`. |
+
+Use regular files without symlinks. The approval can contain up to 1 MiB.
+The encrypted copies together can contain up to 8 MiB, including repeats.
+The comparison checks the encrypted records, batch signatures, run identity
+and exact checkpoint bytes. A conflict, missing checkpoint or invalid copy
+prevents a verdict for the entire selection.
+
+`verified_history.additional_local_only` counts a subset of `local_only`.
+Each span keeps its signed emission time and declared drops. An exact batch
+already in this report has `already_in_report` set and adds nothing.
+Repeated copies increment `duplicate_copies`. The command checks the files
+again each time. It never writes a receipt time or changes the signed report.
+The original comparison status and exit code still describe the report.
+An unsigned tail stays uncheckpointed.
+
 ## Verifying a receipt chain
 
 Pass a flight recorder JSONL file (or `--chain DIR` for a multi-file chain that
