@@ -301,7 +301,7 @@ func (ic *InterceptContext) beginResourceDelivery(resp *http.Response, body []by
 		} else {
 			var links []string
 			links, references, baseHref, baseKnown = htmlLinkScan(body, issuerCookieMaxSetCookies, issuerCookieMaxSetCookies, origin)
-			late = lateSameOriginFiles(body, len(links), issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
+			late = lateSameOriginFiles(body, links, recordedLinks(resp, links), issuerCookieMaxSetCookies-len(references), origin, ic.Scanner.PathEntropyRefuses)
 			proof.lateFiles, proof.lateFilesSelected = late, true
 		}
 		var usable bool
@@ -512,6 +512,16 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 	}
 }
 
+// recordedLinks returns the links whose paths the delivered recorder is certain
+// to keep as link evidence. A Location is recorded first and can spend part of
+// that budget, so a response carrying one promises none of its links.
+func recordedLinks(resp *http.Response, links []string) []string {
+	if location, _ := issuerLocationReference(resp); location != "" {
+		return nil
+	}
+	return links
+}
+
 // lateSameOriginFiles returns the files an HTML document declares on its own
 // origin whose path the entropy gate would refuse, up to limit, when the
 // document has at least as many links as one response may record. Past that
@@ -521,34 +531,47 @@ func crossOriginResourceFilter(origin, base *url.URL, baseKnown bool) func(strin
 // origin's own files: link evidence, resource evidence, and everything that
 // reads either stays as it was.
 //
+// The paths of recorded links already have link evidence, so they spend neither
+// the limit nor the scoring bound.
+//
 // It scores at most issuerCookieMaxEntries distinct paths, the most one caller
 // can hold, so a page of cheap references can't buy unbounded scoring.
-func lateSameOriginFiles(body []byte, links, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
+func lateSameOriginFiles(body []byte, links, recorded []string, limit int, origin *url.URL, refuses func(*url.URL) bool) []*url.URL {
 	host, port, ok := issuerCookieOrigin(origin)
-	if !ok || limit <= 0 || links < issuerCookieMaxSetCookies || refuses == nil {
+	if !ok || limit <= 0 || len(links) < issuerCookieMaxSetCookies || refuses == nil {
 		return nil
 	}
 	var out []*url.URL
 	seen := make(map[string]bool)
 	htmlLinkScanFiltered(body, 0, limit, func(baseHref string, known bool) func(string) bool {
 		base, usable := sameOriginBase(origin, baseHref)
-		return func(value string) bool {
-			if len(seen) >= issuerCookieMaxEntries {
-				return false
-			}
+		resolve := func(value string) (*url.URL, string, bool) {
 			ref, err := url.Parse(value)
 			if err != nil {
-				return false
+				return nil, "", false
 			}
 			if !ref.IsAbs() {
 				if !known || !usable || base == nil {
-					return false
+					return nil, "", false
 				}
 				ref = base.ResolveReference(ref)
 			}
 			refHost, refPort, valid := issuerCookieOrigin(ref)
 			path := issuerQueryPath(ref)
-			if !valid || refHost != host || refPort != port || len(path) > issuerCookieMaxPairBytes || seen[path] {
+			return ref, path, valid && refHost == host && refPort == port && len(path) <= issuerCookieMaxPairBytes
+		}
+		linked := make(map[string]bool)
+		for _, link := range recorded {
+			if _, path, own := resolve(link); own {
+				linked[path] = true
+			}
+		}
+		return func(value string) bool {
+			if len(seen) >= issuerCookieMaxEntries {
+				return false
+			}
+			ref, path, own := resolve(value)
+			if !own || linked[path] || seen[path] {
 				return false
 			}
 			seen[path] = true

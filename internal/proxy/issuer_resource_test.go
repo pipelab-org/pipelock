@@ -1198,14 +1198,14 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		{"base on another host keeps absolute references", `<base href="https://other.vendor.example/">`, full, 10, host + "/refused/5.png"},
 	} {
 		var out []string
-		for _, u := range lateSameOriginFiles(page(tc.head), tc.links, tc.limit, origin, refuses) {
+		for _, u := range lateSameOriginFiles(page(tc.head), make([]string, tc.links), nil, tc.limit, origin, refuses) {
 			out = append(out, u.String())
 		}
 		if got := strings.Join(out, " "); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := lateSameOriginFiles(page(""), full, 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
+	if got := lateSameOriginFiles(page(""), make([]string, full), nil, 10, mustIssuerQueryURL(t, "http://shop.vendor.example/"), refuses); got != nil {
 		t.Errorf("plain-HTTP page gave evidence: %v", got)
 	}
 
@@ -1214,9 +1214,71 @@ func TestLateSameOriginFilesSelection(t *testing.T) {
 		_, _ = fmt.Fprintf(&many, `<img src="/p/%d">`, i)
 	}
 	scored := 0
-	lateSameOriginFiles([]byte(many.String()), full, 10, origin, func(*url.URL) bool { scored++; return false })
+	lateSameOriginFiles([]byte(many.String()), make([]string, full), nil, 10, origin, func(*url.URL) bool { scored++; return false })
 	if scored != issuerCookieMaxEntries {
 		t.Errorf("scored %d paths, want %d", scored, issuerCookieMaxEntries)
+	}
+}
+
+// Files among the recorded links already have evidence. They must not use the
+// late budget, or a page of hashed images loses the ones past its links.
+func TestLateSameOriginFilesSkipLinkedFiles(t *testing.T) {
+	const full = issuerCookieMaxSetCookies
+	path := func(i int) string {
+		return fmt.Sprintf("/img/%03dZk93mQ4vR7xT8bN2cL5wP1yH6dF3gJ0sQa7Ue9TnVb4X.avif", i)
+	}
+	session := sessionKeyFor(nil, "agent-one", "192.0.2.10", envelope.ActorAuthBound)
+	for _, tc := range []struct {
+		name, head, location string
+		files                int
+		// issued is how many files, from the top, have either evidence.
+		issued, own int
+	}{
+		{"hashed images", "", "", 400, 400, 400 - full},
+		{"budget still bounds late files", "", "", 3 * full, 2 * full, full},
+		{"relative to a base", `<base href="/shop/">`, "", 400, 400, 400 - full},
+		// The Location takes one path slot, so the last link has no evidence
+		// and no link may be taken as covered.
+		{"location spends the link budget", "", "/upload?part=1", full, full, full},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, ic := newResourceStore(t)
+			var page strings.Builder
+			page.WriteString(tc.head)
+			prefix, drop := "", ""
+			if tc.head != "" {
+				prefix, drop = "/shop", "/"
+			}
+			for i := range tc.files {
+				_, _ = fmt.Fprintf(&page, `<img src="%s">`, strings.TrimPrefix(path(i), drop))
+			}
+			body := []byte(page.String())
+			resp := &http.Response{Request: &http.Request{URL: mustIssuerQueryURL(t, lateFileOrigin+"/")}, Header: http.Header{"Content-Type": {"text/html"}}, StatusCode: http.StatusOK, Body: http.NoBody}
+			if tc.location != "" {
+				resp.StatusCode = http.StatusCreated
+				resp.Header.Set("Location", tc.location)
+			}
+			for _, notified := range []bool{true, false} {
+				proof := issuerDeliveryProof{cleanEnforced: true}
+				finish := func() {}
+				if notified {
+					finish = ic.beginResourceDelivery(resp, body, &proof)
+				} else {
+					store, ic = newResourceStore(t)
+				}
+				recordDeliveredIssuerQueryProof(ic, resp, body, true, proof)
+				finish()
+				if got := len(store.ownFiles[session]); got != tc.own {
+					t.Errorf("notified=%v: %d late files, want %d", notified, got, tc.own)
+				}
+				for i := range tc.files {
+					target := mustIssuerQueryURL(t, lateFileOrigin+prefix+path(i))
+					if got := store.pathIssued(session, target) || store.resourcePathIssued(session, target); got != (i < tc.issued) {
+						t.Fatalf("notified=%v: file %d issued=%v, want %v", notified, i, got, i < tc.issued)
+					}
+				}
+			}
+		})
 	}
 }
 
