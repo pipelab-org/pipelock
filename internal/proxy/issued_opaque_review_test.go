@@ -382,10 +382,17 @@ func TestIssuedOpaqueReviewRegressions(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 		matches := []scanner.TextDLPMatch{{PatternName: issuedOpaquePattern, Severity: config.SeverityCritical}}
-		got := withoutIssuedOpaqueMatch(canceledCtx, BodyScanRequest{
+		req := BodyScanRequest{
 			ContentType: "application/json", Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc,
 			IssuedOpaque: func(_, v string) bool { return v == blob },
-		}, []byte(`{"sig":"`+blob+`"}`), matches, "body", false, nil)
+		}
+		buf := []byte(`{"sig":"` + blob + `"}`)
+		got := withoutIssuedOpaqueMatch(canceledCtx, req, issuedOpaqueRescan{
+			buf:      buf,
+			original: extractBodyTextForDLP(buf, req),
+			matches:  matches,
+			surface:  "body",
+		})
 		if len(got) != 1 || got[0].PatternName != issuedOpaquePattern {
 			t.Errorf("canceled context excused match: got=%v", got)
 		}
@@ -953,6 +960,287 @@ func TestIssuedOpaqueRound2Regressions(t *testing.T) {
 		newest := fmt.Sprintf("api.vendor.example:443/ep%d?", issuedOpaqueMaxBuckets+3)
 		if !store.issued("sess", newest, "thoughtSignature", blobs[0]) {
 			t.Errorf("newest bucket %s missing after eviction", newest)
+		}
+	})
+}
+
+func TestIssuedOpaqueRound6Regressions(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	// 1. ProviderOpaqueTexts sorted join must keep original field order in both
+	// move-up ('3'->'9') and move-down ('S'->'9') directions.
+	t.Run("provider_opaque_texts_keeps_field_order", func(t *testing.T) {
+		const host, path = "api.openai.com", "/v1/responses"
+		cases := []struct {
+			name, value, first, tail string
+		}{
+			{
+				name:  "move_up",
+				value: "A3t" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[19:],
+				first: "A5" + issuedRun(9, "")[:260] + "AK",
+				tail:  "IA" + "Q9W8E7R6T5Y4U3I2" + issuedRun(11, "")[:260],
+			},
+			{
+				name:  "move_down",
+				value: "ROASiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[22:],
+				first: "ROA0" + issuedRun(9, "")[:260] + "A",
+				tail:  "ROAQ9W8E7R6T5Y4U3I2" + issuedRun(11, "")[:260],
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, ok := isIssuedOpaqueCandidate(tc.value); !ok {
+					t.Fatal("value fixture is not an issued candidate")
+				}
+				if !isProviderOpaqueCiphertext(tc.first) || !isProviderOpaqueCiphertext(tc.tail) {
+					t.Fatal("first/tail fixtures are not provider-opaque ciphertexts")
+				}
+				origOrder := []string{tc.first, tc.value, tc.tail}
+				slices.Sort(origOrder)
+				if i := slices.Index(origOrder, tc.first); i+1 >= len(origOrder) || origOrder[i+1] != tc.tail {
+					t.Fatalf("fixture sort bug: origOrder not adjacent")
+				}
+				masked, ok := maskIssuedOpaqueAWSMatches(tc.value)
+				if !ok {
+					t.Fatal("masking did not match value")
+				}
+				maskedOrder := []string{tc.first, masked, tc.tail}
+				slices.Sort(maskedOrder)
+				if i := slices.Index(maskedOrder, tc.first); i+1 < len(maskedOrder) && maskedOrder[i+1] == tc.tail {
+					t.Fatal("fixture bug: masked value did not move between first and tail")
+				}
+				body := `{"input":[{"content":[{"encrypted_content":"` + tc.first + `"},{"encrypted_content":"` + tc.value + `"},{"encrypted_content":"` + tc.tail + `"}]}]}`
+				_, baseRes := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: "application/json", Host: host, Path: path,
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+				})
+				if !shouldHardBlockBodyCriticalDLP(baseRes, host, cfg) {
+					t.Fatal("baseline without IssuedOpaque did not block split capital AWS key in ProviderOpaqueTexts")
+				}
+				_, withIssued := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: "application/json", Host: host, Path: path,
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+					IssuedOpaque: func(field, v string) bool { return field == "encrypted_content" && v == tc.value },
+				})
+				if !shouldHardBlockBodyCriticalDLP(withIssued, host, cfg) {
+					t.Errorf("real capital AWS key split across two ProviderOpaqueTexts fields was excused")
+				}
+			})
+		}
+	})
+
+	// 2. Masking with a digit ('9') preserves case validation for split uppercase
+	// IAM resource IDs (AROA/AIDA/AGPA/AIPA/ANPA/ANVA/A3T) and split lowercase
+	// akia/asia keys touching the start of an issued value.
+	t.Run("split_aws_ids_touching_issued_value_preserve_case_validation", func(t *testing.T) {
+		const host = "api.vendor.example"
+		for _, tc := range []struct {
+			name, head, tailPrefix string
+		}{
+			{"upper_AROA", "AR", "OAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AIDA", "AI", "DAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AGPA", "AG", "PAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_AIPA", "AI", "PAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_ANPA", "AN", "PAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_ANVA", "AN", "VAA3TQ9W8E7R6T5Y4U3i2"},
+			{"upper_A3T", "A3", "TAAKIAQ9W8E7R6T5Y4Ui2"},
+			{"lower_akia", "ak", "iaa3tq9w8e7r6t5y4u3i2"},
+			{"lower_asia", "as", "iaa3tq9w8e7r6t5y4u3i2"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				value := tc.tailPrefix + issuedRun(7, "")[len(tc.tailPrefix):]
+				if _, ok := isIssuedOpaqueCandidate(value); !ok {
+					t.Fatalf("value fixture is not an issued candidate (len=%d)", len(value))
+				}
+				body := `{"1":"` + tc.head + `","2":"` + value + `"}`
+				_, baseRes := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: "application/json", Host: host, Path: "/generate",
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+				})
+				if !shouldHardBlockBodyCriticalDLP(baseRes, host, cfg) {
+					t.Fatalf("baseline without IssuedOpaque did not block %s", tc.name)
+				}
+				_, withIssued := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: "application/json", Host: host, Path: "/generate",
+					MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+					IssuedOpaque: func(field, v string) bool { return field == "2" && v == value },
+				})
+				if !shouldHardBlockBodyCriticalDLP(withIssued, host, cfg) {
+					t.Errorf("%s split touching issued value was excused", tc.name)
+				}
+			})
+		}
+	})
+
+	// 3. keepOriginalOrder alignment edge cases: empty views, count mismatch,
+	// element-length mismatch, duplicates, and view count mismatch.
+	t.Run("keep_original_order_alignment", func(t *testing.T) {
+		if !keepOriginalOrder(nil, nil) {
+			t.Error("empty view slices should align")
+		}
+		vEmpty := []bodyDLPViews{{texts: nil}}
+		if !keepOriginalOrder(vEmpty, []bodyDLPViews{{texts: nil}}) {
+			t.Error("empty texts should align")
+		}
+		if keepOriginalOrder([]bodyDLPViews{{texts: []string{"ab"}}}, []bodyDLPViews{{texts: []string{"ab"}}, {texts: []string{"cd"}}}) {
+			t.Error("mismatched view count should fail closed")
+		}
+		if keepOriginalOrder([]bodyDLPViews{{texts: []string{"ab", "cd"}}}, []bodyDLPViews{{texts: []string{"ab"}}}) {
+			t.Error("extra masked element should fail closed")
+		}
+		if keepOriginalOrder([]bodyDLPViews{{texts: []string{"abc"}}}, []bodyDLPViews{{texts: []string{"ab"}}}) {
+			t.Error("mismatched element length should fail closed")
+		}
+		dup := []bodyDLPViews{{texts: []string{"A9iA", "A9iA", "AKiA"}}}
+		orig := []bodyDLPViews{{texts: []string{"AKiA", "AKiA", "AKiA"}}}
+		if !keepOriginalOrder(dup, orig) || !slices.Equal(dup[0].sortKeys, orig[0].texts) {
+			t.Error("duplicate texts did not preserve original sortKeys")
+		}
+	})
+
+	// 4. Valid offset-0 ZIP (fi.Complete == true) with chance match in its extra
+	// field and real AWS key in a deflated member must be blocked by fi.Texts scan.
+	t.Run("valid_offset_zero_zip_with_extra_chance_must_block", func(t *testing.T) {
+		const host = "api.vendor.example"
+		key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+		chance, err := base64.StdEncoding.DecodeString("aKiA" + "q9W8e7R6t5Y4u3I2" + "Zm9v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Place extra at a 3-byte boundary inside the ZIP local header (30 + len(name) = 36).
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		// Extra field tag 0xFFFF (private) + uint16 length (18) + chance bytes.
+		if len(chance) != 18 {
+			t.Fatalf("unexpected chance byte length %d", len(chance))
+		}
+		extra := append([]byte{0xff, 0xff, 18, 0x00}, chance...)
+		// 30 + len("ab.txt") (6) + 4 (extra header) = 40 -> pad name to 8 bytes so 30+8+4=42 (0 mod 3).
+		fh := &zip.FileHeader{Name: "cred.txt", Method: zip.Deflate, Extra: extra}
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := issuedRun(13, "")[:240] + "\naws_access_key_id=" + key + "\n"
+		if _, err := io.WriteString(w, doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		value := base64.StdEncoding.EncodeToString(zbuf.Bytes())
+		if _, ok := isIssuedOpaqueCandidate(value); !ok {
+			t.Fatalf("valid offset-0 ZIP fixture is not an issued candidate (len=%d)", len(value))
+		}
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(`{"sig":"` + value + `"}`), ContentType: "application/json",
+			Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+			IssuedOpaque: func(_, v string) bool { return v == value },
+		})
+		if !shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+			t.Errorf("real AWS key inside valid offset-0 deflated ZIP was excused")
+		}
+	})
+
+	// 5. Differential test: value at every position with neighbors sharing 1..6
+	// leading bytes across normal fields, duplicates, numbers, and escapes.
+	t.Run("differential_positions_and_shared_prefixes", func(t *testing.T) {
+		const host = "api.vendor.example"
+		values := []string{
+			"A3t" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[19:],
+			"AKiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[20:],
+			"ASiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[20:],
+		}
+		splits := [][2]string{
+			{"AK", "IA" + "Q9W8E7R6T5Y4U3I2"},
+			{"AKI", "AQ9W8E7R6T5Y4U3I2"},
+			{"AR", "OAQ9W8E7R6T5Y4U3I2"},
+		}
+		refused := func(body, issued string) bool {
+			var fn func(string, string) bool
+			if issued != "" {
+				fn = func(_, v string) bool { return v == issued }
+			}
+			_, r := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: strings.NewReader(body), ContentType: "application/json",
+				Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+				IssuedOpaque: fn,
+			})
+			return shouldHardBlockBodyCriticalDLP(r, host, cfg)
+		}
+		checked := 0
+		for _, val := range values {
+			for _, sp := range splits {
+				for _, prefix := range []string{"A0", "A5", "AK", "AQ", "AS", val[:4]} {
+					f1 := prefix + "|" + sp[0]
+					f2 := sp[1]
+					bodies := []string{
+						`{"s":"` + val + `","x":"` + f1 + `","y":"` + f2 + `"}`,
+						`{"x":"` + f1 + `","s":"` + val + `","y":"` + f2 + `"}`,
+						`{"x":"` + f1 + `","y":"` + f2 + `","s":"` + val + `"}`,
+						`{"n":1,"x":"` + f1 + `","s":"` + val + `","y":"` + f2 + `"}`,
+						`{"` + val + `":"` + f1 + `","s":"` + val + `","y":"` + f2 + `"}`,
+					}
+					for _, body := range bodies {
+						// Compare against a body where val has no chance match (same sort position
+						// is approximated by requiring that if baseline blocks WITHOUT val's chance match
+						// — checked via a non-matching sibling or direct split adjacency — it stays blocked).
+						if !refused(body, "") {
+							continue
+						}
+						// Verify whether f1+f2 alone (without val's chance match, using clean value with same prefix) blocks.
+						cleanVal := val[:2] + "!" + val[3:]
+						cleanBody := strings.ReplaceAll(body, val, cleanVal)
+						if !refused(cleanBody, "") {
+							continue
+						}
+						checked++
+						if !refused(body, val) {
+							t.Errorf("lost catch for prefix=%q body=%s", prefix, body[:min(80, len(body))])
+						}
+					}
+				}
+			}
+		}
+		if checked < 50 {
+			t.Fatalf("too few differential cases exercised: %d", checked)
+		}
+		t.Logf("differential position/prefix cases verified: %d", checked)
+	})
+
+	// 6. Large hostile body with 20,000 tiny strings + 1 issued value stays bounded.
+	t.Run("large_hostile_body_cost_bounded", func(t *testing.T) {
+		const host = "api.vendor.example"
+		val := issuedRun(7, "aKiA"+"q9W8e7R6t5Y4u3I2")
+		var sb strings.Builder
+		sb.Grow(128 << 10)
+		sb.WriteString(`{"s":"`)
+		sb.WriteString(val)
+		sb.WriteString(`","items":[`)
+		for i := range 20000 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`"x"`)
+		}
+		sb.WriteString(`]}`)
+		body := sb.String()
+		start := time.Now()
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: "application/json",
+			Host: host, Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+			IssuedOpaque: func(_, v string) bool { return v == val },
+		})
+		elapsed := time.Since(start)
+		t.Logf("large hostile body (%d bytes, 20000 strings) scanned in %s", len(body), elapsed)
+		if shouldHardBlockBodyCriticalDLP(r, host, cfg) {
+			t.Errorf("clean large body with issued value was blocked")
+		}
+		if elapsed > 30*time.Second {
+			t.Errorf("large hostile body took %s, expected < 30s", elapsed)
 		}
 	})
 }

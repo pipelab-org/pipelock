@@ -1323,7 +1323,13 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 				preRedactionDLP = append(preRedactionDLP, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
 			}
 			preRedactionDLP = append(preRedactionDLP, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
-			preRedactionDLP = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(preRedactionDLP), audienceSurface, allowEmbeddedSigV4, nil)
+			preRedactionDLP = withoutIssuedOpaqueMatch(ctx, req, issuedOpaqueRescan{
+				buf:                buf,
+				original:           extracted,
+				matches:            uniqueBodyDLPMatches(preRedactionDLP),
+				surface:            audienceSurface,
+				allowEmbeddedSigV4: allowEmbeddedSigV4,
+			})
 		}
 	}
 
@@ -1619,9 +1625,18 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	}
 	applyUnreadUpload()
 	var issuedOpaqueDrop *scanner.TextDLPMatch
-	matches = withoutIssuedOpaqueMatch(ctx, req, buf, uniqueBodyDLPMatches(matches), audienceSurface, allowEmbeddedSigV4, func(m scanner.TextDLPMatch, _ string) {
-		mc := m
-		issuedOpaqueDrop = &mc
+	matches = withoutIssuedOpaqueMatch(ctx, req, issuedOpaqueRescan{
+		buf:                buf,
+		original:           dlpExtracted,
+		originalFileTexts:  fileTexts,
+		withUploads:        true,
+		matches:            uniqueBodyDLPMatches(matches),
+		surface:            audienceSurface,
+		allowEmbeddedSigV4: allowEmbeddedSigV4,
+		onDropped: func(m scanner.TextDLPMatch, _ string) {
+			mc := m
+			issuedOpaqueDrop = &mc
+		},
 	})
 	if len(matches) > 0 {
 		result.DLPMatches = matches

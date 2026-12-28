@@ -630,29 +630,52 @@ func TestIssuedOpaqueMaskingKeepsFieldOrder(t *testing.T) {
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	value := "AKiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")
-	head, tail := "AK", "IA"+"Q9W8E7R6T5Y4U3I2"
-	adjacent := 0
-	for cut := range 8 {
-		for _, next := range []string{"!", "Y", "z"} {
-			first := value[:cut] + next + "|" + head
-			order := []string{first, tail, value, "s", "x", "y"}
-			slices.Sort(order)
-			if i := slices.Index(order, first); i+1 >= len(order) || order[i+1] != tail {
-				continue
-			}
-			adjacent++
-			_, r := scanRequestBody(t.Context(), BodyScanRequest{
-				Body: strings.NewReader(`{"x":"` + first + `","s":"` + value + `","y":"` + tail + `"}`), ContentType: "application/json",
-				Host: "api.vendor.example", Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
-				IssuedOpaque: func(_, v string) bool { return v == value },
-			})
-			if !shouldHardBlockBodyCriticalDLP(r, "api.vendor.example", cfg) {
-				t.Errorf("a key split after %q was delivered", first)
-			}
-		}
+	cases := []struct {
+		name, value, head, tail string
+		next                    []string
+	}{
+		// Masking changes '3' (0x33) to '9' (0x39), moving the value forward.
+		{"move_up", "A3t" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[19:], "AK", "IA" + "Q9W8E7R6T5Y4U3I2", []string{"!", "5", "z"}},
+		// Masking changes 'S' (0x53) to '9' (0x39), moving the value backward.
+		{"move_down", "ROASiA" + "q9W8e7R6t5Y4u3I2" + issuedRun(7, "")[22:], "A", "ROAQ9W8E7R6T5Y4U3I2", []string{"!", "0", "z"}},
 	}
-	if adjacent == 0 {
-		t.Fatal("no layout joined the two halves")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := isIssuedOpaqueCandidate(tc.value); !ok {
+				t.Fatal("fixture is not an issued candidate")
+			}
+			masked, ok := maskIssuedOpaqueAWSMatches(tc.value)
+			if !ok {
+				t.Fatal("masking did not match fixture")
+			}
+			adjacent, crossed := 0, 0
+			for cut := range 8 {
+				for _, next := range tc.next {
+					first := tc.value[:cut] + next + "|" + tc.head
+					order := []string{first, tc.tail, tc.value, "s", "x", "y"}
+					slices.Sort(order)
+					if i := slices.Index(order, first); i+1 >= len(order) || order[i+1] != tc.tail {
+						continue
+					}
+					adjacent++
+					maskedOrder := []string{first, tc.tail, masked, "s", "x", "y"}
+					slices.Sort(maskedOrder)
+					if i := slices.Index(maskedOrder, first); i+1 >= len(maskedOrder) || maskedOrder[i+1] != tc.tail {
+						crossed++
+					}
+					_, r := scanRequestBody(t.Context(), BodyScanRequest{
+						Body: strings.NewReader(`{"x":"` + first + `","s":"` + tc.value + `","y":"` + tc.tail + `"}`), ContentType: "application/json",
+						Host: "api.vendor.example", Path: "/generate", MaxBytes: 1 << 20, Scanner: sc, Action: config.ActionWarn,
+						IssuedOpaque: func(_, v string) bool { return v == tc.value },
+					})
+					if !shouldHardBlockBodyCriticalDLP(r, "api.vendor.example", cfg) {
+						t.Errorf("a key split after %q was delivered", first)
+					}
+				}
+			}
+			if adjacent == 0 || crossed == 0 {
+				t.Fatalf("layout coverage insufficient: adjacent=%d crossed=%d", adjacent, crossed)
+			}
+		})
 	}
 }

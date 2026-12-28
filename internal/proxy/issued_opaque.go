@@ -156,10 +156,10 @@ func isIssuedOpaqueCandidate(value string) (string, bool) {
 
 // maskIssuedOpaqueAWSMatches neutralizes each case-insensitive AWS Access ID
 // chance match inside value in place by changing the second byte of the matched
-// prefix to 'z' (not any AWS prefix's second character). Keeping length, outer
-// boundary bytes, and character class intact preserves cross-field split
-// detection and sorted-view adjacency for any real credential touching the
-// issued value.
+// prefix to '9' (not any AWS prefix's second character). A digit keeps length,
+// outer boundary bytes, base64/JSON validity, and case-neutrality intact so
+// split uppercase IAM resource IDs (AROA, AIDA, etc.) and split lowercase
+// akia/asia keys touching the issued value still pass AWS case validation.
 func maskIssuedOpaqueAWSMatches(value string) (string, bool) {
 	b := []byte(value)
 	matched := false
@@ -170,7 +170,7 @@ func maskIssuedOpaqueAWSMatches(value string) (string, bool) {
 		}
 		matched = true
 		at += loc[0] + 1
-		b[at] = 'z'
+		b[at] = '9'
 	}
 }
 
@@ -546,14 +546,14 @@ func withoutIssuedOpaqueValues(buf []byte, issued func(field, value string) bool
 // original texts. Masking can move a value past a neighbor, which would hide a
 // key split between the fields on either side of it. It reports false when the
 // two extractions don't line up.
-func keepOriginalOrder(masked, original []bodyDLPViews, fileTexts int) bool {
+func keepOriginalOrder(masked, original []bodyDLPViews) bool {
 	if len(masked) != len(original) {
 		return false
 	}
 	for i := range masked {
-		texts, keys := masked[i].texts, original[i].texts
-		extra := len(texts) - len(keys)
-		if extra != 0 && (i != 0 || extra != fileTexts) {
+		view := &masked[i]
+		texts, keys := view.texts, original[i].texts
+		if len(texts) != len(keys) {
 			return false
 		}
 		for j, key := range keys {
@@ -561,7 +561,7 @@ func keepOriginalOrder(masked, original []bodyDLPViews, fileTexts int) bool {
 				return false
 			}
 		}
-		masked[i].sortKeys = slices.Concat(keys, texts[len(keys):])
+		view.sortKeys = keys
 	}
 	return true
 }
@@ -570,53 +570,73 @@ type issuedOpaqueContext struct{ context.Context }
 
 func (issuedOpaqueContext) Value(any) any { return nil }
 
+type issuedOpaqueRescan struct {
+	buf                []byte
+	original           bodyDLPTextExtraction
+	originalFileTexts  []string
+	withUploads        bool
+	matches            []scanner.TextDLPMatch
+	surface            string
+	allowEmbeddedSigV4 bool
+	onDropped          func(scanner.TextDLPMatch, string)
+}
+
 // withoutIssuedOpaqueMatch drops the key pattern only when the body no longer
 // matches it once values this origin issued are taken out, and the decoded
 // bytes of those values don't match it either. Any doubt keeps the match.
-func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []byte, matches []scanner.TextDLPMatch, surface string, allowEmbeddedSigV4 bool, onDropped func(scanner.TextDLPMatch, string)) []scanner.TextDLPMatch {
+func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, in issuedOpaqueRescan) []scanner.TextDLPMatch {
+	matches := in.matches
 	named := func(m scanner.TextDLPMatch) bool { return m.PatternName == issuedOpaquePattern }
 	if req.IssuedOpaque == nil || !isIssuedOpaqueJSONContentType(req.ContentType) ||
 		scanner.HasInspectionLimit(matches) || !slices.ContainsFunc(matches, named) || ctx.Err() != nil {
 		return matches
 	}
-	remainder, issued, ok := withoutIssuedOpaqueValues(buf, req.IssuedOpaque)
+	remainder, issued, ok := withoutIssuedOpaqueValues(in.buf, req.IssuedOpaque)
 	if !ok {
 		return matches
 	}
-	original, extracted := extractBodyTextForDLP(buf, req), extractBodyTextForDLP(remainder, req)
-	if original.Err != "" || extracted.Err != "" {
+	extracted := extractBodyTextForDLP(remainder, req)
+	if extracted.Err != "" {
 		return matches
-	}
-	if fileinspect.Kind(remainder) != "" && !slices.Equal(extracted.GenericTexts, []string{string(remainder)}) {
-		raw := string(remainder)
-		extracted.GenericTexts = append(slices.Clip(extracted.GenericTexts), raw)
-		extracted.Texts = append(slices.Clip(extracted.Texts), raw)
-		if len(extracted.CardTexts) > 0 {
-			extracted.CardTexts = append(extracted.CardTexts, raw)
-		}
-		if len(extracted.Atoms) > 0 {
-			extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: raw, Card: raw})
-		}
 	}
 	rescanCtx, unread := scanner.WithHTTPUploadCompression(issuedOpaqueContext{ctx}, req.MaxBytes)
 	rescanCtx = scanner.WithStructuredCompressionSources(rescanCtx, extracted.GenericTexts)
 	rescanCtx, _ = scanner.BufferScanWarnings(rescanCtx)
-	fileInspection := inspectUploadTextViews(rescanCtx, remainder, req, extracted)
-	if fileInspection.unread != "" || fileInspection.limit != "" {
-		return matches
-	}
-	fileTexts := fileInspection.texts
-	for _, text := range fileTexts {
-		extracted.Texts = append(extracted.Texts, text)
-		if len(extracted.CardTexts) > 0 {
-			extracted.CardTexts = append(extracted.CardTexts, text)
+	var fileTexts []string
+	if in.withUploads {
+		if fileinspect.Kind(remainder) != "" && !slices.Equal(extracted.GenericTexts, []string{string(remainder)}) {
+			raw := string(remainder)
+			extracted.GenericTexts = append(slices.Clip(extracted.GenericTexts), raw)
+			extracted.Texts = append(slices.Clip(extracted.Texts), raw)
+			if len(extracted.CardTexts) > 0 {
+				extracted.CardTexts = append(extracted.CardTexts, raw)
+			}
+			if len(extracted.Atoms) > 0 {
+				extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: raw, Card: raw})
+			}
+			rescanCtx = scanner.WithStructuredCompressionSources(rescanCtx, extracted.GenericTexts)
 		}
-		if len(extracted.Atoms) > 0 {
-			extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: text, Card: text})
+		fileInspection := inspectUploadTextViews(rescanCtx, remainder, req, extracted)
+		if fileInspection.unread != "" || fileInspection.limit != "" || !slices.Equal(fileInspection.texts, in.originalFileTexts) {
+			return matches
+		}
+		fileTexts = fileInspection.texts
+		for _, text := range fileTexts {
+			extracted.Texts = append(extracted.Texts, text)
+			if len(extracted.CardTexts) > 0 {
+				extracted.CardTexts = append(extracted.CardTexts, text)
+			}
+			if len(extracted.Atoms) > 0 {
+				extracted.Atoms = append(extracted.Atoms, extract.DLPAtom{Text: text, Card: text})
+			}
 		}
 	}
 	views := bodyDLPExtractionViews(remainder, extracted, fileTexts)
-	if !keepOriginalOrder(views, bodyDLPExtractionViews(buf, original, nil), len(fileTexts)) {
+	if !keepOriginalOrder(views, bodyDLPExtractionViews(in.buf, in.original, in.originalFileTexts)) {
+		return matches
+	}
+	providerViews := []bodyDLPViews{{texts: extracted.ProviderOpaqueTexts, cards: extracted.ProviderOpaqueTexts}}
+	if !keepOriginalOrder(providerViews, []bodyDLPViews{{texts: in.original.ProviderOpaqueTexts}}) {
 		return matches
 	}
 	var left []scanner.TextDLPMatch
@@ -624,10 +644,10 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []by
 		if rescanCtx.Err() != nil {
 			return matches
 		}
-		left = append(left, scanBodyTextViewsForDLPWithAudience(rescanCtx, req.Scanner, view, req.suppressTarget(), nil, nil, allowEmbeddedSigV4, nil, surface, nil)...)
+		left = append(left, scanBodyTextViewsForDLPWithAudience(rescanCtx, req.Scanner, view, req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)...)
 	}
-	if rescanCtx.Err() == nil {
-		left = append(left, scanProviderOpaqueTextsForDLPWithAudience(rescanCtx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, allowEmbeddedSigV4, nil, surface, nil)...)
+	if rescanCtx.Err() == nil && len(providerViews[0].texts) > 0 {
+		left = append(left, scanBodyTextViewsForDLPWithAudience(rescanCtx, req.Scanner, providerViews[0], req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)...)
 	}
 	if rescanCtx.Err() != nil || unread() != "" || scanner.HasInspectionLimit(left) || slices.ContainsFunc(left, named) {
 		return matches
@@ -674,7 +694,7 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []by
 					return matches
 				}
 				fiCtx := scanner.WithStructuredCompressionSources(rawBaseCtx, fi.Texts)
-				fiMatches := scanBodyTextViewsForDLPWithAudience(fiCtx, req.Scanner, bodyDLPViews{texts: fi.Texts, cards: fi.Texts}, req.suppressTarget(), nil, nil, allowEmbeddedSigV4, nil, surface, nil)
+				fiMatches := scanBodyTextViewsForDLPWithAudience(fiCtx, req.Scanner, bodyDLPViews{texts: fi.Texts, cards: fi.Texts}, req.suppressTarget(), nil, nil, in.allowEmbeddedSigV4, nil, in.surface, nil)
 				if fiCtx.Err() != nil || rawUnread() != "" || scanner.HasInspectionLimit(fiMatches) || slices.ContainsFunc(fiMatches, named) {
 					return matches
 				}
@@ -684,8 +704,8 @@ func withoutIssuedOpaqueMatch(ctx context.Context, req BodyScanRequest, buf []by
 	if rescanCtx.Err() != nil || rawBaseCtx.Err() != nil || unread() != "" || rawUnread() != "" {
 		return matches
 	}
-	if i := slices.IndexFunc(matches, named); onDropped != nil {
-		onDropped(matches[i], dropIssued) // one record per request, whatever views matched
+	if i := slices.IndexFunc(matches, named); in.onDropped != nil {
+		in.onDropped(matches[i], dropIssued) // one record per request, whatever views matched
 	}
 	return slices.DeleteFunc(slices.Clone(matches), named)
 }
