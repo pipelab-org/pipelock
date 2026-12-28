@@ -75,8 +75,8 @@ type evidenceDoctorReport struct {
 	// base, kept apart from the structural findings above: sequence and hash
 	// structure says nothing about whether one run continues another.
 	Continuity []doctorContinuity
-	// Runs maps each run that signed an opening to whether it also signed a
-	// close. It is information, not damage: a live proxy has no close yet.
+	// Runs maps recorder sessions with valid opening or closing receipts to
+	// whether a close was seen. A live proxy has no close yet.
 	Runs map[string]bool
 }
 
@@ -247,8 +247,10 @@ missing genesis records, and a receipt run that closed without its signed
 native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
 
-Runs with no recorded end are listed. That is normal while a proxy is running,
-so they do not count as damage or change the exit status.
+For legacy-format action receipts, the doctor lists recorder sessions where it
+read a signed opening and no valid close. A close counts for the whole session,
+including older files that reuse one session across runs. A live proxy can have
+no close yet, so this list does not affect the verdict or exit status.
 
 Restart continuity is reported separately. Each process run writes its own
 chain; a run may leave an optional signed link file naming the exact tail of
@@ -695,7 +697,6 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
 		d.noteNativeRun(entry.SessionID, r)
-		d.noteRunEnd(entry.SessionID, r.ActionRecord.SessionControl)
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -883,6 +884,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		}
 	}
 	d.nativeRuns[run] = claim
+	d.noteRunEnd(session, ctrl)
 }
 
 // nativeControlRun returns the run id from the one payload that matches kind.

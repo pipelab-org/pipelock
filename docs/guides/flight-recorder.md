@@ -38,9 +38,12 @@ can use several files, so the number of runs that fit varies. If the doctor
 exceeds any of these limits, it reports an inconclusive result, exits
 nonzero and sets the integrity metric to zero.
 
-The doctor also lists runs with no recorded end. A run that is still going has
-none yet. A run that was killed never gets one, so its last events may be
-missing. Neither counts as damage or changes the exit status or the metric.
+For legacy-format action receipts, the doctor also lists sessions where it read
+a signed opening and no valid close. A live run has no close yet. A process
+killed before writing a close may be missing its last events. The list does
+not change the verdict, exit status, or integrity metric. In older logs that
+reuse a recorder session across runs, any valid close counts for that session.
+The doctor refuses v3 receipt folders.
 
 Pass `--no-auditor` to `pipelock init` to skip installing it, or `--dry-run` to
 see what would be installed without installing anything. If the host has no
