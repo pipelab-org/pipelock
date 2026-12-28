@@ -346,6 +346,8 @@ For legacy receipts, an MCP proxy with recording enabled and an active `defer` p
 
 Before upgrading or rolling back, stop every proxy using that directory, including the version you are replacing. Older versions do not check the journal lock. Never replace or remove a live journal.
 
+With legacy recording and an active `defer` policy, check that the proxy can write to the journal **before startup**, even if no calls are pending. If startup fails for lack of access, restore write access for the proxy account and restart. A proxy that only checks for abandoned holds can read a settled journal without write access. It needs write access and signed recording to close pending holds.
+
 The journal must be a regular file at `flight_recorder.dir/deferred-actions.jsonl`. If that path is a symbolic link, stop all proxies using the directory and preserve the original journal and its signed evidence. Restore the original journal as a regular file at that path before restarting. An empty file or a new directory leaves the old holds unresolved.
 
 If startup reports an incomplete journal entry, stop the proxies using that directory. Keep the journal and signed receipts together for the operator to check against each other. Trimming or deleting a row can hide a pending call. Pipelock accepts a complete final entry without a newline, but it won't guess what a partial entry said.

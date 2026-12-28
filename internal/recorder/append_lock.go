@@ -141,7 +141,10 @@ func LockDeferredJournal(path string, create bool) (file *os.File, readOnly bool
 		flag |= os.O_CREATE
 	}
 	file, err = os.OpenFile(filepath.Clean(path), flag, filePermissions)
-	if !create && (errors.Is(err, os.ErrPermission) || isWriteProtected(err)) {
+	if errors.Is(err, os.ErrPermission) || isWriteProtected(err) {
+		if create {
+			return nil, false, fmt.Errorf("open deferred journal: %w. The active defer policy needs a writable journal at startup. Ask the operator to restore write access for this proxy and restart", err)
+		}
 		readOnly = true
 		file, err = os.OpenFile(filepath.Clean(path), os.O_RDONLY|evidenceReadNoFollowFlag|evidenceReadNonblockFlag, 0)
 	}

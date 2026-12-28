@@ -2611,6 +2611,8 @@ func TestMCPDeferredJournalOwnershipReadOnly(t *testing.T) {
 				if owner, _, err := recorder.LockDeferredJournal(path, true); err == nil {
 					_ = owner.Close()
 					t.Fatal("a new owner still needs write access")
+				} else if !strings.Contains(err.Error(), "restore write access") || !strings.Contains(err.Error(), "defer policy") {
+					t.Fatalf("missing startup remedy: %v", err)
 				}
 			}
 			journal, err := lockLegacyDeferJournal(cfg, nil)
