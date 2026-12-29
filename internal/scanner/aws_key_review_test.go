@@ -82,12 +82,12 @@ func TestAWSKeyEncodedScrambledCase(t *testing.T) {
 	t.Cleanup(s.Close)
 	key := scrambleCase("AKIA" + "Q9W8E7R6T5Y4U3I2")
 	for text, want := range map[string]bool{
-		"%41" + key[1:]:                                true,
-		"id=%41" + key[1:] + "&x=1":                    true,
-		"&#65;" + key[1:]:                              true,
-		base64.StdEncoding.EncodeToString([]byte(key)): true,
+		"%41" + key[1:]:                                              true,
+		"id=%41" + key[1:] + "&x=1":                                  true,
+		"&#65;" + key[1:]:                                            true,
+		base64.StdEncoding.EncodeToString([]byte(key)):               true,
 		base64.StdEncoding.EncodeToString([]byte("a " + key + " b")): true,
-		"%7A+" + key + "+b": false,
+		"%7A+" + key + "+b":                                          false,
 	} {
 		if got := hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)); got != want {
 			t.Errorf("scan of %q found = %v, want %v", text, got, want)

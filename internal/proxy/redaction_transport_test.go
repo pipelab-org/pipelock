@@ -37,13 +37,12 @@ func redactionE2ESecret() string {
 	return "AKIA" + "IOSFODNN7EXAMPLE"
 }
 
-// unredactableAWSResourceID builds an AWS IAM resource-ID (AIDA prefix) at
-// runtime. The detector flags it critical, but the ClassAWSAccessKey redact
-// pattern (narrowed to AKIA/ASIA by #1308) cannot rewrite it, so it must fail
-// closed on every request-body transport rather than leak. Split literal keeps
-// gosec G101 quiet.
-func unredactableAWSResourceID() string {
-	return "AIDA" + "IOSFODNN7EXAMPLE"
+// unredactableAWSKeyID builds a lowercase AWS access key ID at runtime. The
+// detector flags it critical, but the ClassAWSAccessKey redact pattern rewrites
+// only capitals, so it must fail closed on every request-body transport rather
+// than leak. Split literal keeps gosec G101 quiet.
+func unredactableAWSKeyID() string {
+	return "akia" + "iosfodnn7example"
 }
 
 // applyRedactionTestProfile enables a minimal redaction config matching
@@ -393,13 +392,13 @@ func TestInterceptTunnel_Redaction_NonProviderCriticalDLPStillBlocksWithEnforce(
 	}
 }
 
-// TestInterceptTunnel_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost
+// TestInterceptTunnel_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost
 // is the issue #1308 regression: an AWS ID the detector flags as critical but the
-// redactor cannot rewrite (an IAM resource-ID prefix) must hard-block even on a
+// redactor cannot rewrite (a lowercase key ID) must hard-block even on a
 // redact-and-forward exempt host, because the post-redaction re-scan still finds
 // it. Contrast ...ProviderCriticalDLPForwardsSanitizedWithEnforce, where a real
 // AKIA access key on the same exempt host redacts-and-forwards.
-func TestInterceptTunnel_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost(t *testing.T) {
+func TestInterceptTunnel_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost(t *testing.T) {
 	var upstreamHit atomic.Bool
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstreamHit.Store(true)
@@ -424,9 +423,9 @@ func TestInterceptTunnel_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptH
 	t.Cleanup(func() { sc.Close() })
 	proxy := testInterceptRedactProxy(t, cfg)
 
-	// AIDA is an IAM resource-ID prefix: detected as a critical AWS Access ID but
+	// A lowercase key ID is detected as a critical AWS Access ID but is
 	// absent from the redact class, so it survives redaction and must fail closed.
-	unredactable := unredactableAWSResourceID()
+	unredactable := unredactableAWSKeyID()
 	bodyJSON := `{"messages":[{"role":"user","content":"use ` + unredactable + ` to deploy"}]}`
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		"https://"+upstream.Listener.Addr().String()+"/v1/chat/completions", strings.NewReader(bodyJSON))
@@ -626,15 +625,15 @@ func TestInterceptTunnel_Redaction_ProviderKnownFileSecretForwardsSanitizedWithE
 	}
 }
 
-// TestForwardProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost is
+// TestForwardProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost is
 // the forward-proxy #1308 regression, made self-validating on one exempt host
 // under enforce. Half one sends a real AKIA key and asserts it redacts-and-
 // forwards (upstream sees the placeholder) to prove the exempt redact-and-
-// forward path is live; half two sends an AIDA resource-ID the detector flags
+// forward path is live; half two sends a lowercase key ID the detector flags
 // critical but the redactor cannot rewrite, which must hard-block 403 so the
 // block cannot be mistaken for the exemption failing to match. The forward gate
 // sees r.URL.Hostname() (127.0.0.1), so the loopback upstream host is exempt.
-func TestForwardProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost(t *testing.T) {
+func TestForwardProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost(t *testing.T) {
 	var receivedBody atomic.Value // string
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -688,33 +687,33 @@ func TestForwardProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost
 	}
 	hitsAfterAKIA := upstreamHits.Load()
 
-	// Half 2: the unredactable AIDA resource-ID must fail closed even here.
-	unredactable := unredactableAWSResourceID()
-	aidaReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+	// Half 2: the unredactable lowercase key ID must fail closed even here.
+	unredactable := unredactableAWSKeyID()
+	lowerReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		upstream.URL+"/api", strings.NewReader(`{"prompt":"use `+unredactable+` to deploy"}`))
 	if err != nil {
-		t.Fatalf("new AIDA request: %v", err)
+		t.Fatalf("new lowercase-key request: %v", err)
 	}
-	aidaReq.Header.Set("Content-Type", contentTypeJSON)
-	aidaResp, err := client.Do(aidaReq)
+	lowerReq.Header.Set("Content-Type", contentTypeJSON)
+	lowerResp, err := client.Do(lowerReq)
 	if err != nil {
-		t.Fatalf("forward AIDA request: %v", err)
+		t.Fatalf("forward lowercase-key request: %v", err)
 	}
-	_ = aidaResp.Body.Close()
-	if aidaResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("AIDA status = %d, want 403 (unredactable AWS ID must fail closed even on an exempt host)", aidaResp.StatusCode)
+	_ = lowerResp.Body.Close()
+	if lowerResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("lowercase key status = %d, want 403 (unredactable AWS ID must fail closed even on an exempt host)", lowerResp.StatusCode)
 	}
 	if upstreamHits.Load() != hitsAfterAKIA {
 		t.Fatal("unredactable AWS ID reached upstream despite surviving the post-redaction re-scan")
 	}
 }
 
-// TestReverseProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost is
+// TestReverseProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost is
 // the reverse-proxy #1308 regression, self-validating on one exempt host under
-// enforce: an AKIA key redacts-and-forwards while the unredactable AIDA
-// resource-ID hard-blocks 403. reverseTestSetup fronts an IPv4 loopback
+// enforce: an AKIA key redacts-and-forwards while the unredactable
+// lowercase key ID hard-blocks 403. reverseTestSetup fronts an IPv4 loopback
 // upstream, so the gate sees 127.0.0.1 as rp.upstream.Hostname().
-func TestReverseProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost(t *testing.T) {
+func TestReverseProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost(t *testing.T) {
 	cfg := reverseTestConfig()
 	cfg.RequestBodyScanning.Enabled = true
 	cfg.RequestBodyScanning.Action = config.ActionWarn
@@ -751,12 +750,12 @@ func TestReverseProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost
 	}
 	hitsAfterAKIA := upstreamHits.Load()
 
-	// Half 2: the unredactable AIDA resource-ID must fail closed.
-	unredactable := unredactableAWSResourceID()
-	aidaResp := testPost(t, proxy.URL+"/api/send", contentTypeJSON, `{"prompt":"use `+unredactable+` to deploy"}`)
-	_ = aidaResp.Body.Close()
-	if aidaResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("AIDA status = %d, want 403 (unredactable AWS ID must fail closed even on an exempt host)", aidaResp.StatusCode)
+	// Half 2: the unredactable lowercase key ID must fail closed.
+	unredactable := unredactableAWSKeyID()
+	lowerResp := testPost(t, proxy.URL+"/api/send", contentTypeJSON, `{"prompt":"use `+unredactable+` to deploy"}`)
+	_ = lowerResp.Body.Close()
+	if lowerResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("lowercase key status = %d, want 403 (unredactable AWS ID must fail closed even on an exempt host)", lowerResp.StatusCode)
 	}
 	if upstreamHits.Load() != hitsAfterAKIA {
 		t.Fatal("unredactable AWS ID reached upstream despite surviving the post-redaction re-scan")
@@ -800,14 +799,14 @@ func wsCountingEchoServer(t *testing.T) (addr string, delivered <-chan []byte, c
 	return ln.Addr().String(), ch, func() { _ = srv.Close() }
 }
 
-// TestWSProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost is the
+// TestWSProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost is the
 // WebSocket #1308 regression, self-validating on one exempt host under enforce.
 // A block closes the connection, so the two halves use separate dials: the AKIA
 // message redacts-and-forwards (the echoed reply carries the placeholder, and the
-// backend reports the delivered redacted frame), while the unredactable AIDA
+// backend reports the delivered redacted frame), while the unredactable lowercase
 // message both closes the client connection AND reaches the backend zero times —
 // the same no-upstream-leak invariant the forward/reverse tests assert.
-func TestWSProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost(t *testing.T) {
+func TestWSProxy_Redaction_UnredactableAWSKeyIDFailsClosedOnExemptHost(t *testing.T) {
 	backendAddr, delivered, backendCleanup := wsCountingEchoServer(t)
 	defer backendCleanup()
 
@@ -844,23 +843,23 @@ func TestWSProxy_Redaction_UnredactableAWSResourceIDFailsClosedOnExemptHost(t *t
 		t.Fatal("AKIA frame was never delivered to the backend")
 	}
 
-	// Half 2: the unredactable AIDA resource-ID must fail closed. A bounded read
+	// Half 2: the unredactable lowercase key ID must fail closed. A bounded read
 	// deadline turns a regression (proxy fails to close) into a fast failure
 	// instead of blocking until the outer test timeout.
-	unredactable := unredactableAWSResourceID()
-	aidaConn := dialWS(t, proxyAddr, backendAddr)
-	defer func() { _ = aidaConn.Close() }()
-	if err := wsutil.WriteClientMessage(aidaConn, ws.OpText, []byte(`{"prompt":"use `+unredactable+` to deploy"}`)); err != nil {
-		t.Fatalf("write AIDA: %v", err)
+	unredactable := unredactableAWSKeyID()
+	lowerConn := dialWS(t, proxyAddr, backendAddr)
+	defer func() { _ = lowerConn.Close() }()
+	if err := wsutil.WriteClientMessage(lowerConn, ws.OpText, []byte(`{"prompt":"use `+unredactable+` to deploy"}`)); err != nil {
+		t.Fatalf("write lowercase key: %v", err)
 	}
-	_ = aidaConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, _, aidaErr := wsutil.ReadServerData(aidaConn)
+	_ = lowerConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, aidaErr := wsutil.ReadServerData(lowerConn)
 	if aidaErr == nil {
-		t.Fatal("AIDA: expected the proxy to close the connection, got a reply")
+		t.Fatal("lowercase key: expected the proxy to close the connection, got a reply")
 	}
 	var netErr net.Error
 	if errors.As(aidaErr, &netErr) && netErr.Timeout() {
-		t.Fatal("AIDA: connection stayed open past the read deadline — proxy did not block")
+		t.Fatal("lowercase key: connection stayed open past the read deadline — proxy did not block")
 	}
 
 	// It must also never reach the backend: wait a bounded window for any stray

@@ -101,7 +101,7 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 			continue
 		}
 		id := view[i : i+awsKeyIDLen]
-		if c.view == awsKeyNormalized && standsAlone(view, i, i+awsKeyIDLen, false, false, c.plus) {
+		if c.view == awsKeyNormalized && standsAlone(view, i, i+awsKeyIDLen, keyBefore(view, i), isAWSKeyIDPrefix(view[i+awsKeyIDLen:]), c.plus) {
 			return true
 		}
 		if !c.scanned {
@@ -196,7 +196,10 @@ func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 			continue
 		}
 		end := i + awsKeyIDLen
-		if !isAWSKeyIDPrefix(string(joined[i:end])) || !standsAlone(string(joined[max(0, i-1):min(len(joined), end+1)]), min(i, 1), min(i, 1)+awsKeyIDLen, cut[i], cut[end], false) {
+		if !isAWSKeyIDPrefix(string(joined[i:end])) ||
+			!standsAlone(string(joined[max(0, i-1):min(len(joined), end+1)]), min(i, 1), min(i, 1)+awsKeyIDLen,
+				cut[i] || keyBefore(string(joined[max(0, i-awsKeyIDLen):i]), i-max(0, i-awsKeyIDLen)),
+				cut[end] || isAWSKeyIDPrefix(string(joined[end:min(len(joined), end+awsKeyIDPrefixLen)])), false) {
 			continue
 		}
 		split := false
@@ -216,6 +219,11 @@ func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 	return keys
 }
 
+// keyBefore reports whether a text the length of a key, with its prefix, ends at i.
+func keyBefore(text string, i int) bool {
+	return i >= awsKeyIDLen && isAWSKeyIDPrefix(text[i-awsKeyIDLen:i])
+}
+
 // spacedForDLP is ForDLP with a space for each character it would remove.
 func spacedForDLP(text string) string {
 	return normalize.ForDLP(strings.Map(func(r rune) rune {
@@ -229,7 +237,8 @@ func spacedForDLP(text string) string {
 // standsAlone reports whether text[start:end] is made of letters and digits and
 // has an edge on both sides. left and right mark an edge the caller knows of.
 //
-// The ends of the text and punctuation are edges. A key in one letter case also
+// The ends of the text and punctuation are edges, and callers pass another key
+// right beside this one as an edge. A key in one letter case also
 // ends at a letter in the other case. A key in scrambled case has no such edge,
 // and the punctuation of base64 is none for it: random data looks like that.
 // plus says that a space may have been a plus sign.
@@ -250,7 +259,7 @@ func standsAlone(text string, start, end int, left, right, plus bool) bool {
 		case b >= 'A' && b <= 'Z':
 			return lower
 		}
-		return upper || lower || !isBase64Mark(b) && !(plus && b == ' ')
+		return upper || lower || !isBase64Mark(b) && (!plus || b != ' ')
 	}
 	return (left || start == 0 || edge(text[start-1])) && (right || end == len(text) || edge(text[end]))
 }
@@ -286,6 +295,15 @@ func isBase64Mark(b byte) bool { return b == '+' || b == '/' || b == '-' || b ==
 
 func oneLetterCase(id string) bool {
 	return id == strings.ToUpper(id) || id == strings.ToLower(id)
+}
+
+// HeaderNameForDLP returns a header name as DLP should read it. Go rewrites the
+// letter case of a name to "Like-This", which makes a key in it look scrambled.
+func HeaderNameForDLP(name string) string {
+	if lower := strings.ToLower(name); HoldsAWSAccessKeyID(lower) {
+		return lower
+	}
+	return name
 }
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that

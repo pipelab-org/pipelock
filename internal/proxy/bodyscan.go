@@ -3893,12 +3893,13 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		// header names like X-AKIA1234). No noisy prefix skip: agents
 		// (unlike browsers) control all header names, including Sec-*.
 		if bodyCfg.HeaderMode == config.HeaderModeAll {
-			result := sc.ScanTextForDLP(ctx, name)
+			readName := scanner.HeaderNameForDLP(name)
+			result := sc.ScanTextForDLP(ctx, readName)
 			observed.text(result)
-			addMatches(name, name, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
+			addMatches(name, readName, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
 			// Include header name in joined scan to catch secrets split
 			// across the name:value boundary (e.g., X-AKIA1234: EXAMPLE).
-			joinedValues = append(joinedValues, joinedHeaderValue{name, name})
+			joinedValues = append(joinedValues, joinedHeaderValue{readName, readName})
 		}
 
 		for _, v := range values {
@@ -3921,7 +3922,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			// split across the header name:value boundary.
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
 				combined := name + scanVal
-				combinedResult := sc.ScanTextForDLP(ctx, combined)
+				combinedResult := sc.ScanTextForDLP(scanner.WithJoinedText(ctx, name, scanVal), combined)
 				observed.text(combinedResult)
 				addMatches(name, scanVal, requestPolicyDLPMatches(combinedResult, bodyCfg.PatternActions))
 			}

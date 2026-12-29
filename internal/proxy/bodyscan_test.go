@@ -3405,6 +3405,22 @@ func TestScanRequestHeaders_AllowlistedHost(t *testing.T) {
 	}
 }
 
+// Go rewrites the letter case of a header name, so a key in one arrives neither
+// in capitals nor in lowercase.
+func TestScanRequestHeaders_KeyInName(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	for _, name := range []string{"X-" + "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "IOSFODNN7EXAMPLE", "X-" + "AKIA" + "IOSFODNN7EXAMPLE" + "-Id"} {
+		headers := http.Header{}
+		headers.Set(name, "1")
+		if result := scanRequestHeaders(context.Background(), headers, cfg, sc); result == nil || result.Clean {
+			t.Errorf("no finding for a key in the header name %q", http.CanonicalHeaderKey(name))
+		}
+	}
+}
+
 // TestScanRequestHeaders_NameValueBoundarySplit verifies that a secret split
 // across a header name and its value is caught via the joined scan in all mode.
 func TestScanRequestHeaders_NameValueBoundarySplit(t *testing.T) {
@@ -3417,7 +3433,7 @@ func TestScanRequestHeaders_NameValueBoundarySplit(t *testing.T) {
 	// The key prefix goes into the header name, the rest into the value.
 	// Individual scans won't match, but joined scan should.
 	headers := http.Header{}
-	headers.Set("X-"+"AKIA"+"IOSFODNN", "7EXAMPLE"+"ABCDEFGH")
+	headers.Set("X-"+"AKIA"+"IOSFODNN", "7EXAMPLE")
 
 	result := scanRequestHeaders(context.Background(), headers, cfg, sc)
 	if result == nil || result.Clean {
@@ -4333,7 +4349,7 @@ func TestScanRequestBody_MultipartBinaryWithMetadata(t *testing.T) {
 	boundary := testMultipartBoundary
 	// Binary part (image/png) with secret in form name.
 	body := "--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "ABCDEFGH\"; filename=\"photo.png\"\r\n" +
+		"Content-Disposition: form-data; name=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "\"; filename=\"photo.png\"\r\n" +
 		"Content-Type: image/png\r\n\r\n" +
 		"\x89PNG\r\n\x1a\n\r\n" +
 		"--" + boundary + "--\r\n"

@@ -89,6 +89,8 @@ func awsKeyForms() []struct {
 		{"split by dots", func(k string) string { return "lookup " + k[:6] + "." + k[6:13] + "." + k[13:] + ".evil.example" }, true},
 		{"scope of a signed request", func(k string) string { return "Credential=" + k + "/20261228/us-east-1/s3/aws4_request" }, true},
 
+		{"two keys with nothing between", func(k string) string { return k + "AKIA" + "Q9W8E7R6T5Y4U3I2" }, true},
+
 		{"beside a digit", func(k string) string { return "7" + k }, false},
 		{"beside a capital letter", func(k string) string { return "X" + k }, false},
 		{"inside a longer run of capitals", func(k string) string { return k + "QRS2" }, false},

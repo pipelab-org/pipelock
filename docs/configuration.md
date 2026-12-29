@@ -1346,7 +1346,7 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 
 #### AWS access key IDs
 
-`AWS Access ID` finds an access key ID that stands alone: `AKIA` (long-term) or `ASIA` (temporary) and 16 more letters or digits, the 20 characters of the IDs AWS publishes. The end of the text, a space, a line break, an escaped line break, punctuation and a letter in the other case all count as an edge.
+`AWS Access ID` finds an access key ID that stands alone: `AKIA` (long-term) or `ASIA` (temporary) and 16 more letters or digits, the 20 characters of the IDs AWS publishes. The end of the text, a space, a line break, an escaped line break, punctuation, a letter in the other case and another key ID all count as an edge.
 
 | How the ID is written | Found |
 |---|---|
