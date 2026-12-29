@@ -126,7 +126,9 @@ func startTestProxyServer(t *testing.T, ln net.Listener, handler http.Handler) f
 	stop := func() {
 		once.Do(func() {
 			cancel()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
+			// Shutdown keeps a connection that never sent a request for five seconds,
+			// so the limit has to be longer than that.
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), testwait.Deadline(10*time.Second))
 			defer shutdownCancel()
 			if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				t.Errorf("shutdown proxy: %v", err)

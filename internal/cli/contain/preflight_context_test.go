@@ -430,8 +430,8 @@ func TestDoctorNodeProxyProcess(t *testing.T) {
 		closed              bool
 	}{
 		{"success", statusPass, classNone, http.StatusOK, false},
-		{"policy response", statusFail, classPolicy, http.StatusServiceUnavailable, false},
-		{"connection failure", statusFail, classProxyCompat, http.StatusOK, true},
+		{"HTTP error", statusFail, classNone, http.StatusServiceUnavailable, false},
+		{"connection failure", statusFail, classNone, http.StatusOK, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32

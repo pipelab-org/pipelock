@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -39,7 +41,13 @@ func TestRequiredResponseReceiptAfterAdmission(t *testing.T) {
 					cfg.ResponseScanning.SSEStreaming.Enabled = true
 					cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
 					sc := scanner.MustNew(cfg)
-					p, err := New(cfg, f.p.logger, sc, f.p.metrics, WithRecorder(f.rec), WithReceiptEmitter(f.p.receiptEmitterPtr.Load()), WithV2ReceiptEmitter(f.p.v2EmitterPtr.Load()))
+					var logs bytes.Buffer
+					logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer logger.Close()
+					p, err := New(cfg, logger, sc, f.p.metrics, WithRecorder(f.rec), WithReceiptEmitter(f.p.receiptEmitterPtr.Load()), WithV2ReceiptEmitter(f.p.v2EmitterPtr.Load()))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -108,6 +116,9 @@ func TestRequiredResponseReceiptAfterAdmission(t *testing.T) {
 					delivered := strings.Contains(w.Body.String(), "ordinary text")
 					if delivered == outage {
 						t.Fatalf("response delivered after required v2 retired: status=%d body=%s", w.Code, w.Body.String())
+					}
+					if outage {
+						requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 					}
 					if reverseOutcome != nil && shape == "sse warn" && outage {
 						reverseOutcome.mu.Lock()

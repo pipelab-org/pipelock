@@ -601,6 +601,13 @@ func (rp *ReverseProxyHandler) recordReceiptEmitterUnavailable(opts receipt.Emit
 	return errReceiptEmitterUnavailable
 }
 
+func (rp *ReverseProxyHandler) logResponseReceiptBlock(actx audit.LogContext, err error) {
+	rp.recordRequiredReceiptBlock(err, TransportReverse)
+	if rp != nil && rp.logger != nil {
+		rp.logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
+}
+
 func (rp *ReverseProxyHandler) recordRequiredReceiptBlock(err error, transport string) {
 	if rp == nil || rp.metrics == nil {
 		return
@@ -2145,6 +2152,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
 		ctx, cancel := context.WithCancelCause(r.Context())
 		delivery.cancel = cancel
+		delivery.auditLogger = rp.logger
+		delivery.auditContext = newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
 		r = r.WithContext(ctx)
 		defer cancel(nil)
 	}
@@ -3120,7 +3129,8 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	}
 	confirmReverseDecision := func(opts receipt.EmitOpts) bool {
 		if err := rp.confirmResponseDecision(cfg, withReceiptShard(opts, receiptShardFromContext(resp.Request.Context())), resp.Request.Context()); err != nil {
-			rp.recordRequiredReceiptBlock(err, TransportReverse)
+			actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
+			rp.logResponseReceiptBlock(actx, err)
 			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return false
@@ -3559,7 +3569,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context())))
 				if cfg.FlightRecorder.RequireReceipts {
 					if err := rp.confirmResponseDecision(cfg, evidence, resp.Request.Context()); err != nil {
-						rp.recordRequiredReceiptBlock(err, TransportReverse)
+						rp.logResponseReceiptBlock(actx, err)
 						replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 						recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 						return nil
@@ -3830,6 +3840,10 @@ responseScanning:
 				},
 			},
 		}
+		var delivery *v3DeliveryWriter
+		if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok {
+			delivery = effect.delivery
+		}
 		onComplete := func(err error) {
 			// Record the final finding state once the scan is done. An
 			// IsSSEStreamFinding error (block mode) adds its kinds here; inline
@@ -3842,6 +3856,7 @@ responseScanning:
 			}
 			if errors.Is(err, mcp.ErrReceiptRequired) {
 				rp.recordRequiredReceiptBlock(err, TransportReverse)
+				delivery.logStreamReceiptBlock(resp.Request.Context(), rp.logger, actx, err)
 				recordReverseOutcome(resp.StatusCode, -1, receiptEmissionFailedLayer)
 				return
 			}
@@ -3860,7 +3875,7 @@ responseScanning:
 			}
 			if IsSSEStreamScanError(err) {
 				reason := "response scan failed: " + err.Error()
-				rp.logger.LogError(actx, fmt.Errorf("%s", reason))
+				delivery.logStreamScanError(rp.logger, actx, reason)
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
 				emitReverseStreamReceipt(receipt.EmitOpts{
 					ActionID:  actionID,
@@ -3958,11 +3973,11 @@ responseScanning:
 			return clientCanceledResponseRead()
 		}
 		// Fail-closed: can't read body, can't scan it.
-		reason := "response scan failed: response read error"
+		reason := responseReadErrorReason
 		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
-		rp.logger.LogError(actx, fmt.Errorf("%s", reason))
+		logResponseScanError(rp.logger, actx, reason)
 		emitReverseReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -4397,7 +4412,7 @@ responseScanning:
 	}
 	if result.Failed() {
 		reason := "response scan failed: " + result.ScanError
-		rp.logger.LogError(actx, fmt.Errorf("%s", reason))
+		logResponseScanError(rp.logger, actx, reason)
 		emitReverseReceipt(receipt.EmitOpts{
 			ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
 			Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent,
@@ -4460,7 +4475,7 @@ responseScanning:
 	} else {
 		err := rp.confirmResponseDecision(cfg, decisionReceipt, resp.Request.Context())
 		if err != nil {
-			rp.recordRequiredReceiptBlock(err, TransportReverse)
+			rp.logResponseReceiptBlock(actx, err)
 			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return nil

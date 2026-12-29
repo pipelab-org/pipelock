@@ -68,6 +68,8 @@ const (
 	AuditScannerUnavailable                = "scanner_unavailable"
 	AuditMediationEnvelope                 = "mediation_envelope"
 	AuditReceiptEmission                   = "receipt_emission"
+	AuditResponseReceiptFailed             = "receipt_emission_failed"
+	AuditResponseScanError                 = "response_scan_error"
 	AuditReverseSubmit                     = "reverse_proxy_submit"
 	AuditA2AHeader                         = "a2a_header"
 	AuditA2AResponse                       = "a2a_response"
@@ -97,6 +99,8 @@ const (
 	UnboundPartialResponseReason     = "unbound partial response; request the complete resource"
 	UnboundNotModifiedResponseReason = "unbound not-modified response; request the complete resource"
 	WebSocketCapacityReason          = "too many active WebSocket connections"
+	EgressPolicyReloadedReason       = "egress policy reloaded; reconnect required"
+	WebSocketEvidenceReason          = "WebSocket evidence unavailable"
 )
 
 // IncompleteFileGovernedSuffix is the terminal clause of an unread-upload
@@ -273,7 +277,9 @@ const (
 	redactionOperatorKnob                  = "The requested redaction could not be applied safely. Correct the redaction profile or input and retry; there is no exemption knob because forwarding the unredacted payload would leak the protected value."
 	scannerUnavailableOperatorKnob         = "Scanner acquisition failed closed during a reload/runtime transition. Restore scanner health or correct the rejected configuration and retry; there is no policy exemption for running without a scanner."
 	mediationEnvelopeOperatorKnob          = "The mediation envelope could not be built, injected, signed, or verified safely. Check `mediation_envelope.actor_format` and `trust_domain`, then the configured signing key or inbound trust material as applicable; retry after correcting the failed step."
-	receiptEmissionOperatorKnob            = "Required receipt emission failed closed. Restore the configured receipt sink/key and retry; there is no bypass knob while receipt-required enforcement is active."
+	receiptEmissionOperatorKnob            = "Pipelock stopped the request because it could not write a receipt or evidence that it must keep. If the destination may already have been contacted, check it before repeating the action. Then check that the storage works, that the signing key is available, and that any evidence run matches the current policy and is authorized for this request. No setting bypasses this while receipts are required."
+	responseReceiptFailedOperatorKnob      = "Pipelock stopped the response because it could not write its receipt. Check the destination before repeating the action, because the request may have taken effect. Then restore the receipt storage or signing key."
+	responseScanErrorOperatorKnob          = "Pipelock stopped the response because it could not finish checking it. Check the destination before repeating the action, because the request may have taken effect. The reason says what stopped the check. No exception setting applies, because the check never finished."
 	reverseSubmitOperatorKnob              = "Correct the submission to the configured `reverse_proxy` submit profile. This admission gate consults only `reverse_proxy.allowed_methods`, `reverse_proxy.allowed_paths`, and the effective minimum of `reverse_proxy.max_body_bytes` and `request_body_scanning.max_body_bytes`. Raw-path canonicality failures have no exemption."
 	tlsFailureOperatorKnob                 = "Correct the TLS handshake, certificate, or authority mismatch at the client/upstream and retry. These checks fail closed and have no per-request exemption; disabling TLS interception or SNI verification is a broad loss of visibility."
 
@@ -517,6 +523,8 @@ var remediationGuidance = map[string]RemediationGuidance{
 	AuditScannerUnavailable:                {OperatorKnob: scannerUnavailableOperatorKnob, Immutable: true, AgentReason: auditRuntimeAgentReason},
 	AuditMediationEnvelope:                 {OperatorKnob: mediationEnvelopeOperatorKnob, AgentReason: auditRuntimeAgentReason},
 	AuditReceiptEmission:                   {OperatorKnob: receiptEmissionOperatorKnob, AgentReason: auditRuntimeAgentReason},
+	AuditResponseReceiptFailed:             {OperatorKnob: responseReceiptFailedOperatorKnob, AgentReason: auditRuntimeAgentReason},
+	AuditResponseScanError:                 {OperatorKnob: responseScanErrorOperatorKnob, AgentReason: auditRuntimeAgentReason},
 	AuditReverseSubmit:                     {OperatorKnob: reverseSubmitOperatorKnob, AgentReason: auditPolicyAgentReason},
 	AuditFrozenTool:                        {OperatorKnob: airlockOperatorKnob, AgentReason: auditPolicyAgentReason},
 	AuditA2AHeader:                         {OperatorKnob: a2aScanOperatorKnob, AgentReason: auditContentAgentReason},
@@ -1147,6 +1155,20 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	case ScannerSubdomainEntropy:
 		if g, ok := subdomainReasonGuidance(reason); ok {
 			return g, true
+		}
+		return GuidanceFor(label)
+	case AuditReceiptEmission:
+		switch reason {
+		case EgressPolicyReloadedReason:
+			return RemediationGuidance{
+				OperatorKnob: "The connection was opened under an older policy. Reconnect and send the request again.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		case WebSocketEvidenceReason:
+			return RemediationGuidance{
+				OperatorKnob: "Pipelock must record evidence for this connection and could not. Reconnect, because the policy may have changed. If it still fails, check that the evidence storage works and that its authorization covers this connection. Check what the destination received before sending messages again.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
 		}
 		return GuidanceFor(label)
 	case AuditKillSwitch:

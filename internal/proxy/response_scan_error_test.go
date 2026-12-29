@@ -6,6 +6,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -87,6 +88,7 @@ func TestResponseScanCancellationIsAnErrorAcrossHTTPHandlers(t *testing.T) {
 			if !strings.Contains(logs.String(), "response scan failed") {
 				t.Fatalf("scan error missing: %s", logs.String())
 			}
+			requireOneBlockedLine(t, logs.String(), scanner.AuditResponseScanError)
 			for _, forbidden := range []string{"response scan detected prompt injection", "context_canceled", "T1059", "suppress:"} {
 				if strings.Contains(logs.String(), forbidden) {
 					t.Fatalf("error misclassified as %q: %s", forbidden, logs.String())
@@ -155,12 +157,36 @@ func TestResponseScanCancellationDispositionByTransport(t *testing.T) {
 				return
 			} else {
 				assertScanErrorEvidence(t, obs, rph)
+				requireOneBlockedLine(t, logs.String(), scanner.AuditResponseScanError)
 			}
 			if !strings.Contains(logs.String(), "response scan failed") || strings.Contains(logs.String(), "context_canceled") || strings.Contains(logs.String(), "prompt injection") {
 				t.Fatalf("scan failure not classified as error: %s", logs.String())
 			}
 		})
 	}
+}
+
+// requireOneBlockedLine checks that a refusal can be found by its request ID:
+// the audit log holds exactly one blocked line for it, under the given check.
+func requireOneBlockedLine(t *testing.T, logs, check string) map[string]any {
+	t.Helper()
+	found := 0
+	var matched map[string]any
+	for _, line := range strings.Split(logs, "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
+			continue
+		}
+		found++
+		matched = entry
+		if entry["scanner"] != check {
+			t.Errorf("blocked line names %v, want %s", entry["scanner"], check)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("blocked lines = %d, want 1:\n%s", found, logs)
+	}
+	return matched
 }
 
 func assertScanErrorEvidence(t *testing.T, obs *reverseDLPRecordObserver, rph *receiptProxyHelper) {

@@ -293,6 +293,8 @@ func TestWebSocketEgressEvidenceRequiredHandshake(t *testing.T) {
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	assertWSHandshakeStatus(t, f.addr, addr, http.StatusServiceUnavailable)
 	// This refusal carries no reason header. The listener still counts it.
+	logger, logs, _ := identityAuditLogger(t)
+	f.p.logger = logger
 	var activity ListenerActivity
 	activity.Start()
 	w := httptest.NewRecorder()
@@ -300,6 +302,7 @@ func TestWebSocketEgressEvidenceRequiredHandshake(t *testing.T) {
 	if got := activity.Snapshot(); w.Code != http.StatusServiceUnavailable || got.WebSockets != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil {
 		t.Fatalf("evidence refusal: status=%d counts=%+v last=%+v", w.Code, got.WebSockets, got.LastDecision)
 	}
+	requireOneBlockedLine(t, logs.String(), blockLayerReceiptEmission)
 	run := f.start(t, "unavailable")
 	// Trigger a terminal writer fault (closed recorder) rather than a
 	// report-only interruption so required-mode handshakes fail closed with 503.
@@ -328,6 +331,8 @@ func TestWebSocketEgressEvidenceRejectedWriter(t *testing.T) {
 			f.cfg.Authorize = func(egressevidence.Decision) bool { return false }
 			run := f.start(t, name)
 			if required {
+				logger, logs, _ := identityAuditLogger(t)
+				f.p.logger = logger
 				backend, _, delivered, done := websocketBoundaryBackend(t)
 				f.backend = backend
 				c := f.dial(t)
@@ -339,6 +344,7 @@ func TestWebSocketEgressEvidenceRejectedWriter(t *testing.T) {
 					t.Fatalf("expected refusal, got %v, %v", frame.Header, err)
 				}
 				assertWebSocketBoundaryBackendReceivedNothing(t, delivered, done)
+				requireOneBlockedLine(t, logs.String(), blockLayerReceiptEmission)
 			} else if wsEvidenceEcho(t, f.dial(t), wsMarker) != wsMarker {
 				t.Fatal("best effort interrupted delivery")
 			}

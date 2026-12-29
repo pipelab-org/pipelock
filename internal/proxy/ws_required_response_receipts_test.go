@@ -15,6 +15,7 @@ import (
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -94,12 +95,19 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
+						var logs bytes.Buffer
+						logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer logger.Close()
+						p.logger = logger
 						var wire bytes.Buffer
 						payload := []byte("ordinary text POLICY_MARKER rest")
 						if opcode == ws.OpBinary {
 							payload = buildValidPNG([]byte("Description\x00metadata-marker"))
 						}
-						err := wsutil.WriteServerMessage(&wire, opcode, payload)
+						err = wsutil.WriteServerMessage(&wire, opcode, payload)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -139,6 +147,7 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 						}
 						want := failure == "healthy" || failure == "optional"
 						if !want {
+							requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
 							fields := assertPolicyCloseRequestID(t, sink.output.Bytes(), "response_receipt_failed", relay.requestID)
 							if grouped {
 								_, retry := fields["retry"]

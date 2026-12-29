@@ -12,43 +12,80 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 type v3DeliveryWriter struct {
 	http.ResponseWriter
-	admissionID string
+	admissionID  string
+	auditLogger  *audit.Logger
+	auditContext audit.LogContext
 	// activity is nil on surfaces without a listener decision.
 	activity *handlerDecision
 	// Only the forward audit needs the size of a replacement on denial.
 	forwardRefusal *responseDeliveryWriter
 
-	proxy    *Proxy
-	cfg      *config.Config
-	request  *http.Request
-	options  receipt.EmitOpts
-	token    *proxyEffectToken
-	card     *proxyEffectToken
-	denied   error
-	writeErr error
-	status   int
-	length   int64
-	written  int64
-	framed   bool
-	hijacked bool
-	cancel   context.CancelCauseFunc
+	proxy       *Proxy
+	cfg         *config.Config
+	request     *http.Request
+	options     receipt.EmitOpts
+	token       *proxyEffectToken
+	card        *proxyEffectToken
+	denied      error
+	writeErr    error
+	status      int
+	length      int64
+	written     int64
+	framed      bool
+	hijacked    bool
+	blockLogged atomic.Bool
+	cancel      context.CancelCauseFunc
+}
+
+// v3Delivery returns the v3 delivery writer behind w, or nil for other formats.
+func v3Delivery(w http.ResponseWriter) *v3DeliveryWriter {
+	delivery, _ := w.(*v3DeliveryWriter)
+	return delivery
+}
+
+// logBlockOnce writes the one blocked line for a response. The delivery writer
+// and the stream scan can both see the same refusal, in either order. A nil
+// writer has no second path.
+func (w *v3DeliveryWriter) logBlockOnce(logger *audit.Logger, actx audit.LogContext, layer, reason string) {
+	if logger != nil && (w == nil || w.blockLogged.CompareAndSwap(false, true)) {
+		logger.LogBlocked(actx, layer, reason)
+	}
+}
+
+// logStreamReceiptBlock records a stream stopped because its receipt could not
+// be written, unless the client had already left.
+func (w *v3DeliveryWriter) logStreamReceiptBlock(ctx context.Context, logger *audit.Logger, actx audit.LogContext, err error) {
+	if !receiptClientCanceled(ctx, err) {
+		w.logBlockOnce(logger, actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
+}
+
+// logStreamScanError is logResponseScanError for a stream.
+func (w *v3DeliveryWriter) logStreamScanError(logger *audit.Logger, actx audit.LogContext, reason string) {
+	logger.LogError(actx, errors.New(reason))
+	w.logBlockOnce(logger, actx, scanner.AuditResponseScanError, reason)
 }
 
 func (p *Proxy) startReceiptDelivery(w http.ResponseWriter, r *http.Request, cfg *config.Config, source receipt.EmitOpts) (http.ResponseWriter, func()) {
 	if p == nil || !p.receiptEffects.enabled {
 		return w, func() {}
 	}
-	delivery := &v3DeliveryWriter{ResponseWriter: w, proxy: p, cfg: cfg, request: r, options: deliveryEffectOptions(source)}
+	delivery := &v3DeliveryWriter{
+		ResponseWriter: w, proxy: p, cfg: cfg, request: r, options: deliveryEffectOptions(source),
+		auditLogger: p.logger, auditContext: audit.NewRequestLogContext(source.RequestID),
+	}
 	return delivery, delivery.finish
 }
 
@@ -67,6 +104,7 @@ func (w *v3DeliveryWriter) admit(opts receipt.EmitOpts) (*proxyEffectToken, erro
 func (w *v3DeliveryWriter) deny(err error) {
 	w.activity.refuseDelivery(w.request.Context(), err)
 	w.denied = err
+	w.logStreamReceiptBlock(w.request.Context(), w.auditLogger, w.auditContext, err)
 	clear(w.Header())
 	if w.options.Transport == TransportReverse {
 		writeReverseProxyResponseReceiptRefusal(w.ResponseWriter, w.options.RequestID)
