@@ -26,26 +26,15 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// `pipelock contain doctor` is a live self-test for the contained agent's
-// runtime contract. Where `verify` proves the boundary is *installed*, doctor
-// proves common tooling can actually *work through* it — and, crucially, makes
-// the four failure classes distinguishable so a compatibility failure does not
-// read as "the agent is broken":
-//
-//	policy        — blocked because the request is dangerous (DLP/policy)
-//	proxy-compat  — the tool isn't proxy-compatible (ignores HTTPS_PROXY)
-//	local-context — Pipelock misclassified harmless local context
-//	infra         — infra protection tripped (DNS failure, gateway down)
-//
-// Each check reports pass/fail/skip/unknown plus an operator-readable remediation.
+// The client probes can establish failure without identifying its cause.
+// Use a class only when the check has evidence for that attribution.
 const (
 	classNone        = ""
-	classPolicy      = "policy"
 	classProxyCompat = "proxy-compat"
-	classLocalCtx    = "local-context"
 	classInfra       = "infra"
 )
 
@@ -554,7 +543,7 @@ func namespaceForwarderRemedy(unit, enabled, active string, port int) string {
 }
 
 // doctorResult is one check outcome. remediation is the operator's next step
-// on a non-pass; class places the outcome in one of the four block classes.
+// on a non-pass. The class is optional.
 type doctorResult struct {
 	status      string
 	detail      string
@@ -599,9 +588,9 @@ type doctorCheck struct {
 func allDoctorChecks() []doctorCheck {
 	return []doctorCheck{
 		{1, "gateway_health", "pipelock proxy reachable on loopback", checkGatewayHealth},
-		{2, "curl_through_proxy", "curl reaches an allowed host through the proxy", checkCurlThroughProxy},
-		{3, "python_through_proxy", "python reaches an allowed host through the proxy", checkPythonThroughProxy},
-		{4, "node_through_proxy", "node (with undici shim) reaches an allowed host through the proxy", checkNodeThroughProxy},
+		{2, "curl_through_proxy", "curl request with explicit proxy settings", checkCurlThroughProxy},
+		{3, "python_through_proxy", "request using pipelock-python", checkPythonThroughProxy},
+		{4, "node_through_proxy", "request using pipelock-node", checkNodeThroughProxy},
 		{5, "dns_failure_clean", "DNS failures surface as a clean proxy error, not a hang", checkDNSFailure},
 		{6, "raw_egress_blocked", "direct (proxy-bypassing) egress is blocked for the agent", checkRawEgressBlocked},
 		{7, "managed_chain_structure", "managed nftables chain has the installed structure (a definite agent bypass is a FAIL)", checkManagedChainStructure},
@@ -849,6 +838,15 @@ func (env *doctorEnv) curlProxyArgsWithWriteOut(url, writeOut string) []string {
 	}
 }
 
+// Some curl versions reject a missing CA file while reading their options.
+// Exit 2 covers other startup errors too, so require the option's name.
+func (env *doctorEnv) curlBundleRemedy(out string, code int) string {
+	if code == 77 || (code == 2 && strings.Contains(out, "--cacert")) {
+		return "check that the agent can read a valid CA bundle at " + env.caBundlePath + ". To rebuild it, run pipelock contain ca-refresh"
+	}
+	return ""
+}
+
 // trailingHTTPCode extracts curl's `-w %{http_code}` value, which is the last
 // whitespace-separated token (sudo/PAM warnings merged from stderr can precede
 // it). Returns (code, true) when a numeric code is present.
@@ -865,6 +863,41 @@ func trailingHTTPCode(out string) (int, bool) {
 }
 
 func is2xx3xx(code int) bool { return code >= 200 && code < 400 }
+
+// Show the built-in URL in full. A custom probe can carry private data in
+// the path or query, so identify its destination and point back to --url.
+func (env *doctorEnv) probeDestination() string {
+	if env.canaryURL == canaryURL {
+		return canaryURL
+	}
+	return destination.RedactURLContent(env.canaryURL, false) + " (see --url)"
+}
+
+// A client status alone doesn't identify who sent the response. A failed
+// CONNECT can likewise look the same to the client for a policy refusal and
+// an upstream connection error. Keep the failure without guessing its cause.
+func (env *doctorEnv) clientProbeResult(tool, route, out string, code int) doctorResult {
+	if code != 0 {
+		return fail(classNone,
+			fmt.Sprintf("%s request failed (exit %d): %s", tool, code, oneLine(out)),
+			"check the URL and gateway health (check 1). Look in the Pipelock logs for "+env.probeDestination()+". For HTTPS, also check certificate trust")
+	}
+	status, ok := trailingHTTPCode(out)
+	// Some servers send codes above 599. The client still received a response.
+	if !ok || status < 100 || status > 999 {
+		output := oneLine(out)
+		if output == "" {
+			output = "no output"
+		}
+		return fail(classInfra, fmt.Sprintf("%s produced no valid HTTP status code: %s", tool, output),
+			"check the client installation and its output, then rerun the check")
+	}
+	if !is2xx3xx(status) {
+		return fail(classNone, fmt.Sprintf("%s received HTTP %d", tool, status),
+			"check Pipelock logs for a matching decision on "+env.probeDestination()+". Confirm the requested URL should return HTTP 2xx or 3xx")
+	}
+	return pass(fmt.Sprintf("HTTP %d via %s", status, route))
+}
 
 // ---------------------------------------------------------------------------
 // Check 1: gateway health
@@ -898,27 +931,16 @@ func checkCurlThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if isSudoTargetCommandMissing(out) {
 		return skip("curl not available for the agent", "install curl on the host")
 	}
-	// curl exit 60/77 == CA problem; the proxy MITM cert isn't trusted.
-	if code == 60 || code == 77 {
+	if code == 60 {
 		return fail(classInfra,
-			fmt.Sprintf("curl rejected the proxy TLS certificate (exit %d): %s", code, oneLine(out)),
-			"refresh the CA bundle: pipelock contain ca-refresh")
+			fmt.Sprintf("curl could not verify the TLS certificate (exit 60): %s", oneLine(out)),
+			"check the certificate for "+env.probeDestination()+" and the trusted CA bundle. If the Pipelock CA changed, run pipelock contain ca-refresh")
 	}
-	if code != 0 {
-		return fail(classProxyCompat,
-			fmt.Sprintf("curl through the proxy failed (exit %d): %s", code, oneLine(out)),
-			"confirm the proxy is up (check 1) and the CA bundle at "+env.caBundlePath+" is current")
+	if remedy := env.curlBundleRemedy(out, code); remedy != "" {
+		return fail(classInfra,
+			fmt.Sprintf("curl could not read the CA bundle (exit %d): %s", code, oneLine(out)), remedy)
 	}
-	httpCode, ok := trailingHTTPCode(out)
-	if !ok {
-		return fail(classInfra, "curl produced no HTTP status code", "re-run with: curl --proxy "+proxyURLFor(env.port)+" -v "+env.canaryURL)
-	}
-	if !is2xx3xx(httpCode) {
-		return fail(classPolicy,
-			fmt.Sprintf("proxy returned HTTP %d for %s", httpCode, env.canaryURL),
-			"the proxy reached upstream but returned a non-2xx/3xx status; check pipelock logs for a block decision")
-	}
-	return pass(fmt.Sprintf("HTTP %d via the proxy", httpCode))
+	return env.clientProbeResult("curl", "the proxy", out, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,18 +974,13 @@ func checkPythonThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if code == 127 || isSudoTargetCommandMissing(out) {
 		return skip("python3 (or the pipelock-python wrapper) is not installed", "install python3, then re-run")
 	}
-	if code != 0 {
-		return fail(classProxyCompat,
-			fmt.Sprintf("python through the proxy failed (exit %d): %s", code, oneLine(out)),
-			"use the pipelock-python wrapper, which forces HTTPS_PROXY + REQUESTS_CA_BUNDLE + SSL_CERT_FILE")
+	// A traceback from the wrapper can fill several screens after oneLine
+	// joins the stack frames. Keep the exception that explains the failure.
+	if code != 0 && strings.Contains(out, "Traceback (most recent call last):") {
+		out = strings.TrimSpace(out)
+		out = out[strings.LastIndexByte(out, '\n')+1:]
 	}
-	httpCode, ok := trailingHTTPCode(out)
-	if !ok || !is2xx3xx(httpCode) {
-		return fail(classPolicy,
-			fmt.Sprintf("python reached the proxy but got an unexpected status: %s", oneLine(out)),
-			"check pipelock logs for a block decision on "+env.canaryURL)
-	}
-	return pass(fmt.Sprintf("HTTP %d via the pipelock-python wrapper", httpCode))
+	return env.clientProbeResult("python", "the pipelock-python wrapper", out, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -994,18 +1011,7 @@ func checkNodeThroughProxy(ctx context.Context, env *doctorEnv) doctorResult {
 	if code == 127 || isSudoTargetCommandMissing(out) {
 		return skip("node (or the pipelock-node wrapper) is not installed", "install node, then re-run")
 	}
-	if code != 0 {
-		return fail(classProxyCompat,
-			fmt.Sprintf("node fetch through the proxy failed (exit %d): %s", code, oneLine(out)),
-			"node ignores HTTPS_PROXY for fetch() unless the undici shim is loaded; use the pipelock-node wrapper (NODE_OPTIONS=--require "+env.undiciShimPath+")")
-	}
-	httpCode, ok := trailingHTTPCode(out)
-	if !ok || !is2xx3xx(httpCode) {
-		return fail(classPolicy,
-			fmt.Sprintf("node reached the proxy but got an unexpected status: %s", oneLine(out)),
-			"check pipelock logs for a block decision on "+env.canaryURL)
-	}
-	return pass(fmt.Sprintf("HTTP %d via the pipelock-node wrapper (undici shim active)", httpCode))
+	return env.clientProbeResult("node", "the pipelock-node wrapper", out, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,16 +1064,20 @@ func checkDNSFailure(ctx context.Context, env *doctorEnv) doctorResult {
 			return pass(fmt.Sprintf("proxy CONNECT returned HTTP %d for the unresolvable host (upstream dial failed, curl exit %d)", connectCode, code))
 		}
 	}
+	remedy := dnsFailureRemedy(reason, layer)
 	observedReason := string(reason)
 	if headers == nil {
 		observedReason = "unavailable"
+		if advice := env.curlBundleRemedy(out, code); advice != "" {
+			remedy = advice
+		}
 	} else if len(reasons) == 0 {
 		observedReason = "none"
 	}
 	return unknown(
 		fmt.Sprintf("DNS-failure probe was inconclusive (curl exit %d, proxy CONNECT status %s, block reason %q, layer %q)",
 			code, formatObservedHTTPCode(connectCode, ok), observedReason, layer),
-		dnsFailureRemedy(reason, layer))
+		remedy)
 }
 
 // connectResponseHeaders reads the first response block (CONNECT), skipping
@@ -1222,8 +1232,8 @@ func checkRawEgressBlocked(ctx context.Context, env *doctorEnv) doctorResult {
 		return doctorResult{
 			status: statusPass,
 			detail: fmt.Sprintf("direct egress dial did not complete (curl exit %d, time_connect=0) and managed nftables DROP counter increased (%d -> %d); proxy-unaware tools fail here", code, before, after),
-			remediation: "a tool that 'can't reach the internet' is ignoring the proxy, NOT broken — " +
-				"run it via pipelock-curl / pipelock-python / pipelock-node, or export HTTPS_PROXY=" + proxyURLFor(env.port),
+			remediation: "for tools that ignore proxy settings, use pipelock-curl, pipelock-python or pipelock-node where applicable. " +
+				"For tools that honor HTTPS_PROXY, set HTTPS_PROXY=" + proxyURLFor(env.port),
 			class: classProxyCompat,
 		}
 	default:
@@ -1249,21 +1259,14 @@ func doctorCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Live self-test of the contained agent's runtime contract",
-		Long: `Run live checks proving common tooling can reach the internet THROUGH the
-Pipelock proxy from the contained pipelock-agent user, and that direct egress
-is blocked.
+		Long: `Run live checks of proxy connectivity, direct egress restrictions and
+the tools available to the contained agent. Run as root so doctor can
+run client checks as the agent.
 
-Unlike ` + "`verify`" + ` (which proves the boundary is installed), doctor proves the
-boundary is USABLE and makes failure classes distinguishable so a
-compatibility problem does not look like a broken agent:
-
-  policy        blocked because the request is dangerous
-  proxy-compat  the tool isn't proxy-compatible (ignores HTTPS_PROXY)
-  local-context Pipelock misclassified harmless local context
-  infra         infra protection tripped (DNS failure, gateway down)
-
-Each check reports pass/fail/skip plus the exact remediation. doctor never
-mutates state. Run it as root (it sudoes to the agent for the live probes).
+Checks 2–4 report the HTTP status or client error. A failed request alone
+doesn't tell you whether Pipelock blocked it or the tool ignored the proxy.
+Compare the result with Pipelock logs for the same request. When the cause
+is unclear, doctor omits the class and still reports the failure.
 
 Exit codes:
   0  All checks passed.
