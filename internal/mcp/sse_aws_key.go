@@ -13,7 +13,8 @@ import (
 )
 
 // sseAWSKeyTailBytes holds the values an unfinished key ID may be split over. It
-// is as long as the tail of the joined text, because escapes make a key longer.
+// is as long as the tail of the joined text, because escapes make a key longer. The
+// line breaks between the values come on top, as the joined text has none.
 const sseAWSKeyTailBytes = rollingTailSize
 
 // sseAWSKeys finds AWS access key IDs split over the values of a stream's event,
@@ -29,7 +30,15 @@ func lastValues(text string) string {
 	if len(text) <= sseAWSKeyTailBytes {
 		return text
 	}
-	cut := len(text) - sseAWSKeyTailBytes
+	cut := len(text)
+	for kept := 0; cut > 0 && kept < sseAWSKeyTailBytes; cut-- {
+		if text[cut-1] != '\n' {
+			kept++
+		}
+	}
+	if cut == 0 {
+		return text
+	}
 	if text[cut-1] == '\n' {
 		return text[cut:]
 	}

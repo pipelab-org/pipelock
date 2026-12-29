@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,6 +55,11 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 	first, second := key[:9], key[9:]
 	escaped := `\u0041` + key[1:]
 	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
+	padded := []string{"data: PREV"}
+	for chunk := range slices.Chunk([]byte("&#"+strings.Repeat("0", 4000)+"65;"+key[1:]), 32) {
+		padded = append(padded, "data: "+string(chunk))
+	}
+	padded = append(padded, "data: NEXT")
 	letters := []string{"data: NOISE"}
 	for _, letter := range key {
 		letters = append(letters, fmt.Sprintf("data: \\u%04x", letter))
@@ -87,6 +93,7 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 		"JSON escape cut by the data":     {stream("id: " + `\u00` + "\ndata: 41" + key[1:] + "\ndata: NEXT"), true},
 		"escape cut by two events":        {stream("data: PREV\ndata: &#6", "data: 5;"+key[1:9]+"\ndata: "+second+"\ndata: NEXT"), true},
 		"escaped letter by letter":        {stream(letters...), true},
+		"padded escape in small events":   {stream(padded...), true},
 		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
 		"ordinary events":                 {stream("event: content_block_delta\ndata: kiarostami", "event: media\ndata: siamese cats"), false},
 		"inside longer values":            {stream("data: NOISE" + first + "\ndata: " + second + "NEXT"), false},
@@ -218,5 +225,9 @@ func TestAWSKeyTailAtValueBoundary(t *testing.T) {
 	}
 	if lastValues("previous"+value) != strings.TrimPrefix(value, "fragment") {
 		t.Fatal("retained a partial word")
+	}
+	// The breaks between values take no room from the values.
+	if values := strings.Repeat(".\n", sseAWSKeyTailBytes); lastValues("..\n"+values) != values {
+		t.Fatal("counted the breaks between values")
 	}
 }
