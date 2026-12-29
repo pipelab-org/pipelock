@@ -635,6 +635,15 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 			}
 		}
 	}
+	// The decodings above start from the normalized text. A JSON escape is
+	// decoded in place, so a key ID it completes would be judged without the
+	// line breaks and invisible characters that stood beside it. Decode the
+	// text as it came in as well.
+	if !decodes.stopRequested() && text != cleaned {
+		if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text && MayHoldAWSAccessKeyID(decodes.normalizeUntracked(decoded)) {
+			matches = append(matches, decodes.matchDecodedCore(s, decoded, encodingJSONUnicode)...)
+		}
+	}
 	if len(matches) == 0 && !decodes.stopRequested() && (decodes == nil || !decodes.readableOnly) {
 		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
 	}

@@ -52,6 +52,11 @@ type awsKeyContext struct {
 	alnum      string              // the letters and digits of source, for a rebuilt view
 	sourceRuns map[string]struct{} // source candidates, including embedded ones
 	alnumRuns  map[string]struct{} // the same for alnum
+	// decoded is a rebuilt view as it was before normalization, when the caller
+	// has it. decodedKeys are the key IDs in it, once decodedRead is set.
+	decoded     string
+	decodedRead bool
+	decodedKeys map[string]struct{}
 }
 
 // withAWSKeySource returns p ready to judge candidates in a view of source,
@@ -79,34 +84,16 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 		view = awsKeyRebuilt
 	}
 	// Decode the separated pieces too, or a decoded join loses its seams.
-	if p.awsKeyID && decodes != nil && decodes.awsJoinSource != "" {
-		switch encoding {
-		case encodingURL:
-			if source == IterativeDecode(decodes.awsJoinText) {
-				marked := IterativeDecode(decodes.awsJoinSource)
-				if strings.ReplaceAll(marked, "\n", "") != strings.ReplaceAll(source, "\n", "") {
-					var ok bool
-					marked, ok = awsKeyDecodedJoin(decodes.awsJoinText, decodes.awsJoinSource, source, encoding)
-					if !ok {
-						return p
-					}
-				}
-				source, view = marked, awsKeyRebuilt
-			}
-		case encodingHTML:
-			decodedJoin, _ := decodeHTMLEntitiesChecked(decodes.awsJoinText)
-			if source == decodedJoin {
-				marked, _ := decodeHTMLEntitiesChecked(decodes.awsJoinSource)
-				if strings.ReplaceAll(marked, "\n", "") != strings.ReplaceAll(source, "\n", "") {
-					var ok bool
-					marked, ok = awsKeyDecodedJoin(decodes.awsJoinText, decodes.awsJoinSource, source, encoding)
-					if !ok {
-						return p
-					}
-				}
-				source, view = marked, awsKeyRebuilt
+	if decode := awsKeyJoinDecoder(encoding); decode != nil && p.awsKeyID && decodes != nil && decodes.awsJoinSource != "" && source == decode(decodes.awsJoinText) {
+		marked := decode(decodes.awsJoinSource)
+		if strings.ReplaceAll(marked, "\n", "") != strings.ReplaceAll(source, "\n", "") {
+			var ok bool
+			marked, ok = awsKeyDecodedJoin(decodes.awsJoinText, decodes.awsJoinSource, source, encoding)
+			if !ok {
+				return p
 			}
 		}
+		source, view = marked, awsKeyRebuilt
 	}
 	pattern := p.withAWSKeySource(source, view, decodes)
 	if pattern.awsKey != nil {
@@ -114,6 +101,24 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 		pattern.awsKey.junk = encoding == encodingURL && changed
 	}
 	return pattern
+}
+
+// awsKeyJoinDecoder returns the decoder of an encoding that is decoded in place,
+// so that the text around an escape stays in the decoded view. It returns nil
+// for any other encoding.
+func awsKeyJoinDecoder(encoding string) func(string) string {
+	switch encoding {
+	case encodingURL:
+		return IterativeDecode
+	case encodingHTML:
+		return func(text string) string {
+			decoded, _ := decodeHTMLEntitiesChecked(text)
+			return decoded
+		}
+	case encodingJSONUnicode:
+		return normalize.DecodeJSONUnicodeEscapes
+	}
+	return nil
 }
 
 // awsKeyDecodedJoin projects value boundaries through the existing escape
@@ -166,7 +171,11 @@ func (p *compiledPattern) withAWSKeyTarget(text, pieces string) *compiledPattern
 	if pieces == "" || pieces == text {
 		return p.withAWSKeySource(text, awsKeyNormalized, nil)
 	}
-	return p.withAWSKeySource(pieces, awsKeyRebuilt, nil)
+	pattern := p.withAWSKeySource(pieces, awsKeyRebuilt, nil)
+	if pattern.awsKey != nil {
+		pattern.awsKey.decoded = text
+	}
+	return pattern
 }
 
 // acceptsAWSKey reports whether the candidate at view[start:end] holds a key ID
@@ -197,8 +206,9 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 			return true
 		}
 		// A key that only decoding brought out isn't in the source at all, so
-		// its own edges decide.
-		if c.view == awsKeyRebuilt && alone() && !c.alnumHasKey(id) {
+		// its own edges decide. Normalization deleted line breaks and invisible
+		// characters from the view, and those are edges in the decoded text.
+		if c.view == awsKeyRebuilt && !c.alnumHasKey(id) && (alone() || c.decodedHasKey(id)) {
 			return true
 		}
 	}
@@ -224,6 +234,19 @@ func (c *awsKeyContext) alnumHasKey(id string) bool {
 		c.alnumRuns = awsKeyRuns(c.alnum)
 	}
 	_, ok := c.alnumRuns[id]
+	return ok
+}
+
+// decodedHasKey reports whether id stands alone in the view as it was before
+// normalization.
+func (c *awsKeyContext) decodedHasKey(id string) bool {
+	if c.decoded == "" {
+		return false
+	}
+	if !c.decodedRead {
+		c.decodedRead, c.decodedKeys = true, awsKeyIDsIn(c.decoded, c.plus)
+	}
+	_, ok := c.decodedKeys[id]
 	return ok
 }
 
