@@ -712,7 +712,6 @@ jobs:
   # but cannot write any main reads.
   test-unit-go126:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     name: test-${{ matrix.variant }} (1.26, ${{ matrix.shard }})
@@ -926,13 +925,8 @@ jobs:
     timeout-minutes: 68
     strategy:
       fail-fast: false
-      # Size for GitHub Team's 60 standard concurrent jobs:
-      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
-      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
-      # PR workflows. Those short jobs can queue initially; after they drain,
-      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
+      # Cap concurrency across both Go 1.27 race matrices so runners remain
+      # available for other pull requests.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
@@ -1263,13 +1257,8 @@ jobs:
     timeout-minutes: 68
     strategy:
       fail-fast: false
-      # Size for GitHub Team's 60 standard concurrent jobs:
-      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
-      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
-      # PR workflows. Those short jobs can queue initially; after they drain,
-      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
+      # Cap concurrency across both Go 1.27 race matrices so runners remain
+      # available for other pull requests.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
@@ -1355,7 +1344,6 @@ jobs:
 
   test-subprocess-coverage:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1397,7 +1385,6 @@ jobs:
   # the other.
   guard-conformance:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1738,7 +1725,6 @@ jobs:
 
   test-macos:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: macos-latest
     timeout-minutes: 10
@@ -1772,7 +1758,6 @@ jobs:
 
   test-macos-intel:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     # GitHub's x64 image labels: https://github.com/actions/runner-images#available-images
     runs-on: macos-26-intel
@@ -1820,7 +1805,6 @@ jobs:
   # break cannot return silently.
   test-windows:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
@@ -1892,7 +1876,6 @@ jobs:
 
   test-windows-arm64:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: windows-11-arm
     timeout-minutes: 15
@@ -1976,7 +1959,6 @@ jobs:
   # matrix remains the exhaustive lane.
   test-linux-arm64:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
@@ -2038,7 +2020,6 @@ jobs:
   # silently remove their implementations.
   test-unsupported-filesystems:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -2069,7 +2050,6 @@ jobs:
 
   lint:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -2099,7 +2079,6 @@ jobs:
   # side by side instead of back to back.
   lint-enterprise:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -2237,7 +2216,6 @@ jobs:
   # timeout budget.
   test-cross-target:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     name: test-cross-target (${{ matrix.target }})
@@ -2267,7 +2245,6 @@ jobs:
 
   helm:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2477,7 +2454,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
