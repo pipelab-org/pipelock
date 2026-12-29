@@ -247,8 +247,9 @@ type installEnv struct {
 	displayNumber                    int
 	preflightBinaryHash              string
 	archivedBackups                  map[string][]string
-	// Ownership undo needs the original file at each of these paths.
-	chownedFiles map[string]bool
+	// A failed install must put back both the live file and any backup
+	// that a later removal needs to restore the original.
+	preservePriorBackups bool
 
 	// A failed systemctl enable can still alter the unit's enabled state.
 	nftPersistEnableAttempted bool
@@ -612,11 +613,10 @@ func retryFailedWriteRestores(env *installEnv) error {
 	return errors.Join(errs...)
 }
 
-// backupCurrentToBak ensures path.bak contains path's current content. If a
-// prior path.bak exists and differs, it is rotated to
-// path.bak.archived-<RFC3339 UTC timestamp> first so upgrades keep history
-// without blocking reinstall. A matching backup can stand in for the
-// current file only if undo would leave the same owner and permissions.
+// backupCurrentToBak ensures path.bak contains path's current content.
+// Install rotates an existing backup to path.bak.archived-<RFC3339 UTC
+// timestamp> first. Standalone writes can reuse a matching backup if
+// undo would leave the same owner and permissions.
 func backupCurrentToBak(env *installEnv, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	// A new write supersedes any restore this attempt already made.
@@ -682,15 +682,15 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	if err != nil {
 		return "", fmt.Errorf("read backup %s: %w", bak, err)
 	}
-	// Reusing an equal backup would move it over the original on undo. Keep
-	// both files if their access differs. After the ownership step it can
-	// look the same, so also check the files that step recorded.
+	// Undo consumes the backup. Even if both files look identical, an
+	// earlier install may have saved this backup for a later removal.
+	// Ownership changes during setup can also hide an earlier difference.
 	live := strings.TrimSuffix(bak, ".bak")
 	liveInfo, err := env.lstat(live)
 	if err != nil {
 		return "", fmt.Errorf("stat %s: %w", live, err)
 	}
-	if !env.chownedFiles[bak] && !env.chownedFiles[live] && bytesEqual(bakData, current) &&
+	if !env.preservePriorBackups && bytesEqual(bakData, current) &&
 		sameFileAccess(liveInfo, info) && sameBackupAttributes(live, bak) {
 		return "", nil
 	}

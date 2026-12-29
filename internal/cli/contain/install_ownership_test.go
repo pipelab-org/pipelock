@@ -146,19 +146,21 @@ func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		liveOwned, backupOwned bool
-		failWrite              bool
+		skipChown, failWrite   bool
 	}{
 		{name: "both change"},
 		{name: "only live changes", backupOwned: true},
 		{name: "only backup changes", liveOwned: true},
 		{name: "failed write", failWrite: true},
+		{name: "same owner and access", skipChown: true},
+		{name: "same owner and access on write failure", skipChown: true, failWrite: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, _ := newFakeEnv(t)
-			// The write failure exercises both original files even on hosts
-			// without a second group. Only the chown calls are simulated.
+			// The matching pair and the interrupted write also run on hosts
+			// without a second group.
 			var proxy int
-			if !tc.failWrite {
+			if !tc.failWrite && !tc.skipChown {
 				proxy = installGroupFixture(t, env)
 			}
 			mustWriteFile(t, env.systemCABundlePath, "system\n")
@@ -180,28 +182,26 @@ func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 				}
 				before = append(before, info)
 			}
-			own := stepChownToProxy("config", func(e *installEnv) string { return e.configDir })
-			bundle := stepWriteCombinedCABundle()
-			if changed, err := own.apply(t.Context(), env); err != nil || !changed {
-				t.Fatalf("ownership changed=%t err=%v", changed, err)
+			var steps []step
+			if !tc.skipChown {
+				steps = append(steps, stepChownToProxy("config", func(e *installEnv) string { return e.configDir }))
 			}
+			interrupted := errors.New("interrupted install")
 			if tc.failWrite {
-				interrupted := errors.New("interrupted bundle write")
 				env.writeFile = func(string, []byte, os.FileMode) error { return interrupted }
-				if changed, err := bundle.apply(t.Context(), env); changed || !errors.Is(err, interrupted) {
-					t.Fatalf("failed bundle write changed=%t err=%v", changed, err)
-				}
-			} else {
-				if changed, err := bundle.apply(t.Context(), env); err != nil || !changed {
-					t.Fatalf("bundle changed=%t err=%v", changed, err)
+			}
+			steps = append(steps, stepWriteCombinedCABundle(), step{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+				if tc.failWrite {
+					t.Fatal("continued after a failed write")
 				}
 				assertFileContents(t, env.caBundlePath, []byte("system\naddition\n"))
-				if err := bundle.undo(t.Context(), env); err != nil {
-					t.Fatal(err)
-				}
+				return false, interrupted
+			}})
+			if err := runInstallSteps(t.Context(), env, steps); !errors.Is(err, interrupted) || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("expected interrupted install with a complete undo, got %v", err)
 			}
-			if err := own.undo(t.Context(), env); err != nil {
-				t.Fatal(err)
+			if !tc.skipChown && !strings.Contains(envOutput(env), "[ OK ] undo chown-config") {
+				t.Fatalf("ownership step did not run and undo: %s", envOutput(env))
 			}
 			for i, path := range paths {
 				after, err := os.Lstat(path)
@@ -214,6 +214,16 @@ func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 			if archives := backupArchives(t, env.caBundlePath); len(archives) != 0 {
 				t.Fatalf("unused backup after undo: %v", archives)
 			}
+			// A separate removal starts without the failed install's in-memory
+			// record. Without the previous .bak it would delete the original.
+			fresh, _, _ := newFakeEnv(t)
+			fresh.caBundlePath = env.caBundlePath
+			restore := actionRestorePath("combined CA bundle", func(e *installEnv) string { return e.caBundlePath })
+			if err := restore.undo(t.Context(), fresh); err != nil {
+				t.Fatal(err)
+			}
+			assertFileContents(t, env.caBundlePath, []byte("earlier\n"))
+			checkInstallGroup(t, env.caBundlePath, groups[1])
 		})
 	}
 }

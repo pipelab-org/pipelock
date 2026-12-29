@@ -265,6 +265,8 @@ Install and `reload-nft-rules` share the same chain observation check: only a fa
 
 If a step fails, `install` runs the undo steps in reverse order. For example, if validation rejects a configuration, setup restores the permissions it changed on existing directories and on matching files it reused. If the installer can't safely restore a file, such as one replaced during setup, it reports `rollback incomplete`. Check the reported paths before retrying.
 
+When setup backs up a file that already has a `.bak`, it archives the earlier backup even if the two files match. If setup fails, undo can then restore both files. A later `pipelock contain rollback` needs the backup to tell a pre-existing file from one that setup created.
+
 If a later step fails, setup tries to restore the owners and groups it changed under the configuration and data directories. Once setup has confirmed that the earlier service was running under the existing proxy account, it keeps the ownership changes that let that service restart. It reports this exception.
 
 Setup keeps new log entries and receipts. If an existing audit log or receipt stream of the managed service or the service it replaced grew, setup can undo an ownership change after checking that the file still starts with all its original bytes. For the earlier service, this covers its own files at the paths in the managed configuration that setup replaced. A relative receipt directory isn't covered.
