@@ -96,17 +96,17 @@ func stripAgentHint(u *url.URL) {
 }
 
 // redactedAgentName stands in for a self-declared agent name that holds a
-// secret.
-const redactedAgentName = "redacted"
+// secret. Brackets keep it distinct from accepted agent names.
+const redactedAgentName = "[redacted]"
 
 // withoutSecretName replaces a self-declared agent name that holds a secret.
 // The name goes into logs, receipts, session keys and signed actor labels, so it
 // is replaced once, before any of them reads it. The request keeps the original
 // header, and header scanning still sees it.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.Pointer[scanner.Scanner]) edition.AgentIdentity {
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.Pointer[scanner.Scanner], profileScanner *scanner.Scanner) edition.AgentIdentity {
 	var declared string
 	switch {
-	case id.Auth != envelope.ActorAuthSelfDeclared || scPtr == nil:
+	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
 		return id
 	case id.SelectionMethod == edition.SelectionHeader:
 		declared = r.Header.Get(AgentHeader)
@@ -115,8 +115,13 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.
 	default:
 		return id
 	}
+	if scPtr == nil {
+		id.Name = redactedAgentName
+		return id
+	}
 	sc := scPtr.Load()
 	if sc == nil {
+		id.Name = redactedAgentName
 		return id
 	}
 	release, ok := sc.BeginUse()
@@ -133,8 +138,25 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.
 	defer release()
 	// Check what was sent. The cleaned name is cut at a length limit, so it can
 	// hold part of a secret that no longer matches a pattern.
-	if !sc.ScanTextForDLPQuiet(r.Context(), declared).Clean {
+	if agentNameNeedsRedaction(r, sc, declared) {
 		id.Name = redactedAgentName
+		return id
+	}
+	if profileScanner != nil && profileScanner != sc {
+		releaseProfile, ok := profileScanner.BeginUse()
+		if !ok {
+			id.Name = redactedAgentName
+			return id
+		}
+		defer releaseProfile()
+		if agentNameNeedsRedaction(r, profileScanner, declared) {
+			id.Name = redactedAgentName
+		}
 	}
 	return id
+}
+
+func agentNameNeedsRedaction(r *http.Request, sc *scanner.Scanner, declared string) bool {
+	result := sc.ScanTextForDLPQuiet(r.Context(), declared)
+	return !result.Clean || len(result.InformationalMatches) != 0
 }
