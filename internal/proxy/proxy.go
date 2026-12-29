@@ -979,6 +979,9 @@ type FetchResponse struct {
 	Layer       string `json:"layer,omitempty"`
 	// ShieldRewrite is the client-visible summary for a Browser Shield body rewrite.
 	ShieldRewrite string `json:"shield_rewrite,omitempty"`
+	// RequestID is the ID recorded for a blocked fetch, matching the
+	// X-Pipelock-Request-ID header. The uniform block_all refusal omits it.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 const shieldRewriteHeader = "X-Pipelock-Shield-Rewrite"
@@ -5682,6 +5685,11 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w = p.eventLookupWriter(w)
+		// Only a proxied page load gets the block card. The handler's own
+		// endpoints, such as /fetch and /ws, keep their formats.
+		if r.URL.IsAbs() && r.URL.Host != "" {
+			w = withBlockCard(w, r)
+		}
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
 			if d := p.forwardKillSwitchDecision(r); d.Active {

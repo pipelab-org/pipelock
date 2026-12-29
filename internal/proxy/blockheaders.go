@@ -11,6 +11,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -111,9 +112,23 @@ func parseErrorFallback() blockreason.Info {
 
 // writeBlockedError adds machine-readable block metadata before writing the
 // framed diagnostic body with http.Error's text headers and trailing newline.
+// A browser navigation gets the static block card instead of the text.
 func writeBlockedError(w http.ResponseWriter, info blockreason.Info, body string, status int) {
 	info.SetHeaders(w.Header())
-	writeHTTPError(w, body, status)
+	if style := refusalStyleOf(w); style.htmlCard {
+		writeBlockCard(w, info, style, status)
+		return
+	}
+	writeHTTPError(w, withRequestReference(body, info.RequestID), status)
+}
+
+// withRequestReference appends the ID recorded for this block to a plain-text
+// refusal. An empty or malformed ID leaves the text as it was.
+func withRequestReference(body, requestID string) string {
+	if !receiptcontent.ValidRequestID(requestID) || strings.Contains(body, requestID) {
+		return body
+	}
+	return body + " [Pipelock ref: " + requestID + "]"
 }
 
 func setBodyBlockHint(w http.ResponseWriter, scannerLabel string) {
@@ -148,7 +163,8 @@ func setBodyResultHint(w http.ResponseWriter, scannerLabel, reason string) {
 // writeBlockedJSON is the fetch-handler analogue of writeBlockedError. The
 // fetch endpoint emits a JSON FetchResponse on every block via writeJSON;
 // this helper sets the X-Pipelock-Block-Reason header set first so the
-// JSON body and the response headers carry consistent block metadata.
+// JSON body and the response headers carry consistent block metadata,
+// including the request ID.
 //
 // Status is parameterized for forward compatibility even though every
 // current fetch block path passes 403. The unparam linter exception is
@@ -158,6 +174,9 @@ func setBodyResultHint(w http.ResponseWriter, scannerLabel, reason string) {
 //nolint:unparam // status arg kept for forward compat with non-403 block paths
 func writeBlockedJSON(w http.ResponseWriter, info blockreason.Info, status int, resp FetchResponse) {
 	info.SetHeaders(w.Header())
+	if resp.RequestID == "" && receiptcontent.ValidRequestID(info.RequestID) {
+		resp.RequestID = info.RequestID
+	}
 	writeJSON(w, status, resp)
 }
 
@@ -178,66 +197,107 @@ func (p *Proxy) eventLookupWriter(w http.ResponseWriter) http.ResponseWriter {
 }
 
 // newLookupHintStripper wraps w so blockreason.HeaderOperator is removed
-// before headers go out. The wrapper exposes http.Flusher and http.Hijacker
-// only when w does: code that type-asserts them must keep taking the same
-// branch it takes on the bare writer, such as a CONNECT on a writer that
-// cannot hijack answering 500 rather than failing silently.
+// before headers go out.
 func newLookupHintStripper(w http.ResponseWriter) http.ResponseWriter {
-	base := &lookupHintStripper{ResponseWriter: w}
+	return newRefusalWriter(w, refusalStyle{omitLookup: true})
+}
+
+// newRefusalWriter exposes http.Flusher and http.Hijacker only when w does:
+// code that type-asserts them must keep taking the same branch it takes on the
+// bare writer, such as a CONNECT on a writer that cannot hijack answering 500
+// rather than failing silently.
+func newRefusalWriter(w http.ResponseWriter, style refusalStyle) http.ResponseWriter {
+	base := &refusalWriter{ResponseWriter: w, style: style}
 	_, flusher := w.(http.Flusher)
 	_, hijacker := w.(http.Hijacker)
 	switch {
 	case flusher && hijacker:
-		return &lookupHintFlushHijacker{lookupHintStripper: base}
+		return &refusalFlushHijacker{refusalWriter: base}
 	case flusher:
-		return &lookupHintFlusher{lookupHintStripper: base}
+		return &refusalFlusher{refusalWriter: base}
 	case hijacker:
-		return &lookupHintHijacker{lookupHintStripper: base}
+		return &refusalHijacker{refusalWriter: base}
 	default:
 		return base
 	}
 }
 
-// lookupHintStripper removes blockreason.HeaderOperator before headers go out.
-type lookupHintStripper struct{ http.ResponseWriter }
+// refusalStyle is how one request's refusals are presented. The lookup command
+// is offered in the header and on the block card under the same flag, so the
+// card can never name a command the header withholds.
+type refusalStyle struct {
+	omitLookup bool // no JSON file holds the event, so the command would fail
+	htmlCard   bool // the client asked for a page
+}
 
-func (w *lookupHintStripper) strip() { w.Header().Del(blockreason.HeaderOperator) }
+// refusalStyleOf reads the style from the writers wrapped around w.
+func refusalStyleOf(w http.ResponseWriter) refusalStyle {
+	var style refusalStyle
+	for w != nil {
+		if styled, ok := w.(interface{ refusalStyle() refusalStyle }); ok {
+			found := styled.refusalStyle()
+			style.omitLookup = style.omitLookup || found.omitLookup
+			style.htmlCard = style.htmlCard || found.htmlCard
+		}
+		wrapped, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = wrapped.Unwrap()
+	}
+	return style
+}
 
-func (w *lookupHintStripper) WriteHeader(status int) {
+// refusalWriter carries the style and removes blockreason.HeaderOperator
+// before headers go out when the lookup command is omitted.
+type refusalWriter struct {
+	http.ResponseWriter
+	style refusalStyle
+}
+
+func (w *refusalWriter) refusalStyle() refusalStyle { return w.style }
+
+func (w *refusalWriter) strip() {
+	if w.style.omitLookup {
+		w.Header().Del(blockreason.HeaderOperator)
+	}
+}
+
+func (w *refusalWriter) WriteHeader(status int) {
 	w.strip()
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *lookupHintStripper) Write(p []byte) (int, error) {
+func (w *refusalWriter) Write(p []byte) (int, error) {
 	w.strip()
 	return w.ResponseWriter.Write(p)
 }
 
 // FlushError lets http.ResponseController flush through the wrapper.
-func (w *lookupHintStripper) FlushError() error {
+func (w *refusalWriter) FlushError() error {
 	w.strip()
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-func (w *lookupHintStripper) hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w *refusalWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.strip()
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-func (w *lookupHintStripper) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *refusalWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-type lookupHintFlusher struct{ *lookupHintStripper }
+type refusalFlusher struct{ *refusalWriter }
 
-func (w *lookupHintFlusher) Flush() { _ = w.FlushError() }
+func (w *refusalFlusher) Flush() { _ = w.FlushError() }
 
-type lookupHintHijacker struct{ *lookupHintStripper }
+type refusalHijacker struct{ *refusalWriter }
 
-func (w *lookupHintHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
+func (w *refusalHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
 
-type lookupHintFlushHijacker struct{ *lookupHintStripper }
+type refusalFlushHijacker struct{ *refusalWriter }
 
-func (w *lookupHintFlushHijacker) Flush() { _ = w.FlushError() }
+func (w *refusalFlushHijacker) Flush() { _ = w.FlushError() }
 
-func (w *lookupHintFlushHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w *refusalFlushHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.hijack()
 }

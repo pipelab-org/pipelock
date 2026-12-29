@@ -213,6 +213,23 @@ HTTP refusals use the v1 headers. WebSocket closes and MCP JSON-RPC errors can c
 | MCP HTTP / SSE | HTTP response headers for HTTP-level refusals. A JSON-RPC refusal can arrive with HTTP 200 or as an event. For a refused `resources/read` URL, check `error.data.block_reason` on the matching response. |
 | WebSocket | HTTP response headers when the handshake is refused before the client is upgraded; after the upgrade, the close-frame reason payload as a JSON document carrying the same fields (see below). |
 
+### Request ID in the refusal body
+
+The body of an HTTP refusal names the same ID as `X-Pipelock-Request-ID`, so a client that shows only the body still gives the operator something to look up:
+
+| Refusal | Where the ID appears |
+|---|---|
+| Fetch and reverse-proxy JSON | `request_id` |
+| Plain text (forward proxy, CONNECT, intercepted TLS, WebSocket handshake) | ` [Pipelock ref: <id>]` after the existing message |
+| Page load through the forward proxy, intercepted TLS or the reverse proxy | An HTML block card, described below |
+| MCP JSON-RPC error | `error.data.request_id`, and `[Pipelock ref: <id>]` after `error.message` |
+
+MCP errors carry the ID when local blocked-event logging is on, over stdio, HTTP and WebSocket, for both refused requests and withheld responses. When that logging appends to a JSON file, the message also asks the operator to run `pipelock explain event <id>`. If `error.data` isn't an object (for example `null`, an array, or a scalar), only `error.message` carries the ID, so clients can fall back to the message in those cases; when `error.data.request_id` is present, read that field rather than parsing the message.
+
+A client gets the block card when its `Accept` header names `text/html` and ranks it at least as high as `application/json` and `text/plain`. `*/*` alone doesn't count. CONNECT, `/fetch` and requests with an `Upgrade` header never get it. The card is static, with no scripts or external files, and its `Content-Security-Policy` blocks everything but its own inline style. It shows a general reason, the ID, and the lookup command when `X-Pipelock-Operator` is present. It never shows matched text, a pattern name or a policy rule. The status code and `X-Pipelock-*` headers are the same as for the other formats.
+
+A `block_all` refusal has no ID in any of these places. The JSON `503` that the kill switch returns for requests to Pipelock's own endpoints carries the ID in its headers only.
+
 ### WebSocket close-frame payload
 
 A WebSocket handshake refused before the client is upgraded gets an ordinary HTTP response with the block headers. That covers admission refusals and, when the client offers a subprotocol, a refused upstream destination, because the client is upgraded only after the upstream handshake. Once the client is upgraded, blocks happen via close frames, not response headers. The close-frame `Reason` field carries a UTF-8 JSON document with the same shape as the headers:
@@ -237,7 +254,7 @@ MCP stdio carries refusals in the JSON-RPC error envelope. For example, an allow
 ## Compatibility
 
 - Client-facing WebSocket closes for recorded blocks use the v1 JSON payload documented above. Clients must read `block_reason` instead of matching strings such as `kill switch active` or `injection detected`. Clients must also accept plain-text close reasons: oversized individual frames, compressed frames and invalid UTF-8 still use that format. Close status codes are unchanged: policy violations use 1008, fragment protocol errors use 1002, and oversized reassembled messages use 1009. Outside `block_all`, upstream-facing close reasons remain plain text; the audit event and receipt retain the specific diagnostic text, joined to the client payload by `request_id`.
-- Agents that ignore the header continue to work. The 403 status code and existing JSON body are unchanged.
+- Agents that ignore the header continue to work. The 403 status code and existing JSON fields are unchanged. `request_id` is an added field, and plain-text messages keep their text ahead of the added reference.
 - Agents that read the header but don't recognize a code or severity should fall back to "generic block" handling.
 - Adding a new reason code is an additive change. Removing or renaming a code is a breaking change requiring a version bump.
 

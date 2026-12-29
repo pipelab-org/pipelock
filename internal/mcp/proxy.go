@@ -460,7 +460,8 @@ func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json
 	size := int64(len(resp))
 	var writeErr error
 	if opts.receiptEffects.enabled {
-		writeErr = writeMCPDenial(opts, mcpResponseInspectionBlockAudit("response_timeout"), writer, resp)
+		writeErr = writeMCPDenial(opts, mcpResponseInspectionBlockAudit("response_timeout"), writer, &resp)
+		size = int64(len(resp))
 		if writeErr != nil {
 			size = -1
 		}
@@ -584,6 +585,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	// preserves raw line counting for user-facing diagnostics.
 	lineNum := 0
 	streamAdmission := opts.nativeAdmission
+	// A listener's request ID covers its whole response. Elsewhere each
+	// blocked message gets its own.
+	streamRequestID := opts.requestID
 	var eventAdmission receipt.EmitOpts
 	var trackedOutcome TrackedRequestOutcome
 	responsePending := false
@@ -638,7 +642,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 			denialWriter = earlyMCPV3ResponseWriter(opts, baseWriter, frame, logW, correlated)
 		}
-		if err := writeMCPDenial(opts, descriptor, denialWriter, outbound); err != nil {
+		if err := writeMCPDenial(opts, descriptor, denialWriter, &outbound); err != nil {
 			if correlated {
 				outcome.settle(logW, opts, "incomplete", -1, "response_not_delivered")
 				outcome.warnMissingToolReply(logW)
@@ -658,6 +662,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		writer = baseWriter
 		opts.WarnContext = baseWarnContext
 		opts.nativeAdmission = streamAdmission
+		opts.requestID = streamRequestID
 		line, err := reader.ReadMessage()
 		if opts.nativeSSE && err != nil && errors.Is(context.Cause(baseWarnContext), ael.ErrCapacity) {
 			return foundInjection, ael.ErrCapacity
@@ -880,7 +885,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				_, _ = fmt.Fprintf(logW, "pipelock: line %d: confused deputy: response has no correlatable ID\n", lineNum)
 				denialAudit = mcpCorrelationResponseDenialAudit()
 				resp := blockResponseReason(nil, "response has no correlatable ID (confused deputy)")
-				if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+				if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 					return foundInjection, fmt.Errorf("writing confused deputy block: %w", err)
 				}
 				continue
@@ -902,7 +907,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					}
 					denialAudit = mcpCorrelationResponseDenialAudit()
 					resp := blockResponseReason(blockID, "unsolicited response ID (confused deputy)")
-					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+					if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 						return foundInjection, fmt.Errorf("writing confused deputy block: %w", err)
 					}
 					continue
@@ -961,7 +966,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				return nil // Notifications have no request awaiting a response.
 			}
 			resp := blockResponseReason(frame.ID, "upstream response scan failed")
-			if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+			if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 				return fmt.Errorf("writing scan-error block response: %w", err)
 			}
 			emitTrackedOutcome("error", "response_scan_error", resp)
@@ -1006,17 +1011,20 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				m.RecordBlocked("mcp", "media_policy", 0, "")
 			}
 			if receiptEmitter != nil || opts.ReceiptGroup != nil {
+				evidence := receipt.EmitOpts{
+					ActionID:  receipt.NewActionID(),
+					Verdict:   config.ActionBlock,
+					Transport: opts.Transport,
+					Target:    target,
+					RequestID: requestID,
+					Layer:     "media_policy",
+					Pattern:   mediaResult.BlockReason,
+					Severity:  config.SeverityHigh,
+				}
+				opts.linkBlockedResponse(&evidence)
 				if _, emitErr := opts.emitReceiptDecision(MCPDecision{
-					Receipt: opts.withReceiptPolicyHash(receipt.EmitOpts{
-						ActionID:  receipt.NewActionID(),
-						Verdict:   config.ActionBlock,
-						Transport: opts.Transport,
-						Target:    target,
-						RequestID: requestID,
-						Layer:     "media_policy",
-						Pattern:   mediaResult.BlockReason,
-						Severity:  config.SeverityHigh,
-					}),
+					Receipt: opts.withReceiptPolicyHash(evidence),
+					denial:  &denialAudit,
 				}); emitErr != nil {
 					logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), config.ActionBlock)
 				}
@@ -1035,7 +1043,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				})
 			}
 			resp := blockMediaPolicyResponse(rpcID, mediaResult.BlockReason)
-			if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+			if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 				return foundInjection, fmt.Errorf("writing media policy block: %w", err)
 			}
 			emitTrackedOutcome("error", "media_policy", resp)
@@ -1046,7 +1054,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if emitErr := confirmMCPResponseEffect(logW, opts, trackedOutcome.Receipt, receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionStrip, Layer: "media_policy", Pattern: "image media rewritten", Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(frame.ID)}); emitErr != nil {
 				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 				resp := blockResponseReason(frame.ID, "receipt emission failed")
-				if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+				if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 					return foundInjection, fmt.Errorf("writing media receipt-failure block: %w", err)
 				}
 				emitTrackedOutcome("error", "receipt_emission_failed", resp)
@@ -1184,7 +1192,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						m.RecordBlocked("mcp", "provenance", 0, "")
 					}
 					resp := blockResponseReason(toolResult.RPCID, "tool provenance verification failed")
-					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+					if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 						return foundInjection, fmt.Errorf("writing provenance block: %w", err)
 					}
 					emitTrackedOutcome("error", "provenance", resp)
@@ -1285,7 +1293,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					} else {
 						toolListing.RefuseNamed(toolResult.Matches, nil)
 					}
-					_ = emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionBlock, trackedOutcome.Receipt)
+					var recordedDenial mcpDenialAudit
+					opts.ensureDenialRequestID()
+					_ = emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionBlock, trackedOutcome.Receipt, &recordedDenial)
 					blockReason := "tool poisoning detected in tools/list"
 					if toolResult.ResourceLimit != "" {
 						blockReason = "tools/list cannot be safely inspected: " + toolResult.ResourceLimit
@@ -1300,6 +1310,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					// Preserve the resolved enforcement cause before adaptive caller
 					// wording can replace the reply's explanation.
 					denialAudit = mcpToolResultDenialAudit(toolResult.ResourceLimit, blockReason)
+					denialAudit.recordedID, denialAudit.policyHash = recordedDenial.recordedID, recordedDenial.policyHash
 
 					// Refused tool definitions interrupt recovery without adding
 					// points; a refusal caused only by phrase rules leaves
@@ -1326,16 +1337,16 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						blockReason = strings.TrimPrefix(mcpAdaptiveBlockMessage(rec, adaptiveCfg, "tool_scanning", logW), "pipelock: ")
 					}
 					resp := blockResponseReason(toolResult.RPCID, blockReason)
-					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+					if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 						return foundInjection, fmt.Errorf("writing tool block: %w", err)
 					}
 					emitTrackedOutcome("error", "tool_poisoning", resp)
 					continue
 				}
-				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionWarn, trackedOutcome.Receipt); emitErr != nil && opts.legacyReceiptsRequired() {
+				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionWarn, trackedOutcome.Receipt, nil); emitErr != nil && opts.legacyReceiptsRequired() {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 					resp := blockResponseReason(toolResult.RPCID, "receipt emission failed")
-					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+					if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 						return foundInjection, fmt.Errorf("writing receipt-failure block: %w", err)
 					}
 					emitTrackedOutcome("error", "receipt_emission_failed", resp)
@@ -1379,12 +1390,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				// a clean event. Later gates (general response scanning,
 				// inventory reservation) can still refuse delivery, and record
 				// that themselves.
-				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionAllow, trackedOutcome.Receipt); emitErr != nil && opts.legacyReceiptsRequired() {
+				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionAllow, trackedOutcome.Receipt, nil); emitErr != nil && opts.legacyReceiptsRequired() {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 					captureToolScan(config.ActionBlock)
 					resolveToolInventory(config.ActionBlock)
 					resp := blockResponseReason(toolResult.RPCID, "receipt emission failed")
-					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+					if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 						return foundInjection, fmt.Errorf("writing receipt-failure block: %w", err)
 					}
 					emitTrackedOutcome("error", "receipt_emission_failed", resp)
@@ -1477,7 +1488,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if baselineReceiptErr != nil {
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 			resp := blockResponseReason(frame.ID, "receipt emission failed")
-			if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+			if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 				return foundInjection, fmt.Errorf("writing card receipt-failure block: %w", err)
 			}
 			emitTrackedOutcome("error", "receipt_emission_failed", resp)
@@ -1695,6 +1706,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			Pattern:   pattern,
 			Severity:  config.SeverityHigh,
 		})
+		opts.linkBlockedResponse(&originalReceiptOpts)
 		originalReceiptOpts = withMCPResponseShard(trackedOutcome.Receipt, originalReceiptOpts)
 		if !originalReceiptOpts.ShardSelected && opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
 			originalReceiptOpts = opts.ReceiptGroup.Shards.Admit(originalReceiptOpts)
@@ -1702,9 +1714,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if effectiveAction == config.ActionBlock {
 			refuseToolList(toolResult.Matches, nil)
 		}
+		// The denial's audit descriptor is chosen after the receipts are
+		// written, so collect the recorded action here.
+		var recordedDenial mcpDenialAudit
 		_, emitErr := opts.emitReceiptDecision(MCPDecision{
 			Receipt:        originalReceiptOpts,
 			RequireReceipt: opts.legacyReceiptsRequired() && effectiveAction != config.ActionBlock,
+			denial:         &recordedDenial,
 		})
 		receiptFailureBlock := false
 		originalReceiptPersisted := emitErr != nil && errors.Is(emitErr, errMCPV2ReceiptEmit)
@@ -1727,6 +1743,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					Pattern:   "mcp_response_scan receipt emission failed",
 					Severity:  config.SeverityHigh,
 				})
+				opts.linkBlockedResponse(&replacementOpts)
 				replacementOpts = replacementOpts.InheritAdmission(originalReceiptOpts)
 				if originalReceiptPersisted {
 					replacementOpts.ParentActionID = originalActionID
@@ -1734,6 +1751,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if _, blockEmitErr := opts.emitReceiptDecision(MCPDecision{
 					Receipt:        replacementOpts,
 					RequireReceipt: true,
+					denial:         &recordedDenial,
 				}); blockEmitErr != nil {
 					logReceiptEmitFailure(logW, blockEmitErr, true, config.ActionBlock)
 				}
@@ -1768,6 +1786,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					denialAudit = mcpResponseContentDenialAudit(reason)
 					denialAudit.detail = audit.BlockDetail{Patterns: patterns, MatchView: views, RemediationHint: hint}
 				}
+				denialAudit.recordedID, denialAudit.policyHash = recordedDenial.recordedID, recordedDenial.policyHash
 			case config.ActionStrip, config.ActionWarn:
 				opts.AuditLogger.LogMCPResponseScan(
 					ctx.WithScanRoute(opts.Transport, opts.ServerName, ""), effectiveAction, audit.MCPResponseScanDetail{
@@ -1780,7 +1799,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				)
 			}
 		}
-		if err := writeMCPResponseDisposition(opts, denialAudit, writer, outbound, effectiveAction == config.ActionBlock); err != nil {
+		if err := writeMCPResponseDisposition(opts, denialAudit, writer, &outbound, effectiveAction == config.ActionBlock); err != nil {
 			releaseToolInventory()
 			return foundInjection, fmt.Errorf("%s: %w", writeContext, err)
 		}
@@ -1866,7 +1885,7 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 		id = frame.ID
 	}
 	resp := blockResponseReason(id, "upstream response is not parseable JSON-RPC")
-	if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+	if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 		return foundInjection, resp, fmt.Errorf("writing block response: %w", err)
 	}
 	return foundInjection, resp, nil
@@ -1881,7 +1900,7 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 		denialAudit = mcpResponseInspectionBlockAudit("MCP response scan failed")
 		_, _ = fmt.Fprintf(logW, "pipelock: line %d: response scan failed: %v\n", lineNum, err)
 		resp := blockResponseReason(frame.ID, "upstream response scan failed")
-		if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+		if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 			return false, resp, fmt.Errorf("writing scan-error block response: %w", err)
 		}
 		return false, resp, nil
@@ -1898,7 +1917,7 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 		reason = "tools/list cannot be safely inspected: tool_definition_uninspectable"
 	}
 	resp := blockResponseReason(id, reason)
-	if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+	if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 		return true, resp, fmt.Errorf("writing preflight JSON block: %w", err)
 	}
 	return true, resp, nil
@@ -2058,6 +2077,7 @@ func emitMCPToolScanReceipt(
 	result tools.ToolScanResult,
 	verdict string,
 	selected receipt.EmitOpts,
+	denial *mcpDenialAudit,
 ) error {
 	serverName := strings.TrimSpace(opts.ServerName)
 	if serverName == "" {
@@ -2065,19 +2085,22 @@ func emitMCPToolScanReceipt(
 	}
 	requestID := canonicalID(result.RPCID)
 	pattern := toolReceiptPattern(result)
+	evidence := receipt.EmitOpts{
+		ActionID:  receipt.NewActionID(),
+		Verdict:   verdict,
+		Transport: opts.Transport,
+		Target:    "mcp://" + serverName + "/tools/list",
+		RequestID: requestID,
+		MCPMethod: "tools/list",
+		Layer:     "mcp_tool_scan",
+		Pattern:   pattern,
+		Severity:  config.SeverityHigh,
+	}
+	opts.linkBlockedResponse(&evidence)
 	_, err := opts.emitReceiptDecision(MCPDecision{
-		Receipt: opts.withReceiptPolicyHash(withMCPResponseShard(selected, receipt.EmitOpts{
-			ActionID:  receipt.NewActionID(),
-			Verdict:   verdict,
-			Transport: opts.Transport,
-			Target:    "mcp://" + serverName + "/tools/list",
-			RequestID: requestID,
-			MCPMethod: "tools/list",
-			Layer:     "mcp_tool_scan",
-			Pattern:   pattern,
-			Severity:  config.SeverityHigh,
-		})),
+		Receipt:        opts.withReceiptPolicyHash(withMCPResponseShard(selected, evidence)),
 		RequireReceipt: opts.legacyReceiptsRequired() && verdict != config.ActionBlock,
+		denial:         denial,
 	})
 	if err != nil {
 		logReceiptEmitFailure(logW, err, opts.legacyReceiptsRequired(), verdict)
@@ -2090,7 +2113,7 @@ func emitMCPToolScanReceipt(
 // ("strip" or "block") plus any writer error.
 func stripOrBlock(line []byte, sc *scanner.Scanner, writer transport.MessageWriter, logW io.Writer, rpcID json.RawMessage) (string, error) {
 	actualAction, msg := stripOrBlockMessage(line, sc, logW, rpcID)
-	return actualAction, writeMCPResponseDisposition(MCPProxyOpts{}, mcpResponseContentDenialAudit(""), writer, msg, actualAction == config.ActionBlock)
+	return actualAction, writeMCPResponseDisposition(MCPProxyOpts{}, mcpResponseContentDenialAudit(""), writer, &msg, actualAction == config.ActionBlock)
 }
 
 func stripOrBlockMessage(line []byte, sc *scanner.Scanner, logW io.Writer, rpcID json.RawMessage) (string, []byte) {
@@ -2315,7 +2338,7 @@ func blockToolInventoryCapacity(
 		opts.Metrics.RecordBlocked("mcp", reason, 0, "")
 	}
 	resp := blockResponseReason(rpcID, blockReason)
-	if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
+	if err := writeMCPDenial(opts, denialAudit, writer, &resp); err != nil {
 		return fmt.Errorf("writing inventory-capacity block: %w", err)
 	}
 	emitTrackedOutcome("error", reason, resp)

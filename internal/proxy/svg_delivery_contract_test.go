@@ -137,6 +137,8 @@ func runSVGPath(t *testing.T, path string, mod func(*config.Config), handler htt
 		if json.Unmarshal(body, &block) == nil {
 			result.blockReason = block.BlockReason
 		} else if text, ok := strings.CutPrefix(string(body), "blocked: "); ok {
+			// The trailing request ID has its own tests.
+			text, _, _ = strings.Cut(text, " [Pipelock ref: ")
 			result.blockReason = strings.TrimSpace(text)
 		}
 		return result

@@ -487,7 +487,16 @@ func TestForwardScanned_ResponseFindingDiagnostics(t *testing.T) {
 				string(reply.ID) != "42" {
 				t.Fatalf("expected existing block code and ID: %v, %s", err, out.String())
 			}
-			if reply.Error.Message != "pipelock: "+tc.agentMessage {
+			var audited, data struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(events.Bytes(), &audited); err != nil || audited.RequestID == "" {
+				t.Fatalf("audited request ID: %v, %s", err, events.String())
+			}
+			if err := json.Unmarshal(reply.Error.Data, &data); err != nil || data != audited {
+				t.Errorf("error data = %s, want request ID %s", reply.Error.Data, audited.RequestID)
+			}
+			if reply.Error.Message != "pipelock: "+tc.agentMessage+" [Pipelock ref: "+audited.RequestID+"]" {
 				t.Errorf("agent message = %q", reply.Error.Message)
 			}
 			if !strings.Contains(log.String(), tc.kinds) || !strings.Contains(log.String(), "action=block") {

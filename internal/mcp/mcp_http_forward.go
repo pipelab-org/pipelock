@@ -952,7 +952,7 @@ func RunHTTPProxy(
 				continue
 			}
 			errResp := blockRequestResponse(mcpContractBlockRequest(frame.ID, mcpContractGateOutput{}, "pipelock: contract upstream evaluation failed"))
-			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
+			if wErr := writeMCPInputDenialReply(fwdOpts, denialAudit, safeClientOut, frame, &errResp); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send contract response: %v\n", wErr)
 			}
 			emitContractRefusedOutcome(safeLogW, outcome, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, int64(len(errResp)), fwdOpts)
@@ -972,7 +972,7 @@ func RunHTTPProxy(
 				continue
 			}
 			errResp := blockRequestResponse(mcpContractBlockRequest(frame.ID, gate, "pipelock: upstream URL blocked by live-lock contract"))
-			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
+			if wErr := writeMCPInputDenialReply(fwdOpts, denialAudit, safeClientOut, frame, &errResp); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send contract response: %v\n", wErr)
 			}
 			emitContractRefusedOutcome(safeLogW, outcome, gate, mcpContractDeniedReason, int64(len(errResp)), fwdOpts)
@@ -1110,7 +1110,7 @@ func RunHTTPProxy(
 			} else {
 				block := BlockedRequest{ID: frame.ID, ErrorCode: -32002, ErrorMessage: "pipelock: " + taskRefusal}
 				errResp = blockRequestResponse(block)
-				if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
+				if wErr := writeMCPInputDenialReply(fwdOpts, denialAudit, safeClientOut, frame, &errResp); wErr != nil {
 					_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send task refusal: %v\n", wErr)
 				}
 			}
@@ -1155,7 +1155,8 @@ func RunHTTPProxy(
 			var writeErr error
 			if fwdOpts.receiptEffects.enabled {
 				reply := fwdOpts.localV3ReplyWriter(wireClientOut, safeLogW, effect)
-				writeErr = writeMCPDenial(fwdOpts, mcpResponseInspectionBlockAudit("upstream_error"), reply, errResp)
+				writeErr = writeMCPDenial(fwdOpts, mcpResponseInspectionBlockAudit("upstream_error"), reply, &errResp)
+				size = int64(len(errResp))
 				if writeErr != nil {
 					size = -1
 				}
