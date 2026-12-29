@@ -1108,7 +1108,7 @@ Cross-message joining keeps, per connection and direction, the trailing text of 
 
 ## DLP (Data Loss Prevention)
 
-Scans URLs for secrets and sensitive data using regex patterns. Built-in patterns cover API keys, tokens, and credentials. Runs before DNS resolution to prevent exfiltration via DNS queries. Matching is always case-insensitive, except `AWS Access ID`: a candidate containing lowercase letters counts only if it also contains an uppercase ID or an `AKIA`/`ASIA` run in any case. In the whitespace-joined view, which fuses words that were separated in the original text, a match must also contain a prefix followed by at least 16 letters or digits of a single case. IAM resource prefixes must not start in the middle of a same-case word; credential prefixes `AKIA` and `ASIA` remain detectable there. This reduces English false positives, but single-case prose beginning with an AWS prefix can still match.
+Scans URLs for secrets and sensitive data using regex patterns. Built-in patterns cover API keys, tokens, and credentials. Runs before DNS resolution to prevent exfiltration via DNS queries. Matching is case-insensitive. The `AWS Access ID` pattern is only a first pass, described under [AWS access key IDs](#aws-access-key-ids).
 
 ```yaml
 dlp:
@@ -1270,7 +1270,7 @@ Core safety-floor patterns (`AWS Access ID`, `AWS Secret Key`, `GitHub Token`, `
 | LLM Router API Key | `sk-or-v1-` + 20+ hex chars | critical |
 | Answer Engine API Key | `pplx-` + 20+ token chars | critical |
 | Web Research API Key | `tvly-` + 20+ token chars | critical |
-| AWS Access ID | `AKIA\|A3T\|AGPA\|AIDA\|AROA\|AIPA\|ANPA\|ANVA\|ASIA` | critical |
+| AWS Access ID | `AKIA\|ASIA` ([format](#aws-access-key-ids)) | critical |
 | Amazon Bedrock Long-Term API Key | case-sensitive `ABSK` + base64 of `BedrockAPIKey-` + base64 payload | critical |
 | Amazon Bedrock Short-Term API Key | case-sensitive `bedrock-api-key-` + fixed base64 preamble + base64 payload | critical |
 | Google API Key | `AIza` | high |
@@ -1343,6 +1343,28 @@ Text DLP results have one reporting contract: `Matches` contains enforcing findi
 HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook payloads and A2A JSON retain scalar types before extraction. Complete JSON object or array payloads in WebSocket text messages and generic SSE events receive the number policy, as do JSON documents carried in MCP content blocks or embedded resource text. Scalar SSE events and WebSocket text messages keep the plain text view. Typed number boundaries also carry into A2A stream joins; string-valued SSE metadata and HTTP headers keep ordinary scanning. MCP structured numeric response values also retain their separate known-value channel. Fetch responses and server-to-client WebSocket messages get wording rules only; this card policy does not add DLP to those paths. Rules using the `luhn` validator receive the numeric policy regardless of their name. Digits carried only in a single number's fraction or exponent remain outside generic card matching; there is no canonical exponent-value detection.
 
 `Credential in URL` treats a line-start `key=value` as a credential only when `=` has no surrounding whitespace; spaced source or configuration assignments such as `token = value` are not this pattern's target. Query-style forms beginning with `?`, `&`, or `;` retain whitespace tolerance, so `? token = value` is still detected. Tabs are removed during DLP normalization before this grammar check, so tab-aligned assignments remain a documented false-positive residual. The whitespace-view refinement belongs to the unmodified built-in pattern; a renamed copy or a rule-bundle copy of the same regex keeps only the regex-level grammar.
+
+#### AWS access key IDs
+
+`AWS Access ID` finds an access key ID that stands alone: `AKIA` (long-term) or `ASIA` (temporary) and 16 more letters or digits, the 20 characters of the IDs AWS publishes. The end of the text, a space, a line break, an escaped line break, punctuation, a letter in the other case and another key ID all count as an edge.
+
+| How the ID is written | Found |
+|---|---|
+| Capitals or lowercase, plain, in an env file, JSON or a URL | Yes |
+| Encoded (base64, hex, percent or HTML escapes) | Yes |
+| Split by spaces, line breaks or invisible characters | Yes. An `ASIA` ID also needs a digit, because words after "Asia" can come to the same length. |
+| Split over query values, hostname labels, DNS names, JSON field values or tool arguments | Yes, on the same terms, when the parts follow one another. The place where two values meet counts as a space. A body field, stream event field, path part or semicolon-separated value that says only `ASIA` is read as a region. |
+| Split over requests, stream events or WebSocket messages | Yes, in the text the parts add up to. Over requests, an ID in capitals is also found when other text, such as an argument name, stands between the parts. An `ASIA` one needs a digit before the next punctuation mark. A lowercase one is not. |
+| Scrambled upper and lower case, in one piece | Yes, unless it touches a letter, a digit or `+ / - _`. In URL-decoded text a space counts as `+`. |
+| Scrambled case and also split | No |
+| Touching a digit or a letter in the same case, or inside a longer run | No |
+| Longer than 20 characters | No. AWS allows up to 128 but publishes only 20. |
+
+The last three limits describe plain text. Inside encoded text, in URLs, and in text joined from several requests, Pipelock can also find an ID that doesn't stand alone. Words on separate lines can also match without a digit when the same text holds an escape or a dotted name.
+
+The IDs AWS gives users, roles, groups, policies and instance profiles (`AIDA`, `AROA`, `AGPA`, `ANPA`, `ANVA`, `AIPA`) aren't credentials and don't match. The candidate pattern's `A3T` prefix is not matched either. Words can still match when they start with "Asia" and come to exactly 20 characters, as one word or with a digit among them. So can `asia` beside a 16-character ID in the same letter case.
+
+An access key ID can't sign a request without its secret access key. Pipelock refuses a lone ID anyway, because the secret may leave separately. It finds the secret key only beside a label such as `aws_secret_access_key`.
 
 ### Environment Variable Leak Detection
 

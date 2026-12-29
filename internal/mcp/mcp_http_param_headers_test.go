@@ -143,7 +143,7 @@ func TestMCPParamHeaderScanJoinsDecodedValues(t *testing.T) {
 	scanner := testScannerForHTTP(t)
 	headers := http.Header{
 		"Mcp-Param-A": []string{"=?base64?QUtJQUFBQUFBQUFB?="},
-		"Mcp-Param-B": []string{"AAAAAAAAA"},
+		"Mcp-Param-B": []string{"AAAAAAAA"},
 	}
 	if result := scanMCPListenerHeadersForDLP(context.Background(), headers, scanner, nil); result == nil {
 		t.Fatal("credential split across encoded parameter headers was not blocked")
@@ -235,5 +235,17 @@ func TestHTTPListener_MCPParamContractLargeSchemaNumbers(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestMCPHeaderNameValueAWSKeyJoin(t *testing.T) {
+	sc := testScannerForHTTP(t)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	headers := make(http.Header)
+	headers.Set("X-"+key[:9], key[9:])
+	cfg := config.Defaults().RequestBodyScanning
+	cfg.Enabled, cfg.ScanHeaders, cfg.HeaderMode = true, true, config.HeaderModeAll
+	if result := scanMCPListenerHeadersForDLP(t.Context(), headers, sc, &cfg); result == nil {
+		t.Fatal("key split across canonicalized header name and value was not blocked")
 	}
 }

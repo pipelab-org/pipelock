@@ -6,6 +6,9 @@ package normalize
 import (
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -858,6 +861,27 @@ func TestASCIIUpperMatchesRuneMap(t *testing.T) {
 	for _, in := range inputs {
 		if got, want := ASCIIUpper(in), reference(in); got != want {
 			t.Fatalf("ASCIIUpper(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// isMark reports whether r is a combining mark once it is normalized.
+func isMark(r rune) bool {
+	n, _ := utf8.DecodeRuneInString(norm.NFKC.String(string(r)))
+	return unicode.IsMark(n)
+}
+
+// DroppedByDLP must name every character ForDLP deletes, so that a caller can
+// tell where one stood. Combining marks are the exception: ForDLP deletes them
+// too, but a mark belongs to the letter before it and leaves no gap.
+func TestDroppedByDLP_AgreesWithForDLP(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if utf16.IsSurrogate(r) {
+			continue // not a character
+		}
+		deleted := ForDLP("a"+string(r)+"b") == "ab"
+		if DroppedByDLP(r) != deleted && (!deleted || !isMark(r)) {
+			t.Errorf("U+%04X: DroppedByDLP = %v, ForDLP deletes it = %v", r, DroppedByDLP(r), deleted)
 		}
 	}
 }

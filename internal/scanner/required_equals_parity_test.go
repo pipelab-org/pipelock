@@ -185,7 +185,7 @@ func TestRequiredEqualsCompiledSpanReferenceParity(t *testing.T) {
 					}
 				}
 				gotStart, gotEnd, gotOK := p.matchSpanInJoinedView(compacted, cleaned, offsets)
-				wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned, offsets)
+				wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned)
 				if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 					t.Fatalf("joined span differs for %s on %q", p.name, compacted)
 				}
@@ -202,9 +202,6 @@ func TestRequiredEqualsValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 	p.requiresEquals = patternRequiresEquals(p.re, p.withoutLeftBoundary)
 	p.validate = func(candidate string) bool { return candidate != "item=skip" }
 	p.validateAt = func(view string, start, end int) bool { return view[start:end] != "item=reject" }
-	p.validateJoined = func(joined string, start, end int, _ string, _ []int) bool {
-		return joined[start:end] == "item=keep"
-	}
 	matched, missed := 0, 0
 	for _, source := range []string{"ordinary text", "item=skip item=reject item=keep", "item = skip item = reject item = keep", "item=skip"} {
 		compacted, offsets := compactTextDLPWhitespaceWithOffsets(source)
@@ -213,7 +210,7 @@ func TestRequiredEqualsValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 			wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInView(p, compacted, source)
 			if joined {
 				gotStart, gotEnd, gotOK = p.matchSpanInJoinedView(compacted, source, offsets)
-				wantStart, wantEnd, wantOK = referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source, offsets)
+				wantStart, wantEnd, wantOK = referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source)
 			}
 			if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 				t.Fatalf("validator parity differs on %q (joined=%v)", source, joined)
@@ -317,14 +314,6 @@ func referenceRequiredEqualsMatchSpanInView(p *compiledPattern, text, source str
 	return 0, 0, false
 }
 
-func referenceRequiredEqualsMatchSpanInJoinedView(p *compiledPattern, text, source string, offsets []int) (start, end int, ok bool) {
-	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
-		return referenceRequiredEqualsMatchSpanInView(p, text, source)
-	}
-	for _, loc := range p.re.FindAllStringIndex(text, -1) {
-		if p.accepts(text, loc[0], loc[1]) && p.validateJoined(text, loc[0], loc[1], source, offsets) {
-			return loc[0], loc[1], true
-		}
-	}
-	return 0, 0, false
+func referenceRequiredEqualsMatchSpanInJoinedView(p *compiledPattern, text, source string) (start, end int, ok bool) {
+	return referenceRequiredEqualsMatchSpanInView(p, text, source)
 }

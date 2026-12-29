@@ -204,7 +204,7 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 | Stripe Key | `sk_live_*` / `rk_live_*` | critical |
 | GitHub Token | `ghp_` / `ghs_` / `gho_` / `ghu_` / `ghr_` | critical |
 | GitHub Fine-Grained PAT | `github_pat_*` | critical |
-| AWS Access ID | `AKIA*` / `ASIA*` / `AROA*` + 6 more prefixes | critical |
+| AWS Access ID | `AKIA*` / `ASIA*` | critical |
 | Slack Token | `xox[bpras]-*` | critical |
 | Slack App Token | `xapp-*` | critical |
 | Discord Bot Token | `M*.*.*` / `N*.*.*` / `mfa.*` | critical |

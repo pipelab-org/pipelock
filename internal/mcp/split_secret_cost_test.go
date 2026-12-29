@@ -64,7 +64,7 @@ func TestPairwiseSplitWorkExceeded(t *testing.T) {
 // split across two of those fields is blocked too, never passed.
 func TestScanRequest_SplitSecretWorkBound(t *testing.T) {
 	sc := testInputScanner(t)
-	left, right := "AKIA"+"IOSFODNN", "7EXAMPLE"+"0"
+	left, right := "AKIA"+"IOSFODNN", "7EXAMPLE"
 	for _, tc := range []struct {
 		name        string
 		left, right string
@@ -92,7 +92,7 @@ func TestScanRequest_SplitSecretWorkBound(t *testing.T) {
 // Calls inside the bound still run the whole pairwise scan.
 func TestScanRequest_SplitSecretWorkBoundKeepsPairScan(t *testing.T) {
 	sc := testInputScanner(t)
-	left, right := "AKIA"+"IOSFODNN", "7EXAMPLE"+"0"
+	left, right := "AKIA"+"IOSFODNN", "7EXAMPLE"
 	if verdict := ScanRequest(t.Context(), splitSecretToolCall(40, 16, "", ""), sc, config.ActionWarn, config.ActionWarn); !verdict.Clean {
 		t.Fatalf("forty short fields: %+v, want clean", verdict.Matches)
 	}

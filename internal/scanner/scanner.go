@@ -563,10 +563,10 @@ type compiledPattern struct {
 	// validateAt judges a candidate in the view it was found in, with the view
 	// around it. It is set only in scanners built for tool-command text.
 	validateAt func(view string, start, end int) bool
-	// validateJoined judges a candidate found in the whitespace-joined view,
-	// where source is the view before joining and offsets maps each joined byte
-	// to its source offset. It only ever narrows: it runs after validate.
-	validateJoined func(joined string, start, end int, source string, offsets []int) bool
+	// awsKeyID marks the built-in AWS Access ID rule, whose candidates are
+	// judged by awsKey when the caller can name the text the view came from.
+	awsKeyID bool
+	awsKey   *awsKeyContext
 	// skipSpan, when set on a per-call shallow copy via
 	// matchSpanWithDecodesFiltered, suppresses one relieved span and keeps
 	// iterating so any later unrelieved span in the same view still blocks.
@@ -614,6 +614,9 @@ func (p *compiledPattern) accepts(view string, start, end int) bool {
 	if p.validateAt != nil && !p.validateAt(view, start, end) {
 		return false
 	}
+	if p.awsKey != nil && !p.awsKey.acceptsAWSKey(view, start, end) {
+		return false
+	}
 	if p.keywords != nil {
 		var ok bool
 		if p.keywordContext != nil {
@@ -631,11 +634,18 @@ func (p *compiledPattern) accepts(view string, start, end int) bool {
 	return true
 }
 
-// acceptedSpan returns the finding span of one regex hit. For every pattern
-// but the canonical card rule that is the hit itself, when accepts takes it.
-// The card rule may instead accept a shorter candidate with the same start,
-// so the returned span, not the hit, is the evidence to report.
+// acceptedSpan returns the finding span of one regex hit. AWS source-aware
+// matching reports the accepted key inside a greedy candidate; other patterns
+// retain the hit itself. Consumers must use the accepted span as evidence.
 func (p *compiledPattern) acceptedSpan(view string, start, end int) (int, int, bool) {
+	if p.awsKey != nil {
+		for i := start; i+awsKeyIDLen <= end; i++ {
+			if isAWSKeyIDPrefix(view[i:end]) && p.accepts(view, i, i+awsKeyIDLen) {
+				return i, i + awsKeyIDLen, true
+			}
+		}
+		return 0, 0, false
+	}
 	return start, end, p.accepts(view, start, end)
 }
 
@@ -864,7 +874,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		if cp.validate == nil {
 			cp.validate = builtinDLPValidatorForRegex(p.Regex)
 		}
-		cp.validateJoined = builtinDLPJoinedValidatorForRegex(p.Regex)
+		cp.awsKeyID = IsAWSAccessIDPattern(p.Regex)
 		if opts.ToolCommandEnvLookups && p.Regex == config.URLKeywordAssignmentRegex {
 			cp.validateAt = toolCommandCredentialInURLCandidate
 		}
@@ -4692,7 +4702,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 				copyPattern.cardURL = true
 				pattern = &copyPattern
 			}
-			start, end, ok := pattern.matchSpanWithDecodesFiltered(cleaned, proseSource, decodes, skipSpan)
+			start, end, ok := pattern.withAWSKeyTarget(target.text, target.proseSource).matchSpanWithDecodesFiltered(cleaned, proseSource, decodes, skipSpan)
 			if example.end > 0 {
 				warnMatches = append(warnMatches, WarnMatch{PatternName: p.name, Severity: p.severity, span: newMatchSpan(example.start, example.end, target.viewLabel, p.name, p.bundle, p.bundleVersion)})
 			}
@@ -5125,7 +5135,7 @@ func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, t
 					copyPattern.cardURL = true
 					pattern = &copyPattern
 				}
-				start, end, ok := pattern.matchSpanWithDecodesFiltered(cleaned, source, decodes, skipSpan)
+				start, end, ok := pattern.withAWSKeyTarget(candidate.text, source).matchSpanWithDecodesFiltered(cleaned, source, decodes, skipSpan)
 				if example.end > 0 {
 					warnMatches = append(warnMatches, WarnMatch{PatternName: p.name, Severity: p.severity, span: newMatchSpan(example.start, example.end, candidate.viewLabel, p.name, p.bundle, p.bundleVersion)})
 				}
@@ -8661,9 +8671,9 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 	for _, dnsVal := range dnsQueryValues {
 		if msg, ok := parseDNSQueryValue(dnsVal); ok {
-			for _, text := range msg.dlpTexts() {
-				targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-				for _, d := range decodes.decode(text, true) {
+			for _, view := range msg.dlpTexts() {
+				targets = append(targets, dlpTarget{view.text, dlpViewLabel("doh"), view.pieces})
+				for _, d := range decodes.decode(view.text, true) {
 					targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 				}
 			}

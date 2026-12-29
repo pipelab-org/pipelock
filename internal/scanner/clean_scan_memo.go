@@ -330,6 +330,7 @@ func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 		return cleanScanScope{}, false
 	}
 	if ctx.Value(oauthAuthorizationAllowanceKey{}) != nil ||
+		ctx.Value(joinedTextKey{}) != nil ||
 		ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerQueryAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerQueryReplayAllowanceContextKey{}) != nil ||
@@ -340,6 +341,10 @@ func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 		return cleanScanScope{}, false
 	}
 	scope, ok := ctx.Value(cleanScanScopeKey{}).(cleanScanScope)
+	if ok && scansJoinedRequests(ctx) {
+		// The AWS key check is looser there, so its results are kept apart.
+		scope.requester = "joined requests\x00" + scope.requester
+	}
 	return scope, ok
 }
 
