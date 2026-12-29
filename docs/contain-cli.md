@@ -397,6 +397,10 @@ Verify normally makes no host changes. It walks 19 fixed probes (numbered 1-14, 
 pipelock contain verify
 ```
 
+The operator's permission to start a registered tool doesn't cover every check in `verify`. Some checks run a command directly as the agent. If sudo refuses a check, have an administrator run verification as root. Keep the launcher rule scoped to the launcher.
+
+When you invoke `verify` through sudo, it uses `SUDO_USER` for the operator checks. If an administrator installed for a different operator, that administrator's account can differ from the one in the installed rules. Check the reported accounts before changing the installation. [Test a launch as the intended operator](#check-a-launch-as-the-operator) separately.
+
 | # | Probe name | Reports |
 |---|---|---|
 | 1 | `system_users_exist` | `pipelock-proxy` and `pipelock-agent` UIDs exist. |
@@ -407,10 +411,10 @@ pipelock contain verify
 | 6 | `pipelock_listening_loopback` | Pipelock is accepting connections on `127.0.0.1:<proxy-port>`. |
 | 7 | `no_proxy_env_correct` | `plk-launch` sets `NO_PROXY` to the loopback set documented in policy. |
 | 8 | `cc_agent_egress_denied` | A DNS-free direct outbound canary from `pipelock-agent` reports that its TCP dial did not complete and coincides with an increment in the exact managed catch-all nftables DROP counter. |
-| 9 | `operator_egress_reachable` | The same canary from the operator user is allowed (proves the rule scopes correctly). |
+| 9 | `operator_egress_reachable` | A separate HTTPS request to `example.com` from the invoking operator (or the current user without `SUDO_USER`) returns a 2xx or 3xx status. |
 | 10 | `binary_integrity_pin` | The installed pipelock binary hash matches `/etc/pipelock/integrity/binary-pin.sha256`. |
-| 11 | `cc_launch_allow_list_enforced` | `plk-launch` rejects tools that are not in the registered allowlist. |
-| 12 | `listed_tool_targets_resolvable` | Every entry in `tools.list` resolves to an executable absolute path in the agent user's PATH. |
+| 11 | `cc_launch_allow_list_enforced` | The verifier runs `plk-launch` directly as the agent and checks that it rejects an unregistered tool. |
+| 12 | `listed_tool_targets_resolvable` | The agent can execute each registered target, either at its configured path or through the agent's search path. |
 | 13 | `managed_config_metrics` | The managed config keeps metrics on a dedicated numeric loopback port or verifies a current, source-scoped remote metrics exception. It skips only when the config file is missing or permission is denied, and reports unknown for any other read failure. |
 | 14 | `launch_env_allow_list` | `plk-launch` clears the operator environment with `env -i` before exec, so operator variables sudo leaves standing (e.g. `DISPLAY`, `XAUTHORITY`, `SUDO_*`) do not reach the contained agent. Fails if the launcher reverted to plain `env` or dropped the posture-proof forward. |
 | 15 | `workspace_access` (conditional) | Present when `--workspace` paths are passed or recorded grants exist: each path is readable/traversable by the agent user, and no recorded grant has expired. Its published number remains stable. |

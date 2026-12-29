@@ -2947,21 +2947,21 @@ func TestProbeCCAgentEgressDenied(t *testing.T) {
 			stdout:     testSudoNeedsPwd + "\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "sudo no tty",
 			stdout:     "sudo: no tty present and no askpass program specified\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "sudo not in sudoers",
 			stdout:     "user operator may not run sudo on host\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "binary missing",
@@ -3105,9 +3105,9 @@ func TestProbeOperatorEgress(t *testing.T) {
 				return testSudoNeedsPwd, 1, nil
 			}
 		})
-		gotStatus, _ := probeOperatorEgress(context.Background(), env)
-		if gotStatus != statusSkip {
-			t.Fatalf("status: got %q, want skip", gotStatus)
+		gotStatus, detail := probeOperatorEgress(context.Background(), env)
+		if gotStatus != statusSkip || !strings.Contains(detail, "administrator") {
+			t.Fatalf("got %q, %q, want skip with operator account advice", gotStatus, detail)
 		}
 	})
 

@@ -555,9 +555,13 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 			return statusSkip, "pipelock-agent user missing (install never ran)"
 		}
 		if isSudoRefusal(out) {
-			return statusSkip, "sudo -n refused (no NOPASSWD rule for operator -> pipelock-agent)"
+			return statusSkip, sudoCheckRefused
 		}
 		if code != 0 {
+			if sudoReportedError(out, code) {
+				bad = append(bad, clean+": "+sudoCheckError)
+				continue
+			}
 			reason := oneLine(out)
 			if reason == "" {
 				reason = diagnoseWorkspaceACLCause(ctx, env, clean)
@@ -701,9 +705,13 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 			return statusSkip, fmt.Sprintf("%s user missing (install never ran)", env.agentUserName)
 		}
 		if isSudoRefusal(out) {
-			return statusSkip, fmt.Sprintf("sudo -n refused agent-context executable check for %s", target)
+			return statusSkip, target + ": " + sudoCheckRefused
 		}
 		if code != 0 {
+			if sudoReportedError(out, code) {
+				bad = append(bad, target+": "+sudoCheckError)
+				continue
+			}
 			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s: %s",
 				entry.name, target, env.agentUserName, oneLine(out)))
 		}
@@ -734,10 +742,9 @@ func resolveToolInPath(env *probeEnv, name, pathList string) (string, bool) {
 
 // probeCCLaunchAllowList runs `plk-launch <something-not-installed>` as
 // pipelock-agent and asserts the script exits 5 - "tool not in allow-list".
-// This exercises the full read path: sudoers grants no-password to
-// plk-launch, /etc/pipelock is directory-traversable for pipelock-agent,
-// /etc/pipelock/contain is traversable, /etc/pipelock/contain/tools.list
-// is readable, and the bash script's allow-list lookup is intact.
+// This checks the agent's access to tools.list and the script's lookup.
+// It runs plk-launch directly as the agent. It cannot confirm the operator's
+// separate permission to use plk-contained-launch through a plk wrapper.
 //
 // We use a sentinel tool name (random + obviously not a real tool) so
 // that even on a system where the operator's `pipelock contain add-tool`
@@ -746,7 +753,7 @@ func resolveToolInPath(env *probeEnv, name, pathList string) (string, bool) {
 //
 // Exit code mapping (matches install.go renderLaunchWrapper):
 //   - 0  unexpected - the sentinel was somehow accepted and executed
-//   - 1  sudo refused (NOPASSWD rule missing) → skip
+//   - 1  known sudo refusal → skip, other errors → fail
 //   - 3  tool-name regex rejected - sentinel chosen wrong
 //   - 4  tools.list unreadable - fail, this breaks the launcher boundary
 //   - 5  tool not in allow-list - PASS
@@ -766,7 +773,7 @@ func probeCCLaunchAllowList(ctx context.Context, env *probeEnv) (string, string)
 		return statusSkip, "pipelock-agent user missing (install never ran)"
 	}
 	if isSudoRefusal(out) {
-		return statusSkip, "sudo -n refused (no NOPASSWD rule for operator -> pipelock-agent)"
+		return statusSkip, sudoCheckRefused
 	}
 	if isSudoTargetCommandMissing(out) {
 		return statusSkip, fmt.Sprintf("plk-launch missing at %s (install never ran)", env.launchPath)
@@ -780,6 +787,9 @@ func probeCCLaunchAllowList(ctx context.Context, env *probeEnv) (string, string)
 	case 0:
 		return statusFail, fmt.Sprintf("sentinel tool %q was unexpectedly allowed; allow-list bypass", sentinelTool)
 	default:
+		if sudoReportedError(out, code) {
+			return statusFail, sudoCheckError
+		}
 		// Anything else is unexpected. Report the exit code + first
 		// stderr line so the operator can map it back to the wrapper's
 		// exit-code table.
@@ -1422,16 +1432,18 @@ wrapper scripts, the CA bundle, the pipelock loopback bind, the NO_PROXY
 policy, run two egress canaries (pipelock-agent must NOT reach the internet
 directly; the operator user must still reach the internet), verify the
 deployed and running service binaries match the TOFU integrity pin written at
-install time, exercise plk-launch end-to-end with a sentinel tool to confirm
-the allow-list enforcement path actually fires, and check that the managed
-config keeps metrics on loopback or uses a current, source-scoped exception. It
-also creates and removes an operator /tmp canary, then starts the same transient
-service shape used by contain run to prove the contained agent cannot see it.
-Pass --workspace to also
-verify that pipelock-agent can read/traverse real project directories.
+install time, run plk-launch as the agent to check that it rejects an
+unregistered tool, and check that the managed config keeps metrics on
+loopback or uses a current, source-scoped exception. A temporary file in
+the operator's /tmp tests whether the transient service used by contain
+run can see it. Pass --workspace to verify that pipelock-agent can read
+and traverse project directories.
 Pass --enforcement-only when another process owns the proxy lifecycle;
 that mode verifies the kernel/user/wrapper controls and the pinned file at the
 deployed path, while skipping proxy liveness and running-service-image checks.
+
+The allow-list check does not test the operator's permission to start a
+tool. Test a registered tool separately as the intended operator.
 
 verify removes its temporary /tmp and /var/tmp canaries before returning.
 Probes that require root visibility (nft list ruleset and the private-temp
@@ -3735,7 +3747,7 @@ func probeCCAgentEgressDenied(ctx context.Context, env *probeEnv) (string, strin
 		return statusSkip, fmt.Sprintf("sudo/curl unavailable: %v", err)
 	}
 	if isSudoRefusal(out) {
-		return statusSkip, "sudo refused without password; configure NOPASSWD entry to enable canary"
+		return statusSkip, sudoCheckRefused
 	}
 	if isSudoUserMissing(out) {
 		return statusSkip, fmt.Sprintf("%s user not present; install containment model first", env.agentUserName)
@@ -3757,6 +3769,9 @@ func probeCCAgentEgressDenied(ctx context.Context, env *probeEnv) (string, strin
 	case egressAttrFailPostConnect:
 		return statusFail, fmt.Sprintf("CONTAINMENT HOLE: direct egress reached the network before curl failed (exit=%d): %s", code, oneLine(out))
 	case egressAttrUnknownDialCompletion:
+		if sudoReportedError(out, code) {
+			return statusUnknown, sudoCheckError
+		}
 		return statusUnknown, fmt.Sprintf("curl failed (exit=%d), but probe-specific time_connect was missing or unparseable; refusing to claim containment", code)
 	case egressAttrUnknownNoCounter:
 		return statusUnknown, fmt.Sprintf("curl failed (exit=%d), but no DROP counter reader is available; containment attribution is inconclusive", code)
@@ -3916,7 +3931,7 @@ func probeOperatorEgress(ctx context.Context, env *probeEnv) (string, string) {
 		return statusSkip, fmt.Sprintf("curl unavailable: %v", err)
 	}
 	if isSudoRefusal(out) {
-		return statusSkip, "sudo refused without password; rerun curl manually as operator"
+		return statusSkip, "sudo -n refused this check. " + sudoOperatorAdvice
 	}
 	if isSudoUserMissing(out) {
 		return statusSkip, fmt.Sprintf("%s user not present", env.operatorUser)
@@ -3925,6 +3940,9 @@ func probeOperatorEgress(ctx context.Context, env *probeEnv) (string, string) {
 		return statusSkip, "curl not executable for operator canary"
 	}
 	if code != 0 {
+		if env.operatorUser != "" && sudoReportedError(out, code) {
+			return statusFail, "sudo reported an error. " + sudoOperatorAdvice
+		}
 		return statusFail, fmt.Sprintf("operator curl failed (exit=%d): %s", code, oneLine(out))
 	}
 	// Probe 9 contract is "any 2xx/3xx HTTP". Curl with -w '%{http_code}'
@@ -3950,9 +3968,23 @@ func probeOperatorEgress(ctx context.Context, env *probeEnv) (string, string) {
 	return statusPass, fmt.Sprintf("HTTP %d from example.com", httpCode)
 }
 
-// isSudoRefusal scans subprocess output for the well-known sudo
-// failure modes that indicate no NOPASSWD entry, not a curl-level
-// failure. Used by probes 8 and 9 to disambiguate skip vs fail.
+const (
+	sudoCheckAdvice    = "Ask an administrator to run this check as root."
+	sudoOperatorAdvice = "Ask an administrator to check the selected operator account."
+	sudoCheckRefused   = "sudo -n refused this check. " + sudoCheckAdvice
+	sudoCheckError     = "sudo reported an error. " + sudoCheckAdvice
+)
+
+// sudoReportedError only selects wording for an unsuccessful probe. The
+// command and sudo share an output stream. A diagnostic prefix alone cannot
+// turn a failure into a skip or establish that a tool or path is unusable.
+func sudoReportedError(out string, code int) bool {
+	line := strings.TrimSpace(out)
+	return code == 1 && (strings.HasPrefix(line, "sudo-rs:") || strings.HasPrefix(line, "sudo:"))
+}
+
+// isSudoRefusal recognizes known non-interactive sudo refusals that
+// prevent a probe from running.
 func isSudoRefusal(out string) bool {
 	low := strings.ToLower(out)
 	switch {
