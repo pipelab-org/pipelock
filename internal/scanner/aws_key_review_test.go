@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
 func TestAWSKeyExactFindingSpan(t *testing.T) {
@@ -141,5 +143,40 @@ func TestAWSKeyCleanResultIsNotSharedWithJoins(t *testing.T) {
 	}
 	if r := s.ScanRequestFieldForDLP(WithJoinedText(ctx, pieces...), text, text); r.Clean {
 		t.Error("the remembered clean result hid a split key")
+	}
+}
+
+func TestAWSKeyRecoveryView(t *testing.T) {
+	cfg := testConfig()
+	cfg.DLP.Patterns = []config.DLPPattern{{Name: "custom fixture", Regex: "^AKIA[A-Z0-9]{16}$", Severity: config.SeverityHigh}}
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	result := s.ScanTextForDLPInbound(t.Context(), "prefix "+strings.Replace(key, "7", `\u0037`, 1)+" suffix")
+	var original, recovered, custom bool
+	for _, m := range result.Matches {
+		if m.PatternName == "custom fixture" {
+			if m.Encoded != "json_unicode" {
+				t.Errorf("custom view = %q", m.Encoded)
+			}
+			custom = true
+		}
+		if m.PatternName != patternNameAWSAccessID {
+			continue
+		}
+		switch m.Encoded {
+		case encodingRecoveredAWS:
+			recovered = true
+		case "json_unicode":
+			original = true
+		case encodingURL:
+			t.Error("unexpected URL view")
+		}
+	}
+	if !custom {
+		t.Error("missing decoded custom finding")
+	}
+	if !original || !recovered {
+		t.Errorf("original=%v recovered=%v", original, recovered)
 	}
 }

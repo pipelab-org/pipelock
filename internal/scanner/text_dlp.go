@@ -1636,11 +1636,6 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	lowered := positions.loweredSummary(cleaned)
 	lowered.positions = positions
 	matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cleaned, "", text, &lowered, opts.patterns, decodes)...)
-	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns {
-		for _, id := range escapedAWSKeyIDs(text, decodes) {
-			matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsWithDecodes(id, encodingURL, id, decodes, nil, matchingURL))...)
-		}
-	}
 	// Iterative URL-decode and re-check DLP patterns (catches %2D → - etc.).
 	// Uses IterativeDecode to defeat multi-layer encoding.
 	if !decodes.stopRequested() {
@@ -1756,6 +1751,13 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				budgetViews = nil
 			}
 			matches = append(matches, s.decodeSplitHexRunsWithDecodes(text, decodes, opts.patterns, gate)...)
+		}
+	}
+
+	// Recovered IDs must not stop decoding of the original segments.
+	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns {
+		for _, id := range escapedAWSKeyIDs(text, decodes) {
+			matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsWithDecodes(id, encodingRecoveredAWS, id, decodes, nil, matchingURL))...)
 		}
 	}
 
@@ -1929,6 +1931,9 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 			return matches
 		}
 		p := s.dlpPatterns[idx]
+		if encoding == encodingRecoveredAWS && !p.awsKeyID {
+			continue
+		}
 		receiptCard := decodes != nil && decodes.receiptCards && p.genericCard
 		if !patterns.includes(p.genericCard) {
 			continue

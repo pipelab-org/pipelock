@@ -615,3 +615,6 @@ func HoldsAWSAccessKeyID(text string) bool { return len(awsKeyIDsIn(text, false)
 // IsAWSAccessIDPattern reports whether regex is the built-in AWS Access ID
 // pattern, which only finds candidates.
 func IsAWSAccessIDPattern(regex string) bool { return regex == config.AWSAccessIDRegex }
+
+// Offsets in this view refer to the recovered ID alone.
+const encodingRecoveredAWS = "aws_recovered"

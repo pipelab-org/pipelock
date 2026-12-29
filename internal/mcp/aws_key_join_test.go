@@ -192,3 +192,13 @@ func TestAWSKeyA2AOrdinaryTextPasses(t *testing.T) {
 		}
 	}
 }
+
+func TestAWSKeyTailAtValueBoundary(t *testing.T) {
+	value := "fragment" + strings.Repeat(" ", sseAWSKeyTailBytes-len("fragment"))
+	if lastValues("previous\n"+value) != value {
+		t.Fatal("discarded the first complete value")
+	}
+	if lastValues("previous"+value) != strings.TrimPrefix(value, "fragment") {
+		t.Fatal("retained a partial word")
+	}
+}

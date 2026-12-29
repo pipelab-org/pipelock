@@ -635,13 +635,15 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 			}
 		}
 	}
-	if !decodes.stopRequested() {
-		for _, id := range escapedAWSKeyIDs(text, decodes) {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(id, id, encodingURL, decodes, nil, matchingURL)...)
-		}
-	}
 	if len(matches) == 0 && !decodes.stopRequested() && (decodes == nil || !decodes.readableOnly) {
 		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
+	}
+
+	// Recovered IDs must not stop decoding of the original segments.
+	if !decodes.stopRequested() {
+		for _, id := range escapedAWSKeyIDs(text, decodes) {
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(id, id, encodingRecoveredAWS, decodes, nil, matchingURL)...)
+		}
 	}
 
 	return deduplicateMatches(matches)
@@ -670,6 +672,9 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, raw, encoding string, lowere
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
+		if encoding == encodingRecoveredAWS && !p.awsKeyID {
+			continue
+		}
 		if start, end, ok := p.withAWSKeyDecoded(raw, encoding, false, decodes).matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,

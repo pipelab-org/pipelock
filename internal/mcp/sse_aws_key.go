@@ -28,7 +28,11 @@ func lastValues(text string) string {
 	if len(text) <= sseAWSKeyTailBytes {
 		return text
 	}
-	text = text[len(text)-sseAWSKeyTailBytes:]
+	cut := len(text) - sseAWSKeyTailBytes
+	if text[cut-1] == '\n' {
+		return text[cut:]
+	}
+	text = text[cut:]
 	return strings.TrimLeftFunc(text, func(r rune) bool {
 		return r == utf8.RuneError || r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))
 	})
