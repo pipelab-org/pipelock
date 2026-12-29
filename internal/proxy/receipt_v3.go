@@ -5,10 +5,12 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -300,12 +302,52 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 	}
 	token, err := r.proxy.admitEffect(ctx, r.cfg, opts, boundary)
 	if err != nil {
+		layer := blockLayerReceiptEmission
+		if boundary == boundaryDownstreamDelivery {
+			layer = receiptEmissionFailedLayer
+		}
+		if !receiptClientCanceled(ctx, err) {
+			r.logEvidenceBlockOnce(layer, receiptEmissionBlockReason)
+		}
 		return err
 	}
 	defer r.proxy.settleEffect(ctx, opts, token)
 	err = write()
 	r.proxy.confirmObservedEffect(ctx, opts, token, err == nil)
 	return err
+}
+
+// receiptClientCanceled reports an admission that ended only because the client
+// left. The gate can join cancellation with a recoverable failure to write the
+// refusal outcome, which does not carry ErrWriterUnavailable.
+func receiptClientCanceled(ctx context.Context, err error) bool {
+	return requestClientCanceled(ctx) && errors.Is(err, context.Canceled) && onlyReceiptCancelErrors(err)
+}
+
+func onlyReceiptCancelErrors(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !onlyReceiptCancelErrors(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyReceiptCancelErrors(cause)
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, v3.ErrActionPersistStarted) ||
+		errors.Is(err, v3.ErrEffectNotReleased) || errors.Is(err, scanner.ErrTextDLPIncomplete) ||
+		errors.Is(err, mcp.ErrReceiptRequired)
+}
+
+// logReceiptAdmissionBlock records an admission refusal without turning an
+// ordinary client disconnect into a policy block.
+func logReceiptAdmissionBlock(ctx context.Context, logger *audit.Logger, actx audit.LogContext, err error, layer string) {
+	if logger == nil || receiptClientCanceled(ctx, err) {
+		return
+	}
+	logger.LogBlocked(actx, layer, receiptEmissionBlockReason)
 }
 
 type proxyEffectEvidenceKey struct{}

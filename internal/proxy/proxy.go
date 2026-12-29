@@ -2014,7 +2014,7 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 
 const (
 	receiptOutcomeLayer        = "outcome"
-	receiptEmissionFailedLayer = "receipt_emission_failed"
+	receiptEmissionFailedLayer = scanner.AuditResponseReceiptFailed
 )
 
 // receiptOutcomePattern formats the status, byte count, and close reason signed by an outcome receipt.
@@ -2199,6 +2199,25 @@ func (p *Proxy) recordRequiredReceiptBlock(err error, transport string) {
 		return
 	}
 	p.metrics.RecordRequiredReceiptBlock(requiredReceiptBlockMetricReason(err), transport)
+}
+
+// logResponseReceiptBlock records a response withheld because its required
+// receipt could not be written. "pipelock explain event" needs the blocked line.
+func (p *Proxy) logResponseReceiptBlock(logger *audit.Logger, actx audit.LogContext, err error, transport string) {
+	p.recordRequiredReceiptBlock(err, transport)
+	if logger != nil {
+		logger.LogBlocked(actx, receiptEmissionFailedLayer, receiptEmissionBlockReason)
+	}
+}
+
+// responseReadErrorReason is logged when an upstream response ends early.
+const responseReadErrorReason = "response scan failed: response read error"
+
+// logResponseScanError records a response withheld because its scan did not
+// finish. The error line is kept for alerts that already select it.
+func logResponseScanError(logger *audit.Logger, actx audit.LogContext, reason string) {
+	logger.LogError(actx, errors.New(reason))
+	logger.LogBlocked(actx, scanner.AuditResponseScanError, reason)
 }
 
 func (p *Proxy) logReceiptEmissionFailure(opts receipt.EmitOpts, err error) {
@@ -4731,7 +4750,7 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 		case config.ShieldOversizeWarn:
 			reason := shieldOversizeBlockReason(hostname, len(body), shieldMaxBytes)
 			if err := p.confirmResponseDecision(cfg, withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: response.parentActionID, Verdict: config.ActionAllow, Layer: "shield_oversize", Pattern: reason, Shield: partialShieldSummary(nil, body, contentType, len(body), 0), Transport: transport, Method: actx.Method(), Target: shieldReceiptTarget(firstNonEmptyString(actx.URL(), actx.Target(), hostname)), RequestID: requestID, Agent: actx.Agent()}, response.shard), response.requestContext); err != nil {
-				return nil, nil, false, p.shieldReceiptBlock(err, transport)
+				return nil, nil, false, p.shieldReceiptBlock(actx, err, transport)
 			}
 			p.logger.LogAnomaly(actx, "shield_oversize", fmt.Sprintf("response body %d bytes exceeds shield ceiling %d", len(body), shieldMaxBytes), 0)
 			return body, nil, false, nil
@@ -5003,8 +5022,8 @@ func (p *Proxy) recordShieldIntervention(summary *receipt.ShieldSummary, cfg *co
 	return p.confirmShieldIntervention(summary, cfg, shieldResponseContext{hostname: hostname, actx: actx, clientIP: clientIP, requestID: requestID, transport: transport, parentActionID: parentActionID}) == nil
 }
 
-func (p *Proxy) shieldReceiptBlock(err error, transport string) *shieldBlockResult {
-	p.recordRequiredReceiptBlock(err, transport)
+func (p *Proxy) shieldReceiptBlock(actx audit.LogContext, err error, transport string) *shieldBlockResult {
+	p.logResponseReceiptBlock(p.logger, actx, err, transport)
 	return &shieldBlockResult{info: blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
 }
 
@@ -5067,7 +5086,7 @@ func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *c
 		Agent:          actx.Agent(),
 	}, response.shard), response.requestContext)
 	if err != nil {
-		return p.shieldReceiptBlock(err, transport)
+		return p.shieldReceiptBlock(actx, err, transport)
 	}
 
 	if signals == 0 {
@@ -7490,7 +7509,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportFetch, Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent}, selectedReceiptShard))
 		if cfg.FlightRecorder.RequireReceipts {
 			if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
-				p.recordRequiredReceiptBlock(err, TransportFetch)
+				p.logResponseReceiptBlock(log, actx, err, TransportFetch)
 				writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 				outcomeStatus, outcomeReason = strconv.Itoa(http.StatusForbidden), receiptEmissionFailedLayer
 				return
@@ -7731,6 +7750,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	defer finishReceiptDelivery()
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
 		delivery.activity = activity
+		delivery.auditContext = actx
+		delivery.auditLogger = log
 		if fetchReceipt != nil {
 			delivery.admissionID = fetchReceipt.admissionID
 		}
@@ -7870,7 +7891,7 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	}
 	if result.Failed() {
 		reason := "response scan failed: " + result.ScanError
-		log.LogError(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), fmt.Errorf("%s", reason))
+		logResponseScanError(log, newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), reason)
 		emitResponseReceipt(receipt.EmitOpts{
 			ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
 			Transport: "fetch", Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent,
@@ -8015,7 +8036,7 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if cfg.FlightRecorder.RequireReceipts {
 		err := p.confirmResponseDecision(cfg, evidence, reqCtx)
 		if err != nil {
-			p.recordRequiredReceiptBlock(err, TransportFetch)
+			p.logResponseReceiptBlock(log, newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), err, TransportFetch)
 			writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
 				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 			return true, "", true, receiptEmissionFailedLayer
