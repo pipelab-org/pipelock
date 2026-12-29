@@ -274,7 +274,7 @@ func TestDiagnosticPortHintPreservesLegacyForwarder(t *testing.T) {
 			return nil, os.ErrNotExist
 		}
 	}
-	definitions := []doorwayDefinition{{path: env.namespaceForwarderServicePath, want: want}}
+	definitions := []doorwayDefinition{{path: env.namespaceForwarderServicePath, want: want, portBound: true}}
 	got, legacy := observeDoorwayDefinitions(env, definitions, installRemedyForPort(env.port), false)
 	if got.status != statusPass || !legacy {
 		t.Fatalf("a port hint changed legacy forwarder recognition: %+v, legacy=%v", got, legacy)
@@ -359,6 +359,181 @@ func TestDiagnosticProxyPortDisagreement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiagnosticPortHintDoesNotMaskIndependentDrift(t *testing.T) {
+	const (
+		savedPort   = 9432
+		checkedPort = defaultProxyPort
+		thirdPort   = 10432
+	)
+	savedRules := renderNFTRules(1000, 988, 987, savedPort, defaultNFTTable, defaultNFTChain)
+
+	t.Run("nft_saved_port_plus_bypass_hole", func(t *testing.T) {
+		probe := makeProbeEnv(t)
+		probe.port, probe.lookupUser = checkedPort, containTestLookup
+		probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
+		probe.readFile = func(path string) ([]byte, error) {
+			if path == probe.nftRulesPath {
+				return []byte(savedRules), nil
+			}
+			return nil, os.ErrNotExist
+		}
+		listing := nftListingForTest(savedRules)
+		holeRule := "meta skuid 987 ip daddr 198.51.100.10 tcp dport 443 accept # handle 1099"
+		anchor := "meta skuid 987 ip daddr 127.0.0.1 tcp dport 9432 accept"
+		listing = strings.Replace(listing, anchor, anchor+"\n\t\t"+holeRule, 1)
+		probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+			return listing, 0, nil
+		}
+
+		status, detail := probeNFTContainment(t.Context(), probe)
+		if status != statusFail || !strings.Contains(detail, containmentHoleDetailPrefix) ||
+			!strings.Contains(detail, "198.51.100.10") || strings.Contains(detail, "--port 9432") {
+			t.Errorf("verify rules hid bypass hole behind port hint: %s %q", status, detail)
+		}
+		doctor := &doctorEnv{port: checkedPort, agentUserName: testAgentUser}
+		result := doctorChainStructureReader(probe, doctor)(t.Context())
+		if result.status != statusFail || !strings.Contains(result.detail, containmentHoleDetailPrefix) ||
+			!strings.Contains(result.detail, "198.51.100.10") || strings.Contains(result.remediation, "--port 9432") {
+			t.Errorf("doctor rules hid bypass hole behind port hint: %+v", result)
+		}
+	})
+
+	t.Run("launcher_saved_http_proxy_with_tampered_https_or_ca", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, oldVal, newVal, wantVar string
+		}{
+			{"third_port_https_proxy", "HTTPS_PROXY=http://127.0.0.1:9432", "HTTPS_PROXY=http://127.0.0.1:" + strconv.Itoa(thirdPort), "HTTPS_PROXY"},
+			{"tampered_ca_bundle", "SSL_CERT_FILE=" + defaultCABundlePath, "SSL_CERT_FILE=/tmp/untrusted.pem", "SSL_CERT_FILE"},
+			{"split_port_https_proxy", "HTTPS_PROXY=http://127.0.0.1:9432", "HTTPS_PROXY=http://127.0.0.1:" + strconv.Itoa(checkedPort), "HTTP_PROXY"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				probe := makeProbeEnv(t)
+				probe.port, probe.caBundlePath = checkedPort, defaultCABundlePath
+				probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
+				probe.readFile = func(path string) ([]byte, error) {
+					if path == probe.nftRulesPath {
+						return []byte(savedRules), nil
+					}
+					return nil, os.ErrNotExist
+				}
+				body := strings.Replace(canonicalLaunchScript(savedPort, defaultCABundlePath), tc.oldVal, tc.newVal, 1)
+				if err := os.WriteFile(probe.launchPath, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				status, detail := probeLaunchEnvAllowList(t.Context(), probe)
+				if status != statusFail || !strings.Contains(detail, tc.wantVar) ||
+					!strings.Contains(detail, "reinstall with `pipelock contain install`") ||
+					strings.Contains(detail, "--port 9432") {
+					t.Errorf("launcher masked %s drift behind port hint: %s %q", tc.name, status, detail)
+				}
+			})
+		}
+	})
+
+	t.Run("doorway_third_port_or_drifted_units", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			configYAML  string
+			mutateProxy func(*probeEnv) string
+			mutateNetns func(*probeEnv) string
+			wantDetail  string
+			wantHint    bool
+		}{
+			{
+				name:       "third_port_proxy_relay",
+				configYAML: "containment: {}\n",
+				mutateProxy: func(e *probeEnv) string {
+					return renderContainedProxyForwarderUnitTo(e.pipelockTarget, e.proxyUserName, systemdListenAddress("127.0.0.1", thirdPort))
+				},
+				wantDetail: "is missing or drifted",
+			},
+			{
+				name:       "drifted_simple_namespace_forwarder_after_matching_proxy",
+				configYAML: "containment: {}\n",
+				mutateNetns: func(e *probeEnv) string {
+					return strings.Replace(renderContainedNamespaceForwarderUnit(e.pipelockTarget, e.agentUserName, savedPort), "Type=notify\n", "Type=simple\n", 1)
+				},
+				wantDetail: "uses Type=simple without bind readiness",
+			},
+			{
+				name:       "split_port_proxy_saved_netns_checked",
+				configYAML: "containment: {}\n",
+				mutateNetns: func(e *probeEnv) string {
+					return renderContainedNamespaceForwarderUnit(e.pipelockTarget, e.agentUserName, checkedPort)
+				},
+				wantDetail: "is missing or drifted",
+			},
+			{
+				name:       "separate_agent_listener_drifted_proxy_relay",
+				configYAML: "containment:\n  agent_listener: 127.0.0.1:19999\n",
+				mutateProxy: func(e *probeEnv) string {
+					return renderContainedProxyForwarderUnitTo(e.pipelockTarget, e.proxyUserName, systemdListenAddress("127.0.0.1", savedPort))
+				},
+				wantDetail: "is missing or drifted",
+			},
+			{
+				name:       "separate_agent_listener_healthy_on_saved_port",
+				configYAML: "containment:\n  agent_listener: 127.0.0.1:19999\n",
+				mutateProxy: func(e *probeEnv) string {
+					return renderContainedProxyForwarderUnitTo(e.pipelockTarget, e.proxyUserName, "127.0.0.1:19999")
+				},
+				wantDetail: "does not match the requested setup",
+				wantHint:   true,
+			},
+			{
+				name:       "legacy_simple_namespace_forwarder_healthy_on_saved_port",
+				configYAML: "containment:\n  agent_listener: 127.0.0.1:19999\n",
+				mutateProxy: func(e *probeEnv) string {
+					return renderContainedProxyForwarderUnitTo(e.pipelockTarget, e.proxyUserName, "127.0.0.1:19999")
+				},
+				mutateNetns: func(e *probeEnv) string {
+					old, ok := legacyNamespaceForwarderDefinition(renderContainedNamespaceForwarderUnit(e.pipelockTarget, e.agentUserName, savedPort))
+					if !ok {
+						t.Fatal("could not derive legacy namespace forwarder")
+					}
+					return old
+				},
+				wantDetail: "does not match the requested setup",
+				wantHint:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				installed := diagnosticDoorwayEnv(nil)
+				installed.port = savedPort
+				observed := *installed
+				observed.port = checkedPort
+				observed.nftRulesPath = "/etc/pipelock/managed.nft"
+				observed.configPath = "/etc/pipelock/pipelock.yaml"
+				observed.readFile = func(path string) ([]byte, error) {
+					switch path {
+					case observed.nftRulesPath:
+						return []byte(savedRules), nil
+					case observed.configPath:
+						return []byte(tc.configYAML), nil
+					case observed.proxyForwarderServicePath:
+						if tc.mutateProxy != nil {
+							return []byte(tc.mutateProxy(&observed)), nil
+						}
+					case observed.namespaceForwarderServicePath:
+						if tc.mutateNetns != nil {
+							return []byte(tc.mutateNetns(&observed)), nil
+						}
+					}
+					return installed.readFile(path)
+				}
+				status, detail := probeManagedDoorwaySockets(t.Context(), &observed, nil)
+				if status != statusFail || !strings.Contains(detail, tc.wantDetail) {
+					t.Errorf("doorway = %s %q, want fail containing %q", status, detail, tc.wantDetail)
+				}
+				hasHint := strings.Contains(detail, "--port 9432")
+				if hasHint != tc.wantHint {
+					t.Errorf("doorway port hint = %v, want %v: %q", hasHint, tc.wantHint, detail)
+				}
+			})
+		}
+	})
 }
 
 func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {

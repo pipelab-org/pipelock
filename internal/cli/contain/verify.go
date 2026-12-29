@@ -897,7 +897,17 @@ func probeLaunchEnvAllowList(_ context.Context, env *probeEnv) (string, string) 
 	if name, want, got, ok := firstLaunchEnvValueMismatch(assigns, env); !ok {
 		if want == proxyURLFor(env.port) {
 			if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && got == proxyURLFor(installed) {
-				return statusFail, fmt.Sprintf("plk-launch sets %s=%s, expected %s; %s", name, got, want, hint)
+				installedEnv := *env
+				installedEnv.port = installed
+				otherName, otherWant, otherGot, installedOK := firstLaunchEnvValueMismatch(assigns, &installedEnv)
+				if installedOK {
+					return statusFail, fmt.Sprintf("plk-launch sets %s=%s, expected %s; %s", name, got, want, hint)
+				}
+				if otherWant != proxyURLFor(installed) {
+					name, want, got = otherName, otherWant, otherGot
+				} else if otherGot != proxyURLFor(env.port) {
+					name, want, got = otherName, proxyURLFor(env.port), otherGot
+				}
 			}
 		}
 		return statusFail, fmt.Sprintf("plk-launch env -i block sets %s=%s, expected %s; the contained agent would not be bound to this install's %s - reinstall with `%s`",
@@ -1926,10 +1936,15 @@ func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context,
 	if rule, ok := agentUIDConditionalAcceptBeforeDrop(lines, current, env.port); ok {
 		detail := containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + rule
 		// The requested boundary still fails. A live proxy rule that agrees
-		// with the saved port is a reason to check the port before editing it.
+		// with the saved port is a reason to check the port before editing it,
+		// unless another conditional accept would still bypass the saved port.
 		if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && lineHasAgentProxyLoopbackAllow(rule, current.agentUID, installed) {
-			advice.portHint = hint
-			detail = "live proxy rule allows a different port than requested: " + rule
+			if hole, hasHole := agentUIDConditionalAcceptBeforeDrop(lines, current, installed); hasHole {
+				detail = containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + hole
+			} else {
+				advice.portHint = hint
+				detail = "live proxy rule allows a different port than requested: " + rule
+			}
 		}
 		if _, problem, _ := declaredContainmentLoopbackServicesForVerify(env, env.port); problem != "" {
 			detail += "; " + problem
