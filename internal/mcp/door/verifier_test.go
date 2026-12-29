@@ -439,6 +439,7 @@ func TestVerifierStartupAndDiscovery(t *testing.T) {
 		{"unavailable", unavailable(), "pipelock: listener authentication unavailable"},
 		{"wrapped admission", fmt.Errorf("wrap: %w", invalidToken()), "pipelock: listener authentication refused (401 invalid_token)"},
 		{"arbitrary error", errors.New("bearer-secret-fixture"), "pipelock: listener authentication unavailable"},
+		{"typed nil fails closed", (*AdmissionError)(nil), "pipelock: listener authentication unavailable"},
 		{"unexpected code not echoed", &AdmissionError{Status: http.StatusUnauthorized, Code: "secret-code-fixture"}, "pipelock: listener authentication refused (401)"},
 		{"unknown status fails closed", &AdmissionError{Status: http.StatusOK}, "pipelock: listener authentication unavailable"},
 	} {
