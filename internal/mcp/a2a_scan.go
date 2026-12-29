@@ -1799,7 +1799,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 					scanner.SyncStreamWindow(eventCtx, sc, "field:"+view.Key, view.Joined, "")
 				}
 			}
-			dlpResult := sc.ScanTextForDLP(eventCtx, view.Joined)
+			dlpResult := sc.ScanTextForDLP(scanner.WithJoinedText(eventCtx, view.Tail, view.Value), view.Joined)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
@@ -2065,9 +2065,11 @@ func scanA2ARollingDLP(ctx context.Context, sc *scanner.Scanner, tail, value, ca
 		fixed = raw + value
 	}
 	scanner.SyncStreamWindow(ctx, sc, "a2a_rolling", joined, fixed)
-	result := sc.ScanTextForDLPWithTypedCardView(ctx, joined, card)
+	// The tail and the event are pieces: a key they hold between them has no
+	// edge of its own. The generic stream scanner marks the same join.
+	result := sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, tail, value), joined, card)
 	if fixed != "" && result.Err() == nil {
-		result = mergeInputDLP(result, sc.ScanTextForDLPWithTypedCardView(ctx, fixed, card))
+		result = mergeInputDLP(result, sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, raw, value), fixed, card))
 	}
 	return result
 }
