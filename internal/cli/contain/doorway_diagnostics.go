@@ -113,7 +113,7 @@ func observeManagedDoorwayDefinitions(env *probeEnv, services []config.Containme
 		if socket == containedProxyForwarderUnit+".socket" {
 			remedy = installRemedyForPort(env.port)
 		}
-		result, legacy := observeDoorwayDefinitions(env, definitions[socket], remedy)
+		result, legacy := observeDoorwayDefinitions(env, definitions[socket], remedy, errors.Is(readErr, os.ErrNotExist))
 		if result.status == statusPass {
 			doorway := bySocket[socket]
 			doorway.legacySimple = legacy
@@ -131,7 +131,7 @@ type doorwayDefinition struct{ path, want string }
 // carries the exact pre-readiness definition. `contain upgrade` replaces only
 // the binary, so refusing that definition would roll back every upgraded host;
 // the runtime check still refuses it when it is restart-looping.
-func observeDoorwayDefinitions(env *probeEnv, definitions []doorwayDefinition, remedy string) (doctorResult, bool) {
+func observeDoorwayDefinitions(env *probeEnv, definitions []doorwayDefinition, remedy string, configMissing bool) (doctorResult, bool) {
 	legacy := false
 	for _, definition := range definitions {
 		body, err := env.readFile(filepath.Clean(definition.path))
@@ -140,6 +140,11 @@ func observeDoorwayDefinitions(env *probeEnv, definitions []doorwayDefinition, r
 		}
 		if string(body) == definition.want {
 			continue
+		}
+		// A missing config leaves a separate agent listener's address unknown.
+		// A mismatch with the default target alone does not prove unit drift.
+		if configMissing && definition.path == env.proxyForwarderServicePath {
+			return fail(classInfra, "cannot verify the proxy relay target without the managed config", missingConfigRemedy(env.port)), false
 		}
 		if old, ok := legacyNamespaceForwarderDefinition(definition.want); ok && string(body) == old {
 			legacy = true

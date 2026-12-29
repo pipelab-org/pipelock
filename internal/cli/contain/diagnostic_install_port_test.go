@@ -188,6 +188,74 @@ func TestDiagnosticCommandsRejectInvalidInstallPort(t *testing.T) {
 	}
 }
 
+func TestDiagnosticMissingConfigForSeparateListener(t *testing.T) {
+	for _, port := range []int{defaultProxyPort, 9432} {
+		t.Run(strconv.Itoa(port), func(t *testing.T) {
+			const target = "127.0.0.1:8889"
+			const cfg = "containment:\n  agent_listener: " + target + "\n"
+			want := "`" + expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run`"
+			env := diagnosticDoorwayEnv(nil)
+			env.port = port
+			env.configPath = filepath.Join(t.TempDir(), "pipelock.yaml")
+			read := env.readFile
+			restored := false
+			env.readFile = func(path string) ([]byte, error) {
+				switch path {
+				case env.proxyForwarderServicePath:
+					return []byte(renderContainedProxyForwarderUnitTo(env.pipelockTarget, env.proxyUserName, target)), nil
+				case env.configPath:
+					if restored {
+						return []byte(cfg), nil
+					}
+					return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+				}
+				return read(path)
+			}
+			result := doctorDoorwayState(t.Context(), env, nil)
+			if result.status != statusFail || strings.Contains(result.detail, "drifted") || !strings.Contains(result.remediation, want) {
+				t.Errorf("missing config for separate relay target: %+v, want failure with %q", result, want)
+			}
+			status, detail := probeManagedDoorwaySockets(t.Context(), env, nil)
+			if status != statusFail || !strings.Contains(detail, want) {
+				t.Errorf("verify with missing config = %s %q, want failure with %q", status, detail, want)
+			}
+			restored = true
+			if status, detail := probeManagedDoorwaySockets(t.Context(), env, nil); status != statusPass {
+				t.Errorf("restored listener = %s %q, want pass", status, detail)
+			}
+		})
+	}
+}
+
+func TestDiagnosticMissingConfigBeforeUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		port   int
+	}{{testUpgradeHeader, defaultProxyPort}, {testUpgradeCustomHeader, 9432}, {"invalid", 0}} {
+		t.Run(strconv.Itoa(tc.port), func(t *testing.T) {
+			env := testUpgradeEnv(t)
+			env.configPath += ".missing"
+			if err := writeFileAtomic(env.nftRulesPath, []byte(tc.header), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := preflightUpgradeManagedConfig(t.Context(), env)
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("missing config at upgrade: %v", err)
+			}
+			if tc.port == 0 {
+				if strings.Contains(err.Error(), "contain install") {
+					t.Fatalf("advice guessed the port without a valid header: %v", err)
+				}
+				return
+			}
+			want := "`" + expectedDiagnosticInstallCommand(tc.port) + " --config ./pipelock.yaml --dry-run`"
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("missing config at upgrade: %v, want recovery preview %q", err, want)
+			}
+		})
+	}
+}
+
 func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
 	for _, port := range []int{defaultProxyPort, 9432} {
 		t.Run(strconv.Itoa(port), func(t *testing.T) {
@@ -195,12 +263,13 @@ func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
 			probe.port = port
 			probe.lookupUser = containTestLookup
 			probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
+			rules := renderNFTRulesWithServices(nftRuleOptions{
+				OperatorUID: 1000, ProxyUID: 988, AgentUID: 987, ProxyPort: port,
+				Table: probe.nftTable, Chain: probe.nftChain, AgentListener: "127.0.0.1:8889",
+			})
 			probe.readFile = func(path string) ([]byte, error) {
 				if path == probe.nftRulesPath {
-					return []byte(renderNFTRulesWithServices(nftRuleOptions{
-						OperatorUID: 1000, ProxyUID: 988, AgentUID: 987, ProxyPort: port,
-						Table: probe.nftTable, Chain: probe.nftChain, AgentListener: "127.0.0.1:8889",
-					})), nil
+					return []byte(rules), nil
 				}
 				return nil, os.ErrNotExist
 			}
@@ -211,6 +280,13 @@ func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
 			want := "`" + expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run`"
 			if status != statusFail || !strings.Contains(detail, "managed listener config is missing") || !strings.Contains(detail, want) {
 				t.Fatalf("missing guarded config = %s %q, want failure with %q", status, detail, want)
+			}
+			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return nftListingForTest(rules), 0, nil
+			}
+			status, detail = probeNFTContainment(t.Context(), probe)
+			if status != statusFail || !strings.Contains(detail, "owner guard") || !strings.Contains(detail, want) || strings.Contains(detail, "no listener is configured") {
+				t.Fatalf("live listener rule without config = %s %q, want failure with %q", status, detail, want)
 			}
 		})
 	}

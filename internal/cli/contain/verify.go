@@ -1871,6 +1871,9 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 		return statusFail, "chain present but containment.agent_listener owner guard is missing or malformed", false
 	}
 	if agentListener == "" && chainLinesHaveAgentListenerGuardLine(lines) {
+		if errors.Is(listenerReadErr, os.ErrNotExist) {
+			return statusFail, "chain contains a containment.agent_listener owner guard but the managed config is missing; " + missingConfigRemedy(env.port), false
+		}
 		return statusFail, "chain contains a containment.agent_listener owner guard but no listener is configured", false
 	}
 	if current.operatorKnown && !chainLinesHaveSkuidAcceptForUID(lines, current.operatorUID) {

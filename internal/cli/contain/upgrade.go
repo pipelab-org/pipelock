@@ -825,6 +825,11 @@ func preflightUpgradeManagedConfig(ctx context.Context, env *upgradeEnv) (int, e
 	configPath := filepath.Clean(env.configPath)
 	data, err := env.readFile(configPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if port, portErr := installedProxyPort(env.readFile, env.nftRulesPath); portErr == nil {
+				return 0, fmt.Errorf("read managed config %s: %w; %s", configPath, err, missingConfigRemedy(port))
+			}
+		}
 		return 0, fmt.Errorf("read managed config %s: %w", configPath, err)
 	}
 	port, err := installedProxyPort(env.readFile, env.nftRulesPath)
