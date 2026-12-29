@@ -8,6 +8,10 @@ import "github.com/luckyPipewrench/pipelock/internal/identitykey"
 import (
 	"net/http"
 	"net/url"
+	"sync/atomic"
+
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
@@ -89,4 +93,48 @@ func stripAgentHint(u *url.URL) {
 	}
 	q.Del(agentQueryParam)
 	u.RawQuery = q.Encode()
+}
+
+// redactedAgentName stands in for a self-declared agent name that holds a
+// secret.
+const redactedAgentName = "redacted"
+
+// withoutSecretName replaces a self-declared agent name that holds a secret.
+// The name goes into logs, receipts, session keys and signed actor labels, so it
+// is replaced once, before any of them reads it. The request keeps the original
+// header, and header scanning still sees it.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.Pointer[scanner.Scanner]) edition.AgentIdentity {
+	var declared string
+	switch {
+	case id.Auth != envelope.ActorAuthSelfDeclared || scPtr == nil:
+		return id
+	case id.SelectionMethod == edition.SelectionHeader:
+		declared = r.Header.Get(AgentHeader)
+	case id.SelectionMethod == edition.SelectionQuery:
+		declared = r.URL.Query().Get(agentQueryParam)
+	default:
+		return id
+	}
+	sc := scPtr.Load()
+	if sc == nil {
+		return id
+	}
+	release, ok := sc.BeginUse()
+	if !ok {
+		// A reload closed this scanner. Its replacement is already published.
+		if sc = scPtr.Load(); sc != nil {
+			release, ok = sc.BeginUse()
+		}
+	}
+	if !ok {
+		id.Name = redactedAgentName
+		return id
+	}
+	defer release()
+	// Check what was sent. The cleaned name is cut at a length limit, so it can
+	// hold part of a secret that no longer matches a pattern.
+	if !sc.ScanTextForDLPQuiet(r.Context(), declared).Clean {
+		id.Name = redactedAgentName
+	}
+	return id
 }

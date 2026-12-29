@@ -333,6 +333,10 @@ func (rp *ReverseProxyHandler) setEditionPtr(ptr *atomic.Pointer[editionSnapshot
 }
 
 func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
+	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg, ed), rp.scPtr)
+}
+
+func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
 	if ed != nil {
 		_, identity := ed.ResolveAgent(r.Context(), r)
 		return identity
