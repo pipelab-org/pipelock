@@ -169,6 +169,9 @@ type explainEventLookup struct {
 	report       explainEventReport
 	found        bool
 	skippedLines int
+	// newerBlockNoID is set by --last when a block after the selected event has
+	// no ID. Without it, an older block would be presented as the latest one.
+	newerBlockNoID bool
 }
 
 func explainEventCmd() *cobra.Command {
@@ -283,7 +286,11 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 					return cliutil.ExitCodeError(cliutil.ExitConfig, recentErr)
 				}
 				if !lookup.found {
-					return cliutil.ExitCodeError(cliutil.ExitConfig, noMatchingLastEventError(logPath, blockedOnly, window, skipped))
+					err := noMatchingLastEventError(logPath, blockedOnly, window, skipped)
+					if lookup.newerBlockNoID {
+						err = fmt.Errorf("%w; the log has a block with no ID, which this command cannot explain", err)
+					}
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
 			} else {
 				lookup, err = lookupExplainEvent(logPath, args[0], sanitizer)
@@ -300,6 +307,9 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			report.Version = cliutil.Version
 			if lookup.skippedLines > 0 {
 				report.Notes = append(report.Notes, fmt.Sprintf("%d malformed audit log line(s) skipped", lookup.skippedLines))
+			}
+			if lookup.newerBlockNoID {
+				report.Notes = append(report.Notes, "a later block in this log has no ID, so this command cannot explain it; this is the latest event that has one")
 			}
 			if redactionNote != "" {
 				report.Notes = append(report.Notes, redactionNote)
@@ -408,9 +418,9 @@ func noMatchingLastEventError(logPath string, blockedOnly bool, window eventWind
 		where = fmt.Sprintf("%s (%s)", logPath, window.String())
 	}
 	if skipped > 0 {
-		return fmt.Errorf("no readable %s found in %s (%d malformed or undated audit log line(s) skipped)", what, where, skipped)
+		return fmt.Errorf("no readable %s with an ID found in %s (%d malformed or undated audit log line(s) skipped)", what, where, skipped)
 	}
-	return fmt.Errorf("no %s found in %s", what, where)
+	return fmt.Errorf("no %s with an ID found in %s", what, where)
 }
 
 const (

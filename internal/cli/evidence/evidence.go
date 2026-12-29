@@ -97,6 +97,11 @@ No server, no persistence, no license required. For the multi-agent
 cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// A blank value is usually an unset shell variable. Reading the saved
+			// config instead would report on a directory nobody asked for.
+			if cmd.Flags().Changed("receipt-dir") && strings.TrimSpace(opts.receiptDir) == "" {
+				return errors.New("--receipt-dir is empty; name a directory, or leave the flag out to use flight_recorder.dir from the config")
+			}
 			return runView(cmd, opts)
 		},
 	}

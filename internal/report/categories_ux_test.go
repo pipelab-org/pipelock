@@ -77,3 +77,32 @@ func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T
 		t.Errorf("TransportBreakdown MCP = %d, want 2 (%+v)", transports["MCP"], r.TransportBreakdown)
 	}
 }
+
+// Labels the proxy and MCP paths pass to the audit logger as literals or local
+// constants, outside the shared scanner constants.
+func TestLookupCategory_LocalProducerLabels(t *testing.T) {
+	for label, want := range map[string]string{
+		"a2a_card_drift":                 categoryMCPToolAbuse,
+		"authenticated_artifact":         categoryResponseScanning,
+		"connect_name":                   categoryDomainPolicy,
+		"connect_port":                   categoryDomainPolicy,
+		"credential_audience_receipt":    categoryEnforcement,
+		"cross_request_path_depth":       categoryDLP,
+		"identity_reload":                categoryEnforcement,
+		"issuer_allow_receipt":           categoryEnforcement,
+		"issuer_numeric_card_join_stale": categoryEnforcement,
+		"issuer_query_replay_stale":      categoryEnforcement,
+		"mcp_reset_authority":            categoryMCPToolAbuse,
+		"mediation_envelope_directory":   categoryMCPToolAbuse,
+		"response_memory":                categoryResponseScanning,
+		"session_capacity":               categoryRequestLimit,
+		"shield_oversize_scan_head":      categoryResponseScanning,
+		"shield_uninspectable":           categoryResponseScanning,
+		"structured_response":            categoryResponseScanning,
+		"tool_drift":                     categoryMCPToolAbuse,
+	} {
+		if got := lookupCategory(&Event{Event: "blocked", Scanner: label}); got != want {
+			t.Errorf("%s = %q, want %q", label, got, want)
+		}
+	}
+}

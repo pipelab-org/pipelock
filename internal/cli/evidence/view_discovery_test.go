@@ -135,6 +135,24 @@ func TestViewCmd_ConfigDiscoveryAndDefaultTrustedSigner(t *testing.T) {
 		}
 	})
 
+	t.Run("blank --receipt-dir is refused, not replaced by the saved config", func(t *testing.T) {
+		resolveInspectionConfig = func(string) (string, error) { return cfgPath, nil }
+		for _, args := range [][]string{
+			{"view", "--receipt-dir", ""},
+			{"view", "--receipt-dir", " "},
+			{"view", "--receipt-dir", "", "--config", cfgPath},
+		} {
+			var stdout bytes.Buffer
+			cmd := Cmd()
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stdout)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--receipt-dir is empty") {
+				t.Errorf("%q: want an empty --receipt-dir error, got %v", args, err)
+			}
+		}
+	})
+
 	t.Run("no receipt-dir and no saved config returns actionable error", func(t *testing.T) {
 		resolveInspectionConfig = func(string) (string, error) { return "", nil }
 		cmd := Cmd()

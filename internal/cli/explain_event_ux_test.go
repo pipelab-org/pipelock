@@ -95,6 +95,36 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("later block with no ID is disclosed", func(t *testing.T) {
+		// LogAirlockDenyReason writes this shape for MCP: no request ID.
+		noID := `{"time":"2026-04-01T10:03:00Z","event":"airlock_deny","session":"s","tier":"hard","transport":"mcp_stdio"}`
+		const note = "a later block in this log has no ID"
+		for name, tc := range map[string]struct {
+			rows []string
+			want bool
+		}{
+			"after request ID":  {[]string{lines[0], noID}, true},
+			"after event ID":    {[]string{`{"time":"2026-04-01T10:01:00Z","event":"blocked","event_id":"evt_adjacent"}`, noID}, true},
+			"before request ID": {[]string{noID, lines[1]}, false},
+			"not a block":       {[]string{lines[0], `{"time":"2026-04-01T10:03:00Z","event":"config_reload"}`}, false},
+		} {
+			for _, extra := range [][]string{nil, {"--blocked"}} {
+				args := append([]string{"event", "--last", "--log", writeAuditLines(t, tc.rows...)}, extra...)
+				out, err := runExplainCmd(t, args...)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if got := strings.Contains(out, note); got != tc.want {
+					t.Errorf("%s %v: note present = %v, want %v\n%s", name, extra, got, tc.want, out)
+				}
+			}
+		}
+		_, err := runExplainCmd(t, "event", "--last", "--blocked", "--log", writeAuditLines(t, noID))
+		if err == nil || !strings.Contains(err.Error(), "block with no ID") {
+			t.Errorf("a log whose only block has no ID must say so, got %v", err)
+		}
+	})
+
 	t.Run("flag rejections", func(t *testing.T) {
 		for _, args := range [][]string{
 			{"event", "req-019d0000", "--last", "--log", log},
@@ -112,7 +142,7 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error when no blocked event exists, got:\n%s", out)
 		}
-		if !strings.Contains(err.Error(), "no blocked event found") {
+		if !strings.Contains(err.Error(), "no blocked event with an ID found") {
 			t.Errorf("unexpected error message: %v", err)
 		}
 	})

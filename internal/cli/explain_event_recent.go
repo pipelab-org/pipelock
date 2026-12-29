@@ -293,7 +293,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	undated := 0
 	var adjacent map[string]any
 	var adjacentID, adjacentField string
-	var adjacentSeq int
+	var adjacentSeq, noIDBlockSeq int
 	skipped, err := eachAuditLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
 		if filter.proxiedOnly && raw["protocol"] == audit.ProtocolHook {
 			return
@@ -309,13 +309,17 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 			return
 		}
 		if id == "" {
-			if recentEventCandidate(raw, filter.blockedOnly) {
-				for _, field := range explainEventIDFields[1:] {
-					if value := eventFieldString(raw, field); value != "" {
-						adjacent, adjacentID, adjacentField, adjacentSeq = raw, value, field, seq
-						break
-					}
+			if !recentEventCandidate(raw, filter.blockedOnly) {
+				return
+			}
+			for _, field := range explainEventIDFields[1:] {
+				if value := eventFieldString(raw, field); value != "" {
+					adjacent, adjacentID, adjacentField, adjacentSeq = raw, value, field, seq
+					return
 				}
+			}
+			if recentEventCandidate(raw, true) {
+				noIDBlockSeq = seq
 			}
 			return
 		}
@@ -362,7 +366,11 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	if adjacent != nil && (len(picked) == 0 || adjacentSeq > ranks[picked[0]]) {
 		report := buildExplainEventReport(adjacent, adjacentID, adjacentField, sanitizer)
 		report = explainEventPromoteDeny(report, explainEventIsBlocking(eventFieldString(adjacent, "event"), explainEventVerdict(adjacent), adjacent))
-		*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped}
+		*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped, newerBlockNoID: noIDBlockSeq > adjacentSeq}
+		return nil, skipped, nil
+	}
+	if filter.explainLast != nil && len(picked) == 0 {
+		filter.explainLast.newerBlockNoID = noIDBlockSeq > 0
 		return nil, skipped, nil
 	}
 
@@ -374,7 +382,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 			if corr.outside > 0 {
 				report.Notes = append(report.Notes, fmt.Sprintf("%d related audit log line(s) outside the requested time window", corr.outside))
 			}
-			*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped}
+			*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped, newerBlockNoID: noIDBlockSeq > ranks[id]}
 			return nil, skipped, nil
 		}
 		outcome := report.Outcome
