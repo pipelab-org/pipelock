@@ -33,10 +33,6 @@ func TestHookInboundMasking(t *testing.T) {
 		block   bool
 		reasons []string
 	}{
-		{name: "ULID", input: "before 01HQ" + "A3T" + "X7K9M2PQRSTVWXYZ012 after", want: "before 01HQ" + inboundMaskPlaceholder + " after"},
-		{name: "IAM ID", input: "before ANPA" + "5JZK8Q2W4E6R7T9Y1 after", want: "before " + inboundMaskPlaceholder + " after"},
-		{name: "lowercase slug", input: "before asia" + "pacificsupport2024teamlist after", want: "before " + inboundMaskPlaceholder + " after"},
-		{name: "mixed case slug", input: "before Asia" + "PacificSupport2024TeamList after", want: "before " + inboundMaskPlaceholder + " after"},
 		{name: "standalone key", input: key, want: inboundMaskPlaceholder},
 		{name: "prefix wrapped key", input: "x" + key, want: "x" + inboundMaskPlaceholder},
 		{name: "suffix wrapped key", input: key + "x", want: inboundMaskPlaceholder},
@@ -414,7 +410,7 @@ func TestHookMaskSplitKeyBodyNotDelivered(t *testing.T) {
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	glue := "AKIA" + "0123456789ABC" + "AKIA"
+	glue := "AKIA" + "0123456789ABCDEF" + "AKIA"
 	body := "IOSFODNN7EXAMPLE"
 	if !rawAWSAccessIDRe.MatchString(glue) || rawAWSAccessIDRe.MatchString(body) {
 		t.Fatal("fixture does not separate a raw hit from a split-key body")
@@ -423,11 +419,6 @@ func TestHookMaskSplitKeyBodyNotDelivered(t *testing.T) {
 	hits := rawAWSAccessIDRe.FindAllStringIndex(joined, -1)
 	if len(hits) != 1 || hits[0][1] != len(glue) {
 		t.Fatalf("raw hits = %v, want one hit ending at the glued prefix", hits)
-	}
-	a3t := "AKIA" + "0123456789ABCDEF" + "A3T"
-	a3tBody := "X7K9M2PQRSTVWXYZ"
-	if got := a3t[len(a3t)-3:]; got != "A3T" {
-		t.Fatalf("A3T fixture suffix = %q", got)
 	}
 	fullSecond := "AKIA" + "IOSFODNN7EXAMPLE"
 	fullwidth := "\uff21\uff2b\uff29\uff21\uff29\uff2f\uff33\uff26\uff2f\uff24\uff2e\uff2e\uff17\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25"
@@ -448,8 +439,7 @@ func TestHookMaskSplitKeyBodyNotDelivered(t *testing.T) {
 		{name: "line separator", input: glue + "\u2028" + body, block: true},
 		{name: "nbsp", input: glue + "\u00a0" + body, block: true},
 		{name: "dots", input: glue + "." + "IOSFODNN7.EXAMPLE", block: true},
-		{name: "A3T newline", input: a3t + "\n" + a3tBody, block: true},
-		{name: "prefix then two alnum", input: glue + "ZZ " + body, block: true},
+		{name: "prefix then two alnum", input: glue + "ZZ " + body[2:], block: true},
 		{name: "lowercase swallowed prefix", input: strings.ToLower(glue) + " " + body, block: true},
 		{name: "mixed-case swallowed prefix", input: glue[:len(glue)-4] + "aKiA " + body, block: true},
 		{name: "Kelvin folded prefix", input: fullSecond + "A\u212aIA " + body, block: true},
@@ -457,7 +447,7 @@ func TestHookMaskSplitKeyBodyNotDelivered(t *testing.T) {
 		{name: "fullwidth partial prefix", input: fullSecond + "A\uff2bIA " + body, block: true},
 		{name: "zero-width partial prefix", input: fullSecond + "AK\u200bIA " + body, block: true},
 		{name: "newline partial prefix", input: fullSecond + "AKI\nA " + body, block: true},
-		{name: "lowercase inside tail", input: glue + "zz " + body, block: true},
+		{name: "lowercase inside tail", input: strings.ToLower(glue) + "zz " + body[2:], block: true},
 		{name: "fullwidth sibling", input: glue + "\n" + fullwidth, block: true},
 		{name: "zero-width sibling", input: glue + "\n" + zwKey, block: true},
 		{name: "base64 sibling", input: glue + "\n" + encoded, block: true},
@@ -477,11 +467,8 @@ func TestHookMaskSplitKeyBodyNotDelivered(t *testing.T) {
 					HookEventName: surface, ToolName: "report", ToolInput: raw,
 					Capabilities: []string{DecisionTransform},
 				})
-				secret := body
-				if tt.name == "A3T newline" {
-					secret = a3tBody
-				}
-				if strings.Contains(got.Result, secret) || strings.Contains(got.Result, fullSecond) || strings.Contains(got.Result, fullwidth) {
+				secret := body[2:]
+				if strings.Contains(strings.ToUpper(got.Result), secret) || strings.Contains(got.Result, fullSecond) || strings.Contains(got.Result, fullwidth) {
 					t.Fatalf("delivered key bytes: %+v", got)
 				}
 				if tt.block {
@@ -526,7 +513,6 @@ func TestHookMaskMultilineResults(t *testing.T) {
 		name, input, want string
 		block             bool
 	}{
-		{name: "ulid mid line", input: "line one\ntask 01HQA3" + "TX7K9M2PQRSTVWXYZ012 updated\r\nline three", want: "line one\ntask 01HQ" + inboundMaskPlaceholder + " updated\r\nline three"},
 		{name: "key with unicode prose", input: "caf\u00e9 r\u00e9sum\u00e9\n" + key + "\n\u2014 end", want: "caf\u00e9 r\u00e9sum\u00e9\n" + inboundMaskPlaceholder + "\n\u2014 end"},
 		{name: "repeated token masks every copy", input: key + "\n" + key, want: inboundMaskPlaceholder + "\n" + inboundMaskPlaceholder},
 		{name: "key split by newline blocks", input: "AKIAIOSF\nODNN7EXAMPLE", block: true},

@@ -7,7 +7,14 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/mattn/go-isatty"
 )
+
+// StderrIsTerminal reports whether interactive hints can be shown on stderr.
+func StderrIsTerminal() bool {
+	return isatty.IsTerminal(os.Stderr.Fd()) || isatty.IsCygwinTerminal(os.Stderr.Fd())
+}
 
 // UseColor reports whether stdout supports color output.
 // Returns false when NO_COLOR is set or stdout is not a terminal.

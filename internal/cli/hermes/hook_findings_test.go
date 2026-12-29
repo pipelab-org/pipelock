@@ -200,10 +200,6 @@ func TestHookAWSContiguousTokensRemainEnforceable(t *testing.T) {
 	t.Parallel()
 	key := "AKIA" + "IOSFODNN7EXAMPLE"
 	tests := []struct{ name, text string }{
-		{"ULID", "task 01HQ" + "A3T" + "X7K9M2PQRSTVWXYZ012 updated"},
-		{"standalone IAM shape", "id ANPA" + "5JZK8Q2W4E6R7T9Y1 done"},
-		{"lowercase region slug", "msgid asia" + "pacificsupport2024teamlist"},
-		{"mixed case region slug", "Asia" + "PacificSupport2024TeamList"},
 		{"standalone key", key},
 		{"lowercase key", strings.ToLower(key)},
 		{"delimiter after key", key + ";"},

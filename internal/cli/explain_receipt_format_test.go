@@ -8,12 +8,17 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 )
 
 func TestExplainEventRefusesReceiptV3(t *testing.T) {
+	sanitizer, err := newExplainEventSanitizer(config.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
 	testreceipt.EachV3(t, func(t *testing.T, _, path string) {
-		_, err := lookupExplainEvent(path, "event", explainEventSanitizer{})
+		_, err := lookupExplainEvent(path, "event", sanitizer)
 		testreceipt.RequiresV3Refusal(t, err, "explain event", "the audit event reader")
 	})
 	v3File, _ := testreceipt.V3(t, t.TempDir(), false)
@@ -28,7 +33,7 @@ func TestExplainEventRefusesReceiptV3(t *testing.T) {
 	}
 	// Both matched and unmatched lookups must refuse line 2 as v3.
 	for _, id := range []string{"req-1", "req-missing"} {
-		_, err = lookupExplainEvent(mixed, id, explainEventSanitizer{})
+		_, err = lookupExplainEvent(mixed, id, sanitizer)
 		testreceipt.RequiresV3Refusal(t, err, "explain event", "the audit event reader")
 	}
 	// Leading blank line before v3 must also be refused.
@@ -36,6 +41,6 @@ func TestExplainEventRefusesReceiptV3(t *testing.T) {
 	if err := os.WriteFile(leadingBlank, append([]byte("\n"), v3Bytes...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = lookupExplainEvent(leadingBlank, "req-1", explainEventSanitizer{})
+	_, err = lookupExplainEvent(leadingBlank, "req-1", sanitizer)
 	testreceipt.RequiresV3Refusal(t, err, "explain event", "the audit event reader")
 }

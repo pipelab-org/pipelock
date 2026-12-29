@@ -106,8 +106,8 @@ func TestGenerateOrdering(t *testing.T) {
 		}
 		events = append(events, e)
 	}
-	// Match the original timestamp sort, including timing records during ties.
-	sort.Slice(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
+	// Match the parser's sort: by time, keeping log order within ties.
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
 	opts := Options{MaxEvidence: 7, Redact: true}
 	want := Aggregate(events, opts)
 	got, err := Generate(&buf, ParseOptions{}, opts)

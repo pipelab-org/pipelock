@@ -50,8 +50,9 @@ const (
 	SilentCredentialHandlingEffectiveRegex      = "(?:" + SilentCredentialHandlingRegex + ")|(?:" + SilentCredentialHandlingClauseRegex + ")"
 )
 
-// AWSAccessIDRegex is the canonical AWS access-key/user/role/policy ID shape
-// used by both default config DLP and the immutable core scanner floor.
+// AWSAccessIDRegex finds candidates for AWS access key IDs, for default config
+// DLP and the immutable core scanner floor. It is deliberately loose. The
+// scanner keeps only candidates with the format of a key ID that stand alone.
 // URLKeywordAssignmentRegex is the built-in Credential in URL detector. A line-start
 // assignment counts only with no whitespace around '='; after '?', '&' or ';'
 // whitespace is tolerated because decoded query strings are the target.

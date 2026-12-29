@@ -379,9 +379,9 @@ func (p *compiledPattern) exactlyOneGluedRune(source string, loc [2]int) (rune, 
 }
 
 // matchSpanInJoinedView is matchSpanInView for the whitespace-joined view,
-// where offsets maps each joined byte to its offset in source. A pattern with a
-// joined-view validator must also pass it; a rejected candidate never hides a
-// later genuine one. Patterns without one behave exactly as in matchSpanInView.
+// where offsets maps each joined byte to its offset in source. Only a pattern
+// with keywords reads the offsets. Every other pattern behaves exactly as in
+// matchSpanInView.
 func (p *compiledPattern) matchSpanInJoinedView(text, source string, offsets []int) (start, end int, ok bool) {
 	return p.matchSpanInPositionedJoin(text, source, offsets, nil)
 }
@@ -396,24 +396,7 @@ func (p *compiledPattern) matchSpanInPositionedJoinLazy(text, source string, off
 		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets, ensureOffsets: ensureOffsets}
 		return pattern.matchSpanInPositionedJoinLazy(text, source, offsets, ensureOffsets, view)
 	}
-	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
-		return p.matchSpanInPositionedView(text, source, view)
-	}
-	if p.requiresEquals && strings.IndexByte(text, '=') < 0 {
-		return 0, 0, false
-	}
-	if p.minASCIIDigits > 0 && !hasMinimumASCIIDigits(text, p.minASCIIDigits) {
-		return 0, 0, false
-	}
-	if !p.shapeGate.admits(text) {
-		return 0, 0, false
-	}
-	return p.firstAcceptedPositionedSpan(text, func(start, end int) bool {
-		if offsets == nil && ensureOffsets != nil {
-			offsets = ensureOffsets()
-		}
-		return p.validateJoined(text, start, end, source, offsets)
-	}, view)
+	return p.matchSpanInPositionedView(text, source, view)
 }
 
 func sameProviderCandidate(candidate, sourceCandidate string) bool {

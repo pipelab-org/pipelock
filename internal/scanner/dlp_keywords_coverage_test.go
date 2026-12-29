@@ -404,3 +404,25 @@ func TestDLPKeywordsRawSourceAndEncodingSymbols(t *testing.T) {
 		})
 	}
 }
+
+// The same number can stand in a text twice, once with its keyword and once far
+// from it. In the joined view only the offsets tell the two apart.
+func TestDLPKeywordsJoinedViewUsesOffsets(t *testing.T) {
+	gate, err := (config.DLPPattern{Name: keywordPattern, Keywords: []string{"account"}}).CompileKeywords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := compiledPattern{re: regexp.MustCompile(`[0-9]{16}`), keywords: gate}
+	source := keywordNumber + strings.Repeat(" ", config.DefaultDLPKeywordWindow) + "x account " + keywordNumber
+	view, offsets := compactTextDLPWhitespaceWithOffsets(source)
+	start, _, ok := p.matchSpanInJoinedView(view, source, offsets)
+	if want := strings.LastIndex(view, keywordNumber); !ok || start != want {
+		t.Fatalf("match = %v at %d, want the number beside its keyword at %d", ok, start, want)
+	}
+	for i := range offsets {
+		offsets[i] = 0
+	}
+	if _, _, ok := p.matchSpanInJoinedView(view, source, offsets); ok {
+		t.Fatal("wrong offsets gave the same match")
+	}
+}

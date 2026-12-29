@@ -252,7 +252,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 			credentialAudienceGitHosts:          config.AppendDeclaredCredentialAudienceHosts(p.name, p.credentialAudienceGitHosts, github, gitlab),
 			credentialAudienceRegistryHosts:     append([]string(nil), p.credentialAudienceRegistryHosts...),
 			validate:                            builtinDLPValidatorForRegex(p.regex),
-			validateJoined:                      builtinDLPJoinedValidatorForRegex(p.regex),
+			awsKeyID:                            IsAWSAccessIDPattern(p.regex),
 		})
 	}
 	for _, pattern := range cs.dlpPatterns {
@@ -520,11 +520,15 @@ func (s *Scanner) ScanTextForCoreDLP(ctx context.Context, text string) TextDLPRe
 	}
 	memo := &decodingMemo{
 		scanCtx:                   ctx,
+		joinedRequests:            scansJoinedRequests(ctx),
 		scanStop:                  ctx.Err() == nil,
 		reassemblyPlan:            plan,
 		reassemblyDeferred:        true,
 		reassemblyPatterns:        textDLPAllPatterns,
 		reassemblyPatternSelected: true,
+	}
+	if joined := joinedTextFrom(ctx); joined.text == text {
+		memo.awsJoinText, memo.awsJoinSource = joined.text, joined.source
 	}
 	matches := s.scanCoreDLPWithDecodes(text, memo)
 	incomplete := ctx.Err() != nil
@@ -564,7 +568,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpanInPositionedView(cleaned, cleaned, positions); ok {
+		if start, end, ok := p.withAWSKeySource(text, awsKeyNormalized, decodes).matchSpanInPositionedView(cleaned, cleaned, positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -583,13 +587,13 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 	// URL-decoded variant.
 	if !decodes.stopRequested() {
 		if decoded := IterativeDecode(cleaned); decoded != cleaned {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, "url", decodes, positions, matchingURL)...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, IterativeDecode(text), "url", decodes, positions, matchingURL)...)
 		}
 	}
 
 	if !decodes.stopRequested() {
 		if decoded := decodes.decodeHTML(cleaned); decoded != cleaned {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, encodingHTML, decodes, positions, matchingHTML)...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, decodes.decodeHTML(text), encodingHTML, decodes, positions, matchingHTML)...)
 		}
 	}
 
@@ -597,7 +601,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 	if !decodes.stopRequested() && strings.Contains(cleaned, ".") {
 		dotless := removeHostnameDots(cleaned)
 		if dotless != cleaned {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, "subdomain", decodes, positions, matchingSubdomain)...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, text, "subdomain", decodes, positions, matchingSubdomain)...)
 		}
 	}
 
@@ -605,7 +609,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 	// tabs, or newlines before it reaches the configurable pattern layer.
 	if !decodes.stopRequested() {
 		if compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions); compacted != cleaned {
-			matches = append(matches, s.matchCoreDLPPositionedJoin(compacted, cleaned, nil, decodes, joined)...)
+			matches = append(matches, s.matchCoreDLPPositionedJoin(compacted, cleaned, text, nil, decodes, joined)...)
 		}
 	}
 
@@ -638,20 +642,28 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
 	}
 
+	// Recovered IDs must not stop decoding of the original segments.
+	if !decodes.stopRequested() {
+		for _, id := range escapedAWSKeyIDs(text, decodes) {
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(id, id, encodingRecoveredAWS, decodes, nil, matchingURL)...)
+		}
+	}
+
 	return deduplicateMatches(matches)
 }
 
 // Match normalized bytes in their current transform before applying policy.
-func (s *Scanner) matchCoreDLPDerivedPatterns(text, encoding string, decodes *decodingMemo, parent *matchingView, kind matchingTransform) []TextDLPMatch {
+// raw is the same view of the text before normalization.
+func (s *Scanner) matchCoreDLPDerivedPatterns(text, raw, encoding string, decodes *decodingMemo, parent *matchingView, kind matchingTransform) []TextDLPMatch {
 	text = normalize.ForDLP(text)
 	lowered := dlpLoweredBytes{positions: parent.transformed(kind, text)}
 	lowered.add(text)
-	return s.matchCoreDLPPatternsLowered(text, encoding, &lowered, decodes)
+	return s.matchCoreDLPPatternsLowered(text, raw, encoding, &lowered, decodes)
 }
 
 // matchCoreDLPPatternsLowered is matchCoreDLPPatternsNormalized for a text
 // whose lowered bytes are already recorded.
-func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dlpLoweredBytes, decodes *decodingMemo) []TextDLPMatch {
+func (s *Scanner) matchCoreDLPPatternsLowered(text, raw, encoding string, lowered *dlpLoweredBytes, decodes *decodingMemo) []TextDLPMatch {
 	var matches []TextDLPMatch
 	var localFoldedInput asciiFoldedInput
 	foldedInput := &localFoldedInput
@@ -663,7 +675,10 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dl
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
+		if encoding == encodingRecoveredAWS && !p.awsKeyID {
+			continue
+		}
+		if start, end, ok := p.withAWSKeyDecoded(raw, encoding, false, decodes).matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -687,10 +702,10 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dl
 // view. compacted is already normalized and is not normalized again, because
 // offsets index these exact bytes.
 func (s *Scanner) matchCoreDLPWhitespaceView(compacted, source string, offsets []int, decodes *decodingMemo) []TextDLPMatch {
-	return s.matchCoreDLPPositionedJoin(compacted, source, offsets, decodes, nil)
+	return s.matchCoreDLPPositionedJoin(compacted, source, source, offsets, decodes, nil)
 }
 
-func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
+func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source, raw string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
 	candidates := s.core.dlpPreFilter.patternsToCheckInView(compacted, view)
 	if len(candidates) == 0 {
 		return nil
@@ -710,7 +725,7 @@ func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets [
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpanInPositionedJoinLazy(compacted, source, offsets, ensureOffsets, view); ok {
+		if start, end, ok := p.withAWSKeySource(raw, awsKeyUnspaced, decodes).matchSpanInPositionedJoinLazy(compacted, source, offsets, ensureOffsets, view); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -997,12 +1012,26 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// Ordered query-value concatenation (catches secrets split across params).
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 
+	// The views above join values without a mark between them, and only at
+	// ampersands. Look for an AWS key split over the separate values.
+	if parsed.RawQuery != "" || strings.Contains(parsed.Path, "/") {
+		values := strings.Split(parsed.Path, "/")
+		for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
+			if pair.hasValue {
+				values = append(values, IterativeDecode(pair.value))
+			}
+		}
+		for _, id := range SplitAWSAccessKeyIDs(values) {
+			targets = append(targets, dlpTarget{id, dlpViewLabel("path_query_concat"), ""})
+		}
+	}
+
 	// A DNS-over-HTTPS query is also read as the message it carries. Every
 	// name, record payload and fixed-width field, and their decodings, reach
 	// the floor, which configured exemptions never narrow.
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, true) {
+	for _, view := range dnsQueryDLPTexts(parsed.RawQuery) {
+		targets = append(targets, dlpTarget{view.text, dlpViewLabel("doh"), view.pieces})
+		for _, d := range decodes.decode(view.text, true) {
 			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 		}
 	}
@@ -1018,7 +1047,7 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 		cleaned := decodes.normalize(target.text)
 		for _, idx := range s.core.dlpPreFilter.patternsToCheck(cleaned) {
 			p := s.core.dlpPatterns[idx]
-			if start, end, ok := p.matchSpan(cleaned); ok {
+			if start, end, ok := p.withAWSKeyTarget(target.text, target.proseSource).matchSpan(cleaned); ok {
 				return Result{
 					Allowed: false,
 					Reason:  fmt.Sprintf("core DLP match: %s (%s)", p.name, p.severity),
@@ -1131,7 +1160,7 @@ func (s *Scanner) checkCoreDLPCombinations(values []string, n, size int, decodes
 			cleaned := decodes.normalize(view.text)
 			for _, idx := range s.core.dlpPreFilter.patternsToCheck(cleaned) {
 				p := s.core.dlpPatterns[idx]
-				if start, end, ok := p.matchSpan(cleaned); ok {
+				if start, end, ok := p.withAWSKeyTarget(view.text, joinQuerySubsequence(values, indices, true)).matchSpan(cleaned); ok {
 					return Result{
 						Allowed: false,
 						Reason:  fmt.Sprintf("core DLP match: %s (%s)", p.name, p.severity),

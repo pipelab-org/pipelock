@@ -10,7 +10,7 @@ The subcommands are:
 | `upgrade` | Download, verify, replace, re-pin integrity, restart, and verify in one fail-closed command | yes (root only) |
 | `run` | Verify the containment boundary, emit a signed posture capsule, then launch a registered tool as `pipelock-agent` | writes proof + starts process |
 | `audit-workspace` | Compare workspace control paths with a host-local baseline | only with `--record` (root only) |
-| `verify` | Read-only probes that report pass / fail / skip for the invariants below | no |
+| `verify` | Check the installation and report pass, fail, skip, unknown or off for each probe | no |
 | `doctor` | Live self-test that proves common tooling reaches the internet *through* the proxy, with per-check remediation | no |
 | `rollback` | Remove host containment and the deployed Pipelock executable. Keeps config and data by default. | yes (root only) |
 | `add-tool` | Register an additional tool wrapper under `/usr/local/bin/plk-<name>` after install | yes (root only) |
@@ -26,9 +26,9 @@ The mutating subcommands other than `upgrade` and `audit-workspace` accept `--dr
 
 ## Why a separate user model
 
-Single-user containment can't enforce egress at the kernel: the same user who runs the agent can also stop the proxy, edit the config, replace the binary, or rewrite the sudoers entry. Three users solve that:
+Managed containment uses separate Linux accounts so the host can restrict the agent's network access while the proxy and operator keep their own access. The administrator who runs setup can name another account as the operator.
 
-- **`operator`**, the human. Owns the install. Reaches the internet directly.
+- **Operator**. The account selected by `--operator-user` (by default, `$SUDO_USER`) can start registered tools with `plk` and `plk-<name>`. The operator doesn't need general administrator access.
 - **`pipelock-proxy`**, runs `pipelock` itself. Owns the config, the CA bundle, the binary-integrity pin. The agent user cannot read its state directory.
 - **`pipelock-agent`**, runs the AI agent process in a private network namespace. It has its own loopback interface and no external route. A namespace-bound socket at `127.0.0.1:<proxy-port>` forwards to `pipelock-proxy` in the host namespace.
 
@@ -335,6 +335,14 @@ On success, `install` prints a **Next steps** block with:
 - **Agent registration** -- the exact command to register the first agent tool (`sudo pipelock contain add-tool <name> --target /path/to/<tool>`) and how to invoke it (`plk-<name> [args...]`).
 - **Evidence paths** -- where audit logs and signed receipts are written (`/var/lib/pipelock/logs` and `/var/lib/pipelock/recorder`).
 
+### Check a launch as the operator
+
+As the operator selected during setup, run a registered tool without adding `sudo`. For example, if Codex is installed and registered, try `plk-codex --version` and `plk codex --version`. Both should print the version without a password prompt. Testing as an administrator can hide a problem with the operator's rule.
+
+On versions of `sudo-rs` that lack support for argument wildcards, the old rule can pass `visudo` and still block the operator. The new rule names the exact launcher without an argument pattern. The launcher still checks the tool against the managed list.
+
+A binary upgrade leaves the existing rule in place. To replace it, review the [install steps](#pipelock-contain-install) and rerun `contain install` with the same operator and proxy settings. Setup can stop the operator's personal `pipelock.service` and start the system service.
+
 ### nftables version compatibility
 
 The nftables step checks the installed `nft` version before generating rules. The containment ruleset requires nftables >= 0.8 (for `meta skuid`, inline `counter log prefix ... drop` syntax, and the `-c`/`--check` validation mode used by the install and rollback paths). On hosts with an older `nft` (seen on some older enterprise Linux images), install fails with a clear error naming the minimum version and the distro-appropriate upgrade command, rather than a cryptic parse error at load time.
@@ -389,20 +397,24 @@ Verify normally makes no host changes. It walks 19 fixed probes (numbered 1-14, 
 pipelock contain verify
 ```
 
+The operator's permission to start a registered tool doesn't cover every check in `verify`. Some checks run commands directly as the agent or the proxy account. If sudo refuses a check, have an administrator run verification as root. Keep the launcher rule scoped to the launcher.
+
+When you invoke `verify` through sudo, it uses `SUDO_USER` for the operator checks. If an administrator installed for a different operator, that administrator's account can differ from the one in the installed rules. Check the reported accounts before changing the installation. [Test a launch as the intended operator](#check-a-launch-as-the-operator) separately.
+
 | # | Probe name | Reports |
 |---|---|---|
 | 1 | `system_users_exist` | `pipelock-proxy` and `pipelock-agent` UIDs exist. |
 | 2 | `pipelock_systemd_unit` | `pipelock.service` is running as `pipelock-proxy`. |
 | 3 | `nftables_containment_ruleset` | The exact managed nftables chain is loaded as the active output base chain and contains the required attributed owner-match rules. |
 | 4 | `wrapper_scripts_installed` | `plk-launch` plus the registered tool wrappers exist with correct mode. |
-| 5 | `ca_bundle_present` | `/etc/pipelock/combined-ca.pem` is readable by the agent user. |
+| 5 | `ca_bundle_present` | The verifier reads `/etc/pipelock/combined-ca.pem` and checks that it contains the selected Pipelock CA. This check doesn't test whether the agent can read the file. |
 | 6 | `pipelock_listening_loopback` | Pipelock is accepting connections on `127.0.0.1:<proxy-port>`. |
 | 7 | `no_proxy_env_correct` | `plk-launch` sets `NO_PROXY` to the loopback set documented in policy. |
 | 8 | `cc_agent_egress_denied` | A DNS-free direct outbound canary from `pipelock-agent` reports that its TCP dial did not complete and coincides with an increment in the exact managed catch-all nftables DROP counter. |
-| 9 | `operator_egress_reachable` | The same canary from the operator user is allowed (proves the rule scopes correctly). |
+| 9 | `operator_egress_reachable` | A separate HTTPS request to `example.com` from the invoking operator (or the current user without `SUDO_USER`) returns a 2xx or 3xx status. |
 | 10 | `binary_integrity_pin` | The installed pipelock binary hash matches `/etc/pipelock/integrity/binary-pin.sha256`. |
-| 11 | `cc_launch_allow_list_enforced` | `plk-launch` rejects tools that are not in the registered allowlist. |
-| 12 | `listed_tool_targets_resolvable` | Every entry in `tools.list` resolves to an executable absolute path in the agent user's PATH. |
+| 11 | `cc_launch_allow_list_enforced` | The verifier runs `plk-launch` directly as the agent and checks that it rejects an unregistered tool. |
+| 12 | `listed_tool_targets_resolvable` | The verifier finds each registered target and checks execute permission as the agent. It doesn't launch the tools. |
 | 13 | `managed_config_metrics` | The managed config keeps metrics on a dedicated numeric loopback port or verifies a current, source-scoped remote metrics exception. It skips only when the config file is missing or permission is denied, and reports unknown for any other read failure. |
 | 14 | `launch_env_allow_list` | `plk-launch` clears the operator environment with `env -i` before exec, so operator variables sudo leaves standing (e.g. `DISPLAY`, `XAUTHORITY`, `SUDO_*`) do not reach the contained agent. Fails if the launcher reverted to plain `env` or dropped the posture-proof forward. |
 | 15 | `workspace_access` (conditional) | Present when `--workspace` paths are passed or recorded grants exist: each path is readable/traversable by the agent user, and no recorded grant has expired. Its published number remains stable. |

@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
 // ExplanationField is a single labeled fact about a decision. Present is false
@@ -29,8 +30,10 @@ const (
 // it did for one receipt. Every field is independently populated; there is no
 // aggregate verdict beyond the receipt's own Verdict.
 type DecisionExplanation struct {
-	ActionID    string `json:"-"`
-	recordClass explanationRecordClass
+	ActionID       string `json:"-"`
+	RequestID      string `json:"-"`
+	ExplainCommand string `json:"-"`
+	recordClass    explanationRecordClass
 
 	// Core verdict
 	Verdict       ExplanationField
@@ -183,10 +186,18 @@ func ExplainReceipt(r receipt.Receipt) DecisionExplanation {
 	if ar.SessionControl != nil {
 		recordClass = explanationRecordLifecycle
 	}
+	requestID := ""
+	explainCommand := ""
+	if recordClass == explanationRecordDecision {
+		requestID = ar.RequestID
+		explainCommand = safeExplainEventCommand(ar.RequestID, ar.ActionID)
+	}
 
 	return DecisionExplanation{
-		ActionID:    ar.ActionID,
-		recordClass: recordClass,
+		ActionID:       ar.ActionID,
+		RequestID:      requestID,
+		ExplainCommand: explainCommand,
+		recordClass:    recordClass,
 
 		Verdict:       field("Verdict", ar.Verdict),
 		DecisionPhase: field("Decision Phase", ar.DecisionPhase),
@@ -275,6 +286,33 @@ func decisionExplanationFields(e DecisionExplanation) []ExplanationField {
 		e.Actor,
 		e.Principal,
 	}
+}
+
+// safeExplainEventCommand returns a copy-safe local lookup command for one
+// decision receipt. It accepts only strict opaque request IDs or plain ASCII
+// action IDs so untrusted receipt text can never inject shell metacharacters.
+func safeExplainEventCommand(requestID, actionID string) string {
+	if receiptcontent.ValidRequestID(requestID) {
+		return "pipelock explain event " + requestID
+	}
+	if isSafeLookupToken(actionID) {
+		return "pipelock explain event " + actionID
+	}
+	return ""
+}
+
+func isSafeLookupToken(s string) bool {
+	if s == "" || len(s) > 128 || s[0] == '-' {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func redactField(f ExplanationField) ExplanationField {

@@ -36,6 +36,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -478,11 +479,12 @@ func RunHTTPListenerProxy(
 			if reservedSlot {
 				listenerAuthFailures.Release(reservation)
 			}
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: listener authentication unavailable\n")
 			denialAudit = mcpListenerAdmissionDenialAudit()
 			if opts.ListenerDoor != nil {
+				_, _ = fmt.Fprintf(safeLogW, "%s\n", door.FailureLogMessage(tokenErr))
 				opts.ListenerDoor.WriteFailure(w, tokenErr)
 			} else {
+				_, _ = fmt.Fprintf(safeLogW, "pipelock: listener authentication unavailable\n")
 				http.Error(w, "listener authentication unavailable", http.StatusServiceUnavailable)
 			}
 			return

@@ -652,12 +652,6 @@ func TestSigV4CarveoutEndToEnd(t *testing.T) {
 			wantBlockReason: "AWS Access ID",
 		},
 		{
-			name:            "overlong_access_key_segment_blocks",
-			rawURL:          "https://examplebucket.s3.amazonaws.com/x?X-Amz-Algorithm=" + sigV4AlgorithmValue + "&X-Amz-Date=" + validSigV4Date + "&X-Amz-Signature=" + validSigV4Signature + "&X-Amz-Credential=" + fakeAKIAExample + "EXTRA/" + validSigV4Scope + "&X-Amz-Expires=3600",
-			wantAllowed:     false,
-			wantBlockReason: "AWS Access ID",
-		},
-		{
 			name:            "bare_AKIA_no_SigV4_structure_blocks",
 			rawURL:          "https://example.com/some/path?key=" + fakeAKIAExample,
 			wantAllowed:     false,
@@ -892,6 +886,19 @@ func TestSigV4CarveoutDoesNotShortcircuitOtherScanners(t *testing.T) {
 	}
 }
 
+// A credential parameter with too long a key ID is no signed URL, and no key ID
+// either. The entropy check refuses it.
+func TestSigV4OverlongAccessKeySegment(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	defer sc.Close()
+	got := sc.Scan(context.Background(), buildSigV4URL(t, fakeAKIAExample+"EXTRA", "3600", ""))
+	if got.Allowed || !strings.Contains(got.Reason, "entropy") {
+		t.Errorf("Allowed = %v, Reason = %q, want an entropy refusal", got.Allowed, got.Reason)
+	}
+}
+
 // TestSigV4ScrubPreservesQueryOrder pins the order-preservation contract
 // of scrubSigV4Credential. The ordered-subsequence DLP detector walks
 // values from RawQuery in iteration order and only tries strictly
@@ -901,7 +908,7 @@ func TestSigV4CarveoutDoesNotShortcircuitOtherScanners(t *testing.T) {
 // order hides the matching concatenation.
 //
 // This test builds a SigV4-valid URL plus two extras: z_split1=AKIA
-// (4 chars) and a_split2=IOSFODNN7EXAMPLE1 (17 chars). In original
+// (4 chars) and a_split2=IOSFODNN7EXAMPLE (16 chars). In original
 // RawQuery iteration order the two parts concatenate to a valid AWS
 // Access ID and the subsequence detector blocks. Alphabetical reorder
 // would put a_split2 before z_split1 and the concat would not match.
@@ -915,9 +922,9 @@ func TestSigV4ScrubPreservesQueryOrder(t *testing.T) {
 	sc := MustNew(cfg)
 	defer sc.Close()
 
-	// 4 + 17 = 21 chars total; matches AWS Access ID pattern `AKIA[A-Z0-9]{16,}`.
+	// 4 + 16 = 20 characters, the length of an access key ID.
 	akiaPart1 := "AKIA"
-	akiaPart2 := "IOSFODNN7EXAMPLE1"
+	akiaPart2 := "IOSFODNN7EXAMPLE"
 	raw := buildSigV4URL(t, fakeAKIAExample, "3600",
 		"z_split1="+akiaPart1+"&a_split2="+akiaPart2)
 

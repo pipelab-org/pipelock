@@ -95,15 +95,6 @@ func TestScanTextForDLP_AWSAccessKeyDisguisesStillMatch(t *testing.T) {
 			name: "decoy resource-prefix prose before lowercase spaced key",
 			text: "the technician vacuumed out " + spacedLower,
 		},
-		{
-			// Uppercase resource identifiers keep today's behavior.
-			name: "uppercase contiguous AIDA identifier",
-			text: "value " + "AIDA" + body + " end",
-		},
-		{
-			name: "uppercase spaced AIDA identifier",
-			text: "value " + strings.Join([]string{"AIDA", body[0:4], body[4:8], body[8:12], body[12:16]}, " ") + " end",
-		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -124,13 +115,13 @@ func TestValidateAWSAccessIDCandidate(t *testing.T) {
 		want      bool
 	}{
 		{name: "uppercase AKIA", candidate: "AKIA" + body, want: true},
-		{name: "uppercase resource prefix", candidate: "ANVA" + body, want: true},
+		{name: "uppercase resource prefix", candidate: "ANVA" + body, want: false},
 		{name: "lowercase AKIA", candidate: "akia" + strings.ToLower(body), want: true},
 		{name: "mixed case ASIA", candidate: "Asia" + strings.ToLower(body), want: true},
 		{name: "lowercase resource prefix prose", candidate: joinedProse("an", "vacuumed", "out", "the", "water"), want: false},
 		{name: "mixed case resource prefix prose", candidate: joinedProse("Aida", "performed", "the", "overture"), want: false},
 		{name: "credential run embedded after prose", candidate: "anvacuumed" + "akia" + strings.ToLower(body), want: true},
-		{name: "genuine uppercase id embedded after prose", candidate: "anvacuumed" + "AIDA" + body, want: true},
+		{name: "resource id embedded after prose", candidate: "anvacuumed" + "AIDA" + body, want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -206,8 +197,8 @@ func TestAWSAccessIDPatternCopiesAgreeIndependently(t *testing.T) {
 		{name: "lowercase spaced AKIA", text: "value " + spacedLower + " end", want: true},
 		{name: "lowercase spaced ASIA", text: "value " + strings.Replace(spacedLower, "akia", "asia", 1) + " end", want: true},
 		{name: "decoy prose before lowercase spaced key", text: "the technician vacuumed out " + spacedLower, want: true},
-		{name: "uppercase contiguous AIDA identifier", text: "value AIDA" + body + " end", want: true},
-		{name: "uppercase spaced AIDA identifier", text: "value " + strings.Join([]string{"AIDA", body[0:4], body[4:8], body[8:12], body[12:16]}, " ") + " end", want: true},
+		{name: "uppercase contiguous AIDA identifier", text: "value AIDA" + body + " end", want: false},
+		{name: "uppercase spaced AIDA identifier", text: "value " + strings.Join([]string{"AIDA", body[0:4], body[4:8], body[8:12], body[12:16]}, " ") + " end", want: false},
 		{name: "ANVA prose", text: "The technician vacuumed out the water from the fixture and flushed it again.", want: false},
 		{name: "AROA prose", text: "Here is a roadmap for the entire quarter ahead of us.", want: false},
 		{name: "AIDA prose", text: "Aida performed the overture tonight again for the crowd.", want: false},

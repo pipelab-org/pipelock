@@ -53,18 +53,26 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests, MCP events with a request ID and tool calls that a [Claude Code](../guides/claude-code.md#claude-code-hooks-pretooluse) or [Cursor](../guides/cursor.md) hook refused. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Add `--last` to jump straight to the full explanation of the latest matching event (combine with `--blocked`, `--since`, `--until`, `--save-receipt`, or `--json`). Each entry has the result, a short reason and the ID. The list covers logged web requests, MCP events with a request ID and tool calls that a [Claude Code](../guides/claude-code.md#claude-code-hooks-pretooluse) or [Cursor](../guides/cursor.md) hook refused. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests
 pipelock explain event --blocked                              # recorded blocks, including replies
+pipelock explain event --blocked --last                       # explain the latest block directly
+pipelock explain event --blocked --last --save-receipt ev.json # export signed proof of latest block
 pipelock explain event --blocked --since 2h                   # blocks in the last two hours
 pipelock explain event --since 14:00 --until 15:00            # activity around a time
-pipelock explain event req-abc-123                            # explain one
+pipelock explain event req-abc-123                            # explain one (or unique short prefix)
 pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
 ```
 
 `--since` and `--until` take a length of time such as `2h`, a clock time, a date, a date and time in quotes, or an RFC 3339 time. Times without a zone are local. A clock time means the last time the clock showed it. If an `--until` clock time falls before `--since`, it means that time on the next day. `--until` with a date includes that whole day. With either flag, the list shows only what happened inside the window, and a log line whose time can't be read is counted as skipped.
+
+`--last` uses the same time window for the full explanation. When several blocks
+share one request ID (such as multiple requests inside an intercepted tunnel),
+`--last` reports the latest blocking event by log order and lists earlier events
+as related context. It can also select a row without a request ID when that row
+has a supported event, action, or defer ID.
 
 Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
 
@@ -90,8 +98,12 @@ The recorder must contain a matching v1 action receipt. Evidence-only v2 or v3 r
 
 `pipelock explain event <id>` looks up a past decision in a Pipelock JSONL audit
 log and explains the operator-facing reason. It matches `request_id` first,
-then `event_id` and `id`, and it uses the configured DLP rules when redacting
-untrusted log content before printing it.
+then `event_id`, `id`, `action_id`, and `defer_id`, and it uses the configured
+DLP rules when redacting untrusted log content before printing it. When no exact
+match exists, a unique prefix of at least 8 characters for `req-`/`act_`/`evt_`/`def_`
+IDs (or 6 characters otherwise) resolves the event; ambiguous prefixes fail
+closed and list matching IDs so you can supply more characters. Use the full
+ID if unreadable log lines prevent the command from checking uniqueness.
 
 The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 
@@ -152,10 +164,10 @@ A receipt error alone doesn't tell you whether the request reached the upstream 
 
 One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
 
-- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first flagged event. Without one, when the log opens with a tunnel or TLS interception line, it describes the first intercepted request with upstream timing, which alone does not record a verdict. Otherwise it describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
-- **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). Each listed block shows its own reason and remediation, since blocks can differ. The reason comes from the line's `reason` or `pattern` field. The remediation comes from its `remediation_hint`, or from the scanner's guidance when the line names a scanner. Other fields, such as the `deny_message` of a `kill_switch_deny` line, are not read, so a listed block can have no reason or remediation. Blocks past the listing cap are included in that count and in a note; their remediation is not shown.
+- **Reported event.** A lookup by ID describes the first blocking event in log order; `--last` describes the latest. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first flagged event, or the latest with `--last`. Without one, when the log opens with a tunnel or TLS interception line, it describes the first intercepted request (the latest with `--last`) with upstream timing, which alone does not record a verdict. Otherwise it describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **More than one block.** The report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). Each listed block shows its own reason and remediation, since blocks can differ. The reason comes from the line's `reason` or `pattern` field. The remediation comes from its `remediation_hint`, or from the scanner's guidance when the line names a scanner. Other fields, such as the `deny_message` of a `kill_switch_deny` line, are not read, so a listed block can have no reason or remediation. Blocks past the listing cap are included in that count and in a note; their remediation is not shown.
 - **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
-- **Listing bound.** The first 50 matching events are listed in log order. After that, only blocking events are added, until the list holds 200 blocking events. The first block is always listed. A note gives the number of later blocks left off. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when the list omits any matching event.
+- **Listing bound.** The first 50 matching events are listed in log order. After that, only blocking events are added, until the list holds 200 blocking events. A lookup by ID always lists the first block, and a note gives the number of later blocks left off. With `--last`, the reported event is always listed. Past 200 blocks it takes the place of the last listed block, and the note counts the other blocks left off. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when the list omits any matching event.
 
 A request with a single matching event has no correlation fields. In `--json`, these fields are added only when more than one event matches. `correlated_blocked` is left out when the count is zero, and `correlated_truncated` and `multiple_blocks` are left out when false:
 

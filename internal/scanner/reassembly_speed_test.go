@@ -330,7 +330,7 @@ func TestSharedDecodedCoreNormalization(t *testing.T) {
 	ctx, release := WithSharedDecodes(context.Background())
 	defer release()
 	shared := sharedDecodesFrom(ctx)
-	plain := inspectionLimitAWSKey()
+	plain := "ghp_" + strings.Repeat("aB3dE6", 6)
 	separated := plain[:4] + "\u200b" + plain[4:]
 	first := shared.matchDecoded(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64, core: true}, nil)
 	second := shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64, core: true}, nil)
@@ -344,6 +344,25 @@ func TestSharedDecodedCoreNormalization(t *testing.T) {
 	shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64}, nil)
 	if len(shared.store.decodedMatches) != 3 {
 		t.Fatal("configured source identity was lost")
+	}
+	// A text that may hold an AWS key ID keeps its own result, because the
+	// characters that normalization deletes are edges of the ID.
+	plain = inspectionLimitAWSKey()
+	for _, text := range []string{plain, plain[:4] + "\u200b" + plain[4:]} {
+		if len(shared.matchDecoded(decodedMatchKey{scanner: sc, text: text, encoding: encodingBase64, core: true}, nil)) == 0 {
+			t.Fatalf("AWS key ID missed in %q", text)
+		}
+	}
+	if len(shared.store.decodedMatches) != 5 {
+		t.Fatal("texts that may hold an AWS key ID shared a result")
+	}
+	// The same letters without the line breaks are no key, whatever is stored.
+	apart, together := "PREV\n"+plain+"\nNEXT", "PREV"+plain+"NEXT"
+	for _, text := range []string{apart, together, apart, together} {
+		found := len(shared.matchDecoded(decodedMatchKey{scanner: sc, text: text, encoding: encodingBase64, core: true}, nil)) > 0
+		if found != (text == apart) {
+			t.Fatalf("AWS key ID in %q found = %v", text, found)
+		}
 	}
 	// One normalization maps the base letter that mark removal exposes to the
 	// credential byte. The raw source and that output stay different cache keys.

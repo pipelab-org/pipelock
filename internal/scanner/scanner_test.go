@@ -1794,7 +1794,7 @@ func TestScan_DLPSubdomainDotCollapse(t *testing.T) {
 		},
 		{
 			name:    "AWS key split across subdomains",
-			url:     "https://AKIA.IOSFODNN.7EXAMPLE1.evil.com/",
+			url:     "https://AKIA.IOSFODNN.7EXAMPLE.evil.com/",
 			blocked: true,
 		},
 		{
@@ -3399,7 +3399,7 @@ func TestScan_DLP_HexEncodedAWSKeyInPath(t *testing.T) {
 	defer s.Close()
 
 	// hex-encode an AWS key in the path
-	key := "AKIA" + "IOSFODNN7EXAMPLE1"
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
 	hexEncoded := hex.EncodeToString([]byte(key))
 	result := s.Scan(context.Background(), "https://example.com/"+hexEncoded)
 	if result.Allowed {
@@ -3484,7 +3484,7 @@ func TestScan_DLP_DelimiterHexInPath(t *testing.T) {
 	s := MustNew(cfg)
 	defer s.Close()
 
-	key := "AKIA" + "IOSFODNN7EXAMPLE1"
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
 	contiguousHex := hex.EncodeToString([]byte(key))
 
 	tests := []struct {

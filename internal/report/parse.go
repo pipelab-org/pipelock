@@ -83,7 +83,9 @@ func parseEvents(r io.Reader, opts ParseOptions) ([]*Event, int, error) {
 		return nil, 0, err
 	}
 
-	sort.Slice(events, func(i, j int) bool {
+	// Audit times are whole seconds. Keep log order within a second: pairing an
+	// airlock_deny with its companion row depends on it.
+	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Time.Before(events[j].Time)
 	})
 

@@ -47,12 +47,18 @@ type decodingMemo struct {
 	knownPrefixMinimum  uint8          // zero leaves the ordinary decoder unprobed
 	receiptCards        bool           // strict policy follows the existing decode pipeline
 	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
-	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
-	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
-	minimumDecodedBytes int            // necessary output width for a restricted pattern partition
-	urlCardWork         uint64         // scan-local URL work makes a decoded result ineligible for caching
-	cardSource          bool           // match cards on their boundary-preserving source in a shared pass
-	cardText            bool           // preserve table and line boundaries for card-only scans
+	joinedRequests      bool           // the text was put together from several requests
+	awsEscapedRead      bool           // the next two hold the last answer of escapedAWSKeyIDs
+	awsEscapedText      string
+	awsEscapedKeys      []string
+	awsJoinText         string        // a text put together from pieces, for the AWS key check
+	awsJoinSource       string        // the same text with a line break between the pieces
+	cardPolicyStrict    bool          // reconstructed card runs never use bare-text warn policy
+	urlCardDecodes      *decodingMemo // deferred card-only views finalize after the parent
+	minimumDecodedBytes int           // necessary output width for a restricted pattern partition
+	urlCardWork         uint64        // scan-local URL work makes a decoded result ineligible for caching
+	cardSource          bool          // match cards on their boundary-preserving source in a shared pass
+	cardText            bool          // preserve table and line boundaries for card-only scans
 	// urlAccounting marks a URL scan's memo. URL checks keep the inbound
 	// decode accounting for their direction, but their verdicts depend on
 	// whether a rescan finished cleanly, so a work-budget stop there is not
@@ -309,6 +315,8 @@ type decodedMatchKey struct {
 	cardOnly     bool
 	cardSource   bool
 	receiptCards bool
+	// joinedRequests marks a result that let an AWS key ID run into its neighbors.
+	joinedRequests bool
 }
 
 type shortDecodedMatchKey struct {
@@ -320,6 +328,7 @@ type shortDecodedMatchKey struct {
 	cardOnly       bool
 	cardSource     bool
 	receiptCards   bool
+	joinedRequests bool
 }
 
 const maxShortDecodedMatchBytes = 64
@@ -338,6 +347,7 @@ type decodedMatchCacheKey struct {
 	cardOnly       bool
 	cardSource     bool
 	receiptCards   bool
+	joinedRequests bool
 }
 
 // decodedMatchEntrySize is one retained entry's fixed storage: its key and
@@ -345,7 +355,7 @@ type decodedMatchCacheKey struct {
 var decodedMatchEntrySize = int(reflect.TypeFor[decodedMatchCacheKey]().Size() + reflect.TypeFor[[]TextDLPMatch]().Size())
 
 func (k decodedMatchKey) cacheKey() decodedMatchCacheKey {
-	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards}
+	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards, joinedRequests: k.joinedRequests}
 }
 
 func (k decodedMatchKey) shortKey() shortDecodedMatchKey {
@@ -354,7 +364,7 @@ func (k decodedMatchKey) shortKey() shortDecodedMatchKey {
 
 func (k decodedMatchKey) match(normalized string, lowered *dlpLoweredBytes, memo *decodingMemo) []TextDLPMatch {
 	if k.core {
-		return k.scanner.matchCoreDLPPatternsLowered(normalized, k.encoding, lowered, memo)
+		return k.scanner.matchCoreDLPPatternsLowered(normalized, k.text, k.encoding, lowered, memo)
 	}
 	patterns := textDLPAllPatterns
 	if k.cardOnly {
@@ -1438,7 +1448,9 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	}
 	origText := key.text
 	isReceipt := memo != nil && memo.receiptDecodes == s
-	if !isReceipt && len(origText) >= binaryDeltaMinBytes && s.tryBinaryDeltaMatchClean(origText, key, memo) {
+	// A clean result from an ordinary scan is no proof for joined requests, where
+	// an AWS key ID may run into its neighbors.
+	if !isReceipt && !key.joinedRequests && len(origText) >= binaryDeltaMinBytes && s.tryBinaryDeltaMatchClean(origText, key, memo) {
 		return nil
 	}
 	normFor := func(t string) string {
@@ -1451,9 +1463,13 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	if key.core {
 		// Core matching consumes only normalized bytes. Configured matching
 		// also consumes key.text as source context, and retains its exact key.
+		// The AWS key check is the exception. It needs the characters that
+		// normalization deletes, so a text that may hold a key keeps its own.
 		normalized = normFor(key.text)
-		key.text = normalized
-		key.normalizedCore = true
+		if normalized == key.text || !mayHoldAWSAccessKeyID(normalized) {
+			key.text = normalized
+			key.normalizedCore = true
+		}
 	}
 	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
 		if ok {
@@ -2260,7 +2276,7 @@ func (m *decodingMemo) matchDecodedFor(sc *Scanner, text, encoding string, patte
 }
 
 func (m *decodingMemo) matchDecodedForWithNormalization(sc *Scanner, text, encoding string, patterns textDLPPatternSet, run *normalizationRun) []TextDLPMatch {
-	full := decodedMatchKey{scanner: sc, text: text, encoding: encoding, cardSource: m != nil && m.cardSource}
+	full := decodedMatchKey{scanner: sc, text: text, encoding: encoding, cardSource: m != nil && m.cardSource, joinedRequests: m != nil && m.joinedRequests}
 	if patterns != textDLPCardPatterns {
 		return patterns.selectMatches(m.matchDecodedKeyWithNormalization(full, run))
 	}
@@ -2298,6 +2314,7 @@ func (m *decodingMemo) matchDecodedKey(key decodedMatchKey) []TextDLPMatch {
 
 func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run *normalizationRun) []TextDLPMatch {
 	key.cardSource = !key.core && m != nil && m.cardSource
+	key.joinedRequests = m != nil && m.joinedRequests
 	if key.cardOnly {
 		var normalized string
 		if m != nil && m.cardText {
@@ -2325,6 +2342,14 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 		var lowered dlpLoweredBytes
 		lowered.add(normalized)
 		return key.match(normalized, &lowered, nil)
+	}
+	// A joined view's AWS decision also depends on where its pieces meet.
+	// The content-only cache cannot answer for those piece boundaries.
+	if m.awsJoinSource != "" {
+		normalized := m.normalizeWithRun(key.text, run)
+		var lowered dlpLoweredBytes
+		lowered.add(normalized)
+		return key.match(normalized, &lowered, m)
 	}
 	if m.shared != nil {
 		return m.shared.matchDecoded(key, m)
