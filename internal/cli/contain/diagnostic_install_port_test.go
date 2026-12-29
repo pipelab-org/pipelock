@@ -207,7 +207,7 @@ func TestDiagnosticSiblingInstallRemediesPreservePort(t *testing.T) {
 			probe := makeProbeEnv(t)
 			probe.port = port
 			probe.readFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
-			if _, err := loadProbeConfig(probe); err == nil || !strings.Contains(err.Error(), "`"+want+"`") {
+			if _, err := loadProbeConfig(probe); err == nil || !strings.Contains(err.Error(), "`"+want+" --config ./pipelock.yaml --dry-run`") {
 				t.Fatalf("missing config error = %v", err)
 			}
 			status, detail := probeCurrentCAExport(t.Context(), probe)
