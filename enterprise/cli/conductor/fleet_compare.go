@@ -27,6 +27,7 @@ import (
 )
 
 type fleetCompareOptions struct {
+	historyApproval, historyKeyring                     string
 	report, reportKey, recorderDir, recorderKey         string
 	orgID, fleetID, instanceID, session, licenseCRLFile string
 }
@@ -56,6 +57,11 @@ up to %d MiB. Supply all three as regular files. Use paths without symlinks
 for those files and the recorder directory. If the comparison exceeds %s,
 it returns no verdict.
 
+Optionally supply --history-approval and --history-keyring together to
+verify encrypted copies against an independent operator record of signer
+validity and custody. History never changes report counts or exit status
+for valid inputs. See the receipt verification guide for the file layout.
+
 The command reads local files. It never opens a queue or the Conductor database.
 It returns nonzero on differences, an unproven local end or invalid inputs.`,
 			recorder.MaxEntryLineBytes>>20, cliutil.MaxVerifierInputBytes>>20,
@@ -69,6 +75,8 @@ It returns nonzero on differences, an unproven local end or invalid inputs.`,
 		},
 	}
 	f := cmd.Flags()
+	f.StringVar(&opts.historyApproval, "history-approval", "", "trusted operator approval for detached encrypted history files")
+	f.StringVar(&opts.historyKeyring, "history-keyring", "", "separate offline queue keyring for the approved files")
 	f.StringVar(&opts.report, "report", "", "signed Fleet Receipt Report file (required)")
 	f.StringVar(&opts.reportKey, "report-key", "", "trusted report signer public key file (required)")
 	f.StringVar(&opts.recorderDir, "recorder-dir", "", "offline recorder root including retained epochs (required)")
@@ -82,6 +90,9 @@ It returns nonzero on differences, an unproven local end or invalid inputs.`,
 }
 
 func runFleetCompare(cmd *cobra.Command, opts fleetCompareOptions) error {
+	if (opts.historyApproval == "") != (opts.historyKeyring == "") {
+		return errors.New("supply --history-approval and --history-keyring together")
+	}
 	for _, in := range []struct{ name, value string }{
 		{"report", opts.report},
 		{"report-key", opts.reportKey},

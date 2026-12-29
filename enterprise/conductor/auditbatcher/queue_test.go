@@ -27,6 +27,39 @@ import (
 
 var testQueueKeyrings sync.Map
 
+func TestDecodeHistoryCopyRequiresEncryptedRecord(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := validDiskRecord(signedTestBatch(t, "history-copy", priv))
+	plain, err := marshalQueueRecord(record, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := marshalQueueRecord(record, ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeHistoryCopy(plain, ring); !errors.Is(err, ErrCorruptRecord) {
+		t.Fatalf("plaintext accepted for history: %v", err)
+	}
+	if _, err := DecodeHistoryCopy(data, nil); !errors.Is(err, ErrCorruptRecord) {
+		t.Fatalf("missing keyring: %v", err)
+	}
+	if _, err := ring.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeHistoryCopy(data, ring)
+	if err != nil || got.Envelope.BatchID != record.Envelope.BatchID || string(got.Payload) != string(record.Payload) {
+		t.Fatalf("copy under retained encryption key: %v", err)
+	}
+}
+
 func TestQueueEnqueueClaimAckRoundTrip(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
