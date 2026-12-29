@@ -3201,6 +3201,7 @@ func newInterceptHandler(
 				}
 				return
 			}
+			ic.Logger.LogBlocked(actx, scanner.AuditResponseScanError, responseReadErrorReason)
 			ic.Metrics.RecordTLSResponseBlocked("read_error")
 			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID:  actionID,

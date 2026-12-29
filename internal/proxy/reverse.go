@@ -3973,7 +3973,7 @@ responseScanning:
 			return clientCanceledResponseRead()
 		}
 		// Fail-closed: can't read body, can't scan it.
-		reason := "response scan failed: response read error"
+		reason := responseReadErrorReason
 		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})

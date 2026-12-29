@@ -2528,7 +2528,9 @@ func TestV3ReceiptAdmissionRecoverableWriterErrorStillLoggedOnCancel(t *testing.
 	}
 }
 
-func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
+// The client got no tunnel and no response data, so the lookup must not describe
+// a response that stopped partway.
+func TestV3UnopenedTunnelIsLoggedAsRefusedRequest(t *testing.T) {
 	t.Run("connect post-dial", func(t *testing.T) {
 		// Append 1: open, 2: tunnel_open intent, 3: tunnel_open confirmed, 4: downstream_delivery intent (fail).
 		p, _, _, _ := newTestV3HTTPProxy(t, TransportConnect, true, v3AppendFault(4, true), func(cfg *config.Config) {
@@ -2563,7 +2565,7 @@ func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
 		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
 			t.Fatalf("status=%d reason=%q", w.Code, w.Header().Get(blockreason.HeaderReason))
 		}
-		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditReceiptEmission)
 		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) || entry["client_ip"] != testLoopbackIP {
 			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
 		}
@@ -2593,7 +2595,7 @@ func TestV3PostDialConnectAndWSNegotiatedReceiptLayer(t *testing.T) {
 		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseReceiptFailed) {
 			t.Fatalf("status=%d reason=%q body=%q", w.Code, w.Header().Get(blockreason.HeaderReason), w.Body.String())
 		}
-		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
+		entry := requireOneBlockedLine(t, logs.String(), scanner.AuditReceiptEmission)
 		if entry["request_id"] != w.Header().Get(blockreason.HeaderRequestID) {
 			t.Fatalf("blocked entry = %+v, want request_id %q", entry, w.Header().Get(blockreason.HeaderRequestID))
 		}

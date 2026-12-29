@@ -1040,12 +1040,11 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		if effectErr != nil {
 			// Interception defers the dial until an inner request arrives.
 			reason := blockreason.ReceiptEmissionFailed
-			layer := blockLayerReceiptEmission
 			if targetConn != nil {
 				reason = blockreason.ResponseReceiptFailed
-				layer = receiptEmissionFailedLayer
 			}
-			logReceiptAdmissionBlock(r.Context(), p.logger, targetCtx, effectErr, layer)
+			// No tunnel opened, so this is a refused request and not a stopped response.
+			logReceiptAdmissionBlock(r.Context(), p.logger, targetCtx, effectErr, blockLayerReceiptEmission)
 			writeReceiptEffectRefusal(w, requestID, reason)
 			return
 		}
@@ -3557,6 +3556,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				outcomeReason = httpstream.Cancelled
 				return
 			}
+			p.logger.LogBlocked(actx, scanner.AuditResponseScanError, responseReadErrorReason)
 			writeBlockedError(w,
 				blockInfoFor(blockreason.ParseError, responseScanLayer).WithRequestID(requestID),
 				"blocked: response read error", http.StatusForbidden)

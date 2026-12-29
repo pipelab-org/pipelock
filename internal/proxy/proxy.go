@@ -2210,6 +2210,9 @@ func (p *Proxy) logResponseReceiptBlock(logger *audit.Logger, actx audit.LogCont
 	}
 }
 
+// responseReadErrorReason is logged when an upstream response ends early.
+const responseReadErrorReason = "response scan failed: response read error"
+
 // logResponseScanError records a response withheld because its scan did not
 // finish. The error line is kept for alerts that already select it.
 func logResponseScanError(logger *audit.Logger, actx audit.LogContext, reason string) {
