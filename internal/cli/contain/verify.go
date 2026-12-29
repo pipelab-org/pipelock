@@ -2641,10 +2641,11 @@ func declaredContainmentLoopbackServicesForVerify(env *probeEnv, proxyPort int) 
 // or more expired entries: services holds the unexpired ones, which a probe
 // can still check, and the probe must still FAIL naming the expired entry.
 type verifyLoopbackDeclaration struct {
-	services   []config.ContainmentLoopbackService
-	problem    string
-	unusable   bool
-	lapsedOnly bool
+	services      []config.ContainmentLoopbackService
+	problem       string
+	unusable      bool
+	lapsedOnly    bool
+	configMissing bool
 }
 
 func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackDeclaration {
@@ -2656,7 +2657,10 @@ func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackD
 			// than reporting no problem at all: an operator who expects a
 			// declared service reachable needs to know verify found no
 			// managed config to read it from.
-			return verifyLoopbackDeclaration{problem: fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath)}
+			return verifyLoopbackDeclaration{
+				configMissing: true,
+				problem:       fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath),
+			}
 		}
 		return verifyLoopbackDeclaration{problem: fmt.Sprintf("managed config %s could not be read (%v); treating the declared set as empty until it is readable again", env.configPath, err)}
 	}

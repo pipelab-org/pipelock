@@ -363,6 +363,11 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 		return statusFail, fmt.Sprintf("contained network namespace %s resolves to the host network namespace", namespaceUnit)
 	}
 
+	// Connecting to the proxy socket can start the service. Without its
+	// config those attempts can leave the socket failed during repair.
+	if decl.configMissing {
+		return statusFail, missingManagedConfigError(env.configPath, env.port).Error()
+	}
 	var boundaryStatus, boundaryDetail string
 	if env.networkNamespaceProbe != nil {
 		boundaryStatus, boundaryDetail = env.networkNamespaceProbe(ctx, env)

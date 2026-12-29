@@ -909,7 +909,7 @@ func checkGatewayHealth(ctx context.Context, env *doctorEnv) doctorResult {
 	if err != nil {
 		return fail(classInfra,
 			fmt.Sprintf("could not connect to the proxy at %s: %v", addr, err),
-			"start the service: systemctl status pipelock (or `"+verifyCommandForPort(env.port)+"`)")
+			"inspect `systemctl status pipelock`, then run `"+verifyCommandForPort(env.port)+"` after restoring the service")
 	}
 	_ = conn.Close()
 	return pass(fmt.Sprintf("proxy accepting connections on %s", addr))

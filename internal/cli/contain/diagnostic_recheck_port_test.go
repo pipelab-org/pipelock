@@ -68,6 +68,9 @@ func TestDiagnosticVerifyRemediesPreservePort(t *testing.T) {
 					code = 6
 				}
 				got := check(t.Context(), env)
+				if defect == "gateway" && !strings.Contains(got.remediation, "inspect `systemctl status pipelock`") {
+					t.Fatalf("status only inspects the service: %s", got.remediation)
+				}
 				if got.status != wantStatus || (got.class != classInfra && wantStatus != statusSkip) || !strings.Contains(got.remediation, expectedDiagnosticVerifyCommand(port)) {
 					t.Fatalf("result = %+v, want %s/infra with %q", got, wantStatus, expectedDiagnosticVerifyCommand(port))
 				}

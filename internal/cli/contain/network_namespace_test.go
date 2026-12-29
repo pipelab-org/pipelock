@@ -817,6 +817,38 @@ func TestContainedLaunchWrapperNoDisplayNoBind(t *testing.T) {
 	}
 }
 
+func TestProbeAgentNetworkNamespaceMissingConfigDoesNotActivateProxy(t *testing.T) {
+	for _, port := range []int{defaultProxyPort, 9432} {
+		t.Run(strconv.Itoa(port), func(t *testing.T) {
+			env := allPassEnv(t)
+			env.port = port
+			run := env.networkNamespaceProbe
+			calls := 0
+			env.networkNamespaceProbe = func(ctx context.Context, p *probeEnv) (string, string) {
+				calls++
+				return run(ctx, p)
+			}
+			read := env.readFile
+			env.readFile = func(path string) ([]byte, error) {
+				if path == env.configPath {
+					return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+				}
+				return read(path)
+			}
+			status, detail := probeAgentNetworkNamespace(t.Context(), env)
+			want := expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run"
+			if status != statusFail || calls != 0 || !strings.Contains(detail, want) {
+				t.Fatalf("missing config: status=%s probes=%d detail=%q, want failure before activation with %q", status, calls, detail, want)
+			}
+			env.readFile = read
+			status, detail = probeAgentNetworkNamespace(t.Context(), env)
+			if status != statusPass || calls != 1 {
+				t.Fatalf("restored config: status=%s probes=%d detail=%q", status, calls, detail)
+			}
+		})
+	}
+}
+
 func TestProbeAgentNetworkNamespace(t *testing.T) {
 	for _, tt := range []struct {
 		name                 string
@@ -920,6 +952,7 @@ func TestProbeAgentNetworkNamespace(t *testing.T) {
 				port:                          8888,
 				proxyUserName:                 "pipelock-proxy",
 				agentUserName:                 "pipelock-agent",
+				configPath:                    filepath.Join(root, "pipelock.yaml"),
 				networkNamespaceUnitPath:      filepath.Join(root, containedNetworkNamespaceUnit),
 				proxyForwarderSocketPath:      filepath.Join(root, containedProxyForwarderUnit+".socket"),
 				proxyForwarderServicePath:     filepath.Join(root, containedProxyForwarderUnit+".service"),
@@ -934,6 +967,7 @@ func TestProbeAgentNetworkNamespace(t *testing.T) {
 				},
 			}
 			for path, body := range map[string]string{
+				env.configPath:                    "{}\n",
 				env.networkNamespaceUnitPath:      renderContainedNetworkNamespaceUnit(),
 				env.proxyForwarderSocketPath:      renderContainedProxySocketUnit(env.agentUserName),
 				env.proxyForwarderServicePath:     renderContainedProxyForwarderUnit(env.pipelockTarget, env.proxyUserName, env.port),

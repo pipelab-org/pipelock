@@ -105,6 +105,7 @@ func covNSProbeBase(t *testing.T) *probeEnv {
 		lstat:                         func(string) (os.FileInfo, error) { return fakeFileInfo{mode: os.ModeSocket}, nil },
 	}
 	for path, body := range map[string]string{
+		env.configPath:                    "{}\n",
 		env.networkNamespaceUnitPath:      renderContainedNetworkNamespaceUnit(),
 		env.proxyForwarderSocketPath:      renderContainedProxySocketUnit(env.agentUserName),
 		env.proxyForwarderServicePath:     renderContainedProxyForwarderUnit(env.pipelockTarget, env.proxyUserName, env.port),
