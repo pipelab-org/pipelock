@@ -126,3 +126,32 @@ func TestVerifyPredecessorAELRejectsMissingListedShard(t *testing.T) {
 		t.Fatalf("missing listed shard silently skipped: %v, notice %q", err, notice.String())
 	}
 }
+
+// Another running process may expire an old shard between the listing and the
+// look at the file. That is not damage and must not stop this start.
+func TestListedChainCandidatesSkipsExpiredShard(t *testing.T) {
+	_, key := generateTestKey(t)
+	dir := t.TempDir()
+	for range 2 {
+		run := startRun(t, dir, key)
+		run.openAndEmit(t, 1)
+		if err := errors.Join(run.e.EmitSessionClose("complete"), run.rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := listedChainCandidates(dir, recorder.DefaultSessionBase, "", entries)
+	if err != nil || len(all) == 0 {
+		t.Fatalf("control: %v, %v", all, err)
+	}
+	if err := os.Remove(all[0].latest); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := listedChainCandidates(dir, recorder.DefaultSessionBase, "", entries)
+	if err != nil || len(rest) != len(all)-1 {
+		t.Fatalf("an expired shard stopped the listing: %d of %d left, %v", len(rest), len(all), err)
+	}
+}

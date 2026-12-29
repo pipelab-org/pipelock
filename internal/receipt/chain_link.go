@@ -354,6 +354,10 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 	if err != nil {
 		return nil, fmt.Errorf("listing prior chains: reading evidence directory: %w", err)
 	}
+	return listedChainCandidates(dir, base, self, dirEntries)
+}
+
+func listedChainCandidates(dir, base, self string, dirEntries []os.DirEntry) ([]predecessorCandidate, error) {
 	// A run whose link file is already here is claimed for good, so it is left
 	// out before any per-file work. available still decides for the rest.
 	linked := make(map[string]bool)
@@ -378,6 +382,11 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 		latest := files[len(files)-1]
 		info, statErr := os.Stat(latest)
 		if statErr != nil {
+			// Another process can expire an old shard after this listing. Only
+			// an entry that is still there and can't be read is damage.
+			if _, goneErr := os.Lstat(latest); errors.Is(goneErr, fs.ErrNotExist) {
+				continue
+			}
 			return nil, fmt.Errorf("inspect predecessor %q latest shard: %w", s, statErr)
 		}
 		candidates = append(candidates, predecessorCandidate{session: s, files: files, latest: latest, modTime: info.ModTime()})
