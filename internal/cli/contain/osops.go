@@ -614,7 +614,7 @@ func retryFailedWriteRestores(env *installEnv) error {
 // prior path.bak exists and differs, it is rotated to
 // path.bak.archived-<RFC3339 UTC timestamp> first so upgrades keep history
 // without blocking reinstall. A matching backup can stand in for the
-// current file only if neither needs its original ownership restored.
+// current file only if undo would leave the same owner and permissions.
 func backupCurrentToBak(env *installEnv, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	// A new write supersedes any restore this attempt already made.
@@ -680,9 +680,15 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	if err != nil {
 		return "", fmt.Errorf("read backup %s: %w", bak, err)
 	}
-	// Reusing an equal backup would move it over the original on undo.
-	// Keep both files when the ownership step recorded either one.
-	if bytesEqual(bakData, current) && !env.chownedFiles[bak] && !env.chownedFiles[strings.TrimSuffix(bak, ".bak")] {
+	// Reusing an equal backup would move it over the original on undo. Keep
+	// both files if their access differs. After the ownership step it can
+	// look the same, so also check the files that step recorded.
+	live := strings.TrimSuffix(bak, ".bak")
+	liveInfo, err := env.lstat(live)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", live, err)
+	}
+	if bytesEqual(bakData, current) && sameFileAccess(liveInfo, info) && !env.chownedFiles[bak] && !env.chownedFiles[live] {
 		return "", nil
 	}
 	archive, err := nextBackupArchivePath(env, bak, backupArchiveNow())
@@ -694,6 +700,12 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	}
 	rememberArchivedBackup(env, bak, archive)
 	return archive, nil
+}
+
+func sameFileAccess(a, b os.FileInfo) bool {
+	ownerA, knownA := stagingOwner{}.of(a)
+	ownerB, knownB := stagingOwner{}.of(b)
+	return ownerA == ownerB && knownA == knownB && a.Mode()&installModeBits == b.Mode()&installModeBits
 }
 
 func nextBackupArchivePath(env *installEnv, bak string, now time.Time) (string, error) {

@@ -218,6 +218,82 @@ func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 	}
 }
 
+// Staging and promotion run before the ownership step. A copy the operator
+// made can match the live file's contents but have different access.
+func TestInstallUndoMatchingBackupKeepsAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		companion      bool
+		mode           os.FileMode
+		differentGroup bool
+	}{
+		{name: "config mode", mode: 0o640},
+		{name: "config group", mode: modeConfigSecret, differentGroup: true},
+		{name: "companion mode", companion: true, mode: 0o640},
+		{name: "companion group", companion: true, mode: modeConfigSecret, differentGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newPreflightInstallEnv(t)
+			group := os.Getegid()
+			if tc.differentGroup {
+				group = installGroupFixture(t, env)
+				env.lchown = os.Lchown
+			}
+			src := preflightManifestSource(t, env)
+			path := managedPipelockConfigPath(env)
+			if tc.companion {
+				path = filepath.Join(env.integrityDir, "manifest.json")
+			}
+			const earlier = "{\"earlier\": true}\n"
+			paths := []string{path, path + ".bak"}
+			modes := []os.FileMode{tc.mode, modeConfigSecret}
+			groups := []int{group, os.Getegid()}
+			before := make([]os.FileInfo, len(paths))
+			for i, p := range paths {
+				mustWriteFile(t, p, earlier)
+				if err := errors.Join(os.Chown(p, -1, groups[i]), os.Chmod(p, modes[i])); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Lstat(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[i] = info
+			}
+			opts := installOpts{configSource: src}
+			err := runInstallSteps(t.Context(), env, []step{
+				stepStagePipelockConfig(opts),
+				stepPromotePipelockConfig(opts),
+				stepChownToProxy("config", func(e *installEnv) string { return e.configDir }),
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					if body, err := os.ReadFile(filepath.Clean(path)); err != nil || string(body) == earlier {
+						t.Errorf("%s was not replaced: %v", path, err)
+					}
+					return false, errors.New("late failure")
+				}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("want the late failure and a complete rollback, got %v", err)
+			}
+			for i, p := range paths {
+				after, err := os.Lstat(p)
+				if err != nil {
+					t.Errorf("missing after undo: %v", err)
+					continue
+				}
+				if !os.SameFile(before[i], after) || after.Mode() != before[i].Mode() {
+					t.Errorf("%s was not restored: mode %v, want %v", p, after.Mode(), before[i].Mode())
+				}
+				checkInstallGroup(t, p, groups[i])
+				assertFileContents(t, p, []byte(earlier))
+			}
+			if archives := backupArchives(t, path); len(archives) != 0 {
+				t.Errorf("unused backup after undo: %v", archives)
+			}
+		})
+	}
+}
+
 func TestInstallUndoAfterBrowserCARotation(t *testing.T) {
 	env, nss := newBrowserCAEnv(t)
 	installGroupFixture(t, env)
