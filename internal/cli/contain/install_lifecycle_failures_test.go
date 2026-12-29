@@ -175,10 +175,10 @@ func TestCreateDirectoryFailuresDoNotReportSuccess(t *testing.T) {
 	t.Run("existing chmod", func(t *testing.T) {
 		env, _, _ := newFakeEnv(t)
 		path := filepath.Join(t.TempDir(), "existing")
-		if err := os.Mkdir(path, 0o750); err != nil {
+		if err := os.Mkdir(path, 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
-		env.chmod = func(string, os.FileMode) error { return os.ErrPermission }
+		env.chmodDir = func(*os.File, os.FileMode) error { return os.ErrPermission }
 		applied, err := stepCreateDir("test", func(*installEnv) string { return path }, modeDirPrivate).apply(context.Background(), env)
 		if err == nil || applied || !strings.Contains(err.Error(), "chmod") {
 			t.Fatalf("applied = %v, error = %v", applied, err)

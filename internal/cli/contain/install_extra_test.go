@@ -72,9 +72,96 @@ func TestStepCreateDir_AppliedThenUndoIsNoop(t *testing.T) {
 	if applied {
 		t.Errorf("second apply should skip")
 	}
-	// Undo: empty dir gets removed.
+	// The second attempt changed nothing. Its undo must not remove the
+	// empty directory left by the first attempt.
 	if err := s.undo(context.Background(), env); err != nil {
 		t.Fatalf("undo: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("unchanged directory: %v", err)
+	}
+}
+
+func TestInstallDirectoryModeUndo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "empty"},
+		{name: "renamed", want: "was replaced"},
+		{name: "symlink", want: "restore permissions"},
+		{name: "changed", want: "permissions changed"},
+		{name: "removed", want: "restore permissions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			path := filepath.Join(t.TempDir(), "existing")
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const original = 0o700 | os.ModeSticky
+			if err := os.Chmod(path, original); err != nil {
+				t.Fatal(err)
+			}
+			s := stepCreateDir("config", func(*installEnv) string { return path }, modeDirTraversable)
+			if applied, err := s.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("apply = %v, %v", applied, err)
+			}
+			assertInstallDirMode(t, path, modeDirTraversable)
+			want := original
+			switch tc.name {
+			case "renamed", "symlink":
+				moved := path + "-saved"
+				if err := os.Rename(path, moved); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "renamed" {
+					if err := os.Mkdir(path, modeDirTraversable); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(path, modeDirTraversable); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Symlink(moved, path); err != nil {
+					t.Fatal(err)
+				}
+				want = modeDirTraversable
+			case "changed":
+				want = modeDirPrivate
+				if err := os.Chmod(path, want); err != nil {
+					t.Fatal(err)
+				}
+			case "removed":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := s.undo(t.Context(), env)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.undo(t.Context(), env); err != nil {
+					t.Fatalf("repeat undo: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("undo error = %v, want %q", err, tc.want)
+			}
+			if tc.name != "removed" {
+				assertInstallDirMode(t, path, want)
+			}
+		})
+	}
+}
+
+func assertInstallDirMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode() & installModeBits; !info.IsDir() || got != want {
+		t.Errorf("%s mode = %v, want directory with %v", path, info.Mode(), want)
 	}
 }
 
@@ -1261,6 +1348,41 @@ func TestStepInstallNFTRules_ValidationFailureSurfaces(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "validate nft managed chain reload") {
 		t.Errorf("err: %v", err)
+	}
+}
+
+func TestRollbackAppliedReportsRestartRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, priorUID                  string
+		inactive, rejected, receiptHint bool
+	}{
+		{name: "previous proxy", priorUID: "988"},
+		{name: "other account", priorUID: "1000", receiptHint: true},
+		{name: "root", priorUID: "0"},
+		{name: "inactive", priorUID: "1000", inactive: true},
+		{name: "restart failed", priorUID: "1000", rejected: true, receiptHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			env.previousServiceUID, env.previousProxyUID = tc.priorUID, "988"
+			env.installServiceStateKnown, env.installServiceWasActive = true, !tc.inactive
+			if tc.rejected {
+				runner.on(argvFor(testSystemctl, "restart", "pipelock"), "start failed", 1, nil)
+			}
+			applied := []step{{name: "restore", undo: restartRestoredServiceIfNeeded}}
+			err := rollbackApplied(t.Context(), env, out, applied)
+			if (err != nil) != tc.rejected || runnerSawSystemctl(runner, "restart", "pipelock") == tc.inactive {
+				t.Fatalf("restart result %v, output %s", err, out)
+			}
+			got := out.String()
+			accepted := !tc.rejected && !tc.inactive
+			if strings.Contains(got, "[ OK ] restart") ||
+				strings.Contains(got, "systemd accepted") != accepted ||
+				strings.Contains(got, "systemctl status pipelock") != accepted ||
+				strings.Contains(got, "new receipts") != tc.receiptHint {
+				t.Errorf("misleading restart report: %s", got)
+			}
+		})
 	}
 }
 

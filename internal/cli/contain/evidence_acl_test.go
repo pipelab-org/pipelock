@@ -210,6 +210,62 @@ func TestStepGrantEvidenceACLs_Idempotent(t *testing.T) {
 	}
 }
 
+func priorEvidenceTraversal(env *installEnv, runner *fakeRunner) {
+	runner.on(argvFor("getfacl", "-p", env.dataDir), "user::rwx\nuser:"+containInstallOperatorUser+":--x\ngroup::---\nmask::--x\nother::---\n", 0, nil)
+}
+
+func TestStepGrantEvidenceACLs_RetainedInventory(t *testing.T) {
+	for _, prior := range []string{containInstallOperatorUser, "previous"} {
+		t.Run(prior, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			inv := evidenceACLInventory{Operator: prior, Dirs: env.evidenceACLDirs()}
+			if err := writeEvidenceACLInventory(env, inv); err != nil {
+				t.Fatal(err)
+			}
+			// Normal removal retains the inventory but revokes access. A
+			// different user or a default ACL is not a live traversal grant.
+			runner.on(argvFor("getfacl", "-p", env.dataDir), "user::rwx\nuser:"+prior+"2:--x\ngroup::---\nmask::--x\nother::---\ndefault:user:"+prior+":--x\n", 0, nil)
+			step := stepGrantEvidenceACLs()
+			if applied, err := step.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("apply = (%t, %v)", applied, err)
+			}
+			runner.calls = nil
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if !rollbackRunnerCalled(runner, testSetfaclCmd, "-x u:"+env.operatorUser+" "+env.dataDir) {
+				t.Error("did not revoke traversal from this attempt")
+			}
+			for _, call := range runner.calls {
+				if slices.Contains(call.args, "-m") {
+					t.Errorf("unexpected grant after removal: %+v", call)
+				}
+			}
+			current, err := loadEvidenceACLInventory(env)
+			if err != nil || current.Operator != prior || !slices.Equal(current.Dirs, inv.Dirs) {
+				t.Errorf("retained inventory changed: %+v, %v", current, err)
+			}
+		})
+	}
+}
+
+func TestStepGrantEvidenceACLs_UnreadablePriorTraversal(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: env.operatorUser, Dirs: env.evidenceACLDirs()}); err != nil {
+		t.Fatal(err)
+	}
+	runner.on(argvFor("getfacl", "-p", env.dataDir), "permission denied", 1, nil)
+	applied, err := stepGrantEvidenceACLs().apply(t.Context(), env)
+	if applied || err == nil || !strings.Contains(err.Error(), env.dataDir) {
+		t.Errorf("apply = (%t, %v), want an error naming the directory", applied, err)
+	}
+	for _, call := range runner.calls {
+		if call.name == testSetfaclCmd {
+			t.Fatalf("changed ACL before reading the earlier grant: %+v", call)
+		}
+	}
+}
+
 // TestStepGrantEvidenceACLs_UndoKeepsPreexistingGrant proves that rolling back
 // a reinstall leaves an operator grant the host already had, while rolling back
 // a first grant still revokes it.
@@ -249,6 +305,7 @@ func TestStepGrantEvidenceACLs_UndoKeepsPreexistingGrant(t *testing.T) {
 		if revokes(runner) != 0 {
 			t.Fatal("precondition: earlier install revoked")
 		}
+		priorEvidenceTraversal(env, runner)
 		step := stepGrantEvidenceACLs()
 		if _, err := step.apply(context.Background(), env); err != nil {
 			t.Fatalf("reinstall apply: %v", err)
@@ -267,6 +324,7 @@ func TestStepGrantEvidenceACLs_UndoKeepsPreexistingGrant(t *testing.T) {
 
 func TestStepGrantEvidenceACLs_RollbackRestoresPartialPriorInventory(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	priorEvidenceTraversal(env, runner)
 	priorDir := filepath.Join(env.dataDir, "older-evidence")
 	missingPriorDir := filepath.Join(env.dataDir, "removed-evidence")
 	if err := os.MkdirAll(priorDir, modeDirPrivate); err != nil {
@@ -303,6 +361,7 @@ func TestStepGrantEvidenceACLs_RollbackRestoresPartialPriorInventory(t *testing.
 
 func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	priorEvidenceTraversal(env, runner)
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: env.evidenceACLDirs()}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
@@ -340,6 +399,7 @@ func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testin
 
 func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	priorEvidenceTraversal(env, runner)
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: env.evidenceACLDirs()}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
@@ -392,6 +452,7 @@ func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *te
 
 func TestStepGrantEvidenceACLs_JoinsRevokeAndRestoreFailures(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	priorEvidenceTraversal(env, runner)
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: env.evidenceACLDirs()}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
