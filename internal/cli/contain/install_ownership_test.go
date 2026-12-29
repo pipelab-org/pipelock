@@ -580,6 +580,54 @@ func TestInstallReportsRetainedOwnership(t *testing.T) {
 	}
 }
 
+func TestInstallUndoUserDeletionError(t *testing.T) {
+	lookupFailure := errors.New("account database unavailable")
+	for _, tc := range []struct {
+		name       string
+		agent      bool
+		after      error
+		wantNotice bool
+	}{
+		{name: "proxy removed but home retained", after: user.UnknownUserError("pipelock-proxy"), wantNotice: true},
+		{name: "proxy still exists"},
+		{name: "proxy lookup failed", after: lookupFailure},
+		{name: "agent cleanup failed", agent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			name := env.proxyUserName
+			if tc.agent {
+				name = env.agentUserName
+			}
+			account := &user.User{Uid: strconv.Itoa(os.Geteuid()), Gid: strconv.Itoa(os.Getegid())}
+			env.lookupUser = func(got string) (*user.User, error) {
+				if got != name {
+					t.Fatalf("looked up %q, want %q", got, name)
+				}
+				if len(runner.calls) != 0 && tc.after != nil {
+					return nil, tc.after
+				}
+				return account, nil
+			}
+			runner.on(argvFor(testUserDel, "-r", name), "home retained", 12, nil)
+			err := stepCreateUser(!tc.agent).undo(t.Context(), env)
+			if err == nil || !strings.Contains(err.Error(), "userdel exited 12: home retained") {
+				t.Fatalf("lost deletion failure: %v", err)
+			}
+			if errors.Is(err, lookupFailure) != errors.Is(tc.after, lookupFailure) {
+				t.Errorf("unexpected lookup result in %v", err)
+			}
+			if len(runner.calls) != 1 {
+				t.Errorf("unexpected cleanup commands: %v", runner.calls)
+			}
+			want := "before reusing UID " + account.Uid + " or GID " + account.Gid
+			if strings.Contains(out.String(), want) != tc.wantNotice {
+				t.Errorf("want retained ownership notice = %t, got %q", tc.wantNotice, out)
+			}
+		})
+	}
+}
+
 func TestIntegrityPinUndoAccess(t *testing.T) {
 	for _, tc := range []string{"matching pin", "replaced pin", "partial mode repair"} {
 		t.Run(tc, func(t *testing.T) {

@@ -1588,13 +1588,23 @@ func stepCreateUser(proxyUser bool) step {
 				}
 				return fmt.Errorf("user lookup %s: %w", name, err)
 			}
-			if err := runOrErr(ctx, env, "userdel", "-r", name); err != nil {
-				return err
+			deleteErr := runOrErr(ctx, env, "userdel", "-r", name)
+			if !proxyUser {
+				return deleteErr
 			}
-			if proxyUser {
-				reportRetainedOwnership(env, account)
+			if deleteErr != nil {
+				// userdel -r can remove the account but fail to remove its home.
+				// Only report retained IDs when the account is known to be gone.
+				_, lookupErr := env.lookupUser(name)
+				if lookupErr == nil {
+					return deleteErr
+				}
+				if !errors.As(lookupErr, new(user.UnknownUserError)) {
+					return errors.Join(deleteErr, fmt.Errorf("check whether %s was removed: %w", name, lookupErr))
+				}
 			}
-			return nil
+			reportRetainedOwnership(env, account)
+			return deleteErr
 		},
 	}
 }
