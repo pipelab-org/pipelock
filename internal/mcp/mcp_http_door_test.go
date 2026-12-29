@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -868,4 +869,168 @@ func TestHTTPListener_DoorSelectorWarnDoesNotBlock(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || calls.Load() != 1 {
 		t.Fatalf("caller-scoped warn returned %d with %d upstream calls", resp.StatusCode, calls.Load())
 	}
+}
+
+type doorSyncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *doorSyncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *doorSyncLogBuffer) Take() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.buf.String()
+	b.buf.Reset()
+	return s
+}
+
+func startDoorListenerWithLog(t *testing.T, upstreamURL string, opts MCPProxyOpts) (string, *doorSyncLogBuffer) {
+	t.Helper()
+	ln := newListenerProxyTestListener(t)
+	addr := ln.Addr().String()
+	var logBuf doorSyncLogBuffer
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunHTTPListenerProxy(ctx, ln, upstreamURL, &logBuf, opts)
+	}()
+	listenProxyDrain(t, func() {
+		cancel()
+		ln.closeConnections()
+	}, done)
+	return "http://" + addr, &logBuf
+}
+
+func TestHTTPListener_DoorAuthFailureLogging(t *testing.T) {
+	for _, mode := range []string{config.MCPDoorJWT, config.MCPDoorIntrospection} {
+		t.Run(mode, func(t *testing.T) {
+			f := newDoorFixture(t, mode)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer upstream.Close()
+			base, logBuf := startDoorListenerWithLog(t, upstream.URL, MCPProxyOpts{
+				ListenerDoor: f.verifier,
+				Scanner:      testScannerForHTTP(t),
+			})
+			_ = logBuf.Take()
+
+			secretQueryMarker := "query-" + "fixture-marker"
+			secretBearerMarker := "opaque-bearer-" + "fixture-marker"
+			cases := []struct {
+				name, token, wantLog string
+				status               int
+				modify               func(*http.Request)
+			}{
+				{
+					name: "missing bearer", token: "a", status: http.StatusUnauthorized,
+					wantLog: "pipelock: listener authentication refused (401)",
+					modify:  func(r *http.Request) { r.Header.Del("Authorization") },
+				},
+				{
+					name: "invalid token", token: "wrong-audience", status: http.StatusUnauthorized,
+					wantLog: "pipelock: listener authentication refused (401 invalid_token)",
+				},
+				{
+					name: "malformed duplicate bearer", token: "a", status: http.StatusBadRequest,
+					wantLog: "pipelock: listener authentication refused (400 invalid_request)",
+					modify:  func(r *http.Request) { r.Header.Add("Authorization", "Bearer "+secretBearerMarker) },
+				},
+				{
+					name: "malformed query token", token: "a", status: http.StatusBadRequest,
+					wantLog: "pipelock: listener authentication refused (400 invalid_request)",
+					modify:  func(r *http.Request) { r.URL.RawQuery = "access_token=" + secretQueryMarker },
+				},
+				{
+					name: "unenrolled caller", token: "unenrolled", status: http.StatusForbidden,
+					wantLog: "pipelock: listener authentication refused (403)",
+				},
+				{
+					name: "insufficient scope", token: "denied", status: http.StatusForbidden,
+					wantLog: "pipelock: listener authentication refused (403 insufficient_scope)",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tok := f.token(tc.token)
+					resp := doorRPC(t, base, http.MethodPost, tok, principalControlToolsList(1), tc.modify)
+					defer func() { _ = resp.Body.Close() }()
+					if resp.StatusCode != tc.status {
+						t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+					}
+					logged := logBuf.Take()
+					if !strings.Contains(logged, tc.wantLog) {
+						t.Fatalf("log = %q, want %q", logged, tc.wantLog)
+					}
+					if strings.Contains(logged, "listener authentication unavailable") {
+						t.Fatalf("expected refusal log, got unavailable: %q", logged)
+					}
+					if (len(tok) > 12 && strings.Contains(logged, tok)) ||
+						strings.Contains(logged, secretQueryMarker) ||
+						strings.Contains(logged, secretBearerMarker) {
+						t.Fatalf("log leaked token or query credential: %q", logged)
+					}
+				})
+			}
+
+			t.Run("verifier unavailable", func(t *testing.T) {
+				tok := f.token("a")
+				if mode == config.MCPDoorJWT {
+					if err := os.Remove(f.keysPath); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.WriteFile(f.keysPath, f.keys, 0o600) })
+				} else {
+					tok = f.token("unavailable")
+				}
+				resp := doorRPC(t, base, http.MethodPost, tok, principalControlToolsList(1), nil)
+				defer func() { _ = resp.Body.Close() }()
+				if resp.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503", resp.StatusCode)
+				}
+				logged := logBuf.Take()
+				if !strings.Contains(logged, "pipelock: listener authentication unavailable") {
+					t.Fatalf("log = %q, want unavailable", logged)
+				}
+				if len(tok) > 12 && strings.Contains(logged, tok) {
+					t.Fatalf("unavailable log leaked token: %q", logged)
+				}
+			})
+		})
+	}
+
+	t.Run("non-door resolver outage keeps unavailable log", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer upstream.Close()
+		resolverSecret := "resolver-" + "secret-fixture"
+		base, logBuf := startDoorListenerWithLog(t, upstream.URL, MCPProxyOpts{
+			Scanner: testScannerForHTTP(t),
+			ListenerPrincipalResolver: func(*http.Request) (ListenerPrincipal, error) {
+				return ListenerPrincipal{}, errors.New(resolverSecret)
+			},
+		})
+		_ = logBuf.Take()
+		resp := doorRPC(t, base, http.MethodPost, "", principalControlToolsList(1), func(r *http.Request) {
+			r.Header.Del("Authorization")
+		})
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", resp.StatusCode)
+		}
+		logged := logBuf.Take()
+		if !strings.Contains(logged, "pipelock: listener authentication unavailable") {
+			t.Fatalf("log = %q, want unavailable", logged)
+		}
+		if strings.Contains(logged, resolverSecret) {
+			t.Fatalf("resolver outage log leaked error text: %q", logged)
+		}
+	})
 }

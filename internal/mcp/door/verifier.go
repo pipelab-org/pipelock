@@ -146,14 +146,44 @@ func (v *Verifier) WriteMetadata(w http.ResponseWriter) {
 	}{v.cfg.Audience, []string{v.cfg.Issuer}, []string{"header"}})
 }
 
+func resolveAdmissionError(err error) *AdmissionError {
+	var typed *AdmissionError
+	if errors.As(err, &typed) && typed != nil {
+		switch typed.Status {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable:
+			return typed
+		}
+	}
+	return &AdmissionError{Status: http.StatusServiceUnavailable}
+}
+
+// FailureLogMessage returns a fixed operator log line distinguishing client
+// admission refusals (400/401/403) from verifier or service outages (503)
+// without logging tokens, headers, or upstream error text.
+func FailureLogMessage(err error) string {
+	failure := resolveAdmissionError(err)
+	switch failure.Status {
+	case http.StatusBadRequest:
+		return "pipelock: listener authentication refused (400 invalid_request)"
+	case http.StatusUnauthorized:
+		if failure.Code == "invalid_token" {
+			return "pipelock: listener authentication refused (401 invalid_token)"
+		}
+		return "pipelock: listener authentication refused (401)"
+	case http.StatusForbidden:
+		if failure.Code == "insufficient_scope" {
+			return "pipelock: listener authentication refused (403 insufficient_scope)"
+		}
+		return "pipelock: listener authentication refused (403)"
+	default:
+		return "pipelock: listener authentication unavailable"
+	}
+}
+
 // WriteFailure owns all OAuth challenges; upstream challenges are never used
 // for admission failures.
 func (v *Verifier) WriteFailure(w http.ResponseWriter, err error) {
-	failure := &AdmissionError{Status: http.StatusServiceUnavailable}
-	var typed *AdmissionError
-	if errors.As(err, &typed) {
-		failure = typed
-	}
+	failure := resolveAdmissionError(err)
 	if failure.Status == http.StatusUnauthorized || failure.Status == http.StatusBadRequest ||
 		failure.Code == "insufficient_scope" {
 		challenge := fmt.Sprintf("Bearer resource_metadata=%q", v.MetadataURL())
