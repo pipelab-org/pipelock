@@ -45,6 +45,7 @@ type awsKeyContext struct {
 	source  string
 	view    awsKeyView
 	plus    bool // URL decoding made the view, so a space may have been a plus sign
+	junk    bool // the view dropped malformed percent escapes
 	scanned bool
 	keys    map[string]struct{} // the key IDs in source
 	alnum   string              // the letters and digits of source, for a rebuilt view
@@ -90,6 +91,7 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 	pattern := p.withAWSKeySource(source, view, decodes)
 	if pattern.awsKey != nil {
 		pattern.awsKey.plus = encoding == encodingURL
+		pattern.awsKey.junk = encoding == encodingURL && changed
 	}
 	return pattern
 }
@@ -127,6 +129,11 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 			}
 		}
 		if _, ok := c.keys[id]; ok {
+			return true
+		}
+		// Nobody can say how much of a malformed escape a receiver drops, so
+		// letters left over from one don't hide a key it was put into.
+		if c.junk && !strings.Contains(c.source, id) {
 			return true
 		}
 		// A key that only decoding brought out isn't in the source at all, so

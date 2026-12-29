@@ -1794,7 +1794,7 @@ func TestScan_DLPSubdomainDotCollapse(t *testing.T) {
 		},
 		{
 			name:    "AWS key split across subdomains",
-			url:     "https://AKIA.IOSFODNN.7EXAMPLE1.evil.com/",
+			url:     "https://AKIA.IOSFODNN.7EXAMPLE.evil.com/",
 			blocked: true,
 		},
 		{

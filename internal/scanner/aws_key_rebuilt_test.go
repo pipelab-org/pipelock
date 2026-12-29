@@ -137,7 +137,8 @@ func TestAWSKeyJoinedValues(t *testing.T) {
 	}
 }
 
-// Junk percent escapes inside a key don't hide it. Letters around it do.
+// Malformed percent escapes inside a key don't hide it, whatever they leave
+// behind. They change nothing for a lookalike elsewhere in the text.
 func TestAWSKeyJunkPercentEscapes(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
@@ -148,7 +149,9 @@ func TestAWSKeyJunkPercentEscapes(t *testing.T) {
 	for text, want := range map[string]bool{
 		key[:4] + "%zz" + key[4:] + " ok":            true,
 		"id=" + key[:4] + "%zz" + key[4:] + "&x=1":   true,
-		"NOTE7" + key[:4] + "%zz" + key[4:] + "9END": false,
+		"NOTE7" + key[:4] + "%zz" + key[4:] + "9END": true,
+		key[:4] + "%4" + key[4:] + " ok":             true,
+		"50% off%zz, NOTE7" + key + "9END":           false,
 	} {
 		if got := hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)); got != want {
 			t.Errorf("scan of %q found = %v, want %v", text, got, want)
