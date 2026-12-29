@@ -39,9 +39,10 @@ func lastValues(text string) string {
 }
 
 // next returns the key IDs that one more event completes. text is the event with
-// its field labels, and rolling is its joined text.
-func (k *sseAWSKeys) next(text, rolling string) []string {
-	var event, id, retry, firstData string
+// its field labels. Every event gets the full look, because an escape, a space
+// or an unusual character can hide the prefix of a key from a quick one.
+func (k *sseAWSKeys) next(text string) []string {
+	var event, id, retry string
 	for line := range strings.SplitSeq(text, "\n") {
 		name, value, _ := strings.Cut(line, ":")
 		value = strings.TrimPrefix(value, " ")
@@ -52,43 +53,24 @@ func (k *sseAWSKeys) next(text, rolling string) []string {
 			id = value
 		case name == "retry" && !isSSERetryDelay(line):
 			retry = value
-		case name == "data" && firstData == "":
-			firstData = value
 		}
 	}
 	tail := k.tail
-	flat := strings.ReplaceAll(tail, "\n", "")
 	values := sseRollingEventText(text, "\n")
 	k.tail = lastValues(tail + "\n" + values)
 
-	var ids []string
-	if mayHoldAWSKey(rolling) || startsAWSKey(flat, rolling) {
-		// The tail counts as one value, so a key it already completed is not
-		// reported again.
-		ids = scanner.SplitAWSAccessKeyIDs(append([]string{tail}, strings.Split(values, "\n")...))
-	}
+	// The tail counts as one value, so a key it already completed is not
+	// reported again.
+	ids := scanner.SplitAWSAccessKeyIDs(append([]string{tail}, strings.Split(values, "\n")...))
 	// A reader takes the event name, the id and the data apart, so the other
 	// fields don't stand between one of them and the data.
 	for _, field := range []string{event, id, retry} {
-		if field != "" && startsAWSKey(field, firstData) {
+		if field != "" {
 			ids = append(ids, scanner.SplitAWSAccessKeyIDs(append([]string{field}, sseDataValues(text)...))...)
 		}
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids)
-}
-
-// startsAWSKey reports whether a key ID may start in value and go on in next.
-func startsAWSKey(value, next string) bool {
-	const part = 3 // a prefix split after its first, second or third letter
-	next = next[:min(len(next), part)]
-	return mayHoldAWSKey(value) || mayHoldAWSKey(value[max(0, len(value)-part):]+next)
-}
-
-// mayHoldAWSKey is a cheap first look for the prefix of a key ID. An escape may
-// stand for a letter of the prefix, so text with one always gets the full look.
-func mayHoldAWSKey(text string) bool {
-	return scanner.MayHoldAWSAccessKeyID(text) || strings.ContainsAny(text, `%&\`)
 }
 
 func sseDataValues(text string) []string {

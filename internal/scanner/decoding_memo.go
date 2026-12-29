@@ -1466,7 +1466,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		// The AWS key check is the exception. It needs the characters that
 		// normalization deletes, so a text that may hold a key keeps its own.
 		normalized = normFor(key.text)
-		if normalized == key.text || !MayHoldAWSAccessKeyID(normalized) {
+		if normalized == key.text || !mayHoldAWSAccessKeyID(normalized) {
 			key.text = normalized
 			key.normalizedCore = true
 		}
