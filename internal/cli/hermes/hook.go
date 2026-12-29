@@ -76,11 +76,12 @@ type HookEvent struct {
 // Context is reserved for the pre_llm_call hook contract but is unused at this
 // release.
 type HookDecision struct {
-	warnings []string // operator records written to stderr, outside the decision schema
-	Decision string   `json:"decision,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
-	Context  string   `json:"context,omitempty"`
-	Result   string   `json:"result,omitempty"`
+	warnings []string     // operator records written to stderr, outside the decision schema
+	findings hookFindings // rule names behind a block, for the audit log
+	Decision string       `json:"decision,omitempty"`
+	Reason   string       `json:"reason,omitempty"`
+	Context  string       `json:"context,omitempty"`
+	Result   string       `json:"result,omitempty"`
 }
 
 // hookCmd returns the `pipelock hermes hook` subcommand. Hermes invokes it as
@@ -122,7 +123,11 @@ results and gateway text. Only then may stdout contain
 The consumer must replace the original text with result, or refuse delivery.
 
 Exit code is 0 when the command completes successfully; the decision JSON
-drives Hermes-side behaviour.`,
+drives Hermes-side behaviour.
+
+When the config keeps blocked events in a log file, a refusal is also recorded
+there and its reason names the event ID. A failed or slow write never changes the
+decision.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -151,24 +156,36 @@ func runHook(ctx context.Context, cmd *cobra.Command, configFile string) error {
 	stdout := cmd.OutOrStdout()
 	stderr := cmd.ErrOrStderr()
 
+	recorder := hookRecorder{ctx: ctx, stderr: stderr, configFile: configFile, tool: hookToolOther}
+
 	raw, err := readAllWithCtx(ctx, cmd.InOrStdin(), maxHookPayloadBytes)
 	if err != nil {
-		return emitDecision(stdout, blockDecision(fmt.Sprintf("pipelock hermes hook: stdin read failed: %v", err)))
+		decision := blockDecision(fmt.Sprintf("pipelock hermes hook: stdin read failed: %v", err))
+		if ctx.Err() != nil {
+			// The invocation deadline has already elapsed; emit the fail-closed
+			// block immediately instead of waiting on a config or audit write.
+			return emitDecision(stdout, decision)
+		}
+		return emitDecision(stdout, recorder.referenceInput(decision, "the hook input could not be read"))
 	}
 	if len(raw) == 0 {
-		return emitDecision(stdout, blockDecision("pipelock hermes hook: empty stdin"))
+		return emitDecision(stdout, recorder.referenceInput(
+			blockDecision("pipelock hermes hook: empty stdin"), "the hook input was empty"))
 	}
 
 	var event HookEvent
 	if err := json.Unmarshal(raw, &event); err != nil {
-		return emitDecision(stdout, blockDecision(fmt.Sprintf("pipelock hermes hook: invalid hook event JSON: %v", err)))
+		return emitDecision(stdout, recorder.referenceInput(
+			blockDecision(fmt.Sprintf("pipelock hermes hook: invalid hook event JSON: %v", err)), "the hook input was not valid JSON"))
 	}
+	recorder.tool = hookToolLabel(&event)
 
 	cfg, err := cliutil.LoadConfigOrDefault(configFile)
 	if err != nil {
 		return emitDecision(stdout, blockDecision(fmt.Sprintf("pipelock hermes hook: config load failed: %v", err)))
 	}
 
+	logging := func() config.LoggingConfig { return cfg.Logging }
 	var bundleErr error
 	cfg, _ = runtimeconfig.ResolveAndReportConfig(cfg, config.RuntimeResolveOpts{
 		Mode: config.RuntimeMCPScan,
@@ -184,7 +201,8 @@ func runHook(ctx context.Context, cmd *cobra.Command, configFile string) error {
 		},
 	}, stderr, "hermes hook")
 	if bundleErr != nil {
-		return emitDecision(stdout, blockDecision("pipelock hermes hook: "+bundleErr.Error()))
+		return emitDecision(stdout, recorder.reference(
+			blockDecision("pipelock hermes hook: "+bundleErr.Error()), problemRefusal("a rule bundle failed its integrity check"), logging))
 	}
 
 	// A terminal command is code about to run, and a tool result or gateway
@@ -195,7 +213,8 @@ func runHook(ctx context.Context, cmd *cobra.Command, configFile string) error {
 	toolCommand := event.HookEventName != HookPreToolCall || event.ToolName == hermesTerminalTool
 	sc, err := scanner.NewWithOptions(cfg, scanner.Options{ToolCommandEnvLookups: toolCommand})
 	if err != nil {
-		return emitDecision(stdout, blockDecision(fmt.Sprintf("pipelock hermes hook: scanner startup failed: %v", err)))
+		return emitDecision(stdout, recorder.reference(
+			blockDecision(fmt.Sprintf("pipelock hermes hook: scanner startup failed: %v", err)), problemRefusal("the checks could not start"), logging))
 	}
 	defer sc.Close()
 	// Global warn-only wording findings never change the decision; report
@@ -208,7 +227,7 @@ func runHook(ctx context.Context, cmd *cobra.Command, configFile string) error {
 	for _, warning := range decision.warnings {
 		_, _ = fmt.Fprintln(stderr, warning)
 	}
-	return emitDecision(stdout, decision)
+	return emitDecision(stdout, recorder.reference(decision, decision.findings.refusal(), logging))
 }
 
 // blockDecision is the canonical fail-closed response.
@@ -352,6 +371,7 @@ func applyGatewayExtraSender(ctx context.Context, sc *scanner.Scanner, decision 
 	}
 	blocked := blockDecision(strings.Join(reasons, "; "))
 	blocked.warnings = append(decision.warnings, extra.warnings...)
+	blocked.findings = decision.findings.merge(extra.findings)
 	return blocked
 }
 
@@ -375,6 +395,7 @@ func scanGatewayDispatch(ctx context.Context, sc *scanner.Scanner, event *HookEv
 		}
 		blocked := blockDecision(strings.Join(reasons, "; "))
 		blocked.warnings = append(decision.warnings, sender.warnings...)
+		blocked.findings = decision.findings.merge(sender.findings)
 		return blocked
 	}
 	decision.warnings = append(decision.warnings, sender.warnings...)
@@ -441,7 +462,11 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	numberOnly := false
 	partialEncoded := false
 	var recorded []string
+	var findings hookFindings
 	defer func() {
+		if decision.Decision == DecisionBlock {
+			decision.findings = findings
+		}
 		// A masked result is scanned again, so its warnings may already be here.
 		add := func(text string) {
 			if text = "pipelock: warning: " + text + " (action=warn)"; !slices.Contains(decision.warnings, text) {
@@ -495,6 +520,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 				numberOnly = true
 				continue
 			}
+			findings.addDLP(match)
 			refuse(dlpBlockReason(surface, match))
 		}
 	}
@@ -537,6 +563,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 		}
 		enforced = append(enforced, enforceable...)
 		for _, match := range enforceable {
+			findings.addDLP(match)
 			reason := dlpBlockReason(surface, match)
 			addReason(reason)
 			// Limit this remediation to the reported AWS pattern. Other
@@ -588,6 +615,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 	}
 	if !resp.Clean && len(resp.Matches) > 0 {
 		for _, match := range resp.Matches {
+			findings.addWording(match.PatternName)
 			refuse(fmt.Sprintf("pipelock injection match on %s: %s",
 				surface, match.PatternName))
 		}
@@ -601,6 +629,7 @@ func scanCombinedViews(ctx context.Context, sc *scanner.Scanner, views hookScanV
 				text: masked, cards: jsonnumber.EscapeCardBoundaries(masked), raw: raw, requireComplete: true,
 			}, surface, dir)
 			if checked.Decision != "" || ctx.Err() != nil {
+				findings = findings.merge(checked.findings)
 				return blockDecision(strings.Join(reasons, "; ") + "; pipelock: masked result refused: " + checked.Reason)
 			}
 			reason := strings.Join(slices.Compact(maskedReasons), "; ")

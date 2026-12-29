@@ -70,8 +70,12 @@ Receipt links cover URL scanner blocks on fetch, forward proxy, CONNECT and
 WebSocket handshakes (including adaptive-escalation URL blocks on fetch and
 WebSocket handshakes), and MCP input blocks where the action receipt is written
 before denial logging on stdio and HTTP (including A2A, airlock, DoW, frozen
-tool, chain, parse error, taint, and content/policy gates).
-Do not infer a link from a WebSocket frame, an SSE response, CONNECT/forward
+tool, chain, parse error, taint, and content/policy gates). They also cover MCP
+responses withheld by content scanning, tool definition scanning or media
+policy when their action receipt was recorded. For those, the legacy receipt's
+`request_id` is the audit event's ID, and its `target` keeps the client's
+JSON-RPC ID where the receipt names one.
+Do not infer a link from a WebSocket frame, a proxied SSE response, CONNECT/forward
 adaptive-escalation blocks without a direct URL receipt, a request ID, or
 a fallback finding ID. Sink delivery is best effort and cannot change the
 block decision.

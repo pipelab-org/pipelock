@@ -110,8 +110,11 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, detail)
 	})
 	reply := d.reply
-	if !d.framed && d.decision.projectReply != nil {
-		reply = d.decision.projectReply(reply)
+	if !d.framed {
+		if d.decision.projectReply != nil {
+			reply = d.decision.projectReply(reply)
+		}
+		reply = d.decision.referenceReply(reply)
 	}
 	if err := adapter.deliverDeniedReply(reply); err != nil {
 		return &mcpFinalizedDenialError{err: err}
@@ -146,13 +149,32 @@ func dropMCPInputNotification(opts MCPProxyOpts, logW io.Writer, descriptor mcpD
 	logMCPV3Error(logW, opts.refuseV3Reply(opts.warnContext(), mcpV3ReplyEvidence(evidence)))
 }
 
-func writeMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply []byte) error {
-	d := newMCPDenial(opts, descriptor, "response", reply)
-	return finishMCPDenial(d, mcpDeniedDelivery(func(reply []byte) error {
+// mcpSignedDenial is a v3 refusal recorded ahead of its delivery.
+type mcpSignedDenial struct {
+	id, policyHash string // empty when the refusal could not be recorded
+	deliver        func([]byte) error
+}
+
+// writeMCPDenial replaces *reply with the bytes handed to the client, so the
+// caller's outcome evidence counts what was sent.
+func writeMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply *[]byte) error {
+	signed := mcpSignedDenial{deliver: func(reply []byte) error { return deliverMCPDeniedMessage(writer, reply) }}
+	if signer, ok := writer.(interface{ signDenial([]byte) mcpSignedDenial }); ok {
+		// Record the refusal before the audit event so the event can name it.
+		signed = signer.signDenial(*reply)
+	} else if opts.signResponseDenial != nil {
+		signed.id, signed.policyHash = opts.signResponseDenial()
+	}
+	if signed.id != "" {
+		descriptor.recordedID, descriptor.policyHash = signed.id, signed.policyHash
+	}
+	d := newMCPDenial(opts, descriptor, "response", *reply)
+	return finishMCPDenial(d, mcpDeniedDelivery(func(delivered []byte) error {
+		*reply = delivered
 		if opts.responseDenial != nil {
 			opts.responseDenial(d.decision)
 		}
-		return deliverMCPDeniedMessage(writer, reply)
+		return signed.deliver(delivered)
 	}))
 }
 
@@ -198,11 +220,11 @@ func deliverMCPSynthetic(result *mcpSyntheticResult, writer transport.MessageWri
 	return writer.WriteMessage(result.response)
 }
 
-func writeMCPResponseDisposition(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply []byte, denied bool) error {
+func writeMCPResponseDisposition(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply *[]byte, denied bool) error {
 	if denied {
 		return writeMCPDenial(opts, descriptor, writer, reply)
 	}
-	return writeMCPForwardedMessage(writer, reply)
+	return writeMCPForwardedMessage(writer, *reply)
 }
 
 func writeMCPForwardedMessage(writer transport.MessageWriter, msg []byte) error {
@@ -225,6 +247,12 @@ func writeMCPMessageBefore(writer transport.MessageWriter, msg []byte, beforeWri
 // deliverMCPInputResult preserves the shared terminal identity across input
 // handoff and wire delivery. Successful synthetic redirects have no denial.
 func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transport.MessageWriter) error {
+	var delivered []byte
+	return deliverMCPInputReply(opts, br, writer, &delivered)
+}
+
+// deliverMCPInputReply also stores the refusal it handed to the client.
+func deliverMCPInputReply(opts MCPProxyOpts, br BlockedRequest, writer transport.MessageWriter, delivered *[]byte) error {
 	var reply []byte
 	if br.SyntheticResponse != nil {
 		reply = br.SyntheticResponse
@@ -242,6 +270,7 @@ func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transpor
 		terminal = newMCPDenial(opts, mcpDenialAudit{}, "input", nil).decision
 	}
 	return finishMCPDenial(&mcpDenial{decision: terminal, reply: reply}, mcpDeniedDelivery(func(reply []byte) error {
+		*delivered = reply
 		if local, ok := writer.(*mcpV3LocalWriter); ok {
 			return local.writeInputDenial(br, reply)
 		}
@@ -253,10 +282,15 @@ func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transpor
 }
 
 func writeMCPInputDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, frame MCPFrame, reply []byte) error {
-	br := BlockedRequest{ID: frame.ID, SyntheticResponse: reply}
+	return writeMCPInputDenialReply(opts, descriptor, writer, frame, &reply)
+}
+
+// writeMCPInputDenialReply replaces *reply with the bytes handed to the client.
+func writeMCPInputDenialReply(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, frame MCPFrame, reply *[]byte) error {
+	br := BlockedRequest{ID: frame.ID, SyntheticResponse: *reply}
 	br.v3Evidence = mcpInputDenialEvidence(opts, frame, descriptor, receipt.EmitOpts{})
 	inputMCPDenial(opts, descriptor, &br)
-	return deliverMCPInputResult(opts, br, writer)
+	return deliverMCPInputReply(opts, br, writer, reply)
 }
 
 // mcpDeferredTerminal shares one decision across retries of a held call's

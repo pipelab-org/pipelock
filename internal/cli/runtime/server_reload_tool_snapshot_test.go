@@ -209,6 +209,9 @@ func assertReloadSnapshotToolResponse(t *testing.T, result string, wantBlocked b
 		Error *struct {
 			Code    int    `json:"code"`
 			Message string `json:"message"`
+			Data    struct {
+				RequestID string `json:"request_id"`
+			} `json:"data"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(result), &response); err != nil {
@@ -218,8 +221,13 @@ func assertReloadSnapshotToolResponse(t *testing.T, result string, wantBlocked b
 	if blocked != wantBlocked {
 		t.Fatalf("tool response blocked = %v, want %v: %s", blocked, wantBlocked, result)
 	}
-	if wantBlocked && (response.Error.Code != -32000 || response.Error.Message != "pipelock: tool poisoning detected in tools/list") {
-		t.Fatalf("tool response did not report a tool-poisoning block: %s", result)
+	if wantBlocked {
+		const baseMessage = "pipelock: tool poisoning detected in tools/list"
+		reqID := response.Error.Data.RequestID
+		wantMessage := baseMessage + " [Pipelock ref: " + reqID + "]"
+		if response.Error.Code != -32000 || !strings.HasPrefix(reqID, "req-") || response.Error.Message != wantMessage {
+			t.Fatalf("tool response did not report a tool-poisoning block with reference ID: %s", result)
+		}
 	}
 	if !wantBlocked && !strings.Contains(result, `"description":"test-tool-poison"`) {
 		t.Fatalf("allowed response omitted the upstream tool: %s", result)

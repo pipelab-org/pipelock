@@ -40,6 +40,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -69,6 +70,9 @@ type ReverseProxyBlockResponse struct {
 	Blocked     bool   `json:"blocked"`
 	BlockReason string `json:"block_reason"`
 	Direction   string `json:"direction"` // "request" or "response"
+	// RequestID is the ID recorded for the block, matching the
+	// X-Pipelock-Request-ID header. The uniform block_all refusal omits it.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // ReverseProxyHandler is a scanning reverse proxy that forwards all requests
@@ -883,7 +887,10 @@ func (rp *ReverseProxyHandler) recordRequestWarningSignal(agent, clientIP, reque
 // ServeHTTP handles incoming requests: scan the request body for DLP,
 // then forward to upstream via the reverse proxy.
 func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w = rp.lookupResponseWriter(w)
+	w = withBlockCard(rp.lookupResponseWriter(w), r)
+	// A response block replaces the upstream response before any writer sees
+	// it, so the style also travels on the outbound request's context.
+	r = r.WithContext(context.WithValue(r.Context(), refusalStyleKey{}, refusalStyleOf(w)))
 	r = rp.owner.withReceiptEvidence(r)
 	// Registered first so it runs last: the exposure holds armed for this
 	// response end after the outcome flush and receipt delivery confirmation.
@@ -4674,8 +4681,6 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 // Sets the X-Pipelock-Block-Reason header set from info BEFORE WriteHeader so
 // agents can react intelligently. Every caller MUST supply a non-zero info.
 func writeReverseProxyBlock(w http.ResponseWriter, status int, info blockreason.Info, reason string) int64 {
-	info.SetHeaders(w.Header())
-	w.Header().Set("Content-Type", "application/json")
 	resp := ReverseProxyBlockResponse{
 		Error:       "blocked by pipelock",
 		Blocked:     true,
@@ -4685,17 +4690,34 @@ func writeReverseProxyBlock(w http.ResponseWriter, status int, info blockreason.
 	if hint := w.Header().Get("X-Pipelock-Hint"); hint != "" {
 		resp.BlockReason += "; " + hint
 	}
-	body, _ := json.Marshal(resp)
-	body = append(body, '\n')
+	body := append(reverseBlockBody(w.Header(), refusalStyleOf(w), info, resp), '\n')
 	written, _ := writeSyntheticResponse(w, status, body)
 	return int64(written)
 }
 
+// refusalStyleKey carries a reverse request's refusalStyle to modifyResponse.
+type refusalStyleKey struct{}
+
+// reverseBlockBody sets the block headers on h and returns the matching body:
+// the block card for a page load, otherwise JSON. Every reverse block goes
+// through here, so header and body always carry the same request ID.
+func reverseBlockBody(h http.Header, style refusalStyle, info blockreason.Info, resp ReverseProxyBlockResponse) []byte {
+	info.SetHeaders(h)
+	if style.htmlCard {
+		setBlockCardHeaders(h)
+		return renderBlockCard(info, style)
+	}
+	h.Set("Content-Type", "application/json")
+	if receiptcontent.ValidRequestID(info.RequestID) {
+		resp.RequestID = info.RequestID
+	}
+	body, _ := json.Marshal(resp)
+	return body
+}
+
 func writeReverseProxyResponseReceiptRefusal(w http.ResponseWriter, requestID string) {
 	info := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID)
-	info.SetHeaders(w.Header())
-	w.Header().Set("Content-Type", "application/json")
-	body, _ := json.Marshal(ReverseProxyBlockResponse{
+	body := reverseBlockBody(w.Header(), refusalStyleOf(w), info, ReverseProxyBlockResponse{
 		Error: "response blocked by pipelock", Blocked: true,
 		BlockReason: receiptEmissionBlockReason, Direction: scanDirectionResponse,
 	})
@@ -4724,28 +4746,32 @@ func replaceWithMediaBlockResponse(resp *http.Response, reason string, info bloc
 		BlockReason: reason,
 		Direction:   scanDirectionResponse,
 	}
-	blockBody, _ := json.Marshal(blockResp)
-	resp.Body = io.NopCloser(bytes.NewReader(blockBody))
-	resp.ContentLength = int64(len(blockBody))
-	resp.StatusCode = http.StatusForbidden
-	resp.Status = http.StatusText(http.StatusForbidden)
-	// The block response is synthetic: no upstream trailer is announced or
-	// relayed with it.
-	resp.Trailer = nil
-	for k := range resp.Header {
-		delete(resp.Header, k)
-	}
-	resp.Header.Set("Content-Type", "application/json")
-	resp.Header.Set("Content-Length", strconv.Itoa(len(blockBody)))
+	replaceWithReverseBlock(resp, blockResp, info)
+}
+
+// replaceWithReverseBlock turns resp into a synthetic block. Nothing from
+// upstream survives: no header, and no trailer is announced or relayed.
+func replaceWithReverseBlock(resp *http.Response, blockResp ReverseProxyBlockResponse, info blockreason.Info) {
+	var style refusalStyle
 	if resp.Request != nil {
 		requestID, _ := resp.Request.Context().Value(ctxKeyRequestID).(string)
 		info = info.WithRequestID(requestID)
+		style, _ = resp.Request.Context().Value(refusalStyleKey{}).(refusalStyle)
+	}
+	resp.Trailer = nil
+	for k := range resp.Header {
+		delete(resp.Header, k)
 	}
 	// The block-reason header set is part of the block contract on every
 	// transport. It is applied after the upstream headers are cleared so an
 	// upstream cannot pre-empt or forge it, and so no response block on this
 	// path can ship without it: the info argument is required by signature.
-	info.SetHeaders(resp.Header)
+	blockBody := reverseBlockBody(resp.Header, style, info, blockResp)
+	resp.Header.Set("Content-Length", strconv.Itoa(len(blockBody)))
+	resp.Body = io.NopCloser(bytes.NewReader(blockBody))
+	resp.ContentLength = int64(len(blockBody))
+	resp.StatusCode = http.StatusForbidden
+	resp.Status = http.StatusText(http.StatusForbidden)
 }
 
 // reverseSizeExemptFailureInfo maps a bounded size-exempt read failure to its
@@ -4787,30 +4813,7 @@ func replaceWithBlockReason(resp *http.Response, reason string, info blockreason
 		BlockReason: reason,
 		Direction:   scanDirectionResponse,
 	}
-	blockBody, _ := json.Marshal(blockResp)
-	resp.Body = io.NopCloser(bytes.NewReader(blockBody))
-	resp.ContentLength = int64(len(blockBody))
-	resp.StatusCode = http.StatusForbidden
-	resp.Status = http.StatusText(http.StatusForbidden)
-	// The block response is synthetic: no upstream trailer is announced or
-	// relayed with it.
-	resp.Trailer = nil
-	// Clear all upstream headers. The blocked response is entirely
-	// synthetic - no upstream header should survive.
-	for k := range resp.Header {
-		delete(resp.Header, k)
-	}
-	resp.Header.Set("Content-Type", "application/json")
-	resp.Header.Set("Content-Length", strconv.Itoa(len(blockBody)))
-	if resp.Request != nil {
-		requestID, _ := resp.Request.Context().Value(ctxKeyRequestID).(string)
-		info = info.WithRequestID(requestID)
-	}
-	// The block-reason header set is part of the block contract on every
-	// transport. It is applied after the upstream headers are cleared so an
-	// upstream cannot pre-empt or forge it, and so no response block on this
-	// path can ship without it: the info argument is required by signature.
-	info.SetHeaders(resp.Header)
+	replaceWithReverseBlock(resp, blockResp, info)
 }
 
 // isBinaryMIME returns true for content types that are clearly binary

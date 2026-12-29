@@ -267,8 +267,8 @@ func TestWriteBlockedError_SetsHeadersBeforeStatus(t *testing.T) {
 // tunnels and flushes streams through type assertions on the writer.
 func TestLookupHintStripperKeepsHijackAndFlush(t *testing.T) {
 	var (
-		_ http.Hijacker = (*lookupHintFlushHijacker)(nil)
-		_ http.Flusher  = (*lookupHintFlushHijacker)(nil)
+		_ http.Hijacker = (*refusalFlushHijacker)(nil)
+		_ http.Flusher  = (*refusalFlushHijacker)(nil)
 	)
 	p := &Proxy{omitEventLookupHints: true}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

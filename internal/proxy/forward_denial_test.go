@@ -173,7 +173,12 @@ func TestForwardDenialEmitterEvidence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, actionID, measured := driveForwardDenial(t, tc.kind)
-			if got.status != tc.status || got.body != tc.body {
+			// A refusal carrying block headers also names its request ID.
+			wantBody := strings.TrimSuffix(tc.body, "\n")
+			if tc.reasonHeader != "" && wantBody != "" {
+				wantBody += " [Pipelock ref: " + got.headers.Get(blockreason.HeaderRequestID) + "]"
+			}
+			if got.status != tc.status || strings.TrimSuffix(got.body, "\n") != wantBody {
 				t.Fatalf("status=%d body=%q", got.status, got.body)
 			}
 			if tc.reasonHeader == "" {
@@ -230,7 +235,7 @@ func TestForwardDenialUnknownKindRefuses(t *testing.T) {
 		t.Fatal("unknown kind accepted")
 	}
 	reason := fallback.reason
-	if got.status != http.StatusServiceUnavailable || got.body != reason+"\n" {
+	if got.status != http.StatusServiceUnavailable || got.body != reason+" [Pipelock ref: "+got.headers.Get(blockreason.HeaderRequestID)+"]\n" {
 		t.Fatalf("status=%d body=%q", got.status, got.body)
 	}
 	wantHeaders := map[string]string{

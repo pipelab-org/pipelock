@@ -52,7 +52,7 @@ func TestMCPDeniedReplyRevocationGates(t *testing.T) {
 					writer = &listenerStateMessageWriter{writer: writer, state: state, opts: opts}
 				}
 				reply := []byte(`{"jsonrpc":"2.0","id":91,"error":{"code":-32002,"message":"media refused"}}`)
-				err := writeMCPDenial(opts, mcpMediaPolicyDenialAudit(), writer, reply)
+				err := writeMCPDenial(opts, mcpMediaPolicyDenialAudit(), writer, &reply)
 				if revoked {
 					if err == nil || !mcpDenialWasFinalized(err) || out.Len() != 0 {
 						t.Fatalf("revoked writer: err=%v reply=%s", err, out.String())

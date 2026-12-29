@@ -131,6 +131,11 @@ func (r *mcpListenerLocalReply) finish() {
 			reply.recordedRefusalID = r.blocked.v3RefusalID
 			err = reply.deliverDenial(body, r.blocked.v3RefusalSigned, r.blocked.v3RefusalErr)
 		case r.writer.descriptor.kind != "":
+			if r.exchange != nil && r.exchange.denied != nil && r.exchange.denied.refusalAttempted {
+				// The response scan already recorded this reply's refusal.
+				denied := r.exchange.denied
+				reply.refusalAttempted, reply.refusalErr, reply.recordedRefusalID = true, denied.refusalErr, denied.recordedRefusalID
+			}
 			err = reply.writeDeniedMessage(body)
 		default:
 			err = reply.WriteMessage(body)
@@ -250,6 +255,16 @@ func (w *mcpListenerDenialWriter) writeBuffered(body []byte) (int, error) {
 	return w.Write(body)
 }
 
+// reference adds the audited request ID to a refusal written straight to the
+// response. A reply that came through a message adapter already has it. Stream
+// framing arrives in pieces, and its messages are finished by their adapter.
+func (w *mcpListenerDenialWriter) reference(d *mcpDenial, body []byte) []byte {
+	if d == nil || w.Header().Get("Content-Type") != "application/json" {
+		return body
+	}
+	return d.decision.referenceReply(body)
+}
+
 func (w *mcpListenerDenialWriter) writeHeader(status int, buffered []byte) {
 	if w.wroteHeader {
 		return
@@ -303,6 +318,9 @@ func (w *mcpListenerDenialWriter) writeHeader(status int, buffered []byte) {
 	}
 	if !w.uniform {
 		w.setRequestCorrelation(d)
+		if buffered != nil {
+			w.Header().Set("Content-Length", strconv.Itoa(len(w.reference(d, buffered))))
+		}
 	}
 	_ = finishMCPDenial(d, mcpDeniedDelivery(func([]byte) error { w.wireHeader(status); return nil }))
 }
@@ -336,13 +354,16 @@ func (w *mcpListenerDenialWriter) Write(p []byte) (int, error) {
 	if d == nil {
 		return w.wireBody(p)
 	}
+	d.reply = w.reference(d, p)
 	var n int
 	err := finishMCPDenial(d, mcpDeniedDelivery(func(reply []byte) error {
 		var err error
-		n, err = w.wireBody(reply)
+		if n, err = w.wireBody(reply); err == nil && n == len(reply) {
+			n = len(p) // the reference is ours; the caller's bytes were all written
+		}
 		return err
 	}))
-	return n, err
+	return min(n, len(p)), err
 }
 
 func (w *mcpListenerDenialWriter) Flush() { _ = w.FlushError() }
