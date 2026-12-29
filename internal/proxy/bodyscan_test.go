@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4954,8 +4955,56 @@ func BenchmarkSplitBodyAWSKeys(b *testing.B) {
 	}
 	b.SetBytes(int64(1000 * (len(text) + 4)))
 	for b.Loop() {
-		if got := splitBodyAWSKeys(atoms); len(got) != 0 {
+		if got := splitBodyAWSKeys(atoms, nil); len(got) != 0 {
 			b.Fatal(got)
 		}
+	}
+}
+
+// Form and multipart bodies put a field name between two values. It doesn't
+// hide a key split over them.
+func TestScanRequestBody_AWSKeySplitOverFormValues(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	lower := strings.ToLower(key)
+	for name, tc := range map[string]struct {
+		values []string
+		found  bool
+	}{
+		"halves":               {[]string{"PREV", key[:10], key[10:], "NEXT"}, true},
+		"thirds":               {[]string{"PREV", key[:6], key[6:13], key[13:], "NEXT"}, true},
+		"lowercase halves":     {[]string{"prev", lower[:10], lower[10:], "next"}, true},
+		"inside the prefix":    {[]string{"PREV", key[:2], key[2:], "NEXT"}, true},
+		"inside longer values": {[]string{"HELLO7" + key[:10], key[10:] + "9WORLD"}, false},
+		"regions":              {[]string{"Asia", "Enterprise", "Customers"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var form []string
+			var parts bytes.Buffer
+			writer := multipart.NewWriter(&parts)
+			for i, value := range tc.values {
+				field := string(rune('a' + i))
+				form = append(form, field+"="+url.QueryEscape(value))
+				if err := writer.WriteField(field, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for contentType, body := range map[string]string{
+				"application/x-www-form-urlencoded": strings.Join(form, "&"),
+				writer.FormDataContentType():        parts.String(),
+			} {
+				_, result := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: contentType,
+					MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
+				})
+				if result.Clean == tc.found {
+					t.Errorf("%s: clean = %v, want %v: %s", contentType, result.Clean, !tc.found, result.Reason)
+				}
+			}
+		})
 	}
 }

@@ -456,6 +456,9 @@ func HeaderPairForDLP(name, value string) (string, string) {
 // another. A key that one value holds is not among them. It reads the values
 // once and decodes nothing, so a caller can try several orders.
 func SplitAWSAccessKeyIDs(values []string) []string {
+	if len(values) < 2 {
+		return nil
+	}
 	joined := awsKeyIDsIn(strings.Join(values, "\n"), false)
 	if len(joined) == 0 {
 		return nil

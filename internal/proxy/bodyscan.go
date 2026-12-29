@@ -1897,6 +1897,7 @@ type bodyDLPTextExtraction struct {
 	DLPFieldGroups      [][]string
 	HeaderTokens        []string
 	Texts               []string
+	Values              []string // form or part values in written order, without their names
 	ProviderOpaqueTexts []string
 	// RawDocument preserves JSON source order, with string escapes canonicalized
 	// and trusted provider ciphertext values emptied. A receiver reads strings
@@ -1977,11 +1978,11 @@ func extractBodyTextForDLP(body []byte, req BodyScanRequest) bodyDLPTextExtracti
 		if len(m.Wire) > 0 {
 			fieldGroups = append(fieldGroups, m.Wire)
 		}
-		return bodyDLPTextExtraction{GenericTexts: regionTexts, MultipartFields: multipartFields, MultipartRegions: hasRegions, MultipartPreamble: preamble, MultipartEpilogue: epilogue, DLPFieldGroups: fieldGroups, HeaderTokens: m.Tokens, Texts: regionTexts, FileParts: files}
+		return bodyDLPTextExtraction{GenericTexts: regionTexts, MultipartFields: multipartFields, MultipartRegions: hasRegions, MultipartPreamble: preamble, MultipartEpilogue: epilogue, DLPFieldGroups: fieldGroups, HeaderTokens: m.Tokens, Texts: regionTexts, Values: multipartValues(files), FileParts: files}
 	}
 	if mediaType != contentTypeJSON && !strings.HasSuffix(mediaType, "+json") {
 		texts, errText := extractBodyText(body, req)
-		return bodyDLPTextExtraction{GenericTexts: texts, Texts: texts, Err: errText}
+		return bodyDLPTextExtraction{GenericTexts: texts, Texts: texts, Values: formValues(mediaType, body), Err: errText}
 	}
 	textStrings, cardStrings, atoms, providerOpaqueTexts, genericTexts, stringRewrites, truncated, err := extractJSONBodyDLPStrings(body, req)
 	if err != nil {
@@ -2371,6 +2372,7 @@ func scanBodyTextsForDLPWithAudience(ctx context.Context, sc *scanner.Scanner, t
 
 type bodyDLPViews struct {
 	texts, cards []string
+	values       []string // the values alone, when texts mixes them with names
 	atoms        []extract.DLPAtom
 	rawJSON      string
 	// rawDocument is scanned after the field views without a card view;
@@ -2379,7 +2381,7 @@ type bodyDLPViews struct {
 }
 
 func bodyDLPExtractionViews(body []byte, extracted bodyDLPTextExtraction, fileTexts []string) []bodyDLPViews {
-	views := []bodyDLPViews{{texts: extracted.Texts, cards: extracted.CardTexts, atoms: extracted.Atoms, rawJSON: bodyJSONCardView(body, extracted.Atoms), rawDocument: extracted.RawDocument}}
+	views := []bodyDLPViews{{texts: extracted.Texts, values: extracted.Values, cards: extracted.CardTexts, atoms: extracted.Atoms, rawJSON: bodyJSONCardView(body, extracted.Atoms), rawDocument: extracted.RawDocument}}
 	for _, fields := range extracted.DLPFieldGroups {
 		views = append(views, bodyDLPViews{texts: fields})
 	}
@@ -2481,7 +2483,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	}
 	// The joins below sort the fields, which can put other values between the
 	// halves of a split AWS key.
-	for _, id := range splitBodyAWSKeys(atoms) {
+	for _, id := range splitBodyAWSKeys(atoms, views.values) {
 		result := sc.ScanTextForDLPWithCardView(ctx, id, "")
 		allMatches = append(allMatches, filterMatches(result.Findings())...)
 	}
@@ -2614,7 +2616,8 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 // splitBodyAWSKeys returns the AWS access key IDs split over the values of a
 // body, read in the order they were written and again by field name. A message
 // list repeats a field such as the role between two halves of a key.
-func splitBodyAWSKeys(atoms []extract.DLPAtom) []string {
+func splitBodyAWSKeys(atoms []extract.DLPAtom, values []string) []string {
+	ids := scanner.SplitAWSAccessKeyIDs(values)
 	var written []string
 	var name string // the last field name before the value
 	var names []string
@@ -2630,10 +2633,7 @@ func splitBodyAWSKeys(atoms []extract.DLPAtom) []string {
 		}
 		byName[name] = append(byName[name], atom.Text)
 	}
-	if len(written) < 2 {
-		return nil
-	}
-	ids := scanner.SplitAWSAccessKeyIDs(written)
+	ids = append(ids, scanner.SplitAWSAccessKeyIDs(written)...)
 	if len(names) > 1 {
 		for _, name := range names {
 			if values := byName[name]; len(values) > 1 {
@@ -3307,6 +3307,36 @@ func extractFormURLEncoded(body []byte) ([]string, string) {
 		}
 	}
 	return result, ""
+}
+
+// formValues returns the values of a form body in written order, without their
+// names. A malformed body returns nil; reading it for the scan reports that.
+func formValues(mediaType string, body []byte) []string {
+	if mediaType != "application/x-www-form-urlencoded" {
+		return nil
+	}
+	var values []string
+	for field := range strings.SplitSeq(string(body), "&") {
+		if _, raw, ok := strings.Cut(field, "="); ok {
+			value, err := url.QueryUnescape(raw)
+			if err != nil {
+				return nil
+			}
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+// multipartValues returns the decoded part bodies in written order. A large
+// binary part keeps only the bytes next to its edges, as the joins of whole
+// fields do.
+func multipartValues(parts [][]byte) []string {
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		values = append(values, scanner.OpaqueFieldEdges(string(part)))
+	}
+	return values
 }
 
 // extractMultipart parses multipart/form-data bodies with hard limits.
