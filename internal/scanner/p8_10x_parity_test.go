@@ -130,7 +130,7 @@ func TestSameEventCardAndNonCardCleanReuse_Parity(t *testing.T) {
 	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
-	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE9"
+	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
 	// Construct a Luhn-valid Visa test number at runtime.
 	cardNum := "4111" + "1111" + "1111" + "1111"
 	prose := strings.Repeat("The guide recommends an early visit because the paths are quieter then. ", 30)
@@ -200,7 +200,7 @@ func TestArenaStdBase32AsHexDecodes_DifferentialParity(t *testing.T) {
 	}
 	d1 := digits.String()
 	// Also append a real Base32Hex-encoded AWS key (contains 0-9A-V, no W-Z).
-	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE9"
+	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
 	b32hex := base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(awsKey))
 
 	inputs := []string{
@@ -230,7 +230,7 @@ func TestPhaseTape_ParityWithStreaming(t *testing.T) {
 	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
-	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE9"
+	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
 	b32 := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(awsKey))
 	// Build inputs with padding offsets 0..7 to hit every phase bit offset.
 	for pad := range 8 {

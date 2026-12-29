@@ -189,7 +189,7 @@ func (s *Scanner) proveLargeField(ctx context.Context, text, cards string, polic
 	if policy.receipt || len(text) > maxDecodeTotalBytes || len(cards) > maxDecodeTotalBytes {
 		return unproved
 	}
-	if mostlyDigits(text) {
+	if mostlyDigits(text) || hidesAWSKey(ctx, text) {
 		return unproved
 	}
 	c := s.inertSegmentsFor("")

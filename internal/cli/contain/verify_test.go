@@ -2947,21 +2947,21 @@ func TestProbeCCAgentEgressDenied(t *testing.T) {
 			stdout:     testSudoNeedsPwd + "\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "sudo no tty",
 			stdout:     "sudo: no tty present and no askpass program specified\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "sudo not in sudoers",
 			stdout:     "user operator may not run sudo on host\n",
 			code:       1,
 			wantStatus: statusSkip,
-			wantDetail: "configure NOPASSWD",
+			wantDetail: "administrator",
 		},
 		{
 			name:       "binary missing",
@@ -3105,9 +3105,9 @@ func TestProbeOperatorEgress(t *testing.T) {
 				return testSudoNeedsPwd, 1, nil
 			}
 		})
-		gotStatus, _ := probeOperatorEgress(context.Background(), env)
-		if gotStatus != statusSkip {
-			t.Fatalf("status: got %q, want skip", gotStatus)
+		gotStatus, detail := probeOperatorEgress(context.Background(), env)
+		if gotStatus != statusSkip || !strings.Contains(detail, `selected operator account "operator"`) {
+			t.Fatalf("got %q, %q, want skip with operator account advice", gotStatus, detail)
 		}
 	})
 
@@ -3708,6 +3708,47 @@ func TestRunVerify_MixedOutcomesPreserveWorstResultInTextAndJSON(t *testing.T) {
 			}
 			if !strings.Contains(out, fmt.Sprintf("%d PASS / 1 FAIL / 2 SKIP / 1 UNKNOWN — exit 1", len(allProbes())-4)) {
 				t.Fatalf("text lost a mixed outcome or fail precedence:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestRunVerify_MissingWorkspaceAndSudoRefusal(t *testing.T) {
+	dir := t.TempDir()
+	other := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		exit  int
+	}{
+		{"refusal only", []string{dir, other}, cliutil.ExitConfig},
+		{"missing first", []string{missing, dir, other}, cliutil.ExitGeneral},
+		{"missing last", []string{dir, other, missing}, cliutil.ExitGeneral},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := allPassEnv(t)
+			env.workspacePaths = tc.paths
+			workspaceSudoCalls := 0
+			env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
+				if name == testSudoCmd && (containsArg(args, dir) || containsArg(args, other)) {
+					workspaceSudoCalls++
+					return testSudoNeedsPwd, 1, nil
+				}
+				return defaultRunForAllPass(name, args)
+			}
+			cmd := newVerifyCmd(t)
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			err := runVerify(cmd, env, verifyOpts{})
+			if code := cliutil.ExitCodeOf(err); code != tc.exit || !strings.Contains(buf.String(), "sudo -n refused") {
+				t.Fatalf("exit %d, want %d with refusal detail:\n%s", code, tc.exit, buf.String())
+			}
+			if tc.exit == cliutil.ExitGeneral && !strings.Contains(buf.String(), missing) {
+				t.Fatalf("missing workspace failure lost:\n%s", buf.String())
+			}
+			if workspaceSudoCalls != 1 {
+				t.Fatalf("workspace sudo calls = %d, want 1", workspaceSudoCalls)
 			}
 		})
 	}

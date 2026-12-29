@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3405,6 +3406,22 @@ func TestScanRequestHeaders_AllowlistedHost(t *testing.T) {
 	}
 }
 
+// Go rewrites the letter case of a header name, so a key in one arrives neither
+// in capitals nor in lowercase.
+func TestScanRequestHeaders_KeyInName(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	for _, name := range []string{"X-" + "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "IOSFODNN7EXAMPLE", "X-" + "AKIA" + "IOSFODNN7EXAMPLE" + "-Id", "X-%41" + "KIA" + "IOSFODNN7EXAMPLE"} {
+		headers := http.Header{}
+		headers.Set(name, "1")
+		if result := scanRequestHeaders(context.Background(), headers, cfg, sc); result == nil || result.Clean {
+			t.Errorf("no finding for a key in the header name %q", http.CanonicalHeaderKey(name))
+		}
+	}
+}
+
 // TestScanRequestHeaders_NameValueBoundarySplit verifies that a secret split
 // across a header name and its value is caught via the joined scan in all mode.
 func TestScanRequestHeaders_NameValueBoundarySplit(t *testing.T) {
@@ -3417,7 +3434,14 @@ func TestScanRequestHeaders_NameValueBoundarySplit(t *testing.T) {
 	// The key prefix goes into the header name, the rest into the value.
 	// Individual scans won't match, but joined scan should.
 	headers := http.Header{}
-	headers.Set("X-"+"AKIA"+"IOSFODNN", "7EXAMPLE"+"ABCDEFGH")
+	headers.Set("X-"+"AKIA"+"IOSFODNN", "7EXAMPLE")
+
+	// An escape may start in the name and end in the value.
+	cut := http.Header{}
+	cut.Set("X-"+"AK%", "49"+"A"+"IOSFODNN7EXAMPLE")
+	if result := scanRequestHeaders(context.Background(), cut, cfg, sc); result == nil || result.Clean {
+		t.Error("expected DLP match for an escape cut by the header name and value boundary")
+	}
 
 	result := scanRequestHeaders(context.Background(), headers, cfg, sc)
 	if result == nil || result.Clean {
@@ -4309,7 +4333,7 @@ func TestScanRequestBody_MultipartFilename(t *testing.T) {
 	boundary := testMultipartBoundary
 	// Put a secret in the filename field (exfil via metadata).
 	body := "--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"upload\"; filename=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "ABCDEFGH.txt\"\r\n" +
+		"Content-Disposition: form-data; name=\"upload\"; filename=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + ".txt\"\r\n" +
 		"Content-Type: text/plain\r\n\r\n" +
 		"clean content\r\n" +
 		"--" + boundary + "--\r\n"
@@ -4333,7 +4357,7 @@ func TestScanRequestBody_MultipartBinaryWithMetadata(t *testing.T) {
 	boundary := testMultipartBoundary
 	// Binary part (image/png) with secret in form name.
 	body := "--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "ABCDEFGH\"; filename=\"photo.png\"\r\n" +
+		"Content-Disposition: form-data; name=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "\"; filename=\"photo.png\"\r\n" +
 		"Content-Type: image/png\r\n\r\n" +
 		"\x89PNG\r\n\x1a\n\r\n" +
 		"--" + boundary + "--\r\n"
@@ -4890,5 +4914,106 @@ func TestScanRequestBodyOrderedNumberCardParity(t *testing.T) {
 	}, "", nil, nil, false, nil, "", nil)
 	if len(matches) == 0 {
 		t.Fatal("split numeric card must still be detected by the sorted card view")
+	}
+}
+
+// A key split over the values of a JSON body is found whatever values stand
+// between its halves in sorted order. Ordinary values that meet are no key.
+func TestScanRequestBody_AWSKeySplitOverFields(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	message := func(content string) map[string]any { return map[string]any{"role": "tool", "content": content} }
+	for name, tc := range map[string]struct {
+		body  any
+		found bool
+	}{
+		"neighbor fields":      {map[string]any{"a": key[:10], "b": key[10:], "c": "NEXT"}, true},
+		"neighbor list items":  {map[string]any{"x": []string{"HELLO", key[:10], key[10:], "WORLD"}}, true},
+		"three list items":     {map[string]any{"x": []string{"HELLO", key[:7], key[7:12], key[12:], "WORLD"}}, true},
+		"messages":             {map[string]any{"messages": []any{message("Entry 1: totals"), message(key[:10]), message(key[10:]), message("ok")}, "max_tokens": 64}, true},
+		"lowercase messages":   {map[string]any{"messages": []any{message("id " + strings.ToLower(key[:10])), message(strings.ToLower(key[10:]) + " end")}}, true},
+		"first half only":      {map[string]any{"messages": []any{message("Entry 1: totals"), message(key[:10]), message("nothing")}, "max_tokens": 64}, false},
+		"inside longer values": {map[string]any{"x": []string{"HELLO7" + key[:10], key[10:] + "9WORLD"}}, false},
+		"regions":              {map[string]any{"region": "Asia", "segment": "Enterprise", "tier": "Customers"}, false},
+		"region beside a code": {map[string]any{"market": "ASIA", "sku": "A1B2C3D4E5F6G7H8"}, false},
+		"region beside an ID":  {map[string]any{"region": "asia", "span_id": "a1b2c3d4e5f6a7b8"}, false},
+		"word list":            {map[string]any{"x": []string{"asia", "europe", "africa", "oceania", "america"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, result := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: bytes.NewReader(body), ContentType: "application/json",
+				MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
+			})
+			if result.Clean == tc.found {
+				t.Errorf("clean = %v, want %v: %s", result.Clean, !tc.found, result.Reason)
+			}
+		})
+	}
+}
+
+func BenchmarkSplitBodyAWSKeys(b *testing.B) {
+	atoms := make([]extract.DLPAtom, 0, 2000)
+	text := strings.Repeat("The office in Asia reviewed the report. ", 12)
+	for range 1000 {
+		atoms = append(atoms, extract.DLPAtom{ContextKey: "role", Text: "tool"}, extract.DLPAtom{ContextKey: "content", Text: text})
+	}
+	b.SetBytes(int64(1000 * (len(text) + 4)))
+	for b.Loop() {
+		if got := splitBodyAWSKeys(atoms, nil); len(got) != 0 {
+			b.Fatal(got)
+		}
+	}
+}
+
+// Form and multipart bodies put a field name between two values. It doesn't
+// hide a key split over them.
+func TestScanRequestBody_AWSKeySplitOverFormValues(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	lower := strings.ToLower(key)
+	for name, tc := range map[string]struct {
+		values []string
+		found  bool
+	}{
+		"halves":               {[]string{"PREV", key[:10], key[10:], "NEXT"}, true},
+		"thirds":               {[]string{"PREV", key[:6], key[6:13], key[13:], "NEXT"}, true},
+		"lowercase halves":     {[]string{"prev", lower[:10], lower[10:], "next"}, true},
+		"inside the prefix":    {[]string{"PREV", key[:2], key[2:], "NEXT"}, true},
+		"inside longer values": {[]string{"HELLO7" + key[:10], key[10:] + "9WORLD"}, false},
+		"regions":              {[]string{"Asia", "Enterprise", "Customers"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var form []string
+			var parts bytes.Buffer
+			writer := multipart.NewWriter(&parts)
+			for i, value := range tc.values {
+				field := string(rune('a' + i))
+				form = append(form, field+"="+url.QueryEscape(value))
+				if err := writer.WriteField(field, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for contentType, body := range map[string]string{
+				"application/x-www-form-urlencoded": strings.Join(form, "&"),
+				writer.FormDataContentType():        parts.String(),
+			} {
+				_, result := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(body), ContentType: contentType,
+					MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
+				})
+				if result.Clean == tc.found {
+					t.Errorf("%s: clean = %v, want %v: %s", contentType, result.Clean, !tc.found, result.Reason)
+				}
+			}
+		})
 	}
 }

@@ -107,7 +107,7 @@ func TestScanRequestBody_JSONEscapedVerifiedImageStaysClean(t *testing.T) {
 			if blocked.Clean || !rawViewHasAWSAccessID(blocked.DLPMatches) {
 				t.Fatalf("escaped header credential passed: %+v", blocked)
 			}
-			unverified := strings.Replace(escaped, ";base64,", ";base64,broken", 1)
+			unverified := strings.Replace(escaped, ";base64,", ";base64,"+rawViewAccessKeyID()+".", 1)
 			blocked = rawViewScanJSONBody(t, sc, `{"image":"`+unverified+`"}`)
 			if blocked.Clean || !rawViewHasAWSAccessID(blocked.DLPMatches) {
 				t.Fatalf("unverified carrier was exempted: %+v", blocked)

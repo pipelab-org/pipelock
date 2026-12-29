@@ -70,12 +70,12 @@ func TestScanTextForDLP_ImageDataURLDoesNotMaskSecrets(t *testing.T) {
 			text: imageURL + " " + secret,
 		},
 		{
-			name: "secret adjacent to unpadded image remains scanned",
-			text: strings.TrimRight(imageURL, "=") + secret,
+			name: "secret right after an image in quotes remains scanned",
+			text: `"` + strings.TrimRight(imageURL, "=") + `"` + secret,
 		},
 		{
 			name: "secret split around verified image rejoins",
-			text: "AKIA" + imageURL + strings.Repeat("A", 16),
+			text: "AKIA" + imageURL + " " + strings.Repeat("A", 16),
 		},
 		{
 			name: "non-ascii prefix does not misalign image excision",

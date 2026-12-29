@@ -1686,15 +1686,30 @@ func TestRenderMetaWrapper_UsesSudoAndDispatchesArgs(t *testing.T) {
 	}
 }
 
-func TestRenderSudoers_HasOperatorAndLauncher(t *testing.T) {
-	env, _, _ := newFakeEnv(t)
-	body := renderSudoers(env)
-	if !strings.Contains(body, "operator ALL=(root) NOPASSWD: ") {
-		t.Errorf("sudoers missing rule: %s", body)
+func TestStepInstallSudoers_ReplacesArgumentGlobAndRestoresOnUndo(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	env.operatorUser = "tool-operator"
+	launcher := filepath.Join(env.wrapperDir, "plk-contained-launch")
+	rule := "# Managed by `pipelock contain install`. Do not edit by hand.\n" +
+		"tool-operator ALL=(root) NOPASSWD: " + launcher
+	// The old rule passes visudo but sudo-rs 0.2.8 does not match the
+	// argument wildcard against a tool name and its arguments.
+	previous := []byte(rule + " *\n")
+	if err := os.WriteFile(env.sudoersPath, previous, modeSudoers); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(body, "plk-contained-launch *") {
-		t.Errorf("sudoers missing glob: %s", body)
+
+	s := stepInstallSudoers()
+	applied, err := s.apply(t.Context(), env)
+	if err != nil || !applied {
+		t.Fatalf("replace old rule: applied=%v err=%v", applied, err)
 	}
+	assertFileContents(t, env.sudoersPath, []byte(rule+"\n"))
+	assertSawCall(t, runner, "visudo", "-cf", env.sudoersPath)
+	if err := s.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContents(t, env.sudoersPath, previous)
 }
 
 func TestStepInstallSudoers_VisudoRejectsBadFile(t *testing.T) {

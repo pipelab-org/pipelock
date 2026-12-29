@@ -293,6 +293,8 @@ type CompiledDLPPattern struct {
 	cardPrefixRetry  bool
 	wifOverlapRetry  bool
 	xprvOverlapRetry bool
+	// awsKeyID gives the AWS rule the scanner's format check.
+	awsKeyID bool
 }
 
 var gitProtectClassByPatternName = map[string]redact.Class{
@@ -314,6 +316,7 @@ func CompileDLPPatterns(patterns []config.DLPPattern) []CompiledDLPPattern {
 		cp := CompiledDLPPattern{
 			Name:     p.Name,
 			Severity: p.Severity,
+			awsKeyID: scanner.IsAWSAccessIDPattern(p.Regex),
 		}
 		if class, ok := gitProtectClassByPatternName[p.Name]; ok && p.Validator == "" && len(p.Keywords) == 0 {
 			cp.Class = class
@@ -365,7 +368,8 @@ func (cp *CompiledDLPPattern) classMatches(matches []redact.Match) []redact.Matc
 }
 
 func (cp *CompiledDLPPattern) regexMatches(text string) bool {
-	return scanner.ContextualPatternMatches(text, cp.Re, cp.validate, cp.cardPrefixRetry, cp.wifOverlapRetry, cp.keywords)
+	return (!cp.awsKeyID || scanner.HoldsAWSAccessKeyID(text)) &&
+		scanner.ContextualPatternMatches(text, cp.Re, cp.validate, cp.cardPrefixRetry, cp.wifOverlapRetry, cp.keywords)
 }
 
 var (

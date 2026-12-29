@@ -110,13 +110,13 @@ func scanMCPListenerHeadersForTarget(
 	for name, values := range headersToScan {
 		if mcpListenerShouldScanHeaderNames(cfg) {
 			headerCheck := egressMetrics(ctx).BeginEgressCheck()
-			result := sc.ScanTextForDLP(ctx, name)
+			result := sc.ScanTextForDLP(ctx, scanner.HeaderNameForDLP(name))
 			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 			headerCheck.Finish(egressobserve.Text(result))
 			if !result.Clean {
 				return mcpListenerHeaderDLPFinding(name, result)
 			}
-			allValues = append(allValues, name)
+			allValues = append(allValues, scanner.HeaderNameForDLP(name))
 		}
 
 		for _, value := range values {
@@ -175,7 +175,8 @@ func scanMCPListenerHeadersForTarget(
 			}
 			if mcpListenerShouldScanHeaderNames(cfg) {
 				extraCheck := egressMetrics(ctx).BeginEgressCheck()
-				result = sc.ScanTextForDLP(ctx, name+scanVal)
+				pairName, pairValue := scanner.HeaderPairForDLP(name, scanVal)
+				result = sc.ScanTextForDLP(ctx, pairName+pairValue)
 				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 				extraCheck.Finish(egressobserve.Text(result))
 				if !result.Clean {

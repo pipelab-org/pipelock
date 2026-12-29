@@ -165,6 +165,7 @@ func ScanGenericSSEStreamWithOptions(
 	reader := transport.NewSSEReader(body)
 	tails := newSSETailState()
 	rollingDLP, payloadDLP := tails.tail(), tails.tail()
+	var awsKeys sseAWSKeys
 	// The card views are padded by the same bytes as the text they mirror.
 	rollingCards, payloadCards := tails.tail(), tails.tail()
 	var tail string
@@ -498,6 +499,28 @@ func ScanGenericSSEStreamWithOptions(
 				} else {
 					return findingErr
 				}
+			}
+		}
+		// A value beside a split AWS key hides its edges in the joined text. Look
+		// for one between the values, unless a scan above already reported.
+		splitKeys := awsKeys.next(text, tail, payloadTail)
+		if len(splitKeys) > 0 && !skipTailDLP && !resetDLPTail && !resetPayloadTail {
+			var found scanner.TextDLPResult
+			for _, id := range splitKeys {
+				result, dropped := once.textDLP(id, "", false)
+				if err := checkSSEDLPContext(ctx); err != nil {
+					return err
+				}
+				droppedDLP.record(dropped)
+				found = mergeInputDLP(found, result)
+			}
+			if len(found.Findings()) > 0 {
+				findingErr := sseDLPFindingError(found.Findings(), "dlp")
+				if scanner.CardRunAction(found.Findings(), cfg.Action) != config.ActionWarn {
+					return findingErr
+				}
+				onFinding(findingErr)
+				resetDLPTail = true
 			}
 		}
 		resetNumberTail := false
@@ -1118,15 +1141,34 @@ func checkSSEDLPContext(ctx context.Context) error {
 	return nil
 }
 
+// isSSERetryDelay reports whether line is a retry field with a delay in
+// milliseconds. The SSE specification ignores a value that isn't all digits. Ten
+// digits are over three months, so a longer value is no delay either.
+func isSSERetryDelay(line string) bool {
+	value, ok := strings.CutPrefix(line, "retry:")
+	value = strings.TrimPrefix(value, " ")
+	if !ok || value == "" || len(value) > 10 {
+		return false
+	}
+	for i := range len(value) {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // sseRollingEventText keeps the values from the canonical, wire-shaped event
 // while removing SSE field labels that can interrupt a split value at a
 // boundary. The id is left out: it persists from earlier events and sits
-// between the event and data values, so it would split a value across them.
-// Current-event checks still scan the complete canonical text, id included.
+// between the event and data values, so it would split a value across them. So
+// would a retry delay, which is left out too. A retry value that is no delay is
+// text like any other and stays. Current-event checks still scan the complete
+// canonical text with both.
 func sseRollingEventText(canonical, separator string) string {
 	var b strings.Builder
 	for line := range strings.SplitSeq(canonical, "\n") {
-		if strings.HasPrefix(line, "id:") {
+		if strings.HasPrefix(line, "id:") || isSSERetryDelay(line) {
 			continue
 		}
 		for _, field := range []string{"event:", "retry:", "data:"} {

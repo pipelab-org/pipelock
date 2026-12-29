@@ -1112,7 +1112,7 @@ func (info *dlpDeltaPattern) admitsSlice(sub string) bool {
 
 func provePatternCleanOnRanges(p *compiledPattern, info *dlpDeltaPattern, text string, ranges []regexpWindowRange, joinedView bool) bool {
 	if p.wifOverlapRetry || p.xprvOverlapRetry {
-		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
+		if p.validate == nil || p.awsKeyID || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
 			return false
 		}
 		finder := firstWIFCandidate
@@ -1141,7 +1141,7 @@ func provePatternCleanOnRanges(p *compiledPattern, info *dlpDeltaPattern, text s
 		if len(locs) == 0 {
 			continue
 		}
-		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
+		if p.validate == nil || p.awsKeyID || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
 			return false
 		}
 		for _, loc := range locs {

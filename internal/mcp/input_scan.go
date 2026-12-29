@@ -1010,7 +1010,7 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 	// Strategy 1: sorted-key concatenation (catches N-field splits in sorted order).
 	concat := strings.Join(vals, "")
 	if concat != joined {
-		if r := sc.ScanTextForDLPWithTypedCardView(ctx, concat, extract.JoinCardAtoms(cardAtoms, "")); r.Err() != nil || len(r.Findings()) > 0 {
+		if r := sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, vals...), concat, extract.JoinCardAtoms(cardAtoms, "")); r.Err() != nil || len(r.Findings()) > 0 {
 			result = mergeInputDLP(result, r)
 			concatIndices := splitMatchedIndices(vals, r)
 			matchedIndices = append(matchedIndices, concatIndices...)
@@ -1035,7 +1035,7 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 		if right == versionIndex {
 			return sc.ScanTextForDLPWithProtocolSuffix(ctx, vals[left], vals[right])
 		}
-		return sc.ScanTextForDLPWithTypedCardView(ctx, vals[left]+vals[right], "")
+		return sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, vals[left], vals[right]), vals[left]+vals[right], "")
 	}
 	for i := 0; i < len(vals); i++ {
 		if len(vals[i]) == 0 {

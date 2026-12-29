@@ -4638,13 +4638,14 @@ func stepInstallSudoers() step {
 	}
 }
 
-// renderSudoers builds the sudoers entry. Scoped to the launcher path so
-// the operator can run plk-* wrappers without prompting, but the rule does
-// NOT grant general-purpose sudo to pipelock-agent.
+// renderSudoers names only the operator and the contained launcher. Both sudo
+// and sudo-rs allow arguments when the rule ends at the executable path.
+// A trailing "*" passes visudo but fails to match tool arguments on sudo-rs
+// 0.2.8. The launcher checks the tool against the managed allow-list.
 func renderSudoers(env *installEnv) string {
 	launcher := filepath.Join(env.wrapperDir, "plk-contained-launch")
 	return fmt.Sprintf(
-		"# Managed by `pipelock contain install`. Do not edit by hand.\n%s ALL=(root) NOPASSWD: %s *\n",
+		"# Managed by `pipelock contain install`. Do not edit by hand.\n%s ALL=(root) NOPASSWD: %s\n",
 		env.operatorUser, launcher,
 	)
 }

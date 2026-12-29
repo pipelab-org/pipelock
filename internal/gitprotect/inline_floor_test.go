@@ -153,3 +153,39 @@ func TestScanDiffRedactsPartlyOverlappingMatches(t *testing.T) {
 		}
 	}
 }
+
+// The AWS rule means the same in a diff as in traffic.
+func TestScanDiffAWSKeyFormat(t *testing.T) {
+	patterns := CompileDLPPatterns(config.Defaults().DLP.Patterns)
+	key := "AK" + "IA" + "Q9W8E7R6T5Y4U3I2"
+	for name, tc := range map[string]struct {
+		line string
+		want int
+	}{
+		"key":                    {"value=" + key, 1},
+		"lowercase key":          {"value=" + strings.ToLower(key), 1},
+		"after a percent escape": {"next=%2Fcb%3FAWSAccessKeyId%3D" + key + "%26x", 1},
+		"between JSON escapes":   {`{"body":"{\u0022id\u0022:\u0022` + key + `\u0022}"}`, 1},
+		"escaped role ID":        {"arn%3D" + "AROA" + "Q2W3E4R5T6Y7U2I3", 0},
+		"role ID":                {`"aws:userId": "AROA` + "Q2W3E4R5T6Y7U2I3O" + `:*"`, 0},
+		"heading":                {"## ASIA PACIFIC REGION DEPLOYMENT", 0},
+		"test name":              {"func TestAsia" + "RegionDeploymentSchedule(t *testing.T) {", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			diff := "diff --git a/fixture b/fixture\n--- a/fixture\n+++ b/fixture\n@@ -0,0 +1 @@\n+" + tc.line + "\n"
+			result, err := ScanDiff(diff, patterns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := 0
+			for _, f := range result.Findings {
+				if f.Pattern == "AWS Access ID" {
+					got++
+				}
+			}
+			if got != tc.want {
+				t.Errorf("%d findings, want %d", got, tc.want)
+			}
+		})
+	}
+}

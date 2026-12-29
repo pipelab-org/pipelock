@@ -111,9 +111,9 @@ func tokenClasses() []classPattern {
 		// Only AKIA (long-term) and ASIA (STS temporary) are AWS access-key IDs
 		// that can be safely placeholdered. AIDA/AGPA/AROA (and the detection-only
 		// AIPA/ANPA/ANVA) are IAM resource IDs, not secrets — rewriting one would
-		// corrupt a legitimate request. The broad detector (config.AWSAccessIDRegex)
-		// still flags those, plus any overlong or obfuscated form; matches the
-		// redactor cannot map back to raw text stay detection-only and fail closed.
+		// corrupt a legitimate request. The detector doesn't flag those either. It does
+		// find encoded and split key IDs, and a match the redactor cannot map back to
+		// raw text stays detection-only and fails closed.
 		{class: ClassAWSAccessKey, pattern: regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`), priority: 100, skipTrailingFunc: IsSigV4CredentialScopeTail, skipLeading: sigV4CredentialPrefix},
 		{class: ClassAWSSecretKey, pattern: regexp.MustCompile(`(?i)\b(?:aws_secret_access_key|secret.?access.?key|SecretAccessKey)\s*["'=:\s]{1,5}\s*[A-Za-z0-9/+=]{40}\b`), priority: 100},
 		{class: ClassGoogleAPIKey, pattern: regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}\b`), priority: 100},
