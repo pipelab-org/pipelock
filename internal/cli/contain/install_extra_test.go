@@ -403,7 +403,7 @@ func TestStepStopUserService_NoOpWhenNoOperator(t *testing.T) {
 }
 
 func TestStepStopUserService_DoesNotWakeUserManager(t *testing.T) {
-	for _, state := range []string{"inactive", "failed", "deactivating", "activating", ""} {
+	for _, state := range []string{"inactive", "failed", "deactivating", "activating", "maintenance", ""} {
 		t.Run(state, func(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
 			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
@@ -485,26 +485,20 @@ func TestStepStopUserService_RequiresActivePersonalService(t *testing.T) {
 }
 
 func TestStepStopUserService_StopsWhenActive(t *testing.T) {
-	env, runner, _ := newFakeEnv(t)
-	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-	// runCmd returns "active" for is-active.
-	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
-	s := stepStopUserService()
-	applied, err := s.apply(context.Background(), env)
-	if err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	if !applied {
-		t.Errorf("expected applied=true when active")
-	}
-	var sawStop bool
-	for _, c := range runner.calls {
-		if c.name == testSystemctl && containsArg(c.args, "stop") {
-			sawStop = true
-		}
-	}
-	if !sawStop {
-		t.Errorf("expected systemctl stop, got %v", runner.calls)
+	for _, state := range []string{"active", "reloading", "refreshing"} {
+		t.Run(state, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
+			runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+			s := stepStopUserService()
+			applied, err := s.apply(t.Context(), env)
+			if err != nil || !applied || !runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") {
+				t.Fatalf("apply = %v, %v, calls = %+v", applied, err, runner.calls)
+			}
+			if err := s.undo(t.Context(), env); err != nil || !runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "start", "pipelock") {
+				t.Fatalf("undo = %v, calls = %+v", err, runner.calls)
+			}
+		})
 	}
 }
 

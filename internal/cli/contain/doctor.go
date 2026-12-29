@@ -163,12 +163,18 @@ func doctorChainStructureReader(base *probeEnv, env *doctorEnv) func(context.Con
 	return func(ctx context.Context) doctorResult {
 		probe := doctorCounterProbeEnv(base, env)
 		probe.nftPersistUnitPath = ""
-		status, detail, readErr := probeNFTContainmentClassified(ctx, &probe)
+		var advice nftProbeAdvice
+		status, detail, readErr := advice.probeNFTContainmentClassified(ctx, &probe)
 		switch {
 		case status == statusPass:
 			return pass("managed chain structure is as installed; enforcement is observed by the raw-egress check")
 		case status == statusFail && strings.Contains(detail, "nft reconciliation conflict:"):
 			return fail(classInfra, detail, detail)
+		case advice.restoreConfig:
+			if advice.rulesDiffer {
+				return fail(classInfra, detail, missingConfigRemedy(env.port))
+			}
+			return unknown("managed chain structure could not establish containment: "+detail, missingConfigRemedy(env.port))
 		case status == statusFail && strings.Contains(detail, nftReloadRemedy):
 			return fail(classInfra, detail, nftReloadRemedy)
 		case status == statusFail && strings.Contains(detail, containmentHoleDetailPrefix):

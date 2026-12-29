@@ -155,7 +155,7 @@ func TestDiagnosticCommandsPreserveInstallPort(t *testing.T) {
 					cmd.SetArgs(args)
 					err := cmd.Execute()
 					want := "rerun `" + expectedDiagnosticInstallCommand(port) + "`"
-					if cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || !strings.Contains(output.String(), want) {
+					if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || !strings.Contains(output.String(), want) {
 						t.Fatalf("command error = %v, output = %s; want failing diagnostic with %q", err, output.String(), want)
 					}
 					if selectedPort == nil || selectedPort() != port {
@@ -263,30 +263,45 @@ func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
 			probe.port = port
 			probe.lookupUser = containTestLookup
 			probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
-			rules := renderNFTRulesWithServices(nftRuleOptions{
+			plain := renderNFTRules(1000, 988, 987, port, probe.nftTable, probe.nftChain)
+			guarded := renderNFTRulesWithServices(nftRuleOptions{
 				OperatorUID: 1000, ProxyUID: 988, AgentUID: 987, ProxyPort: port,
 				Table: probe.nftTable, Chain: probe.nftChain, AgentListener: "127.0.0.1:8889",
 			})
-			probe.readFile = func(path string) ([]byte, error) {
-				if path == probe.nftRulesPath {
-					return []byte(rules), nil
-				}
-				return nil, os.ErrNotExist
-			}
-			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
-				return "No such file or directory", 1, nil
-			}
-			status, detail := probeNFTContainment(t.Context(), probe)
 			want := "`" + expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run`"
-			if status != statusFail || !strings.Contains(detail, "managed listener config is missing") || !strings.Contains(detail, want) {
-				t.Fatalf("missing guarded config = %s %q, want failure with %q", status, detail, want)
-			}
-			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
-				return nftListingForTest(rules), 0, nil
-			}
-			status, detail = probeNFTContainment(t.Context(), probe)
-			if status != statusFail || !strings.Contains(detail, "owner guard") || !strings.Contains(detail, want) || strings.Contains(detail, "no listener is configured") {
-				t.Fatalf("live listener rule without config = %s %q, want failure with %q", status, detail, want)
+			for _, tc := range []struct {
+				name, saved, live, problem, doctorStatus string
+			}{
+				{"absent chain", guarded, "", "managed listener config is missing", statusUnknown},
+				{"saved only", guarded, plain, "managed listener config is missing", statusUnknown},
+				{"saved and live", guarded, guarded, "owner guard", statusUnknown},
+				{"live only", plain, guarded, "owner guard", statusFail},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					probe.readFile = func(path string) ([]byte, error) {
+						if path == probe.nftRulesPath {
+							return []byte(tc.saved), nil
+						}
+						return nil, os.ErrNotExist
+					}
+					probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+						if tc.live == "" {
+							return "No such file or directory", 1, nil
+						}
+						return nftListingForTest(tc.live), 0, nil
+					}
+					status, detail := probeNFTContainment(t.Context(), probe)
+					if status != statusFail || !strings.Contains(detail, tc.problem) || strings.Count(detail, want) != 1 ||
+						strings.Contains(detail, "no listener is configured") || strings.Contains(detail, "reload-nft-rules") {
+						t.Errorf("verify = %s %q, want failure with %q and %q", status, detail, tc.problem, want)
+					}
+					doctor := &doctorEnv{port: port, agentUserName: testAgentUser}
+					got := doctorChainStructureReader(probe, doctor)(t.Context())
+					if got.status != tc.doctorStatus || got.class != classInfra || !strings.Contains(got.detail, tc.problem) ||
+						!strings.Contains(got.remediation, want) || strings.Contains(got.detail+got.remediation, "reload-nft-rules") {
+						t.Errorf("doctor = %+v, want %s with %q and %q", got, tc.doctorStatus, tc.problem, want)
+					}
+				})
 			}
 		})
 	}

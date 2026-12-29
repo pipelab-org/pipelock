@@ -2804,16 +2804,26 @@ func operatorManagerActive(ctx context.Context, env *installEnv) bool {
 		unit := fmt.Sprintf("user@%d.service", uid)
 		out, code, err := env.runCmd(ctx, "systemctl", "show", "--property=ActiveState", "--value", unit)
 		if err == nil && code == 0 {
-			switch strings.TrimSpace(out) {
-			case systemctlActive:
-				return true
-			case systemctlInactive, systemctlFailed:
-				return false
+			if active, known := installUnitActive(out); known {
+				return active
 			}
 		}
 	}
 	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the personal proxy.\n", env.operatorUser)
 	return false
+}
+
+// systemd keeps a unit active during a reload or mount refresh. A start
+// or stop in progress doesn't establish either state.
+func installUnitActive(state string) (active, known bool) {
+	switch strings.TrimSpace(state) {
+	case systemctlActive, "reloading", "refreshing":
+		return true, true
+	case systemctlInactive, systemctlFailed:
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -3037,12 +3047,9 @@ func stepEnableSystemUnit() step {
 			if code != 0 {
 				return false, fmt.Errorf("read pipelock service active state: systemctl exited %d: %s", code, oneLine(activeOut))
 			}
-			switch strings.TrimSpace(activeOut) {
-			case systemctlActive, "reloading", "refreshing":
-				wasActive = true
-			case systemctlInactive, "failed":
-				wasActive = false
-			default:
+			var known bool
+			wasActive, known = installUnitActive(activeOut)
+			if !known {
 				return false, fmt.Errorf("pipelock service active state %q is unresolved; retry install once systemd reports a stable state", oneLine(activeOut))
 			}
 			enabledOut, _, _ := env.runCmd(ctx, "systemctl", "is-enabled", "pipelock")

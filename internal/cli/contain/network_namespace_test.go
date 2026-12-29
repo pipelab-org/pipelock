@@ -944,7 +944,7 @@ func TestRunVerifyEnforcementOnlyMissingConfigDoesNotActivateProxy(t *testing.T)
 	cmd.SetOut(&out)
 	err := runVerify(cmd, env, verifyOpts{enforcementOnly: true})
 	want := "`pipelock contain install --proxy-port 9432 --config ./pipelock.yaml --dry-run`"
-	if cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || calls != 0 || !strings.Contains(out.String(), want) {
+	if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || calls != 0 || !strings.Contains(out.String(), want) {
 		t.Fatalf("enforcement-only missing config: err=%v probes=%d out=%s; want ExitGeneral, probes=0, and %q", err, calls, out.String(), want)
 	}
 }

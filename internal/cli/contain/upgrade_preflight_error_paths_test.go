@@ -6,6 +6,7 @@ package contain
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -100,6 +101,24 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 				}
 			},
 			wantErr: "exited 3",
+		},
+		{
+			name: "binary disappears during validation",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return "", 0, os.Rename(env.pipelockTarget, env.pipelockTarget+".old")
+				}
+			},
+			wantErr: "hash deployed binary after config check",
+		},
+		{
+			name: "config disappears during validation",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return "", 0, os.Rename(env.configPath, env.configPath+".old")
+				}
+			},
+			wantErr: "re-read managed config",
 		},
 		{
 			name: "the binary changes underneath the check",

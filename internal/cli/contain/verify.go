@@ -1757,8 +1757,28 @@ func probeManagedConfigMetrics(_ context.Context, env *probeEnv) (string, string
 // probeNFTContainment verifies the installed nftables boundary structure,
 // ordering, UID ownership, and persistence wiring.
 func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
-	status, detail, _ := probeNFTContainmentClassified(ctx, env)
+	var advice nftProbeAdvice
+	status, detail, _ := advice.probeNFTContainmentClassified(ctx, env)
+	if advice.restoreConfig {
+		detail += "; " + missingConfigRemedy(env.port)
+	}
 	return status, detail
+}
+
+// A missing listener configuration and a confirmed difference in the rules
+// can coexist. Preserve both observations, but restore the configuration
+// before recommending any reconciliation based on it.
+type nftProbeAdvice struct {
+	restoreConfig bool
+	rulesDiffer   bool
+}
+
+func (advice *nftProbeAdvice) withRemedy(detail, remedy string, err error) string {
+	if errors.Is(err, errMissingListenerConfig) {
+		advice.restoreConfig = true
+		return detail
+	}
+	return detail + "; " + remedy
 }
 
 // probeNFTContainmentClassified is probeNFTContainment plus whether a FAIL
@@ -1766,7 +1786,7 @@ func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
 // rather than from a confirmed structural problem. contain verify treats both
 // as FAIL; doctor needs the distinction to report an unreadable chain as
 // inconclusive and a confirmed missing rule as FAIL.
-func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
+func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
 	// Structural checks and remedy prediction share one file observation.
 	snapshot := *env
 	snapshot.readFile, _ = snapshotReconcileReads(env.readFile)
@@ -1789,7 +1809,7 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 					if predictionErr != nil {
 						detail += "; " + predictionErr.Error()
 					}
-					detail += "; " + remedy
+					detail = advice.withRemedy(detail, remedy, predictionErr)
 				}
 			}
 			return statusFail, detail, false
@@ -1823,12 +1843,18 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 			return
 		}
 		if predictionErr == nil && (plan.kernelChanged || plan.fileChanged) {
+			const drift = "managed nft rules differ from the reconciliation plan"
+			if advice.restoreConfig {
+				advice.rulesDiffer = true
+				resultDetail += "; " + drift
+				return
+			}
 			if resultStatus == statusPass {
-				resultStatus, resultDetail = statusFail, "managed nft rules differ from the reconciliation plan"
+				resultStatus, resultDetail = statusFail, drift
 			}
 			resultDetail += "; " + remedy
 		} else if predictionErr != nil && resultStatus == statusPass {
-			resultStatus, resultDetail = statusFail, predictionErr.Error()+"; "+remedy
+			resultStatus, resultDetail = statusFail, advice.withRemedy(predictionErr.Error(), remedy, predictionErr)
 		}
 	}()
 	// The base-chain contract comes first. Without the output hook no rule in
@@ -1872,7 +1898,8 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 	}
 	if agentListener == "" && chainLinesHaveAgentListenerGuardLine(lines) {
 		if errors.Is(listenerReadErr, os.ErrNotExist) {
-			return statusFail, "chain contains a containment.agent_listener owner guard but the managed config is missing; " + missingConfigRemedy(env.port), false
+			advice.restoreConfig = true
+			return statusFail, "chain contains a containment.agent_listener owner guard but the managed config is missing", false
 		}
 		return statusFail, "chain contains a containment.agent_listener owner guard but no listener is configured", false
 	}
