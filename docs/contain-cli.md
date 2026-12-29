@@ -335,6 +335,14 @@ On success, `install` prints a **Next steps** block with:
 - **Agent registration** -- the exact command to register the first agent tool (`sudo pipelock contain add-tool <name> --target /path/to/<tool>`) and how to invoke it (`plk-<name> [args...]`).
 - **Evidence paths** -- where audit logs and signed receipts are written (`/var/lib/pipelock/logs` and `/var/lib/pipelock/recorder`).
 
+### Check a launch as the operator
+
+As the operator selected during setup, run a registered tool without adding `sudo`. For example, if Codex is installed and registered, try `plk-codex --version` and `plk codex --version`. Both should print the version without a password prompt. Testing as an administrator can hide a problem with the operator's rule.
+
+On versions of `sudo-rs` that lack support for argument wildcards, the old rule can pass `visudo` and still block the operator. The new rule names the exact launcher without an argument pattern. The launcher still checks the tool against the managed list.
+
+A binary upgrade leaves the existing rule in place. To replace it, review the [install steps](#pipelock-contain-install) and rerun `contain install` with the same operator and proxy settings. Setup can stop the operator's personal `pipelock.service` and start the system service.
+
 ### nftables version compatibility
 
 The nftables step checks the installed `nft` version before generating rules. The containment ruleset requires nftables >= 0.8 (for `meta skuid`, inline `counter log prefix ... drop` syntax, and the `-c`/`--check` validation mode used by the install and rollback paths). On hosts with an older `nft` (seen on some older enterprise Linux images), install fails with a clear error naming the minimum version and the distro-appropriate upgrade command, rather than a cryptic parse error at load time.
