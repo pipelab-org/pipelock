@@ -54,9 +54,9 @@ func OWASPAgenticTop10() Framework {
 				Name:     "Memory & Context Poisoning",
 				Status:   StatusPartial,
 				Features: []string{featureResponseScanning, featureFlightRecorder, featureSessionProfiling, featureAdaptiveEnforcement},
-				Evidence: "Response scanning runs any wording rules that are on and the flight recorder preserves forensic evidence. When a contaminated session sends an A2A request body or attempts an MCP tools/call, Pipelock records a cross_agent taint source on that session before downstream policy gates decide delivery, and enforced or unreadable hostile-level observations raise adaptive-enforcement risk.",
+				Evidence: "Response scanning runs any wording rules that are on and the flight recorder preserves forensic evidence. When a contaminated session reaches the cross-agent observation point on an MCP tools/call (after airlock containment) or on an A2A request detected while A2A scanning is enabled, Pipelock records a cross_agent taint source on that session before downstream policy gates decide delivery. On MCP paths, enforced denials or unreadable hostile-level observations raise adaptive-enforcement risk; on TLS interception, readable A2A observations emit a zero-point warning while unreadable risk still fails closed.",
 				// Honest scope: propagation is single-session, not cross-identity.
-				Limitation: "Wording rules match known phrases and are optional. Cross-agent recording marks attempted MCP or A2A calls on one proxied session without proving the target is another agent or that the call was delivered. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
+				Limitation: "Wording rules match known phrases and are optional. Cross-agent recording applies only to detected requests that reach the observation point on one proxied session (A2A scanning is disabled by default and airlock-contained MCP calls return earlier) without proving the target is another agent or that the call was delivered. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
 			},
 			{
 				ID:       "ASI07",

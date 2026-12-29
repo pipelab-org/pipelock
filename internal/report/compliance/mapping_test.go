@@ -71,7 +71,7 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 		frameworkNISTAIRMF:         2,
 	}
 	seenVersions := make(map[string]int)
-	var sawA14, sawASI02, sawASI09, sawATLAS14 bool
+	var sawA14, sawASI02, sawASI06, sawASI09, sawATLAS14 bool
 
 	for _, f := range Catalog() {
 		if want, ok := wantVersions[f.ID]; ok {
@@ -101,7 +101,10 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 					t.Errorf("owasp_agentic_top_10/ASI02 = (%q, %v)", c.Status, c.Features)
 				}
 			case frameworkOWASPAgenticTop10 + "/ASI06":
-				if !strings.Contains(c.Evidence, "attempts an MCP tools/call") || !strings.Contains(c.Limitation, "without proving the target is another agent or that the call was delivered") {
+				sawASI06 = true
+				if !strings.Contains(c.Evidence, "reaches the cross-agent observation point") ||
+					!strings.Contains(c.Evidence, "on TLS interception, readable A2A observations emit a zero-point warning") ||
+					!strings.Contains(c.Limitation, "without proving the target is another agent or that the call was delivered") {
 					t.Errorf("owasp_agentic_top_10/ASI06 wording drifted: evidence=%q limitation=%q", c.Evidence, c.Limitation)
 				}
 			case frameworkOWASPAgenticTop10 + "/ASI09":
@@ -121,8 +124,8 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 	if len(seenVersions) != len(wantVersions) {
 		t.Fatalf("missing expected versioned frameworks: saw %v", seenVersions)
 	}
-	if !sawA14 || !sawASI02 || !sawASI09 || !sawATLAS14 {
-		t.Fatalf("missing expected controls: A14=%t ASI02=%t ASI09=%t ATLAS14=%t", sawA14, sawASI02, sawASI09, sawATLAS14)
+	if !sawA14 || !sawASI02 || !sawASI06 || !sawASI09 || !sawATLAS14 {
+		t.Fatalf("missing expected controls: A14=%t ASI02=%t ASI06=%t ASI09=%t ATLAS14=%t", sawA14, sawASI02, sawASI06, sawASI09, sawATLAS14)
 	}
 }
 

@@ -1567,6 +1567,58 @@ func TestDeepCopyConfig(t *testing.T) {
 	}
 }
 
+func TestMergeAgentProfile_PreservesLegacyAskTimeoutDefaulted(t *testing.T) {
+	t.Run("omitted_timeout_stays_quiet_after_profile_merge", func(t *testing.T) {
+		base := testConfig()
+		base.ResponseScanning.Enabled = true
+		base.ResponseScanning.Action = config.ActionAsk
+		base.ResponseScanning.AskTimeoutSeconds = 0
+		base.ApplyDefaults()
+
+		merged, err := MergeAgentProfile(base, &config.AgentProfile{})
+		if err != nil {
+			t.Fatalf("MergeAgentProfile: %v", err)
+		}
+		if merged.ResponseScanning.AskTimeoutSeconds != 30 {
+			t.Fatalf("AskTimeoutSeconds = %d, want 30", merged.ResponseScanning.AskTimeoutSeconds)
+		}
+		var sawAction, sawTimeout bool
+		for _, w := range merged.LegacyAskWarnings() {
+			if w.Field == "response_scanning.action" {
+				sawAction = true
+			}
+			if w.Field == "response_scanning.ask_timeout_seconds" {
+				sawTimeout = true
+			}
+		}
+		if !sawAction || sawTimeout {
+			t.Fatalf("warnings = %+v, want action warning only", merged.LegacyAskWarnings())
+		}
+	})
+
+	t.Run("explicit_timeout_still_warns_after_profile_merge", func(t *testing.T) {
+		base := testConfig()
+		base.ResponseScanning.Enabled = true
+		base.ResponseScanning.Action = config.ActionAsk
+		base.ResponseScanning.AskTimeoutSeconds = 30
+		base.ApplyDefaults()
+
+		merged, err := MergeAgentProfile(base, &config.AgentProfile{})
+		if err != nil {
+			t.Fatalf("MergeAgentProfile: %v", err)
+		}
+		var sawTimeout bool
+		for _, w := range merged.LegacyAskWarnings() {
+			if w.Field == "response_scanning.ask_timeout_seconds" {
+				sawTimeout = true
+			}
+		}
+		if !sawTimeout {
+			t.Fatalf("expected response_scanning.ask_timeout_seconds warning, got %+v", merged.LegacyAskWarnings())
+		}
+	})
+}
+
 // --- ValidateMergedAgent edge cases ---
 
 func TestValidateMergedAgent_RedirectProfileEmptyExec(t *testing.T) {

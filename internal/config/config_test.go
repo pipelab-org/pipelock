@@ -3573,6 +3573,52 @@ func TestLegacyAskWarnings_AskTimeoutSeconds(t *testing.T) {
 	})
 }
 
+func TestCopyLegacyAskStateFrom(t *testing.T) {
+	src := Defaults()
+	src.ResponseScanning.Enabled = true
+	src.ResponseScanning.Action = ActionAsk
+	src.ResponseScanning.AskTimeoutSeconds = 0
+	src.ApplyDefaults()
+
+	dst := Defaults()
+	dst.ResponseScanning.Enabled = true
+	dst.ResponseScanning.Action = ActionAsk
+	dst.ResponseScanning.AskTimeoutSeconds = 30
+	dst.CopyLegacyAskStateFrom(src)
+	for _, w := range dst.LegacyAskWarnings() {
+		if w.Field == "response_scanning.ask_timeout_seconds" {
+			t.Fatalf("unexpected ask_timeout_seconds warning after CopyLegacyAskStateFrom: %+v", dst.LegacyAskWarnings())
+		}
+	}
+
+	// Mismatched timeout clears default-origin tracking so explicit overrides still warn.
+	dst.ResponseScanning.AskTimeoutSeconds = 15
+	dst.CopyLegacyAskStateFrom(src)
+	var sawTimeout bool
+	for _, w := range dst.LegacyAskWarnings() {
+		if w.Field == "response_scanning.ask_timeout_seconds" {
+			sawTimeout = true
+		}
+	}
+	if !sawTimeout {
+		t.Fatalf("expected ask_timeout_seconds warning when timeout differs from source, got %+v", dst.LegacyAskWarnings())
+	}
+
+	// Nil source clears default-origin tracking.
+	dst.ResponseScanning.AskTimeoutSeconds = 30
+	dst.CopyLegacyAskStateFrom(src)
+	dst.CopyLegacyAskStateFrom(nil)
+	sawTimeout = false
+	for _, w := range dst.LegacyAskWarnings() {
+		if w.Field == "response_scanning.ask_timeout_seconds" {
+			sawTimeout = true
+		}
+	}
+	if !sawTimeout {
+		t.Fatalf("expected ask_timeout_seconds warning after CopyLegacyAskStateFrom(nil), got %+v", dst.LegacyAskWarnings())
+	}
+}
+
 func TestApplyDefaults_ResponseScanningSizeExemptScanDefaults(t *testing.T) {
 	t.Parallel()
 
