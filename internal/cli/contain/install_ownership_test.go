@@ -218,6 +218,46 @@ func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 	}
 }
 
+func TestInstallOwnershipUndoNamesFailedPaths(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	installGroupFixture(t, env)
+	var paths []string
+	for i := range maxOwnershipFailuresShown + 1 {
+		path := filepath.Join(env.dataDir, "status-"+strconv.Itoa(i))
+		mustWriteFile(t, path, "earlier")
+		paths = append(paths, path)
+	}
+	for _, failed := range []int{2, len(paths)} {
+		own := stepChownToProxy("data", func(e *installEnv) string { return e.dataDir })
+		if _, err := own.apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths[:failed] {
+			mustWriteFile(t, path, "changed during install")
+		}
+		err := own.undo(t.Context(), env)
+		if err == nil || !strings.Contains(err.Error(), "on "+strconv.Itoa(failed)+" paths") {
+			t.Fatalf("undo with %d changed files: %v", failed, err)
+		}
+		named := 0
+		for _, line := range strings.Split(err.Error(), "\n") {
+			if strings.Contains(line, "original owner") && strings.Contains(line, "changed since staging") {
+				named++
+			}
+		}
+		if want := min(failed, maxOwnershipFailuresShown); named != want {
+			t.Errorf("named %d of %d paths, want %d: %v", named, failed, want, err)
+		}
+		// Return the changed files to their first owner for the next case.
+		for _, path := range paths {
+			mustWriteFile(t, path, "earlier")
+			if err := os.Chown(path, -1, os.Getegid()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // Staging and promotion run before the ownership step. A copy the operator
 // made can match the live file's contents but have different access.
 func TestInstallUndoMatchingBackupKeepsAccess(t *testing.T) {

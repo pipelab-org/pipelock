@@ -2460,6 +2460,9 @@ func keepProxyOwnership(env *installEnv) bool {
 		env.previousProxyUID != "" && env.previousServiceUID == env.previousProxyUID
 }
 
+// An evidence tree can hold thousands of files.
+const maxOwnershipFailuresShown = 10
+
 type installedOwnerChange struct {
 	path   string
 	access installAccessChange
@@ -2487,23 +2490,24 @@ func stepChownToProxy(label string, pathFn func(*installEnv) string) step {
 			}
 			// Restore children first. A failed item must not strand its
 			// siblings under the account we're about to remove.
-			var first error
+			var reported []error
 			failures := 0
 			for i := len(changed) - 1; i >= 0; i-- {
 				item := &changed[i]
 				prior := item.access.original
 				if err := item.access.restore(env, item.path); err != nil {
 					failures++
-					if first == nil {
-						first = err
-						if owner, known := (stagingOwner{}).of(prior); known {
-							first = fmt.Errorf("original owner %d:%d: %w", owner.uid, owner.gid, err)
-						}
+					if len(reported) == maxOwnershipFailuresShown {
+						continue
 					}
+					if owner, known := (stagingOwner{}).of(prior); known {
+						err = fmt.Errorf("original owner %d:%d: %w", owner.uid, owner.gid, err)
+					}
+					reported = append(reported, err)
 				}
 			}
-			if first != nil {
-				return fmt.Errorf("could not restore ownership on %d paths: %w", failures, first)
+			if failures != 0 {
+				return fmt.Errorf("could not restore ownership on %d paths (showing %d): %w", failures, len(reported), errors.Join(reported...))
 			}
 			return nil
 		},
