@@ -9,9 +9,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 func TestWindowsWriterDirectoryAncestorAccess(t *testing.T) {
@@ -104,5 +107,31 @@ func TestWindowsWriterReflushAndTemporaryPublication(t *testing.T) {
 	}
 	if contents, err := os.ReadFile(final); err != nil || string(contents) != "receipt data" {
 		t.Fatalf("published file unreadable: %q, %v", contents, err)
+	}
+}
+
+// The writable reopen must reach the file that was checked, not whatever took
+// its name since.
+func TestWindowsWriterReflushRefusesReplacedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "published.jsonl")
+	if err := os.WriteFile(path, []byte("checked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checked, _, err := recorder.OpenEvidenceFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = checked.Close() }()
+	if err := syncOpenedWriterEvidence(checked); err != nil {
+		t.Fatalf("control: unchanged file: %v", err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncOpenedWriterEvidence(checked); err == nil || !strings.Contains(err.Error(), "changed before flush") {
+		t.Fatalf("flush of a replaced file = %v, want a refusal", err)
 	}
 }

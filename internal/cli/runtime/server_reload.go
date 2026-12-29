@@ -22,7 +22,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
-	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -169,7 +168,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// After the format check, so a reload that also asks for v3 is told to
 	// restart instead of being told that legacy receipts can't do this here.
 	if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil {
-		if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+		if platformErr := requiredStorageSupport(); platformErr != nil {
 			rejectErr := fmt.Errorf("rejected: %w", platformErr)
 			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 			return rejectErr

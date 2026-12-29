@@ -31,6 +31,9 @@ import (
 // ErrURLBlocked is returned when pipelock check --url detects a blocked URL.
 var ErrURLBlocked = errors.New("url blocked")
 
+// requiredStorageSupport is a variable so tests can reach the refusal on Linux.
+var requiredStorageSupport = recorder.RequiredStorageSupport
+
 func CheckCmd() *cobra.Command {
 	return checkCmdWithServiceValidator(serviceenv.Check, os.Executable)
 }
@@ -149,7 +152,7 @@ Examples:
 			if cfg.FlightRecorder.RequireReceipts && cfg.FlightRecorder.EffectiveReceiptFormat() != config.ReceiptFormatV3 {
 				selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir)
 				if selectErr != nil || !selected {
-					if platformErr := recorder.RequiredStorageSupport(); platformErr != nil {
+					if platformErr := requiredStorageSupport(); platformErr != nil {
 						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s\n", platformErr)
 					}
 				}

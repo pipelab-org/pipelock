@@ -344,6 +344,46 @@ func TestStreamWriterRefusesFailedJournalRepairBarriers(t *testing.T) {
 	}
 }
 
+// The reader of the old journal is released before the file is replaced. If that
+// fails, nothing is replaced and no temporary file stays behind.
+func TestStreamWriterReleasesJournalBeforeReplacingIt(t *testing.T) {
+	failure := errors.New("journal reader failed to close")
+	for _, releaseErr := range []error{nil, failure} {
+		t.Run(fmt.Sprint(releaseErr), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, legacyJournalName)
+			if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var steps []string
+			storage := localWriterStorage()
+			rename := storage.rename
+			storage.rename = func(from, to string) error {
+				steps = append(steps, "rename")
+				return rename(from, to)
+			}
+			w := &StreamWriter{dir: dir, storage: storage}
+			err := w.repairJournal(path, strings.NewReader("new"), func() error {
+				steps = append(steps, "release")
+				return releaseErr
+			})
+			want, wantSteps := "new", []string{"release", "rename"}
+			if releaseErr != nil {
+				want, wantSteps = "old", []string{"release"}
+			}
+			if !errors.Is(err, releaseErr) || !slices.Equal(steps, wantSteps) {
+				t.Fatalf("repair = %v after %v, want %v after %v", err, steps, releaseErr, wantSteps)
+			}
+			if got, readErr := os.ReadFile(filepath.Clean(path)); readErr != nil || string(got) != want {
+				t.Fatalf("journal = %q (%v), want %q", got, readErr, want)
+			}
+			if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 1 {
+				t.Fatalf("temporary file left behind: %v (%v)", entries, readErr)
+			}
+		})
+	}
+}
+
 // readEvidenceDir lists dir without the lock file that Windows keeps there even
 // after a refused start.
 func readEvidenceDir(dir string) ([]os.DirEntry, error) {

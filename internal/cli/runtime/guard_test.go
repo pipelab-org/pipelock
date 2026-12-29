@@ -544,6 +544,7 @@ func TestGuardHelpersCoverAbsentAndInvalidInputs(t *testing.T) {
 		}
 	})
 	t.Run("required unsigned receipts", func(t *testing.T) {
+		allowLegacyStorage(t)
 		cfg := config.Defaults()
 		cfg.FlightRecorder.Enabled = true
 		cfg.FlightRecorder.Dir = filepath.Join(t.TempDir(), "required-receipts")
@@ -555,6 +556,7 @@ func TestGuardHelpersCoverAbsentAndInvalidInputs(t *testing.T) {
 		}
 	})
 	t.Run("invalid posture binding", func(t *testing.T) {
+		allowLegacyStorage(t)
 		_, privateKey, err := signing.GenerateKeyPair()
 		if err != nil {
 			t.Fatalf("GenerateKeyPair: %v", err)

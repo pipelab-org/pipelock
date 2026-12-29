@@ -1,12 +1,11 @@
 // Copyright 2026 Pipelock contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build windows || darwin
-
 package diag
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,9 +13,25 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
+// refuseLegacyStorage makes this run behave as on a platform without disk
+// reservation. Where the platform is one, the real check stays in place.
+func refuseLegacyStorage(t *testing.T) {
+	t.Helper()
+	if recorder.RequiredStorageSupport() != nil {
+		return
+	}
+	original := requiredStorageSupport
+	t.Cleanup(func() { requiredStorageSupport = original })
+	requiredStorageSupport = func() error {
+		return errors.New("flight_recorder.require_receipts with legacy receipts is unsupported on testos")
+	}
+}
+
 func TestPlatformLegacyRequiredReceiptDiagnostics(t *testing.T) {
+	refuseLegacyStorage(t)
 	cfg := config.Defaults()
 	cfg.FlightRecorder.RequireReceipts = true
 	cfg.FlightRecorder.Dir = t.TempDir()
