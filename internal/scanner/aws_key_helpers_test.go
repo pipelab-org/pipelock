@@ -277,3 +277,24 @@ func TestAWSKeyCleanStreamResultIsNoProofForJoinedRequests(t *testing.T) {
 		release()
 	}
 }
+
+// Some servers split a query at semicolons as well as ampersands.
+func TestAWSKeySplitAtQuerySemicolons(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	for query, want := range map[string]bool{
+		"q=" + key[:9] + ";r=" + key[9:]:                                   true,
+		"p=PREV;q=" + key[:9] + ";r=" + key[9:] + ";s=NEXT":                true,
+		"p=PREV&q=" + key[:9] + ";r=" + key[9:] + "&s=NEXT":                true,
+		"q=" + key[:9] + ";r=%37" + key[10:]:                               true,
+		"q=" + strings.ToLower(key[:9]) + ";r=" + strings.ToLower(key[9:]): true,
+		"q=Asia;r=Enterprise;s=Customers":                                  false,
+		"region=asia;id=a1b2c3d4e5f6a7b8":                                  false,
+	} {
+		r := s.Scan(t.Context(), "https://a.vendor.example/p?"+query)
+		if got := !r.Allowed && strings.Contains(r.Reason, "AWS Access ID"); got != want {
+			t.Errorf("%s: found = %v, want %v (%s)", query, got, want, r.Reason)
+		}
+	}
+}

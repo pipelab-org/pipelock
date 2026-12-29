@@ -1008,6 +1008,20 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// Ordered query-value concatenation (catches secrets split across params).
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 
+	// The concatenation above joins the values between ampersands. Some servers
+	// split at semicolons too, so look for an AWS key split over those values.
+	if strings.Contains(parsed.RawQuery, ";") {
+		var values []string
+		for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
+			if pair.hasValue {
+				values = append(values, IterativeDecode(pair.value))
+			}
+		}
+		for _, id := range SplitAWSAccessKeyIDs(values) {
+			targets = append(targets, dlpTarget{id, dlpViewLabel("query_concat"), ""})
+		}
+	}
+
 	// A DNS-over-HTTPS query is also read as the message it carries. Every
 	// name, record payload and fixed-width field, and their decodings, reach
 	// the floor, which configured exemptions never narrow.

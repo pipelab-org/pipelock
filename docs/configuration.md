@@ -1360,7 +1360,7 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 | Touching a digit or a letter in the same case, or inside a longer run | No |
 | Longer than 20 characters | No. AWS allows up to 128 but publishes only 20. |
 
-The last three limits describe plain text. Inside encoded text, in URLs, and in text joined from several requests, Pipelock can also find an ID that doesn't stand alone.
+The last three limits describe plain text. Inside encoded text, in URLs, and in text joined from several requests, Pipelock can also find an ID that doesn't stand alone. Words on separate lines can also match without a digit when the same text holds an escape or a dotted name.
 
 The IDs AWS gives users, roles, groups, policies and instance profiles (`AIDA`, `AROA`, `AGPA`, `ANPA`, `ANVA`, `AIPA`) aren't credentials and don't match. The candidate pattern's `A3T` prefix is not matched either. Words can still match when they start with "Asia" and come to exactly 20 characters, as one word or with a digit among them. So can `asia` beside a 16-character ID in the same letter case.
 
