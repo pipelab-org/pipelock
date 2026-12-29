@@ -33,7 +33,7 @@ func predictNFTReconciliation(env *probeEnv, live string, current containmentUID
 		return nftReconcilePlan{}, doorwayInspectionRemedy, fmt.Errorf("read managed listener config: %w", err)
 	}
 	if errors.Is(err, os.ErrNotExist) && strings.Contains(string(persisted), "pipelock_agent_listener_blocked") {
-		return nftReconcilePlan{}, installRemedyForPort(env.port), errors.New("managed listener config is missing; reload preserves the existing guard")
+		return nftReconcilePlan{}, missingConfigRemedy(env.port), errors.New("managed listener config is missing; reload preserves the existing guard")
 	}
 	listener, err := agentListenerFromConfigBytes(data)
 	if err != nil {

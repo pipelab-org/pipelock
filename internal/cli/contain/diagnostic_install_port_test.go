@@ -188,6 +188,34 @@ func TestDiagnosticCommandsRejectInvalidInstallPort(t *testing.T) {
 	}
 }
 
+func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
+	for _, port := range []int{defaultProxyPort, 9432} {
+		t.Run(strconv.Itoa(port), func(t *testing.T) {
+			probe := makeProbeEnv(t)
+			probe.port = port
+			probe.lookupUser = containTestLookup
+			probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
+			probe.readFile = func(path string) ([]byte, error) {
+				if path == probe.nftRulesPath {
+					return []byte(renderNFTRulesWithServices(nftRuleOptions{
+						OperatorUID: 1000, ProxyUID: 988, AgentUID: 987, ProxyPort: port,
+						Table: probe.nftTable, Chain: probe.nftChain, AgentListener: "127.0.0.1:8889",
+					})), nil
+				}
+				return nil, os.ErrNotExist
+			}
+			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return "No such file or directory", 1, nil
+			}
+			status, detail := probeNFTContainment(t.Context(), probe)
+			want := "`" + expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run`"
+			if status != statusFail || !strings.Contains(detail, "managed listener config is missing") || !strings.Contains(detail, want) {
+				t.Fatalf("missing guarded config = %s %q, want failure with %q", status, detail, want)
+			}
+		})
+	}
+}
+
 func TestDiagnosticSiblingInstallRemediesPreservePort(t *testing.T) {
 	for _, port := range []int{defaultProxyPort, 9432} {
 		t.Run(strconv.Itoa(port), func(t *testing.T) {
