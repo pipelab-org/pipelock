@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -83,6 +84,48 @@ func TestAWSKeyDecodedInURLKeepsDeletedEdges(t *testing.T) {
 	} {
 		if got := !s.Scan(t.Context(), "https://api.vendor.example/p?"+query).Allowed; got != blocked {
 			t.Errorf("query %q blocked = %v, want %v", query, got, blocked)
+		}
+	}
+}
+
+// A scanner that has seen enough text proves later texts clean without scanning
+// them. That proof must not cover a text in which the scan finds a key.
+func TestAWSKeyIsFoundByAWarmScanner(t *testing.T) {
+	warm := MustNew(testConfig())
+	t.Cleanup(warm.Close)
+	ordinary := strings.Repeat("Ordinary text with nothing in it. ", 40)
+	for warmed := 0; warmed < 4*largeTextPayoff; warmed += len(ordinary) {
+		if r := warm.ScanTextForDLP(t.Context(), ordinary); !r.Clean {
+			t.Fatalf("ordinary text: %+v", r.Matches)
+		}
+	}
+	for _, id := range []string{"AKIA" + "Q9W8E7R6T5Y4U3I2", "ASIA" + "Q9W8E7R6T5Y4U3I2"} {
+		for _, key := range []string{id, strings.ToLower(id)} {
+			for _, escape := range []string{"%s", "%%%02X", "%%25%02X", "&#%d;", `\u%04x`} {
+				for at := range key {
+					written := escape
+					if escape != "%s" {
+						written = fmt.Sprintf(escape, key[at])
+					} else {
+						written = key[at : at+1]
+					}
+					whole := key[:at] + written + key[at+1:]
+					cut := len(key[:at]+written) + max(0, (len(key)-at-1)/2)
+					split := []string{whole[:cut], whole[cut:]}
+					for _, gap := range []string{" ", "\n", "\t", "\u200b"} {
+						for _, pieces := range [][]string{{"note", whole, "next"}, {"note", split[0], split[1], "next"}} {
+							text := strings.Join(pieces, gap)
+							if !hasAWSAccessIDMatch(warm.ScanTextForDLP(t.Context(), text)) {
+								t.Errorf("a warm scanner missed %q", text)
+							}
+							joined := strings.Join(pieces, "")
+							if !hasAWSAccessIDMatch(warm.ScanTextForDLP(WithJoinedText(t.Context(), pieces...), joined)) {
+								t.Errorf("a warm scanner missed the joined values %q", pieces)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 }

@@ -509,11 +509,27 @@ func HeaderPairForDLP(name, value string) (string, string) {
 // SplitAWSAccessKeyIDs returns the key IDs split over values that follow one
 // another. Neither a key that one value holds nor the value "asia" beside one
 // other value is among them: the second is a region beside an ID. It reads the
-// values once and decodes nothing, so a caller can try several orders.
+// values as they are and with their escapes resolved, so a caller can try
+// several orders.
 func SplitAWSAccessKeyIDs(values []string) []string {
 	if len(values) < 2 {
 		return nil
 	}
+	ids := splitAWSKeyIDs(values)
+	resolved := make([]string, len(values))
+	changed := false
+	for i, value := range values {
+		resolved[i] = resolveEscapes(value)
+		changed = changed || resolved[i] != value
+	}
+	if changed {
+		ids = append(ids, splitAWSKeyIDs(resolved)...)
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func splitAWSKeyIDs(values []string) []string {
 	joined := awsKeyIDsIn(strings.Join(values, "\n"), false)
 	if len(joined) == 0 {
 		return nil
@@ -526,7 +542,58 @@ func SplitAWSAccessKeyIDs(values []string) []string {
 			delete(joined, values[i-1]+value)
 		}
 	}
-	return slices.Sorted(maps.Keys(joined))
+	return slices.Collect(maps.Keys(joined))
+}
+
+// resolveEscapes decodes the escapes that stand for single characters inside a
+// text: JSON, HTML and percent escapes, also one inside another.
+func resolveEscapes(text string) string {
+	for range maxDecodeRounds {
+		if !strings.ContainsAny(text, `%&\`) {
+			break
+		}
+		decoded, _ := decodeHTMLEntitiesChecked(normalize.DecodeJSONUnicodeEscapes(text))
+		if decoded = normalize.PercentUnescapePartial(decoded); decoded == text {
+			break
+		}
+		text = decoded
+	}
+	return text
+}
+
+// escapedAWSKeyIDs returns the key IDs that only resolving the escapes of a text
+// brings out. The decoded views start from a text whose line breaks are gone, or
+// from values joined without a mark between them. This reads the text as it came
+// in, so the edges of a key are still there.
+func escapedAWSKeyIDs(text string, decodes *decodingMemo) []string {
+	if decodes != nil && decodes.awsJoinSource != "" && text == decodes.awsJoinText {
+		text = decodes.awsJoinSource
+	}
+	return keysBehindEscapes(text)
+}
+
+// hidesAWSKey reports whether escapedAWSKeyIDs finds a key in text. The proofs
+// that a text is clean don't model that check, so they ask here first.
+func hidesAWSKey(ctx context.Context, text string) bool {
+	if joined := joinedTextFrom(ctx); joined.source != "" && joined.text == text {
+		text = joined.source
+	}
+	return len(keysBehindEscapes(text)) > 0
+}
+
+func keysBehindEscapes(text string) []string {
+	resolved := resolveEscapes(text)
+	if resolved == text {
+		return nil
+	}
+	keys := awsKeyIDsIn(resolved, true) // a resolved space may have been a plus sign
+	if len(keys) == 0 {
+		return nil
+	}
+	for id := range awsKeyIDsIn(text, false) {
+		delete(keys, id)
+	}
+	return slices.Sorted(maps.Keys(keys))
 }
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that

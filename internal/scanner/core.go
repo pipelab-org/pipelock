@@ -635,13 +635,9 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 			}
 		}
 	}
-	// The decodings above start from the normalized text. A JSON escape is
-	// decoded in place, so a key ID it completes would be judged without the
-	// line breaks and invisible characters that stood beside it. Decode the
-	// text as it came in as well.
-	if !decodes.stopRequested() && text != cleaned {
-		if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text && MayHoldAWSAccessKeyID(decodes.normalizeUntracked(decoded)) {
-			matches = append(matches, decodes.matchDecodedCore(s, decoded, encodingJSONUnicode)...)
+	if !decodes.stopRequested() {
+		for _, id := range escapedAWSKeyIDs(text, decodes) {
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(id, id, encodingURL, decodes, nil, matchingURL)...)
 		}
 	}
 	if len(matches) == 0 && !decodes.stopRequested() && (decodes == nil || !decodes.readableOnly) {
@@ -1008,17 +1004,17 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// Ordered query-value concatenation (catches secrets split across params).
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 
-	// The concatenation above joins the values between ampersands. Some servers
-	// split at semicolons too, so look for an AWS key split over those values.
-	if strings.Contains(parsed.RawQuery, ";") {
-		var values []string
+	// The views above join values without a mark between them, and only at
+	// ampersands. Look for an AWS key split over the separate values.
+	if parsed.RawQuery != "" || strings.Contains(parsed.Path, "/") {
+		values := strings.Split(parsed.Path, "/")
 		for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
 			if pair.hasValue {
 				values = append(values, IterativeDecode(pair.value))
 			}
 		}
 		for _, id := range SplitAWSAccessKeyIDs(values) {
-			targets = append(targets, dlpTarget{id, dlpViewLabel("query_concat"), ""})
+			targets = append(targets, dlpTarget{id, dlpViewLabel("path_query_concat"), ""})
 		}
 	}
 

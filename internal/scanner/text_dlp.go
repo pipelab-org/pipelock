@@ -1636,6 +1636,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	lowered := positions.loweredSummary(cleaned)
 	lowered.positions = positions
 	matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cleaned, "", text, &lowered, opts.patterns, decodes)...)
+	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns {
+		for _, id := range escapedAWSKeyIDs(text, decodes) {
+			matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsWithDecodes(id, encodingURL, id, decodes, nil, matchingURL))...)
+		}
+	}
 	// Iterative URL-decode and re-check DLP patterns (catches %2D → - etc.).
 	// Uses IterativeDecode to defeat multi-layer encoding.
 	if !decodes.stopRequested() {

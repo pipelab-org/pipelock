@@ -54,7 +54,7 @@ type cleanTextPolicy struct{ receipt, inbound bool }
 // checks the original for corroboration and reconstructs typed runs. Leave
 // any such run to that scan, including its classification and accounting.
 func (v *inertVerdicts) cleanField(ctx context.Context, text, cards string, policy cleanTextPolicy) bool {
-	if v == nil || len(cards) > cleanTextMaxBytes {
+	if v == nil || len(cards) > cleanTextMaxBytes || hidesAWSKey(ctx, text) {
 		return false
 	}
 	// Two dense projections would require two first-level decode walks.
