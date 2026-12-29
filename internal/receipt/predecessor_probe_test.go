@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
@@ -73,5 +74,55 @@ func TestPredecessorProbeFailureIsVisible(t *testing.T) {
 				t.Fatalf("link notice = %q, want one: %t", notice.String(), tc.linkNote)
 			}
 		})
+	}
+}
+
+func TestVerifyPredecessorAELRejectsAmbiguousShard(t *testing.T) {
+	_, key := generateTestKey(t)
+	dir := t.TempDir()
+	run := startRun(t, dir, key)
+	run.openAndEmit(t, 1)
+	if err := errors.Join(run.e.EmitSessionClose("complete"), run.rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var notice bytes.Buffer
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil {
+		t.Fatalf("control: intact stopped run: %v", err)
+	}
+	shard := filepath.Join(dir, "evidence-"+run.session+"-0.jsonl")
+	duplicate := filepath.Join(dir, "evidence-"+run.session+"-00.jsonl")
+	data, err := os.ReadFile(filepath.Clean(shard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(duplicate, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); !errors.Is(err, evidencename.ErrAmbiguousSeqStart) {
+		t.Fatalf("ambiguous stopped run silently skipped: %v, notice %q", err, notice.String())
+	}
+	if _, err := publishPredecessorLink(linkRequest{dir: dir, base: recorder.DefaultSessionBase, self: "next", privKey: key, now: time.Now(), notice: &notice}); !errors.Is(err, evidencename.ErrAmbiguousSeqStart) {
+		t.Fatalf("linker silently skipped ambiguous predecessor: %v, notice %q", err, notice.String())
+	}
+}
+
+func TestVerifyPredecessorAELRejectsMissingListedShard(t *testing.T) {
+	_, key := generateTestKey(t)
+	dir := t.TempDir()
+	run := startRun(t, dir, key)
+	run.openAndEmit(t, 1)
+	if err := errors.Join(run.e.EmitSessionClose("complete"), run.rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	shard := filepath.Join(dir, "evidence-"+run.session+"-0.jsonl")
+	if err := os.Remove(shard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing"), shard); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var notice bytes.Buffer
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing listed shard silently skipped: %v, notice %q", err, notice.String())
 	}
 }

@@ -369,13 +369,16 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 			continue
 		}
 		files, filesErr := ix.files(s)
-		if filesErr != nil || len(files) == 0 {
+		if filesErr != nil {
+			return nil, fmt.Errorf("inspect predecessor %q shards: %w", s, filesErr)
+		}
+		if len(files) == 0 {
 			continue
 		}
 		latest := files[len(files)-1]
 		info, statErr := os.Stat(latest)
 		if statErr != nil {
-			continue
+			return nil, fmt.Errorf("inspect predecessor %q latest shard: %w", s, statErr)
 		}
 		candidates = append(candidates, predecessorCandidate{session: s, files: files, latest: latest, modTime: info.ModTime()})
 	}
