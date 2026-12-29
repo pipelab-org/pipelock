@@ -377,12 +377,12 @@ generated, with `pipelock generate config --preset <name> -o pipelock.yaml`, and
 resulting file is what `run` and `mcp proxy` take through `--config`. Run
 `pipelock presets` to list them:
 
-| Preset | Action | Entropy | Rate Limit | Best For |
+| Preset | Action | Entropy | Request limit | Best For |
 |--------|--------|---------|------------|----------|
-| `claude-code` | block | 5.0 | 120/min | Claude Code (unattended) |
-| `cursor` | block | 5.0 | 120/min | Cursor IDE (unattended) |
-| `generic-agent` | warn | 5.5 | 120/min | New agents (tuning phase) |
-| `balanced` | warn | 4.5 | 60/min | General purpose |
+| `claude-code` | block | 5.0 | none | Claude Code (unattended) |
+| `cursor` | block | 5.0 | none | Cursor IDE (unattended) |
+| `generic-agent` | warn | 5.5 | none | New agents (tuning phase) |
+| `balanced` | warn | 4.5 | none | General purpose |
 | `strict` | block | 3.5 | 30/min | High-security environments |
 
 Start with `generic-agent` if you're unsure. Once you've verified there

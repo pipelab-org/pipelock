@@ -189,6 +189,7 @@ func TestPresetRuntimeDoesNotReduceProtection(t *testing.T) {
 			// observation contract applied below.
 			old = config.Defaults()
 			old.Mode = name
+			applyPresetRequestLimitContract(old)
 			if name == config.ModeAudit {
 				off := false
 				old.Enforce = &off
