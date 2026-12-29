@@ -731,21 +731,24 @@ func TestCompactStreamNamesRejectsDuplicateShardStarts(t *testing.T) {
 	}
 }
 
-func TestCompactStreamNamesRecorderAppendLock(t *testing.T) {
+func TestCompactStreamNamesRecorderLocks(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		lock    string
 		content []byte
 		wantErr string
 	}{
-		{name: "empty lock is ignored", content: nil},
-		{name: "non-empty lock is refused", content: []byte("{}\n"), wantErr: "non-empty or irregular recorder append lock"},
+		{name: "empty append lock is ignored", lock: recorder.AppendLockFileName},
+		{name: "empty directory lock is ignored", lock: recorder.DirectoryLockFileName},
+		{name: "non-empty append lock is refused", lock: recorder.AppendLockFileName, content: []byte("{}\n"), wantErr: "non-empty or irregular recorder lock"},
+		{name: "non-empty directory lock is refused", lock: recorder.DirectoryLockFileName, content: []byte("{}\n"), wantErr: "non-empty or irregular recorder lock"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "evidence-proxy-0.jsonl"), []byte("x\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, recorder.AppendLockFileName), tc.content, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, tc.lock), tc.content, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			names, err := compactStreamNames(recorder.EvidenceLocation{Root: dir, Dir: dir}, "proxy")

@@ -4307,7 +4307,7 @@ func (r *wsRelay) observeUpstreamResponseFindings(kinds []session.HostileFinding
 		if session.OnlyWordingFindings(kinds) && session.OnlyWordingFindings(source.FindingKinds) {
 			return true
 		}
-		if len(kinds) == 0 || source.MatchReason == "prompt_injection_pattern" {
+		if len(kinds) == 0 || source.Level >= session.TaintExternalHostile || source.MatchReason == "prompt_injection_pattern" {
 			if len(kinds) > 0 {
 				rec.recordRetainedFindingKinds(taskID, kinds)
 			}

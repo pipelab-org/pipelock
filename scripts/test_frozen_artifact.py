@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "c" * 40
 
 
-def make_dist(root: Path, skip=(), extra=(), payload=b"bytes"):
+def make_dist(root: Path, skip=(), extra=(), payload=b"bytes", variants=False):
     """A GoReleaser-shaped dist/ with one binary per expected target."""
     dist = root / "dist"
     dist.mkdir()
@@ -37,7 +37,8 @@ def make_dist(root: Path, skip=(), extra=(), payload=b"bytes"):
     for build_id, goos, goarch in sorted(fa.EXPECTED | set(extra)):
         if (build_id, goos, goarch) in skip:
             continue
-        folder = dist / f"{build_id}_{goos}_{goarch}"
+        variant = ("_v1" if goarch == "amd64" else "_v8.0") if variants else ""
+        folder = dist / f"{build_id}_{goos}_{goarch}{variant}"
         folder.mkdir()
         binary = folder / fa.binary_name(build_id, goos)
         binary.write_bytes(payload + f"{build_id}{goos}{goarch}".encode())
@@ -796,11 +797,12 @@ class Workflow(unittest.TestCase):
 
     def test_smoke_binds_the_freezing_attempt_and_strips_carriage_returns(self):
         # Review R1-F3 and R1-F4.
-        steps = self.jobs["artifact-smoke"]["steps"]
+        smoke = self.jobs["artifact-smoke"]
+        steps = smoke["steps"]
         download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
         # Review R2-F1: by the exact uploaded ID, never by name.
         self.assertNotIn("name", download["with"])
-        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.freeze.outputs.artifact_id }}")
+        self.assertEqual(download["with"]["artifact-ids"], "${{ steps.frozen.outputs.id }}")
         self.assertEqual(download["with"]["digest-mismatch"], "error")
         self.assertEqual(self.jobs["freeze"]["outputs"]["artifact_id"], "${{ steps.upload.outputs.artifact-id }}")
         gate = self.jobs["build"]["steps"]
@@ -820,6 +822,103 @@ class Workflow(unittest.TestCase):
     def test_smoke_covers_every_shipped_platform(self):
         matrix = self.jobs["artifact-smoke"]["strategy"]["matrix"]["include"]
         self.assertEqual({(m["goos"], m["goarch"]) for m in matrix}, set(fa.TARGETS))
+
+    def test_each_smoke_upload_carries_its_pair_and_the_full_manifest(self):
+        freeze = self.jobs["freeze"]
+        uploads = {s["id"]: s for s in freeze["steps"] if "upload-artifact@" in s.get("uses", "")}
+        nightly = uploads.pop("upload")
+        self.assertEqual(nightly["if"], "${{ github.event_name == 'push' }}")
+        self.assertEqual(nightly["with"]["name"], "frozen-${{ github.sha }}")
+        self.assertEqual(set(uploads), {f"{os_}_{arch}" for os_, arch in fa.TARGETS})
+        self.assertEqual(len({s["with"]["name"] for s in uploads.values()}), len(fa.TARGETS))
+        for variants in (False, True):
+            with self.subTest(variants=variants), tempfile.TemporaryDirectory() as tmp:
+                self.check_uploads(Path(tmp), freeze, uploads, variants)
+
+    def check_uploads(self, root, freeze, uploads, variants):
+        dist = make_dist(root, variants=variants)
+        manifest = write(dist)
+        for goos, arch in fa.TARGETS:
+            target = f"{goos}_{arch}"
+            with self.subTest(target=target):
+                step = uploads[target]
+                self.assertEqual(step["if"], "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}")
+                self.assertEqual(freeze["outputs"][target], "${{ steps." + target + ".outputs.artifact-id }}")
+                self.assertIs(step["with"]["overwrite"], True)
+                paths = {p.relative_to(dist).as_posix() for pattern in step["with"]["path"].splitlines()
+                         for p in root.glob(pattern)}
+                pair = {f["path"] for f in manifest["files"] if (f["goos"], f["goarch"]) == (goos, arch)}
+                self.assertEqual(paths, pair | {"manifest.json"})
+                staged = root / target
+                for name in paths:
+                    (staged / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(dist / name, staged / name)
+                verified, _ = fa.verify(staged, goos, arch, commit=COMMIT, run_id=7, run_attempt=1)
+                self.assertEqual(verified, manifest)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_smoke_requires_one_positive_artifact_id_before_download(self):
+        steps = self.jobs["artifact-smoke"]["steps"]
+        download = next(s for s in steps if "download-artifact@" in s.get("uses", ""))
+        guard = next(s for s in steps if s.get("id") == "frozen")
+        self.assertLess(steps.index(guard), steps.index(download))
+        self.assertEqual(guard["env"]["NIGHTLY_ID"], "${{ needs.freeze.outputs.artifact_id }}")
+        self.assertEqual(guard["env"]["TARGET_ID"],
+                         "${{ needs.freeze.outputs[format('{0}_{1}', matrix.goos, matrix.goarch)] }}")
+        for event, expected in (("push", "42"), ("pull_request", "123"), ("merge_group", "123"), ("other", "")):
+            for value in ("", "0", "12,34", "old", expected or "123"):
+                with self.subTest(event=event, value=value), tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "output"
+                    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                               NIGHTLY_ID="42", TARGET_ID="123")
+                    env["NIGHTLY_ID" if event == "push" else "TARGET_ID"] = value
+                    check = subprocess.run(["bash", "-e", "-c", guard["run"]], capture_output=True, env=env)
+                    if expected and value == expected:
+                        self.assertEqual(check.returncode, 0, check.stderr)
+                        self.assertEqual(output.read_text().strip(), f"id={expected}")
+                    else:
+                        self.assertNotEqual(check.returncode, 0)
+                        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux freeze tools")
+    def test_freeze_exports_the_digest_of_the_manifest_it_wrote(self):
+        writer = next(s for s in self.jobs["freeze"]["steps"] if s.get("id") == "manifest")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = make_dist(root, variants=True)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("frozen_artifact.py", "git-version.sh"):
+                shutil.copy2(ROOT / "scripts" / name, scripts)
+            # Supply build metadata without requiring a Git checkout or a Go installation.
+            inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\n"
+            env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2",
+                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+            result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs["attempt"], "2")
+            self.assertEqual(outputs["manifest_sha256"], hashlib.sha256((dist / "manifest.json").read_bytes()).hexdigest())
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_smoke_checks_the_original_manifest_before_running_binaries(self):
+        freeze, smoke = self.jobs["freeze"], self.jobs["artifact-smoke"]
+        self.assertEqual(freeze["outputs"]["manifest_sha256"], "${{ steps.manifest.outputs.manifest_sha256 }}")
+        run = next(s for s in smoke["steps"] if s.get("name") == "Check and run the frozen bytes")
+        self.assertEqual(run["env"]["MANIFEST_SHA256"], "${{ needs.freeze.outputs.manifest_sha256 }}")
+        prefix, sep, _ = run["run"].partition('paths="$(')
+        self.assertTrue(sep)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_bytes(b"original")
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            for want in (digest, "", "0" * 64):
+                with self.subTest(digest=want):
+                    result = subprocess.run(["bash", "-e", "-c", prefix], capture_output=True,
+                                            env=dict(os.environ, FROZEN=tmp, MANIFEST_SHA256=want))
+                    self.assertEqual(result.returncode == 0, want == digest, result.stderr)
+                    if not want:
+                        self.assertIn(b"missing manifest digest", result.stdout)
 
     def test_both_smokes_run_the_first_run_wrappers_after_the_digest_check(self):
         import yaml

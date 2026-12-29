@@ -551,7 +551,7 @@ func explainEventFindingReason(report explainEventReport) string {
 		reason, detail := session.TaskApprovalRefusal()
 		if report.Reason == reason || report.Reason == reason+" ("+detail+")" ||
 			(strings.HasPrefix(report.Reason, reason+" ("+detail+"; ") && strings.HasSuffix(report.Reason, ")")) {
-			return "the action was outside the granted task and interactive approval was unavailable"
+			return "the action was outside the granted task and had no matching task grant"
 		}
 	case scanner.ScannerSSRFMetadata:
 		return "cloud credential service address"

@@ -644,6 +644,20 @@ func (c *Config) CopyMCPCompatibilityWarningsFrom(src *Config) {
 	c.mcpCompatibilityWarnings = src.MCPCompatibilityWarnings()
 }
 
+// CopyLegacyAskStateFrom preserves legacy ask-timeout default-origin tracking
+// across YAML round-trip config copies (such as per-agent profile merging).
+func (c *Config) CopyLegacyAskStateFrom(src *Config) {
+	if c == nil {
+		return
+	}
+	if src == nil {
+		c.ResponseScanning.askTimeoutDefaulted = false
+		return
+	}
+	c.ResponseScanning.askTimeoutDefaulted = src.ResponseScanning.askTimeoutDefaulted &&
+		c.ResponseScanning.AskTimeoutSeconds == src.ResponseScanning.AskTimeoutSeconds
+}
+
 // LegacyAskWarnings returns deprecation warnings for retired traffic "ask"
 // actions configured on active response-scanning or behavioral-baseline
 // surfaces.
@@ -656,6 +670,12 @@ func (c *Config) LegacyAskWarnings() []Warning {
 		warnings = append(warnings, Warning{
 			Field:   "response_scanning.action",
 			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block", "strip", or "warn"`,
+		})
+	}
+	if c.ResponseScanning.AskTimeoutSeconds > 0 && !c.ResponseScanning.askTimeoutDefaulted {
+		warnings = append(warnings, Warning{
+			Field:   "response_scanning.ask_timeout_seconds",
+			Message: `deprecated no-op (interactive traffic approval is retired); remove response_scanning.ask_timeout_seconds`,
 		})
 	}
 	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {

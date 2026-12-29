@@ -15,7 +15,7 @@ import (
 // no such lock is held. The probe lock is released before returning, so it
 // never blocks or holds anything.
 //
-// Platforms without the advisory lock always report false: a writer's absence
+// Platforms without the lock report false or an error: a writer's absence
 // cannot be proven there, so a caller relying on this (the predecessor claim)
 // starts unlinked rather than risk linking to a chain that is still growing.
 func EvidenceWriterGone(path string) (bool, error) {

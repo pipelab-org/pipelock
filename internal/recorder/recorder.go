@@ -2384,13 +2384,21 @@ func (r *Recorder) ExpireHistoricalEpochsIfDueContext(ctx context.Context, inter
 			return 0, fmt.Errorf("opening epochs directory for expiry: %w", openErr)
 		}
 		defer func() { _ = dir.Close() }()
-		locked, lockErr := tryLockEvidenceFileForExpiry(dir)
+		lock, openErr := openDirectoryEvidenceLock(dir)
+		if openErr != nil {
+			return 0, openErr
+		}
+		if lock != dir {
+			defer func() { _ = lock.Close() }()
+		}
+		locked, lockErr := tryLockEvidenceFileForExpiry(lock)
 		if lockErr != nil {
 			return 0, fmt.Errorf("locking epochs directory for expiry: %w", lockErr)
 		}
 		if !locked {
 			return 0, nil
 		}
+		defer func() { _ = unlockEvidenceFile(lock) }()
 		// A concurrent sweep may have finished since the first check.
 		if due, err := checkEpochLastExpiryMarker(epochsDir, interval); err != nil || !due {
 			return 0, err

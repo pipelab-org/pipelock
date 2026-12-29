@@ -327,12 +327,7 @@ func writeSyncClose(f *os.File, body []byte) error {
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(filepath.Clean(dir))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = d.Close() }()
-	return d.Sync()
+	return syncChainLinkDirectory(dir)
 }
 
 // linkRequest carries what publishPredecessorLink needs about the successor.
@@ -359,6 +354,10 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 	if err != nil {
 		return nil, fmt.Errorf("listing prior chains: reading evidence directory: %w", err)
 	}
+	return listedChainCandidates(dir, base, self, dirEntries)
+}
+
+func listedChainCandidates(dir, base, self string, dirEntries []os.DirEntry) ([]predecessorCandidate, error) {
 	// A run whose link file is already here is claimed for good, so it is left
 	// out before any per-file work. available still decides for the rest.
 	linked := make(map[string]bool)
@@ -374,13 +373,21 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 			continue
 		}
 		files, filesErr := ix.files(s)
-		if filesErr != nil || len(files) == 0 {
+		if filesErr != nil {
+			return nil, fmt.Errorf("inspect predecessor %q shards: %w", s, filesErr)
+		}
+		if len(files) == 0 {
 			continue
 		}
 		latest := files[len(files)-1]
 		info, statErr := os.Stat(latest)
 		if statErr != nil {
-			continue
+			// Another process can expire an old shard after this listing. Only
+			// an entry that is still there and can't be read is damage.
+			if _, goneErr := os.Lstat(latest); errors.Is(goneErr, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect predecessor %q latest shard: %w", s, statErr)
 		}
 		candidates = append(candidates, predecessorCandidate{session: s, files: files, latest: latest, modTime: info.ModTime()})
 	}
@@ -396,16 +403,25 @@ func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error
 	return candidates, nil
 }
 
-func (c predecessorCandidate) available(dir string) bool {
+// available reports whether c is stopped and unlinked. An error means that
+// could not be established, never that a writer holds it.
+func (c predecessorCandidate) available(dir string) (bool, error) {
 	if _, err := os.Lstat(filepath.Join(dir, ChainLinkFileName(c.session))); err == nil {
-		return false
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("inspect predecessor link: %w", err)
 	}
+	var gone bool
+	var err error
 	if strings.Contains(c.session, ".run.") {
-		gone, err := recorder.EvidenceRunWriterGone(dir, c.session)
-		return err == nil && gone
+		gone, err = recorder.EvidenceRunWriterGone(dir, c.session)
+	} else {
+		gone, err = recorder.EvidenceWriterGone(c.latest)
 	}
-	gone, err := recorder.EvidenceWriterGone(c.latest)
-	return err == nil && gone
+	if err != nil {
+		return false, fmt.Errorf("probe predecessor %q writer: %w", c.session, err)
+	}
+	return gone, nil
 }
 
 // publishPredecessorLink finds the most recent chain of base whose writer is
@@ -440,7 +456,11 @@ func publishPredecessorLinkInDir(req linkRequest, dir string, allowRecoverySeal 
 
 	for _, c := range candidates {
 		name := ChainLinkFileName(c.session)
-		if !c.available(dir) {
+		available, err := c.available(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s not linked: %v\n", c.session, err)
+		}
+		if !available {
 			continue
 		}
 		pred, ok := claimableTail(c.files, c.session, req.notice, report...)

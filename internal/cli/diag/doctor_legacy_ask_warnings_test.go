@@ -237,3 +237,40 @@ func TestDiagnoseAndTestCmdLegacyAskWarnings(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorLegacyAskWarnings_ExplicitAskTimeoutSeconds(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "timeout.yaml")
+	body := "version: 1\nflight_recorder: {enabled: false}\nresponse_scanning:\n  enabled: true\n  action: block\n  ask_timeout_seconds: 15\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := DoctorCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{"--json", "--config", cfgPath})
+	_ = cmd.Execute()
+
+	var report doctorReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+
+	var count int
+	for _, chk := range report.Checks {
+		if chk.Name == "response_scanning.ask_timeout_seconds_deprecated" {
+			count++
+			if chk.Status != doctorStatusWarn || chk.Surface != doctorSurfaceConfig {
+				t.Errorf("unexpected ask_timeout_seconds check: %+v", chk)
+			}
+			if !strings.Contains(chk.Detail, "deprecated no-op") {
+				t.Errorf("unexpected ask_timeout_seconds detail: %q", chk.Detail)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("response_scanning.ask_timeout_seconds_deprecated count = %d, want 1", count)
+	}
+}

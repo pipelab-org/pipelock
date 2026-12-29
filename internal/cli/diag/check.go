@@ -20,6 +20,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
@@ -28,6 +30,9 @@ import (
 
 // ErrURLBlocked is returned when pipelock check --url detects a blocked URL.
 var ErrURLBlocked = errors.New("url blocked")
+
+// requiredStorageSupport is a variable so tests can reach the refusal on Linux.
+var requiredStorageSupport = recorder.RequiredStorageSupport
 
 func CheckCmd() *cobra.Command {
 	return checkCmdWithServiceValidator(serviceenv.Check, os.Executable)
@@ -140,6 +145,14 @@ Examples:
 				if validationWarnings, _ := cfg.ValidateWithWarnings(); len(validationWarnings) > 0 {
 					for _, w := range validationWarnings {
 						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s: %s\n", w.Field, w.Message)
+					}
+				}
+			}
+
+			if cfg.FlightRecorder.RequireReceipts && cfg.FlightRecorder.EffectiveReceiptFormat() != config.ReceiptFormatV3 {
+				if platformErr := requiredStorageSupport(); platformErr != nil {
+					if selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir); selectErr != nil || !selected {
+						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s\n", platformErr)
 					}
 				}
 			}

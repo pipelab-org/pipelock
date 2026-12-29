@@ -115,7 +115,7 @@ func TestStreamWriterStartupPublicationFailureLeavesDirectoryReusable(t *testing
 			if writer != nil || !errors.Is(err, tc.want) {
 				t.Fatalf("startup = %t, %v, want %v", writer != nil, err, tc.want)
 			}
-			entries, err := os.ReadDir(dir)
+			entries, err := readEvidenceDir(dir)
 			if err != nil || len(entries) != 0 {
 				t.Fatalf("failed startup left evidence artifacts: %v, %v", entries, err)
 			}

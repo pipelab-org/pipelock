@@ -415,6 +415,8 @@ func seedTamperedTail(t *testing.T, dir string, priv ed25519.PrivateKey) {
 	rec := newTestRecorder(t, dir, priv)
 	e := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: priv, Principal: testPrincipal, Actor: testActor})
 	emitOne(t, e)
+	// A dead process holds no handles. Windows won't delete an open file.
+	t.Cleanup(func() { _ = e.AbortNativeAEL() })
 	_ = rec.Close()
 	files, err := recorderFiles(dir, recorder.DefaultSessionBase)
 	if err != nil || len(files) == 0 {

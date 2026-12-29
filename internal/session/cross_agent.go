@@ -3,23 +3,25 @@
 
 package session
 
-// CrossAgentBoundary identifies the proxied surface over which a contaminated
-// session emits to another agent. These are the boundaries pipelock already
-// sees in-line; it does not correlate distinct network identities (that is the
-// Pro multi-agent layer).
+// CrossAgentBoundary identifies the proxied surface where a contaminated
+// session attempts an outbound A2A request or MCP tool call. These are the
+// boundaries pipelock already sees in-line; it does not correlate distinct
+// network identities (that is the Pro multi-agent layer) or prove that an MCP
+// tool target is another agent.
 type CrossAgentBoundary string
 
 const (
-	// CrossAgentBoundaryA2ARequest marks an outbound A2A request body emitted
-	// by a contaminated session to a peer agent.
+	// CrossAgentBoundaryA2ARequest marks an attempted outbound A2A request
+	// from a contaminated session, without proving delivery.
 	CrossAgentBoundaryA2ARequest CrossAgentBoundary = "a2a_request"
-	// CrossAgentBoundaryMCPToolCall marks an outbound MCP tools/call emitted by
-	// a contaminated session to a tool/peer agent.
+	// CrossAgentBoundaryMCPToolCall marks an attempted outbound MCP tools/call
+	// on a contaminated session, recorded before downstream policy gates decide
+	// delivery and without asserting that the tool is another agent.
 	CrossAgentBoundaryMCPToolCall CrossAgentBoundary = "mcp_tool_call"
 )
 
-// TaintSourceKindCrossAgent is the TaintSourceRef.Kind recorded when session
-// contamination propagates across an agent boundary pipelock proxies. The kind
+// TaintSourceKindCrossAgent is the TaintSourceRef.Kind recorded when a
+// contaminated session attempts a proxied A2A request or MCP tool call. The kind
 // is set only by pipelock internally; agent-supplied content can never forge it
 // because cross-agent refs are synthesized here, not parsed from the payload.
 const TaintSourceKindCrossAgent = "cross_agent"
@@ -30,7 +32,8 @@ const TaintSourceKindCrossAgent = "cross_agent"
 const crossAgentMatchReasonPrefix = "cross_agent"
 
 // ClassifyCrossAgentObservation builds the taint observation appended when a
-// contaminated session emits to another agent over a proxied boundary.
+// contaminated session attempts a proxied A2A request or MCP tool call. The
+// observation does not prove delivery or identify the target as another agent.
 //
 // It propagates the session's EXISTING contamination level (floored at
 // TaintExternalUntrusted so Contaminated stays sticky) and never lowers it.

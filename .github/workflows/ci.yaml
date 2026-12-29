@@ -712,7 +712,6 @@ jobs:
   # but cannot write any main reads.
   test-unit-go126:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     name: test-${{ matrix.variant }} (1.26, ${{ matrix.shard }})
@@ -926,13 +925,8 @@ jobs:
     timeout-minutes: 68
     strategy:
       fail-fast: false
-      # Size for GitHub Team's 60 standard concurrent jobs:
-      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
-      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
-      # PR workflows. Those short jobs can queue initially; after they drain,
-      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
+      # Cap concurrency across both Go 1.27 race matrices so runners remain
+      # available for other pull requests.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
@@ -1263,13 +1257,8 @@ jobs:
     timeout-minutes: 68
     strategy:
       fail-fast: false
-      # Size for GitHub Team's 60 standard concurrent jobs:
-      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
-      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
-      # PR workflows. Those short jobs can queue initially; after they drain,
-      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
+      # Cap concurrency across both Go 1.27 race matrices so runners remain
+      # available for other pull requests.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'scanner-5', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6']
@@ -1355,7 +1344,6 @@ jobs:
 
   test-subprocess-coverage:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1397,7 +1385,6 @@ jobs:
   # the other.
   guard-conformance:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1590,7 +1577,9 @@ jobs:
 
   test-go126:
     needs: [security-scan, changed-files, test-changed-race-go126, test-unit-go126, test-subprocess-coverage, guard-conformance, test-replay-go126]
-    if: ${{ always() }}
+    # Keep required checks on PRs and queue entries even after cancellation.
+    # A superseded push needs no verdict. A timed-out job still fails the gate.
+    if: ${{ always() && (github.event_name != 'push' || !cancelled()) }}
     runs-on: ubuntu-latest
     name: test (1.26)
     timeout-minutes: 5
@@ -1671,7 +1660,7 @@ jobs:
 
   test-go127:
     needs: [security-scan, changed-files, test-oss-go127, test-enterprise-go127, test-replay-go127]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'push' || !cancelled()) }}
     runs-on: ubuntu-latest
     # "test (1.27)" is a required check name on every PR (see the branch
     # ruleset), so it must exist even when the Go 1.27 race producers skip.
@@ -1736,7 +1725,6 @@ jobs:
 
   test-macos:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: macos-latest
     timeout-minutes: 10
@@ -1770,7 +1758,6 @@ jobs:
 
   test-macos-intel:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     # GitHub's x64 image labels: https://github.com/actions/runner-images#available-images
     runs-on: macos-26-intel
@@ -1818,7 +1805,6 @@ jobs:
   # break cannot return silently.
   test-windows:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
@@ -1863,6 +1849,15 @@ jobs:
       - name: Windows file permissions and deferred journal ownership
         run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
 
+      - name: Signed evidence ownership, required receipts and directory durability
+        shell: pwsh
+        run: |
+          $selection = "TestWindowsEvidence|TestWindowsWriter|TestWindowsRequiredReceiptV3|TestPlatformLegacyRequiredReceipt|TestSyncDirectoryWindows|TestWindowsSyncDirectory|TestEvidenceCeremonyLock|TestRecorderGroupOwnerAllowsOneLiveGroupPerDirectory|TestVerifyPredecessorAEL|TestGappedPredecessorLinkNamesTailAndChainStaysBroken|TestPredecessorProbeFailureIsVisible|TestStreamWriter|TestReceiptGroupAELMatrix|TestCompactStreamNames|TestReservationRefusesBeforeAdvance"
+          go test -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags enterprise -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
 
@@ -1881,7 +1876,6 @@ jobs:
 
   test-windows-arm64:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: windows-11-arm
     timeout-minutes: 15
@@ -1924,6 +1918,15 @@ jobs:
       - name: Windows file permissions and deferred journal ownership
         run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
 
+      - name: Signed evidence ownership, required receipts and directory durability
+        shell: pwsh
+        run: |
+          $selection = "TestWindowsEvidence|TestWindowsWriter|TestWindowsRequiredReceiptV3|TestPlatformLegacyRequiredReceipt|TestSyncDirectoryWindows|TestWindowsSyncDirectory|TestEvidenceCeremonyLock|TestRecorderGroupOwnerAllowsOneLiveGroupPerDirectory|TestVerifyPredecessorAEL|TestGappedPredecessorLinkNamesTailAndChainStaysBroken|TestPredecessorProbeFailureIsVisible|TestStreamWriter|TestReceiptGroupAELMatrix|TestCompactStreamNames|TestReservationRefusesBeforeAdvance"
+          go test -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags enterprise -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
 
@@ -1956,7 +1959,6 @@ jobs:
   # matrix remains the exhaustive lane.
   test-linux-arm64:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
@@ -2018,7 +2020,6 @@ jobs:
   # silently remove their implementations.
   test-unsupported-filesystems:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -2049,14 +2050,12 @@ jobs:
 
   lint:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
@@ -2070,7 +2069,7 @@ jobs:
         run: bash scripts/ci-retry.sh make tidy-check
 
       - name: golangci-lint (OSS)
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10
         with:
           version: v2.15.0
           skip-cache: true
@@ -2080,14 +2079,12 @@ jobs:
   # side by side instead of back to back.
   lint-enterprise:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
@@ -2096,7 +2093,7 @@ jobs:
           go-version: '1.26'
 
       - name: golangci-lint (enterprise)
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10
         with:
           version: v2.15.0
           skip-cache: true
@@ -2219,7 +2216,6 @@ jobs:
   # timeout budget.
   test-cross-target:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     name: test-cross-target (${{ matrix.target }})
@@ -2249,7 +2245,6 @@ jobs:
 
   helm:
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2459,7 +2454,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [security-scan, changed-files]
-    # Skipped only on a documentation-only pull request; see changed-files.
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2518,16 +2512,20 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    # Smoke and the accepted record use the exact artifact ID and digest this
-    # upload returned, never the name: replacing an artifact by name is best
-    # effort, so a name can still resolve to an older upload. A rerun of failed
-    # jobs reuses a successful freeze, so smoke binds the manifest to the attempt
-    # that froze, not its own.
+    # A failed-job rerun can reuse a successful freeze. Bind each download to
+    # its upload ID and the original attempt. A name can resolve to an older upload.
     outputs:
       version: ${{ steps.manifest.outputs.version }}
       attempt: ${{ steps.manifest.outputs.attempt }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      linux_amd64: ${{ steps.linux_amd64.outputs.artifact-id }}
+      linux_arm64: ${{ steps.linux_arm64.outputs.artifact-id }}
+      darwin_amd64: ${{ steps.darwin_amd64.outputs.artifact-id }}
+      darwin_arm64: ${{ steps.darwin_arm64.outputs.artifact-id }}
+      windows_amd64: ${{ steps.windows_amd64.outputs.artifact-id }}
+      windows_arm64: ${{ steps.windows_arm64.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2561,7 +2559,7 @@ jobs:
             "$GORELEASER_LINUX_AMD64_SHA256" \
             "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
           tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
-          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          got="$("$tool_dir/goreleaser" --version | awk '/^GitVersion:/ { print $2 }')"
           test "$got" = "${GORELEASER_VERSION#v}"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
@@ -2589,10 +2587,14 @@ jobs:
             --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          printf 'manifest sha256 %s\n' "$(sha256sum dist/manifest.json | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          digest="$(sha256sum dist/manifest.json | cut -d' ' -f1)"
+          echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
+          printf 'manifest sha256 %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
 
+      # All six main jobs check the very archive the nightly record names.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
+        if: ${{ github.event_name == 'push' }}
         with:
           name: frozen-${{ github.sha }}
           overwrite: true
@@ -2602,6 +2604,86 @@ jobs:
             dist/*/pipelock.exe
             dist/*/pipelock-verifier
             dist/*/pipelock-verifier.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      # PRs and queue entries have no nightly. Each runner needs only its
+      # two binaries and the same manifest covering every target.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: linux_amd64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-linux-amd64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_linux_amd64*/pipelock
+            dist/pipelock-verifier_linux_amd64*/pipelock-verifier
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: linux_arm64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-linux-arm64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_linux_arm64*/pipelock
+            dist/pipelock-verifier_linux_arm64*/pipelock-verifier
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: darwin_amd64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-darwin-amd64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_darwin_amd64*/pipelock
+            dist/pipelock-verifier_darwin_amd64*/pipelock-verifier
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: darwin_arm64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-darwin-arm64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_darwin_arm64*/pipelock
+            dist/pipelock-verifier_darwin_arm64*/pipelock-verifier
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: windows_amd64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-windows-amd64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_windows_amd64*/pipelock.exe
+            dist/pipelock-verifier_windows_amd64*/pipelock-verifier.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: windows_arm64
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          name: smoke-windows-arm64
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/pipelock_windows_arm64*/pipelock.exe
+            dist/pipelock-verifier_windows_arm64*/pipelock-verifier.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -2630,10 +2712,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Keep the checks and shipped presets independent of the binaries under test.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /configs/*.yaml
+            /scripts/first_run_smoke.py
+            /scripts/frozen_artifact.py
+
+      # An empty artifact-ids input would download every artifact in the run.
+      - name: Choose the frozen artifact
+        id: frozen
+        shell: bash
+        env:
+          NIGHTLY_ID: ${{ needs.freeze.outputs.artifact_id }}
+          TARGET_ID: ${{ needs.freeze.outputs[format('{0}_{1}', matrix.goos, matrix.goarch)] }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push) id="$NIGHTLY_ID" ;;
+            pull_request|merge_group) id="$TARGET_ID" ;;
+            *) exit 1 ;;
+          esac
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "::error::expected one frozen artifact ID"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.freeze.outputs.artifact_id }}
+          artifact-ids: ${{ steps.frozen.outputs.id }}
           merge-multiple: true
           digest-mismatch: error
           path: ${{ runner.temp }}/frozen
@@ -2646,9 +2751,17 @@ jobs:
           GOARCH_WANT: ${{ matrix.goarch }}
           VERSION_WANT: ${{ needs.freeze.outputs.version }}
           ATTEMPT_WANT: ${{ needs.freeze.outputs.attempt }}
+          MANIFEST_SHA256: ${{ needs.freeze.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           py="$(command -v python3 || command -v python)"
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::missing manifest digest"; exit 1; }
+          "$py" - "$FROZEN/manifest.json" "$MANIFEST_SHA256" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
+              sys.exit("manifest differs from the frozen build")
+          PY
           paths="$("$py" scripts/frozen_artifact.py verify "$FROZEN" "$GOOS_WANT" "$GOARCH_WANT" \
             --commit "$GITHUB_SHA" --version "$VERSION_WANT" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$ATTEMPT_WANT" | tr -d '\r')"
@@ -2800,7 +2913,7 @@ jobs:
   # The agent review caller contract flows through it too and never skips.
   build:
     needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, freeze, artifact-smoke, agent-review-contract, benchmark-smoke]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'push' || !cancelled()) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -2959,7 +3072,7 @@ jobs:
   # required producer checks independently.
   pipelock-ci-summary:
     needs: [security-scan, changed-files, test-go126, test-go127, test-macos, lint, build, govulncheck]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'push' || !cancelled()) }}
     runs-on: ubuntu-latest
     name: Pipelock CI Summary
     timeout-minutes: 5
