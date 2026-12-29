@@ -142,6 +142,88 @@ func TestInstallOwnershipUndo(t *testing.T) {
 	}
 }
 
+// The unit undo requests a restart before the ownership walk runs in reverse.
+// Config promotion can request it again afterwards.
+func TestRollbackRequiresRestoredAccess(t *testing.T) {
+	for _, tc := range []string{"restored", "config owner", "data owner", "directory mode", "config mode"} {
+		t.Run(tc, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			seedProspectiveServiceBinary(t, env)
+			mustWriteFile(t, env.systemUnitPath, "earlier unit\n")
+			seedManagedConfig(t, env)
+			opts := installOpts{configSource: preflightManifestSource(t, env)}
+			if tc == "config mode" {
+				opts.configSource = "" // Tighten the existing file in place.
+				env.repairLeafMode = func(_ string, _ os.FileMode, tighten bool) (os.FileMode, bool, error) {
+					if tighten {
+						return 0o640, true, nil
+					}
+					return 0, false, os.ErrPermission
+				}
+			}
+			if err := os.MkdirAll(env.dataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			root := env.configDir
+			if tc == "data owner" {
+				root = env.dataDir
+			}
+			input := filepath.Join(root, "earlier", "issuer.pem")
+			mustWriteFile(t, input, "original\n")
+			// Record a change even if the test user has the fake proxy's UID.
+			env.previousServiceUID = strconv.Itoa(os.Geteuid())
+			env.previousProxyUID = strconv.Itoa(os.Geteuid() + 1)
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if err == nil && name == env.proxyUserName {
+					u.Uid = env.previousProxyUID
+				}
+				return u, err
+			}
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			dataDir := func(e *installEnv) string { return e.dataDir }
+			fail := errors.New("failed after startup")
+			err := runInstallSteps(t.Context(), env, []step{
+				stepCreateDir("data", dataDir, modeDirPrivate),
+				stepStagePipelockConfig(opts),
+				stepPromotePipelockConfig(opts),
+				stepRepairManagedConfigMode(),
+				stepChownToProxy("config", func(e *installEnv) string { return e.configDir }),
+				stepChownToProxy("data", dataDir),
+				stepWriteSystemUnit(),
+				stepEnableSystemUnit(),
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					runner.calls = nil // Count only rollback actions.
+					switch tc {
+					case "config owner", "data owner":
+						mustWriteFile(t, input, "edited during install\n")
+					case "directory mode":
+						env.chmodDir = func(*os.File, os.FileMode) error { return os.ErrPermission }
+					}
+					return false, fail
+				}},
+			})
+			restored := tc == "restored"
+			if !errors.Is(err, fail) || strings.Contains(err.Error(), "rollback incomplete") == restored {
+				t.Fatalf("install result = %v\n%s", err, out)
+			}
+			if (tc == "config owner" || tc == "data owner") &&
+				(!strings.Contains(err.Error(), input) || !strings.Contains(err.Error(), "original owner")) {
+				t.Errorf("missing ownership detail: %v", err)
+			}
+			if !runnerSawSystemctl(runner, "stop", "pipelock") || runnerSawSystemctl(runner, "restart", "pipelock") != restored {
+				t.Errorf("unexpected service calls during rollback: %v", runner.calls)
+			}
+			if strings.Contains(out.String(), "systemctl start pipelock") == restored ||
+				strings.Contains(out.String(), "accepted the restart request") != restored {
+				t.Errorf("unexpected recovery instructions:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestInstallUndoMatchingBundleBackup(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string

@@ -1701,6 +1701,9 @@ func (d *installAccessChange) restore(env *installEnv, path string) error {
 		return nil
 	}
 	if err := d.update(env, path, d.mode, d.original.Mode()&installModeBits); err != nil {
+		// The previous service may need a private input under either
+		// managed directory, including access to the parent directories.
+		withholdServiceRestart(env)
 		return fmt.Errorf("restore permissions of %s: %w", path, err)
 	}
 	*d = installAccessChange{}
@@ -2121,6 +2124,7 @@ func stepRepairManagedConfigMode() step {
 			// Rollback must put back the mode this step found, or a later step's
 			// failure leaves the file tightened and the install half-applied.
 			if _, _, err := configModeRepairer(env)(repairedPath, previousMode, false); err != nil {
+				withholdServiceRestart(env)
 				return fmt.Errorf("restore %s mode: %w", repairedPath, err)
 			}
 			repaired = false
