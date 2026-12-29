@@ -59,6 +59,7 @@ type comparisonTail struct {
 }
 
 type comparisonResult struct {
+	History                      *verifiedHistory               `json:"verified_history,omitempty"`
 	Status                       string                         `json:"status"`
 	LocalEndProven               bool                           `json:"local_end_proven"`
 	ReportEndProven              bool                           `json:"report_end_proven"`
@@ -88,8 +89,17 @@ func compareRun(ctx context.Context, p fleetreceipt.Predicate, opts fleetCompare
 	if err != nil {
 		return comparisonResult{}, err
 	}
+	if opts.historyApproval != "" {
+		result.History, err = readApprovedHistory(ctx, p, opts, key, time.Now().UTC())
+		if err != nil {
+			return comparisonResult{}, err
+		}
+	}
 	if err := result.readHistory(ctx, opts, key, batches); err != nil {
 		return comparisonResult{}, err
+	}
+	if result.History != nil && len(result.History.pending) != 0 {
+		return comparisonResult{}, errors.New("approved history lacks a matching local checkpoint")
 	}
 	if result.Recorded.Entries == 0 && len(batches) == 0 {
 		return comparisonResult{}, errors.New("requested run absent from both inputs")
@@ -207,6 +217,14 @@ func (result *comparisonResult) account(walk comparisonWalk, batches []fleetrece
 			for batch < len(batches) && batches[batch].SeqEnd < span.first {
 				batch++
 			}
+		}
+		if result.History != nil {
+			overlap := batch < len(batches) && batches[batch].SeqStart <= end
+			if err := result.History.observe(span, e, line, record, overlap); err != nil {
+				return err
+			}
+		}
+		if e.Sequence == span.first {
 			// A signed opening can precede observer attachment. Exclude
 			// it only if the entire remaining range matches the report.
 			if batch < len(batches) && batches[batch].SeqStart == span.first+1 && isSessionOpening(e) {
