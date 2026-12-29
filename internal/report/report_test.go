@@ -420,10 +420,9 @@ func TestAggregate_RequestLimitIsNotALeak(t *testing.T) {
 	if got["Request Limit"] != 1 || got["DLP / Exfiltration"] != 1 {
 		t.Errorf("categories = %v", got)
 	}
-	for _, surface := range buildDLPBreakdown([]*Event{&limit, &leak}) {
-		if surface.Blocks+surface.Warns != 1 {
-			t.Errorf("DLP breakdown counted the request limit: %+v", surface)
-		}
+	want := []DLPBreakdownEntry{{Surface: "URL", Blocks: 1, Total: 1}}
+	if !reflect.DeepEqual(r.DLPBreakdown, want) {
+		t.Errorf("DLP breakdown = %+v, want %+v", r.DLPBreakdown, want)
 	}
 }
 
