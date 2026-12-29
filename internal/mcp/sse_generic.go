@@ -503,7 +503,7 @@ func ScanGenericSSEStreamWithOptions(
 		}
 		// A value beside a split AWS key hides its edges in the joined text. Look
 		// for one between the values, unless a scan above already reported.
-		splitKeys := awsKeys.next(text)
+		splitKeys := awsKeys.next(text, tail)
 		if len(splitKeys) > 0 && !skipTailDLP && !resetDLPTail && !resetPayloadTail {
 			var found scanner.TextDLPResult
 			for _, id := range splitKeys {

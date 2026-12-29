@@ -9,49 +9,43 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
-
-// sseAWSKeyTailBytes holds the values an unfinished key ID may be split over. It
-// is as long as the tail of the joined text, because escapes make a key longer. The
-// line breaks between the values come on top, as the joined text has none.
-const sseAWSKeyTailBytes = rollingTailSize
 
 // sseAWSKeys finds AWS access key IDs split over the values of a stream's event,
 // retry and data fields. The joined text of an event has no mark where one value
 // ends, so a value before a split key would hide where the key starts.
 type sseAWSKeys struct {
-	tail string // the last values, with a line break between them
+	values string // the last values, with a line break between them
 }
 
-// lastValues returns the end of text, without a run of letters and digits that
-// the cut would start in the middle.
-func lastValues(text string) string {
-	if len(text) <= sseAWSKeyTailBytes {
-		return text
-	}
+// lastValues returns the end of text that holds size bytes of values, without
+// the breaks between them. A run of letters and digits that the cut would start
+// in the middle is left out.
+func lastValues(text string, size int) string {
 	cut := len(text)
-	for kept := 0; cut > 0 && kept < sseAWSKeyTailBytes; cut-- {
+	for kept := 0; cut > 0 && kept < size; cut-- {
 		if text[cut-1] != '\n' {
 			kept++
 		}
 	}
-	if cut == 0 {
-		return text
-	}
-	if text[cut-1] == '\n' {
+	if cut == 0 || !partOfWord(rune(text[cut-1])) {
 		return text[cut:]
 	}
-	text = text[cut:]
-	return strings.TrimLeftFunc(text, func(r rune) bool {
-		return r == utf8.RuneError || r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))
-	})
+	return strings.TrimLeftFunc(text[cut:], partOfWord)
+}
+
+func partOfWord(r rune) bool {
+	return r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 // next returns the key IDs that one more event completes. text is the event with
-// its field labels. Every event gets the full look, because an escape, a space
-// or an unusual character can hide the prefix of a key from a quick one.
-func (k *sseAWSKeys) next(text string) []string {
+// its field labels. joinedTail is the text the stream keeps of earlier events for
+// its joined scans, and the values here reach back exactly as far. Every event
+// gets the full look, because an escape, a space or an unusual character can hide
+// the prefix of a key from a quick one.
+func (k *sseAWSKeys) next(text, joinedTail string) []string {
 	var event, id, retry string
 	for line := range strings.SplitSeq(text, "\n") {
 		name, value, _ := strings.Cut(line, ":")
@@ -65,9 +59,10 @@ func (k *sseAWSKeys) next(text string) []string {
 			retry = value
 		}
 	}
-	tail := k.tail
+	tail := lastValues(k.values, len(joinedTail))
 	values := sseRollingEventText(text, "\n")
-	k.tail = lastValues(tail + "\n" + values)
+	// One byte more than any tail tells whether the next cut is inside a word.
+	k.values = strings.Clone(lastValues(tail+"\n"+values, normalize.StreamTailMaxBytes+1))
 
 	// The tail counts as one value, so a key it already completed is not
 	// reported again.

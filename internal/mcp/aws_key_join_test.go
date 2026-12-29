@@ -55,6 +55,7 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 	first, second := key[:9], key[9:]
 	escaped := `\u0041` + key[1:]
 	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
+	long := []string{"data: PREV\ndata: " + key[:19] + "&#" + strings.Repeat("0", 9000), "data: 50;"}
 	padded := []string{"data: PREV"}
 	for chunk := range slices.Chunk([]byte("&#"+strings.Repeat("0", 4000)+"65;"+key[1:]), 32) {
 		padded = append(padded, "data: "+string(chunk))
@@ -93,6 +94,7 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 		"JSON escape cut by the data":     {stream("id: " + `\u00` + "\ndata: 41" + key[1:] + "\ndata: NEXT"), true},
 		"escape cut by two events":        {stream("data: PREV\ndata: &#6", "data: 5;"+key[1:9]+"\ndata: "+second+"\ndata: NEXT"), true},
 		"escaped letter by letter":        {stream(letters...), true},
+		"padded escape past 4 KB":         {stream(long...), true},
 		"padded escape in small events":   {stream(padded...), true},
 		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
 		"ordinary events":                 {stream("event: content_block_delta\ndata: kiarostami", "event: media\ndata: siamese cats"), false},
@@ -219,15 +221,21 @@ func TestAWSKeyA2AOrdinaryTextPasses(t *testing.T) {
 }
 
 func TestAWSKeyTailAtValueBoundary(t *testing.T) {
-	value := "fragment" + strings.Repeat(" ", sseAWSKeyTailBytes-len("fragment"))
-	if lastValues("previous\n"+value) != value {
-		t.Fatal("discarded the first complete value")
-	}
-	if lastValues("previous"+value) != strings.TrimPrefix(value, "fragment") {
-		t.Fatal("retained a partial word")
-	}
-	// The breaks between values take no room from the values.
-	if values := strings.Repeat(".\n", sseAWSKeyTailBytes); lastValues("..\n"+values) != values {
-		t.Fatal("counted the breaks between values")
+	for name, tc := range map[string]struct {
+		text string
+		size int
+		want string
+	}{
+		"all of it":            {"one\ntwo", 9, "one\ntwo"},
+		"at a value":           {"previous\nfragment ", 9, "fragment "},
+		"inside a word":        {"previousfragment then", 13, " then"},
+		"inside a word, break": {"previousfragment\nthen", 12, "\nthen"},
+		"after a space":        {"previous fragment", 8, "fragment"},
+		"breaks are not bytes": {"a\nb\nc\nd", 3, "b\nc\nd"},
+		"nothing":              {"previous", 0, ""},
+	} {
+		if got := lastValues(tc.text, tc.size); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
 	}
 }
