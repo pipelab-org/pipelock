@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"io"
 	"net/http"
 	"strings"
 
@@ -46,17 +45,18 @@ func fullResponseRefusal(resp *http.Response) string {
 	return scanner.UnboundNotModifiedResponseReason
 }
 
-// writeFullResponseBlock uses the same synthetic response as the reverse path,
-// including its block metadata, without copying any origin headers.
+// writeFullResponseBlock uses the same synthetic response and refusal style as
+// the reverse path, including its block metadata and HTML block card for page
+// loads, without copying any origin headers.
 func writeFullResponseBlock(w http.ResponseWriter, requestID string) {
-	resp := &http.Response{Header: make(http.Header)}
-	replaceWithBlockReason(resp, string(blockreason.ResponseIncomplete), blockInfoFor(blockreason.ResponseIncomplete, "browser_cache").WithRequestID(requestID))
-	for name, values := range resp.Header {
-		w.Header()[name] = values
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-	_ = resp.Body.Close()
+	info := blockInfoFor(blockreason.ResponseIncomplete, "browser_cache").WithRequestID(requestID)
+	body := reverseBlockBody(w.Header(), refusalStyleOf(w), info, ReverseProxyBlockResponse{
+		Error:       "response blocked by pipelock",
+		Blocked:     true,
+		BlockReason: string(blockreason.ResponseIncomplete),
+		Direction:   scanDirectionResponse,
+	})
+	_, _ = writeSyntheticResponse(w, http.StatusForbidden, body)
 }
 
 const unsupportedRangeMessage = "Finite, suffix and multiple Range requests are not supported through inspection; request the complete resource without Range"

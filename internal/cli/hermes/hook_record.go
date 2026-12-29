@@ -4,6 +4,7 @@
 package hermes
 
 import (
+	"context"
 	"io"
 	"slices"
 	"strings"
@@ -101,6 +102,7 @@ func problemRefusal(reason string) audit.HookRefusal {
 
 // hookRecorder adds a reference to block decisions it managed to record.
 type hookRecorder struct {
+	ctx        context.Context
 	stderr     io.Writer
 	configFile string
 	tool       string
@@ -115,7 +117,7 @@ func (h hookRecorder) reference(decision HookDecision, refusal audit.HookRefusal
 	if decision.Decision != DecisionBlock {
 		return decision
 	}
-	recorder := hookaudit.Recorder{Stderr: h.stderr, Client: hookClientName, Tool: h.tool, Write: h.write}
+	recorder := hookaudit.Recorder{Context: h.ctx, Stderr: h.stderr, Client: hookClientName, Tool: h.tool, Write: h.write}
 	recorded := recorder.Record(refusal, loadLogging)
 	if recorded.ID == "" {
 		return decision

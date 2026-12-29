@@ -318,3 +318,106 @@ func TestBlockCardDropsUpstreamRepresentationHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Forward and intercept 206/304 refusals must honor the client's refusal style,
+// serving the static HTML block card for page loads and JSON for non-browser clients.
+func TestFullResponseIncompleteBlockCard(t *testing.T) {
+	for _, transport := range []string{refusalForward, refusalIntercept} {
+		for _, status := range []int{http.StatusPartialContent, http.StatusNotModified} {
+			for _, output := range []string{config.OutputFile, config.DefaultLogOutput} {
+				for _, accept := range []string{browserAccept, "*/*"} {
+					name := transport + "/" + http.StatusText(status) + "/" + output + "/" + accept
+					t.Run(name, func(t *testing.T) {
+						logPath := ""
+						if output == config.OutputFile {
+							logPath = filepath.Join(t.TempDir(), "audit.jsonl")
+						}
+						var console bytes.Buffer
+						logger, err := audit.NewWithStream("json", output, logPath, false, true, &console)
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(logger.Close)
+						cfg := config.Defaults()
+						cfg.Internal = nil
+						cfg.Enforce = ptrBool(true)
+						cfg.ForwardProxy.Enabled = true
+						cfg.TLSInterception.MaxResponseBytes = 1024 * 1024
+						sc := scanner.MustNew(cfg)
+						t.Cleanup(sc.Close)
+						p, err := New(cfg, logger, sc, metrics.New())
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(p.Close)
+
+						rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: status,
+								Header:     http.Header{"Content-Type": {"text/html"}, "Set-Cookie": {"origin=1"}},
+								Body:       http.NoBody,
+								Request:    r,
+							}, nil
+						})
+						var handler http.Handler
+						var target string
+						if transport == refusalForward {
+							p.client.Transport = rt
+							handler = p.buildHandler(p.buildMux())
+							target = "http://api.vendor.example/page"
+						} else {
+							ic := &InterceptContext{
+								Proxy: p, TargetHost: "api.vendor.example", TargetPort: "443",
+								Config: cfg, Scanner: sc, Logger: p.logger, Metrics: p.metrics,
+								ClientIP: adaptiveSessionKeyHTTPTest, Agent: agentAnonymous,
+								SessionMgr: p.sessionMgrPtr.Load(), RequestID: receiptcontent.NewRequestID(),
+							}
+							handler = newInterceptHandler(ic, rt)
+							target = "https://api.vendor.example/page"
+						}
+
+						r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+						r.Header.Set("Accept", accept)
+						w := httptest.NewRecorder()
+						handler.ServeHTTP(w, r)
+
+						id, body := w.Header().Get(blockreason.HeaderRequestID), w.Body.String()
+						if w.Code != http.StatusForbidden || !receiptcontent.ValidRequestID(id) ||
+							w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseIncomplete) {
+							t.Fatalf("unexpected refusal: status=%d headers=%v body=%s", w.Code, w.Header(), body)
+						}
+						if w.Header().Get("Set-Cookie") != "" {
+							t.Fatalf("origin Set-Cookie leaked into refusal: %v", w.Header())
+						}
+						if accept == browserAccept {
+							if w.Header().Get("Content-Type") != "text/html; charset=utf-8" ||
+								w.Header().Get("X-Content-Type-Options") != "nosniff" ||
+								w.Header().Get("Cache-Control") != "no-store" ||
+								w.Header().Get("Content-Security-Policy") != blockCardCSP {
+								t.Fatalf("block card headers = %v", w.Header())
+							}
+							if !strings.Contains(body, "Blocked by Pipelock") ||
+								!strings.Contains(body, "Reference ID: <code>"+id+"</code>") {
+								t.Fatalf("block card body = %s", body)
+							}
+							if strings.Contains(body, "explain event") != (output == config.OutputFile) {
+								t.Fatalf("lookup command mismatch for output=%s: %s", output, body)
+							}
+						} else {
+							var got struct {
+								Blocked     bool   `json:"blocked"`
+								BlockReason string `json:"block_reason"`
+								RequestID   string `json:"request_id"`
+							}
+							if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
+								w.Header().Get("Content-Type") != "application/json" ||
+								!got.Blocked || got.BlockReason != string(blockreason.ResponseIncomplete) || got.RequestID != id {
+								t.Fatalf("JSON refusal = %s %s (%v)", w.Header().Get("Content-Type"), body, err)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}

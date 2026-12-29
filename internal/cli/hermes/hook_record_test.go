@@ -5,13 +5,16 @@ package hermes
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/hookaudit"
@@ -224,5 +227,59 @@ func TestHookFindingsRefusal(t *testing.T) {
 	}
 	if got := wording.merge(limit).refusal(); got.Scanner != scanner.ScannerDLP || got.Reason != "L" || !got.Unfinished {
 		t.Fatalf("limit refusal = %+v", got)
+	}
+}
+
+type blockingReader struct {
+	release <-chan struct{}
+}
+
+func (b blockingReader) Read([]byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+// Stalling stdin past --timeout must emit the block decision right at the
+// invocation timeout without waiting for audit recording or config reads.
+func TestHookStdinTimeoutDoesNotDelayRefusalForRecording(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pipelock.yaml")
+	if err := os.WriteFile(configPath, []byte(hookFileLogging), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer func() {
+			close(release)
+			synctest.Wait()
+		}()
+		const timeout = 100 * time.Millisecond
+		cmd := hookCmd()
+		var out, errOut bytes.Buffer
+		cmd.SetIn(blockingReader{release: release})
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		if err := runHook(ctx, cmd, configPath); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+
+		decision := decodeHookDecision(t, out.String())
+		if decision.Decision != DecisionBlock || !strings.Contains(decision.Reason, "stdin read failed") {
+			t.Fatalf("decision = %+v", decision)
+		}
+		if strings.Contains(decision.Reason, "Pipelock ref") || strings.Contains(decision.Reason, "explain event") {
+			t.Fatalf("timed-out refusal unexpectedly carried a reference: %s", decision.Reason)
+		}
+		if elapsed > timeout {
+			t.Fatalf("runHook took %v, exceeds stdin timeout budget %v", elapsed, timeout)
+		}
+	})
+	if _, err := os.Stat(filepath.Join(dir, "audit.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("timed-out refusal unexpectedly created audit log: %v", err)
 	}
 }

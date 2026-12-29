@@ -26,6 +26,11 @@ import (
 // the 10 seconds that setup configures.
 const Deadline = 2 * time.Second
 
+// diagReserve reserves a slice of Deadline for writing the best-effort failure
+// diagnostic to Stderr so a stalled pipe can never delay refusal delivery past
+// Deadline while writable stderr still receives the warning after a write timeout.
+const diagReserve = 50 * time.Millisecond
+
 var (
 	errRecordingOff = errors.New("hook recording is off")
 	errNoRequestID  = errors.New("no reference ID could be created")
@@ -33,9 +38,10 @@ var (
 
 // Recorder appends one hook's refusals to the audit log.
 type Recorder struct {
-	Stderr io.Writer
-	Client string
-	Tool   string // a fixed name; agent-supplied names may carry data
+	Context context.Context // optional caller budget; defaults to context.Background()
+	Stderr  io.Writer
+	Client  string
+	Tool    string // a fixed name; agent-supplied names may carry data
 
 	Write func(path string, refusal audit.HookRefusal) error // nil outside tests
 }
@@ -48,8 +54,20 @@ type Record struct {
 
 // Record writes the refusal under a new request ID when logging keeps blocked
 // events in a file. loadLogging runs inside the deadline because reading a
-// config can stall on the same disk. A failure is reported on Stderr only.
+// config can stall on the same disk. A failure is reported on Stderr only,
+// best-effort within the recording deadline so a stalled pipe cannot delay the
+// refusal.
 func (r Recorder) Record(refusal audit.HookRefusal, loadLogging func() config.LoggingConfig) Record {
+	parent := r.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return Record{Failed: true}
+	}
+	recordCtx, cancelRecord := context.WithTimeout(parent, Deadline)
+	defer cancelRecord()
+
 	refusal.RequestID = receiptcontent.NewRequestID()
 	refusal.Client = r.Client
 	refusal.Tool = r.Tool
@@ -57,7 +75,9 @@ func (r Recorder) Record(refusal audit.HookRefusal, loadLogging func() config.Lo
 	if write == nil {
 		write = appendRefusal
 	}
-	err := withinDeadline(func(ctx context.Context) error {
+	writeCtx, cancelWrite := context.WithTimeout(recordCtx, Deadline-diagReserve)
+	defer cancelWrite()
+	err := withinDeadline(writeCtx, func(ctx context.Context) error {
 		logging := loadLogging()
 		if err := ctx.Err(); err != nil {
 			return err
@@ -74,17 +94,37 @@ func (r Recorder) Record(refusal audit.HookRefusal, loadLogging func() config.Lo
 		return Record{}
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(r.Stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
+		writeDiagnosticBestEffort(recordCtx, r.Stderr, fmt.Sprintf("pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err))
 		return Record{Failed: true}
 	}
 	return Record{ID: refusal.RequestID}
 }
 
+// writeDiagnosticBestEffort writes msg to w within diagReserve and recordCtx's
+// remaining deadline so a stalled stderr pipe never blocks refusal delivery.
+func writeDiagnosticBestEffort(recordCtx context.Context, w io.Writer, msg string) {
+	if w == nil || recordCtx.Err() != nil {
+		return
+	}
+	diagCtx, cancel := context.WithTimeout(recordCtx, diagReserve)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			_ = recover()
+			close(done)
+		}()
+		_, _ = io.WriteString(w, msg)
+	}()
+	select {
+	case <-done:
+	case <-diagCtx.Done():
+	}
+}
+
 // withinDeadline stops waiting for a stuck disk, so the client always gets
 // the refusal. A client that hears nothing in time may run the tool call.
-func withinDeadline(write func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), Deadline)
-	defer cancel()
+func withinDeadline(ctx context.Context, write func(context.Context) error) error {
 	done := make(chan error, 1)
 	go func() {
 		defer func() {

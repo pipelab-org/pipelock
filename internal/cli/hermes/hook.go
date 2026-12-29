@@ -156,12 +156,17 @@ func runHook(ctx context.Context, cmd *cobra.Command, configFile string) error {
 	stdout := cmd.OutOrStdout()
 	stderr := cmd.ErrOrStderr()
 
-	recorder := hookRecorder{stderr: stderr, configFile: configFile, tool: hookToolOther}
+	recorder := hookRecorder{ctx: ctx, stderr: stderr, configFile: configFile, tool: hookToolOther}
 
 	raw, err := readAllWithCtx(ctx, cmd.InOrStdin(), maxHookPayloadBytes)
 	if err != nil {
-		return emitDecision(stdout, recorder.referenceInput(
-			blockDecision(fmt.Sprintf("pipelock hermes hook: stdin read failed: %v", err)), "the hook input could not be read"))
+		decision := blockDecision(fmt.Sprintf("pipelock hermes hook: stdin read failed: %v", err))
+		if ctx.Err() != nil {
+			// The invocation deadline has already elapsed; emit the fail-closed
+			// block immediately instead of waiting on a config or audit write.
+			return emitDecision(stdout, decision)
+		}
+		return emitDecision(stdout, recorder.referenceInput(decision, "the hook input could not be read"))
 	}
 	if len(raw) == 0 {
 		return emitDecision(stdout, recorder.referenceInput(
