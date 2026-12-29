@@ -904,20 +904,31 @@ func TestPreflightPipelockConfigRequiresForwarding(t *testing.T) {
 }
 
 func TestRunInstall_CustomPortWithDefaultListener(t *testing.T) {
-	for _, dryRun := range []bool{true, false} {
-		t.Run(fmt.Sprintf("dry-run=%t", dryRun), func(t *testing.T) {
-			env, runner, _ := newPreflightInstallEnv(t)
-			env.proxyPort = 9432
-			src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
-			err := runInstall(t.Context(), env, installOpts{configSource: src, proxyPort: 9432, dryRun: dryRun})
-			if err == nil || !strings.Contains(err.Error(), "fetch_proxy.listen") ||
-				!strings.Contains(err.Error(), "9432") || !strings.Contains(err.Error(), "8888") {
-				t.Fatalf("expected both ports and the setting to change, got %v", err)
-			}
-			if len(runner.calls) != 0 {
-				t.Fatalf("ran commands before refusal: %+v", runner.calls)
-			}
-		})
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "omitted", body: "forward_proxy:\n  enabled: true\n"},
+		{name: "blank_listen", body: "forward_proxy:\n  enabled: true\nfetch_proxy:\n  listen: \"\"\n"},
+		{name: "null_listen", body: "forward_proxy:\n  enabled: true\nfetch_proxy:\n  listen: null\n"},
+		{name: "null_section", body: "forward_proxy:\n  enabled: true\nfetch_proxy: null\n"},
+	}
+	for _, tc := range cases {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/dry-run=%t", tc.name, dryRun), func(t *testing.T) {
+				env, runner, _ := newPreflightInstallEnv(t)
+				env.proxyPort = 9432
+				src := writePreflightConfig(t, "candidate.yaml", tc.body)
+				err := runInstall(t.Context(), env, installOpts{configSource: src, proxyPort: 9432, dryRun: dryRun})
+				if err == nil || !strings.Contains(err.Error(), "fetch_proxy.listen") ||
+					!strings.Contains(err.Error(), "9432") || !strings.Contains(err.Error(), "8888") {
+					t.Fatalf("expected both ports and the setting to change, got %v", err)
+				}
+				if len(runner.calls) != 0 {
+					t.Fatalf("ran commands before refusal: %+v", runner.calls)
+				}
+			})
+		}
 	}
 }
 
@@ -938,6 +949,7 @@ func TestRunInstall_ForwardProxyPreflight(t *testing.T) {
 		{"invalid boolean", "forward_proxy:\n  enabled: definitely\n", "parse config"},
 		{"duplicate", "forward_proxy:\n  enabled: true\n  enabled: false\n", "parse config"},
 		{"different port", "forward_proxy:\n  enabled: true\nfetch_proxy:\n  listen: 127.0.0.1:9432\nmetrics_listen: 127.0.0.1:9091\n", "--proxy-port 9432"},
+		{"blank listen default port", "forward_proxy:\n  enabled: true\nfetch_proxy:\n  listen: \"\"\nmetrics_listen: 127.0.0.1:9091\n", ""},
 		{"true", "forward_proxy:\n  enabled: true\nmetrics_listen: 127.0.0.1:9091\n", ""},
 	}
 	for _, tc := range tests {
