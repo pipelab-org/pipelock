@@ -32,6 +32,7 @@ func (p *Proxy) authorizeForward(
 		return nil
 	}
 	request.AuthorityRef = ref
+	request.Actor = policyAgent(ctx, request.Actor)
 	result, err := authority.Evaluate(ctx, p.authorityVerifier, request, carrierErr)
 	if p.logger != nil {
 		p.logger.LogAuthorityVerification(auditCtx, audit.NewAuthorityVerification(

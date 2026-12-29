@@ -1168,7 +1168,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       policyAgent(r.Context(), agent),
+		Actor:       agent,
 		Action:      string(receipt.ActionDelegate),
 		Destination: targetURL,
 	}, actx, TransportWS); err != nil {

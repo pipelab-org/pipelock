@@ -663,7 +663,10 @@ func TestRedactedAgentNameKeepsItsAddressAllowlist(t *testing.T) {
 					t.Fatalf("agent %q: allowed = %t, want %t\n%s", agent, got, want, logs.String())
 				}
 				// A build with agent profiles recognizes _default and shows it.
-				if want && !strings.Contains(logs.String(), `"agent_auth":"matched"`) && (!strings.Contains(logs.String(), redactedAgentName) || strings.Contains(logs.String(), `"agent":"_default"`)) {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+				r.Header.Set(AgentHeader, agent)
+				_, id := p.resolveAgentFromRequest(r)
+				if want && id.Auth == envelope.ActorAuthSelfDeclared && (!strings.Contains(logs.String(), redactedAgentName) || strings.Contains(logs.String(), `"agent":"_default"`)) {
 					t.Fatalf("audit log:\n%s", logs.String())
 				}
 			}

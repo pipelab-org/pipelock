@@ -874,7 +874,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		}
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       policyAgent(r.Context(), agent),
+		Actor:       agent,
 		Action:      string(receipt.ActionRead),
 		Destination: target,
 	}, targetCtx, TransportConnect); err != nil {
@@ -2754,7 +2754,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       policyAgent(r.Context(), agent),
+		Actor:       agent,
 		Action:      string(receipt.ClassifyHTTP(r.Method)),
 		Destination: targetURL,
 	}, actx, TransportForward); err != nil {

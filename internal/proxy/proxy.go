@@ -6934,7 +6934,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       policyAgent(r.Context(), agent),
+		Actor:       agent,
 		Action:      string(receipt.ActionRead),
 		Destination: targetURL,
 	}, actx, TransportFetch); err != nil {
