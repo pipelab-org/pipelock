@@ -152,9 +152,9 @@ type AgentIdentity struct {
 	Auth            envelope.ActorAuth // how the identity was determined (bound/matched/self-declared)
 	SelectionMethod string             `json:"-"` // unsigned diagnostic only, independent of Auth
 
-	// ContractName selects contract rules when Name is a placeholder. It may hold
-	// a secret, so never show it.
-	ContractName string `json:"-"`
+	// PolicyName selects contract rules and authority grants when Name is a
+	// placeholder. It may hold a secret, so never show it.
+	PolicyName string `json:"-"`
 }
 
 // ProfileDefault is the reserved name for the default agent profile.

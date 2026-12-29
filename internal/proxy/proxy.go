@@ -78,10 +78,10 @@ const (
 	ctxKeyClientIP contextKey = iota
 	ctxKeyRequestID
 	ctxKeyAgent
-	ctxKeyContractAgent // see contractAgent
-	ctxKeyAgentAuth     // provenance grade for ctxKeyAgent (envelope.ActorAuth)
-	ctxKeyAgentConfig   // per-agent resolved config for redirect scanning
-	ctxKeyAgentScanner  // per-agent resolved scanner for redirect scanning
+	ctxKeyPolicyAgent  // see policyAgent
+	ctxKeyAgentAuth    // provenance grade for ctxKeyAgent (envelope.ActorAuth)
+	ctxKeyAgentConfig  // per-agent resolved config for redirect scanning
+	ctxKeyAgentScanner // per-agent resolved scanner for redirect scanning
 	ctxKeyAgentContractLoader
 	ctxKeyIssuerRuntime
 	ctxKeyCorrelation // vetted emit.correlation_header tag (audit.CorrelationID)
@@ -648,7 +648,7 @@ func withResolvedAgent(ctx context.Context, id edition.AgentIdentity, resolved *
 	if verified, _ := ctx.Value(verifiedChildCredentialKey{}).(bool); verified {
 		a = a.WithChildProxyCredential()
 	}
-	return withAgentProvenance(withContractAgent(ctx, id), id.Auth, a)
+	return withAgentProvenance(withPolicyAgent(ctx, id), id.Auth, a)
 }
 
 func withAgentProvenance(ctx context.Context, auth envelope.ActorAuth, a edition.Attribution) context.Context {
@@ -1482,7 +1482,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			gate, gateErr := EvaluateGate(ContractGateInput{
 				Loader:          contractLoader,
-				Agent:           contractAgent(req.Context(), agentName),
+				Agent:           policyAgent(req.Context(), agentName),
 				URL:             redirectURL,
 				Method:          req.Method,
 				EffectiveAction: scannerVerdictForGate(scannerMatched),
@@ -3763,7 +3763,7 @@ func (p *Proxy) resolveAgentFromRequest(r *http.Request) (*edition.ResolvedAgent
 		return &resolved, *p.childForwardIdentity
 	}
 	resolved, id := p.editionPtr.Load().ResolveAgent(r.Context(), r)
-	return resolved, withoutSecretName(r, id, p.scannerPtr.Load(), profileScanner(resolved))
+	return resolved, withoutSecretName(r, id, p.scannerPtr.Load(), profileScanner(resolved), false)
 }
 
 // resolveAgentRuntimeFromRequest snapshots the request's resolved agent state
@@ -6887,7 +6887,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            contractAgent(r.Context(), agent),
+		Agent:            policyAgent(r.Context(), agent),
 		URL:              targetURL,
 		Method:           http.MethodGet,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
@@ -6934,7 +6934,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       agent,
+		Actor:       policyAgent(r.Context(), agent),
 		Action:      string(receipt.ActionRead),
 		Destination: targetURL,
 	}, actx, TransportFetch); err != nil {

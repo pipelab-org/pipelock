@@ -116,12 +116,12 @@ const (
 // because the request then goes through with the name in its log lines. A name
 // that is too long or that no scanner could check is replaced too.
 //
-// The original name still selects contract rules, so hiding it cannot change which
-// contract applies.
+// The original name still selects contract rules and authority grants, so hiding it
+// changes neither.
 //
-// The caller holds the reload lock, or the scanners in use, so a reload cannot
-// close them during the check.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
+// The caller holds the reload lock, so a reload cannot close the scanners during
+// the check. baseHeld means that the caller already holds base in use.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner, baseHeld bool) edition.AgentIdentity {
 	var declared string
 	switch {
 	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
@@ -134,45 +134,48 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile 
 		return id
 	}
 	withheld := id
-	withheld.Name, withheld.ContractName = redactedAgentName, id.Name
+	withheld.Name, withheld.PolicyName = redactedAgentName, id.Name
 	if len(declared) > maxDeclaredAgentName || strings.Trim(id.Name, "-") == reservedAgentName || base == nil {
 		return withheld
 	}
 	// Cleaning a name can cut a secret short, and it can also complete one by
 	// turning another character into an underscore. Check both forms.
 	for _, name := range []string{declared, id.Name} {
-		if !agentNameIsClean(r.Context(), base, name) ||
-			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name) {
+		if !agentNameIsClean(r.Context(), base, name, baseHeld) ||
+			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name, false) {
 			return withheld
 		}
 	}
 	return id
 }
 
-// withContractAgent keeps the name that selects contract rules when the shown name
-// is a placeholder.
-func withContractAgent(ctx context.Context, id edition.AgentIdentity) context.Context {
-	if id.ContractName == "" {
+// withPolicyAgent keeps the name that policy matches on when the shown name is a
+// placeholder.
+func withPolicyAgent(ctx context.Context, id edition.AgentIdentity) context.Context {
+	if id.PolicyName == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, ctxKeyContractAgent, id.ContractName)
+	return context.WithValue(ctx, ctxKeyPolicyAgent, id.PolicyName)
 }
 
-// contractAgent returns the name that selects contract rules. Pass it only to the
-// contract gate: it may hold a secret.
-func contractAgent(ctx context.Context, agent string) string {
-	if name, ok := ctx.Value(ctxKeyContractAgent).(string); ok {
+// policyAgent returns the name that contract rules and authority grants match on.
+// Pass it only to those two: it may hold a secret.
+func policyAgent(ctx context.Context, agent string) string {
+	if name, ok := ctx.Value(ctxKeyPolicyAgent).(string); ok {
 		return name
 	}
 	return agent
 }
 
-func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string) bool {
-	release, ok := sc.BeginUse()
-	if !ok {
-		return false
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string, held bool) bool {
+	// A retiring scanner refuses new users, and an existing hold still protects it.
+	if !held {
+		release, ok := sc.BeginUse()
+		if !ok {
+			return false
+		}
+		defer release()
 	}
-	defer release()
 	result := sc.ScanTextForDLPQuiet(ctx, name)
 	return result.Clean && len(result.InformationalMatches) == 0
 }

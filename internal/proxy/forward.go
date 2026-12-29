@@ -789,7 +789,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            contractAgent(r.Context(), agent),
+		Agent:            policyAgent(r.Context(), agent),
 		URL:              contractURL,
 		Method:           http.MethodConnect,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
@@ -874,7 +874,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		}
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       agent,
+		Actor:       policyAgent(r.Context(), agent),
 		Action:      string(receipt.ActionRead),
 		Destination: target,
 	}, targetCtx, TransportConnect); err != nil {
@@ -1290,7 +1290,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			ClientIP:           clientIP,
 			RequestID:          requestID,
 			Agent:              agent,
-			contractAgent:      contractAgent(r.Context(), agent),
+			policyAgent:        policyAgent(r.Context(), agent),
 			Profile:            id.Profile,
 			ActorAuth:          id.Auth,
 			attribution:        AttributionFromContext(r.Context()),
@@ -2701,7 +2701,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            contractAgent(r.Context(), agent),
+		Agent:            policyAgent(r.Context(), agent),
 		URL:              targetURL,
 		Method:           r.Method,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
@@ -2754,7 +2754,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := p.authorizeForward(r.Context(), authorityRef, authorityCarrierErr, authority.Request{
-		Actor:       agent,
+		Actor:       policyAgent(r.Context(), agent),
 		Action:      string(receipt.ClassifyHTTP(r.Method)),
 		Destination: targetURL,
 	}, actx, TransportForward); err != nil {

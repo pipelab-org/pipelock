@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/authority"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
@@ -179,7 +180,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 			want = redactedAgentName
 		}
 		resolved, forwardID := p.resolveAgentFromRequest(r)
-		reverseID := reverse.resolveAgentIdentity(r, cfg, ed)
+		reverseID := reverse.resolveAgentIdentity(r, reverseRuntimeSnapshot{cfg: cfg, sc: p.ScannerPtr().Load(), edition: ed}, true)
 		if resolved != ed.resolved || forwardID.Name != want || reverseID.Name != want {
 			t.Fatalf("forward name=%q reverse name=%q want=%q; profile selection preserved=%t",
 				forwardID.Name, reverseID.Name, want, resolved == ed.resolved)
@@ -210,7 +211,7 @@ func TestAllowedRequestKeepsAgentNameSecretOutOfTheAuditLog(t *testing.T) {
 	})
 	sent := "view=details&agent=" + secret + "&a=1"
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?"+sent, nil)
-	if id := rp.resolveAgentIdentity(r, cfg, nil); id.Name != redactedAgentName {
+	if id := rp.resolveAgentIdentity(r, reverseRuntimeSnapshot{cfg: cfg, sc: p.ScannerPtr().Load()}, true); id.Name != redactedAgentName {
 		t.Fatalf("name = %q", id.Name)
 	}
 	w := httptest.NewRecorder()
@@ -234,30 +235,30 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
 	id := edition.ResolveAgentIdentity(r, nil, "", false)
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("canceled inspection kept the name")
 	}
 	r = r.WithContext(t.Context())
 	sc.Close()
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("closed scanner kept the name")
 	}
 	active.Store(nil)
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("missing scanner kept the name")
 	}
 	profileSc := scanner.MustNew(cfg)
 	defer profileSc.Close()
-	if got := withoutSecretName(r, id, nil, profileSc); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, nil, profileSc, false); got.Name != redactedAgentName {
 		t.Fatal("missing base scanner beside profile scanner kept the name")
 	}
 	liveSc := scanner.MustNew(cfg)
 	defer liveSc.Close()
-	if got := withoutSecretName(r, id, liveSc, profileSc); got.Name != id.Name {
+	if got := withoutSecretName(r, id, liveSc, profileSc, false); got.Name != id.Name {
 		t.Fatalf("two live scanners changed the name to %q", got.Name)
 	}
 	profileSc.Close()
-	if got := withoutSecretName(r, id, liveSc, profileSc); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, liveSc, profileSc, false); got.Name != redactedAgentName {
 		t.Fatal("closed profile scanner beside a live base scanner kept the name")
 	}
 }
@@ -316,11 +317,15 @@ func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.
 	}
 }
 
-// A reload can close the scanners of a request's snapshot before the name is
-// checked. The name selects contract rules, so an ordinary one must stay.
-func TestReverseAgentNameSurvivesAReloadedSnapshot(t *testing.T) {
+// A reload can retire the scanners of a request that is under way. Its own rules
+// still decide, and an ordinary name stays.
+func TestReverseAgentNameSurvivesAReload(t *testing.T) {
 	cfg := reverseTestConfig()
-	open := func() *scanner.Scanner {
+	strict := reverseTestConfig()
+	strict.DLP.Patterns = append(strict.DLP.Patterns, config.DLPPattern{
+		Name: "removed by the reload", Regex: "fixture-old-[0-9]+", Severity: config.SeverityHigh,
+	})
+	open := func(cfg *config.Config) *scanner.Scanner {
 		sc := scanner.MustNew(cfg)
 		t.Cleanup(sc.Close)
 		return sc
@@ -328,17 +333,40 @@ func TestReverseAgentNameSurvivesAReloadedSnapshot(t *testing.T) {
 	ed := func(profile *scanner.Scanner) edition.Edition {
 		return agentNameProfileEdition{resolved: &edition.ResolvedAgent{Config: cfg, Scanner: profile}}
 	}
-	retired := open()
-	retired.Close()
+	old, oldProfile := open(strict), open(cfg)
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(strict)
 	var base atomic.Pointer[scanner.Scanner]
-	base.Store(open())
+	base.Store(old)
 	var current atomic.Pointer[editionSnapshot]
-	current.Store(&editionSnapshot{Edition: ed(open())})
-	rp := &ReverseProxyHandler{scPtr: &base, editionPtr: &current, reloadMu: new(sync.RWMutex)}
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
-	r.Header.Set(AgentHeader, "ordinary-worker")
-	if id := rp.resolveAgentIdentity(r, cfg, ed(retired)); id.Name != "ordinary-worker" {
-		t.Fatalf("name = %q", id.Name)
+	current.Store(&editionSnapshot{Edition: ed(oldProfile)})
+	rp := &ReverseProxyHandler{cfgPtr: &cfgPtr, scPtr: &base, editionPtr: &current, reloadMu: new(sync.RWMutex)}
+	snap, release, ok := rp.snapshotAndAcquire()
+	if !ok {
+		t.Fatal("could not hold the scanner")
+	}
+	base.Store(open(cfg))
+	current.Store(&editionSnapshot{Edition: ed(open(cfg))})
+	oldProfile.Close()
+	closed := make(chan struct{})
+	go func() {
+		old.Close()
+		close(closed)
+	}()
+	defer func() {
+		release()
+		<-closed
+	}()
+	waitForClosed(t, old, "held base scanner")
+	for name, want := range map[string]string{
+		"ordinary-worker":      "ordinary-worker",
+		"fixture-old-" + "127": redactedAgentName,
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		r.Header.Set(AgentHeader, name)
+		if id := rp.resolveAgentIdentity(r, snap, ok); id.Name != want {
+			t.Fatalf("name %q became %q, want %q", name, id.Name, want)
+		}
 	}
 }
 
@@ -356,6 +384,31 @@ func TestRedactedAgentNameIsReservedInSignedLabels(t *testing.T) {
 	}
 }
 
+// warnedNameProxy only warns about names like fixture-warn-1, so nothing but policy
+// refuses a request that carries one.
+func warnedNameProxy(t *testing.T, cfgMod func(*config.Config)) (string, *Proxy, *auditLogBuffer, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "http://evil.example.com/v1/chat", http.StatusFound)
+	}))
+	t.Cleanup(backend.Close)
+	logger, logs, _ := identityAuditLogger(t)
+	addr, p, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+		cfg.WebSocketProxy.Enabled = true
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name: "test warning", Regex: "fixture-warn-[0-9]+", Severity: config.SeverityHigh, Action: config.ActionWarn,
+		})
+		if cfgMod != nil {
+			cfgMod(cfg)
+		}
+	})
+	t.Cleanup(cleanup)
+	installForwardTestDialer(p, backend.Listener.Addr().String())
+	return addr, p, logs, &hits
+}
+
 // Contract rules are selected by agent name. Hiding a name must not switch off the
 // rules that refuse its requests.
 func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
@@ -363,28 +416,6 @@ func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
 	loader := func(t *testing.T) *contractruntime.Loader {
 		return testContractLoaderFor(t, secret, contractruntime.ModeLive,
 			contractruntimetest.HTTPEnforceRule("r-chat", "api.example.com", "/v1/chat", http.MethodGet))
-	}
-	setup := func(t *testing.T, cfgMod func(*config.Config)) (string, *Proxy, *auditLogBuffer, *atomic.Int32) {
-		t.Helper()
-		var hits atomic.Int32
-		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			http.Redirect(w, r, "http://evil.example.com/v1/chat", http.StatusFound)
-		}))
-		t.Cleanup(backend.Close)
-		logger, logs, _ := identityAuditLogger(t)
-		addr, p, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
-			cfg.WebSocketProxy.Enabled = true
-			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
-				Name: "test warning", Regex: "fixture-warn-[0-9]+", Severity: config.SeverityHigh, Action: config.ActionWarn,
-			})
-			if cfgMod != nil {
-				cfgMod(cfg)
-			}
-		})
-		t.Cleanup(cleanup)
-		installForwardTestDialer(p, backend.Listener.Addr().String())
-		return addr, p, logs, &hits
 	}
 	check := func(t *testing.T, status int, reason string, logs *auditLogBuffer) {
 		t.Helper()
@@ -413,7 +444,7 @@ func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, p, logs, hits := setup(t, nil)
+			_, p, logs, hits := warnedNameProxy(t, nil)
 			p.contractLoaderPtr.Store(loader(t))
 			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.address, nil)
 			r.Header.Set(AgentHeader, secret)
@@ -427,7 +458,7 @@ func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
 	}
 	t.Run("intercepted request", func(t *testing.T) {
 		sniOff := false
-		addr, p, logs, _ := setup(t, func(cfg *config.Config) {
+		addr, p, logs, _ := warnedNameProxy(t, func(cfg *config.Config) {
 			cfg.TLSInterception.Enabled = true
 			cfg.TLSInterception.MaxResponseBytes = 1 << 20
 			cfg.ForwardProxy.SNIVerification = &sniOff
@@ -468,4 +499,61 @@ func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
 		_ = resp.Body.Close()
 		check(t, resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), logs)
 	})
+}
+
+// Authority grants name an agent too. A grant for the original name must still match.
+func TestRedactedAgentNameKeepsItsAuthority(t *testing.T) {
+	secret := "fixture-warn-" + "127"
+	for transport, tc := range map[string]struct {
+		method, address string
+		handler         func(*Proxy) http.HandlerFunc
+	}{
+		TransportFetch:   {address: "/fetch?url=http://api.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleFetch }},
+		TransportForward: {address: "http://api.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleForwardHTTP }},
+		TransportConnect: {method: http.MethodConnect, address: "//api.example.com:443", handler: func(p *Proxy) http.HandlerFunc { return p.handleConnect }},
+		// The grant is checked after the upgrade, which needs a real connection.
+		TransportWS: {},
+	} {
+		t.Run(transport, func(t *testing.T) {
+			_, p, logs, _ := warnedNameProxy(t, nil)
+			actor := make(chan string, 1)
+			p.authorityVerifier = proxyAuthorityVerifierFunc(func(_ context.Context, request authority.Request) authority.Result {
+				actor <- request.Actor
+				return authority.Result{Decision: authority.DecisionDeny, Reason: authority.ReasonActionMismatch}
+			})
+			header := http.Header{AgentHeader: {secret}, authority.HTTPHeader: {"grant"}}
+			if transport == TransportWS {
+				srv := newIPv4Server(t, http.HandlerFunc(p.handleWebSocket))
+				defer srv.Close()
+				conn, err := dialWSConnWithHeader(srv.Listener.Addr().String(), "api.example.com", header)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+				if frame, err := io.ReadAll(conn); err != nil || !strings.Contains(string(frame), string(blockreason.AuthorityMismatch)) {
+					t.Fatalf("close frame = %q, error %v", frame, err)
+				}
+			} else {
+				r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.address, nil)
+				r.Header = header
+				w := httptest.NewRecorder()
+				tc.handler(p)(w, r)
+				if got := w.Header().Get(blockreason.HeaderReason); got != string(blockreason.AuthorityMismatch) {
+					t.Fatalf("status = %d, reason = %q", w.Code, got)
+				}
+			}
+			select {
+			case got := <-actor:
+				if got != secret {
+					t.Fatalf("the grant was checked for agent %q", got)
+				}
+			default:
+				t.Fatal("the grant was not checked")
+			}
+			if got := logs.String(); !strings.Contains(got, redactedAgentName) || strings.Contains(got, secret) {
+				t.Fatalf("audit log:\n%s", got)
+			}
+		})
+	}
 }

@@ -342,24 +342,24 @@ func (rp *ReverseProxyHandler) currentEdition() edition.Edition {
 	return nil
 }
 
-// resolveAgentIdentity names the agent from the request's own snapshot. It
-// checks the name with the current scanners under the reload lock, because a
-// reload may already be closing those of the snapshot.
-func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
-	id := rp.resolveDeclaredAgentIdentity(r, cfg, ed)
+// resolveAgentIdentity names the agent from the request's own snapshot and checks
+// the name with the scanner that the request holds. The profile's scanner is not
+// held and a reload may be closing it, so the current one is read under the lock.
+func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, snap reverseRuntimeSnapshot, held bool) edition.AgentIdentity {
+	id := rp.resolveDeclaredAgentIdentity(r, snap.cfg, snap.edition)
 	if rp.reloadMu != nil {
 		rp.reloadMu.RLock()
 		defer rp.reloadMu.RUnlock()
 	}
 	var base, profile *scanner.Scanner
-	if rp.scPtr != nil {
-		base = rp.scPtr.Load()
+	if held {
+		base = snap.sc
 	}
 	if current := rp.currentEdition(); current != nil {
 		resolved, _ := current.ResolveAgent(r.Context(), r)
 		profile = profileScanner(resolved)
 	}
-	return withoutSecretName(r, id, base, profile)
+	return withoutSecretName(r, id, base, profile, held)
 }
 
 func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
@@ -939,7 +939,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	agentAuth := agentAuthFromContext(r.Context())
 	resolvedIdentity := edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	if agent == "" {
-		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition)
+		resolvedIdentity = rp.resolveAgentIdentity(r, snap, scOK)
 		agent = resolvedIdentity.Name
 		agentAuth = string(resolvedIdentity.Auth)
 	}
@@ -1030,7 +1030,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// bound agent.
 	// The resolver supplies attribution here. The reverse route applies its
 	// own configuration even if that resolver recognized a named profile.
-	provenance := withAgentProvenance(withContractAgent(r.Context(), resolvedIdentity), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	provenance := withAgentProvenance(withPolicyAgent(r.Context(), resolvedIdentity), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
 	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
@@ -1123,7 +1123,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if rp.ks != nil && rp.ks.IsActive() {
 		gate, gateErr := EvaluateGate(ContractGateInput{
 			Loader:           snap.contractLoader,
-			Agent:            contractAgent(r.Context(), agent),
+			Agent:            policyAgent(r.Context(), agent),
 			URL:              targetURL,
 			Method:           r.Method,
 			EffectiveAction:  config.ActionAllow,
@@ -1991,7 +1991,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:          snap.contractLoader,
-		Agent:           contractAgent(r.Context(), agent),
+		Agent:           policyAgent(r.Context(), agent),
 		URL:             targetURL,
 		Method:          r.Method,
 		EffectiveAction: requestEffectiveAction,

@@ -124,11 +124,11 @@ type InterceptContext struct {
 	ClientIP  string
 	RequestID string
 	Agent     string
-	// contractAgent selects contract rules; see the function of that name.
-	contractAgent string
-	Profile       string
-	ActorAuth     envelope.ActorAuth
-	attribution   edition.Attribution
+	// policyAgent is what contract rules match on; see the function of that name.
+	policyAgent string
+	Profile     string
+	ActorAuth   envelope.ActorAuth
+	attribution edition.Attribution
 	// Correlation is the vetted emit.correlation_header tag from the CONNECT
 	// request. Tunnel-level events carry it; each inner request uses its own
 	// header value when present and falls back to this one otherwise.
@@ -987,7 +987,7 @@ func newInterceptHandler(
 				// never branch on the verdict - kill switch always wins.
 				if gate, gateErr := EvaluateGate(ContractGateInput{
 					Loader:           interceptContractLoader(ic),
-					Agent:            cmp.Or(ic.contractAgent, ic.Agent),
+					Agent:            cmp.Or(ic.policyAgent, ic.Agent),
 					URL:              targetURL,
 					Method:           r.Method,
 					EffectiveAction:  config.ActionAllow,
@@ -2434,7 +2434,7 @@ func newInterceptHandler(
 
 		gate, gateErr := EvaluateGate(ContractGateInput{
 			Loader:          interceptContractLoader(ic),
-			Agent:           cmp.Or(ic.contractAgent, ic.Agent),
+			Agent:           cmp.Or(ic.policyAgent, ic.Agent),
 			URL:             targetURL,
 			Method:          r.Method,
 			EffectiveAction: scannerVerdictForGate(hasFinding),
