@@ -473,8 +473,9 @@ func HeaderPairForDLP(name, value string) (string, string) {
 }
 
 // SplitAWSAccessKeyIDs returns the key IDs split over values that follow one
-// another. A key that one value holds is not among them. It reads the values
-// once and decodes nothing, so a caller can try several orders.
+// another. Neither a key that one value holds nor the value "asia" beside one
+// other value is among them: the second is a region beside an ID. It reads the
+// values once and decodes nothing, so a caller can try several orders.
 func SplitAWSAccessKeyIDs(values []string) []string {
 	if len(values) < 2 {
 		return nil
@@ -483,9 +484,12 @@ func SplitAWSAccessKeyIDs(values []string) []string {
 	if len(joined) == 0 {
 		return nil
 	}
-	for _, value := range values {
+	for i, value := range values {
 		for id := range awsKeyIDsIn(value, false) {
 			delete(joined, id)
+		}
+		if i > 0 && strings.EqualFold(values[i-1], "ASIA") {
+			delete(joined, values[i-1]+value)
 		}
 	}
 	return slices.Sorted(maps.Keys(joined))

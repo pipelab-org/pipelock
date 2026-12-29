@@ -4929,6 +4929,8 @@ func TestScanRequestBody_AWSKeySplitOverFields(t *testing.T) {
 		"first half only":      {map[string]any{"messages": []any{message("Entry 1: totals"), message(key[:10]), message("nothing")}, "max_tokens": 64}, false},
 		"inside longer values": {map[string]any{"x": []string{"HELLO7" + key[:10], key[10:] + "9WORLD"}}, false},
 		"regions":              {map[string]any{"region": "Asia", "segment": "Enterprise", "tier": "Customers"}, false},
+		"region beside a code": {map[string]any{"market": "ASIA", "sku": "A1B2C3D4E5F6G7H8"}, false},
+		"region beside an ID":  {map[string]any{"region": "asia", "span_id": "a1b2c3d4e5f6a7b8"}, false},
 		"word list":            {map[string]any{"x": []string{"asia", "europe", "africa", "oceania", "america"}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
