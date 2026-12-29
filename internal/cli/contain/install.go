@@ -150,6 +150,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		ctx = context.Background()
 	}
 	env.archivedBackups = make(map[string][]string)
+	env.chownedFiles = nil
 	env.serviceBinaryChanged = false
 	env.serviceConfigChanged = false
 	env.serviceFilesChanged = false
@@ -2549,6 +2550,12 @@ func setProxyOwnership(env *installEnv, root string, uid, gid int, changed *[]in
 			if access.pending() {
 				access.rememberEvidence(env, p)
 				*changed = append(*changed, installedOwnerChange{p, access})
+				if info.Mode().IsRegular() {
+					if env.chownedFiles == nil {
+						env.chownedFiles = make(map[string]bool)
+					}
+					env.chownedFiles[p] = true
+				}
 			}
 		}
 		if err := env.chown(p, uid, gid); err != nil {

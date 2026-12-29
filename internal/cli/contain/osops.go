@@ -247,6 +247,8 @@ type installEnv struct {
 	displayNumber                    int
 	preflightBinaryHash              string
 	archivedBackups                  map[string][]string
+	// Ownership undo needs the original file at each of these paths.
+	chownedFiles map[string]bool
 
 	// A failed systemctl enable can still alter the unit's enabled state.
 	nftPersistEnableAttempted bool
@@ -611,8 +613,8 @@ func retryFailedWriteRestores(env *installEnv) error {
 // backupCurrentToBak ensures path.bak contains path's current content. If a
 // prior path.bak exists and differs, it is rotated to
 // path.bak.archived-<RFC3339 UTC timestamp> first so upgrades keep history
-// without blocking reinstall. If the existing backup already equals the
-// current file, it is left in place and the caller can overwrite/remove path.
+// without blocking reinstall. A matching backup can stand in for the
+// current file only if neither needs its original ownership restored.
 func backupCurrentToBak(env *installEnv, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	// A new write supersedes any restore this attempt already made.
@@ -678,7 +680,9 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	if err != nil {
 		return "", fmt.Errorf("read backup %s: %w", bak, err)
 	}
-	if bytesEqual(bakData, current) {
+	// Reusing an equal backup would move it over the original on undo.
+	// Keep both files when the ownership step recorded either one.
+	if bytesEqual(bakData, current) && !env.chownedFiles[bak] && !env.chownedFiles[strings.TrimSuffix(bak, ".bak")] {
 		return "", nil
 	}
 	archive, err := nextBackupArchivePath(env, bak, backupArchiveNow())

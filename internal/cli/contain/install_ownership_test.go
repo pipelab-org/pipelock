@@ -142,6 +142,82 @@ func TestInstallOwnershipUndo(t *testing.T) {
 	}
 }
 
+func TestInstallUndoMatchingBundleBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		liveOwned, backupOwned bool
+		failWrite              bool
+	}{
+		{name: "both change"},
+		{name: "only live changes", backupOwned: true},
+		{name: "only backup changes", liveOwned: true},
+		{name: "failed write", failWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			// The write failure exercises both original files even on hosts
+			// without a second group. Only the chown calls are simulated.
+			var proxy int
+			if !tc.failWrite {
+				proxy = installGroupFixture(t, env)
+			}
+			mustWriteFile(t, env.systemCABundlePath, "system\n")
+			mustWriteFile(t, env.caExportPath, "addition\n")
+			paths := []string{env.caBundlePath, env.caBundlePath + ".bak"}
+			before := make([]os.FileInfo, 0, len(paths))
+			groups := []int{os.Getegid(), os.Getegid()}
+			for i, path := range paths {
+				mustWriteFile(t, path, "earlier\n")
+				if (i == 0 && tc.liveOwned) || (i == 1 && tc.backupOwned) {
+					groups[i] = proxy
+					if err := os.Chown(path, -1, proxy); err != nil {
+						t.Fatal(err)
+					}
+				}
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before = append(before, info)
+			}
+			own := stepChownToProxy("config", func(e *installEnv) string { return e.configDir })
+			bundle := stepWriteCombinedCABundle()
+			if changed, err := own.apply(t.Context(), env); err != nil || !changed {
+				t.Fatalf("ownership changed=%t err=%v", changed, err)
+			}
+			if tc.failWrite {
+				interrupted := errors.New("interrupted bundle write")
+				env.writeFile = func(string, []byte, os.FileMode) error { return interrupted }
+				if changed, err := bundle.apply(t.Context(), env); changed || !errors.Is(err, interrupted) {
+					t.Fatalf("failed bundle write changed=%t err=%v", changed, err)
+				}
+			} else {
+				if changed, err := bundle.apply(t.Context(), env); err != nil || !changed {
+					t.Fatalf("bundle changed=%t err=%v", changed, err)
+				}
+				assertFileContents(t, env.caBundlePath, []byte("system\naddition\n"))
+				if err := bundle.undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := own.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			for i, path := range paths {
+				after, err := os.Lstat(path)
+				if err != nil || !os.SameFile(before[i], after) || before[i].Mode() != after.Mode() {
+					t.Fatalf("original file not restored at %s: %v", path, err)
+				}
+				checkInstallGroup(t, path, groups[i])
+				assertFileContents(t, path, []byte("earlier\n"))
+			}
+			if archives := backupArchives(t, env.caBundlePath); len(archives) != 0 {
+				t.Fatalf("unused backup after undo: %v", archives)
+			}
+		})
+	}
+}
+
 func TestInstallUndoAfterBrowserCARotation(t *testing.T) {
 	env, nss := newBrowserCAEnv(t)
 	installGroupFixture(t, env)
