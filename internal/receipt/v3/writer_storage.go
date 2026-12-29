@@ -38,7 +38,7 @@ type writerStorage struct {
 
 func localWriterStorage() writerStorage {
 	return writerStorage{
-		createTemp: func(dir, pattern string) (StreamFile, error) { return os.CreateTemp(dir, pattern) },
+		createTemp: func(dir, pattern string) (StreamFile, error) { return createWriterTemp(dir, pattern) },
 		link:       os.Link,
 		rename:     os.Rename,
 		remove:     os.Remove,
@@ -56,6 +56,7 @@ func makeWriterDirectory(path string, syncDir func(string) error) error {
 			return err
 		}
 	}
+	created := false
 	info, err := os.Stat(path)
 	switch {
 	case err == nil:
@@ -68,11 +69,12 @@ func makeWriterDirectory(path string, syncDir func(string) error) error {
 		if err := os.Mkdir(path, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
+		created = true
 	}
 	// An existing name can be left by a failed parent flush. Confirm it
 	// again before publishing into the directory on a retry.
 	if parent != path {
-		if err := syncDir(parent); err != nil {
+		if err := syncWriterDirectoryParent(parent, created, syncDir); err != nil {
 			return fmt.Errorf("flush parent of receipt directory: %w", err)
 		}
 	}
@@ -84,7 +86,7 @@ func syncWriterFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(file.Sync(), file.Close())
+	return errors.Join(syncOpenedWriterEvidence(file), file.Close())
 }
 
 func writeWriterLine(file StreamFile, line []byte) error {

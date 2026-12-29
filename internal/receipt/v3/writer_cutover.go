@@ -181,7 +181,7 @@ func (w *StreamWriter) cutoverJournal() (string, error) {
 		if journal.NeedsDelimiter {
 			prefix = io.MultiReader(prefix, strings.NewReader("\n"))
 		}
-		if err := w.repairJournal(path, prefix); err != nil {
+		if err := w.repairJournal(path, prefix, file.Close); err != nil {
 			return "", err
 		}
 	}
@@ -196,7 +196,9 @@ func (w *StreamWriter) cutoverJournal() (string, error) {
 	return journal.Digest, nil
 }
 
-func (w *StreamWriter) repairJournal(path string, prefix io.Reader) error {
+// repairJournal replaces path with prefix. release closes the reader of path
+// first: Windows refuses to replace a file that is still open.
+func (w *StreamWriter) repairJournal(path string, prefix io.Reader, release func() error) error {
 	temp, err := w.storage.createTemp(w.dir, writerTempPrefix)
 	if err != nil {
 		return fmt.Errorf("create repaired defer journal: %w", err)
@@ -207,6 +209,9 @@ func (w *StreamWriter) repairJournal(path string, prefix io.Reader) error {
 	}
 	if err := errors.Join(temp.Sync(), temp.Close()); err != nil {
 		return fmt.Errorf("flush repaired defer journal: %w", err)
+	}
+	if err := release(); err != nil {
+		return fmt.Errorf("close torn defer journal: %w", err)
 	}
 	if err := w.storage.rename(temp.Name(), path); err != nil {
 		return fmt.Errorf("replace torn defer journal: %w", err)

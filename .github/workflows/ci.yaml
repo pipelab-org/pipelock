@@ -1863,6 +1863,15 @@ jobs:
       - name: Windows file permissions and deferred journal ownership
         run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
 
+      - name: Signed evidence ownership, required receipts and directory durability
+        shell: pwsh
+        run: |
+          $selection = "TestWindowsEvidence|TestWindowsWriter|TestWindowsRequiredReceiptV3|TestPlatformLegacyRequiredReceipt|TestSyncDirectoryWindows|TestWindowsSyncDirectory|TestEvidenceCeremonyLock|TestRecorderGroupOwnerAllowsOneLiveGroupPerDirectory|TestVerifyPredecessorAEL|TestGappedPredecessorLinkNamesTailAndChainStaysBroken|TestPredecessorProbeFailureIsVisible|TestStreamWriter|TestReceiptGroupAELMatrix|TestCompactStreamNames|TestReservationRefusesBeforeAdvance"
+          go test -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags enterprise -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
 
@@ -1923,6 +1932,15 @@ jobs:
 
       - name: Windows file permissions and deferred journal ownership
         run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
+
+      - name: Signed evidence ownership, required receipts and directory durability
+        shell: pwsh
+        run: |
+          $selection = "TestWindowsEvidence|TestWindowsWriter|TestWindowsRequiredReceiptV3|TestPlatformLegacyRequiredReceipt|TestSyncDirectoryWindows|TestWindowsSyncDirectory|TestEvidenceCeremonyLock|TestRecorderGroupOwnerAllowsOneLiveGroupPerDirectory|TestVerifyPredecessorAEL|TestGappedPredecessorLinkNamesTailAndChainStaysBroken|TestPredecessorProbeFailureIsVisible|TestStreamWriter|TestReceiptGroupAELMatrix|TestCompactStreamNames|TestReservationRefusesBeforeAdvance"
+          go test -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags enterprise -count=1 -run $selection ./internal/recorder ./internal/receipt ./internal/receipt/v3 ./internal/directorysync ./internal/cli/diag ./internal/cli/evidence ./internal/cli/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...

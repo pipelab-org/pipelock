@@ -58,6 +58,12 @@ func evidenceDirFormatHeld(dir os.FileInfo) bool {
 	return false
 }
 
+// DirectoryLockFileName is the empty file that stands in for the evidence
+// directory's own lock on Windows, where a directory can't carry one. It stays
+// in place: unlinking it would let later openers lock a different object. A
+// folder copied from Windows brings it to other platforms.
+const DirectoryLockFileName = "writer-evidence-directory.lock"
+
 var tryAcquireEvidenceCeremonyLock = tryLockEvidenceFileForExpiry
 
 // EvidenceCeremonyLock proves that no recorder is writing in an evidence
@@ -124,12 +130,23 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 // must still name that directory; one swapped in while locking was neither
 // locked nor read.
 func admitLockedEvidenceDir(lock *os.File, info os.FileInfo, path string) error {
-	entries, err := lock.ReadDir(-1)
+	directory, closeDirectory, err := evidenceAdmissionDirectory(lock, path)
+	if err != nil {
+		return err
+	}
+	if closeDirectory {
+		defer func() { _ = directory.Close() }()
+	}
+	openedInfo, err := directory.Stat()
+	if err != nil || !os.SameFile(openedInfo, info) {
+		return errors.Join(errors.New("evidence directory changed while opening it"), err)
+	}
+	entries, err := directory.ReadDir(-1)
 	if err != nil {
 		return fmt.Errorf("checking legacy evidence directory format: %w", err)
 	}
 	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), lock); err != nil {
+	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), directory); err != nil {
 		return err
 	}
 	current, err := os.Stat(filepath.Clean(path))
@@ -237,7 +254,7 @@ func (r *Recorder) releaseEvidenceWriterCeremonyLock() error {
 }
 
 func openEvidenceCeremonyLock(dir string) (*os.File, os.FileInfo, error) {
-	file, err := os.OpenFile(filepath.Clean(dir), os.O_RDONLY|evidenceReadNoFollowFlag, 0)
+	file, err := openEvidenceLockDirectory(dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening evidence directory for receipt ceremony lock: %w", err)
 	}
@@ -250,5 +267,13 @@ func openEvidenceCeremonyLock(dir string) (*os.File, os.FileInfo, error) {
 		_ = file.Close()
 		return nil, nil, errors.New("receipt ceremony lock target is not an evidence directory")
 	}
-	return file, info, nil
+	lock, err := openDirectoryEvidenceLock(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if lock != file {
+		_ = file.Close()
+	}
+	return lock, info, nil
 }

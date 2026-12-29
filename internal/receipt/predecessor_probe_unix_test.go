@@ -49,7 +49,7 @@ func TestStoppedCandidatesOutlastsAnotherProbe(t *testing.T) {
 			release := lockFile(t, candidates[1].latest, syscall.LOCK_EX)
 			t.Cleanup(release)
 			pauses := 0
-			found, err := stoppedCandidates(dir, candidates, verification.Options{}, func(_ verification.Options, round int) error {
+			found, _, err := stoppedCandidates(dir, candidates, verification.Options{}, func(_ verification.Options, round int) error {
 				pauses++
 				if round == releasedIn {
 					release()
@@ -82,7 +82,7 @@ func TestStoppedCandidatesStopsWhenCanceled(t *testing.T) {
 	}
 	t.Cleanup(lockFile(t, path, syscall.LOCK_SH))
 	ctx, cancel := context.WithCancel(t.Context())
-	_, err := stoppedCandidates(filepath.Dir(path), []predecessorCandidate{{session: "live", latest: path}}, verification.Options{Context: ctx}, func(options verification.Options, round int) error {
+	_, _, err := stoppedCandidates(filepath.Dir(path), []predecessorCandidate{{session: "live", latest: path}}, verification.Options{Context: ctx}, func(options verification.Options, round int) error {
 		cancel()
 		return pauseBetweenProbes(options, round)
 	})

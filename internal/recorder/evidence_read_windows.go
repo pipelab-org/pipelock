@@ -18,11 +18,12 @@ const (
 )
 
 func supportsEvidenceCeremonyLock() bool {
-	return false
+	return true
 }
 
-func tryLockEvidenceFileForCeremonyWrite(_ *os.File) error {
-	return nil
+func tryLockEvidenceFileForCeremonyWrite(f *os.File) error {
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, evidencePresenceOffset())
 }
 
 // validateEvidenceFileAccess permits evidence access through the Windows
@@ -31,11 +32,18 @@ func validateEvidenceFileAccess() error {
 	return nil
 }
 
-// Windows has no advisory whole-file lock equivalent to flock here, so the
-// writer-presence lock is a no-op. That is safe on its own: it only means
-// writers advertise nothing.
-func lockEvidenceFileForWrite(_ *os.File) error {
-	return nil
+// Presence uses a byte beyond evidence data. Windows byte locks are mandatory,
+// so locking the data would prevent verifiers and backups from reading it.
+// Keep this range separate from the append and deferred-journal locks.
+func evidencePresenceOffset() *windows.Overlapped {
+	return &windows.Overlapped{OffsetHigh: 0x7ffffffe}
+}
+
+// lockEvidenceFileForWrite advertises a live writer. It waits: another start's
+// probe can hold the byte exclusively for a moment, and failing there would
+// cost the writer its evidence.
+func lockEvidenceFileForWrite(f *os.File) error {
+	return windows.LockFileEx(windows.Handle(f.Fd()), 0, 0, 1, 0, evidencePresenceOffset())
 }
 
 func lockEvidenceAppend(f *os.File) error {
@@ -60,27 +68,37 @@ func unlockEvidenceAppend(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{})
 }
 
-// unlockEvidenceFile mirrors the no-op Windows writer lock.
-func unlockEvidenceFile(_ *os.File) error {
-	return nil
+func unlockEvidenceFile(f *os.File) error {
+	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, evidencePresenceOffset())
 }
 
-// tryLockEvidenceFileForExpiry reports that the exclusive lock could NOT be
-// acquired on Windows.
-//
-// It must never return true here. The caller treats true as "no other process
-// holds this file, so it is safe to delete", and with lockEvidenceFileForWrite
-// a no-op there is nothing on this platform that could contradict that claim.
-// Returning true would therefore let automatic expiry delete a file a live
-// writer is still appending to, with no coordination at all - a fail-open on a
-// destructive path. Refusing the lock makes expiry skip the file instead, which
-// merely retains evidence longer. Retaining too much is recoverable; deleting
-// evidence is not.
-//
-// Real Windows locking via LockFileEx would let expiry run here safely and is
-// the follow-up; until then this fails closed.
-func tryLockEvidenceFileForExpiry(_ *os.File) (bool, error) {
-	return false, nil
+// An overlapping shared lock, including this handle's own lock, refuses the
+// exclusive probe. Never drop presence to emulate flock conversion: expiry
+// could otherwise claim a live writer's file. The only conversion caller uses
+// this probe to trim unused reservations, which may safely remain allocated.
+func tryLockEvidenceFileForExpiry(f *os.File) (bool, error) {
+	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, evidencePresenceOffset())
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func isWriteProtected(err error) bool { return errors.Is(err, windows.ERROR_WRITE_PROTECT) }
+
+// Expiry must retain its exclusive probe through deletion. Go's ordinary
+// OpenFile omits FILE_SHARE_DELETE, which would make its own handle veto it.
+func openEvidenceReadHandle(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}

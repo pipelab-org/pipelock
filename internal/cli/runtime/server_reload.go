@@ -165,6 +165,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			return err
 		}
 	}
+	// After the format check, so a reload that also asks for v3 is told to
+	// restart instead of being told that legacy receipts can't do this here.
+	if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil {
+		if platformErr := requiredStorageSupport(); platformErr != nil {
+			rejectErr := fmt.Errorf("rejected: %w", platformErr)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+			return rejectErr
+		}
+	}
 	if s.receiptWriter != nil {
 		if err := newCfg.ValidateReceiptV3(); err != nil {
 			return err

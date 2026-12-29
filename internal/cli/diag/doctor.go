@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -824,6 +825,17 @@ func formatFileSentryCoverageFailures(coverage filesentry.CoverageReport) string
 func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 	fr := cfg.FlightRecorder
 	explicitV3 := fr.EffectiveReceiptFormat() == config.ReceiptFormatV3
+	if fr.RequireReceipts && !explicitV3 {
+		if platformErr := requiredStorageSupport(); platformErr != nil {
+			if selected, err := v3.DirectoryHasV3(fr.Dir); err == nil && !selected {
+				return doctorReportCheck{
+					Name: "flight_recorder", Surface: doctorSurfaceConfig,
+					Status: doctorStatusFail, Configured: true, Detail: platformErr.Error(),
+					Next: "set flight_recorder.receipt_format: v3 with a new flight_recorder.dir, or turn require_receipts off",
+				}
+			}
+		}
+	}
 	if explicitV3 {
 		if err := cfg.ValidateReceiptV3(); err != nil {
 			return doctorV3ConfigFailure(err, false)

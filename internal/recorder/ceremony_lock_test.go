@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -231,6 +232,9 @@ func TestEvidenceCeremonyLockRejectsSymlinkDirectory(t *testing.T) {
 	target := t.TempDir()
 	link := filepath.Join(t.TempDir(), "evidence-link")
 	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unavailable: %v", err) // TestWindowsEvidenceLockRefusesJunction needs no privilege
+		}
 		t.Fatal(err)
 	}
 	if _, err := AcquireEvidenceCeremonyLock(link); err == nil {

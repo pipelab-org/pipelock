@@ -16,6 +16,7 @@ func TestRecorderRetentionIgnoresAnchorState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = r.Close() })
 	marker := filepath.Join(dir, "anchor-state.json")
 	if err := os.WriteFile(marker, []byte(`{"schema":"pipelock.anchorstate.v1"}`+"\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
