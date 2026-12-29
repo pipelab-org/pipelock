@@ -800,7 +800,13 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		switch {
 		case c.preferLatest && c.blocked > explainEventMaxCorrelatedBlocks && c.lastBlockEventPos > 0 && c.lastBlockEventPos <= len(events):
 			idx := c.lastBlockEventPos - 1
-			events = append(append(events[:idx], events[idx+1:]...), primary)
+			events = slices.Delete(events, idx, idx+1)
+			// A warning or delivery listed after the omitted block stays after it.
+			at := slices.IndexFunc(events, func(e explainEventCorrelatedEvent) bool { return e.Sequence > primary.Sequence })
+			if at < 0 {
+				at = len(events)
+			}
+			events = slices.Insert(events, at, primary)
 		case c.preferLatest && c.blocked == 0 && len(events) >= explainEventMaxCorrelated:
 			events[len(events)-1] = primary
 		default:

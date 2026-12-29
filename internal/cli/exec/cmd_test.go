@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 )
 
@@ -457,5 +459,31 @@ func TestExecSaysWhenTheSavedConfigIsNotUsed(t *testing.T) {
 				t.Fatalf("warned = %t, want %t: %s", got, tt.want, stderr.String())
 			}
 		})
+	}
+}
+
+func TestResolveOptionsStdinConfigHintNamesAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	cfgPath := filepath.Join(dir, "stdin.yaml")
+	cfg := fmt.Sprintf("logging:\n  format: json\n  output: file\n  file: %q\n  include_blocked: true\n", auditPath)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := os.Open(filepath.Clean(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdin
+	os.Stdin = stdin
+	t.Cleanup(func() { os.Stdin = orig; _ = stdin.Close() })
+
+	got, err := resolveOptions(options{configFile: "-"}, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(auditPath, runtime.GOOS)
+	if got.lookupCommand != want {
+		t.Fatalf("lookupCommand = %q, want %q", got.lookupCommand, want)
 	}
 }

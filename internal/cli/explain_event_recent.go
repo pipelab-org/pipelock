@@ -844,15 +844,18 @@ func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
 		}
 		return nil
 	}
+	// A config read from stdin cannot be read again by a pasted command, so
+	// those hints name the audit log instead.
+	stdinConfig := opts.configPath == "-"
 	configArg := ""
-	if opts.configPath != "" {
+	if opts.configPath != "" && !stdinConfig {
 		configArg = " --config " + cliutil.QuoteCommandArg(opts.configPath, runtime.GOOS)
 	}
 	lookupArg := configArg
 	if opts.discovered {
 		lookupArg = ""
 	}
-	if opts.explicitLog {
+	if opts.explicitLog || stdinConfig {
 		lookupArg += " --log " + cliutil.QuoteCommandArg(opts.logPath, runtime.GOOS)
 	}
 	printRecentEvents(cmd.OutOrStdout(), report, terminalDisplay(configArg), terminalDisplay(lookupArg))

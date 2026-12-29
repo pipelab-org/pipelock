@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
@@ -188,6 +190,56 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		n := len(rep.CorrelatedEvents)
 		if n < 2 || rep.CorrelatedEvents[n-2].Sequence != 201 || rep.CorrelatedEvents[n-1].Sequence != 202 || !rep.CorrelatedEvents[n-1].Primary {
 			t.Fatalf("trailing sequences = %+v, want [..., 201, 202(primary)]", rep.CorrelatedEvents[max(0, n-3):])
+		}
+	})
+
+	t.Run("capped latest block is listed before later warnings", func(t *testing.T) {
+		last := explainEventMaxCorrelatedBlocks + 1
+		base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		lines := make([]string, 0, last+1)
+		for i := 1; i <= last; i++ {
+			lines = append(lines, fmt.Sprintf(
+				`{"time":%q,"event":"blocked","method":"POST","url":"https://api.vendor.example/%d","request_id":"req-order-tail","scanner":"dlp","reason":"block %d"}`,
+				base.Add(time.Duration(i)*time.Second).Format(time.RFC3339), i, i,
+			))
+		}
+		lines = append(lines, fmt.Sprintf(`{"time":%q,"event":"response_scan","action":"warn","url":"https://api.vendor.example/warn","request_id":"req-order-tail"}`, base.Add(time.Duration(last+1)*time.Second).Format(time.RFC3339)))
+		out, err := runExplainCmd(t, "event", "--last", "--blocked", "--json", "--log", writeAuditLines(t, lines...))
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		n := len(rep.CorrelatedEvents)
+		if n < 2 || rep.CorrelatedEvents[n-2].Sequence != last || !rep.CorrelatedEvents[n-2].Primary || rep.CorrelatedEvents[n-1].Sequence != last+1 {
+			t.Fatalf("trailing events = %+v, want [..., %d(primary), %d]", rep.CorrelatedEvents[max(0, n-3):], last, last+1)
+		}
+	})
+
+	t.Run("stdin config hints name the audit log", func(t *testing.T) {
+		auditPath := writeAuditLines(t, `{"time":"2026-04-01T10:00:00Z","event":"blocked","url":"https://api.vendor.example/x","request_id":"r1","scanner":"dlp","reason":"x"}`)
+		cfg := fmt.Sprintf("logging:\n  format: json\n  output: file\n  file: %q\n", auditPath)
+		stdinPath := filepath.Join(t.TempDir(), "stdin.yaml")
+		if err := os.WriteFile(stdinPath, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdin, err := os.Open(filepath.Clean(stdinPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := os.Stdin
+		os.Stdin = stdin
+		t.Cleanup(func() { os.Stdin = orig; _ = stdin.Close() })
+
+		out, err := runExplainCmd(t, "event", "--config", "-")
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		want := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(auditPath, runtime.GOOS)
+		if !strings.Contains(out, want) || strings.Contains(out, "--config -") {
+			t.Fatalf("output = %q, want %q and no --config -", out, want)
 		}
 	})
 

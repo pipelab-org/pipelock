@@ -6,10 +6,13 @@ package runtime
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 )
 
@@ -52,5 +55,33 @@ func TestSandboxLookupHint(t *testing.T) {
 				t.Errorf("hint missing OS/sandbox denial distinction:\n%s", stderr.String())
 			}
 		})
+	}
+}
+
+func TestSandboxLookupHint_StdinConfigNamesAuditLog(t *testing.T) {
+	origTTY, origStdin := sandboxStderrIsTerminal, os.Stdin
+	t.Cleanup(func() { sandboxStderrIsTerminal, os.Stdin = origTTY, origStdin })
+	sandboxStderrIsTerminal = func() bool { return true }
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	cfgFile := writeServerTestConfig(t, fmt.Sprintf("logging:\n  format: json\n  output: file\n  file: %q\n  include_blocked: true\n", auditPath))
+	stdin, err := os.Open(filepath.Clean(cfgFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stdin.Close() })
+	os.Stdin = stdin
+
+	var stderr bytes.Buffer
+	cmd := sandboxCmd(func(sandbox.StandaloneLaunchConfig) error { return nil })
+	cmd.SetOut(&stderr)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--config", "-", "--workspace", t.TempDir(), "--", "/usr/bin/true"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("sandbox: %v\n%s", err, stderr.String())
+	}
+	want := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(auditPath, runtime.GOOS)
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
 	}
 }

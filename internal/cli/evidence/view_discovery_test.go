@@ -202,7 +202,7 @@ func TestViewCmd_ConfigDiscoveryAndDefaultTrustedSigner(t *testing.T) {
 	t.Run("offline inspection succeeds when unrelated mediation key is missing", func(t *testing.T) {
 		missingMediationKey := filepath.Join(t.TempDir(), "absent-mediation.key")
 		medCfg := filepath.Join(t.TempDir(), "mediation.yaml")
-		medYAML := "mode: balanced\nmediation_envelope:\n  enabled: true\n  signing_key_path: " + missingMediationKey + "\nflight_recorder:\n  enabled: true\n  dir: " + dir + "\n  signing_key_path: " + keyPath + "\n"
+		medYAML := "mode: balanced\nmediation_envelope:\n  enabled: true\n  sign: true\n  signing_key_path: " + missingMediationKey + "\nflight_recorder:\n  enabled: true\n  dir: " + dir + "\n  signing_key_path: " + keyPath + "\n"
 		if err := os.WriteFile(medCfg, []byte(medYAML), 0o600); err != nil {
 			t.Fatal(err)
 		}
