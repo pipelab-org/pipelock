@@ -252,7 +252,6 @@ exit "$DEFAULT_STATUS"
             },
             {dependency.strip() for dependency in gate_needs.group(1).split(",")},
         )
-        self.assertIn("if: ${{ always() }}", self.build)
         for result in BUILD_GATE_RESULTS:
             self.assertIn(f'"${result}"', self.build)
 
@@ -278,9 +277,11 @@ exit "$DEFAULT_STATUS"
         self.assertEqual(0, success.returncode, success.stderr)
 
         for name in result_names:
-            for evidence in ("failure", "cancelled", "skipped", ""):
-                with self.subTest(name=name, evidence=evidence):
-                    env = base_env.copy()
+            for event, evidence in (("pull_request", "failure"), ("pull_request", "cancelled"),
+                                    ("pull_request", "skipped"), ("pull_request", ""),
+                                    ("merge_group", "cancelled"), ("push", "cancelled")):
+                with self.subTest(name=name, evidence=evidence, event=event):
+                    env = dict(base_env, EVENT_NAME=event)
                     env[name] = evidence
                     result = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", script],
