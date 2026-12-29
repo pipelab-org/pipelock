@@ -689,7 +689,8 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	if err != nil {
 		return "", fmt.Errorf("stat %s: %w", live, err)
 	}
-	if bytesEqual(bakData, current) && sameFileAccess(liveInfo, info) && !env.chownedFiles[bak] && !env.chownedFiles[live] {
+	if !env.chownedFiles[bak] && !env.chownedFiles[live] && bytesEqual(bakData, current) &&
+		sameFileAccess(liveInfo, info) && sameBackupAttributes(live, bak) {
 		return "", nil
 	}
 	archive, err := nextBackupArchivePath(env, bak, backupArchiveNow())
