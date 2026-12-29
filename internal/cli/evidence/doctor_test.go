@@ -656,7 +656,7 @@ func TestEvidenceDoctorMalformedReceiptDetail(t *testing.T) {
 				Type:      tc.entryType,
 				Detail:    tc.detail,
 				RawDetail: tc.rawDetail,
-			})
+			}, true)
 			report := evidenceDoctorReport{Findings: d.findings}
 			if !hasDoctorFinding(report, "malformed_receipt") {
 				t.Fatalf("findings = %+v, want malformed_receipt", d.findings)

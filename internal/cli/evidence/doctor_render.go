@@ -47,6 +47,7 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 	} else {
 		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", total)
 	}
+	printDoctorUnfinished(out, report)
 	printDoctorContinuity(out, report.Continuity)
 	if len(report.Findings) == 0 {
 		return
@@ -75,6 +76,27 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 	if total > len(report.Findings) {
 		_, _ = fmt.Fprintf(out, "- output_truncated: showing %d of %d findings, with at least one of each kind\n", len(report.Findings), total)
 	}
+}
+
+// maxDoctorUnfinishedShown keeps years of killed runs from burying the report.
+const maxDoctorUnfinishedShown = 10
+
+// printDoctorUnfinished names the runs that never signed a close, so "healthy"
+// is not read as "every run is complete".
+func printDoctorUnfinished(out io.Writer, report evidenceDoctorReport) {
+	sessions := report.Unfinished()
+	if len(sessions) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(out, "runs with no recorded end: %d\n", len(sessions))
+	for i, session := range sessions {
+		if i == maxDoctorUnfinishedShown {
+			_, _ = fmt.Fprintf(out, "  and %d older\n", len(sessions)-i)
+			break
+		}
+		_, _ = fmt.Fprintf(out, "  started %s: %s\n", report.Runs[session].opened.Local().Format("2006-01-02 15:04:05 -0700"), terminalSafe(session))
+	}
+	_, _ = fmt.Fprintln(out, "  note: a listed run may still be going, may have stopped before recording its end, or its end may be lost or unreadable. Its last events may be missing.")
 }
 
 // printDoctorContinuity prints restart continuity apart from structure. It
