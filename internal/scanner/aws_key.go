@@ -45,16 +45,18 @@ const (
 // without one accepts every candidate, so a proof that text is clean, or a join
 // that can't show its pieces, never misses a key.
 type awsKeyContext struct {
-	source     string
-	view       awsKeyView
-	plus       bool // URL decoding made the view, so a space may have been a plus sign
-	junk       bool // the view dropped malformed percent escapes
-	requests   bool // the source was put together from several requests
-	scanned    bool
-	keys       map[string]struct{} // the key IDs in source
-	alnum      string              // the letters and digits of source, for a rebuilt view
-	sourceRuns map[string]struct{} // source candidates, including embedded ones
-	alnumRuns  map[string]struct{} // the same for alnum
+	source   string
+	view     awsKeyView
+	plus     bool // URL decoding made the view, so a space may have been a plus sign
+	junk     bool // the view dropped malformed percent escapes
+	requests bool // the source was put together from several requests
+	// noDigitUntil is where a run of letters ends that digitFollows has read.
+	noDigitUntil int
+	scanned      bool
+	keys         map[string]struct{} // the key IDs in source
+	alnum        string              // the letters and digits of source, for a rebuilt view
+	sourceRuns   map[string]struct{} // source candidates, including embedded ones
+	alnumRuns    map[string]struct{} // the same for alnum
 	// decoded is a rebuilt view as it was before normalization, when the caller
 	// has it. decodedKeys are the key IDs in it, once decodedRead is set.
 	decoded     string
@@ -194,9 +196,8 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// Each request may bring text of its own, such as the name of an argument,
 		// that stands between the halves of a key. Words seldom hold the prefix
-		// in capitals, so there it is enough, with a digit after ASIA. That text
-		// may move the digit further back than the length of a key.
-		if text := view[i:min(len(view), i+2*awsKeyIDLen)]; c.requests && (strings.HasPrefix(text, "AKIA") || strings.HasPrefix(text, "ASIA") && strings.ContainsAny(text, "0123456789")) {
+		// in capitals, so there it is enough, with a digit after ASIA.
+		if c.requests && (strings.HasPrefix(view[i:], "AKIA") || strings.HasPrefix(view[i:], "ASIA") && c.digitFollows(view, i)) {
 			return true
 		}
 		id := view[i : i+awsKeyIDLen]
@@ -224,6 +225,22 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 			return true
 		}
 	}
+	return false
+}
+
+// digitFollows reports whether a digit stands in the run of letters and digits
+// that goes on at i. It remembers a run without one, which can hold many
+// candidates.
+func (c *awsKeyContext) digitFollows(view string, i int) bool {
+	if i < c.noDigitUntil {
+		return false
+	}
+	for ; i < len(view) && isASCIIAlnum(view[i]); i++ {
+		if view[i] <= '9' {
+			return true
+		}
+	}
+	c.noDigitUntil = i
 	return false
 }
 
@@ -619,17 +636,16 @@ func cutsEscape(r rune) bool { return r == ' ' || normalize.DroppedByDLP(r) }
 // stand inside it, it returns the escape without them, those characters, and
 // where the escape ends in text. Otherwise gaps is empty.
 func cutEscape(text string) (escape, gaps string, end int) {
-	const longest = 40 // no HTML entity is longer
+	const longestName = 40 // no HTML name is longer
 	var out, removed []byte
-	for i := 0; i < len(text) && len(out) < longest; {
+	var entity numericEntity
+	i := 0
+	for i < len(text) {
 		r, size := utf8.DecodeRuneInString(text[i:])
 		if cutsEscape(r) {
 			rest := strings.TrimLeftFunc(text[i:], cutsEscape)
-			if numericEntityIsAlnum(out) && !strings.HasPrefix(rest, ";") {
-				if len(removed) == 0 {
-					return "", "", 0
-				}
-				return string(out), string(removed), i // whole, and a digit after it is text
+			if entity.isAlnum() && !strings.HasPrefix(rest, ";") {
+				break // whole, and a digit after the gap is text
 			}
 			gap := text[i : len(text)-len(rest)]
 			removed = append(removed, gap...)
@@ -639,15 +655,15 @@ func cutEscape(text string) (escape, gaps string, end int) {
 		if size > 1 {
 			return "", "", 0
 		}
-		state := escapeState(append(out, text[i]))
-		if state == escapeNone {
-			// A numeric entity may do without its semicolon.
-			if numericEntityIsAlnum(out) {
-				return string(out), string(removed), i
-			}
-			return "", "", 0
-		}
 		out = append(out, text[i])
+		state := escapeState(out)
+		if state == escapeNone {
+			out = out[:len(out)-1]
+			if !entity.isAlnum() {
+				return "", "", 0
+			}
+			break // a numeric entity may do without its semicolon
+		}
 		i++
 		if state == escapeWhole {
 			if out[0] == '&' && html.UnescapeString(string(out)) == string(out) {
@@ -655,8 +671,44 @@ func cutEscape(text string) (escape, gaps string, end int) {
 			}
 			return string(out), string(removed), i
 		}
+		entity.add(out)
+		if len(out) > longestName && out[1] != '#' {
+			return "", "", 0
+		}
+	}
+	// The text may end where a numeric entity does.
+	if entity.isAlnum() {
+		return string(out), string(removed), i
 	}
 	return "", "", 0
+}
+
+// numericEntity is the character a numeric HTML escape stands for so far. It is
+// kept up to date digit by digit, because zeros may pad the number to any length.
+type numericEntity struct{ value, base int }
+
+// add reads the last byte of text, the part of the escape before a semicolon.
+func (e *numericEntity) add(text []byte) {
+	last := text[len(text)-1]
+	switch {
+	case len(text) < 3 || text[1] != '#':
+		return
+	case len(text) == 3 && last|0x20 == 'x':
+		e.base = 16
+		return
+	case len(text) == 3:
+		e.base = 10
+	}
+	digit := int(last - '0')
+	if last > '9' {
+		digit = int(last|0x20-'a') + 10
+	}
+	e.value = min(e.value*e.base+digit, utf8.MaxRune+1)
+}
+
+// isAlnum reports whether the escape already stands for an ASCII letter or digit.
+func (e numericEntity) isAlnum() bool {
+	return e.value >= '0' && e.value <= '9' || e.value >= 'A' && e.value <= 'Z' || e.value >= 'a' && e.value <= 'z'
 }
 
 const (
@@ -703,16 +755,6 @@ func escapeState(text []byte) int {
 		return escapeWhole
 	}
 	return escapeStart
-}
-
-// numericEntityIsAlnum reports whether text, without a semicolon, already is the
-// HTML escape of an ASCII letter or digit.
-func numericEntityIsAlnum(text []byte) bool {
-	if len(text) < 4 || text[0] != '&' || text[1] != '#' {
-		return false
-	}
-	decoded := html.UnescapeString(string(text))
-	return len(decoded) == 1 && isASCIIAlnum(decoded[0])
 }
 
 // escapedAWSKeyIDs returns the key IDs that only resolving the escapes of a text

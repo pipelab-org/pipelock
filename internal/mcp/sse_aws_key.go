@@ -12,8 +12,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// sseAWSKeyTailBytes holds the values an unfinished key ID may be split over.
-const sseAWSKeyTailBytes = 128
+// sseAWSKeyTailBytes holds the values an unfinished key ID may be split over. It
+// is as long as the tail of the joined text, because escapes make a key longer.
+const sseAWSKeyTailBytes = rollingTailSize
 
 // sseAWSKeys finds AWS access key IDs split over the values of a stream's event,
 // retry and data fields. The joined text of an event has no mark where one value

@@ -54,6 +54,11 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 	first, second := key[:9], key[9:]
 	escaped := `\u0041` + key[1:]
 	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
+	letters := []string{"data: NOISE"}
+	for _, letter := range key {
+		letters = append(letters, fmt.Sprintf("data: \\u%04x", letter))
+	}
+	letters = append(letters, "data: NEXT")
 	for name, tc := range map[string]struct {
 		body  string
 		found bool
@@ -81,6 +86,7 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 		"escape cut by the data":          {stream("event: %\ndata: 41" + key[1:] + "\ndata: NEXT"), true},
 		"JSON escape cut by the data":     {stream("id: " + `\u00` + "\ndata: 41" + key[1:] + "\ndata: NEXT"), true},
 		"escape cut by two events":        {stream("data: PREV\ndata: &#6", "data: 5;"+key[1:9]+"\ndata: "+second+"\ndata: NEXT"), true},
+		"escaped letter by letter":        {stream(letters...), true},
 		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
 		"ordinary events":                 {stream("event: content_block_delta\ndata: kiarostami", "event: media\ndata: siamese cats"), false},
 		"inside longer values":            {stream("data: NOISE" + first + "\ndata: " + second + "NEXT"), false},

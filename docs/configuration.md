@@ -1354,7 +1354,7 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 | Encoded (base64, hex, percent or HTML escapes) | Yes |
 | Split by spaces, line breaks or invisible characters | Yes. An `ASIA` ID also needs a digit, because words after "Asia" can come to the same length. |
 | Split over query values, hostname labels, DNS names, JSON field values or tool arguments | Yes, on the same terms, when the parts follow one another. The place where two values meet counts as a space. A body field, stream event field, path part or semicolon-separated value that says only `ASIA` is read as a region. |
-| Split over requests, stream events or WebSocket messages | Yes, in the text the parts add up to. Over requests, an ID in capitals is also found when other text, such as an argument name, stands between the parts, on the same terms for `ASIA`. A lowercase one is not. |
+| Split over requests, stream events or WebSocket messages | Yes, in the text the parts add up to. Over requests, an ID in capitals is also found when other text, such as an argument name, stands between the parts. An `ASIA` one needs a digit before the next punctuation mark. A lowercase one is not. |
 | Scrambled upper and lower case, in one piece | Yes, unless it touches a letter, a digit or `+ / - _`. In URL-decoded text a space counts as `+`. |
 | Scrambled case and also split | No |
 | Touching a digit or a letter in the same case, or inside a longer run | No |

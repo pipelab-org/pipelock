@@ -138,6 +138,7 @@ func TestAWSKeyBehindCutEscape(t *testing.T) {
 	for name, escape := range map[string]string{
 		"percent": "%41", "double percent": "%2541", "JSON": `\u0041`, "HTML": "&#65;", "HTML hex": "&#x41;",
 		"HTML without a semicolon": "&#65", "HTML around percent": "&#37;41", "HTML name around percent": "&percnt;41",
+		"padded HTML": "&#" + strings.Repeat("0", 70) + "65;", "padded HTML hex": "&#x" + strings.Repeat("0", 70) + "41;", "padded without a semicolon": "&#" + strings.Repeat("0", 70) + "65",
 	} {
 		whole := escape + key[1:]
 		for cut := 1; cut < len(escape); cut++ {
@@ -147,11 +148,23 @@ func TestAWSKeyBehindCutEscape(t *testing.T) {
 					t.Errorf("%s cut at %d by %s: not found in text", name, cut, gapName)
 				}
 			}
-			if got := SplitAWSAccessKeyIDs([]string{"PREV", whole[:cut], whole[cut:12], whole[12:], "NEXT"}); !slices.Contains(got, key) {
+			if got := SplitAWSAccessKeyIDs([]string{"PREV", whole[:cut], whole[cut : len(escape)+8], whole[len(escape)+8:], "NEXT"}); !slices.Contains(got, key) {
 				t.Errorf("%s cut at %d: not found over values", name, cut)
 			}
 			if header, value := HeaderPairForDLP("X-"+whole[:cut], whole[cut:]); header+value != "x-"+strings.ToLower(key) {
 				t.Errorf("%s cut at %d: header pair not read in one letter case", name, cut)
+			}
+		}
+	}
+	for name, escape := range map[string]string{"percent": "%32", "HTML": "&#50;", "HTML without a semicolon": "&#50", "HTML hex without a semicolon": "&#x32"} {
+		for cut := 1; cut < len(escape); cut++ {
+			for _, gap := range []string{"\n", " ", "\u200b"} {
+				if !hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), "PREV\n"+key[:19]+escape[:cut]+gap+escape[cut:])) {
+					t.Errorf("%s cut at %d by %q: not found at the end of the text", name, cut, gap)
+				}
+			}
+			if got := SplitAWSAccessKeyIDs([]string{"PREV", key[:19] + escape[:cut], escape[cut:]}); !slices.Contains(got, key) && escape[cut:] != ";" {
+				t.Errorf("%s cut at %d: not found over the last values", name, cut)
 			}
 		}
 	}
