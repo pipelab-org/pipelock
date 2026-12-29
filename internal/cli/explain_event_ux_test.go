@@ -163,6 +163,34 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("long tunnel preserves log order when warning follows 200th block", func(t *testing.T) {
+		longLines := make([]string, 0, explainEventMaxCorrelatedBlocks+2)
+		base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		for i := 1; i <= explainEventMaxCorrelatedBlocks; i++ {
+			ts := base.Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+			longLines = append(longLines, fmt.Sprintf(
+				`{"time":%q,"event":"blocked","method":"POST","url":"https://api.vendor.example/%d","request_id":"req-order-tunnel","scanner":"dlp","reason":"block %d"}`,
+				ts, i, i,
+			))
+		}
+		longLines = append(longLines,
+			fmt.Sprintf(`{"time":%q,"event":"response_scan","action":"warn","url":"https://api.vendor.example/warn","request_id":"req-order-tunnel"}`, base.Add(201*time.Second).Format(time.RFC3339)),
+			fmt.Sprintf(`{"time":%q,"event":"blocked","method":"POST","url":"https://api.vendor.example/final","request_id":"req-order-tunnel","scanner":"core_ssrf","reason":"final block"}`, base.Add(202*time.Second).Format(time.RFC3339)),
+		)
+		out, err := runExplainCmd(t, "event", "--last", "--blocked", "--json", "--log", writeAuditLines(t, longLines...))
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		n := len(rep.CorrelatedEvents)
+		if n < 2 || rep.CorrelatedEvents[n-2].Sequence != 201 || rep.CorrelatedEvents[n-1].Sequence != 202 || !rep.CorrelatedEvents[n-1].Primary {
+			t.Fatalf("trailing sequences = %+v, want [..., 201, 202(primary)]", rep.CorrelatedEvents[max(0, n-3):])
+		}
+	})
+
 	t.Run("later block with no ID is disclosed", func(t *testing.T) {
 		// LogAirlockDenyReason writes this shape for MCP: no request ID.
 		noID := `{"time":"2026-04-01T10:03:00Z","event":"airlock_deny","session":"s","tier":"hard","transport":"mcp_stdio"}`

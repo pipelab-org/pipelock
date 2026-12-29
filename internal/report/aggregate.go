@@ -242,6 +242,11 @@ func filterRedundantAirlockDenies(events []*Event) []*Event {
 			}
 		}
 		if best >= 0 {
+			if blk.ClientIP == "" && events[best].ClientIP != "" {
+				copied := *blk
+				copied.ClientIP = events[best].ClientIP
+				events[i] = &copied
+			}
 			dropped[best] = true
 			anyDropped = true
 		}
@@ -355,6 +360,9 @@ func Aggregate(events []Event, opts Options) *Report {
 	for i := range events {
 		refs[i] = &events[i]
 	}
+	sort.SliceStable(refs, func(i, j int) bool {
+		return refs[i].Time.Before(refs[j].Time)
+	})
 	return aggregate(refs, opts)
 }
 

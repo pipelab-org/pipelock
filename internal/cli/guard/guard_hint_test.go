@@ -5,9 +5,11 @@ package guard
 
 import (
 	"bytes"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -34,14 +36,14 @@ func TestPrintGuardLookupHint(t *testing.T) {
 			cfg:        auditCfg,
 			configFile: "/etc/pipelock/guard.yaml",
 			tty:        true,
-			wantSubstr: "pipelock explain event --blocked --last --config /etc/pipelock/guard.yaml",
+			wantSubstr: "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg("/etc/pipelock/guard.yaml", runtime.GOOS),
 		},
 		{
 			name:       "interactive without config file prints --log hint",
 			cfg:        auditCfg,
 			configFile: "",
 			tty:        true,
-			wantSubstr: "pipelock explain event --blocked --last --log /tmp/guard-audit.jsonl",
+			wantSubstr: "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg("/tmp/guard-audit.jsonl", runtime.GOOS),
 		},
 		{
 			name:       "non-interactive stderr stays quiet",

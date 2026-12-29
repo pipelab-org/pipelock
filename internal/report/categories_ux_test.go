@@ -339,3 +339,22 @@ func TestAggregate_AirlockPairingStopsAtWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregate_UnsortedEventsAndClientIPPreservedOnAirlockPair(t *testing.T) {
+	at := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	events := []Event{
+		{Time: at, Event: "airlock_deny", Transport: "mcp_http_listener", RequestID: "1", ClientIP: "198.51.100.7"},
+		{Time: at.Add(-10 * time.Second), Event: "allowed", URL: "https://api.vendor.example/earlier"},
+		{Time: at, Event: "blocked", Protocol: "mcp", Transport: "mcp_http_listener", Scanner: "airlock", RequestID: "req-generated"},
+	}
+	r := Aggregate(events, Options{})
+	if r.Summary.Blocks != 1 {
+		t.Fatalf("Summary.Blocks = %d, want 1", r.Summary.Blocks)
+	}
+	if len(r.AgentBreakdown) != 1 || r.AgentBreakdown[0].Agent != "198.51.100.7" || r.AgentBreakdown[0].Blocks != 1 {
+		t.Fatalf("AgentBreakdown = %+v, want 198.51.100.7 with 1 block", r.AgentBreakdown)
+	}
+	if events[2].ClientIP != "" {
+		t.Fatalf("caller event slice was mutated: ClientIP = %q", events[2].ClientIP)
+	}
+}

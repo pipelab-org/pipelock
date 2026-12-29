@@ -267,7 +267,7 @@ Examples:
 				command, workspace, cfg.Mode)
 			if auditFile != "" && logger.RecordsBlocked() && sandboxStderrIsTerminal != nil && sandboxStderrIsTerminal() {
 				lookupCmd := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(auditFile, runtime.GOOS)
-				if configFile != "" {
+				if configFile != "" && configFile != "-" {
 					lookupCmd = "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(configFile, runtime.GOOS)
 				}
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),

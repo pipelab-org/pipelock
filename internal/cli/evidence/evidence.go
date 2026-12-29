@@ -127,7 +127,9 @@ func resolveViewConfigAndSigners(opts viewOptions) (receiptDir string, trusted m
 	if err != nil {
 		return "", nil, "", err
 	}
-	receiptDir = strings.TrimSpace(opts.receiptDir)
+	if strings.TrimSpace(opts.receiptDir) != "" {
+		receiptDir = opts.receiptDir
+	}
 	if receiptDir != "" && strings.TrimSpace(opts.configFile) == "" {
 		return receiptDir, trusted, "", nil
 	}
@@ -141,7 +143,7 @@ func resolveViewConfigAndSigners(opts viewOptions) (receiptDir string, trusted m
 		}
 		return receiptDir, trusted, "", nil
 	}
-	cfg, loadErr := config.LoadForAuditLookup(resolved)
+	cfg, loadErr := config.LoadForInspection(resolved)
 	if loadErr != nil {
 		return "", nil, "", cliutil.DiscoveredConfigError(opts.configFile, resolved, fmt.Errorf("config load error: %w", loadErr))
 	}

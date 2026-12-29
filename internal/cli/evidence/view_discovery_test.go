@@ -6,12 +6,11 @@ package evidence
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 func TestViewCmd_ConfigDiscoveryAndDefaultTrustedSigner(t *testing.T) {
@@ -177,6 +176,99 @@ func TestViewCmd_ConfigDiscoveryAndDefaultTrustedSigner(t *testing.T) {
 		}
 	})
 
-	// Ensure signing package format also works when LoadPublicKey parses a key.
-	_ = signing.LoadPublicKey
+	t.Run("nonblank receipt-dir preserves trailing whitespace", func(t *testing.T) {
+		spaceDir := filepath.Join(t.TempDir(), "receipts ")
+		if err := os.MkdirAll(spaceDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		emitSingleSession(t, spaceDir, priv, 1)
+		resolveInspectionConfig = func(string) (string, error) {
+			t.Fatal("should not consult saved config when --receipt-dir is explicit")
+			return "", nil
+		}
+		var stdout, stderr bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs([]string{"view", "--receipt-dir", spaceDir})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute: %v\nstderr=%s", err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Pipelock Evidence Report") {
+			t.Errorf("expected rendered report for directory with trailing space")
+		}
+	})
+
+	t.Run("offline inspection succeeds when unrelated mediation key is missing", func(t *testing.T) {
+		missingMediationKey := filepath.Join(t.TempDir(), "absent-mediation.key")
+		medCfg := filepath.Join(t.TempDir(), "mediation.yaml")
+		medYAML := "mode: balanced\nmediation_envelope:\n  enabled: true\n  signing_key_path: " + missingMediationKey + "\nflight_recorder:\n  enabled: true\n  dir: " + dir + "\n  signing_key_path: " + keyPath + "\n"
+		if err := os.WriteFile(medCfg, []byte(medYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resolveInspectionConfig = func(explicit string) (string, error) { return explicit, nil }
+		var stdout, stderr bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs([]string{"view", "--config", medCfg})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute: %v\nstderr=%s", err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "configured-recorder-key") {
+			t.Errorf("expected configured-recorder-key in HTML")
+		}
+	})
+
+	t.Run("discovery and config-load errors fail without rendering HTML", func(t *testing.T) {
+		t.Run("discovery error", func(t *testing.T) {
+			resolveInspectionConfig = func(string) (string, error) { return "", errors.New("boom discovery") }
+			var stdout, stderr bytes.Buffer
+			cmd := Cmd()
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"view"})
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "boom discovery") {
+				t.Fatalf("expected discovery error, got %v", err)
+			}
+			if strings.Contains(stdout.String(), "<html") {
+				t.Errorf("expected no HTML output on discovery error, got %q", stdout.String())
+			}
+		})
+
+		t.Run("missing config file", func(t *testing.T) {
+			missingCfg := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+			resolveInspectionConfig = func(explicit string) (string, error) { return explicit, nil }
+			var stdout, stderr bytes.Buffer
+			cmd := Cmd()
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"view", "--config", missingCfg})
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("expected error for missing config file")
+			}
+			if strings.Contains(stdout.String(), "<html") {
+				t.Errorf("expected no HTML output on missing config, got %q", stdout.String())
+			}
+		})
+
+		t.Run("malformed YAML config", func(t *testing.T) {
+			badCfg := filepath.Join(t.TempDir(), "bad.yaml")
+			if err := os.WriteFile(badCfg, []byte("mode: [unclosed\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			resolveInspectionConfig = func(explicit string) (string, error) { return explicit, nil }
+			var stdout, stderr bytes.Buffer
+			cmd := Cmd()
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"view", "--config", badCfg})
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "config load error") {
+				t.Fatalf("expected config load error for malformed YAML, got %v", err)
+			}
+			if strings.Contains(stdout.String(), "<html") {
+				t.Errorf("expected no HTML output on malformed YAML, got %q", stdout.String())
+			}
+		})
+	})
 }

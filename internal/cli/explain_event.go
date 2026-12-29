@@ -799,7 +799,8 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		primary.Primary = true
 		switch {
 		case c.preferLatest && c.blocked > explainEventMaxCorrelatedBlocks && c.lastBlockEventPos > 0 && c.lastBlockEventPos <= len(events):
-			events[c.lastBlockEventPos-1] = primary
+			idx := c.lastBlockEventPos - 1
+			events = append(append(events[:idx], events[idx+1:]...), primary)
 		case c.preferLatest && c.blocked == 0 && len(events) >= explainEventMaxCorrelated:
 			events[len(events)-1] = primary
 		default:
