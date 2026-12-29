@@ -758,7 +758,7 @@ request_body_scanning:
 | `ignore_headers` | `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Host`, `Content-Length`, `Accept-Encoding` | Headers to skip for non-core DLP in `all` mode; forwarded values still receive immutable core DLP |
 | `content_entropy_enabled` | `true` | Flag opaque high-entropy body content that matches no credential pattern (data exfiltration with no signature). Applies to request bodies, WebSocket client-to-server frames, and A2A message bodies. |
 | `content_entropy_action` | `warn` | `warn` audits and forwards opaque content; it does not prevent opaque exfiltration. `block` rejects (requires enforce mode). General presets ship `warn`; `strict` and `hostile-model` ship `block`. Entropy-only findings never raise the adaptive score or acquire a stronger action. |
-| `content_entropy_threshold` | `4.5` | Shannon entropy (bits/char) above which a value is flagged. A long all-hex value below this is still flagged as opaque-hex content. |
+| `content_entropy_threshold` | `4.5` | Shannon entropy (bits/char) above which a value is flagged. A long all-hex value below this is still flagged as opaque-hex content. Shipped `warn` presets set `4.5` (`balanced`, `audit`), `5.0` (`claude-code`, `cursor`), or `5.5` (`generic-agent`); `strict` (`3.5`) and `hostile-model` (`3.0`) ship with `block`, where ordinary text request bodies can also trigger blocks unless scoped with `content_entropy_exclusions` or `content_entropy_warn_routes`. |
 | `content_entropy_min_length` | `32` | Minimum value length considered; shorter values are ignored to limit false positives on short opaque identifiers. |
 | `content_entropy_exclusions` | `[]` | Destination hosts exempt from per-message content entropy only (not from DLP). Use for endpoints that legitimately carry opaque content (content-addressed uploads, encrypted payloads). WebSocket has a parallel `websocket_proxy.content_entropy_exclusions`. Cloudflare's challenge host `challenges.cloudflare.com` is always exempt in addition to this list, because bot-verification challenges post encrypted per-challenge data there by design. Each entry is either a plain host string (permanent, as before) or a mapping `{host, expires, reason, owner}` for a temporary exclusion: `expires` (`YYYY-MM-DD`) is required and no more than 90 days ahead, `reason` and `owner` are optional, and the two forms can be mixed in one list. A mapping entry stops applying after its `expires` date even in a running process, an expired date fails validation at load and reload, and the same shapes apply to `websocket_proxy.content_entropy_exclusions`. Prefer a mapping entry over a plain one for an exception you intend to remove. |
 | `content_entropy_warn_routes` | `[]` | Temporary HTTPS routes where request-body entropy findings warn instead of block. Each entry requires one exact host, exactly one of `path` or `path_prefix`, one or more content types, a reason, owner, and expiry no more than 90 days ahead; methods are optional. `path` is one exact canonical non-root path and accepts only non-text content types. `path_prefix` covers a service-issued route with a random per-request segment (for example `/cdn-cgi/challenge/`): it matches on a path-segment boundary, so `/cdn-cgi/challenge` matches itself and its children but not `/cdn-cgi/challengeX`, and a trailing slash matches children only. It follows the same canonical-path rules as `path_entropy_exclusions[].path_prefix` (leading `/`, not `/`, no URL, traversal, encoded slashes, wildcards, or controls) and may list text content types such as `application/x-www-form-urlencoded`, `application/json`, or `text/plain`, because the payloads it exists for are textual. Either way only the entropy finding is downgraded: DLP, injection, address, size, and redirect checks keep their configured actions. Two routes on one host that cover a common path with overlapping methods and content types are rejected. Shorten the exception, or use a permanent scanned upload design instead. |
@@ -2572,7 +2572,7 @@ Refusal has no fixed recovery deadline. Active tainted sessions can keep their s
 
 ## Behavioral Baseline
 
-Profile-then-lock behavioral enforcement for a single agent. Pipelock observes completed identity sessions, learns per-session ranges, waits for operator ratification, and enforces deviations only after the profile reaches `locked`.
+Profile-then-lock behavioral analysis per agent. Pipelock observes completed sessions during a learning window, builds a statistical profile of normal activity (`tool_calls`, `unique_tools`, `domains`, `duration`, and `requests`, with `bytes` retained for profile compatibility), and waits for operator ratification before enforcing deviations on a `locked` profile.
 
 Behavioral baseline depends on session profiling because session profiling owns the session store and eviction path that records completed-session metrics. Config validation rejects `behavioral_baseline.enabled: true` unless `session_profiling.enabled: true`.
 
@@ -2584,7 +2584,7 @@ behavioral_baseline:
   enabled: true
   profile_dir: /var/lib/pipelock/baseline-profiles
   learning_window: 10
-  deviation_action: block
+  deviation_action: warn
   auto_ratify: false
   sensitivity_sigma: 2.0
   lock_dimensions:
@@ -2599,17 +2599,19 @@ behavioral_baseline:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `enabled` | `false` | Enable profile-then-lock behavioral baselines |
-| `profile_dir` | `""` | Directory for persisted per-agent profile JSON files; required when enabled |
-| `learning_window` | `10` | Completed identity sessions to observe before building a profile |
-| `deviation_action` | `"warn"` | Action for locked-profile deviations: `warn` or `block` (legacy `ask` is accepted with a deprecation warning and fails closed as `block` on HTTP and failed MCP checks; completed MCP deviations are observed as `warn` when `enforce` is false) |
-| `auto_ratify` | `false` | Automatically lock learned profiles. Dangerous for production because poisoned training traffic can approve itself. |
-| `sensitivity_sigma` | `2.0` | Standard-deviation multiplier for deviation detection |
-| `lock_dimensions` | `tool_calls`, `unique_tools`, `domains`, `duration`, `requests` | Optional subset of `tool_calls`, `unique_tools`, `domains`, `bytes`, `duration`, `requests`. `bytes` remains stored in profiles for compatibility but is not part of default enforcement until transport byte recording is wired into session state. |
-| `poison_resistance` | `true` | Trim high-sigma training outliers before building the profile |
-| `seasonality_mode` | `"none"` | Seasonality mode; only `none` is currently enforced |
+| `enabled` | `false` | Enable profile-then-lock behavioral baselines. Requires `session_profiling.enabled: true`. |
+| `profile_dir` | `""` | Directory for persisted per-agent profile JSON files; required when enabled. |
+| `learning_window` | `10` | Completed sessions to observe before building a statistical profile. |
+| `deviation_action` | `"warn"` | Action for locked-profile deviations: `warn` or `block` (legacy `ask` is accepted with a deprecation warning and fails closed as `block` on HTTP and failed MCP checks; under `enforce: false`, completed MCP deviations are observed as `warn` while HTTP baseline `block` remains enforced). |
+| `auto_ratify` | `false` | Automatically lock learned profiles without operator approval. **Dangerous for production:** abnormal traffic active during the learning window can approve itself as normal. |
+| `sensitivity_sigma` | `2.0` | Standard-deviation multiplier from the learned mean before a metric counts as deviant. |
+| `lock_dimensions` | `tool_calls`, `unique_tools`, `domains`, `duration`, `requests` | Optional subset of `tool_calls`, `unique_tools`, `domains`, `bytes`, `duration`, `requests`. `domains` measures distinct domains in the rolling session-profiling window rather than lifetime unique domains. `bytes` remains stored in profiles for compatibility but is not part of default enforcement until transport byte recording is wired into session state. |
+| `poison_resistance` | `true` | Trim high-sigma training outlier sessions before building the profile. |
+| `seasonality_mode` | `"none"` | Only `none` is implemented. `labeled` and `time` are reserved and rejected by the baseline engine at startup. |
 
-Profiles persist as one JSON file per agent key in `profile_dir`. A learned profile moves to `ratify`, but it does not enforce until an operator runs `pipelock baseline ratify <agent>` against the authenticated admin API. `pipelock baseline show <agent>` displays learned per-dimension ranges plus retained, observed, and trimmed session counts so the operator can approve the profile with context. `pipelock baseline forget <agent>` removes the persisted profile and returns the agent to observe/relearn state. Name-keyed profiles apply only to bound or config-default identities. Self-declared, matched, and unknown identities are profiled under their client address as `ip4-<hex>` or `ip6-<hex>`. An embedded non-TCP listener encodes its non-IP peer identifier as `ip-<hex>`; all three forms are reserved from configured identity names. Ratifying a self-declared name addresses no live profile.
+**Lifecycle and sample boundaries.** Profiles move through `observe` → `learn` → `ratify` → `locked`. Only a `locked` profile produces deviations; profiles in earlier states (including `ratify`) do not enforce, and completed sessions are not re-evaluated once a profile reaches `ratify` or `locked`. On a `locked` profile, live in-progress session counters are compared against the learned per-session ranges, and the separate exact identity-membership check applies to `a2a:` methods (ordinary MCP tool names are tracked by count). Sample boundaries differ by transport: HTTP proxy identity sessions record on idle or capacity eviction, MCP stdio invocations record on process exit, and the MCP HTTP reverse listener uses per-request baseline recorders. Check observed counts and profile state with `pipelock baseline show <agent>` before ratifying.
+
+**Persistence, integrity, and operator controls.** Profiles persist as one JSON file per agent key in `profile_dir` and survive restarts. If a persisted profile exists but cannot be read or parsed while `deviation_action` is `block` or `ask`, Pipelock fails startup closed rather than running with that profile silently disabled; in `warn` mode an unreadable profile is skipped. A learned profile moves to `ratify` and enforces only after an operator runs `pipelock baseline ratify <agent>` against the authenticated admin API (or when `auto_ratify: true` is configured). `pipelock baseline show <agent>` displays learned per-dimension ranges plus retained, observed, and trimmed session counts; `pipelock baseline forget <agent>` removes the persisted profile and returns the agent to `observe` state. Name-keyed profiles apply only to bound or config-default identities. Self-declared, matched, and unknown identities are profiled under their client address as `ip4-<hex>` or `ip6-<hex>`. An embedded non-TCP listener encodes its non-IP peer identifier as `ip-<hex>`; all three forms are reserved from configured identity names. Ratifying a self-declared name addresses no live profile.
 
 The baseline admin endpoints (list, show, ratify, forget) are only mounted on the dedicated admin API listener. Set both `kill_switch.api_token` and `kill_switch.api_listen`; the endpoints are not registered on the agent-facing main proxy port.
 
@@ -4640,37 +4642,6 @@ mcp_tool_provenance:
 The `action` knob applies only to unsigned tools. A tool whose attestation is present but **fails** verification (digest mismatch, bad signature, untrusted signer, malformed attestation) always blocks regardless of `action` — a tampered attestation is treated as tampering, not as missing. An unparseable `tools/list` response also blocks (fail-closed).
 
 `sigstore` mode is reserved: verification is not yet implemented, so a sigstore attestation always fails (and therefore blocks). Use `pipelock` mode with `trusted_keys` for working provenance today.
-
-## Behavioral Baseline
-
-Profile-then-lock behavioral analysis per agent. Pipelock observes an agent's sessions, builds a statistical profile of its normal behavior (tool calls, unique tools, domains, duration, requests, with bytes retained for profile compatibility), and once the profile is ratified and locked, flags or blocks sessions that deviate beyond `sensitivity_sigma` standard deviations from the learned mean.
-
-```yaml
-session_profiling:
-  enabled: true
-behavioral_baseline:
-  enabled: true
-  learning_window: 10
-  deviation_action: warn
-  profile_dir: /var/lib/pipelock/baselines
-  sensitivity_sigma: 2.0
-```
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `enabled` | `false` | Enable behavioral baseline learning and enforcement. Requires `session_profiling.enabled: true` because the baseline engine runs on session records. |
-| `learning_window` | `10` | Sessions to observe before building the statistical profile |
-| `deviation_action` | `warn` | Action on deviation from a locked profile: `warn` or `block` (legacy `ask` is accepted with a deprecation warning and fails closed as `block` on HTTP and failed MCP checks; completed MCP deviations are observed as `warn` when `enforce` is false) |
-| `profile_dir` | (required if enabled) | Directory where learned profiles persist as JSON |
-| `auto_ratify` | `false` | Lock learned profiles without operator approval. **Dangerous:** an attacker active during the learning window gets their behavior baselined as normal. |
-| `sensitivity_sigma` | `2.0` | Standard deviations from the learned mean before a metric counts as deviant |
-| `lock_dimensions` | `tool_calls`, `unique_tools`, `domains`, `duration`, `requests` | Metrics to enforce. `bytes` is accepted for existing profiles/configs but is not part of default enforcement until session byte recording is wired on production transports. |
-| `poison_resistance` | `true` | Trim outlier sessions when building the profile, so adversarial sessions during learning have bounded influence |
-| `seasonality_mode` | `none` | Only `none` is implemented. `labeled` and `time` are reserved and rejected by the baseline engine at startup. |
-
-Profile lifecycle: `observe` → `learn` → `ratify` → `locked`. Enforcement applies only to a **locked** profile; a profile in any earlier state (including `ratify`) produces no deviations. Profiles persist to `profile_dir` (one JSON file per agent, carrying the lifecycle state) and survive restarts. If a persisted profile exists but cannot be read or parsed and `deviation_action` is `ask` or `block`, Pipelock fails closed: it refuses to start rather than come up with that agent's enforcement silently disabled (fix or restore the file). In `warn` (observational) mode an unreadable profile is skipped.
-
-**Locking a profile.** A profile reaches `locked` either through operator approval or via `auto_ratify: true` (which locks automatically at the end of the learning window, accepting the documented learning-window poisoning risk). The operator path: `pipelock baseline show <agent>` displays the learned per-dimension ranges with session counts, then `pipelock baseline ratify <agent>` locks the pending profile so it enforces immediately. Both commands talk to the authenticated admin API (requires `kill_switch.api_token` and `kill_switch.api_listen`), so an agent cannot ratify its own baseline.
 
 ## Taint-Aware Policy Escalation (v2.1)
 
