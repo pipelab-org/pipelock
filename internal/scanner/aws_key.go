@@ -549,8 +549,10 @@ func splitAWSKeyIDs(values []string) []string {
 // resolveEscapes decodes the escapes that stand for single characters inside a
 // text: JSON, HTML and percent escapes, also one inside another.
 func resolveEscapes(text string) string {
-	for range maxDecodeRounds {
-		if !strings.ContainsAny(text, `%&\`) {
+	for spent, round := 0, 0; round < maxDecodeRounds; round++ {
+		// Share the work limit of the other decoders, which refuse outbound
+		// text that runs past it.
+		if spent += len(text); spent > maxDecodeTotalBytes || !strings.ContainsAny(text, `%&\`) {
 			break
 		}
 		// One pass per round: the bounded HTML decoder here would multiply
