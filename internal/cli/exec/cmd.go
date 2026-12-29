@@ -46,7 +46,7 @@ type dependencies struct {
 
 // Cmd returns the exec command. It does not start or modify the proxy service.
 func Cmd() *cobra.Command {
-	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir, terminal: stderrIsTerminal})
+	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir, terminal: cliutil.StderrIsTerminal})
 }
 
 func newCmd(deps dependencies) *cobra.Command {
@@ -124,11 +124,6 @@ Examples:
 	return cmd
 }
 
-func stderrIsTerminal() bool {
-	info, err := os.Stderr.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
-
 func resolveOptions(opts options, proxyOverride, caOverride bool) (options, error) {
 	if opts.configFile != "" {
 		// This config supplies client defaults, not a second service startup.
@@ -139,7 +134,12 @@ func resolveOptions(opts options, proxyOverride, caOverride bool) (options, erro
 			return opts, fmt.Errorf("load --config: %w", err)
 		}
 		if cfg.Logging.RecordsBlockedToFile() {
-			opts.lookupCommand = "pipelock explain event --blocked --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
+			// A config read from stdin cannot be read again by a pasted command.
+			source := " --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
+			if opts.configFile == "-" {
+				source = " --log " + cliutil.QuoteCommandArg(cfg.Logging.File, runtime.GOOS)
+			}
+			opts.lookupCommand = "pipelock explain event --blocked --last" + source
 		}
 		if !proxyOverride {
 			host, port, err := net.SplitHostPort(cfg.FetchProxy.Listen)

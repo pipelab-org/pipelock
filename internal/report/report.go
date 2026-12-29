@@ -51,6 +51,7 @@ type Event struct {
 	Listen         string          `json:"listen,omitempty"`
 	Status         string          `json:"status,omitempty"`
 	Detail         string          `json:"detail,omitempty"`
+	Protocol       string          `json:"protocol,omitempty"`
 	Transport      string          `json:"transport,omitempty"`
 	Endpoint       string          `json:"endpoint,omitempty"`
 	Source         string          `json:"source,omitempty"`

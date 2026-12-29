@@ -16,10 +16,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 
@@ -167,6 +169,9 @@ type explainEventLookup struct {
 	report       explainEventReport
 	found        bool
 	skippedLines int
+	// newerBlockNoID is set by --last when a block after the selected event has
+	// no ID. Without it, an older block would be presented as the latest one.
+	newerBlockNoID bool
 }
 
 func explainEventCmd() *cobra.Command {
@@ -174,6 +179,7 @@ func explainEventCmd() *cobra.Command {
 	var auditLog string
 	var jsonOutput bool
 	var blockedOnly bool
+	var lastEvent bool
 	var limit int
 	var receiptOut string
 	var since, until string
@@ -183,15 +189,20 @@ func explainEventCmd() *cobra.Command {
 		Short: "Show what Pipelock recently did, or explain one event by id",
 		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
 latest first, with each one's result, reason and id. Add --blocked to list the
-latest blocks, including withheld replies. Add --since and --until when you know
-roughly when something happened. The list also has tool calls that a Claude Code
-or Cursor hook refused. Hooks do not record the calls they allow.
+latest blocks, including withheld replies. Add --last to immediately explain
+the latest matching request (combine with --blocked, --since, --until, or
+--save-receipt). Add --since and --until when you know roughly when something
+happened. The list also has tool calls that a Claude Code or Cursor hook
+refused. Hooks do not record the calls they allow.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
-the operator-facing reason. The lookup matches request_id first, then event_id
-and id for adjacent JSONL event streams. For blocks, the report uses the
-recorded remediation hint when available. Missing hints and obsolete MCP
-response retry advice use the current guidance from pipelock explain.
+the operator-facing reason. The lookup matches request_id first, then event_id,
+id, action_id, and defer_id for adjacent JSONL event streams. When no exact match
+exists, a unique prefix of at least 8 characters for req-/act_/evt_/def_ IDs (or 6
+characters otherwise) resolves the event; ambiguous prefixes fail closed and
+list matching candidates. For blocks, the report uses the recorded remediation
+hint when available. Missing hints and obsolete MCP response retry advice use
+the current guidance from pipelock explain.
 
 When several events share one request_id, the report describes the first block
 or, if none blocked, the first warning. If neither exists, it selects a request
@@ -212,6 +223,12 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 && lastEvent {
+				return errors.New("--last cannot be combined with an event id")
+			}
+			if lastEvent && cmd.Flags().Changed("limit") {
+				return errors.New("--last cannot be combined with --limit")
+			}
 			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || cmd.Flags().Changed("since") || cmd.Flags().Changed("until")) {
 				return errors.New("--blocked, --limit, --since and --until list recent requests; leave out the id to use them")
 			}
@@ -219,8 +236,8 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if err != nil {
 				return err
 			}
-			if len(args) == 0 && receiptOut != "" {
-				return errors.New("--save-receipt needs the id of one event; run 'pipelock explain event' to list ids")
+			if len(args) == 0 && !lastEvent && receiptOut != "" {
+				return errors.New("--save-receipt needs the id of one event or --last; run 'pipelock explain event' to list ids")
 			}
 			if limit < 1 || limit > recentEventsMaxLimit {
 				return fmt.Errorf("--limit must be between 1 and %d", recentEventsMaxLimit)
@@ -256,18 +273,33 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
-			if len(args) == 0 {
+			if len(args) == 0 && !lastEvent {
 				return runRecentEvents(cmd, recentEventsOptions{
 					logPath: logPath, explicitLog: auditLog != "", configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
 					limit: limit, window: window, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
-			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
-			if err != nil {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
-			}
-			if !lookup.found {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("audit event %q not found in %s", args[0], logPath))
+			var lookup explainEventLookup
+			if lastEvent {
+				_, skipped, recentErr := readRecentEvents(logPath, 1, recentFilter{window: window, blockedOnly: blockedOnly, explainLast: &lookup}, sanitizer)
+				if recentErr != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, recentErr)
+				}
+				if !lookup.found {
+					err := noMatchingLastEventError(logPath, blockedOnly, window, skipped)
+					if lookup.newerBlockNoID {
+						err = fmt.Errorf("%w; the log has a block with no ID, which this command cannot explain", err)
+					}
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				}
+			} else {
+				lookup, err = lookupExplainEvent(logPath, args[0], sanitizer)
+				if err != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				}
+				if !lookup.found {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("audit event %q not found in %s", sanitizer.field(args[0]), logPath))
+				}
 			}
 			report := lookup.report
 			report.ConfigFile = cfgLabel
@@ -275,6 +307,9 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			report.Version = cliutil.Version
 			if lookup.skippedLines > 0 {
 				report.Notes = append(report.Notes, fmt.Sprintf("%d malformed audit log line(s) skipped", lookup.skippedLines))
+			}
+			if lookup.newerBlockNoID {
+				report.Notes = append(report.Notes, "a later block in this log has no ID, so this command cannot explain it; this is the latest event that has one")
 			}
 			if redactionNote != "" {
 				report.Notes = append(report.Notes, redactionNote)
@@ -301,7 +336,8 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		},
 	}
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
-	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies")
+	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies (or with --last, explain the latest block)")
+	cmd.Flags().BoolVar(&lastEvent, "last", false, "explain the latest matching event instead of listing recent requests")
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
 	cmd.Flags().StringVar(&since, "since", "", "list only what happened after this time: 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\" (local time)")
 	cmd.Flags().StringVar(&until, "until", "", "list only what happened before this time (same forms as --since)")
@@ -372,6 +408,84 @@ func scanExplainEvent(r io.Reader, id string) (explainEventLookup, error) {
 	return scanExplainEventWithSanitizer(r, id, sanitizer)
 }
 
+func noMatchingLastEventError(logPath string, blockedOnly bool, window eventWindow, skipped int) error {
+	what := "event"
+	if blockedOnly {
+		what = "blocked event"
+	}
+	where := logPath
+	if window.set() {
+		where = fmt.Sprintf("%s (%s)", logPath, window.String())
+	}
+	if skipped > 0 {
+		return fmt.Errorf("no readable %s with an ID found in %s (%d malformed or undated audit log line(s) skipped)", what, where, skipped)
+	}
+	return fmt.Errorf("no %s with an ID found in %s", what, where)
+}
+
+const (
+	explainEventMinPrefixLen       = 6
+	explainEventMinTypedPrefixLen  = 8
+	explainEventMaxAmbiguousListed = 5
+)
+
+func explainEventPrefixEligible(id string) bool {
+	length := utf8.RuneCountInString(id)
+	for _, typed := range []string{"req-", "act_", "evt_", "def_"} {
+		if strings.HasPrefix(id, typed) {
+			return length >= explainEventMinTypedPrefixLen
+		}
+	}
+	return length >= explainEventMinPrefixLen
+}
+
+type explainEventPrefixTracker struct {
+	query      string
+	candidates []string
+	more       bool
+	corr       explainEventCorrelation
+	fallback   explainEventReport
+}
+
+func (p *explainEventPrefixTracker) observe(raw map[string]any, sanitizer explainEventSanitizer) {
+	for _, field := range explainEventIDFields {
+		value := eventFieldString(raw, field)
+		if !strings.HasPrefix(value, p.query) {
+			continue
+		}
+		if !slices.Contains(p.candidates, value) {
+			if len(p.candidates) == explainEventMaxAmbiguousListed {
+				p.more = true
+			} else {
+				p.candidates = append(p.candidates, value)
+			}
+		}
+		if len(p.candidates) != 1 {
+			continue
+		}
+		if field == explainEventIDRequest {
+			p.corr.add(raw, value, sanitizer)
+		} else if p.corr.total == 0 && p.fallback.MatchedField == "" {
+			p.fallback = buildExplainEventReport(raw, value, field, sanitizer)
+		}
+	}
+}
+
+func (p *explainEventPrefixTracker) ambiguousError(sanitizer explainEventSanitizer) error {
+	candidates := make([]string, 0, len(p.candidates))
+	for _, value := range p.candidates {
+		candidates = append(candidates, sanitizer.field(value))
+	}
+	extra := ""
+	if p.more {
+		extra = " (additional matches omitted)"
+	}
+	return fmt.Errorf("ambiguous event id prefix %q matches multiple IDs: %s%s; provide a longer prefix or full id",
+		sanitizer.field(p.query), strings.Join(candidates, ", "), extra)
+}
+
+var explainEventIDFields = [...]string{explainEventIDRequest, explainEventIDEvent, explainEventIDGeneric, "action_id", "defer_id"}
+
 func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEventSanitizer) (explainEventLookup, error) {
 	var out explainEventLookup
 	if id == "" {
@@ -385,6 +499,8 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 		fallback      explainEventReport
 		fallbackFound bool
 		skipped       int
+		prefix        = explainEventPrefixTracker{query: id}
+		tryPrefix     = explainEventPrefixEligible(id)
 	)
 	for {
 		lineBytes, tooLong, err := readExplainEventAuditLine(br, maxAuditLineBytes)
@@ -400,6 +516,19 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 					out.skippedLines = skipped
 				case fallbackFound:
 					out.report = fallback
+					out.found = true
+					out.skippedLines = skipped
+				case len(prefix.candidates) > 1:
+					return out, prefix.ambiguousError(sanitizer)
+				case len(prefix.candidates) == 1:
+					if skipped > 0 {
+						return out, fmt.Errorf("cannot verify event id prefix %q against %d unreadable audit log line(s); provide the full id", sanitizer.field(id), skipped)
+					}
+					out.report = prefix.fallback
+					if prefix.corr.total > 0 {
+						out.report = prefix.corr.finish(skipped)
+					}
+					out.report.Notes = append(out.report.Notes, fmt.Sprintf("matched %s by unique prefix %q", out.report.MatchedField, sanitizer.field(id)))
 					out.found = true
 					out.skippedLines = skipped
 				default:
@@ -421,7 +550,8 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 			skipped++
 			continue
 		}
-		if eventFieldString(raw, explainEventIDRequest) == id {
+		reqID := eventFieldString(raw, explainEventIDRequest)
+		if reqID == id {
 			corr.add(raw, id, sanitizer)
 			continue
 		}
@@ -429,11 +559,14 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 			continue
 		}
 		matchedField := matchedExplainEventFallbackID(raw, id)
-		if matchedField == "" {
+		if matchedField != "" {
+			fallback = buildExplainEventReport(raw, id, matchedField, sanitizer)
+			fallbackFound = true
 			continue
 		}
-		fallback = buildExplainEventReport(raw, id, matchedField, sanitizer)
-		fallbackFound = true
+		if tryPrefix && corr.total == 0 {
+			prefix.observe(raw, sanitizer)
+		}
 	}
 }
 
@@ -448,14 +581,16 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 // summarized with their own remediation. Blocks past that cap stay in the
 // counts and in an omission note.
 type explainEventCorrelation struct {
-	primaryOnly bool
-	total       int
-	blocked     int
-	unknown     int
+	primaryOnly  bool
+	preferLatest bool
+	total        int
+	blocked      int
+	unknown      int
 
-	first        explainEventReport
-	block        explainEventReport
-	blockSummary explainEventCorrelatedEvent
+	first             explainEventReport
+	block             explainEventReport
+	blockSummary      explainEventCorrelatedEvent
+	lastBlockEventPos int // 1-indexed position of the last blocking entry in events
 
 	events        []explainEventCorrelatedEvent
 	truncated     bool
@@ -515,32 +650,44 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 		c.mayHaveSent = true
 	}
 	isBlock := explainEventIsBlocking(eventName, explainEventVerdict(raw), raw)
-	firstBlock := false
+	keepBlock := false
 	if isBlock {
 		c.blocked++
-		firstBlock = c.blocked == 1
+		keepBlock = c.blocked == 1 || c.preferLatest
 	} else if explainEventOutcome(eventName, explainEventVerdict(raw), raw) == "" {
 		c.unknown++
 	}
 	// Non-blocking lines past the display bound are omitted. Blocking lines
-	// stay until explainEventMaxCorrelatedBlocks, and the first block is
-	// always kept. Past that cap a later block is counted and left off.
-	// The first flagged line is kept too: a finding must not turn into an allow
-	// because it came late in a long connection.
-	firstWarn := c.warned == nil && explainEventOutcome(eventName, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
-	firstDelivered := interceptSent && c.delivered == nil
-	if c.primaryOnly && seq != 1 && !firstBlock && !firstWarn && !firstDelivered {
+	// stay until explainEventMaxCorrelatedBlocks, and the primary block is
+	// always kept. Past that cap a later block is counted and left off the
+	// listing (while preferLatest still updates the reported primary block).
+	// Flagged lines stay visible too so a finding never turns into an allow.
+	outcome := explainEventOutcome(eventName, explainEventVerdict(raw), raw)
+	keepWarn := outcome == explainEventOutcomeWarned && (c.warned == nil || c.preferLatest)
+	keepDelivered := interceptSent && (c.delivered == nil || c.preferLatest)
+	if c.primaryOnly && seq != 1 && !keepBlock && !keepWarn && !keepDelivered {
 		return
 	}
+	appendToEvents := !c.primaryOnly
 	if len(c.events) >= explainEventMaxCorrelated {
-		if !isBlock && !firstWarn && !firstDelivered {
-			c.truncated = true
-			return
-		}
-		if isBlock && c.blocked > explainEventMaxCorrelatedBlocks {
+		if !isBlock {
+			if !keepWarn && !keepDelivered {
+				c.truncated = true
+				return
+			}
+			// Keep the display list bounded when preferLatest refreshes an
+			// already-captured warning or delivery; finish() appends primary.
+			if c.preferLatest && ((keepWarn && c.warned != nil) || (keepDelivered && c.delivered != nil)) {
+				c.truncated = true
+				appendToEvents = false
+			}
+		} else if c.blocked > explainEventMaxCorrelatedBlocks {
 			c.truncated = true
 			c.omittedBlocks++
-			return
+			if !c.preferLatest {
+				return
+			}
+			appendToEvents = false
 		}
 	}
 
@@ -567,18 +714,21 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	if seq == 1 {
 		c.first = report
 	}
-	if firstWarn {
+	if keepWarn {
 		c.warned, c.warnedSummary = &report, summary
 	}
-	if firstDelivered {
+	if keepDelivered {
 		c.delivered, c.deliveredSummary = &report, summary
 	}
-	if firstBlock {
+	if keepBlock {
 		c.block = report
 		c.blockSummary = summary
 	}
-	if !c.primaryOnly {
+	if appendToEvents {
 		c.events = append(c.events, summary)
+		if isBlock {
+			c.lastBlockEventPos = len(c.events)
+		}
 	}
 }
 
@@ -643,10 +793,25 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		}
 	}
 	if !marked {
-		// The primary block fell past the listing bound. It stays listed so
-		// the reported event can always be found in the list.
+		// The primary event fell past the listing bound. It stays listed so
+		// the reported event can always be found in the list without exceeding
+		// the cap when preferLatest refreshes a capped stream.
 		primary.Primary = true
-		events = append(events, primary)
+		switch {
+		case c.preferLatest && c.blocked > explainEventMaxCorrelatedBlocks && c.lastBlockEventPos > 0 && c.lastBlockEventPos <= len(events):
+			idx := c.lastBlockEventPos - 1
+			events = slices.Delete(events, idx, idx+1)
+			// A warning or delivery listed after the omitted block stays after it.
+			at := slices.IndexFunc(events, func(e explainEventCorrelatedEvent) bool { return e.Sequence > primary.Sequence })
+			if at < 0 {
+				at = len(events)
+			}
+			events = slices.Insert(events, at, primary)
+		case c.preferLatest && c.blocked == 0 && len(events) >= explainEventMaxCorrelated:
+			events[len(events)-1] = primary
+		default:
+			events = append(events, primary)
+		}
 	}
 	report.CorrelatedEvents = events
 	report.CorrelatedTotal = c.total
@@ -658,13 +823,17 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 }
 
 func (c *explainEventCorrelation) unblockedChoice(primarySeq int) string {
+	which := "first"
+	if c.preferLatest {
+		which = "latest"
+	}
 	switch {
 	case primarySeq == 1:
 		return "the first by log order"
 	case c.warned != nil:
-		return fmt.Sprintf("the first flagged event (sequence %d)", primarySeq)
+		return fmt.Sprintf("the %s flagged event (sequence %d)", which, primarySeq)
 	default:
-		return fmt.Sprintf("the first request with upstream timing (sequence %d)", primarySeq)
+		return fmt.Sprintf("the %s request with upstream timing (sequence %d)", which, primarySeq)
 	}
 }
 
@@ -684,7 +853,11 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 		}
 		notes = append(notes, one)
 	default:
-		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d)", c.blocked, c.total, primarySeq)
+		which := "first"
+		if c.preferLatest {
+			which = "latest"
+		}
+		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the %s blocking event by log order (sequence %d)", c.blocked, c.total, which, primarySeq)
 		if c.omittedBlocks > 0 {
 			many += "; listed blocks may differ in cause and remediation"
 		} else {
@@ -696,7 +869,11 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total; counts cover every event", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks))
 	}
 	if c.omittedBlocks > 0 {
-		notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
+		if c.preferLatest {
+			notes = append(notes, fmt.Sprintf("%d other blocking events are not listed", c.omittedBlocks))
+		} else {
+			notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
+		}
 	}
 	return notes
 }
@@ -729,7 +906,7 @@ func readExplainEventAuditLine(r *bufio.Reader, maxBytes int) ([]byte, bool, err
 }
 
 func matchedExplainEventFallbackID(raw map[string]any, id string) string {
-	for _, field := range []string{explainEventIDEvent, explainEventIDGeneric, "action_id", "defer_id"} {
+	for _, field := range explainEventIDFields[1:] {
 		if eventFieldString(raw, field) == id {
 			return field
 		}
@@ -764,7 +941,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 	scannerName := firstEventField(raw, "scanner", "layer")
 	target := firstEventField(raw, "url", "target", "resource", "endpoint", "tool", "session")
 	report := explainEventReport{
-		ID:              id,
+		ID:              sanitizer.field(id),
 		MatchedField:    matchedField,
 		Time:            sanitizer.field(eventFieldString(raw, "time")),
 		Event:           sanitizer.field(eventName),

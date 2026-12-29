@@ -12,34 +12,165 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+const (
+	categoryDLP               = "DLP / Exfiltration"
+	categoryRequestLimit      = "Request Limit"
+	categoryResponseScanning  = "Response Scanning"
+	categoryWebSocketScanning = "WebSocket Scanning"
+	categorySSRF              = "SSRF"
+	categoryMCPToolAbuse      = "MCP / Tool Abuse"
+	categorySessionAdaptive   = "Session / Adaptive Policy"
+	categoryDomainFronting    = "Domain Fronting"
+	categoryDomainPolicy      = "Domain Policy"
+	categoryKillSwitch        = "Kill Switch"
+	categoryEnforcement       = "Enforcement / Integrity"
+	categoryAgentHooks        = "Agent Hooks"
+	categoryOther             = "Other"
 )
 
 // categoryMap maps scanner names and event types to human-readable categories.
 var categoryMap = map[string]string{
-	"dlp":                  "DLP / Exfiltration",
-	"entropy":              "DLP / Exfiltration",
-	"subdomain_entropy":    "DLP / Exfiltration",
-	"path_entropy":         "DLP / Exfiltration",
-	"env_leak":             "DLP / Exfiltration",
-	"length":               "DLP / Exfiltration",
-	"databudget":           "DLP / Exfiltration",
-	"ratelimit":            "Request Limit",
-	"body_dlp":             "DLP / Exfiltration",
-	"header_dlp":           "DLP / Exfiltration",
-	eventAddressProtection: "DLP / Exfiltration",
-	"response_scan":        "Response Scanning",
-	"ws_scan":              "WebSocket Scanning",
-	"ssrf":                 "SSRF",
-	"chain_detection":      "MCP / Tool Abuse",
-	"policy":               "MCP / Tool Abuse",
-	"mcp_unknown_tool":     "MCP / Tool Abuse",
-	"sni_mismatch":         "Domain Fronting",
-	"blocklist":            "Domain Policy",
-	"allowlist":            "Domain Policy",
-	"scheme":               "Domain Policy",
-	"redirect":             "Domain Policy",
-	"kill_switch_deny":     "Kill Switch",
+	// DLP / Exfiltration
+	"dlp":                                   categoryDLP,
+	"core_dlp":                              categoryDLP,
+	"dlp_reverse_url":                       categoryDLP,
+	"entropy":                               categoryDLP,
+	"subdomain_entropy":                     categoryDLP,
+	"path_entropy":                          categoryDLP,
+	"body_entropy":                          categoryDLP,
+	"env_leak":                              categoryDLP,
+	"length":                                categoryDLP,
+	"databudget":                            categoryDLP,
+	"budget":                                categoryDLP,
+	"budget_truncated":                      categoryDLP,
+	"body_dlp":                              categoryDLP,
+	"header_dlp":                            categoryDLP,
+	"file_sentry_dlp":                       categoryDLP,
+	"redaction":                             categoryDLP,
+	"cross_request_entropy":                 categoryDLP,
+	"cross_request_fragment":                categoryDLP,
+	"cross_request_fragment_owner_mismatch": categoryDLP,
+	"cross_request_fragment_capacity":       categoryDLP,
+	"cross_request_entropy_exceeded":        categoryDLP,
+	"cross_request_dlp_match":               categoryDLP,
+	"cross_request_entropy_anomaly":         categoryDLP,
+	"cross_request_path_depth":              categoryDLP,
+	eventAddressProtection:                  categoryDLP,
+
+	// Request Limits & Capacity
+	"ratelimit":                    categoryRequestLimit,
+	"denial_of_wallet":             categoryRequestLimit,
+	"request_scan_inflight_budget": categoryRequestLimit,
+	"tunnel_capacity":              categoryRequestLimit,
+	"session_capacity":             categoryRequestLimit,
+
+	// Response & Content Scanning
+	"response_scan":             categoryResponseScanning,
+	"core_response":             categoryResponseScanning,
+	"response_size":             categoryResponseScanning,
+	"shield_oversize":           categoryResponseScanning,
+	"response_scan_error":       categoryResponseScanning,
+	"tls_response_blocked":      categoryResponseScanning,
+	"sse_stream":                categoryResponseScanning,
+	"unscannable_passthrough":   categoryResponseScanning,
+	"browser_shield":            categoryResponseScanning,
+	"browser_cache":             categoryResponseScanning,
+	"media_policy":              categoryResponseScanning,
+	"body_prompt_injection":     categoryResponseScanning,
+	"a2a_response":              categoryResponseScanning,
+	"authenticated_artifact":    categoryResponseScanning,
+	"response_memory":           categoryResponseScanning,
+	"shield_oversize_scan_head": categoryResponseScanning,
+	"shield_uninspectable":      categoryResponseScanning,
+	"structured_response":       categoryResponseScanning,
+
+	// WebSocket Scanning
+	"ws_scan":    categoryWebSocketScanning,
+	"ws_blocked": categoryWebSocketScanning,
+
+	// SSRF
+	"ssrf":          categorySSRF,
+	"core_ssrf":     categorySSRF,
+	"ssrf_metadata": categorySSRF,
+
+	// MCP / Tool Abuse & Agent Policy
+	"chain_detection":               categoryMCPToolAbuse,
+	"policy":                        categoryMCPToolAbuse,
+	"mcp_unknown_tool":              categoryMCPToolAbuse,
+	"mcp_tool_policy":               categoryMCPToolAbuse,
+	"mcp_tool_scanning":             categoryMCPToolAbuse,
+	"tool_scanning":                 categoryMCPToolAbuse,
+	"mcp_input":                     categoryMCPToolAbuse,
+	"mcp_input_dlp":                 categoryMCPToolAbuse,
+	"mcp_input_injection":           categoryMCPToolAbuse,
+	"mcp_input_inspection":          categoryMCPToolAbuse,
+	"mcp_header_dlp":                categoryMCPToolAbuse,
+	"mcp_header_injection":          categoryMCPToolAbuse,
+	"mcp_header_inspection":         categoryMCPToolAbuse,
+	"mcp_response_inspection":       categoryMCPToolAbuse,
+	"mcp_protocol":                  categoryMCPToolAbuse,
+	"mcp_redirect":                  categoryMCPToolAbuse,
+	"mcp_redirect_output_dlp":       categoryMCPToolAbuse,
+	"mcp_redirect_output_injection": categoryMCPToolAbuse,
+	"mcp_defer":                     categoryMCPToolAbuse,
+	"mcp_session_binding":           categoryMCPToolAbuse,
+	"frozen_tool":                   categoryMCPToolAbuse,
+	"provenance":                    categoryMCPToolAbuse,
+	"contract":                      categoryMCPToolAbuse,
+	"taint_policy":                  categoryMCPToolAbuse,
+	"mediation_envelope":            categoryMCPToolAbuse,
+	"mcp_reset_authority":           categoryMCPToolAbuse,
+	"tool_drift":                    categoryMCPToolAbuse,
+	"a2a_scan":                      categoryMCPToolAbuse,
+	"a2a_card_signature":            categoryMCPToolAbuse,
+	"a2a_card_drift":                categoryMCPToolAbuse,
+	"a2a_header":                    categoryMCPToolAbuse,
+	"git_protection":                categoryMCPToolAbuse,
+	"agent_identity":                categoryMCPToolAbuse,
+
+	// Adaptive / Session Policy
+	"session_anomaly":      categorySessionAdaptive,
+	"adaptive_enforcement": categorySessionAdaptive,
+	"session_deny":         categorySessionAdaptive,
+
+	// Domain Fronting / TLS
+	"sni_mismatch":           categoryDomainFronting,
+	"tls_authority_mismatch": categoryDomainFronting,
+
+	// Domain & Request Policy
+	"blocklist":            categoryDomainPolicy,
+	"allowlist":            categoryDomainPolicy,
+	"scheme":               categoryDomainPolicy,
+	"redirect":             categoryDomainPolicy,
+	"path_traversal":       categoryDomainPolicy,
+	"crlf_injection":       categoryDomainPolicy,
+	"request_policy":       categoryDomainPolicy,
+	"airlock":              categoryDomainPolicy,
+	"airlock_deny":         categoryDomainPolicy,
+	"reverse_proxy_submit": categoryDomainPolicy,
+	"connect_name":         categoryDomainPolicy,
+	"connect_port":         categoryDomainPolicy,
+
+	// Kill Switch
+	"kill_switch_deny": categoryKillSwitch,
+	"kill_switch":      categoryKillSwitch,
+
+	// Enforcement & Integrity
+	"scanner_unavailable":            categoryEnforcement,
+	"receipt_emission":               categoryEnforcement,
+	"receipt_emission_failed":        categoryEnforcement,
+	"credential_audience_receipt":    categoryEnforcement,
+	"issuer_allow_receipt":           categoryEnforcement,
+	"issuer_query_replay_stale":      categoryEnforcement,
+	"issuer_numeric_card_join_stale": categoryEnforcement,
+	"identity_reload":                categoryEnforcement,
+	"parser":                         categoryEnforcement,
+	"context":                        categoryEnforcement,
+	"tls_handshake_error":            categoryEnforcement,
 }
 
 // Event types classified as blocks.
@@ -47,6 +178,91 @@ var blockEventTypes = map[string]bool{
 	"blocked":          true,
 	"ws_blocked":       true,
 	"kill_switch_deny": true,
+	eventAirlockDeny:   true,
+}
+
+func isMCPTransport(ev *Event) bool {
+	return ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_")
+}
+
+const airlockPairWindow = 5 * time.Second
+
+func airlockDenyMatchesBlock(deny, blk *Event) bool {
+	if !deny.Time.IsZero() && !blk.Time.IsZero() {
+		delta := blk.Time.Sub(deny.Time)
+		if delta < 0 || delta > airlockPairWindow {
+			return false
+		}
+	}
+	// MCP pairs share no request ID: the deny carries the client's JSON-RPC
+	// id (none on stdio) and the companion a proxy-generated one.
+	if isMCPTransport(deny) {
+		return isMCPTransport(blk) && (blk.Transport == "" || deny.Transport == blk.Transport)
+	}
+	return deny.RequestID != "" && blk.RequestID == deny.RequestID
+}
+
+// filterRedundantAirlockDenies drops airlock_deny records that immediately
+// precede a companion blocked (scanner="airlock") record for the same denial.
+// Standalone airlock_deny records (direct HTTP/WS denials, earlier or later
+// unpaired denials on a shared tunnel, or MCP denials when blocked logging is
+// disabled) are preserved.
+func filterRedundantAirlockDenies(events []*Event) []*Event {
+	dropped := make([]bool, len(events))
+	anyDropped := false
+
+	for i, blk := range events {
+		if blk.Event != "blocked" || blk.Scanner != "airlock" {
+			continue
+		}
+		best := -1
+		var bestDelta time.Duration
+		for j := i - 1; j >= 0; j-- {
+			// Events are in time order, so nothing earlier can be in the window.
+			if !blk.Time.IsZero() && !events[j].Time.IsZero() && blk.Time.Sub(events[j].Time) > airlockPairWindow {
+				break
+			}
+			if dropped[j] || events[j].Event != eventAirlockDeny {
+				continue
+			}
+			deny := events[j]
+			if !airlockDenyMatchesBlock(deny, blk) {
+				continue
+			}
+			delta := blk.Time.Sub(deny.Time)
+			if deny.Time.IsZero() || blk.Time.IsZero() {
+				delta = 0
+			}
+			if best == -1 || delta < bestDelta {
+				best = j
+				bestDelta = delta
+				if delta == 0 {
+					break
+				}
+			}
+		}
+		if best >= 0 {
+			if blk.ClientIP == "" && events[best].ClientIP != "" {
+				copied := *blk
+				copied.ClientIP = events[best].ClientIP
+				events[i] = &copied
+			}
+			dropped[best] = true
+			anyDropped = true
+		}
+	}
+
+	if !anyDropped {
+		return events
+	}
+
+	out := events[:0]
+	for i, ev := range events {
+		if !dropped[i] {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 // timingEventTypes are per-request timing records. They describe requests
@@ -54,6 +270,25 @@ var blockEventTypes = map[string]bool{
 // as traffic nor lists them as security evidence.
 var timingEventTypes = map[string]bool{
 	"intercept_http": true,
+}
+
+func isReportContextEvent(ev *Event) bool {
+	if timingEventTypes[ev.Event] {
+		return true
+	}
+	if ev.Event != "anomaly" || ev.Action != "" || ev.Score != 0 {
+		return false
+	}
+	// These proxy producers use LogAnomaly to record routine activity.
+	switch ev.Scanner {
+	case "tls_intercept":
+		return ev.Reason == "TLS MITM interception active"
+	case "mediation_envelope_directory":
+		return ev.Reason == "well-known signature directory requested"
+	case "authenticated_artifact":
+		return ev.Reason == "official signed artifact verified before response release"
+	}
+	return false
 }
 
 // Event types classified as allowed/informational traffic.
@@ -76,8 +311,11 @@ var warnEventTypes = map[string]bool{
 // Aliases for config constants used in event classification.
 // Using the config package's canonical values avoids duplicating strings.
 const (
-	actionBlock = config.ActionBlock
-	actionWarn  = config.ActionWarn
+	actionBlock    = config.ActionBlock
+	actionAsk      = config.ActionAsk
+	actionWarn     = config.ActionWarn
+	actionStrip    = config.ActionStrip
+	actionAskStrip = "ask:strip"
 
 	severityCritical = config.SeverityCritical
 	severityHigh     = config.SeverityHigh
@@ -86,6 +324,7 @@ const (
 
 // Event type constants for repeated string references.
 const (
+	eventAirlockDeny       = "airlock_deny"
 	eventBodyDLP           = "body_dlp"
 	eventHeaderDLP         = "header_dlp"
 	eventChainDetection    = "chain_detection"
@@ -121,6 +360,9 @@ func Aggregate(events []Event, opts Options) *Report {
 	for i := range events {
 		refs[i] = &events[i]
 	}
+	sort.SliceStable(refs, func(i, j int) bool {
+		return refs[i].Time.Before(refs[j].Time)
+	})
 	return aggregate(refs, opts)
 }
 
@@ -136,9 +378,9 @@ func aggregate(events []*Event, opts Options) *Report {
 		title = DefaultTitle
 	}
 
-	// Timing records describe requests that verdict events already count.
-	// Drop them once here so no summary, breakdown or evidence view sees them.
-	events = slices.DeleteFunc(events, func(ev *Event) bool { return timingEventTypes[ev.Event] })
+	// Keep context records out of all summaries, breakdowns and evidence.
+	events = slices.DeleteFunc(events, isReportContextEvent)
+	events = filterRedundantAirlockDenies(events)
 
 	r := &Report{
 		Title:     title,
@@ -195,11 +437,9 @@ func aggregate(events []*Event, opts Options) *Report {
 			}
 		}
 
-		// Classify into summary buckets.
-		classifyEvent(ev, &r.Summary)
-
-		// Map to categories.
-		categorizeEvent(ev, catData, opts.Redact)
+		if classifyEvent(ev, &r.Summary) {
+			categorizeEvent(ev, catData, opts.Redact)
+		}
 	}
 
 	r.Summary.UniqueDomains = len(domainSet)
@@ -324,29 +564,30 @@ func extractModeFromDetail(detail string) string {
 }
 
 // classifyEvent updates summary counters based on the event type and action.
-func classifyEvent(ev *Event, s *Summary) {
+func classifyEvent(ev *Event, s *Summary) bool {
+	blocks, warnings := s.Blocks, s.Warnings
 	evType := ev.Event
 
 	if blockEventTypes[evType] {
 		s.Blocks++
 		if evType == eventKillSwitchDeny {
 			s.Criticals++
-			return
+			return true
 		}
 		if eventSeverity(ev) == severityCritical {
 			s.Criticals++
 		}
-		return
+		return true
 	}
 
 	if allowedEventTypes[evType] {
 		s.Allowed++
-		return
+		return false
 	}
 
 	if warnEventTypes[evType] {
 		s.Warnings++
-		return
+		return true
 	}
 
 	// Action-based classification for scan events.
@@ -361,9 +602,9 @@ func classifyEvent(ev *Event, s *Summary) {
 		}
 	case eventResponseScan, eventWSScan:
 		switch ev.Action {
-		case actionBlock:
+		case actionBlock, actionAsk:
 			s.Blocks++
-		case actionWarn:
+		case actionWarn, actionStrip, actionAskStrip:
 			s.Warnings++
 		}
 	case eventChainDetection:
@@ -387,14 +628,12 @@ func classifyEvent(ev *Event, s *Summary) {
 	if !countedCritical && eventSeverity(ev) == severityCritical {
 		s.Criticals++
 	}
+	return s.Blocks > blocks || s.Warnings > warnings
 }
 
 // categorizeEvent maps an event to a category and accumulates stats.
 func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact bool) {
 	catName := lookupCategory(ev)
-	if catName == "" {
-		return
-	}
 
 	acc, ok := cats[catName]
 	if !ok {
@@ -415,8 +654,8 @@ func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact boo
 		acc.techniques[ev.MITRETechnique] = true
 	}
 
-	// Collect sample evidence.
-	if len(acc.samples) < maxSampleEvidence {
+	// Unmapped records have no producer contract for sample text.
+	if catName != categoryOther && len(acc.samples) < maxSampleEvidence {
 		sample := eventSample(ev, redact)
 		if sample != "" {
 			acc.samples = append(acc.samples, sample)
@@ -424,8 +663,13 @@ func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact boo
 	}
 }
 
-// lookupCategory returns the category name for an event, checking scanner first, then event type.
+// lookupCategory returns the category name for an event, checking scanner first,
+// then event type. Every blocking or warning event resolves to a category so
+// category totals never silently drop recorded security events.
 func lookupCategory(ev *Event) string {
+	if ev.Protocol == audit.ProtocolHook {
+		return categoryAgentHooks
+	}
 	if ev.Scanner != "" {
 		if cat, ok := categoryMap[ev.Scanner]; ok {
 			return cat
@@ -434,7 +678,7 @@ func lookupCategory(ev *Event) string {
 	if cat, ok := categoryMap[ev.Event]; ok {
 		return cat
 	}
-	return ""
+	return categoryOther
 }
 
 // eventSeverity determines the severity label for an event.
@@ -450,7 +694,7 @@ func eventSeverity(ev *Event) string {
 	}
 	// Events whose type itself means "blocked" (e.g. "blocked", "ws_blocked")
 	// don't carry an action field, but are high severity.
-	if blockEventTypes[ev.Event] || ev.Action == actionBlock {
+	if blockEventTypes[ev.Event] || ev.Action == actionBlock || isBlockEvent(ev) {
 		return severityHigh
 	}
 	return severityMedium
@@ -675,7 +919,9 @@ func isBlockEvent(ev *Event) bool {
 		return true
 	}
 	switch ev.Event {
-	case eventResponseScan, eventWSScan, eventBodyDLP, eventHeaderDLP, eventAddressProtection, eventChainDetection, eventMCPUnknownTool:
+	case eventResponseScan, eventWSScan:
+		return ev.Action == actionBlock || ev.Action == actionAsk
+	case eventBodyDLP, eventHeaderDLP, eventAddressProtection, eventChainDetection, eventMCPUnknownTool:
 		return ev.Action == actionBlock
 	}
 	return false
@@ -688,7 +934,7 @@ func isWarnEvent(ev *Event) bool {
 	}
 	switch ev.Event {
 	case eventResponseScan, eventWSScan:
-		return ev.Action == actionWarn
+		return ev.Action == actionWarn || ev.Action == actionStrip || ev.Action == actionAskStrip
 	case eventChainDetection, eventMCPUnknownTool:
 		return ev.Action == actionWarn
 	case eventBodyDLP, eventHeaderDLP, eventAddressProtection:
@@ -767,15 +1013,21 @@ func buildDLPBreakdown(events []*Event) []DLPBreakdownEntry {
 		switch ev.Event {
 		case "blocked":
 			switch ev.Scanner {
-			case "dlp", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget":
+			case "dlp", "core_dlp", "dlp_reverse_url", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget":
 				surface = surfaceURL
+			case eventBodyDLP, "body_entropy", eventAddressProtection:
+				surface = surfaceBody
+			case eventHeaderDLP:
+				surface = surfaceHeader
+			case "mcp_input_dlp", "mcp_header_dlp":
+				surface = surfaceMCPArgs
 			}
 		case eventBodyDLP:
 			surface = surfaceBody
 		case eventHeaderDLP:
 			surface = surfaceHeader
 		case "mcp_input":
-			if ev.Scanner == "mcp_input" || ev.Scanner == "" {
+			if ev.Scanner == "mcp_input" || ev.Scanner == "mcp_input_dlp" || ev.Scanner == "" {
 				surface = surfaceMCPArgs
 			}
 		case eventAddressProtection:
@@ -817,10 +1069,12 @@ func buildTransportBreakdown(events []*Event) []TransportBreakdownEntry {
 
 	for _, ev := range events {
 
-		// Determine transport from event type or transport field.
+		// Determine transport from event type, protocol, or transport field.
 		transport := "HTTP Fetch" // default
 		switch {
-		case ev.Transport == "mcp":
+		case ev.Protocol == audit.ProtocolHook:
+			transport = "Agent Hook"
+		case ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_"):
 			transport = "MCP"
 		case ev.Transport == "ws" || ev.Transport == "websocket":
 			transport = "WebSocket"
