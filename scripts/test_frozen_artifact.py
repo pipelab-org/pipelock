@@ -880,6 +880,26 @@ class Workflow(unittest.TestCase):
                         self.assertNotEqual(check.returncode, 0)
                         self.assertFalse(output.exists())
 
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux freeze tools")
+    def test_freeze_exports_the_digest_of_the_manifest_it_wrote(self):
+        writer = next(s for s in self.jobs["freeze"]["steps"] if s.get("id") == "manifest")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = make_dist(root, variants=True)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("frozen_artifact.py", "git-version.sh"):
+                shutil.copy2(ROOT / "scripts" / name, scripts)
+            # Supply build metadata without requiring a Git checkout or a Go installation.
+            inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\n"
+            env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2",
+                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+            result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs["attempt"], "2")
+            self.assertEqual(outputs["manifest_sha256"], hashlib.sha256((dist / "manifest.json").read_bytes()).hexdigest())
+
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_smoke_checks_the_original_manifest_before_running_binaries(self):
         freeze, smoke = self.jobs["freeze"], self.jobs["artifact-smoke"]
@@ -897,6 +917,8 @@ class Workflow(unittest.TestCase):
                     result = subprocess.run(["bash", "-e", "-c", prefix], capture_output=True,
                                             env=dict(os.environ, FROZEN=tmp, MANIFEST_SHA256=want))
                     self.assertEqual(result.returncode == 0, want == digest, result.stderr)
+                    if not want:
+                        self.assertIn(b"missing manifest digest", result.stdout)
 
     def test_both_smokes_run_the_first_run_wrappers_after_the_digest_check(self):
         import yaml
