@@ -51,6 +51,7 @@ type awsKeyContext struct {
 	keys       map[string]struct{} // the key IDs in source
 	alnum      string              // the letters and digits of source, for a rebuilt view
 	sourceRuns map[string]struct{} // source candidates, including embedded ones
+	alnumRuns  map[string]struct{} // the same for alnum
 }
 
 // withAWSKeySource returns p ready to judge candidates in a view of source,
@@ -201,7 +202,7 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// A key that only decoding brought out isn't in the source at all, so
 		// its own edges decide.
-		if c.view == awsKeyRebuilt && alone() && !strings.Contains(c.alnum, id) {
+		if c.view == awsKeyRebuilt && alone() && !c.alnumHasKey(id) {
 			return true
 		}
 	}
@@ -213,15 +214,34 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 // separately for each would make their rejection quadratic.
 func (c *awsKeyContext) sourceHasKey(id string) bool {
 	if c.sourceRuns == nil {
-		c.sourceRuns = make(map[string]struct{})
-		for i := 0; i+awsKeyIDLen <= len(c.source); i++ {
-			if isAWSKeyIDPrefix(c.source[i:]) {
-				c.sourceRuns[c.source[i:i+awsKeyIDLen]] = struct{}{}
-			}
-		}
+		c.sourceRuns = awsKeyRuns(c.source)
 	}
 	_, ok := c.sourceRuns[id]
 	return ok
+}
+
+// alnumHasKey is sourceHasKey for the letters and digits of the source. A
+// rebuilt view can hold many candidates that stand alone in it and are no key
+// in the source, and each one asks.
+func (c *awsKeyContext) alnumHasKey(id string) bool {
+	if c.alnumRuns == nil {
+		c.alnumRuns = awsKeyRuns(c.alnum)
+	}
+	_, ok := c.alnumRuns[id]
+	return ok
+}
+
+// awsKeyRuns returns every run of text that is as long as a key ID and starts
+// with a key prefix. A candidate always starts with one, so looking it up here
+// answers whether text contains it.
+func awsKeyRuns(text string) map[string]struct{} {
+	runs := make(map[string]struct{})
+	for i := 0; i+awsKeyIDLen <= len(text); i++ {
+		if isAWSKeyIDPrefix(text[i:]) {
+			runs[text[i:i+awsKeyIDLen]] = struct{}{}
+		}
+	}
+	return runs
 }
 
 // addRebuilt adds the keys that stand alone once every character a rebuilt view

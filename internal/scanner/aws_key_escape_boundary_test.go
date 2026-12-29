@@ -6,6 +6,7 @@ package scanner
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAWSKeyJoinedEscapeBoundaries(t *testing.T) {
@@ -64,6 +65,34 @@ func TestAWSKeySourceCandidateIndex(t *testing.T) {
 			if got, want := c.sourceHasKey(id), strings.Contains(source, id); got != want {
 				t.Errorf("source %q candidate %q: got %v, want %v", source, id, got, want)
 			}
+			letters := awsKeyContext{alnum: source}
+			if got, want := letters.alnumHasKey(id), strings.Contains(source, id); got != want {
+				t.Errorf("letters and digits %q candidate %q: got %v, want %v", source, id, got, want)
+			}
 		}
+	}
+}
+
+// Candidates that stand alone in a rebuilt view used to search the whole
+// source each, which took minutes for a megabyte of them. Reading the source
+// happens once, with the first candidate. The others together must not cost
+// many times that, which holds on any machine and under any load that lasts.
+func TestAWSKeyRebuiltStandaloneCandidatesAreCheckedInOnePass(t *testing.T) {
+	view, source := awsKeyDottedCandidates(60000)
+	c := awsKeyContext{source: source, view: awsKeyRebuilt}
+	start := time.Now()
+	if c.acceptsAWSKey(view, 0, awsKeyIDLen) {
+		t.Fatal("scrambled split candidate accepted")
+	}
+	first := time.Since(start)
+	start = time.Now()
+	// One candidate at a time, as the matcher asks.
+	for i := awsKeyIDLen + 1; i+awsKeyIDLen <= len(view); i += awsKeyIDLen + 1 {
+		if c.acceptsAWSKey(view, i, i+awsKeyIDLen) {
+			t.Fatalf("scrambled split candidate accepted at %d", i)
+		}
+	}
+	if rest := time.Since(start); rest > 20*first+time.Second {
+		t.Fatalf("reading the source took %v and the other candidates %v", first, rest)
 	}
 }
