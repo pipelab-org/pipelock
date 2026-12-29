@@ -3803,6 +3803,44 @@ func TestWSProxy_CrossMessageDLP_SplitKey(t *testing.T) {
 	requireWSCloseCode(t, conn, ws.StatusPolicyViolation)
 }
 
+// Capitals and digits around the halves of a split key don't hide it, because
+// only the join puts them beside it. A lookalike inside one message stays clean.
+func TestWSProxy_CrossMessageDLP_SplitKeyInsideRuns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first, second string
+		blocked       bool
+	}{
+		"split key":            {"REF7" + "AKIA" + "IOSFODNN7", testWSExample + "9END", true},
+		"lookalike, then text": {"blob " + strings.Repeat("xY7", 8) + "aKiA" + "q9W8e7R6t5Y4u3I2" + "Zz9", "next", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			backendAddr, backendCleanup := wsEchoServer(t)
+			defer backendCleanup()
+			proxyAddr, proxyCleanup := setupWSProxy(t, nil)
+			defer proxyCleanup()
+			conn := dialWS(t, proxyAddr, backendAddr)
+			defer conn.Close() //nolint:errcheck // test
+
+			if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(tc.first)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := wsutil.ReadServerData(conn); err != nil {
+				t.Fatalf("first message: %v", err)
+			}
+			if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(tc.second)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.blocked {
+				requireWSCloseCode(t, conn, ws.StatusPolicyViolation)
+				return
+			}
+			if reply, _, err := wsutil.ReadServerData(conn); err != nil || string(reply) != tc.second {
+				t.Fatalf("second message: %q, %v", reply, err)
+			}
+		})
+	}
+}
+
 func TestWSProxy_ValidThreeFrameCleanFragmentAllowed(t *testing.T) {
 	backendAddr, backendCleanup := wsEchoServer(t)
 	defer backendCleanup()
