@@ -83,9 +83,11 @@ type installEnv struct {
 	// O_NOFOLLOW descriptor and reports the mode it found, so a replaceable
 	// path cannot redirect a privileged chmod. Injectable for tests.
 	repairLeafMode func(path string, mode os.FileMode, onlyWhenTooPermissive bool) (os.FileMode, bool, error)
-	rename         func(oldPath, newPath string) error
-	chmod          func(path string, mode os.FileMode) error
-	symlink        func(target, linkPath string) error
+	// chmodDir injects directory mode failures in tests. Production uses File.Chmod.
+	chmodDir func(*os.File, os.FileMode) error
+	rename   func(oldPath, newPath string) error
+	chmod    func(path string, mode os.FileMode) error
+	symlink  func(target, linkPath string) error
 
 	// lookupUser resolves system users by name. Used to translate the
 	// configured proxy/agent user names into numeric UIDs for nft rules
@@ -178,9 +180,8 @@ type installEnv struct {
 	previousBrowserCA       []byte // Pipelock CA this attempt replaced in the agent's browser store
 	browserCAReplaced       bool   // true only after replaceManagedBrowserCA added the new CA
 	viewerAccountMarkerPath string // records whether install created pipelock-viewer
-	// evidenceACLPreexisting records that the operator evidence ACL recorded
-	// in the inventory already covered this install's operator and dirs before
-	// the grant step ran, so rolling that step back must leave it in place.
+	// evidenceACLPreexisting means the inventory covered the operator
+	// and directories and the operator still had a named parent ACL.
 	evidenceACLPreexisting bool
 	guardScriptPath        string
 	guardServiceUnit       string
@@ -246,6 +247,9 @@ type installEnv struct {
 	displayNumber                    int
 	preflightBinaryHash              string
 	archivedBackups                  map[string][]string
+	// A failed install must put back both the live file and any backup
+	// that a later removal needs to restore the original.
+	preservePriorBackups bool
 
 	// A failed systemctl enable can still alter the unit's enabled state.
 	nftPersistEnableAttempted bool
@@ -271,8 +275,15 @@ type installEnv struct {
 	systemdVersion           int
 	installServiceWasActive  bool
 	installServiceStateKnown bool
+	previousProxyUID         string
+	previousServiceUID       string
+	previousAuditLog         string
+	previousRecorderDir      string
+	serviceAuditLog          string
 	deferServiceRestart      bool
 	serviceRestartPending    bool
+	previousServiceStopped   bool // set when rollback stops a service that was running
+	serviceRestoreFailed     bool // set when rollback can't put back what the previous service runs from
 	serviceReadOnlyPaths     []string
 }
 
@@ -602,11 +613,10 @@ func retryFailedWriteRestores(env *installEnv) error {
 	return errors.Join(errs...)
 }
 
-// backupCurrentToBak ensures path.bak contains path's current content. If a
-// prior path.bak exists and differs, it is rotated to
-// path.bak.archived-<RFC3339 UTC timestamp> first so upgrades keep history
-// without blocking reinstall. If the existing backup already equals the
-// current file, it is left in place and the caller can overwrite/remove path.
+// backupCurrentToBak ensures path.bak contains path's current content.
+// Install rotates an existing backup to path.bak.archived-<RFC3339 UTC
+// timestamp> first. Standalone writes can reuse a matching backup if
+// undo would leave the same owner and permissions.
 func backupCurrentToBak(env *installEnv, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	// A new write supersedes any restore this attempt already made.
@@ -672,7 +682,16 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	if err != nil {
 		return "", fmt.Errorf("read backup %s: %w", bak, err)
 	}
-	if bytesEqual(bakData, current) {
+	// Undo consumes the backup. Even if both files look identical, an
+	// earlier install may have saved this backup for a later removal.
+	// Ownership changes during setup can also hide an earlier difference.
+	live := strings.TrimSuffix(bak, ".bak")
+	liveInfo, err := env.lstat(live)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", live, err)
+	}
+	if !env.preservePriorBackups && bytesEqual(bakData, current) &&
+		sameFileAccess(liveInfo, info) && sameBackupAttributes(live, bak) {
 		return "", nil
 	}
 	archive, err := nextBackupArchivePath(env, bak, backupArchiveNow())
@@ -684,6 +703,12 @@ func rotateBackupIfNeeded(env *installEnv, bak string, current []byte) (string, 
 	}
 	rememberArchivedBackup(env, bak, archive)
 	return archive, nil
+}
+
+func sameFileAccess(a, b os.FileInfo) bool {
+	ownerA, knownA := stagingOwner{}.of(a)
+	ownerB, knownB := stagingOwner{}.of(b)
+	return ownerA == ownerB && knownA == knownB && a.Mode()&installModeBits == b.Mode()&installModeBits
 }
 
 func nextBackupArchivePath(env *installEnv, bak string, now time.Time) (string, error) {

@@ -137,6 +137,7 @@ func stepGrantEvidenceACLs() step {
 	inventoryWritten := false
 	var priorInventory evidenceACLInventory
 	priorInventoryExisted := false
+	priorTraversal := false
 	return step{
 		name: "grant-evidence-acls",
 		desc: "grant operator read+traverse ACL on logs + recorder evidence dirs",
@@ -145,6 +146,8 @@ func stepGrantEvidenceACLs() step {
 			inventoryWritten = false
 			priorInventory = evidenceACLInventory{}
 			priorInventoryExisted = false
+			priorTraversal = false
+			env.evidenceACLPreexisting = false
 			operator, ok := resolveEvidenceOperator(env)
 			if !ok {
 				// FAIL CLOSED: never fall back to a group or world grant.
@@ -162,6 +165,15 @@ func stepGrantEvidenceACLs() step {
 			priorInventory, err = loadEvidenceACLInventory(env)
 			if err != nil {
 				return false, err
+			}
+			// Normal removal revokes traversal but keeps the inventory with
+			// the data. Check before applying this attempt's first grant.
+			if priorInventory.Operator != "" {
+				acl, err := readAccessACL(ctx, env.runCmd, env.dataDir)
+				if err != nil {
+					return false, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
+				}
+				priorTraversal = aclHasNamedUser(acl, priorInventory.Operator)
 			}
 
 			dirs := env.evidenceACLDirs()
@@ -184,10 +196,10 @@ func stepGrantEvidenceACLs() step {
 				}
 			}
 
-			// A reinstall re-asserts a grant that already exists. Remember that,
-			// so a rollback of this install does not strip operator access the
-			// host had before it started.
-			env.evidenceACLPreexisting = evidenceACLInventoryValueCovers(priorInventory, operator, dirs)
+			// Reuse an unchanged inventory even when this is the first
+			// grant since removal. Only a prior grant survives an undo.
+			recorded := evidenceACLInventoryValueCovers(priorInventory, operator, dirs)
+			env.evidenceACLPreexisting = priorTraversal && recorded
 			commands := evidenceACLCommands(operator, env.dataDir, dirs)
 			// From here on some ACLs may be applied, so every error reports
 			// applied and undo revokes the grant.
@@ -200,7 +212,7 @@ func stepGrantEvidenceACLs() step {
 					return true, fmt.Errorf("revoke prior operator evidence ACL: %w", err)
 				}
 			}
-			if env.evidenceACLPreexisting {
+			if recorded {
 				return true, nil
 			}
 			inventory := *granted
@@ -223,7 +235,7 @@ func stepGrantEvidenceACLs() step {
 			// Restore the previous operator even if removing the new grant fails.
 			// Keep the current inventory on any error: a new ACL may still exist.
 			rollbackErr := revokeEvidenceACLDirs(ctx, env, *granted)
-			if priorInventory.Operator != "" && len(priorInventory.Dirs) > 0 {
+			if priorTraversal && len(priorInventory.Dirs) > 0 {
 				var existingDirs []string
 				for _, dir := range priorInventory.Dirs {
 					if _, err := env.stat(dir); err == nil {

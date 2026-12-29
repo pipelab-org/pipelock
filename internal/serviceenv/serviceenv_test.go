@@ -434,6 +434,42 @@ func TestPlannedConfigDirOnlyForInstallPreview(t *testing.T) {
 	}
 }
 
+func TestCheckReportsOnlyValidatedLoadedUser(t *testing.T) {
+	for _, state := range []string{"loaded", "missing", "changed", "rejected"} {
+		t.Run(state, func(t *testing.T) {
+			f := newFixture(t)
+			opts := fixtureOptions()
+			opts.AllowMissing = true
+			opts.PlannedUser = "pipelock-proxy"
+			var got []uint32
+			opts.OnLoadedUID = func(uid uint32) { got = append(got, uid) }
+			switch state {
+			case "missing":
+				f.show = "Id=pipelock.service\nLoadState=not-found\nNeedDaemonReload=no\nTransient=no\n"
+			case "changed", "rejected":
+				f.b.execute = func(context.Context, CheckOptions, []string, identity, []byte) error {
+					if state == "rejected" {
+						return errors.New("invalid configuration")
+					}
+					f.files[candidatePath] = []byte("mode: strict\n")
+					return nil
+				}
+			}
+			err := check(t.Context(), opts, f.b)
+			if (err != nil) != (state == "changed" || state == "rejected") {
+				t.Fatalf("check returned %v", err)
+			}
+			if state == "loaded" {
+				if !slices.Equal(got, []uint32{1000}) {
+					t.Fatalf("loaded users %v", got)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("reported unconfirmed users %v", got)
+			}
+		})
+	}
+}
+
 func TestServiceOptionsAndMissingUnit(t *testing.T) {
 	for _, alter := range []func(*CheckOptions){func(o *CheckOptions) { o.Service = "other.service" }, func(o *CheckOptions) { o.ConfigFile = "-" }, func(o *CheckOptions) { o.ConfigFile = "relative" }, func(o *CheckOptions) { o.Binary = "relative" }} {
 		f := newFixture(t)

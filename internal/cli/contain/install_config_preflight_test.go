@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,6 +97,348 @@ func TestRunInstall_ConfigPreflightRefusesMissingManagedConfigBeforeServiceMutat
 	if _, statErr := os.Stat(env.pipelockTarget); !os.IsNotExist(statErr) {
 		t.Fatalf("installed binary changed before preflight refusal: stat err=%v", statErr)
 	}
+}
+
+func preflightManifestSource(t *testing.T, env *installEnv) string {
+	t.Helper()
+	home := t.TempDir()
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		u, err := lookup(name)
+		if name == env.operatorUser && err == nil {
+			u.HomeDir = home
+		}
+		return u, err
+	}
+	src := filepath.Join(home, "source.yaml")
+	mustWriteFile(t, src, "forward_proxy: {enabled: true}\nmcp_binary_integrity: {manifest_path: manifest.json}\n")
+	mustWriteFile(t, filepath.Join(home, "manifest.json"), "{}\n")
+	return src
+}
+
+func TestRunInstall_PreflightRestoresExistingDirectoryModes(t *testing.T) {
+	for _, source := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source=%t", source), func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			target := seedManagedConfig(t, env)
+			dirs := map[string]os.FileMode{env.configDir: 0o750, env.dataDir: 0o700}
+			var opts installOpts
+			if source {
+				opts.configSource = preflightManifestSource(t, env)
+				dirs[env.integrityDir] = 0o700
+				target = stagedPipelockConfigPath(env)
+			}
+			runner.on(argvFor(env.pipelockBinary, "check", "--config", target, "--require-build-compatibility"),
+				"Config validation FAILED", 1, nil)
+			for path, mode := range dirs {
+				if err := os.MkdirAll(path, mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := runInstall(context.Background(), env, opts)
+			if err == nil || !strings.Contains(err.Error(), "validator output withheld") || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("want a config refusal and clean rollback, got %v\n%s", err, out)
+			}
+			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+			for path, want := range dirs {
+				assertInstallDirMode(t, path, want)
+			}
+		})
+	}
+}
+
+// The temporary group grant also needs an undo if the mode was already
+// correct. A replacement at that name must not inherit the original group.
+func TestInstallDirectoryGroupRestoreRefusesReplacement(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	src := preflightManifestSource(t, env)
+	if err := os.Mkdir(env.integrityDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env.integrityDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	s := stepStagePipelockConfig(installOpts{configSource: src})
+	if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+		t.Fatalf("stage = %v, %v", ok, err)
+	}
+	// Move the original and its companion aside. Leave a new empty directory.
+	if err := os.Rename(env.integrityDir, env.integrityDir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(env.integrityDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "was replaced") {
+		t.Fatalf("expected a refused group restore, got %v", err)
+	}
+	assertInstallDirMode(t, env.integrityDir, 0o700)
+}
+
+func TestStageReusedManifestUndo(t *testing.T) {
+	for _, action := range []string{"restore", "replace", "edit"} {
+		t.Run(action, func(t *testing.T) {
+			env, _, _ := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			path := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, path, "{}\n")
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			s := stepStagePipelockConfig(installOpts{configSource: src})
+			if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+				t.Fatalf("stage = %v, %v", ok, err)
+			}
+			if env.serviceFilesChanged {
+				t.Fatal("an identical manifest should not require restarting the service")
+			}
+			switch action {
+			case "replace":
+				if err := os.Rename(path, path+".prior"); err != nil {
+					t.Fatal(err)
+				}
+				mustWriteFile(t, path, "{}\n")
+			case "edit":
+				mustWriteFile(t, path, "changed after staging\n")
+			}
+			err := s.undo(t.Context(), env)
+			if (err != nil) != (action != "restore") {
+				t.Fatalf("undo after %s: %v", action, err)
+			}
+			want := modeConfigSecret
+			if action == "restore" {
+				want = 0o400
+			}
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+				t.Fatalf("manifest after undo = %v, %v, want mode %v", info, err, want)
+			}
+		})
+	}
+}
+
+// Use a real second group to check the staging grant and its undo on both
+// a directory and a reused file that already has the requested mode.
+func TestInstallDirectoryGroupUndo(t *testing.T) {
+	groups, _ := os.Getgroups()
+	for _, original := range []os.FileMode{0o700, modeDirPrivate} {
+		t.Run(fmt.Sprintf("%#o", original), func(t *testing.T) {
+			env, _, _ := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			if err := os.Mkdir(env.integrityDir, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(env.integrityDir, original); err != nil {
+				t.Fatal(err)
+			}
+			manifest := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, manifest, "{}\n")
+			groupOf := func(path string) int {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gid, _ := fileOwnerGID(info)
+				return int(gid)
+			}
+			before := groupOf(env.integrityDir)
+			fileGroup := groupOf(manifest)
+			i := slices.IndexFunc(groups, func(gid int) bool { return gid != before && gid != fileGroup })
+			if i < 0 {
+				t.Skip("needs a user with a second group")
+			}
+			proxy := groups[i]
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if name == env.proxyUserName && err == nil {
+					u.Uid = strconv.Itoa(os.Geteuid())
+					u.Gid = strconv.Itoa(proxy)
+				}
+				return u, err
+			}
+			env.lchown = os.Lchown
+
+			s := stepStagePipelockConfig(installOpts{configSource: src})
+			if ok, err := s.apply(t.Context(), env); err != nil || !ok {
+				t.Fatalf("stage = %v, %v", ok, err)
+			}
+			for _, path := range []string{env.integrityDir, manifest} {
+				if got := groupOf(path); got != proxy {
+					t.Fatalf("staged group of %s = %d, want %d", path, got, proxy)
+				}
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if got := groupOf(env.integrityDir); got != before {
+				t.Errorf("group after undo = %d, want %d", got, before)
+			}
+			if got := groupOf(manifest); got != fileGroup {
+				t.Errorf("manifest group after undo = %d, want %d", got, fileGroup)
+			}
+			assertInstallDirMode(t, env.integrityDir, original)
+		})
+	}
+}
+
+// A step can fail after the evidence ACL and service steps have used a reused
+// file. If staging left nothing to restore on it, the rollback is complete and
+// the earlier service must restart.
+func TestLateFailureWithReusedCompanionRestartsService(t *testing.T) {
+	groups, _ := os.Getgroups()
+	for _, tc := range []struct {
+		name       string
+		original   os.FileMode
+		aclMask    bool // reapplying the operator ACL sets the group bits again
+		appended   bool // the service wrote to the file
+		otherGroup bool
+	}{
+		{name: "operator ACL kept", original: 0o640, aclMask: true},
+		{name: "service appended", original: modeConfigSecret, appended: true},
+		{name: "both", original: 0o640, aclMask: true, appended: true},
+		{name: "another group", original: modeConfigSecret, aclMask: true, otherGroup: true},
+		{name: "another group, appended", original: modeConfigSecret, appended: true, otherGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			path := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, path, "{}\n")
+			group := os.Getegid()
+			if tc.otherGroup {
+				i := slices.IndexFunc(groups, func(gid int) bool { return gid != group })
+				if i < 0 {
+					t.Skip("needs a user with a second group")
+				}
+				group = groups[i]
+			}
+			if err := errors.Join(os.Chown(path, -1, group), os.Chmod(path, tc.original)); err != nil {
+				t.Fatal(err)
+			}
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if name == env.proxyUserName && err == nil {
+					u.Uid, u.Gid = strconv.Itoa(os.Geteuid()), strconv.Itoa(os.Getegid())
+				}
+				return u, err
+			}
+			env.lchown = os.Lchown
+			env.installServiceStateKnown, env.installServiceWasActive = true, true
+			env.previousServiceUID, env.previousProxyUID = "988", "988"
+
+			wantBody, wantMode := "{}\n", tc.original
+			if tc.aclMask {
+				wantMode = 0o640
+			}
+			err := runInstallSteps(t.Context(), env, []step{
+				stepStagePipelockConfig(installOpts{configSource: src}),
+				{
+					name:  "replace-binary",
+					apply: func(context.Context, *installEnv) (bool, error) { return true, nil },
+					undo:  restartRestoredServiceIfNeeded,
+				},
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					if tc.aclMask {
+						if err := os.Chmod(path, wantMode); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.appended {
+						wantBody += "{}\n"
+						if err := os.WriteFile(path, []byte(wantBody), modeConfigSecret); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return false, errors.New("late failure")
+				}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("want the late failure and a complete rollback, got %v\n%s", err, out)
+			}
+			if !runnerSaw(runner, "systemctl restart pipelock") {
+				t.Error("the earlier service was not restarted")
+			}
+			if warned := strings.Contains(out.String(), "reused during staging"); warned != tc.otherGroup {
+				t.Errorf("staging ownership warning = %t, want %t\n%s", warned, tc.otherGroup, out)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The restarted service has to read this file, so it keeps the
+			// proxy's group like everything else under the config directory.
+			if gid, _ := fileOwnerGID(info); int(gid) != os.Getegid() || info.Mode().Perm() != wantMode {
+				t.Errorf("companion after undo: group %d mode %v, want %d %v", gid, info.Mode(), os.Getegid(), wantMode)
+			}
+			if body, err := os.ReadFile(filepath.Clean(path)); err != nil || string(body) != wantBody {
+				t.Errorf("companion contents = %q, %v, want %q", body, err, wantBody)
+			}
+		})
+	}
+}
+
+func TestLateFailureRestoresContainDirectoryMode(t *testing.T) {
+	env, _, out := newPreflightInstallEnv(t)
+	dir := filepath.Dir(env.toolsListPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	late := step{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != modeDirTraversable {
+			t.Errorf("contain directory not prepared: %v, %v", info, err)
+		}
+		return false, errors.New("late failure")
+	}}
+	steps := installSteps(installOpts{})
+	pick := func(name string) step {
+		return steps[slices.IndexFunc(steps, func(s step) bool { return s.name == name })]
+	}
+	validate := step{name: "validate", apply: func(context.Context, *installEnv) (bool, error) {
+		assertInstallDirMode(t, dir, 0o700)
+		return false, nil
+	}}
+	err := runInstallSteps(t.Context(), env, []step{pick("create-dir-config"), validate, pick("write-tools-list"), late})
+	if err == nil || !strings.Contains(err.Error(), "late failure") || strings.Contains(err.Error(), "rollback incomplete") {
+		t.Fatalf("want the late failure and a complete rollback, got %v\n%s", err, out)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("contain directory after undo = %v, %v, want 0700", info, err)
+	}
+}
+
+func TestInstallDirectoryModeRestoreFailure(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	target := seedManagedConfig(t, env)
+	runner.on(argvFor(env.pipelockBinary, "check", "--config", target, "--require-build-compatibility"),
+		"Config validation FAILED", 1, nil)
+	if err := os.MkdirAll(env.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env.configDir, modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	env.chmodDir = func(f *os.File, mode os.FileMode) error {
+		if f.Name() == env.dataDir && mode == 0o700 {
+			return os.ErrPermission
+		}
+		return f.Chmod(mode)
+	}
+
+	err := runInstall(t.Context(), env, installOpts{})
+	for _, want := range []string{"validator output withheld", "rollback incomplete", "undo create-dir-data", env.dataDir} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	// One failed undo must not stop the earlier one.
+	assertInstallDirMode(t, env.configDir, modeDirPrivate)
+	assertInstallDirMode(t, env.dataDir, modeDirPrivate)
 }
 
 func TestRunInstall_ConfigPreflightCoversUpgradeWithoutConfigFlag(t *testing.T) {

@@ -17,6 +17,209 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
 )
 
+func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		priorUID         uint32
+		newAccount, keep bool
+		restartFails     bool
+	}{
+		{name: "existing proxy", priorUID: 988, keep: true},
+		{name: "ordinary account", priorUID: 1000},
+		{name: "system account", priorUID: 0},
+		{name: "new proxy", priorUID: 988, newAccount: true},
+		{name: "existing proxy restart fails", priorUID: 988, keep: true, restartFails: true},
+		{name: "ordinary account restart fails", priorUID: 1000, restartFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newPreflightInstallEnv(t)
+			seedManagedConfig(t, env)
+			seedProspectiveServiceBinary(t, env)
+			if tc.newAccount {
+				lookup := env.lookupUser
+				env.lookupUser = func(name string) (*user.User, error) {
+					if name == env.proxyUserName {
+						return nil, user.UnknownUserError(name)
+					}
+					return lookup(name)
+				}
+			}
+			if created, err := stepCreateUser(true).apply(t.Context(), env); err != nil || created != tc.newAccount {
+				t.Fatalf("create proxy: %t, %v", created, err)
+			}
+			env.checkServiceConfig = func(_ context.Context, opts serviceenv.CheckOptions) error {
+				if opts.OnLoadedUID != nil {
+					if !opts.AllowMissing {
+						t.Fatal("prospective service would overwrite the earlier identity")
+					}
+					opts.OnLoadedUID(tc.priorUID)
+				}
+				return nil
+			}
+			if err := preflightPipelockConfig(t.Context(), env, installOpts{}, false); err != nil {
+				t.Fatal(err)
+			}
+			if keepProxyOwnership(env) {
+				t.Fatal("service activity not observed yet")
+			}
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			if tc.restartFails {
+				// systemd can keep retrying a unit whose start job failed.
+				runner.on(argvFor(testSystemctl, "restart", "pipelock"), "start failed", 1, nil)
+			}
+			env.serviceUnitChanged = true
+			enable := stepEnableSystemUnit()
+			if applied, err := enable.apply(t.Context(), env); (err != nil) != tc.restartFails || !applied {
+				t.Fatalf("replace service: %t, %v", applied, err)
+			}
+			if err := enable.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if keepProxyOwnership(env) != tc.keep || runnerSawSystemctl(runner, "stop", "pipelock") == tc.keep {
+				t.Fatalf("keep=%t, calls=%v", keepProxyOwnership(env), runner.calls)
+			}
+		})
+	}
+}
+
+func TestRollbackReportsPreviousServiceLeftStopped(t *testing.T) {
+	for _, tc := range []string{"restored", "companion changed", "unit restore failed"} {
+		t.Run(tc, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			manifest := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, manifest, "{}\n")
+			if err := os.Chmod(manifest, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			seedProspectiveServiceBinary(t, env)
+			mustWriteFile(t, env.systemUnitPath, "earlier unit\n")
+			env.previousServiceUID, env.previousProxyUID = "1000", "988"
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			err := runInstallSteps(t.Context(), env, []step{
+				stepStagePipelockConfig(installOpts{configSource: src}),
+				stepWriteSystemUnit(),
+				stepEnableSystemUnit(),
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					switch tc {
+					case "companion changed":
+						mustWriteFile(t, manifest, "changed during install\n")
+					case "unit restore failed":
+						env.rename = func(string, string) error { return errors.New("rename refused") }
+					}
+					return false, errors.New("late failure")
+				}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "late failure") {
+				t.Fatalf("install error = %v", err)
+			}
+			restored := tc == "restored"
+			if strings.Contains(err.Error(), "rollback incomplete") == restored {
+				t.Errorf("rollback result = %v", err)
+			}
+			if !runnerSawSystemctl(runner, "stop", "pipelock") {
+				t.Fatalf("replacement was not stopped: %v", runner.calls)
+			}
+			last := runner.calls[len(runner.calls)-1]
+			if restarted := argvFor(last.name, last.args...) == argvFor(testSystemctl, "restart", "pipelock"); restarted != restored {
+				t.Errorf("restarted after rollback = %t, want %t: %v", restarted, restored, runner.calls)
+			}
+			if warned := strings.Contains(out.String(), "left the previous pipelock service stopped"); warned == restored {
+				t.Errorf("stopped service warning = %t\n%s", warned, out)
+			}
+		})
+	}
+}
+
+// Several undo steps can each ask for a restart. One that succeeds must not
+// restart the service when another couldn't restore a file it starts from.
+func TestRollbackRestartsOnlyRestoredService(t *testing.T) {
+	const stopped, running = "left the previous pipelock service stopped", "did not restart pipelock"
+	for _, account := range []struct{ name, uid, warning string }{
+		{"other account", "1000", stopped},
+		{"proxy account", "988", running},
+	} {
+		for _, tc := range []struct {
+			name    string
+			path    func(*installEnv) string
+			archive bool // only an older backup can't be put back
+			reload  bool
+			restart bool
+		}{
+			{name: "restored", restart: true},
+			{name: "unit", path: func(e *installEnv) string { return e.systemUnitPath }},
+			{name: "config", path: managedPipelockConfigPath},
+			{name: "binary", path: func(e *installEnv) string { return e.pipelockTarget }},
+			{name: "unit archive", path: func(e *installEnv) string { return e.systemUnitPath }, archive: true, restart: true},
+			{name: "config archive", path: managedPipelockConfigPath, archive: true, restart: true},
+			{name: "unit reload", reload: true},
+		} {
+			t.Run(account.name+"/"+tc.name, func(t *testing.T) {
+				env, runner, out := newPreflightInstallEnv(t)
+				opts := installOpts{configSource: preflightManifestSource(t, env)}
+				seedManagedConfig(t, env)
+				mustWriteFile(t, env.pipelockTarget, "earlier binary\n")
+				mustWriteFile(t, env.systemUnitPath, "earlier unit\n")
+				refused := ""
+				if tc.path != nil {
+					refused = tc.path(env)
+				}
+				if tc.archive {
+					refused += ".bak"
+					mustWriteFile(t, refused, "older\n")
+				}
+				env.preflightBinaryHash = mustHashFile(t, env, env.pipelockBinary)
+				env.previousServiceUID, env.previousProxyUID = account.uid, "988"
+				runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+				runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+				applied := 0
+				err := runInstallSteps(t.Context(), env, []step{
+					stepStagePipelockConfig(opts),
+					stepPromotePipelockConfig(opts),
+					stepInstallPipelockBinary(),
+					stepWriteSystemUnit(),
+					stepEnableSystemUnit(),
+					{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+						applied = len(runner.calls)
+						rename := env.rename
+						env.rename = func(from, to string) error {
+							if to == refused {
+								return errors.New("rename refused")
+							}
+							return rename(from, to)
+						}
+						if tc.reload {
+							runner.on(argvFor(testSystemctl, "daemon-reload"), "reload failed", 1, nil)
+						}
+						return false, errors.New("late failure")
+					}},
+				})
+				if err == nil || !strings.Contains(err.Error(), "late failure") ||
+					strings.Contains(err.Error(), "rollback incomplete") == (tc.name == "restored") {
+					t.Fatalf("install error = %v", err)
+				}
+				restarted := slices.ContainsFunc(runner.calls[applied:], func(c fakeCall) bool {
+					return argvFor(c.name, c.args...) == argvFor(testSystemctl, "restart", "pipelock")
+				})
+				if restarted != tc.restart {
+					t.Errorf("restarted = %t, want %t: %v", restarted, tc.restart, runner.calls[applied:])
+				}
+				for _, warning := range []string{stopped, running} {
+					want := !tc.restart && warning == account.warning
+					if got := strings.Contains(out.String(), warning); got != want {
+						t.Errorf("warning %q = %t, want %t\n%s", warning, got, want, out)
+					}
+				}
+				if strings.Contains(out.String(), "accepted the restart request") != tc.restart {
+					t.Errorf("restart message doesn't match the result\n%s", out)
+				}
+			})
+		}
+	}
+}
+
 func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	seedManagedConfig(t, env)
@@ -1032,7 +1235,7 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 		}
 		return rename(from, to)
 	}
-	env.serviceRestartPending = false
+	env.serviceRestartPending, env.serviceRestoreFailed = false, false // As at the start of a rollback.
 	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
 		t.Fatalf("undo = %v, restart pending = %t; want archive error and a restart", err, env.serviceRestartPending)
 	}

@@ -11,6 +11,10 @@ import (
 	"os"
 )
 
+func openInstallPathNoFollow(path string, _ bool) (*os.File, error) {
+	return nil, errors.New("install permission repair requires a Unix host: " + path)
+}
+
 // setLeafModeNoFollow is unsupported on Windows. Host containment is a Unix
 // path, and Windows cannot express the Unix permission bits this repair exists
 // to correct, so an EXISTING config fails closed rather than falling back to a

@@ -14,6 +14,18 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/license"
 )
 
+// Resolve a relative log beside the managed configuration, as config.Load
+// does, even when the installer runs from a different working directory.
+func (env *installEnv) auditLogPath(logging config.LoggingConfig) string {
+	if logging.File == "" || (logging.Output != config.OutputFile && logging.Output != config.OutputBoth) {
+		return ""
+	}
+	if filepath.IsAbs(logging.File) {
+		return filepath.Clean(logging.File)
+	}
+	return filepath.Join(filepath.Dir(managedPipelockConfigPath(env)), logging.File)
+}
+
 // writePath is one location the managed service writes. value is the
 // configured field; path is the write itself, which may be derived from value
 // (a sidecar, lock, or parent directory).
@@ -57,13 +69,7 @@ func requireContainWritePaths(env *installEnv, cfg *config.Config, configPath st
 			addFile("flight_recorder.anchor.local_log", localLog, filepath.Clean(localLog)+".lock")
 		}
 	}
-	if cfg.Logging.Output == "file" || cfg.Logging.Output == "both" {
-		path := cfg.Logging.File
-		if path != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(filepath.Dir(managedPipelockConfigPath(env)), path)
-		}
-		add("logging.file", cfg.Logging.File, path)
-	}
+	add("logging.file", cfg.Logging.File, env.auditLogPath(cfg.Logging))
 	add("rules.rules_dir", cfg.Rules.RulesDir, cfg.Rules.RulesDir)
 	if cfg.BehavioralBaseline.Enabled && cfg.BehavioralBaseline.ProfileDir != "" {
 		dir := cfg.BehavioralBaseline.ProfileDir

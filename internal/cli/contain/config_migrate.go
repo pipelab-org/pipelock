@@ -69,10 +69,11 @@ func agentListenerFromConfigBytes(data []byte) (string, error) {
 type migratedConfigArtifact struct {
 	path string
 	dir  bool
+	// Staging can change access without changing contents.
+	access installAccessChange
 	// A newly created file has no backup from this attempt.
 	created bool
-	// unchanged files were already in place, perhaps from an install that was
-	// killed before it set their owner. Undo leaves them alone.
+	// Unchanged contents need neither a backup nor a service restart.
 	unchanged bool
 }
 
@@ -835,7 +836,9 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 		if err := ctx.env.chmod(dest, modePinSecret); err != nil {
 			return fmt.Errorf("chmod %s: %w", dest, err)
 		}
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: true})
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{
+			path: dest, unchanged: true, access: installAccessChange{original: info, mode: modePinSecret},
+		})
 		if _, err := signing.LoadPrivateKeyFile(dest); err != nil {
 			return fmt.Errorf("validate existing signing key %s: %w", dest, err)
 		}
@@ -1214,11 +1217,14 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 	})
 }
 
-// migratedFilesRestored reports whether every file this attempt replaced has its
-// earlier content back, or is gone if it had none. Putting an older archived
-// backup back can still have failed.
+// migratedFilesRestored reports whether the service's earlier files and their
+// access permissions are back in place. Restoring an older archived backup can
+// still have failed.
 func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) bool {
 	for _, artifact := range artifacts {
+		if artifact.access.pending() {
+			return false
+		}
 		clean := filepath.Clean(artifact.path)
 		if artifact.dir || artifact.unchanged {
 			continue
@@ -1238,7 +1244,10 @@ func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) 
 func cleanupMigratedConfigArtifacts(env *installEnv, artifacts []migratedConfigArtifact) error {
 	var errs []error
 	for i := len(artifacts) - 1; i >= 0; i-- {
-		artifact := artifacts[i]
+		artifact := &artifacts[i]
+		if err := artifact.access.restore(env, artifact.path); err != nil {
+			errs = append(errs, err)
+		}
 		if artifact.unchanged {
 			continue
 		}
@@ -1286,7 +1295,8 @@ func (ctx *configMigrationContext) writeArtifact(path string, contents []byte, m
 func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.FileMode, write func(*installEnv, string, []byte, os.FileMode) (bool, error)) (migratedConfigArtifact, error) {
 	clean := filepath.Clean(path)
 	artifact := migratedConfigArtifact{path: clean}
-	if info, err := env.lstat(clean); err == nil {
+	info, err := env.lstat(clean)
+	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return artifact, fmt.Errorf("%s is a symlink; refusing privileged write", clean)
 		}
@@ -1298,9 +1308,13 @@ func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.
 	}
 	if existing, err := env.readFile(clean); err == nil {
 		if bytesEqual(existing, contents) {
+			if info == nil || !info.Mode().IsRegular() {
+				return artifact, fmt.Errorf("cannot confirm existing regular file %s", clean)
+			}
 			if err := env.chmod(clean, mode); err != nil {
 				return artifact, fmt.Errorf("chmod %s: %w", clean, err)
 			}
+			artifact.access = installAccessChange{original: info, mode: mode}
 			artifact.unchanged = true
 			return artifact, nil
 		}
@@ -1323,11 +1337,14 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		if !info.IsDir() {
 			return fmt.Errorf("%s exists and is not a directory", path)
 		}
-		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
-			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: path, dir: true, unchanged: true})
+		change, err := prepareExistingDir(ctx.env, path, info, mode)
+		if err != nil {
+			return err
 		}
-		if err := ctx.env.chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
+		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
+			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{
+				path: path, dir: true, unchanged: true, access: change,
+			})
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
