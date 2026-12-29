@@ -502,6 +502,9 @@ func explainEventShortReason(report explainEventReport) string {
 		}
 		return "no blocking finding"
 	case explainEventOutcomeBlocked:
+		if explainEventResponseStopped(report) {
+			return "response stopped: " + explainEventFindingReason(report)
+		}
 		if reason := explainEventResponseRefusalReason(report); reason != "" {
 			return "response withheld: " + reason
 		}
@@ -663,6 +666,12 @@ func explainEventIsTunnel(report explainEventReport) bool {
 	return report.Event == string(audit.EventTunnelOpen) || report.Event == string(audit.EventWSOpen)
 }
 
+// explainEventResponseStopped reports a refusal that can end a response partway,
+// such as a stream, so the summary cannot say that all of it was withheld.
+func explainEventResponseStopped(report explainEventReport) bool {
+	return report.Scanner == scanner.AuditResponseScanError || report.Scanner == scanner.AuditResponseReceiptFailed
+}
+
 // The browser-cache check also refuses some requests before sending them, and
 // its action records use the same response_incomplete pattern for both.
 func explainEventResponseRefusalReason(report explainEventReport) string {
@@ -694,6 +703,9 @@ func explainEventPlainSummary(report explainEventReport) string {
 	}
 	switch report.Outcome {
 	case explainEventOutcomeBlocked:
+		if explainEventResponseStopped(report) {
+			return fmt.Sprintf("Pipelock stopped a response from %s: %s. Part of it may already have reached the client.", where, explainEventFindingReason(report))
+		}
 		if reason := explainEventResponseRefusalReason(report); reason != "" {
 			return fmt.Sprintf("Pipelock withheld a response from %s: %s.", where, reason)
 		}
