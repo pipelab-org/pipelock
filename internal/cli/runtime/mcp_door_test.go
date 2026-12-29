@@ -270,6 +270,8 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 		"oidc-hardcoded-claim-mapper",
 		"claim name `client_id`",
 		"`azp` rather than `client_id`",
+		"save only the keys with `\"use\": \"sig\"` and `\"alg\": \"RS256\"`",
+		"`RSA-OAEP` encryption key",
 	} {
 		if !strings.Contains(jwtSection, phrase) {
 			t.Fatalf("Keycloak JWT section missing %q", phrase)
@@ -277,7 +279,8 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 	}
 	checkSection := mcpDoorGuideSection(t, string(guide), "Check the setup")
 	for _, phrase := range []string{
-		"authorization and token URLs directly",
+		"authorization and token URLs in the client",
+		"register its exact redirect URI",
 		"SSL_CERT_FILE",
 	} {
 		if !strings.Contains(checkSection, phrase) {
