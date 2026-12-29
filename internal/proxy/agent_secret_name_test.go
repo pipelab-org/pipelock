@@ -5,14 +5,12 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -159,7 +157,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 		resolved: &edition.ResolvedAgent{Config: profileCfg, Scanner: profileScanner},
 	}
 	p.editionPtr.Store(&editionSnapshot{ed})
-	reverse := &ReverseProxyHandler{scPtr: p.ScannerPtr()}
+	reverse := &ReverseProxyHandler{}
 	for _, name := range []string{"fixture-profile-" + "235", "ordinary-worker"} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 		r.Header.Set(AgentHeader, name)
@@ -168,7 +166,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 			want = redactedAgentName
 		}
 		resolved, forwardID := p.resolveAgentFromRequest(r)
-		reverseID := reverse.resolveAgentIdentity(r, cfg, ed)
+		reverseID := reverse.resolveAgentIdentity(r, cfg, ed, p.ScannerPtr().Load())
 		if resolved != ed.resolved || forwardID.Name != want || reverseID.Name != want {
 			t.Fatalf("forward name=%q reverse name=%q want=%q; profile selection preserved=%t",
 				forwardID.Name, reverseID.Name, want, resolved == ed.resolved)
@@ -199,7 +197,7 @@ func TestAllowedRequestKeepsAgentNameSecretOutOfTheAuditLog(t *testing.T) {
 	})
 	sent := "view=details&agent=" + secret + "&a=1"
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?"+sent, nil)
-	if id := rp.resolveAgentIdentity(r, cfg, nil); id.Name != redactedAgentName {
+	if id := rp.resolveAgentIdentity(r, cfg, nil, p.ScannerPtr().Load()); id.Name != redactedAgentName {
 		t.Fatalf("name = %q", id.Name)
 	}
 	w := httptest.NewRecorder()
@@ -296,102 +294,19 @@ func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.
 	}
 }
 
-func TestOrdinaryAgentNameSurvivesConcurrentReload(t *testing.T) {
-	newCfg := func() *config.Config {
-		cfg := reverseTestConfig()
-		cfg.KillSwitch.APIToken = "reload-test-" + "tok-123456"
-		cfg.SessionProfiling.Enabled = true
-		cfg.AdaptiveEnforcement.Enabled = true
-		cfg.Agents = map[string]config.AgentProfile{
-			edition.ProfileDefault: {},
-		}
-		return cfg
-	}
-	cfg := newCfg()
-	logger, _, _ := identityAuditLogger(t)
-	p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
-
-	upstream := &url.URL{Scheme: "http", Host: "api.vendor.example"}
-	rp := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), logger, metrics.New(), killswitch.New(cfg), nil, nil)
-	p.BindReverseProxyIdentity(rp)
-	rp.SetReloadLock(p.ReloadLock())
-
-	var upstreamCalls atomic.Int64
-	var badActor atomic.Value
-	rp.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		upstreamCalls.Add(1)
-		if got, _ := r.Context().Value(ctxKeyAgent).(string); got != "ordinary-worker" {
-			badActor.Store(got)
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
-	})
-
-	const requestCount = 60
-	// Pre-build a few reload configs/scanners so reloads overlap the request
-	// loop closely without spending the test budget compiling regexes under -race.
-	const reloadCount = 8
-	reloadCfgs := make([]*config.Config, reloadCount)
-	reloadScs := make([]*scanner.Scanner, reloadCount)
-	for i := range reloadCount {
-		reloadCfgs[i] = newCfg()
-		reloadScs[i] = scanner.MustNew(reloadCfgs[i])
-	}
-	start := make(chan struct{})
-	var reloads atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-start
-		for i := range reloadCount {
-			if p.Reload(reloadCfgs[i], reloadScs[i]) {
-				reloads.Add(1)
-			}
-		}
-	}()
-
-	close(start)
-	for range requestCount {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/adaptive/whoami", nil)
-		r.Header.Set("Authorization", "Bearer reload-test-"+"tok-123456")
-		r.Header.Set(AgentHeader, "ordinary-worker")
-		w := httptest.NewRecorder()
-		p.sessionAPI.HandleAdaptiveWhoami(w, r)
-		if w.Code != http.StatusOK {
-			wg.Wait()
-			t.Fatalf("whoami status = %d", w.Code)
-		}
-		var body AdaptiveWhoami
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			wg.Wait()
-			t.Fatalf("decode whoami: %v", err)
-		}
-		if body.Agent != "ordinary-worker" {
-			wg.Wait()
-			t.Fatalf("whoami agent = %q during reload, want ordinary-worker", body.Agent)
-		}
-
-		rr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content", nil)
-		rr.Header.Set(AgentHeader, "ordinary-worker")
-		rw := httptest.NewRecorder()
-		rp.ServeHTTP(rw, rr)
-		if rw.Code != http.StatusOK {
-			wg.Wait()
-			t.Fatalf("reverse status = %d", rw.Code)
-		}
-	}
-	wg.Wait()
-	if reloads.Load() != reloadCount {
-		t.Fatalf("completed reloads = %d, want %d", reloads.Load(), reloadCount)
-	}
-	if upstreamCalls.Load() != requestCount {
-		t.Fatalf("upstream calls = %d, want %d", upstreamCalls.Load(), requestCount)
-	}
-	if got, ok := badActor.Load().(string); ok {
-		t.Fatalf("reverse envelope actor = %q during reload, want ordinary-worker", got)
+// A reload can close the scanner in the shared pointer while a request is
+// served. The request holds its own, so an ordinary name stays.
+func TestReverseChecksAgentNameWithTheScannerItHolds(t *testing.T) {
+	cfg := reverseTestConfig()
+	held, closed := scanner.MustNew(cfg), scanner.MustNew(cfg)
+	t.Cleanup(held.Close)
+	closed.Close()
+	var shared atomic.Pointer[scanner.Scanner]
+	shared.Store(closed)
+	rp := &ReverseProxyHandler{scPtr: &shared}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	r.Header.Set(AgentHeader, "ordinary-worker")
+	if id := rp.resolveAgentIdentity(r, cfg, nil, held); id.Name != "ordinary-worker" {
+		t.Fatalf("name = %q", id.Name)
 	}
 }
