@@ -47,6 +47,7 @@ type sseInjectionSeen struct {
 type sseDLPSeen struct {
 	text, card string
 	typed      bool
+	joinAt     int // zero for an ordinary scan; otherwise tail length plus one
 	result     scanner.TextDLPResult
 }
 
@@ -91,24 +92,35 @@ func (o *sseScanOnce) rollingDLPSlot(slot, tail, value, card string) (scanner.Te
 			scanner.SyncStreamWindow(o.ctx, o.sc, slot+":card", card, "")
 		}
 	}
-	result, dropped := o.textDLP(joined, card, false)
+	result, dropped := o.joinedDLP(tail, value, card, false)
 	if fixed != "" && result.Err() == nil {
 		// The card view is already bounded separately and stays the same
 		// for the long text and the original raw window.
-		next, nextDropped := o.textDLP(fixed, card, false)
+		next, nextDropped := o.joinedDLP(raw, value, card, false)
 		result = mergeInputDLP(result, next)
 		dropped = appendUniqueA2ADLPFindings(dropped, nextDropped)
 	}
 	return result, dropped
 }
 
+func (o *sseScanOnce) joinedDLP(tail, value, card string, typed bool) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
+	if tail == "" {
+		return o.textDLP(value, card, typed)
+	}
+	return o.textDLPContext(scanner.WithJoinedText(o.ctx, tail, value), o.joinText(tail, value), card, typed, len(tail)+1)
+}
+
 func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
+	return o.textDLPContext(o.ctx, text, card, typed, 0)
+}
+
+func (o *sseScanOnce) textDLPContext(ctx context.Context, text, card string, typed bool, joinAt int) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
 	if o.ctx.Err() != nil {
 		return scanner.TextDLPResult{Incomplete: true}, nil
 	}
 	for i := range o.dlp {
 		seen := &o.dlp[i]
-		if seen.typed == typed && seen.text == text && seen.card == card {
+		if seen.typed == typed && seen.text == text && seen.card == card && seen.joinAt == joinAt {
 			o.noteDLP(text, true)
 			return seen.result, nil
 		}
@@ -116,9 +128,9 @@ func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPRes
 	o.noteDLP(text, false)
 	var result scanner.TextDLPResult
 	if typed {
-		result = o.sc.ScanTextForDLPWithTypedCardView(o.ctx, text, card)
+		result = o.sc.ScanTextForDLPWithTypedCardView(ctx, text, card)
 	} else {
-		result = o.sc.ScanTextForDLPWithCardView(o.ctx, text, card)
+		result = o.sc.ScanTextForDLPWithCardView(ctx, text, card)
 	}
 	// Decide reuse before suppressions: a suppressed finding still has evidence
 	// and hook semantics, even when delivery becomes clean after filtering.
@@ -127,7 +139,7 @@ func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPRes
 		// zero capacity cannot let that append mutate a cached slice's backing array.
 		result.Matches = result.Matches[:0:0]
 		result.InformationalMatches = result.InformationalMatches[:0:0]
-		o.dlp = append(o.dlp, sseDLPSeen{text: text, card: card, typed: typed, result: result})
+		o.dlp = append(o.dlp, sseDLPSeen{text: text, card: card, typed: typed, joinAt: joinAt, result: result})
 	}
 	return keepUnsuppressedDLP(result, o.opts.Target, o.opts.Suppress)
 }
@@ -135,13 +147,13 @@ func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPRes
 // lookupCleanDLP checks whether an identical completed, finding-free non-typed
 // DLP scan with text == card already succeeded on this event. Read-only so
 // variable-sized field loops cannot grow o.dlp.
-func (o *sseScanOnce) lookupCleanDLP(text string) (scanner.TextDLPResult, bool) {
+func (o *sseScanOnce) lookupCleanDLP(text string, joinAt int) (scanner.TextDLPResult, bool) {
 	if o.ctx.Err() != nil {
 		return scanner.TextDLPResult{}, false
 	}
 	for i := range o.dlp {
 		seen := &o.dlp[i]
-		if !seen.typed && seen.text == text && seen.card == text {
+		if !seen.typed && seen.text == text && seen.card == text && seen.joinAt == joinAt {
 			o.noteDLP(text, true)
 			return seen.result, true
 		}
