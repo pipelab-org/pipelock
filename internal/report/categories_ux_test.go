@@ -5,6 +5,8 @@ package report
 
 import (
 	"bytes"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,5 +283,59 @@ func TestAggregate_StrippedAndAskResponseOrWSScansStayInCategories(t *testing.T)
 	}
 	if timelineBlocks != 1 || timelineWarns != 3 {
 		t.Fatalf("timeline blocks=%d warns=%d, want 1/3", timelineBlocks, timelineWarns)
+	}
+}
+
+// MCP HTTP writes the client's JSON-RPC id on airlock_deny and a generated id
+// on the companion blocked row, so the two IDs never match.
+func TestAggregate_AirlockMCPHTTPPairCountsOnce(t *testing.T) {
+	at := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	for _, transport := range []string{"mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
+		t.Run(transport, func(t *testing.T) {
+			r := Aggregate([]Event{
+				{Time: at, Event: "airlock_deny", Transport: transport, RequestID: "1"},
+				{Time: at, Event: "blocked", Protocol: "mcp", Transport: transport, Scanner: "airlock", RequestID: "req-generated"},
+			}, Options{})
+			if r.Summary.Blocks != 1 {
+				t.Fatalf("Summary.Blocks = %d, want 1", r.Summary.Blocks)
+			}
+		})
+	}
+}
+
+func TestParseEvents_SameSecondAirlockPairsKeepLogOrder(t *testing.T) {
+	var log strings.Builder
+	const pairs = 40
+	for i := range pairs {
+		ts := fmt.Sprintf("2026-04-01T10:00:%02dZ", 1+i/8)
+		fmt.Fprintf(&log, `{"time":%q,"event":"airlock_deny","transport":"connect","request_id":"r%d"}`+"\n", ts, i)
+		fmt.Fprintf(&log, `{"time":%q,"event":"blocked","scanner":"airlock","request_id":"r%d"}`+"\n", ts, i)
+	}
+	// Out-of-order lines force the sort to move records.
+	for i := range 8 {
+		fmt.Fprintf(&log, `{"time":"2026-04-01T09:59:%02dZ","event":"startup"}`+"\n", 59-i)
+	}
+	parsed, err := ParseEvents(strings.NewReader(log.String()), ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Aggregate(parsed.Events, Options{}).Summary.Blocks; got != pairs {
+		t.Fatalf("Summary.Blocks = %d, want %d", got, pairs)
+	}
+}
+
+func TestAggregate_AirlockPairingStopsAtWindow(t *testing.T) {
+	at := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		gap  time.Duration
+		want int
+	}{{airlockPairWindow, 1}, {airlockPairWindow + time.Second, 2}} {
+		r := Aggregate([]Event{
+			{Time: at, Event: "airlock_deny", Transport: "connect", RequestID: "req-tun"},
+			{Time: at.Add(tc.gap), Event: "blocked", Scanner: "airlock", RequestID: "req-tun"},
+		}, Options{})
+		if r.Summary.Blocks != tc.want {
+			t.Fatalf("gap %v: Summary.Blocks = %d, want %d", tc.gap, r.Summary.Blocks, tc.want)
+		}
 	}
 }

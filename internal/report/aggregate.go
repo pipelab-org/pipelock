@@ -194,13 +194,12 @@ func airlockDenyMatchesBlock(deny, blk *Event) bool {
 			return false
 		}
 	}
-	if deny.RequestID != "" {
-		return blk.RequestID == deny.RequestID
+	// MCP pairs share no request ID: the deny carries the client's JSON-RPC
+	// id (none on stdio) and the companion a proxy-generated one.
+	if isMCPTransport(deny) {
+		return isMCPTransport(blk) && (blk.Transport == "" || deny.Transport == blk.Transport)
 	}
-	if !isMCPTransport(deny) || !isMCPTransport(blk) {
-		return false
-	}
-	return deny.Transport == "" || blk.Transport == "" || deny.Transport == blk.Transport
+	return deny.RequestID != "" && blk.RequestID == deny.RequestID
 }
 
 // filterRedundantAirlockDenies drops airlock_deny records that immediately
@@ -219,6 +218,10 @@ func filterRedundantAirlockDenies(events []*Event) []*Event {
 		best := -1
 		var bestDelta time.Duration
 		for j := i - 1; j >= 0; j-- {
+			// Events are in time order, so nothing earlier can be in the window.
+			if !blk.Time.IsZero() && !events[j].Time.IsZero() && blk.Time.Sub(events[j].Time) > airlockPairWindow {
+				break
+			}
 			if dropped[j] || events[j].Event != eventAirlockDeny {
 				continue
 			}
