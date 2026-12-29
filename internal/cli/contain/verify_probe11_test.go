@@ -343,18 +343,25 @@ func TestProbeListedToolTargets_MissingTargetAndSudoRefusal(t *testing.T) {
 	env := makeProbeEnv(t)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "report")
+	other := filepath.Join(dir, "other")
 	writeFakeWrapper(t, target, 0o755)
+	writeFakeWrapper(t, other, 0o755)
 	missing := filepath.Join(dir, "missing")
-	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
-		return testSudoNeedsPwd, 1, nil
-	}
-	for _, paths := range [][]string{{missing, target}, {target, missing}} {
+	for _, paths := range [][]string{{missing, target, other}, {target, other, missing}} {
+		sudoCalls := 0
+		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+			sudoCalls++
+			return testSudoNeedsPwd, 1, nil
+		}
 		env.readFile = func(string) ([]byte, error) {
-			return fmt.Appendf(nil, "first\t%s\nsecond\t%s\n", paths[0], paths[1]), nil
+			return fmt.Appendf(nil, "first\t%s\nsecond\t%s\nthird\t%s\n", paths[0], paths[1], paths[2]), nil
 		}
 		status, detail := probeListedToolTargets(t.Context(), env)
 		if status != statusFail || !strings.Contains(detail, missing) || !strings.Contains(detail, "sudo -n refused") {
 			t.Errorf("targets %v: got %q, %q, want failure and refusal", paths, status, detail)
+		}
+		if sudoCalls != 1 {
+			t.Errorf("targets %v: sudo calls = %d, want 1", paths, sudoCalls)
 		}
 	}
 }

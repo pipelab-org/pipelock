@@ -3715,21 +3715,24 @@ func TestRunVerify_MixedOutcomesPreserveWorstResultInTextAndJSON(t *testing.T) {
 
 func TestRunVerify_MissingWorkspaceAndSudoRefusal(t *testing.T) {
 	dir := t.TempDir()
+	other := t.TempDir()
 	missing := filepath.Join(dir, "missing")
 	for _, tc := range []struct {
 		name  string
 		paths []string
 		exit  int
 	}{
-		{"refusal only", []string{dir}, cliutil.ExitConfig},
-		{"missing first", []string{missing, dir}, cliutil.ExitGeneral},
-		{"missing last", []string{dir, missing}, cliutil.ExitGeneral},
+		{"refusal only", []string{dir, other}, cliutil.ExitConfig},
+		{"missing first", []string{missing, dir, other}, cliutil.ExitGeneral},
+		{"missing last", []string{dir, other, missing}, cliutil.ExitGeneral},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := allPassEnv(t)
 			env.workspacePaths = tc.paths
+			workspaceSudoCalls := 0
 			env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
-				if name == testSudoCmd && containsArg(args, dir) {
+				if name == testSudoCmd && (containsArg(args, dir) || containsArg(args, other)) {
+					workspaceSudoCalls++
 					return testSudoNeedsPwd, 1, nil
 				}
 				return defaultRunForAllPass(name, args)
@@ -3743,6 +3746,9 @@ func TestRunVerify_MissingWorkspaceAndSudoRefusal(t *testing.T) {
 			}
 			if tc.exit == cliutil.ExitGeneral && !strings.Contains(buf.String(), missing) {
 				t.Fatalf("missing workspace failure lost:\n%s", buf.String())
+			}
+			if workspaceSudoCalls != 1 {
+				t.Fatalf("workspace sudo calls = %d, want 1", workspaceSudoCalls)
 			}
 		})
 	}
