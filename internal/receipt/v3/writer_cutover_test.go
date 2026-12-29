@@ -20,7 +20,12 @@ import (
 )
 
 func TestStreamWriterCutoverCommitsAtFirstStream(t *testing.T) {
-	dir := t.TempDir()
+	// The inventory names files by their resolved path, and the injected failures
+	// match on it. A Windows temp folder can be spelled with a short name.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts := writerTestOptions(dir)
 	source := filepath.Join("..", "..", "..", "sdk", "conformance", "testdata", "frozen", "v1", "action-receipt-v1-chain.jsonl")
 	raw, err := os.ReadFile(filepath.Clean(source))
