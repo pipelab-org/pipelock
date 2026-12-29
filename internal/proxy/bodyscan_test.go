@@ -4325,7 +4325,7 @@ func TestScanRequestBody_MultipartFilename(t *testing.T) {
 	boundary := testMultipartBoundary
 	// Put a secret in the filename field (exfil via metadata).
 	body := "--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"upload\"; filename=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + "ABCDEFGH.txt\"\r\n" +
+		"Content-Disposition: form-data; name=\"upload\"; filename=\"" + "AKIA" + "IOSFODNN7EXAMPLE" + ".txt\"\r\n" +
 		"Content-Type: text/plain\r\n\r\n" +
 		"clean content\r\n" +
 		"--" + boundary + "--\r\n"
