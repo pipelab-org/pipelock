@@ -14,6 +14,7 @@ import (
 	"io"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,6 +77,9 @@ type containRunEnv struct {
 	// newLifecycle is an internal test seam, never populated from config or
 	// command arguments. A nil value retains the root-checked implementation.
 	newLifecycle func(string) (*containRunLifecycle, error)
+	// terminal reports whether standard error is interactive. Nil defaults to
+	// checking os.Stderr.
+	terminal func() bool
 }
 
 type postureEmission struct {
@@ -92,6 +96,7 @@ func defaultContainRunEnv() containRunEnv {
 		runInHostNamespace:     runInHostNetworkNamespace,
 		loadConfig:             func(configFile string) (*config.Config, error) { return config.Load(filepath.Clean(configFile)) },
 		newLifecycle:           newContainRunLifecycle,
+		terminal:               cliutil.StderrIsTerminal,
 	}
 }
 
@@ -360,6 +365,17 @@ func runContainRun(
 		return nil
 	}
 	_, _ = fmt.Fprintf(stdout, "pipelock contain run: launching %s as %s\n", tool, env.probe.agentUserName)
+	isTTY := env.terminal
+	if isTTY == nil {
+		isTTY = cliutil.StderrIsTerminal
+	}
+	if runCfg.Logging.RecordsBlockedToFile() && isTTY() {
+		lookupCmd := "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
+		_, _ = fmt.Fprintf(stderr,
+			"pipelock: if a request fails with \"403 Forbidden\", Pipelock may have stopped it. To see why:\n  %s\n"+
+				"pipelock: OS or kernel denials (permission errors or blocked direct connections) come from containment, not the proxy, and are not in the proxy audit log.\n",
+			lookupCmd)
+	}
 
 	launchErr := env.launch(ctx, env.probe, args, stdin, stdout, stderr)
 	if errors.Is(launchErr, errContainedCleanupUnconfirmed) {

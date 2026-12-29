@@ -13,7 +13,25 @@ import (
 //go:embed single_agent.tmpl.html
 var singleAgentFS embed.FS
 
-var singleAgentTemplate = template.Must(template.ParseFS(singleAgentFS, "single_agent.tmpl.html"))
+var singleAgentTemplate = template.Must(template.New("single_agent.tmpl.html").Funcs(template.FuncMap{
+	"formatTimelineUTC": func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format("15:04:05 UTC")
+	},
+	"formatTimelineLocal": func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		local := t.Local()
+		_, offset := local.Zone()
+		if offset == 0 {
+			return ""
+		}
+		return local.Format("15:04:05 MST")
+	},
+}).ParseFS(singleAgentFS, "single_agent.tmpl.html"))
 
 // RenderOptions controls the single-agent HTML renderer.
 type RenderOptions struct {

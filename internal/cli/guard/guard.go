@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -102,6 +103,23 @@ type showReport struct {
 	Manifests []manifestReport `json:"manifests"`
 }
 
+// guardStderrIsTerminal is a seam so tests can verify interactive-only hints.
+var guardStderrIsTerminal = cliutil.StderrIsTerminal
+
+func printGuardLookupHint(w io.Writer, cfg *config.Config, configFile string, isTTY func() bool) {
+	if cfg == nil || !cfg.Logging.RecordsBlockedToFile() || isTTY == nil || !isTTY() {
+		return
+	}
+	lookupCmd := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(cfg.Logging.File, runtime.GOOS)
+	if configFile != "" {
+		lookupCmd = "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(configFile, runtime.GOOS)
+	}
+	_, _ = fmt.Fprintf(w,
+		"pipelock: if a request fails with \"403 Forbidden\", Pipelock may have stopped it. To see why:\n  %s\n"+
+			"pipelock: OS or filesystem denials (permission errors or blocked direct connections) come from Guard isolation, not the proxy, and are not in the proxy audit log.\n",
+		lookupCmd)
+}
+
 // Cmd returns the parent `pipelock guard` command.
 func Cmd() *cobra.Command {
 	opts := &commandOptions{}
@@ -151,6 +169,7 @@ func Cmd() *cobra.Command {
 				return nil
 			}
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "pipelock guard: "+guardBoundaryNotice)
+			printGuardLookupHint(cmd.ErrOrStderr(), cfg, opts.configFile, guardStderrIsTerminal)
 			launchErr := cliruntime.LaunchGuard(cliruntime.GuardLaunchOptions{
 				Context: cmd.Context(), Config: cfg, Profile: opts.profile,
 				Workspace: workspace, Command: command, Stderr: cmd.ErrOrStderr(),
