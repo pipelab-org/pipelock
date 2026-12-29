@@ -62,7 +62,7 @@ func (k *sseAWSKeys) next(text, rolling string) []string {
 	k.tail = lastValues(tail + "\n" + values)
 
 	var ids []string
-	if scanner.MayHoldAWSAccessKeyID(rolling) || startsAWSKey(flat, rolling) {
+	if mayHoldAWSKey(rolling) || startsAWSKey(flat, rolling) {
 		// The tail counts as one value, so a key it already completed is not
 		// reported again.
 		ids = scanner.SplitAWSAccessKeyIDs(append([]string{tail}, strings.Split(values, "\n")...))
@@ -81,8 +81,14 @@ func (k *sseAWSKeys) next(text, rolling string) []string {
 // startsAWSKey reports whether a key ID may start in value and go on in next.
 func startsAWSKey(value, next string) bool {
 	const part = 3 // a prefix split after its first, second or third letter
-	return scanner.MayHoldAWSAccessKeyID(value) ||
-		scanner.MayHoldAWSAccessKeyID(value[max(0, len(value)-part):]+next[:min(len(next), part)])
+	next = next[:min(len(next), part)]
+	return mayHoldAWSKey(value) || mayHoldAWSKey(value[max(0, len(value)-part):]+next)
+}
+
+// mayHoldAWSKey is a cheap first look for the prefix of a key ID. An escape may
+// stand for a letter of the prefix, so text with one always gets the full look.
+func mayHoldAWSKey(text string) bool {
+	return scanner.MayHoldAWSAccessKeyID(text) || strings.ContainsAny(text, `%&\`)
 }
 
 func sseDataValues(text string) []string {

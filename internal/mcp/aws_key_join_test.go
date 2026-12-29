@@ -52,6 +52,7 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 	t.Cleanup(sc.Close)
 	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
 	first, second := key[:9], key[9:]
+	escaped := `\u0041` + key[1:]
 	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
 	for name, tc := range map[string]struct {
 		body  string
@@ -69,6 +70,10 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 		"retry and data":                  {stream("retry: " + first + "\ndata: " + second + "\ndata: NEXT"), true},
 		"named events":                    {stream("event: MSG\ndata: "+first, "event: MSG\ndata: "+second), true},
 		"lowercase event and data":        {stream("event: " + strings.ToLower(first) + "\ndata: " + strings.ToLower(second) + "\ndata: next"), true},
+		"escaped prefix in an event name": {stream("event: " + escaped[:9] + "\ndata: " + escaped[9:] + "\ndata: NEXT"), true},
+		"escaped prefix in an id":         {stream("id: " + escaped[:9] + "\ndata: " + escaped[9:] + "\ndata: NEXT"), true},
+		"escaped prefix in the data":      {stream("event: " + key[:1] + "\ndata: " + `\u004b` + key[2:] + "\ndata: NEXT"), true},
+		"escaped prefix in named events":  {stream("event: MSG\ndata: "+escaped[:12], "event: MSG\ndata: "+escaped[12:]), true},
 		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
 		"ordinary events":                 {stream("event: content_block_delta\ndata: kiarostami", "event: media\ndata: siamese cats"), false},
 		"inside longer values":            {stream("data: NOISE" + first + "\ndata: " + second + "NEXT"), false},
