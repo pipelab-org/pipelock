@@ -2069,7 +2069,7 @@ Limits worth knowing:
 
 `mcp_door` authenticates callers of `pipelock mcp proxy --listen ADDR --upstream URL --config FILE` with an access token issued by an external authorization server. It supports RFC 7662 introspection and RS256 JWT access tokens following RFC 9068. Pipelock doesn't issue tokens or implement client registration. This setting applies to the HTTP MCP listener, including POST, GET streaming/reconnect and DELETE requests. The liveness endpoint and protected-resource metadata remain public. `pipelock run` refuses an enabled door; use the command above.
 
-See the [MCP door setup guide](guides/mcp-door-recipe.md) for a complete config and a Keycloak introspection example.
+See the [MCP door setup guide](guides/mcp-door-recipe.md) for a complete config and Keycloak JWT and introspection examples.
 
 The default is disabled. Omitted, null, blank and explicit false `enabled` values leave existing listener authentication behavior in place. An enabled door requires an expected issuer, an audience equal to its public HTTPS resource URL, and verifier credentials or pinned public keys. It refuses to start if the profile or verifier material is incomplete. It can bind a non-loopback listener without `--listener-auth-token-file` or `--listener-allow-unauthenticated`. Combining door mode with either flag is an error; failed OAuth authentication never falls back to static-bearer or anonymous access.
 

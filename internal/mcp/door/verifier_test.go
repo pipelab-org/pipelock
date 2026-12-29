@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -419,6 +420,37 @@ func TestVerifierStartupAndDiscovery(t *testing.T) {
 	v.WriteFailure(w, errors.New("private details"))
 	if w.Code != 503 || strings.Contains(w.Body.String(), "private details") {
 		t.Fatal("unsafe error response")
+	}
+	w = httptest.NewRecorder()
+	v.WriteFailure(w, &AdmissionError{Status: http.StatusOK})
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("invalid admission status = %d, want 503", w.Code)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"malformed", malformed(), "pipelock: listener authentication refused (400 invalid_request)"},
+		{"missing bearer", &AdmissionError{Status: http.StatusUnauthorized}, "pipelock: listener authentication refused (401)"},
+		{"invalid token", invalidToken(), "pipelock: listener authentication refused (401 invalid_token)"},
+		{"unenrolled", &AdmissionError{Status: http.StatusForbidden}, "pipelock: listener authentication refused (403)"},
+		{"insufficient scope", &AdmissionError{Status: http.StatusForbidden, Code: "insufficient_scope"}, "pipelock: listener authentication refused (403 insufficient_scope)"},
+		{"unavailable", unavailable(), "pipelock: listener authentication unavailable"},
+		{"wrapped admission", fmt.Errorf("wrap: %w", invalidToken()), "pipelock: listener authentication refused (401 invalid_token)"},
+		{"arbitrary error", errors.New("bearer-secret-fixture"), "pipelock: listener authentication unavailable"},
+		{"unexpected code not echoed", &AdmissionError{Status: http.StatusUnauthorized, Code: "secret-code-fixture"}, "pipelock: listener authentication refused (401)"},
+		{"unknown status fails closed", &AdmissionError{Status: http.StatusOK}, "pipelock: listener authentication unavailable"},
+	} {
+		t.Run("log/"+tc.name, func(t *testing.T) {
+			got := FailureLogMessage(tc.err)
+			if got != tc.want {
+				t.Fatalf("FailureLogMessage = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, "secret") {
+				t.Fatalf("log message leaked detail: %q", got)
+			}
+		})
 	}
 	// Identity tuple encoding is unambiguous, and token refresh is not a new identity.
 	a, b := (Identity{Resource: "a", Issuer: "b", Subject: "c", ClientID: "d"}).Partition()

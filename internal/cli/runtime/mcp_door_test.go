@@ -262,6 +262,37 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 	if !strings.Contains(raw, jwksPlaceholder) {
 		t.Fatal("JWT door.yaml example missing from the guide")
 	}
+	for _, phrase := range []string{
+		"### JWT verification with Keycloak",
+		"access.token.header.type.rfc9068",
+		"oidc-audience-mapper",
+		"Included Custom Audience",
+		"oidc-hardcoded-claim-mapper",
+		"claim name `client_id`",
+		"`azp` rather than `client_id`",
+	} {
+		if !strings.Contains(jwtSection, phrase) {
+			t.Fatalf("Keycloak JWT section missing %q", phrase)
+		}
+	}
+	checkSection := mcpDoorGuideSection(t, string(guide), "Check the setup")
+	for _, phrase := range []string{
+		"authorization and token URLs directly",
+		"SSL_CERT_FILE",
+	} {
+		if !strings.Contains(checkSection, phrase) {
+			t.Fatalf("Check the setup section missing %q", phrase)
+		}
+	}
+	startSection := mcpDoorGuideSection(t, string(guide), "Start the listener")
+	for _, phrase := range []string{
+		"pipelock: listener authentication refused",
+		"pipelock: listener authentication unavailable",
+	} {
+		if !strings.Contains(startSection, phrase) {
+			t.Fatalf("Start the listener section missing %q", phrase)
+		}
+	}
 	introSection := mcpDoorGuideSection(t, string(guide), "Introspection with Keycloak")
 	introRaw := mcpDoorGuideYAML(t, introSection)
 	const introspectionClient = "mcp-introspector"
@@ -557,6 +588,16 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		}
 		if calls.Load() != 1 {
 			t.Fatalf("backend calls %d want 1", calls.Load())
+		}
+		logged := stderr.String()
+		if !strings.Contains(logged, "pipelock: listener authentication refused (401)") {
+			t.Fatalf("missing 401 refusal log; stderr %s", logged)
+		}
+		if strings.Contains(logged, "pipelock: listener authentication unavailable") {
+			t.Fatalf("401 logged as unavailable; stderr %s", logged)
+		}
+		if strings.Contains(logged, token) {
+			t.Fatalf("stderr leaked bearer token; stderr %s", logged)
 		}
 		return nil
 	}

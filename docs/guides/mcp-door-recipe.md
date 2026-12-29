@@ -24,6 +24,17 @@ mcp_door:
       client_id: mcp-caller
 ```
 
+### JWT verification with Keycloak
+
+Keycloak can emit RFC 9068 access tokens directly so Pipelock verifies tokens locally with pinned keys, without a separate confidential introspection client or outbound calls from the listener to Keycloak. On the caller's Keycloak OpenID Connect client:
+
+1. Enable the RFC 9068 access token header type (`access.token.header.type.rfc9068` = `true`, emitting `typ: at+jwt`) and set the access token signature algorithm to `RS256`.
+2. Add an **Audience** protocol mapper (`oidc-audience-mapper`) with **Included Client Audience** empty, **Included Custom Audience** set to `https://mcp.vendor.example/mcp`, and **Add to access token** enabled.
+3. Add a **Hardcoded Claim** protocol mapper (`oidc-hardcoded-claim-mapper`) with claim name `client_id`, claim value set to the caller's client ID (`mcp-caller`), JSON type `String`, and **Add to access token** enabled, because Keycloak emits `azp` rather than `client_id` by default.
+4. Save the realm's RS256 public signing keys from the realm JWKS endpoint to `/etc/pipelock/issuer-public.jwks.json`, keeping the key IDs (`kid`) intact and permissions non-group/world-writable. Replace the file before or when the realm rotates signing keys; an unknown `kid` fails closed with `503`.
+
+JWT mode has no online revocation check. Keep access token lifespans short, or use [Introspection with Keycloak](#introspection-with-keycloak) when you need online revocation or can't emit `at+jwt` tokens.
+
 ## Introspection with Keycloak
 
 Use this option with a Keycloak realm whose access tokens don't match the JWT profile above. Keycloak allows introspection only when the confidential client's client ID is in the access token's `aud` claim. Pipelock also requires the public MCP URL in the introspection response's `aud`.
@@ -79,7 +90,7 @@ mcp_tool_policy:
 Run `pipelock check --config door.yaml` as the account that will start the listener. It exits successfully even when it prints an advisory, so read the output. It covers only the first step below. Do the other two after the listener is running.
 
 1. **Verifier material.** In JWT mode, the operator pins the issuer's public signing keys in a local file. The listener verifies tokens locally. In introspection mode, the listener needs its own client secret and access to the issuer's introspection endpoint. `pipelock check` runs the listener's own startup check on the file, including its permissions and contents, and prints an advisory if the listener would refuse it. It doesn't contact the issuer, so it can't tell you whether the pinned keys are current or the issuer accepts the secret.
-2. **OAuth discovery and sign-in.** Confirm the app can discover the resource and issuer, the browser can reach sign-in, and the OAuth client can exchange the code at the token endpoint. Match the registered redirect URI exactly. A tunnel to the MCP listener alone doesn't establish issuer access.
+2. **OAuth discovery and sign-in.** Confirm the app can discover the resource and issuer, the browser can reach sign-in, and the OAuth client can exchange the code at the token endpoint. Match the registered redirect URI exactly. A tunnel to the MCP listener alone doesn't establish issuer access. If a hosted client or tunnel worker can't reach `/.well-known/oauth-protected-resource` discovery, configure the issuer's authorization and token URLs directly in the client once the redirect URI matches. When a tunnel worker routes its own outbound HTTPS traffic through a TLS-inspecting Pipelock proxy, configure the worker to trust Pipelock's CA (for example via `SSL_CERT_FILE`).
 3. **End-to-end evidence.** To [check a signed reply](#check-a-signed-reply), first add [v3 receipts](receipt-verification.md#enable-v3-receipts) to `door.yaml`. The examples above don't write any.
 
 ## Start the listener
@@ -97,6 +108,8 @@ Point your MCP client at the public MCP URL and send its access token in `Author
 | `403 Forbidden` | The verified caller lacks an enrollment or a required scope, or an enforcing tool policy denied the call. |
 | `503 Service Unavailable` | The verifier timed out or returned an invalid response, or verifier keys or credentials became unavailable. Pipelock makes zero upstream dials for this request. |
 | `400 Bad Request` | The token presentation was malformed, for example multiple `Authorization` values or an `access_token` query parameter. |
+
+Listener logs record `pipelock: listener authentication refused` with the HTTP status (and OAuth error code when present) for `400`, `401`, and `403` client rejections, and `pipelock: listener authentication unavailable` for `503` verifier or service failures, without logging tokens or headers.
 
 Missing verifier material at startup prevents the listener from starting. Restart the proxy after editing `door.yaml`, including changes to enrollment. See [OAuth caller verification](../configuration.md#oauth-caller-verification-mcp_door) for claim validation, scopes, and verifier file rotation.
 
