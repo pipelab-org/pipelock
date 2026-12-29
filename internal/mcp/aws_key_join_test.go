@@ -121,3 +121,18 @@ func TestAWSKeyInToolCallValues(t *testing.T) {
 		}
 	}
 }
+
+// A sentence that ends in "Asia" is not half a key, whatever ID the event
+// carries next to it.
+func TestAWSKeyA2AOrdinaryTextPasses(t *testing.T) {
+	stream, cfg := defaultStreamScanner(t)
+	t.Cleanup(stream.Close)
+	cfg.A2AScanning.Enabled = true
+	for _, text := range []string{"We expanded into Southeast Asia", "Offices: Prague, Bratislava Slovakia"} {
+		var out bytes.Buffer
+		body := strings.ReplaceAll(a2aStream(t, artifactUpdate, text), `"contextId":"c1"`, `"contextId":"ctx01HQA3TX7K9M2PQRSTV"`)
+		if err := ScanA2AStream(t.Context(), strings.NewReader(body), &out, nil, stream, &cfg.A2AScanning); err != nil {
+			t.Errorf("A2A event with the text %q: %v", text, err)
+		}
+	}
+}

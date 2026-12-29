@@ -594,11 +594,14 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 		}
 	}
 
-	// Subdomain dot-collapse.
+	// Subdomain dot-collapse. The pieces this view joins are the stretches of
+	// cleaned between its dots, as in the configured copy of the rule. Judged
+	// against text, words that only a deleted line break joined would count as a
+	// key put together from pieces. The view above judges those against text.
 	if !decodes.stopRequested() && strings.Contains(cleaned, ".") {
 		dotless := removeHostnameDots(cleaned)
 		if dotless != cleaned {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, text, "subdomain", decodes, positions, matchingSubdomain)...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, cleaned, "subdomain", decodes, positions, matchingSubdomain)...)
 		}
 	}
 
