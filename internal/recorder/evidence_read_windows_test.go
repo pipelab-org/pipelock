@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -341,13 +342,49 @@ func TestWindowsEvidenceWriterWaitsForProbe(t *testing.T) {
 	if err := tryLockEvidenceFileForCeremonyWrite(ceremony); !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		t.Fatalf("ceremony presence during a probe = %v, want an immediate refusal", err)
 	}
+	// The probe keeps its lock until Windows confirms that the writer is stuck
+	// inside the call, so a lock that fails at once can never pass.
+	thread := make(chan windows.Handle, 1)
 	done := make(chan error, 1)
-	go func() { done <- lockEvidenceFileForWrite(writer) }()
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var self windows.Handle
+		process := windows.CurrentProcess()
+		if err := windows.DuplicateHandle(process, windows.CurrentThread(), process, &self, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+			done <- err
+			return
+		}
+		thread <- self
+		done <- lockEvidenceFileForWrite(writer)
+	}()
+	var blocked windows.Handle
 	select {
+	case blocked = <-thread:
+		defer func() { _ = windows.CloseHandle(blocked) }()
 	case err := <-done:
-		t.Fatalf("writer did not wait for the probe: %v", err)
-	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("writer thread handle: %v", err)
 	}
+	cancelBlockedCall := windows.NewLazySystemDLL("kernel32.dll").NewProc("CancelSynchronousIo")
+	deadline := time.Now().Add(testwait.Deadline(10 * time.Second))
+	for {
+		if cancelled, _, _ := cancelBlockedCall.Call(uintptr(blocked)); cancelled != 0 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("writer did not wait for the probe: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer neither waited nor returned")
+		}
+	}
+	if err := <-done; !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		t.Fatalf("cancelled wait = %v, want an aborted call", err)
+	}
+
+	go func() { done <- lockEvidenceFileForWrite(writer) }()
 	if err := unlockEvidenceFile(probe); err != nil {
 		t.Fatal(err)
 	}
