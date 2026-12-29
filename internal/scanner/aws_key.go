@@ -42,7 +42,10 @@ const (
 // without one accepts every candidate, so a proof that text is clean, or a join
 // that can't show its pieces, never misses a key.
 type awsKeyContext struct {
-	source  string
+	source string
+	// pieces is the source of a join with a space where two pieces meet. A line
+	// break can't mark that place for counting: a piece may hold its own.
+	pieces  string
 	view    awsKeyView
 	plus    bool // URL decoding made the view, so a space may have been a plus sign
 	scanned bool
@@ -57,14 +60,15 @@ func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decod
 	if !p.awsKeyID || decodes != nil && decodes.joinedRequests {
 		return p
 	}
+	pieces := ""
 	if decodes != nil && decodes.awsJoinSource != "" && source == decodes.awsJoinText {
-		source = decodes.awsJoinSource
+		source, pieces = decodes.awsJoinSource, decodes.awsJoinPieces
 		if view == awsKeyNormalized {
 			view = awsKeyRebuilt
 		}
 	}
 	pattern := *p
-	pattern.awsKey = &awsKeyContext{source: source, view: view}
+	pattern.awsKey = &awsKeyContext{source: source, pieces: pieces, view: view}
 	return &pattern
 }
 
@@ -77,21 +81,25 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 	}
 	// Decode the separated pieces too. Otherwise a decoded join loses its
 	// seams and can mistake the surrounding pieces for part of the key.
+	pieces := ""
 	if p.awsKeyID && decodes != nil && decodes.awsJoinSource != "" {
 		switch encoding {
 		case encodingURL:
 			if source == IterativeDecode(decodes.awsJoinText) {
-				source, view = IterativeDecode(decodes.awsJoinSource), awsKeyRebuilt
+				source, pieces, view = IterativeDecode(decodes.awsJoinSource), IterativeDecode(decodes.awsJoinPieces), awsKeyRebuilt
 			}
 		case encodingHTML:
 			if source == html.UnescapeString(decodes.awsJoinText) {
-				source, view = html.UnescapeString(decodes.awsJoinSource), awsKeyRebuilt
+				source, pieces, view = html.UnescapeString(decodes.awsJoinSource), html.UnescapeString(decodes.awsJoinPieces), awsKeyRebuilt
 			}
 		}
 	}
 	pattern := p.withAWSKeySource(source, view, decodes)
 	if pattern.awsKey != nil {
 		pattern.awsKey.plus = encoding == encodingURL
+		if pieces != "" {
+			pattern.awsKey.pieces = pieces
+		}
 	}
 	return pattern
 }
@@ -122,7 +130,14 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		if !c.scanned {
 			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.plus)
 			if c.view == awsKeyRebuilt {
-				c.runs = awsKeyRunCounts(spacedForDLP(c.source))
+				// Count what each piece holds as the view shows it. Words that
+				// only a deleted line break joins inside one piece are in that
+				// piece, not put together from several.
+				if c.pieces != "" {
+					c.runs = awsKeyRunCounts(normalize.ForDLP(c.pieces))
+				} else {
+					c.runs = awsKeyRunCounts(spacedForDLP(c.source))
+				}
 				c.rebuilt = awsKeyRunCounts(view)
 			}
 		}
@@ -164,13 +179,13 @@ func scansJoinedRequests(ctx context.Context) bool {
 
 type joinedTextKey struct{}
 
-type joinedText struct{ text, source string }
+type joinedText struct{ text, source, pieces string }
 
 // WithJoinedText marks the scan of text put together from pieces, such as the
 // end of one message and the start of the next. A key that no piece holds needs
 // no edge there. A piece that holds a lookalike is judged on its own.
 func WithJoinedText(ctx context.Context, pieces ...string) context.Context {
-	return context.WithValue(ctx, joinedTextKey{}, joinedText{text: strings.Join(pieces, ""), source: strings.Join(pieces, "\n")})
+	return context.WithValue(ctx, joinedTextKey{}, joinedText{text: strings.Join(pieces, ""), source: strings.Join(pieces, "\n"), pieces: strings.Join(pieces, " ")})
 }
 
 func joinedTextFrom(ctx context.Context) joinedText {
@@ -191,6 +206,11 @@ func joinedTextFrom(ctx context.Context) joinedText {
 func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 	var keys map[string]struct{}
 	spaced := spacedForDLP(text)
+	if plus {
+		// Only a real space may have been a plus sign. A line break that
+		// normalization deletes was never one, so it must not read as a space.
+		spaced = normalize.ForDLP(escapedBreaksForDropped(text))
+	}
 	joined := make([]byte, 0, len(spaced))
 	cut := make([]bool, len(spaced)+1)
 	space := make([]bool, len(spaced)+1) // the cut may have been a plus sign
@@ -247,6 +267,21 @@ func spacedForDLP(text string) string {
 		}
 		return r
 	}, text))
+}
+
+// escapedBreaksForDropped writes an escaped line break, which gapLen reads as a
+// gap, for each character ForDLP would remove.
+func escapedBreaksForDropped(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if normalize.DroppedByDLP(r) {
+			b.WriteString(`\n`)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // standsAlone reports whether text[start:end] is made of letters and digits and

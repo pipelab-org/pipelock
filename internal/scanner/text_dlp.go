@@ -1015,9 +1015,10 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	originalDecodes.scanCtx = ctx
 	originalDecodes.joinedRequests = scansJoinedRequests(ctx)
 	if joined := joinedTextFrom(ctx); joined.text == text {
-		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = joined.text, joined.source
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource, originalDecodes.awsJoinPieces = joined.text, joined.source, joined.pieces
 	} else if opts.protocolSuffix != "" && text == opts.protocolPair {
-		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = text, strings.TrimSuffix(text, opts.protocolSuffix)+"\n"+opts.protocolSuffix
+		prefix := strings.TrimSuffix(text, opts.protocolSuffix)
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource, originalDecodes.awsJoinPieces = text, prefix+"\n"+opts.protocolSuffix, prefix+" "+opts.protocolSuffix
 	}
 	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
@@ -1995,7 +1996,10 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		if receiptCard {
 			p = p.forReceipt()
 		}
-		pattern := p.withAWSKeyDecoded(proseSource, encoding, proseSource != text, decodes)
+		// A view is put together from pieces only when more than normalization
+		// separates it from its source. A percent-escaped line break that
+		// normalization then deletes is no join.
+		pattern := p.withAWSKeyDecoded(proseSource, encoding, p.awsKeyID && encoding == encodingURL && proseSource != text && normalize.ForDLP(proseSource) != text, decodes)
 		var example *textByteSpan
 		if p.genericCard {
 			example = &textByteSpan{}
