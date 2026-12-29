@@ -1458,9 +1458,13 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	if key.core {
 		// Core matching consumes only normalized bytes. Configured matching
 		// also consumes key.text as source context, and retains its exact key.
+		// The AWS key check is the exception. It needs the characters that
+		// normalization deletes, so a text that may hold a key keeps its own.
 		normalized = normFor(key.text)
-		key.text = normalized
-		key.normalizedCore = true
+		if normalized == key.text || !mayHoldAWSKey(normalized) {
+			key.text = normalized
+			key.normalizedCore = true
+		}
 	}
 	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
 		if ok {

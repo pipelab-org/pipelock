@@ -169,11 +169,10 @@ func (p *compiledPattern) withAWSKeyTarget(text, pieces string) *compiledPattern
 	return p.withAWSKeySource(pieces, awsKeyRebuilt, nil)
 }
 
-// acceptsAWSKey reports whether the candidate at view[start:end] is a key ID
-// that stands alone in the view, or holds one that stands alone in the source.
-// A deleted line break joins a key to the next line, so the view alone can't
-// rule a key out. A view that joined words can't rule one in either: they may
-// only look like a key.
+// acceptsAWSKey reports whether the candidate at view[start:end] holds a key ID
+// that stands alone in the source. A deleted line break joins a key to the next
+// line, so the view alone can't rule a key out. It can't rule one in either:
+// words on several lines may only look like a key once they are joined.
 func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 	for i := start; i+awsKeyIDLen <= end; i++ {
 		if !isAWSKeyIDPrefix(view[i:end]) {
@@ -182,9 +181,6 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		id := view[i : i+awsKeyIDLen]
 		alone := func() bool {
 			return standsAlone(view, i, i+awsKeyIDLen, keyBefore(view, i), isAWSKeyIDPrefix(view[i+awsKeyIDLen:]), c.plus)
-		}
-		if c.view == awsKeyNormalized && alone() {
-			return true
 		}
 		if !c.scanned {
 			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.plus)
@@ -322,14 +318,14 @@ func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 	cut := append(make([]bool, len(spaced)), false)
 	space := append(make([]bool, len(spaced)), false) // the cut may have been a plus sign
 	for i := 0; i < len(spaced); {
-		if n := gapLen(spaced[i:]); n > 0 {
+		n, gap := gapLen(spaced[i:])
+		if gap {
 			cut[len(joined)] = true
 			space[len(joined)] = plus && spaced[i] == ' '
-			i += n
-			continue
+		} else {
+			joined = append(joined, spaced[i:i+n]...)
 		}
-		joined = append(joined, spaced[i])
-		i++
+		i += n
 	}
 	cut[0], cut[len(joined)] = true, true
 	space[0], space[len(joined)] = false, false
@@ -421,22 +417,35 @@ func standsAlone(text string, start, end int, left, right, plus bool) bool {
 	return (left || start == 0 || edge(text[start-1])) && (right || end == len(text) || edge(text[end]))
 }
 
-// gapLen returns the length of the gap text starts with, or 0.
-func gapLen(text string) int {
+// gapLen returns the length of the gap or of the backslashes text starts with,
+// and whether it is a gap. A run of backslashes comes back whole even when it is
+// no gap, so a caller reads a long one only once.
+func gapLen(text string) (n int, gap bool) {
 	switch text[0] {
 	case ' ':
-		return 1
+		return 1, true
 	case '\\':
 		// A line break or tab escaped once or more in JSON or source code.
-		n := 1
+		n = 1
 		for n < len(text) && text[n] == '\\' {
 			n++
 		}
 		if n < len(text) && (text[n] == 'n' || text[n] == 'r' || text[n] == 't') {
-			return n + 1
+			return n + 1, true
+		}
+		return n, false
+	}
+	return 1, false
+}
+
+// mayHoldAWSKey reports whether text holds the prefix of a key ID in any case.
+func mayHoldAWSKey(text string) bool {
+	for i := 0; i+awsKeyIDPrefixLen <= len(text); i++ {
+		if text[i]|0x20 == 'a' && isAWSKeyIDPrefix(text[i:]) {
+			return true
 		}
 	}
-	return 0
+	return false
 }
 
 func isAWSKeyIDPrefix(text string) bool {

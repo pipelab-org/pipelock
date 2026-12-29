@@ -2484,6 +2484,9 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	// The joins below sort the fields, which can put other values between the
 	// halves of a split AWS key.
 	for _, id := range splitBodyAWSKeys(atoms, views.values) {
+		if ctx.Err() != nil {
+			break
+		}
 		result := sc.ScanTextForDLPWithCardView(ctx, id, "")
 		allMatches = append(allMatches, filterMatches(result.Findings())...)
 	}

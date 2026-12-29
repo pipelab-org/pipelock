@@ -38,10 +38,33 @@ func TestAWSKeySplitOverSSEEvents(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
 			err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(tc.body), &out, nil, sc, &cfg.ResponseScanning.SSEStreaming, GenericSSEScanOptions{})
-			if blocked := errors.Is(err, ErrSSEStreamFinding); blocked != tc.blocked {
+			if blocked := errors.Is(err, ErrSSEStreamFinding); blocked != tc.blocked || !tc.blocked && err != nil {
 				t.Fatalf("blocked = %v, want %v (err=%v)", blocked, tc.blocked, err)
 			}
 		})
+	}
+}
+
+// Only a delay in a retry field is left out of the joined view. Any other text
+// there could be the first half of a secret.
+func TestSSESecretSplitOverRetryAndData(t *testing.T) {
+	sc, cfg := defaultStreamScanner(t)
+	t.Cleanup(sc.Close)
+	key := "sk-ant-" + "api03-" + strings.Repeat("A", 40)
+	for name, body := range map[string]string{
+		"one event":  "retry: " + key[:16] + "\ndata: " + key[16:] + "\n\n",
+		"two events": "retry: " + key[:16] + "\n\ndata: " + key[16:] + "\n\n",
+	} {
+		var out bytes.Buffer
+		err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(body), &out, nil, sc, &cfg.ResponseScanning.SSEStreaming, GenericSSEScanOptions{})
+		if !errors.Is(err, ErrSSEStreamFinding) {
+			t.Errorf("%s: split secret forwarded: %v", name, err)
+		}
+	}
+	for value, want := range map[string]bool{"retry: 1500": true, "retry:0": true, "retry: 9999999999": true, "retry: 99999999999": false, "retry: 15a": false, "retry:": false, "data: 1500": false} {
+		if got := isSSERetryDelay(value); got != want {
+			t.Errorf("isSSERetryDelay(%q) = %v, want %v", value, got, want)
+		}
 	}
 }
 
@@ -64,7 +87,7 @@ func TestAWSKeySplitOverA2AEvents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			err := ScanA2AStream(t.Context(), strings.NewReader(a2aStream(t, artifactUpdate, tc.parts...)), &out, nil, sc, &cfg.A2AScanning)
-			if blocked := errors.Is(err, ErrA2AStreamFinding); blocked != tc.blocked {
+			if blocked := errors.Is(err, ErrA2AStreamFinding); blocked != tc.blocked || !tc.blocked && err != nil {
 				t.Fatalf("blocked = %v, want %v (err=%v)", blocked, tc.blocked, err)
 			}
 		})

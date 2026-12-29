@@ -4,7 +4,6 @@
 package scanner
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"net/url"
@@ -402,8 +401,13 @@ func (m dnsMessage) dlpTexts() []dnsDLPText {
 	// join does for names. The unpacked join leaves out raw RDATA, whose
 	// length and option octets can be printable and would sit between the
 	// two halves.
-	add(string(bytes.Join(m.blobs, nil)))
-	add(string(bytes.Join(m.payloads, nil)))
+	for _, records := range [][][]byte{m.blobs, m.payloads} {
+		values := make([]string, 0, len(records))
+		for _, record := range records {
+			values = append(values, string(record))
+		}
+		addJoined(values)
+	}
 	add(string(m.fixed))
 	return out
 }

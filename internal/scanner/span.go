@@ -379,9 +379,9 @@ func (p *compiledPattern) exactlyOneGluedRune(source string, loc [2]int) (rune, 
 }
 
 // matchSpanInJoinedView is matchSpanInView for the whitespace-joined view,
-// where offsets maps each joined byte to its offset in source. A pattern with a
-// joined-view validator must also pass it; a rejected candidate never hides a
-// later genuine one. Patterns without one behave exactly as in matchSpanInView.
+// where offsets maps each joined byte to its offset in source. Only a pattern
+// with keywords reads the offsets. Every other pattern behaves exactly as in
+// matchSpanInView.
 func (p *compiledPattern) matchSpanInJoinedView(text, source string, offsets []int) (start, end int, ok bool) {
 	return p.matchSpanInPositionedJoin(text, source, offsets, nil)
 }

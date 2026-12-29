@@ -3722,6 +3722,11 @@ func TestIsLowConfidenceInboundAWSAccessID(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "lowercase words with a digit",
+			text: "southeast asia pacific plans 2027 notes for the review",
+			want: true,
+		},
+		{
 			name: "credential context",
 			text: strings.Join([]string{
 				"aws", "access", "key", "id", "akia", "iosfodnn7", "example",
