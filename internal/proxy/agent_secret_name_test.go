@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestSelfDeclaredAgentNameHoldsNoSecret(t *testing.T) {
@@ -318,7 +319,7 @@ func TestReverseChecksAgentNameWithTheScannerItHolds(t *testing.T) {
 		release()
 		select {
 		case <-closed:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Error("base scanner did not close")
 		}
 	}()
