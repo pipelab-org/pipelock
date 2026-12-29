@@ -145,3 +145,32 @@ func TestResolveAndReportConfig_LegacyAskWarnings(t *testing.T) {
 		t.Fatalf("non-ask config emitted legacy ask warning:\n%s", cleanStderr.String())
 	}
 }
+
+func TestResolveAndReportConfig_AskTimeoutWarningSurvivesFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		yaml      string
+		wantCount int
+	}{
+		{name: "explicit disabled", yaml: "response_scanning: {enabled: false, ask_timeout_seconds: 15}", wantCount: 1},
+		{name: "explicit enabled", yaml: "response_scanning: {enabled: true, ask_timeout_seconds: 30}", wantCount: 1},
+		{name: "defaulted disabled", yaml: "response_scanning: {enabled: false, action: ask}", wantCount: 0},
+		{name: "defaulted enabled", yaml: "response_scanning: {enabled: true, action: ask}", wantCount: 0},
+		{name: "unconfigured", yaml: "version: 1", wantCount: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []config.RuntimeMode{config.RuntimeMCPProxy, config.RuntimeMCPScan, config.RuntimeForwardWithMCPListener, config.RuntimeForward} {
+				cfg := loadConfigYAML(t, tc.yaml)
+				var stderr bytes.Buffer
+				resolved, _ := ResolveAndReportConfig(cfg, config.RuntimeResolveOpts{Mode: mode}, &stderr, "test")
+				if got := strings.Count(stderr.String(), "response_scanning.ask_timeout_seconds:"); got != tc.wantCount {
+					t.Fatalf("mode %v warning count = %d, want %d; stderr: %s", mode, got, tc.wantCount, stderr.String())
+				}
+				if mode.NeedsResponseScanningFallback() && !resolved.ResponseScanning.Enabled {
+					t.Fatal("response scanning fallback must remain enabled")
+				}
+				ResolveAndReportConfig(cfg, config.RuntimeResolveOpts{Mode: mode}, nil, "test")
+			}
+		})
+	}
+}
