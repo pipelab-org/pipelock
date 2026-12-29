@@ -76,27 +76,30 @@ func TestProbeCCLaunchAllowList_SkipOnSudoRefusal(t *testing.T) {
 	}
 }
 
-func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
+func TestVerifySudoDiagnosticDistinguishesRefusalFromCommandFailure(t *testing.T) {
 	// An operator can launch a registered tool while sudo refuses the
 	// verifier's separate request to run a check directly as the agent or proxy.
 	const refusal = "sudo-rs: I'm sorry operator. I'm afraid I can't do that\n"
+	const warning = "sudo: unable to resolve host workstation.invalid: Name or service not known\n"
 	caPEM := []byte(testPEMCA(t))
 	for _, tc := range []struct {
-		name string
-		run  func(context.Context, *probeEnv) (string, string)
-		want string
+		name         string
+		run          func(context.Context, *probeEnv) (string, string)
+		want         string
+		commandError string
+		wantDetail   string
 	}{
-		{"ca bundle", probeCABundle, statusFail},
-		{"ca export", probeCurrentCAExport, statusFail},
-		{"workspace", probeWorkspaceAccess, statusFail},
-		{"executable", probeListedToolTargets, statusFail},
-		{"allow-list", probeCCLaunchAllowList, statusFail},
-		{"agent network", probeCCAgentEgressDenied, statusUnknown},
-		{"operator network", probeOperatorEgress, statusFail},
+		{"ca bundle", probeCABundle, statusFail, "error: keystore missing", "show-ca exited 1"},
+		{"ca export", probeCurrentCAExport, statusFail, "error: keystore missing", "show-ca exited 1"},
+		{"workspace", probeWorkspaceAccess, statusFail, "", "grant-workspace"},
+		{"executable", probeListedToolTargets, statusFail, "", "not executable/traversable"},
+		{"allow-list", probeCCLaunchAllowList, statusFail, "launch failed", "plk-launch exit 1"},
+		{"agent network", probeCCAgentEgressDenied, statusUnknown, "", "curl failed"},
+		{"operator network", probeOperatorEgress, statusFail, "", "operator curl failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := makeProbeEnv(t)
-			env.operatorUser = "operator"
+			env.operatorUser = "auditor"
 			if err := os.WriteFile(env.caBundlePath, caPEM, 0o600); err != nil {
 				t.Fatalf("write CA bundle: %v", err)
 			}
@@ -112,11 +115,12 @@ func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 				}
 				return []byte("report\t" + target + "\n"), nil
 			}
+			output := refusal
 			env.runCmd = func(_ context.Context, name string, _ ...string) (string, int, error) {
 				if name != testSudoCmd {
 					t.Fatalf("unexpected command %q", name)
 				}
-				return refusal, 1, nil
+				return output, 1, nil
 			}
 			status, detail := tc.run(t.Context(), env)
 			if status != tc.want || !strings.Contains(detail, "sudo") || !strings.Contains(detail, "administrator") {
@@ -126,6 +130,17 @@ func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 				if strings.Contains(detail, wrong) {
 					t.Errorf("misleading advice %q in %q", wrong, detail)
 				}
+			}
+			if tc.name == "operator network" && !strings.Contains(detail, `selected operator account "auditor"`) {
+				t.Errorf("missing checked account in %q", detail)
+			}
+
+			// test(1) is silent when access is denied. The warning may be
+			// the only output even though sudo ran the command.
+			output = warning + tc.commandError
+			status, detail = tc.run(t.Context(), env)
+			if status != tc.want || !strings.Contains(detail, tc.wantDetail) || strings.Contains(detail, "administrator") {
+				t.Errorf("warning with exit 1: got %q, %q, want %q with %q", status, detail, tc.want, tc.wantDetail)
 			}
 		})
 	}
@@ -149,15 +164,32 @@ func TestVerifySudoDiagnosticPreservesCommandResults(t *testing.T) {
 		}
 	})
 
+	t.Run("a warning may precede a refusal", func(t *testing.T) {
+		env := makeProbeEnv(t)
+		out := "sudo-rs: warning from the command runner\n"
+		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+			return out, 1, nil
+		}
+		if status, detail := probeCCLaunchAllowList(t.Context(), env); status != statusFail || !strings.Contains(detail, "plk-launch exit 1") {
+			t.Fatalf("warning only: got %q, %q", status, detail)
+		}
+		out += "sudo-rs: I'm sorry reader. I'm afraid I can't do that\n"
+		if status, detail := probeCCLaunchAllowList(t.Context(), env); status != statusFail || !strings.Contains(detail, "administrator") {
+			t.Fatalf("warning and refusal: got %q, %q", status, detail)
+		}
+	})
+
 	t.Run("direct operator curl failure preserves curl diagnostic", func(t *testing.T) {
 		// Without an operator switch the probe invokes curl directly.
 		env := makeProbeEnv(t)
 		env.operatorUser = ""
-		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
-			return "sudo: warning from the command runner\n", 1, nil
-		}
-		if status, detail := probeOperatorEgress(t.Context(), env); status != statusFail || !strings.Contains(detail, "operator curl failed") {
-			t.Fatalf("direct curl failure: got %q, %q", status, detail)
+		for _, out := range []string{testSudoNeedsPwd, "sudo: I'm sorry reader. I'm afraid I can't do that.", "curl: unknown user"} {
+			env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return out, 1, nil
+			}
+			if status, detail := probeOperatorEgress(t.Context(), env); status != statusFail || !strings.Contains(detail, "operator curl failed") {
+				t.Errorf("direct curl failure with %q: got %q, %q", out, status, detail)
+			}
 		}
 	})
 
@@ -305,6 +337,26 @@ func TestProbeWorkspaceAccess(t *testing.T) {
 			t.Fatalf("status: %s detail=%s", status, detail)
 		}
 	})
+}
+
+func TestProbeListedToolTargets_MissingTargetAndSudoRefusal(t *testing.T) {
+	env := makeProbeEnv(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report")
+	writeFakeWrapper(t, target, 0o755)
+	missing := filepath.Join(dir, "missing")
+	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+		return testSudoNeedsPwd, 1, nil
+	}
+	for _, paths := range [][]string{{missing, target}, {target, missing}} {
+		env.readFile = func(string) ([]byte, error) {
+			return fmt.Appendf(nil, "first\t%s\nsecond\t%s\n", paths[0], paths[1]), nil
+		}
+		status, detail := probeListedToolTargets(t.Context(), env)
+		if status != statusFail || !strings.Contains(detail, missing) || !strings.Contains(detail, "sudo -n refused") {
+			t.Errorf("targets %v: got %q, %q, want failure and refusal", paths, status, detail)
+		}
+	}
 }
 
 func TestProbeListedToolTargets_PassWithExplicitTarget(t *testing.T) {

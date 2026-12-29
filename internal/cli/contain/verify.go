@@ -524,6 +524,7 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 	paths := workspaceProbePaths(env)
 	guardedRoots := credentialGuardConfigRoots(env)
 	var bad []string
+	var skipped string
 	for _, path := range paths {
 		clean, err := filepath.Abs(filepath.Clean(path))
 		if err != nil {
@@ -533,6 +534,9 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 		info, err := env.stat(clean)
 		if err != nil {
 			bad = append(bad, fmt.Sprintf("%s stat: %v", clean, err))
+			continue
+		}
+		if skipped != "" {
 			continue
 		}
 		args := []string{"-n", "-u", env.agentUserName, "--", "test", "-r", clean}
@@ -552,14 +556,16 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 			continue
 		}
 		if isSudoUserMissing(out) {
-			return statusSkip, "pipelock-agent user missing (install never ran)"
+			skipped = "pipelock-agent user missing (install never ran)"
+			continue
 		}
 		if isSudoRefusal(out) {
-			return statusSkip, sudoCheckRefused
+			skipped = clean + ": " + sudoCheckRefused
+			continue
 		}
 		if code != 0 {
-			if sudoReportedError(out, code) {
-				bad = append(bad, clean+": "+sudoCheckError)
+			if isSudoRSRefusal(out, code) {
+				bad = append(bad, clean+": "+sudoCheckRefused)
 				continue
 			}
 			reason := oneLine(out)
@@ -573,11 +579,23 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 				clean, env.agentUserName, reason, clean))
 		}
 	}
-	if len(bad) > 0 {
+	return pathCheckResult(bad, skipped, fmt.Sprintf("%d workspace path(s) readable by %s; %d recorded grant(s) within expiry",
+		len(paths), env.agentUserName, len(env.workspaceGrants)))
+}
+
+// A skipped identity check stops further sudo calls, but local checks such
+// as stat can still find broken paths. A failure takes precedence in either order.
+func pathCheckResult(bad []string, skipped, passed string) (string, string) {
+	if len(bad) != 0 {
+		if skipped != "" {
+			bad = append(bad, skipped)
+		}
 		return statusFail, strings.Join(bad, "; ")
 	}
-	return statusPass, fmt.Sprintf("%d workspace path(s) readable by %s; %d recorded grant(s) within expiry",
-		len(paths), env.agentUserName, len(env.workspaceGrants))
+	if skipped != "" {
+		return statusSkip, skipped
+	}
+	return statusPass, passed
 }
 
 // diagnoseWorkspaceACLCause explains WHY a workspace-access check failed with
@@ -669,6 +687,7 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 
 	agentPath := agentExecPath(env.agentUserName)
 	var bad []string
+	var skipped string
 	for _, entry := range entries {
 		target := entry.target
 		if target == "" {
@@ -696,30 +715,33 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 			bad = append(bad, fmt.Sprintf("%s target %s is not executable", entry.name, target))
 			continue
 		}
+		if skipped != "" {
+			continue
+		}
 
 		out, code, runErr := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-x", target)
 		if runErr != nil {
-			return statusSkip, fmt.Sprintf("could not verify %s as %s: %v", target, env.agentUserName, runErr)
+			skipped = fmt.Sprintf("could not verify %s as %s: %v", target, env.agentUserName, runErr)
+			continue
 		}
 		if isSudoUserMissing(out) {
-			return statusSkip, fmt.Sprintf("%s user missing (install never ran)", env.agentUserName)
+			skipped = fmt.Sprintf("%s user missing (install never ran)", env.agentUserName)
+			continue
 		}
 		if isSudoRefusal(out) {
-			return statusSkip, target + ": " + sudoCheckRefused
+			skipped = target + ": " + sudoCheckRefused
+			continue
 		}
 		if code != 0 {
-			if sudoReportedError(out, code) {
-				bad = append(bad, target+": "+sudoCheckError)
+			if isSudoRSRefusal(out, code) {
+				bad = append(bad, target+": "+sudoCheckRefused)
 				continue
 			}
 			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s: %s",
 				entry.name, target, env.agentUserName, oneLine(out)))
 		}
 	}
-	if len(bad) > 0 {
-		return statusFail, strings.Join(bad, "; ")
-	}
-	return statusPass, fmt.Sprintf("%d allow-listed tool target(s) resolvable via %s", len(entries), agentPath)
+	return pathCheckResult(bad, skipped, fmt.Sprintf("%d allow-listed tool target(s) resolvable via %s", len(entries), agentPath))
 }
 
 func agentExecPath(agentUserName string) string {
@@ -787,8 +809,8 @@ func probeCCLaunchAllowList(ctx context.Context, env *probeEnv) (string, string)
 	case 0:
 		return statusFail, fmt.Sprintf("sentinel tool %q was unexpectedly allowed; allow-list bypass", sentinelTool)
 	default:
-		if sudoReportedError(out, code) {
-			return statusFail, sudoCheckError
+		if isSudoRSRefusal(out, code) {
+			return statusFail, sudoCheckRefused
 		}
 		// Anything else is unexpected. Report the exit code + first
 		// stderr line so the operator can map it back to the wrapper's
@@ -896,8 +918,8 @@ func probeCurrentCAExport(ctx context.Context, env *probeEnv) (string, string) {
 	}
 	current, err := currentReader(ctx, env)
 	if err != nil {
-		if detail, ok := verifySudoCheckErrorDetail(err); ok {
-			return statusFail, detail
+		if errors.Is(err, errVerifySudoRefused) {
+			return statusFail, sudoCheckRefused
 		}
 		return statusFail, fmt.Sprintf("read the selected Pipelock CA: %v; run `pipelock contain ca-refresh` after the proxy is healthy", err)
 	}
@@ -935,11 +957,8 @@ func currentCAForVerify(ctx context.Context, env *probeEnv) ([]byte, error) {
 		return nil, fmt.Errorf("exec pipelock tls show-ca: %w", err)
 	}
 	if code != 0 {
-		if isSudoRefusal(out) {
+		if isSudoRefusal(out) || isSudoRSRefusal(out, code) {
 			return nil, errVerifySudoRefused
-		}
-		if sudoReportedError(out, code) {
-			return nil, errVerifySudoError
 		}
 		return nil, fmt.Errorf("pipelock tls show-ca exited %d", code)
 	}
@@ -3333,8 +3352,8 @@ func probeCABundle(ctx context.Context, env *probeEnv) (string, string) {
 	}
 	current, err := currentReader(ctx, env)
 	if err != nil {
-		if detail, ok := verifySudoCheckErrorDetail(err); ok {
-			return statusFail, detail
+		if errors.Is(err, errVerifySudoRefused) {
+			return statusFail, sudoCheckRefused
 		}
 		return statusFail, fmt.Sprintf("read the selected Pipelock CA to check %s: %v; run `pipelock contain ca-refresh` after the proxy is healthy", env.caBundlePath, err)
 	}
@@ -3781,8 +3800,8 @@ func probeCCAgentEgressDenied(ctx context.Context, env *probeEnv) (string, strin
 	case egressAttrFailPostConnect:
 		return statusFail, fmt.Sprintf("CONTAINMENT HOLE: direct egress reached the network before curl failed (exit=%d): %s", code, oneLine(out))
 	case egressAttrUnknownDialCompletion:
-		if sudoReportedError(out, code) {
-			return statusUnknown, sudoCheckError
+		if isSudoRSRefusal(out, code) {
+			return statusUnknown, sudoCheckRefused
 		}
 		return statusUnknown, fmt.Sprintf("curl failed (exit=%d), but probe-specific time_connect was missing or unparseable; refusing to claim containment", code)
 	case egressAttrUnknownNoCounter:
@@ -3942,19 +3961,20 @@ func probeOperatorEgress(ctx context.Context, env *probeEnv) (string, string) {
 	if err != nil {
 		return statusSkip, fmt.Sprintf("curl unavailable: %v", err)
 	}
-	if isSudoRefusal(out) {
-		return statusSkip, "sudo -n refused this check. " + sudoOperatorAdvice
-	}
-	if isSudoUserMissing(out) {
-		return statusSkip, fmt.Sprintf("%s user not present", env.operatorUser)
-	}
-	if isSudoTargetCommandMissing(out) {
-		return statusSkip, "curl not executable for operator canary"
+	if env.operatorUser != "" {
+		const refused = "sudo -n refused this check. Ask an administrator to check the selected operator account %q."
+		switch {
+		case isSudoRefusal(out):
+			return statusSkip, fmt.Sprintf(refused, env.operatorUser)
+		case isSudoUserMissing(out):
+			return statusSkip, fmt.Sprintf("%s user not present", env.operatorUser)
+		case isSudoTargetCommandMissing(out):
+			return statusSkip, "curl not executable for operator canary"
+		case isSudoRSRefusal(out, code):
+			return statusFail, fmt.Sprintf(refused, env.operatorUser)
+		}
 	}
 	if code != 0 {
-		if env.operatorUser != "" && sudoReportedError(out, code) {
-			return statusFail, "sudo reported an error. " + sudoOperatorAdvice
-		}
 		return statusFail, fmt.Sprintf("operator curl failed (exit=%d): %s", code, oneLine(out))
 	}
 	// Probe 9 contract is "any 2xx/3xx HTTP". Curl with -w '%{http_code}'
@@ -3980,35 +4000,22 @@ func probeOperatorEgress(ctx context.Context, env *probeEnv) (string, string) {
 	return statusPass, fmt.Sprintf("HTTP %d from example.com", httpCode)
 }
 
-const (
-	sudoCheckAdvice    = "Ask an administrator to run this check as root."
-	sudoOperatorAdvice = "Ask an administrator to check the selected operator account."
-	sudoCheckRefused   = "sudo -n refused this check. " + sudoCheckAdvice
-	sudoCheckError     = "sudo reported an error. " + sudoCheckAdvice
-)
+const sudoCheckRefused = "sudo -n refused this check. Ask an administrator to run this check as root."
 
-var (
-	errVerifySudoRefused = errors.New("sudo -n refused verification check")
-	errVerifySudoError   = errors.New("sudo reported an error during verification check")
-)
+var errVerifySudoRefused = errors.New("sudo -n refused verification check")
 
-func verifySudoCheckErrorDetail(err error) (string, bool) {
-	switch {
-	case errors.Is(err, errVerifySudoRefused):
-		return sudoCheckRefused, true
-	case errors.Is(err, errVerifySudoError):
-		return sudoCheckError, true
-	default:
-		return "", false
+// sudo forwards the command's exit code and can print a warning even when
+// test(1) ran and returned 1 silently. Only use the explicit sudo-rs denial
+// for advice. Keep its original fail/unknown outcome separate from the
+// classic refusals that can skip a probe.
+func isSudoRSRefusal(out string, code int) bool {
+	if code != 1 {
+		return false
 	}
-}
-
-// sudoReportedError only selects wording for an unsuccessful probe. The
-// command and sudo share an output stream. A diagnostic prefix alone cannot
-// turn a failure into a skip or establish that a tool or path is unusable.
-func sudoReportedError(out string, code int) bool {
 	line := strings.TrimSpace(out)
-	return code == 1 && (strings.HasPrefix(line, "sudo-rs:") || strings.HasPrefix(line, "sudo:"))
+	line = strings.TrimSpace(line[strings.LastIndexByte(line, '\n')+1:])
+	return (strings.HasPrefix(line, "sudo-rs: I'm sorry ") || strings.HasPrefix(line, "sudo: I'm sorry ")) &&
+		strings.HasSuffix(strings.TrimSuffix(line, "."), ". I'm afraid I can't do that")
 }
 
 // isSudoRefusal recognizes known non-interactive sudo refusals that
