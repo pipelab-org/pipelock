@@ -354,17 +354,20 @@ func (m dnsMessage) sharedDomainLabels() int {
 }
 
 func (m dnsMessage) dlpTexts() []dnsDLPText {
-	seen := make(map[string]struct{})
+	seen := make(map[dnsDLPText]struct{})
 	var out []dnsDLPText
 	addView := func(text, pieces string) {
 		if text == "" {
 			return
 		}
-		if _, ok := seen[text]; ok {
+		// Equal bytes with different value boundaries need separate scans:
+		// those boundaries decide whether an AWS candidate stands alone.
+		view := dnsDLPText{text, pieces}
+		if _, ok := seen[view]; ok {
 			return
 		}
-		seen[text] = struct{}{}
-		out = append(out, dnsDLPText{text, pieces})
+		seen[view] = struct{}{}
+		out = append(out, view)
 	}
 	add := func(text string) { addView(text, "") }
 	addJoined := func(values []string) { addView(strings.Join(values, ""), strings.Join(values, "\x00")) }

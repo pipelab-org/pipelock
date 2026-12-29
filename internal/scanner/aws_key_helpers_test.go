@@ -191,3 +191,63 @@ func TestAWSKeySplitOverDNSRecords(t *testing.T) {
 		}
 	}
 }
+
+// Identical joined bytes can have different value boundaries. An embedded
+// lookalike in a name must not suppress a split key in record payloads.
+func TestAWSKeyDNSViewsKeepDistinctBoundaries(t *testing.T) {
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	values := []string{"PREV7", key[:9], key[9:], "9NEXT"}
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	for _, records := range []string{"blobs", "payloads"} {
+		t.Run(records, func(t *testing.T) {
+			message := dnsMessage{names: []dnsName{{labels: []string{strings.Join(values, "")}}}}
+			for _, value := range values {
+				if records == "blobs" {
+					message.blobs = append(message.blobs, []byte(value))
+				} else {
+					message.payloads = append(message.payloads, []byte(value))
+				}
+			}
+			found := false
+			for _, view := range message.dlpTexts() {
+				for _, p := range s.core.dlpPatterns {
+					if p.awsKeyID {
+						_, _, ok := p.withAWSKeyTarget(view.text, view.pieces).matchSpan(normalize.ForDLP(view.text))
+						found = found || ok
+					}
+				}
+			}
+			if !found {
+				t.Fatal("an identical embedded name suppressed the split record key")
+			}
+		})
+	}
+}
+
+func TestAWSKeyDNSPayloadKeepsDistinctBoundaries(t *testing.T) {
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	values := []string{"PREV7", key[:9], key[9:], "9NEXT"}
+	wire := make([]byte, dnsHeaderLen)
+	wire[5], wire[11] = 1, 4 // one question, four additional records
+	wire = append(wire, dnsNameWire([]string{strings.Join(values, "")})...)
+	wire = append(wire, 0, 1, 0, 1)
+	for _, value := range values {
+		// Root owner, an unregistered type, IN, printable TTL, and raw data.
+		wire = append(wire, 0, 0xff, 0, 0, 1, '.', '.', '.', '.', 0, byte(len(value))) // #nosec G115 -- fixed test values below 64 bytes
+		wire = append(wire, value...)
+	}
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	inspection := s.InspectDNSPayload(wire)
+	if !inspection.Parsed {
+		t.Fatal("test wire is not a DNS message")
+	}
+	found := false
+	for _, text := range inspection.DLPTexts {
+		found = found || hasAWSAccessIDMatch(s.ScanTextForCoreDLP(t.Context(), text))
+	}
+	if !found {
+		t.Fatal("DNS payload inspection lost the split record key beside an identical name")
+	}
+}
