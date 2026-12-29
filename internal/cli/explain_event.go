@@ -581,10 +581,11 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 // summarized with their own remediation. Blocks past that cap stay in the
 // counts and in an omission note.
 type explainEventCorrelation struct {
-	primaryOnly bool
-	total       int
-	blocked     int
-	unknown     int
+	primaryOnly  bool
+	preferLatest bool
+	total        int
+	blocked      int
+	unknown      int
 
 	first        explainEventReport
 	block        explainEventReport
@@ -648,32 +649,44 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 		c.mayHaveSent = true
 	}
 	isBlock := explainEventIsBlocking(eventName, explainEventVerdict(raw), raw)
-	firstBlock := false
+	keepBlock := false
 	if isBlock {
 		c.blocked++
-		firstBlock = c.blocked == 1
+		keepBlock = c.blocked == 1 || c.preferLatest
 	} else if explainEventOutcome(eventName, explainEventVerdict(raw), raw) == "" {
 		c.unknown++
 	}
 	// Non-blocking lines past the display bound are omitted. Blocking lines
-	// stay until explainEventMaxCorrelatedBlocks, and the first block is
-	// always kept. Past that cap a later block is counted and left off.
-	// The first flagged line is kept too: a finding must not turn into an allow
-	// because it came late in a long connection.
-	firstWarn := c.warned == nil && explainEventOutcome(eventName, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
-	firstDelivered := interceptSent && c.delivered == nil
-	if c.primaryOnly && seq != 1 && !firstBlock && !firstWarn && !firstDelivered {
+	// stay until explainEventMaxCorrelatedBlocks, and the primary block is
+	// always kept. Past that cap a later block is counted and left off the
+	// listing (while preferLatest still updates the reported primary block).
+	// Flagged lines stay visible too so a finding never turns into an allow.
+	outcome := explainEventOutcome(eventName, explainEventVerdict(raw), raw)
+	keepWarn := outcome == explainEventOutcomeWarned && (c.warned == nil || c.preferLatest)
+	keepDelivered := interceptSent && (c.delivered == nil || c.preferLatest)
+	if c.primaryOnly && seq != 1 && !keepBlock && !keepWarn && !keepDelivered {
 		return
 	}
+	appendToEvents := !c.primaryOnly
 	if len(c.events) >= explainEventMaxCorrelated {
-		if !isBlock && !firstWarn && !firstDelivered {
-			c.truncated = true
-			return
-		}
-		if isBlock && c.blocked > explainEventMaxCorrelatedBlocks {
+		if !isBlock {
+			if !keepWarn && !keepDelivered {
+				c.truncated = true
+				return
+			}
+			// Keep the display list bounded when preferLatest refreshes an
+			// already-captured warning or delivery; finish() appends primary.
+			if c.preferLatest && ((keepWarn && c.warned != nil) || (keepDelivered && c.delivered != nil)) {
+				c.truncated = true
+				appendToEvents = false
+			}
+		} else if c.blocked > explainEventMaxCorrelatedBlocks {
 			c.truncated = true
 			c.omittedBlocks++
-			return
+			if !c.preferLatest {
+				return
+			}
+			appendToEvents = false
 		}
 	}
 
@@ -700,17 +713,17 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	if seq == 1 {
 		c.first = report
 	}
-	if firstWarn {
+	if keepWarn {
 		c.warned, c.warnedSummary = &report, summary
 	}
-	if firstDelivered {
+	if keepDelivered {
 		c.delivered, c.deliveredSummary = &report, summary
 	}
-	if firstBlock {
+	if keepBlock {
 		c.block = report
 		c.blockSummary = summary
 	}
-	if !c.primaryOnly {
+	if appendToEvents {
 		c.events = append(c.events, summary)
 	}
 }
@@ -791,13 +804,17 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 }
 
 func (c *explainEventCorrelation) unblockedChoice(primarySeq int) string {
+	which := "first"
+	if c.preferLatest {
+		which = "latest"
+	}
 	switch {
 	case primarySeq == 1:
 		return "the first by log order"
 	case c.warned != nil:
-		return fmt.Sprintf("the first flagged event (sequence %d)", primarySeq)
+		return fmt.Sprintf("the %s flagged event (sequence %d)", which, primarySeq)
 	default:
-		return fmt.Sprintf("the first request with upstream timing (sequence %d)", primarySeq)
+		return fmt.Sprintf("the %s request with upstream timing (sequence %d)", which, primarySeq)
 	}
 }
 
@@ -817,7 +834,11 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 		}
 		notes = append(notes, one)
 	default:
-		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d)", c.blocked, c.total, primarySeq)
+		which := "first"
+		if c.preferLatest {
+			which = "latest"
+		}
+		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the %s blocking event by log order (sequence %d)", c.blocked, c.total, which, primarySeq)
 		if c.omittedBlocks > 0 {
 			many += "; listed blocks may differ in cause and remediation"
 		} else {

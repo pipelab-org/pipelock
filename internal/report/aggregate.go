@@ -178,7 +178,71 @@ var blockEventTypes = map[string]bool{
 	"blocked":          true,
 	"ws_blocked":       true,
 	"kill_switch_deny": true,
-	"airlock_deny":     true,
+	eventAirlockDeny:   true,
+}
+
+func isMCPTransport(ev *Event) bool {
+	return ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_")
+}
+
+// filterRedundantAirlockDenies drops airlock_deny records that duplicate a
+// companion blocked (scanner="airlock") record for the same denial.
+// Standalone airlock_deny records (direct HTTP/WS denials, or MCP denials when
+// blocked logging is disabled) are preserved.
+func filterRedundantAirlockDenies(events []*Event) []*Event {
+	denyReqIDs := make(map[string]int)
+	for _, ev := range events {
+		if ev.Event == eventAirlockDeny && ev.RequestID != "" {
+			denyReqIDs[ev.RequestID]++
+		}
+	}
+
+	pairedByReqID := make(map[string]int)
+	unpairedMCPByTransport := make(map[string]int)
+	unpairedMCPTotal := 0
+	for _, ev := range events {
+		if ev.Event != "blocked" || ev.Scanner != "airlock" {
+			continue
+		}
+		if ev.RequestID != "" && denyReqIDs[ev.RequestID] > 0 {
+			denyReqIDs[ev.RequestID]--
+			pairedByReqID[ev.RequestID]++
+			continue
+		}
+		if isMCPTransport(ev) {
+			if ev.Transport != "" {
+				unpairedMCPByTransport[ev.Transport]++
+			} else {
+				unpairedMCPTotal++
+			}
+		}
+	}
+
+	if len(pairedByReqID) == 0 && len(unpairedMCPByTransport) == 0 && unpairedMCPTotal == 0 {
+		return events
+	}
+
+	out := events[:0]
+	for _, ev := range events {
+		if ev.Event == eventAirlockDeny {
+			if ev.RequestID != "" && pairedByReqID[ev.RequestID] > 0 {
+				pairedByReqID[ev.RequestID]--
+				continue
+			}
+			if ev.RequestID == "" && isMCPTransport(ev) {
+				if ev.Transport != "" && unpairedMCPByTransport[ev.Transport] > 0 {
+					unpairedMCPByTransport[ev.Transport]--
+					continue
+				}
+				if unpairedMCPTotal > 0 {
+					unpairedMCPTotal--
+					continue
+				}
+			}
+		}
+		out = append(out, ev)
+	}
+	return out
 }
 
 // timingEventTypes are per-request timing records. They describe requests
@@ -227,8 +291,11 @@ var warnEventTypes = map[string]bool{
 // Aliases for config constants used in event classification.
 // Using the config package's canonical values avoids duplicating strings.
 const (
-	actionBlock = config.ActionBlock
-	actionWarn  = config.ActionWarn
+	actionBlock    = config.ActionBlock
+	actionAsk      = config.ActionAsk
+	actionWarn     = config.ActionWarn
+	actionStrip    = config.ActionStrip
+	actionAskStrip = "ask:strip"
 
 	severityCritical = config.SeverityCritical
 	severityHigh     = config.SeverityHigh
@@ -237,6 +304,7 @@ const (
 
 // Event type constants for repeated string references.
 const (
+	eventAirlockDeny       = "airlock_deny"
 	eventBodyDLP           = "body_dlp"
 	eventHeaderDLP         = "header_dlp"
 	eventChainDetection    = "chain_detection"
@@ -289,6 +357,7 @@ func aggregate(events []*Event, opts Options) *Report {
 
 	// Keep context records out of all summaries, breakdowns and evidence.
 	events = slices.DeleteFunc(events, isReportContextEvent)
+	events = filterRedundantAirlockDenies(events)
 
 	r := &Report{
 		Title:     title,
@@ -510,9 +579,9 @@ func classifyEvent(ev *Event, s *Summary) bool {
 		}
 	case eventResponseScan, eventWSScan:
 		switch ev.Action {
-		case actionBlock:
+		case actionBlock, actionAsk:
 			s.Blocks++
-		case actionWarn:
+		case actionWarn, actionStrip, actionAskStrip:
 			s.Warnings++
 		}
 	case eventChainDetection:
@@ -602,7 +671,7 @@ func eventSeverity(ev *Event) string {
 	}
 	// Events whose type itself means "blocked" (e.g. "blocked", "ws_blocked")
 	// don't carry an action field, but are high severity.
-	if blockEventTypes[ev.Event] || ev.Action == actionBlock {
+	if blockEventTypes[ev.Event] || ev.Action == actionBlock || isBlockEvent(ev) {
 		return severityHigh
 	}
 	return severityMedium
@@ -827,7 +896,9 @@ func isBlockEvent(ev *Event) bool {
 		return true
 	}
 	switch ev.Event {
-	case eventResponseScan, eventWSScan, eventBodyDLP, eventHeaderDLP, eventAddressProtection, eventChainDetection, eventMCPUnknownTool:
+	case eventResponseScan, eventWSScan:
+		return ev.Action == actionBlock || ev.Action == actionAsk
+	case eventBodyDLP, eventHeaderDLP, eventAddressProtection, eventChainDetection, eventMCPUnknownTool:
 		return ev.Action == actionBlock
 	}
 	return false
@@ -840,7 +911,7 @@ func isWarnEvent(ev *Event) bool {
 	}
 	switch ev.Event {
 	case eventResponseScan, eventWSScan:
-		return ev.Action == actionWarn
+		return ev.Action == actionWarn || ev.Action == actionStrip || ev.Action == actionAskStrip
 	case eventChainDetection, eventMCPUnknownTool:
 		return ev.Action == actionWarn
 	case eventBodyDLP, eventHeaderDLP, eventAddressProtection:

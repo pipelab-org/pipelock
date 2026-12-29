@@ -169,3 +169,82 @@ func TestAggregate_NearMissContextEventsStayInReport(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregate_AirlockDenyDeduplication(t *testing.T) {
+	base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("paired MCP stdio airlock_deny and blocked count once", func(t *testing.T) {
+		r := Aggregate([]Event{
+			{Time: base, Event: "airlock_deny", Transport: "mcp_stdio", Method: "tools/call", Reason: "hard"},
+			{Time: base.Add(time.Millisecond), Event: "blocked", Protocol: "mcp", Transport: "mcp_stdio", Scanner: "airlock", RequestID: "1", Reason: "airlock active"},
+		}, Options{})
+		if r.Summary.Blocks != 1 {
+			t.Fatalf("Summary.Blocks = %d, want 1", r.Summary.Blocks)
+		}
+		if len(r.Categories) != 1 || r.Categories[0].Name != categoryDomainPolicy || r.Categories[0].Count != 1 {
+			t.Fatalf("Categories = %+v, want Domain Policy = 1", r.Categories)
+		}
+	})
+
+	t.Run("paired MCP HTTP and redirect airlock_deny share request_id and count once", func(t *testing.T) {
+		r := Aggregate([]Event{
+			{Time: base, Event: "airlock_deny", Transport: "mcp_http", RequestID: "rpc-7", Reason: "hard"},
+			{Time: base.Add(time.Millisecond), Event: "blocked", Protocol: "mcp", Transport: "mcp_http", Scanner: "airlock", RequestID: "rpc-7"},
+			{Time: base.Add(time.Second), Event: "airlock_deny", Transport: "fetch", RequestID: "req-redir", Reason: "drain"},
+			{Time: base.Add(time.Second + time.Millisecond), Event: "blocked", Scanner: "airlock", RequestID: "req-redir"},
+		}, Options{})
+		if r.Summary.Blocks != 2 {
+			t.Fatalf("Summary.Blocks = %d, want 2", r.Summary.Blocks)
+		}
+		if len(r.Categories) != 1 || r.Categories[0].Count != 2 {
+			t.Fatalf("Categories = %+v, want count 2", r.Categories)
+		}
+	})
+
+	t.Run("standalone MCP and HTTP airlock_deny stay counted", func(t *testing.T) {
+		r := Aggregate([]Event{
+			{Time: base, Event: "airlock_deny", Transport: "mcp_stdio", Method: "tools/call", Reason: "hard"},
+			{Time: base.Add(time.Second), Event: "airlock_deny", Transport: "fetch", RequestID: "req-direct", Reason: "drain"},
+			{Time: base.Add(2 * time.Second), Event: "airlock_deny", Transport: "connect", RequestID: "req-tun", Reason: "drain"},
+			{Time: base.Add(3 * time.Second), Event: "airlock_deny", Transport: "connect", RequestID: "req-tun", Reason: "drain"},
+			{Time: base.Add(3*time.Second + time.Millisecond), Event: "blocked", Scanner: "airlock", RequestID: "req-tun"},
+		}, Options{})
+		if r.Summary.Blocks != 4 {
+			t.Fatalf("Summary.Blocks = %d, want 4", r.Summary.Blocks)
+		}
+		if len(r.Categories) != 1 || r.Categories[0].Name != categoryDomainPolicy || r.Categories[0].Count != 4 {
+			t.Fatalf("Categories = %+v, want Domain Policy = 4", r.Categories)
+		}
+	})
+}
+
+func TestAggregate_StrippedAndAskResponseOrWSScansStayInCategories(t *testing.T) {
+	base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	events := []Event{
+		{Time: base, Event: "response_scan", Action: "strip", URL: "https://api.vendor.example/1", Patterns: []string{"Prompt Injection"}},
+		{Time: base.Add(time.Second), Event: "response_scan", Action: "ask:strip", URL: "https://api.vendor.example/2", Patterns: []string{"Prompt Injection"}},
+		{Time: base.Add(2 * time.Second), Event: "ws_scan", Action: "strip", Target: "wss://socket.vendor.example/stream", Patterns: []string{"Prompt Injection"}},
+		{Time: base.Add(3 * time.Second), Event: "response_scan", Action: "ask", URL: "https://api.vendor.example/3", Patterns: []string{"Prompt Injection"}},
+		{Time: base.Add(4 * time.Second), Event: "response_scan", Action: "allow", URL: "https://api.vendor.example/ok"},
+	}
+
+	r := Aggregate(events, Options{})
+	if r.Summary.Blocks != 1 || r.Summary.Warnings != 3 {
+		t.Fatalf("summary = %+v, want 1 block and 3 warnings", r.Summary)
+	}
+	cats := map[string]int{}
+	for _, c := range r.Categories {
+		cats[c.Name] = c.Count
+	}
+	if len(cats) != 2 || cats[categoryResponseScanning] != 3 || cats["WebSocket Scanning"] != 1 {
+		t.Fatalf("categories = %+v, want Response Scanning = 3 and WebSocket Scanning = 1", r.Categories)
+	}
+	timelineBlocks, timelineWarns := 0, 0
+	for _, b := range r.Timeline {
+		timelineBlocks += b.Blocks
+		timelineWarns += b.Warns
+	}
+	if timelineBlocks != 1 || timelineWarns != 3 {
+		t.Fatalf("timeline blocks=%d warns=%d, want 1/3", timelineBlocks, timelineWarns)
+	}
+}

@@ -95,6 +95,41 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("shared request ID reports latest block under --last and first under direct ID lookup", func(t *testing.T) {
+		sharedLog := writeAuditLines(t,
+			`{"time":"2026-04-01T10:00:00Z","event":"tunnel_open","method":"CONNECT","target":"api.vendor.example:443","request_id":"req-shared-tunnel"}`,
+			`{"time":"2026-04-01T10:00:05Z","event":"blocked","method":"POST","url":"https://api.vendor.example/first","request_id":"req-shared-tunnel","scanner":"dlp","reason":"first block"}`,
+			`{"time":"2026-04-01T10:00:10Z","event":"blocked","method":"POST","url":"https://api.vendor.example/second","request_id":"req-shared-tunnel","scanner":"core_ssrf","reason":"second block"}`,
+		)
+
+		lastOut, err := runExplainCmd(t, "event", "--last", "--blocked", "--json", "--log", sharedLog)
+		if err != nil {
+			t.Fatalf("--last error: %v\n%s", err, lastOut)
+		}
+		var lastRep explainEventReport
+		if err := json.Unmarshal([]byte(lastOut), &lastRep); err != nil {
+			t.Fatal(err)
+		}
+		if lastRep.Scanner != "core_ssrf" || lastRep.Time != "2026-04-01T10:00:10Z" || lastRep.CorrelatedBlocked != 2 {
+			t.Fatalf("--last report = %+v, want latest block core_ssrf at 10:00:10Z", lastRep)
+		}
+		if !strings.Contains(strings.Join(lastRep.Notes, "\n"), "reporting the latest blocking event by log order") {
+			t.Errorf("--last notes = %v, want latest-block note", lastRep.Notes)
+		}
+
+		directOut, err := runExplainCmd(t, "event", "req-shared-tunnel", "--json", "--log", sharedLog)
+		if err != nil {
+			t.Fatalf("direct ID error: %v\n%s", err, directOut)
+		}
+		var directRep explainEventReport
+		if err := json.Unmarshal([]byte(directOut), &directRep); err != nil {
+			t.Fatal(err)
+		}
+		if directRep.Scanner != "dlp" || directRep.Time != "2026-04-01T10:00:05Z" {
+			t.Fatalf("direct report = %+v, want first block dlp at 10:00:05Z", directRep)
+		}
+	})
+
 	t.Run("later block with no ID is disclosed", func(t *testing.T) {
 		// LogAirlockDenyReason writes this shape for MCP: no request ID.
 		noID := `{"time":"2026-04-01T10:03:00Z","event":"airlock_deny","session":"s","tier":"hard","transport":"mcp_stdio"}`

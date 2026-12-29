@@ -340,7 +340,10 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	picked := ranks.latest(limit)
 	chosen := make(map[string]*explainEventCorrelation, len(picked))
 	for _, id := range picked {
-		chosen[id] = &explainEventCorrelation{primaryOnly: filter.explainLast == nil}
+		chosen[id] = &explainEventCorrelation{
+			primaryOnly:  filter.explainLast == nil,
+			preferLatest: filter.explainLast != nil,
+		}
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, skipped, fmt.Errorf("reread audit log: %w", err)

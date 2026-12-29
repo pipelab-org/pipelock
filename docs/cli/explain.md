@@ -68,9 +68,11 @@ pipelock explain event req-abc-123 --save-receipt event.json  # save its signed 
 
 `--since` and `--until` take a length of time such as `2h`, a clock time, a date, a date and time in quotes, or an RFC 3339 time. Times without a zone are local. A clock time means the last time the clock showed it. If an `--until` clock time falls before `--since`, it means that time on the next day. `--until` with a date includes that whole day. With either flag, the list shows only what happened inside the window, and a log line whose time can't be read is counted as skipped.
 
-`--last` uses the same time window for the full explanation. It can also select
-a row without a request ID when that row has a supported event, action, or
-defer ID.
+`--last` uses the same time window for the full explanation. When several blocks
+share one request ID (such as multiple requests inside an intercepted tunnel),
+`--last` reports the latest blocking event by log order and lists earlier events
+as related context. It can also select a row without a request ID when that row
+has a supported event, action, or defer ID.
 
 Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
 
