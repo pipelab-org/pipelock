@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -193,8 +194,8 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// Each request may bring text of its own, such as the name of an argument,
 		// that stands between the halves of a key. Words seldom hold the prefix
-		// in capitals, so there it is enough.
-		if prefix := view[i : i+awsKeyIDPrefixLen]; c.requests && prefix == strings.ToUpper(prefix) {
+		// in capitals, so there it is enough, with a digit after ASIA.
+		if text := view[i : i+awsKeyIDLen]; c.requests && (strings.HasPrefix(text, "AKIA") || strings.HasPrefix(text, "ASIA") && strings.ContainsAny(text, "0123456789")) {
 			return true
 		}
 		id := view[i : i+awsKeyIDLen]
@@ -513,11 +514,13 @@ func HeaderNameForDLP(name string) string {
 // HeaderPairForDLP is HeaderNameForDLP for a name and value that are joined. A
 // key split between them would mix the name's new letter case with the value's.
 func HeaderPairForDLP(name, value string) (string, string) {
-	for _, pair := range [][2]string{{name, value}, {resolveEscapes(name), resolveEscapes(value)}} {
-		lowerName, lowerValue := strings.ToLower(pair[0]), strings.ToLower(pair[1])
-		if HoldsAWSAccessKeyID(lowerName+lowerValue) && !HoldsAWSAccessKeyID(lowerName) && !HoldsAWSAccessKeyID(lowerValue) {
-			return lowerName, lowerValue
-		}
+	holds := func(text string) bool { return HoldsAWSAccessKeyID(strings.ToLower(text)) }
+	if holds(name+value) && !holds(name) && !holds(value) {
+		return strings.ToLower(name), strings.ToLower(value)
+	}
+	// An escape may start in the name and end in the value.
+	if joined := resolveEscapes(name + value); holds(joined) && !holds(resolveEscapes(name)) && !holds(resolveEscapes(value)) {
+		return strings.ToLower(joined), ""
 	}
 	return name, value
 }
@@ -531,22 +534,24 @@ func SplitAWSAccessKeyIDs(values []string) []string {
 	if len(values) < 2 {
 		return nil
 	}
-	ids := splitAWSKeyIDs(values)
-	resolved := make([]string, len(values))
-	changed := false
-	for i, value := range values {
-		resolved[i] = resolveEscapes(value)
-		changed = changed || resolved[i] != value
-	}
-	if changed {
-		ids = append(ids, splitAWSKeyIDs(resolved)...)
+	joined := strings.Join(values, "\n")
+	ids := splitAWSKeyIDs(joined, values)
+	// Resolve the joined values, because an escape may go on in the next one.
+	if text := resolveEscapes(joined); text != joined {
+		resolved := make([]string, len(values))
+		for i, value := range values {
+			resolved[i] = resolveEscapes(value)
+		}
+		ids = append(ids, splitAWSKeyIDs(text, resolved)...)
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids)
 }
 
-func splitAWSKeyIDs(values []string) []string {
-	joined := awsKeyIDsIn(strings.Join(values, "\n"), false)
+// splitAWSKeyIDs returns the key IDs in text, which is values put together, that
+// no value holds alone.
+func splitAWSKeyIDs(text string, values []string) []string {
+	joined := awsKeyIDsIn(text, false)
 	if len(joined) == 0 {
 		return nil
 	}
@@ -572,13 +577,141 @@ func resolveEscapes(text string) string {
 		}
 		// One pass per round: the bounded HTML decoder here would multiply
 		// its own pass limit by maxDecodeRounds on deeply nested input.
-		decoded := html.UnescapeString(normalize.DecodeJSONUnicodeEscapes(text))
+		decoded := html.UnescapeString(normalize.DecodeJSONUnicodeEscapes(joinCutEscapes(text)))
 		if decoded = normalize.PercentUnescapePartial(decoded); decoded == text {
 			break
 		}
 		text = decoded
 	}
 	return text
+}
+
+// joinCutEscapes moves spaces and the characters ForDLP would remove from inside
+// an escape to right after it. They may be the edge of a key, so they must not be lost.
+func joinCutEscapes(text string) string {
+	var b strings.Builder
+	from := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] != '%' && text[i] != '&' && text[i] != '\\' {
+			continue
+		}
+		escape, gaps, end := cutEscape(text[i:])
+		if gaps == "" {
+			continue
+		}
+		b.WriteString(text[from:i])
+		b.WriteString(escape)
+		b.WriteString(gaps)
+		from = i + end
+		i = from - 1
+	}
+	if from == 0 {
+		return text
+	}
+	b.WriteString(text[from:])
+	return b.String()
+}
+
+func cutsEscape(r rune) bool { return r == ' ' || normalize.DroppedByDLP(r) }
+
+// cutEscape reads the escape that text starts with. When removed characters
+// stand inside it, it returns the escape without them, those characters, and
+// where the escape ends in text. Otherwise gaps is empty.
+func cutEscape(text string) (escape, gaps string, end int) {
+	const longest = 40 // no HTML entity is longer
+	var out, removed []byte
+	for i := 0; i < len(text) && len(out) < longest; {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if cutsEscape(r) {
+			rest := strings.TrimLeftFunc(text[i:], cutsEscape)
+			if numericEntityIsAlnum(out) && !strings.HasPrefix(rest, ";") {
+				if len(removed) == 0 {
+					return "", "", 0
+				}
+				return string(out), string(removed), i // whole, and a digit after it is text
+			}
+			gap := text[i : len(text)-len(rest)]
+			removed = append(removed, gap...)
+			i += len(gap)
+			continue
+		}
+		if size > 1 {
+			return "", "", 0
+		}
+		state := escapeState(append(out, text[i]))
+		if state == escapeNone {
+			// A numeric entity may do without its semicolon.
+			if numericEntityIsAlnum(out) {
+				return string(out), string(removed), i
+			}
+			return "", "", 0
+		}
+		out = append(out, text[i])
+		i++
+		if state == escapeWhole {
+			if out[0] == '&' && html.UnescapeString(string(out)) == string(out) {
+				return "", "", 0 // no such character
+			}
+			return string(out), string(removed), i
+		}
+	}
+	return "", "", 0
+}
+
+const (
+	escapeNone  = iota // not the start of an escape
+	escapeStart        // one may go on
+	escapeWhole
+)
+
+// escapeState tells how far text, which has no gaps, is a percent, JSON or HTML
+// escape.
+func escapeState(text []byte) int {
+	last := text[len(text)-1]
+	hex := last >= '0' && last <= '9' || last|0x20 >= 'a' && last|0x20 <= 'f'
+	width := 0
+	switch text[0] {
+	case '%':
+		width = 3
+	case '\\':
+		width = 6
+		if len(text) == 2 {
+			hex = last == 'u'
+		}
+	case '&':
+		if last == ';' && len(text) > 2 {
+			return escapeWhole
+		}
+		switch {
+		case len(text) == 1, len(text) == 2 && last == '#':
+			return escapeStart
+		case text[1] != '#':
+			hex = isASCIIAlnum(last) // the name of a character
+		case len(text) == 3 && last|0x20 == 'x':
+			return escapeStart
+		case text[2]|0x20 != 'x':
+			hex = last >= '0' && last <= '9'
+		}
+	}
+	switch {
+	case len(text) == 1:
+		return escapeStart
+	case !hex:
+		return escapeNone
+	case len(text) == width:
+		return escapeWhole
+	}
+	return escapeStart
+}
+
+// numericEntityIsAlnum reports whether text, without a semicolon, already is the
+// HTML escape of an ASCII letter or digit.
+func numericEntityIsAlnum(text []byte) bool {
+	if len(text) < 4 || text[0] != '&' || text[1] != '#' {
+		return false
+	}
+	decoded := html.UnescapeString(string(text))
+	return len(decoded) == 1 && isASCIIAlnum(decoded[0])
 }
 
 // escapedAWSKeyIDs returns the key IDs that only resolving the escapes of a text

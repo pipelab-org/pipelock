@@ -212,6 +212,8 @@ func TestAWSKeyOverRequests(t *testing.T) {
 		"words after Asia":            {[]string{"Southeast Asia region planning notes ", "and the next request"}, false},
 		"words over two requests":     {[]string{"Offices in Southeast Asia ", "Pacific regional planning notes"}, false},
 		"lowercase words":             {[]string{"southeast asia region planning notes ", "and the next request"}, false},
+		"heading in capitals":         {[]string{"ASIA ", "PACIFIC NORTHEAST"}, false},
+		"names between an ASIA key":   {[]string{"q ASIA", "q " + key[4:]}, true},
 		"key over two requests":       {[]string{"ref " + key[:9], key[9:] + " end"}, true},
 		"key inside runs":             {[]string{"HELLO7" + key[:9], key[9:] + "9WORLD"}, true},
 		"key with a space":            {[]string{"ref " + key[:6] + " " + key[6:12], key[12:] + " end"}, true},

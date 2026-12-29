@@ -3436,6 +3436,13 @@ func TestScanRequestHeaders_NameValueBoundarySplit(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("X-"+"AKIA"+"IOSFODNN", "7EXAMPLE")
 
+	// An escape may start in the name and end in the value.
+	cut := http.Header{}
+	cut.Set("X-"+"AK%", "49"+"A"+"IOSFODNN7EXAMPLE")
+	if result := scanRequestHeaders(context.Background(), cut, cfg, sc); result == nil || result.Clean {
+		t.Error("expected DLP match for an escape cut by the header name and value boundary")
+	}
+
 	result := scanRequestHeaders(context.Background(), headers, cfg, sc)
 	if result == nil || result.Clean {
 		t.Fatal("expected DLP match for secret split across header name and value boundary")

@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -125,5 +126,45 @@ func TestAWSKeyIsFoundByAWarmScanner(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A space, a line break, an invisible character or the place where two values meet may
+// cut an escape in half. The key it completes keeps its edges.
+func TestAWSKeyBehindCutEscape(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	for name, escape := range map[string]string{
+		"percent": "%41", "double percent": "%2541", "JSON": `\u0041`, "HTML": "&#65;", "HTML hex": "&#x41;",
+		"HTML without a semicolon": "&#65", "HTML around percent": "&#37;41", "HTML name around percent": "&percnt;41",
+	} {
+		whole := escape + key[1:]
+		for cut := 1; cut < len(escape); cut++ {
+			for gapName, gap := range map[string]string{"line break": "\n", "tab": "\t", "invisible": "\u200b", "two": "\r\n", "space": " "} {
+				text := "PREV\n" + whole[:cut] + gap + whole[cut:] + "\nNEXT"
+				if !hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)) {
+					t.Errorf("%s cut at %d by %s: not found in text", name, cut, gapName)
+				}
+			}
+			if got := SplitAWSAccessKeyIDs([]string{"PREV", whole[:cut], whole[cut:12], whole[12:], "NEXT"}); !slices.Contains(got, key) {
+				t.Errorf("%s cut at %d: not found over values", name, cut)
+			}
+			if header, value := HeaderPairForDLP("X-"+whole[:cut], whole[cut:]); header+value != "x-"+strings.ToLower(key) {
+				t.Errorf("%s cut at %d: header pair not read in one letter case", name, cut)
+			}
+		}
+	}
+	for name, text := range map[string]string{
+		"percent sign, then a number": "Up 50%\n41 offices in Asia\nPacific",
+		"entity, then a digit":        "&#65\n7 items",
+		"ampersands":                  "R&\nD & Sales; Asia\nPacific",
+	} {
+		if !s.ScanTextForDLP(t.Context(), text).Clean {
+			t.Errorf("%s: refused", name)
+		}
+	}
+	if got := joinCutEscapes("&#65\n7 %4\n1 %\nzz &am\np; R & D sales; \\u00\n4"); got != "&#65\n7 %41\n %\nzz &amp;\n R & D sales; \\u00\n4" {
+		t.Errorf("joined = %q", got)
 	}
 }
