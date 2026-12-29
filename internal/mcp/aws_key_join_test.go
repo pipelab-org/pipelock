@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // A key split over events is found in the text the events add up to.
@@ -55,7 +56,9 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 	first, second := key[:9], key[9:]
 	escaped := `\u0041` + key[1:]
 	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
-	long := []string{"data: PREV\ndata: " + key[:19] + "&#" + strings.Repeat("0", 9000), "data: 50;"}
+	// Only the values show these two. The joined text has no edge for the key.
+	long := []string{"data: PREV\ndata: " + key[:9] + "&#" + strings.Repeat("0", 9000), "event: " + fmt.Sprint(int(key[9])) + ";" + key[10:] + "\ndata: NEXT"}
+	afterCase := []string{"data: " + strings.Repeat("a", 4096) + first, "event: " + second + "\ndata: NEXT"}
 	padded := []string{"data: PREV"}
 	for chunk := range slices.Chunk([]byte("&#"+strings.Repeat("0", 4000)+"65;"+key[1:]), 32) {
 		padded = append(padded, "data: "+string(chunk))
@@ -94,6 +97,8 @@ func TestAWSKeySplitOverSSEValues(t *testing.T) {
 		"JSON escape cut by the data":     {stream("id: " + `\u00` + "\ndata: 41" + key[1:] + "\ndata: NEXT"), true},
 		"escape cut by two events":        {stream("data: PREV\ndata: &#6", "data: 5;"+key[1:9]+"\ndata: "+second+"\ndata: NEXT"), true},
 		"escaped letter by letter":        {stream(letters...), true},
+		"names between noisy events":      {stream("event: MSG\ndata: NOISE", "event: MSG\ndata: "+first, "event: MSG\ndata: "+second, "event: MSG\ndata: NEXT"), true},
+		"key after a long lowercase text": {stream(afterCase...), true},
 		"padded escape past 4 KB":         {stream(long...), true},
 		"padded escape in small events":   {stream(padded...), true},
 		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
@@ -220,22 +225,41 @@ func TestAWSKeyA2AOrdinaryTextPasses(t *testing.T) {
 	}
 }
 
-func TestAWSKeyTailAtValueBoundary(t *testing.T) {
+func TestAWSKeyLastValues(t *testing.T) {
 	for name, tc := range map[string]struct {
 		text string
 		size int
 		want string
 	}{
 		"all of it":            {"one\ntwo", 9, "one\ntwo"},
-		"at a value":           {"previous\nfragment ", 9, "fragment "},
-		"inside a word":        {"previousfragment then", 13, " then"},
-		"inside a word, break": {"previousfragment\nthen", 12, "\nthen"},
-		"after a space":        {"previous fragment", 8, "fragment"},
-		"breaks are not bytes": {"a\nb\nc\nd", 3, "b\nc\nd"},
+		"at a value":           {"previous\nfragment", 8, "\nfragment"},
+		"inside a word":        {"previousfragment", 8, "sfragment"},
+		"breaks are not bytes": {"a\nb\nc\nd", 3, "\nb\nc\nd"},
 		"nothing":              {"previous", 0, ""},
 	} {
 		if got := lastValues(tc.text, tc.size); got != tc.want {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
+	}
+}
+
+// Servers send events without a value to keep a stream open.
+func TestAWSKeyValuesStayBounded(t *testing.T) {
+	var keys sseAWSKeys
+	keys.next("data: hello", "", "")
+	for range 5000 {
+		keys.next("data:", "hello", "hello")
+	}
+	if n := len(keys.all) + len(keys.data); n > 2*len("\nhello") {
+		t.Errorf("%d bytes kept after empty events", n)
+	}
+	joined := ""
+	for range 3 * normalize.StreamTailMaxBytes / 1000 {
+		event := strings.Repeat("0", 1000)
+		keys.next("data: "+event, joined, joined)
+		joined = (joined + event)[max(0, len(joined)+len(event)-normalize.StreamTailMaxBytes):]
+	}
+	if n := len(keys.all) + len(keys.data); n > 2*(normalize.StreamTailMaxBytes+100) {
+		t.Errorf("%d bytes kept", n)
 	}
 }
