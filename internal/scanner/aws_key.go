@@ -318,8 +318,9 @@ func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 		spaced = normalize.ForDLP(escapedBreaksForDropped(text))
 	}
 	joined := make([]byte, 0, len(spaced))
-	cut := make([]bool, len(spaced)+1)
-	space := make([]bool, len(spaced)+1) // the cut may have been a plus sign
+	// Both have one entry more than spaced has bytes, for the end of the text.
+	cut := append(make([]bool, len(spaced)), false)
+	space := append(make([]bool, len(spaced)), false) // the cut may have been a plus sign
 	for i := 0; i < len(spaced); {
 		if n := gapLen(spaced[i:]); n > 0 {
 			cut[len(joined)] = true
