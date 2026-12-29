@@ -46,6 +46,7 @@ DOCS_OUTPUT = "${{ needs.changed-files.outputs.docs_only }}"
 TREE_OUTPUT = "${{ needs.changed-files.outputs.queue_tree_tested }}"
 SCAN_SUCCESS_CONDITION = "${{ needs.security-scan.result == 'success' }}"
 ALWAYS_CONDITION = "${{ always() }}"
+REQUIRED_GATE_CONDITION = "${{ always() && (github.event_name != 'push' || !cancelled()) }}"
 NEEDS_RESULT_RE = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}")
 
 # The one aggregate gate that tolerates a skipped producer, the producers it
@@ -555,7 +556,7 @@ def wait_until_gone(pid: int, deadline: float = HANG_GUARD) -> bool:
 def step_runs_unconditionally(step: dict) -> bool:
     """Return True when a step cannot skip after its job has already started.
 
-    A skipped compatibility or summary step turns `if: always()` into success:
+    A skipped compatibility or summary step can report success:
     prior steps were skipped, not failed, so GitHub reports the job green.
     """
     return step.get("if") in (None, ALWAYS_CONDITION, "always()")
@@ -575,6 +576,9 @@ def workflow_jobs(workflow: Path = WORKFLOW) -> dict:
 def topology_errors(jobs: dict) -> list[str]:
     """Return every broken topology invariant for useful negative fixtures."""
     errors = []
+    for name in ("test-go126", "test-go127", "build", "pipelock-ci-summary"):
+        if jobs.get(name, {}).get("if") != REQUIRED_GATE_CONDITION:
+            errors.append(f"{name} must run unless the whole push run was cancelled")
     for minor in MINORS:
         oss = f"test-oss-go{minor}"
         enterprise = f"test-enterprise-go{minor}"
@@ -608,8 +612,6 @@ def topology_errors(jobs: dict) -> list[str]:
             errors.append(f"{aggregate} consumes Go {opposite} evidence")
         if jobs[aggregate].get("name") != f"test (1.{minor[1:]})":
             errors.append(f"{aggregate} changed its required display name")
-        if jobs[aggregate].get("if") != ALWAYS_CONDITION:
-            errors.append(f"{aggregate} is skipped instead of failing when a dependency fails")
 
         replay_needs = set(jobs[replay].get("needs", []))
         if replay_needs != {"security-scan"}:
@@ -630,7 +632,7 @@ def topology_errors(jobs: dict) -> list[str]:
             errors.append(f"{aggregate} does not have exactly one compatibility gate")
         elif not step_runs_unconditionally(gate_steps[0]):
             errors.append(f"{aggregate} compatibility gate can skip and green after failed evidence")
-        # `needs` is inert under `if: always()`.  Execute the gate with every
+        # These gates run even if a dependency failed. Execute the gate with every
         # producer state instead of treating a matching shell substring as proof
         # that the runner's bash control flow will return failure.
         if minor == "127" and len(gate_steps) == 1:
@@ -657,8 +659,6 @@ def topology_errors(jobs: dict) -> list[str]:
     else:
         if summary.get("name") != "Pipelock CI Summary":
             errors.append("summary changed its operator-facing name")
-        if summary.get("if") != ALWAYS_CONDITION:
-            errors.append("summary must run after failed or cancelled evidence")
         summary_needs = set(summary.get("needs", []))
         if not REQUIRED_PRODUCERS <= summary_needs:
             errors.append("summary does not consume every in-workflow required producer")
@@ -689,6 +689,20 @@ def topology_errors(jobs: dict) -> list[str]:
 
 
 class CIWorkflowTopologyTest(unittest.TestCase):
+    def test_lint_and_native_smoke_checkout_inputs(self):
+        jobs = workflow_jobs()
+        for name in ("lint", "lint-enterprise", "artifact-smoke"):
+            with self.subTest(job=name):
+                checkout, = (s["with"] for s in jobs[name]["steps"]
+                             if s.get("uses", "").startswith("actions/checkout@"))
+                self.assertEqual(checkout.get("fetch-depth", 1), 1)
+                self.assertIs(checkout["persist-credentials"], False)
+                if name == "artifact-smoke":
+                    self.assertIs(checkout.get("sparse-checkout-cone-mode"), False)
+                    self.assertEqual(set(checkout["sparse-checkout"].splitlines()), {
+                        "/configs/*.yaml", "/scripts/first_run_smoke.py", "/scripts/frozen_artifact.py",
+                    })
+
     def test_evidence_report_is_independent(self):
         jobs = workflow_jobs()
         job = jobs['test-evidence-report']
@@ -1631,13 +1645,18 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             topology_errors(broken),
         )
 
-    def test_aggregate_without_always_fails_the_contract(self):
-        broken = copy.deepcopy(self.jobs)
-        del broken["test-go126"]["if"]
-        self.assertIn(
-            "test-go126 is skipped instead of failing when a dependency fails",
-            topology_errors(broken),
-        )
+    def test_gate_skips_only_cancelled_pushes(self):
+        # A required check skipped on a pull request or in the queue can count as green.
+        for condition in (None, ALWAYS_CONDITION, "${{ !cancelled() }}", "${{ always() && !cancelled() }}",
+                          "${{ github.event_name == 'pull_request' || !cancelled() }}"):
+            with self.subTest(condition=condition):
+                broken = copy.deepcopy(self.jobs)
+                gates = ("test-go126", "test-go127", "build", "pipelock-ci-summary")
+                for gate in gates:
+                    broken[gate]["if"] = condition
+                errors = topology_errors(broken)
+                for gate in gates:
+                    self.assertIn(f"{gate} must run unless the whole push run was cancelled", errors)
 
     def test_skip_gated_compatibility_gate_fails_the_contract(self):
         broken = copy.deepcopy(self.jobs)
