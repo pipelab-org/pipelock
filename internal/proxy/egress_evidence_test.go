@@ -323,7 +323,7 @@ func TestReverseProxyEgressEvidenceConfiguredExemption(t *testing.T) {
 func TestReverseProxyEgressEvidenceMissingRequiredRun(t *testing.T) {
 	rp, _, _ := newTestReverseEgressSetup(t, config.ActionWarn, true)
 	rp.egressRunPtr.Store(nil)
-	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime())
+	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime(nil))
 	if err := tracker.recordForward(t.Context(), SiteReverseBodyOriginal, egressevidence.PatternConfigured, "BenignMarker", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}); err == nil {
 		t.Fatal("missing required writer accepted a forward intent")
 	}
@@ -332,7 +332,7 @@ func TestReverseProxyEgressEvidenceMissingRequiredRun(t *testing.T) {
 func TestReverseProxyEgressEvidencePrivateDestination(t *testing.T) {
 	rp, _, _ := newTestReverseEgressSetup(t, config.ActionWarn, false)
 	rp.upstream.Host = "BENIGN-EGRESS-MARKER.vendor.example"
-	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime())
+	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime(nil))
 	d, ok := tracker.buildDecision(SiteReverseBodyOriginal, egressevidence.PatternConfigured, "BenignMarker", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
 	if !ok || d.DestinationRef != "" || d.DestinationRedaction == nil {
 		t.Fatal("classified destination was not withheld")

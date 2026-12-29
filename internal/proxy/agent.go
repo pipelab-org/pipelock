@@ -120,8 +120,8 @@ const (
 // decision.
 //
 // The caller holds the reload lock, so a reload cannot close the scanners during
-// the check. baseHeld means that the caller already holds base in use.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner, baseHeld bool) edition.AgentIdentity {
+// the check.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
 	var declared string
 	switch {
 	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
@@ -141,8 +141,8 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile 
 	// Cleaning a name can cut a secret short, and it can also complete one by
 	// turning another character into an underscore. Check both forms.
 	for _, name := range []string{declared, id.Name} {
-		if !agentNameIsClean(r.Context(), base, name, baseHeld) ||
-			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name, false) {
+		if !agentNameIsClean(r.Context(), base, name) ||
+			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name) {
 			return withheld
 		}
 	}
@@ -167,15 +167,12 @@ func policyAgent(ctx context.Context, agent string) string {
 	return agent
 }
 
-func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string, held bool) bool {
-	// A retiring scanner refuses new users, and an existing hold still protects it.
-	if !held {
-		release, ok := sc.BeginUse()
-		if !ok {
-			return false
-		}
-		defer release()
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string) bool {
+	release, ok := sc.BeginUse()
+	if !ok {
+		return false
 	}
+	defer release()
 	result := sc.ScanTextForDLPQuiet(ctx, name)
 	return result.Clean && len(result.InformationalMatches) == 0
 }
