@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"html"
 	"maps"
 	"slices"
 	"strings"
@@ -552,7 +553,9 @@ func resolveEscapes(text string) string {
 		if !strings.ContainsAny(text, `%&\`) {
 			break
 		}
-		decoded, _ := decodeHTMLEntitiesChecked(normalize.DecodeJSONUnicodeEscapes(text))
+		// One pass per round: the bounded HTML decoder here would multiply
+		// its own pass limit by maxDecodeRounds on deeply nested input.
+		decoded := html.UnescapeString(normalize.DecodeJSONUnicodeEscapes(text))
 		if decoded = normalize.PercentUnescapePartial(decoded); decoded == text {
 			break
 		}

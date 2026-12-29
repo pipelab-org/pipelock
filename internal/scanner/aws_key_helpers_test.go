@@ -298,3 +298,17 @@ func TestAWSKeySplitAtQuerySemicolons(t *testing.T) {
 		}
 	}
 }
+
+// Every escape family shares the outer decode-round ceiling. Calling the
+// bounded HTML decoder in every round would multiply its budget by that ceiling.
+func TestAWSKeyEscapesShareDecodeRoundLimit(t *testing.T) {
+	text := "&" + strings.Repeat("amp;", maxDecodeRounds+1) + "lt;"
+	if got := resolveEscapes(text); got != "&amp;lt;" {
+		t.Fatalf("HTML decoding exceeded the shared round limit: got %q", got)
+	}
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	text = "&" + strings.Repeat("amp;", maxDecodeRounds-1) + "#65;" + key[1:]
+	if got := resolveEscapes(text); got != key {
+		t.Fatalf("HTML decoding stopped before the shared round limit: got %q", got)
+	}
+}
