@@ -138,7 +138,7 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// A key that only decoding brought out isn't in the source at all, so
 		// its own edges decide.
-		if c.view == awsKeyRebuilt && !strings.Contains(c.alnum, id) && alone() {
+		if c.view == awsKeyRebuilt && alone() && !strings.Contains(c.alnum, id) {
 			return true
 		}
 	}
