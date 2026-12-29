@@ -337,11 +337,15 @@ func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config
 	if rp.scPtr != nil {
 		base = rp.scPtr.Load()
 	}
+	return rp.resolveAgentIdentityWithBase(r, cfg, ed, base)
+}
+
+func (rp *ReverseProxyHandler) resolveAgentIdentityWithBase(r *http.Request, cfg *config.Config, ed edition.Edition, base *scanner.Scanner) edition.AgentIdentity {
 	if ed != nil {
 		resolved, id := ed.ResolveAgent(r.Context(), r)
 		return withoutSecretName(r, id, base, profileScanner(resolved))
 	}
-	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), base)
+	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), base, nil)
 }
 
 func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config) edition.AgentIdentity {
@@ -709,6 +713,10 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 		rp.reloadMu.RLock()
 		defer rp.reloadMu.RUnlock()
 	}
+	return rp.snapshotRuntimeLocked()
+}
+
+func (rp *ReverseProxyHandler) snapshotRuntimeLocked() reverseRuntimeSnapshot {
 	snap := reverseRuntimeSnapshot{
 		cfg: rp.cfgPtr.Load(),
 		sc:  rp.scPtr.Load(),
@@ -743,34 +751,65 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 // than a request can register; surfacing that as a 503 is preferable to
 // silently scanning on torn-down state.
 func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, func(), bool) {
+	snap, release, ok, _ := rp.snapshotAndAcquireRequest(nil, false)
+	return snap, release, ok
+}
+
+func (rp *ReverseProxyHandler) snapshotAndAcquireRequest(r *http.Request, resolveIdentity bool) (reverseRuntimeSnapshot, func(), bool, edition.AgentIdentity) {
 	for range 5 {
-		snap := rp.snapshotRuntime()
-		if snap.sc == nil {
-			return snap, func() {}, false
+		snap, release, ok, retry, id := rp.trySnapshotAndAcquire(r, resolveIdentity)
+		if !retry {
+			return snap, release, ok, id
 		}
-		releaseSc, ok := snap.sc.BeginUse()
-		if !ok {
-			continue
-		}
-		if snap.egressRun == nil {
-			return snap, releaseSc, true
-		}
-		if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
-			snap.releaseEgressRun = releaseRun
-			return snap, func() {
-				releaseRun()
-				releaseSc()
-			}, true
-		}
-		// If a replacement run has already been published, retry so the
-		// request pins the replacement instead of touching a retiring run.
-		if rp.egressRunPtr != nil && rp.egressRunPtr.Load() != snap.egressRun {
-			releaseSc()
-			continue
-		}
-		return snap, releaseSc, true
 	}
-	return rp.snapshotRuntime(), func() {}, false
+	if rp.reloadMu != nil {
+		rp.reloadMu.RLock()
+		defer rp.reloadMu.RUnlock()
+	}
+	snap := rp.snapshotRuntimeLocked()
+	var id edition.AgentIdentity
+	if resolveIdentity && r != nil {
+		id = rp.resolveAgentIdentityWithBase(r, snap.cfg, snap.edition, snap.sc)
+	}
+	return snap, func() {}, false, id
+}
+
+func (rp *ReverseProxyHandler) trySnapshotAndAcquire(r *http.Request, resolveIdentity bool) (reverseRuntimeSnapshot, func(), bool, bool, edition.AgentIdentity) {
+	if rp.reloadMu != nil {
+		rp.reloadMu.RLock()
+		defer rp.reloadMu.RUnlock()
+	}
+	snap := rp.snapshotRuntimeLocked()
+	resolve := func() edition.AgentIdentity {
+		if !resolveIdentity || r == nil {
+			return edition.AgentIdentity{}
+		}
+		return rp.resolveAgentIdentityWithBase(r, snap.cfg, snap.edition, snap.sc)
+	}
+	if snap.sc == nil {
+		return snap, func() {}, false, false, resolve()
+	}
+	releaseSc, ok := snap.sc.BeginUse()
+	if !ok {
+		return snap, func() {}, false, true, edition.AgentIdentity{}
+	}
+	if snap.egressRun == nil {
+		return snap, releaseSc, true, false, resolve()
+	}
+	if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
+		snap.releaseEgressRun = releaseRun
+		return snap, func() {
+			releaseRun()
+			releaseSc()
+		}, true, false, resolve()
+	}
+	// If a replacement run has already been published, retry so the
+	// request pins the replacement instead of touching a retiring run.
+	if rp.egressRunPtr != nil && rp.egressRunPtr.Load() != snap.egressRun {
+		releaseSc()
+		return snap, func() {}, false, true, edition.AgentIdentity{}
+	}
+	return snap, releaseSc, true, false, resolve()
 }
 
 // recordRequestBlockSignal feeds an adaptive SignalBlock for an enforce-mode
@@ -912,17 +951,17 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	defer finishWarnings()
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
-	snap, releaseScanner, scOK := rp.snapshotAndAcquire()
+	agent, _ := r.Context().Value(ctxKeyAgent).(string)
+	agentAuth := agentAuthFromContext(r.Context())
+	snap, releaseScanner, scOK, resolvedIdentity := rp.snapshotAndAcquireRequest(r, agent == "")
 	defer releaseScanner()
 	cfg := snap.cfg
 	clientIP, requestID := requestMeta(r)
-	agent, _ := r.Context().Value(ctxKeyAgent).(string)
-	agentAuth := agentAuthFromContext(r.Context())
-	resolvedIdentity := edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	if agent == "" {
-		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition)
 		agent = resolvedIdentity.Name
 		agentAuth = string(resolvedIdentity.Auth)
+	} else {
+		resolvedIdentity = edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	}
 	w = rp.owner.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: resolvedIdentity.Auth, host: func() string { return rp.upstream.Hostname() }, transport: TransportReverse})
 	emitReverseReceipt := func(opts receipt.EmitOpts) {

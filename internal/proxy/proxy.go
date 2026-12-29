@@ -1145,6 +1145,8 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// (per-agent listener binding) and, in enterprise editions,
 			// source-CIDR binding that real traffic on this request would.
 			ResolveAgentIdentity: func(r *http.Request) edition.AgentIdentity {
+				p.reloadMu.RLock()
+				defer p.reloadMu.RUnlock()
 				_, id := p.resolveAgentFromRequest(r)
 				return id
 			},

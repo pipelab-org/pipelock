@@ -9,7 +9,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -106,7 +105,7 @@ const redactedAgentName = "[redacted]"
 // header or query, and scanning still sees it. A match that only warns counts,
 // because the request then goes through with the name in its log lines. A name
 // that no scanner could check is replaced too.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, scanners ...*scanner.Scanner) edition.AgentIdentity {
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
 	// Check what was sent. The cleaned name is cut at a length limit, so it can
 	// hold part of a secret that no longer matches a pattern.
 	var declared string
@@ -120,17 +119,11 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, scanners ...*s
 	default:
 		return id
 	}
-	checked := false
-	for i, sc := range scanners {
-		if sc == nil || slices.Contains(scanners[:i], sc) {
-			continue
-		}
-		checked = agentNameIsClean(r.Context(), sc, declared)
-		if !checked {
-			break
-		}
+	if base == nil || !agentNameIsClean(r.Context(), base, declared) {
+		id.Name = redactedAgentName
+		return id
 	}
-	if !checked {
+	if profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, declared) {
 		id.Name = redactedAgentName
 	}
 	return id

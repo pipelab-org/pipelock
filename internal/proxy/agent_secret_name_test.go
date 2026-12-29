@@ -5,12 +5,14 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -231,5 +234,164 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	active.Store(nil)
 	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("missing scanner kept the name")
+	}
+	profileSc := scanner.MustNew(cfg)
+	defer profileSc.Close()
+	if got := withoutSecretName(r, id, nil, profileSc); got.Name != redactedAgentName {
+		t.Fatal("missing base scanner beside profile scanner kept the name")
+	}
+}
+
+func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.T) {
+	baseCfg := reverseTestConfig()
+	baseCfg.DLP.Patterns = []config.DLPPattern{
+		{Name: "base-only", Regex: "base-only-secret-[0-9]+", Severity: config.SeverityHigh},
+	}
+	incFalse := false
+	profileCfg := reverseTestConfig()
+	profileCfg.DLP.IncludeDefaults = &incFalse
+	profileCfg.DLP.Patterns = []config.DLPPattern{
+		{Name: "profile-only", Regex: "profile-only-[0-9]+", Severity: config.SeverityHigh},
+	}
+	profileSc := scanner.MustNew(profileCfg)
+	t.Cleanup(profileSc.Close)
+
+	logger, logs, _ := identityAuditLogger(t)
+	upstream := &url.URL{Scheme: "http", Host: "api.vendor.example"}
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(baseCfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(nil)
+	rp := NewReverseProxy(upstream, &cfgPtr, &scPtr, logger, metrics.New(), killswitch.New(baseCfg), nil, nil)
+	var edPtr atomic.Pointer[editionSnapshot]
+	edPtr.Store(&editionSnapshot{Edition: agentNameProfileEdition{
+		resolved: &edition.ResolvedAgent{Config: profileCfg, Scanner: profileSc},
+	}})
+	rp.setEditionPtr(&edPtr)
+
+	dir := t.TempDir()
+	emitter, rec, _ := newCoverageEmitter(t, dir)
+	t.Cleanup(func() { _ = rec.Close() })
+	var rcptPtr atomic.Pointer[receipt.Emitter]
+	rcptPtr.Store(emitter)
+	rp.SetReceiptEmitter(&rcptPtr)
+
+	secret := "base-only-secret-" + "999"
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content", nil)
+	r.Header.Set(AgentHeader, secret)
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := findReceiptByLayer(t, extractReceiptsFromDir(t, dir), scannerLabelUnavailable)
+	if got.ActionRecord.Actor != redactedAgentName {
+		t.Fatalf("receipt actor = %q, want %q", got.ActionRecord.Actor, redactedAgentName)
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatalf("audit log kept secret:\n%s", logs.String())
+	}
+}
+
+func TestOrdinaryAgentNameSurvivesConcurrentReload(t *testing.T) {
+	newCfg := func() *config.Config {
+		cfg := reverseTestConfig()
+		cfg.KillSwitch.APIToken = "reload-test-" + "tok-123456"
+		cfg.SessionProfiling.Enabled = true
+		cfg.AdaptiveEnforcement.Enabled = true
+		cfg.Agents = map[string]config.AgentProfile{
+			edition.ProfileDefault: {},
+		}
+		return cfg
+	}
+	cfg := newCfg()
+	logger, _, _ := identityAuditLogger(t)
+	p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
+	upstream := &url.URL{Scheme: "http", Host: "api.vendor.example"}
+	rp := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), logger, metrics.New(), killswitch.New(cfg), nil, nil)
+	p.BindReverseProxyIdentity(rp)
+	rp.SetReloadLock(p.ReloadLock())
+
+	var upstreamCalls atomic.Int64
+	var badActor atomic.Value
+	rp.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		upstreamCalls.Add(1)
+		if got, _ := r.Context().Value(ctxKeyAgent).(string); got != "ordinary-worker" {
+			badActor.Store(got)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+
+	const requestCount = 60
+	// Pre-build a few reload configs/scanners so reloads overlap the request
+	// loop closely without spending the test budget compiling regexes under -race.
+	const reloadCount = 8
+	reloadCfgs := make([]*config.Config, reloadCount)
+	reloadScs := make([]*scanner.Scanner, reloadCount)
+	for i := range reloadCount {
+		reloadCfgs[i] = newCfg()
+		reloadScs[i] = scanner.MustNew(reloadCfgs[i])
+	}
+	start := make(chan struct{})
+	var reloads atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range reloadCount {
+			if p.Reload(reloadCfgs[i], reloadScs[i]) {
+				reloads.Add(1)
+			}
+		}
+	}()
+
+	close(start)
+	for range requestCount {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/adaptive/whoami", nil)
+		r.Header.Set("Authorization", "Bearer reload-test-"+"tok-123456")
+		r.Header.Set(AgentHeader, "ordinary-worker")
+		w := httptest.NewRecorder()
+		p.sessionAPI.HandleAdaptiveWhoami(w, r)
+		if w.Code != http.StatusOK {
+			wg.Wait()
+			t.Fatalf("whoami status = %d", w.Code)
+		}
+		var body AdaptiveWhoami
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			wg.Wait()
+			t.Fatalf("decode whoami: %v", err)
+		}
+		if body.Agent != "ordinary-worker" {
+			wg.Wait()
+			t.Fatalf("whoami agent = %q during reload, want ordinary-worker", body.Agent)
+		}
+
+		rr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content", nil)
+		rr.Header.Set(AgentHeader, "ordinary-worker")
+		rw := httptest.NewRecorder()
+		rp.ServeHTTP(rw, rr)
+		if rw.Code != http.StatusOK {
+			wg.Wait()
+			t.Fatalf("reverse status = %d", rw.Code)
+		}
+	}
+	wg.Wait()
+	if reloads.Load() != reloadCount {
+		t.Fatalf("completed reloads = %d, want %d", reloads.Load(), reloadCount)
+	}
+	if upstreamCalls.Load() != requestCount {
+		t.Fatalf("upstream calls = %d, want %d", upstreamCalls.Load(), requestCount)
+	}
+	if got, ok := badActor.Load().(string); ok {
+		t.Fatalf("reverse envelope actor = %q during reload, want ordinary-worker", got)
 	}
 }
