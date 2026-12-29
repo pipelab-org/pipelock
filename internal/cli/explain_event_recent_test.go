@@ -1269,11 +1269,11 @@ func TestExplainEventHTTPAttribution(t *testing.T) {
 		{"canceled", []string{`{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`}, "HTTP 503 (source unknown), request canceled", "sent upstream"},
 		{"ambiguous", []string{`{"event":"intercept_http","request_id":"r","status_code":403}`}, "HTTP 403", "Pipelock stopped"},
 		{"forward", []string{`{"event":"forward_http","request_id":"r","status_code":502}`}, "HTTP 502", "Pipelock stopped"},
-		{"approval", []string{sent, denied}, "outside the granted task", "HTTP 429"},
+		{"approval", []string{sent, denied}, "outside the granted task and had no matching task grant", "HTTP 429"},
 		{"later send", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":503,"request_canceled":true}`, sent}, "HTTP 429", "request canceled"},
 		{"tunnel opener", []string{`{"event":"tunnel_open","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "First request inside the connection: HTTP 502 (source unknown)", "sent upstream"},
 		{"first request succeeded", []string{`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`, `{"event":"intercept_http","request_id":"r","status_code":200}`, `{"event":"intercept_http","request_id":"r","status_code":502}`}, "", "HTTP 502"},
-		{"approval with remedy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired; additional detail)"}`}, "outside the granted task", "additional detail"},
+		{"approval with remedy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"task_approval_unavailable (this action is outside the granted task and interactive traffic approval is retired; additional detail)"}`}, "outside the granted task and had no matching task grant", "additional detail"},
 		{"different policy", []string{`{"event":"blocked","request_id":"r","scanner":"taint_policy","reason":"other policy"}`}, "other policy", "granted task"},
 		{blockedAfterCancellation, []string{
 			`{"event":"anomaly","scanner":"tls_intercept","request_id":"r"}`,
@@ -1297,6 +1297,9 @@ func TestExplainEventHTTPAttribution(t *testing.T) {
 				if !strings.Contains(summary, tc.want) || strings.Contains(summary, tc.absent) {
 					t.Errorf("summary = %q, want %q without %q", summary, tc.want, tc.absent)
 				}
+				if tc.name == "approval" && strings.Contains(summary, "was unavailable") {
+					t.Errorf("summary = %q, must not contain retired %q wording", summary, "was unavailable")
+				}
 			}
 			if tc.name == blockedAfterCancellation {
 				if recent := list.Events[0]; recent.Outcome != explainEventOutcomeBlocked || report.Outcome != explainEventOutcomeBlocked {
@@ -1313,7 +1316,7 @@ func TestExplainEventInterceptedRefusalAndCancellation(t *testing.T) {
 		denied     bool
 	}{
 		{"canceled", "First request inside the connection: HTTP 503 (source unknown), request canceled", false},
-		{"task refusal", "outside the granted task", true},
+		{"task refusal", "outside the granted task and had no matching task grant", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer

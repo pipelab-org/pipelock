@@ -122,6 +122,20 @@ func onlyWarningFindings(kinds []HostileFindingKind) bool {
 	}))
 }
 
+// hostileMatchReason returns a deterministic, non-empty machine label for a
+// hostile observation's MatchReason from its canonical finding kinds.
+func hostileMatchReason(kinds []HostileFindingKind) string {
+	kinds = MergeFindingKinds(kinds)
+	if len(kinds) == 0 {
+		return string(FindingUnattributed)
+	}
+	parts := make([]string, len(kinds))
+	for i, kind := range kinds {
+		parts[i] = string(kind)
+	}
+	return strings.Join(parts, ",")
+}
+
 // HostileFindingKinds returns recorded findings, including conservative recovery
 // for in-memory states that predate cause attribution.
 func (sr SessionRisk) HostileFindingKinds() []HostileFindingKind {

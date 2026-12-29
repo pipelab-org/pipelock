@@ -24,7 +24,17 @@ func ResolveAndReportConfig(cfg *config.Config, opts config.RuntimeResolveOpts, 
 	}
 	resolved, info := cfg.ResolveRuntime(opts)
 	if w != nil {
-		for _, warning := range resolved.LegacyAskWarnings() {
+		warnings := resolved.LegacyAskWarnings()
+		if info.ResponseScanningFallback {
+			// Fallback replaces the response-scanning section, but an explicit
+			// retired timeout still needs removal from the source config.
+			for _, warning := range cfg.LegacyAskWarnings() {
+				if warning.Field == "response_scanning.ask_timeout_seconds" {
+					warnings = append(warnings, warning)
+				}
+			}
+		}
+		for _, warning := range warnings {
 			_, _ = fmt.Fprintf(w, "pipelock: warning: %s: %s\n", warning.Field, warning.Message)
 		}
 	}

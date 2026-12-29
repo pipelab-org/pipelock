@@ -40,22 +40,34 @@ func TestHostileFindingKindsVerdictEquivalence(t *testing.T) {
 			source := session.TaintSourceRef{URL: "https://api.vendor.example/result", Kind: "http_response", Level: level, Timestamp: time.Unix(1, 0).UTC()}
 			old.Observe(session.RiskObservation{Source: source, PromptHit: wantHostile})
 			attributed.Observe(session.RiskObservation{Source: source, FindingKinds: kinds})
-			if old.Level != attributed.Level || old.PromptHit != attributed.PromptHit || old.Contaminated != attributed.Contaminated || old.Sources[0].MatchReason != attributed.Sources[0].MatchReason {
+			if old.Level != attributed.Level || old.PromptHit != attributed.PromptHit || old.Contaminated != attributed.Contaminated {
 				t.Fatalf("mask=%d level=%v boolean=%+v attributed=%+v", mask, level, old, attributed)
 			}
-			// Both sides above run the current Observe. Pin the outcomes the
-			// pre-attribution boolean path produced, so a change shared by both
-			// entry points cannot pass as equivalence.
-			wantLevel, wantReason := level, ""
+			// Both sides above run the current Observe. Pin the enforcement
+			// outcomes of the pre-attribution boolean path, while verifying that
+			// MatchReason names the actual canonical finding kinds instead of
+			// defaulting non-wording findings to prompt_injection_pattern.
+			wantLevel, wantOldReason, wantAttrReason := level, "", ""
 			if wantHostile {
-				wantLevel, wantReason = session.TaintExternalHostile, "prompt_injection_pattern"
+				wantLevel = session.TaintExternalHostile
+				wantOldReason = string(session.FindingUnattributed)
+				merged := session.MergeFindingKinds(kinds)
+				parts := make([]string, len(merged))
+				for i, k := range merged {
+					parts[i] = string(k)
+				}
+				wantAttrReason = strings.Join(parts, ",")
+			}
+			if old.Sources[0].MatchReason != wantOldReason {
+				t.Fatalf("mask=%d level=%v boolean MatchReason = %q, want %q", mask, level, old.Sources[0].MatchReason, wantOldReason)
 			}
 			if attributed.Level != wantLevel || attributed.Sources[0].Level != wantLevel || attributed.PromptHit != wantHostile ||
-				attributed.Contaminated != (wantLevel >= session.TaintExternalUntrusted) || attributed.Sources[0].MatchReason != wantReason {
-				t.Fatalf("mask=%d level=%v departs from the boolean outcome: %+v", mask, level, attributed)
+				attributed.Contaminated != (wantLevel >= session.TaintExternalUntrusted) || attributed.Sources[0].MatchReason != wantAttrReason {
+				t.Fatalf("mask=%d level=%v departs from expected outcome: %+v (want reason %q)", mask, level, attributed, wantAttrReason)
 			}
 			old.FindingKinds, attributed.FindingKinds = nil, nil
 			old.Sources[0].FindingKinds, attributed.Sources[0].FindingKinds = nil, nil
+			old.Sources[0].MatchReason, attributed.Sources[0].MatchReason = "", ""
 			if !reflect.DeepEqual(old, attributed) {
 				t.Fatalf("non-metadata state changed mask=%d level=%v", mask, level)
 			}
@@ -76,6 +88,54 @@ func TestHostileFindingKindsVerdictEquivalence(t *testing.T) {
 }
 
 func TestHostileFindingCauseAndMalformedJSON(t *testing.T) {
+	t.Run("non_wording_match_reason_not_prompt_injection_pattern", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			obs    session.RiskObservation
+			wantMR string
+		}{
+			{
+				name:   "tool_drift",
+				obs:    session.RiskObservation{Source: session.TaintSourceRef{Kind: "mcp_tool_list"}, FindingKinds: []session.HostileFindingKind{session.FindingToolDrift}},
+				wantMR: "tool_definition_drift",
+			},
+			{
+				name:   "tool_provenance",
+				obs:    session.RiskObservation{Source: session.TaintSourceRef{Kind: "mcp_tool_list"}, FindingKinds: []session.HostileFindingKind{session.FindingToolProvenance}},
+				wantMR: "tool_provenance",
+			},
+			{
+				name:   "mixed_dlp_and_wording",
+				obs:    session.RiskObservation{Source: session.TaintSourceRef{Kind: "http_response"}, FindingKinds: []session.HostileFindingKind{session.FindingWording, session.FindingDLP}},
+				wantMR: "dlp,prompt_injection_wording",
+			},
+			{
+				name:   "legacy_boolean_unattributed",
+				obs:    session.RiskObservation{Source: session.TaintSourceRef{Kind: "http_response"}, PromptHit: true},
+				wantMR: "unattributed",
+			},
+			{
+				name:   "explicit_match_reason_preserved",
+				obs:    session.RiskObservation{Source: session.TaintSourceRef{Kind: "mcp_tool_list", MatchReason: "custom_reason"}, FindingKinds: []session.HostileFindingKind{session.FindingToolDrift}},
+				wantMR: "custom_reason",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var risk session.SessionRisk
+				risk.Observe(tc.obs)
+				if len(risk.Sources) != 1 {
+					t.Fatalf("sources = %+v, want 1", risk.Sources)
+				}
+				if got := risk.Sources[0].MatchReason; got != tc.wantMR {
+					t.Fatalf("MatchReason = %q, want %q", got, tc.wantMR)
+				}
+				if got := risk.Sources[0].MatchReason; got == "prompt_injection_pattern" {
+					t.Fatalf("unexpected fallback MatchReason %q", got)
+				}
+			})
+		}
+	})
 	if got := (session.SessionRisk{}).HostileCause(); got != "" {
 		t.Fatalf("clean state explains hostility: %q", got)
 	}

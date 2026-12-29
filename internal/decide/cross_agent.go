@@ -36,9 +36,11 @@ func (r CrossAgentResult) AdaptiveSignal(enforced bool) session.SignalType {
 	return session.SignalWarning
 }
 
-// ObserveCrossAgentContamination records cross-agent taint propagation when a
-// contaminated session emits to another agent over a proxied boundary (an A2A
-// request body or an MCP tools/call).
+// ObserveCrossAgentContamination records a cross_agent taint observation when a
+// contaminated session sends an A2A request body or attempts an MCP tools/call
+// over a proxied boundary. Recording occurs before downstream policy gates
+// decide delivery and does not prove that an MCP tool is another agent or that
+// the call was forwarded.
 //
 // When the session is contaminated it appends a bounded "cross_agent" taint
 // source (evidence), deduplicating consecutive same-boundary refs so a chatty
