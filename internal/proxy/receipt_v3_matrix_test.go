@@ -2365,7 +2365,7 @@ func TestV3WSFrameReceiptFailureIsFindable(t *testing.T) {
 			p.logger = logger
 			relay := &wsRelay{
 				proxy: p, cfg: p.CurrentConfig(), requestID: "req-ws-frame",
-				targetURL: "ws://api.vendor.example/chat?token=secret", clientIP: testLoopbackIP,
+				targetURL: "ws://api.vendor.example/chat?room=private", clientIP: testLoopbackIP,
 			}
 			err := relay.writeReceiptFrame(t.Context(), boundary, func() error {
 				t.Fatal("frame was written despite the receipt failure")
