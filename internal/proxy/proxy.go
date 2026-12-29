@@ -78,9 +78,10 @@ const (
 	ctxKeyClientIP contextKey = iota
 	ctxKeyRequestID
 	ctxKeyAgent
-	ctxKeyAgentAuth    // provenance grade for ctxKeyAgent (envelope.ActorAuth)
-	ctxKeyAgentConfig  // per-agent resolved config for redirect scanning
-	ctxKeyAgentScanner // per-agent resolved scanner for redirect scanning
+	ctxKeyContractAgent // see contractAgent
+	ctxKeyAgentAuth     // provenance grade for ctxKeyAgent (envelope.ActorAuth)
+	ctxKeyAgentConfig   // per-agent resolved config for redirect scanning
+	ctxKeyAgentScanner  // per-agent resolved scanner for redirect scanning
 	ctxKeyAgentContractLoader
 	ctxKeyIssuerRuntime
 	ctxKeyCorrelation // vetted emit.correlation_header tag (audit.CorrelationID)
@@ -647,7 +648,7 @@ func withResolvedAgent(ctx context.Context, id edition.AgentIdentity, resolved *
 	if verified, _ := ctx.Value(verifiedChildCredentialKey{}).(bool); verified {
 		a = a.WithChildProxyCredential()
 	}
-	return withAgentProvenance(ctx, id.Auth, a)
+	return withAgentProvenance(withContractAgent(ctx, id), id.Auth, a)
 }
 
 func withAgentProvenance(ctx context.Context, auth envelope.ActorAuth, a edition.Attribution) context.Context {
@@ -1481,7 +1482,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			gate, gateErr := EvaluateGate(ContractGateInput{
 				Loader:          contractLoader,
-				Agent:           agentName,
+				Agent:           contractAgent(req.Context(), agentName),
 				URL:             redirectURL,
 				Method:          req.Method,
 				EffectiveAction: scannerVerdictForGate(scannerMatched),
@@ -6886,7 +6887,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            agent,
+		Agent:            contractAgent(r.Context(), agent),
 		URL:              targetURL,
 		Method:           http.MethodGet,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),

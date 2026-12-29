@@ -4,7 +4,9 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,14 +16,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestSelfDeclaredAgentNameHoldsNoSecret(t *testing.T) {
@@ -244,6 +251,15 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	if got := withoutSecretName(r, id, nil, profileSc); got.Name != redactedAgentName {
 		t.Fatal("missing base scanner beside profile scanner kept the name")
 	}
+	liveSc := scanner.MustNew(cfg)
+	defer liveSc.Close()
+	if got := withoutSecretName(r, id, liveSc, profileSc); got.Name != id.Name {
+		t.Fatalf("two live scanners changed the name to %q", got.Name)
+	}
+	profileSc.Close()
+	if got := withoutSecretName(r, id, liveSc, profileSc); got.Name != redactedAgentName {
+		t.Fatal("closed profile scanner beside a live base scanner kept the name")
+	}
 }
 
 func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.T) {
@@ -338,4 +354,118 @@ func TestRedactedAgentNameIsReservedInSignedLabels(t *testing.T) {
 	if !strings.HasSuffix(label(redactedAgentName), "/"+reservedAgentName) {
 		t.Fatalf("label = %q; update reservedAgentName", label(redactedAgentName))
 	}
+}
+
+// Contract rules are selected by agent name. Hiding a name must not switch off the
+// rules that refuse its requests.
+func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
+	secret := "fixture-warn-" + "127"
+	loader := func(t *testing.T) *contractruntime.Loader {
+		return testContractLoaderFor(t, secret, contractruntime.ModeLive,
+			contractruntimetest.HTTPEnforceRule("r-chat", "api.example.com", "/v1/chat", http.MethodGet))
+	}
+	setup := func(t *testing.T, cfgMod func(*config.Config)) (string, *Proxy, *auditLogBuffer, *atomic.Int32) {
+		t.Helper()
+		var hits atomic.Int32
+		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Redirect(w, r, "http://evil.example.com/v1/chat", http.StatusFound)
+		}))
+		t.Cleanup(backend.Close)
+		logger, logs, _ := identityAuditLogger(t)
+		addr, p, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+			cfg.WebSocketProxy.Enabled = true
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name: "test warning", Regex: "fixture-warn-[0-9]+", Severity: config.SeverityHigh, Action: config.ActionWarn,
+			})
+			if cfgMod != nil {
+				cfgMod(cfg)
+			}
+		})
+		t.Cleanup(cleanup)
+		installForwardTestDialer(p, backend.Listener.Addr().String())
+		return addr, p, logs, &hits
+	}
+	check := func(t *testing.T, status int, reason string, logs *auditLogBuffer) {
+		t.Helper()
+		if status != http.StatusForbidden || !strings.HasPrefix(reason, "contract_") {
+			t.Fatalf("status = %d, reason = %q; want the refusal of the agent's contract", status, reason)
+		}
+		if got := logs.String(); !strings.Contains(got, redactedAgentName) || strings.Contains(got, secret) {
+			t.Fatalf("audit log:\n%s", got)
+		}
+	}
+	const fetchPath = "/fetch?url="
+	for name, tc := range map[string]struct {
+		method, address string
+		handler         func(*Proxy) http.HandlerFunc
+		wantHits        int32
+	}{
+		"fetch":          {address: fetchPath + "http://evil.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleFetch }},
+		"fetch redirect": {address: fetchPath + "http://api.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleFetch }, wantHits: 1},
+		"forward":        {address: "http://evil.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleForwardHTTP }},
+		"connect":        {method: http.MethodConnect, address: "//evil.example.com:443", handler: func(p *Proxy) http.HandlerFunc { return p.handleConnect }},
+		"websocket":      {address: "/ws?url=ws://evil.example.com/v1/chat", handler: func(p *Proxy) http.HandlerFunc { return p.handleWebSocket }},
+		"reverse": {address: "/v1/chat", handler: func(p *Proxy) http.HandlerFunc {
+			rp := NewReverseProxy(&url.URL{Scheme: "http", Host: "evil.example.com"}, p.ConfigPtr(), p.ScannerPtr(), p.logger, metrics.New(), nil, nil, nil)
+			rp.SetContractLoader(&p.contractLoaderPtr)
+			return rp.ServeHTTP
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, p, logs, hits := setup(t, nil)
+			p.contractLoaderPtr.Store(loader(t))
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.address, nil)
+			r.Header.Set(AgentHeader, secret)
+			w := httptest.NewRecorder()
+			tc.handler(p)(w, r)
+			check(t, w.Code, w.Header().Get(blockreason.HeaderReason), logs)
+			if hits.Load() != tc.wantHits {
+				t.Fatalf("server hits = %d, want %d", hits.Load(), tc.wantHits)
+			}
+		})
+	}
+	t.Run("intercepted request", func(t *testing.T) {
+		sniOff := false
+		addr, p, logs, _ := setup(t, func(cfg *config.Config) {
+			cfg.TLSInterception.Enabled = true
+			cfg.TLSInterception.MaxResponseBytes = 1 << 20
+			cfg.ForwardProxy.SNIVerification = &sniOff
+		})
+		cache, pool, _, _, _, _ := testInterceptSetup(t)
+		p.certCachePtr.Store(cache)
+		target := listenHold(t)
+		t.Cleanup(func() { _ = target.Close() })
+		host := target.Addr().String()
+		conn := dialProxy(t, addr)
+		defer func() { _ = conn.Close() }()
+		// The target never answers, so a request that gets past the gate would hang.
+		_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+		_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", host, host, AgentHeader, secret)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status = %d", resp.StatusCode)
+		}
+		// The contract arrives once the tunnel is open, so only the inner request can
+		// be refused by it.
+		p.contractLoaderPtr.Store(loader(t))
+		inner := tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13})
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/v1/chat", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Write(inner); err != nil {
+			t.Fatal(err)
+		}
+		resp, err = http.ReadResponse(bufio.NewReader(inner), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		check(t, resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), logs)
+	})
 }

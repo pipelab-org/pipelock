@@ -1006,7 +1006,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            agent,
+		Agent:            contractAgent(r.Context(), agent),
 		URL:              scanURL,
 		Method:           http.MethodGet,
 		EffectiveAction:  scannerVerdictForGate(wsHasFinding),

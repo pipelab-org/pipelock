@@ -1030,7 +1030,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// bound agent.
 	// The resolver supplies attribution here. The reverse route applies its
 	// own configuration even if that resolver recognized a named profile.
-	provenance := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	provenance := withAgentProvenance(withContractAgent(r.Context(), resolvedIdentity), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
 	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
@@ -1123,7 +1123,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if rp.ks != nil && rp.ks.IsActive() {
 		gate, gateErr := EvaluateGate(ContractGateInput{
 			Loader:           snap.contractLoader,
-			Agent:            agent,
+			Agent:            contractAgent(r.Context(), agent),
 			URL:              targetURL,
 			Method:           r.Method,
 			EffectiveAction:  config.ActionAllow,
@@ -1991,7 +1991,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:          snap.contractLoader,
-		Agent:           agent,
+		Agent:           contractAgent(r.Context(), agent),
 		URL:             targetURL,
 		Method:          r.Method,
 		EffectiveAction: requestEffectiveAction,

@@ -116,6 +116,9 @@ const (
 // because the request then goes through with the name in its log lines. A name
 // that is too long or that no scanner could check is replaced too.
 //
+// The original name still selects contract rules, so hiding it cannot change which
+// contract applies.
+//
 // The caller holds the reload lock, or the scanners in use, so a reload cannot
 // close them during the check.
 func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
@@ -130,20 +133,38 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile 
 	default:
 		return id
 	}
+	withheld := id
+	withheld.Name, withheld.ContractName = redactedAgentName, id.Name
 	if len(declared) > maxDeclaredAgentName || strings.Trim(id.Name, "-") == reservedAgentName || base == nil {
-		id.Name = redactedAgentName
-		return id
+		return withheld
 	}
 	// Cleaning a name can cut a secret short, and it can also complete one by
 	// turning another character into an underscore. Check both forms.
 	for _, name := range []string{declared, id.Name} {
 		if !agentNameIsClean(r.Context(), base, name) ||
 			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name) {
-			id.Name = redactedAgentName
-			break
+			return withheld
 		}
 	}
 	return id
+}
+
+// withContractAgent keeps the name that selects contract rules when the shown name
+// is a placeholder.
+func withContractAgent(ctx context.Context, id edition.AgentIdentity) context.Context {
+	if id.ContractName == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyContractAgent, id.ContractName)
+}
+
+// contractAgent returns the name that selects contract rules. Pass it only to the
+// contract gate: it may hold a secret.
+func contractAgent(ctx context.Context, agent string) string {
+	if name, ok := ctx.Value(ctxKeyContractAgent).(string); ok {
+		return name
+	}
+	return agent
 }
 
 func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string) bool {

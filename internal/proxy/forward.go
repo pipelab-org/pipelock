@@ -789,7 +789,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            agent,
+		Agent:            contractAgent(r.Context(), agent),
 		URL:              contractURL,
 		Method:           http.MethodConnect,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
@@ -1290,6 +1290,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			ClientIP:           clientIP,
 			RequestID:          requestID,
 			Agent:              agent,
+			contractAgent:      contractAgent(r.Context(), agent),
 			Profile:            id.Profile,
 			ActorAuth:          id.Auth,
 			attribution:        AttributionFromContext(r.Context()),
@@ -2700,7 +2701,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
-		Agent:            agent,
+		Agent:            contractAgent(r.Context(), agent),
 		URL:              targetURL,
 		Method:           r.Method,
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
