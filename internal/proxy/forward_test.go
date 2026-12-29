@@ -200,11 +200,16 @@ func setupForwardProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func
 
 func testContractLoader(t *testing.T, mode contractruntime.Mode, rules ...contract.Rule) *contractruntime.Loader {
 	t.Helper()
+	return testContractLoaderFor(t, "agent-a", mode, rules...)
+}
+
+func testContractLoaderFor(t *testing.T, agent string, mode contractruntime.Mode, rules ...contract.Rule) *contractruntime.Loader {
+	t.Helper()
 	fixture := contractruntimetest.NewFixture(t)
 	storeDir := t.TempDir()
 	env := contractruntimetest.Env()
 	contractruntimetest.WriteSignedActiveStore(t, fixture, storeDir, contractruntimetest.ActiveStoreOptions{
-		Agent:       "agent-a",
+		Agent:       agent,
 		Rules:       rules,
 		Generation:  1,
 		PriorHash:   "sha256:genesis",

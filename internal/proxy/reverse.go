@@ -332,18 +332,21 @@ func (rp *ReverseProxyHandler) setEditionPtr(ptr *atomic.Pointer[editionSnapshot
 	rp.editionPtr = ptr
 }
 
-func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
+func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition, base *scanner.Scanner) edition.AgentIdentity {
 	if ed != nil {
-		_, identity := ed.ResolveAgent(r.Context(), r)
-		return identity
+		resolved, identity := ed.ResolveAgent(r.Context(), r)
+		return withoutSecretName(r, identity, base, profileScanner(resolved))
 	}
-	if rp.agentResolver != nil {
-		return rp.agentResolver(r)
+	var identity edition.AgentIdentity
+	switch {
+	case rp.agentResolver != nil:
+		identity = rp.agentResolver(r)
+	case cfg == nil:
+		identity = edition.ResolveAgentIdentity(r, nil, "", false)
+	default:
+		identity = edition.ResolveAgentIdentity(r, nil, cfg.DefaultAgentIdentity, cfg.BindDefaultAgentIdentity)
 	}
-	if cfg == nil {
-		return edition.ResolveAgentIdentity(r, nil, "", false)
-	}
-	return edition.ResolveAgentIdentity(r, nil, cfg.DefaultAgentIdentity, cfg.BindDefaultAgentIdentity)
+	return withoutSecretName(r, identity, base, nil)
 }
 
 // SetRequestPolicyFn wires the request_policy evaluation into the
@@ -691,12 +694,16 @@ type reverseRuntimeSnapshot struct {
 	cfg              *config.Config
 	sc               *scanner.Scanner
 	edition          edition.Edition
+	identity         edition.AgentIdentity
 	admissionEmitter *envelope.Emitter
 	inboundVerifier  *envelope.Verifier
 	contractLoader   *contractruntime.Loader
 }
 
-func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
+// snapshotRuntime also names the agent of r, unless r is nil or carries a name
+// already. Checking that name needs the scanners of this snapshot, and a reload can
+// close them once the lock is released.
+func (rp *ReverseProxyHandler) snapshotRuntime(r *http.Request) reverseRuntimeSnapshot {
 	if rp.reloadMu != nil {
 		rp.reloadMu.RLock()
 		defer rp.reloadMu.RUnlock()
@@ -722,6 +729,11 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 	if rp.contractLoaderPtr != nil {
 		snap.contractLoader = rp.contractLoaderPtr.Load()
 	}
+	if r != nil {
+		if agent, _ := r.Context().Value(ctxKeyAgent).(string); agent == "" {
+			snap.identity = rp.resolveAgentIdentity(r, snap.cfg, snap.edition, snap.sc)
+		}
+	}
 	return snap
 }
 
@@ -734,9 +746,9 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 // only happen under reload thrash that publishes a successor faster
 // than a request can register; surfacing that as a 503 is preferable to
 // silently scanning on torn-down state.
-func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, func(), bool) {
+func (rp *ReverseProxyHandler) snapshotAndAcquire(r *http.Request) (reverseRuntimeSnapshot, func(), bool) {
 	for range 5 {
-		snap := rp.snapshotRuntime()
+		snap := rp.snapshotRuntime(r)
 		if snap.sc == nil {
 			return snap, func() {}, false
 		}
@@ -762,7 +774,7 @@ func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, fun
 		}
 		return snap, releaseSc, true
 	}
-	return rp.snapshotRuntime(), func() {}, false
+	return rp.snapshotRuntime(r), func() {}, false
 }
 
 // recordRequestBlockSignal feeds an adaptive SignalBlock for an enforce-mode
@@ -904,7 +916,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	defer finishWarnings()
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
-	snap, releaseScanner, scOK := rp.snapshotAndAcquire()
+	snap, releaseScanner, scOK := rp.snapshotAndAcquire(r)
 	defer releaseScanner()
 	cfg := snap.cfg
 	clientIP, requestID := requestMeta(r)
@@ -912,7 +924,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	agentAuth := agentAuthFromContext(r.Context())
 	resolvedIdentity := edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	if agent == "" {
-		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition)
+		resolvedIdentity = snap.identity
 		agent = resolvedIdentity.Name
 		agentAuth = string(resolvedIdentity.Auth)
 	}
@@ -1003,7 +1015,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// bound agent.
 	// The resolver supplies attribution here. The reverse route applies its
 	// own configuration even if that resolver recognized a named profile.
-	provenance := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	provenance := withAgentProvenance(withPolicyAgent(r.Context(), resolvedIdentity), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
 	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
@@ -1096,7 +1108,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if rp.ks != nil && rp.ks.IsActive() {
 		gate, gateErr := EvaluateGate(ContractGateInput{
 			Loader:           snap.contractLoader,
-			Agent:            agent,
+			Agent:            policyAgent(r.Context(), agent),
 			URL:              targetURL,
 			Method:           r.Method,
 			EffectiveAction:  config.ActionAllow,
@@ -1964,7 +1976,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:          snap.contractLoader,
-		Agent:           agent,
+		Agent:           policyAgent(r.Context(), agent),
 		URL:             targetURL,
 		Method:          r.Method,
 		EffectiveAction: requestEffectiveAction,
@@ -2954,7 +2966,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	cfg, _ := resp.Request.Context().Value(ctxKeyReverseEnvelopeCfg).(*config.Config)
 	sc, _ := resp.Request.Context().Value(ctxKeyReverseScanner).(*scanner.Scanner)
 	if cfg == nil || sc == nil {
-		snap := rp.snapshotRuntime()
+		snap := rp.snapshotRuntime(nil)
 		if cfg == nil {
 			cfg = snap.cfg
 		}

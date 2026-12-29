@@ -6,8 +6,13 @@ package proxy
 import "github.com/luckyPipewrench/pipelock/internal/identitykey"
 
 import (
+	"context"
 	"net/http"
 	"net/url"
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
@@ -89,4 +94,93 @@ func stripAgentHint(u *url.URL) {
 	}
 	q.Del(agentQueryParam)
 	u.RawQuery = q.Encode()
+}
+
+const (
+	// redactedAgentName stands in for a self-declared agent name that must not be
+	// shown. No client name can contain brackets.
+	redactedAgentName = "[redacted]"
+
+	// reservedAgentName is how redactedAgentName reads in a signed SPIFFE label.
+	reservedAgentName = "redacted"
+
+	// maxDeclaredAgentName bounds the check, which runs under the reload lock. A
+	// name is cut at 64 characters anyway.
+	maxDeclaredAgentName = 256
+)
+
+// withoutSecretName replaces a self-declared agent name that holds a secret.
+// The name goes into logs, receipts, session keys and signed actor labels, so it
+// is replaced once, before any of them reads it. The request keeps the original
+// header or query, and scanning still sees it. A match that only warns counts,
+// because the request then goes through with the name in its log lines. A name
+// that is too long or that no scanner could check is replaced too.
+//
+// Policy that matches on the name still uses the original, so hiding it changes no
+// decision.
+//
+// The caller holds the reload lock, so a reload cannot close the scanners during
+// the check.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
+	var declared string
+	switch {
+	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
+		return id
+	case id.SelectionMethod == edition.SelectionHeader:
+		declared = r.Header.Get(AgentHeader)
+	case id.SelectionMethod == edition.SelectionQuery:
+		declared = r.URL.Query().Get(agentQueryParam)
+	default:
+		return id
+	}
+	withheld := id
+	withheld.Name, withheld.PolicyName = redactedAgentName, id.Name
+	if len(declared) > maxDeclaredAgentName || strings.Trim(id.Name, "-") == reservedAgentName || base == nil {
+		return withheld
+	}
+	// Cleaning a name can cut a secret short, and it can also complete one by
+	// turning another character into an underscore. Check both forms.
+	for _, name := range []string{declared, id.Name} {
+		if !agentNameIsClean(r.Context(), base, name) ||
+			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name) {
+			return withheld
+		}
+	}
+	return id
+}
+
+// withPolicyAgent keeps the name that policy matches on when the shown name is a
+// placeholder.
+func withPolicyAgent(ctx context.Context, id edition.AgentIdentity) context.Context {
+	if id.PolicyName == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyPolicyAgent, id.PolicyName)
+}
+
+// policyAgent returns the name that contract rules, authority grants and address
+// allowlists match on. Pass it only to those three: it may hold a secret.
+func policyAgent(ctx context.Context, agent string) string {
+	if name, ok := ctx.Value(ctxKeyPolicyAgent).(string); ok {
+		return name
+	}
+	return agent
+}
+
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string) bool {
+	release, ok := sc.BeginUse()
+	if !ok {
+		return false
+	}
+	defer release()
+	result := sc.ScanTextForDLPQuiet(ctx, name)
+	return result.Clean && len(result.InformationalMatches) == 0
+}
+
+// profileScanner returns the scanner of the resolved agent profile, if any.
+func profileScanner(resolved *edition.ResolvedAgent) *scanner.Scanner {
+	if resolved == nil {
+		return nil
+	}
+	return resolved.Scanner
 }

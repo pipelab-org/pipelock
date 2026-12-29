@@ -6,6 +6,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -120,9 +121,11 @@ type InterceptContext struct {
 	Logger          *audit.Logger
 	Metrics         *metrics.Metrics
 
-	ClientIP    string
-	RequestID   string
-	Agent       string
+	ClientIP  string
+	RequestID string
+	Agent     string
+	// policyAgent is what policy matches on; see the function of that name.
+	policyAgent string
 	Profile     string
 	ActorAuth   envelope.ActorAuth
 	attribution edition.Attribution
@@ -984,7 +987,7 @@ func newInterceptHandler(
 				// never branch on the verdict - kill switch always wins.
 				if gate, gateErr := EvaluateGate(ContractGateInput{
 					Loader:           interceptContractLoader(ic),
-					Agent:            ic.Agent,
+					Agent:            cmp.Or(ic.policyAgent, ic.Agent),
 					URL:              targetURL,
 					Method:           r.Method,
 					EffectiveAction:  config.ActionAllow,
@@ -1639,7 +1642,7 @@ func newInterceptHandler(
 				ContentEncoding:  strings.Join(r.Header.Values("Content-Encoding"), ","),
 				MaxBytes:         ic.Config.RequestBodyScanning.MaxBodyBytes,
 				Scanner:          ic.Scanner,
-				AgentID:          ic.Agent,
+				AgentID:          cmp.Or(ic.policyAgent, ic.Agent),
 				Host:             r.URL.Hostname(),
 				Path:             r.URL.Path,
 				EntropyRoutePath: r.URL.EscapedPath(),
@@ -2431,7 +2434,7 @@ func newInterceptHandler(
 
 		gate, gateErr := EvaluateGate(ContractGateInput{
 			Loader:          interceptContractLoader(ic),
-			Agent:           ic.Agent,
+			Agent:           cmp.Or(ic.policyAgent, ic.Agent),
 			URL:             targetURL,
 			Method:          r.Method,
 			EffectiveAction: scannerVerdictForGate(hasFinding),

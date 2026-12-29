@@ -151,6 +151,10 @@ type AgentIdentity struct {
 	Profile         string             // config key used for registry lookup
 	Auth            envelope.ActorAuth // how the identity was determined (bound/matched/self-declared)
 	SelectionMethod string             `json:"-"` // unsigned diagnostic only, independent of Auth
+
+	// PolicyName is what name-based policy matches on when Name is a placeholder.
+	// It may hold a secret, so never show it.
+	PolicyName string `json:"-"`
 }
 
 // ProfileDefault is the reserved name for the default agent profile.

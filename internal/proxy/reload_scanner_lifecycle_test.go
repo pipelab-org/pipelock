@@ -225,7 +225,7 @@ func TestReverseProxy_SnapshotAndAcquire_RetryAndFallback(t *testing.T) {
 
 	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), killswitch.New(cfg), nil, nil)
 
-	snap, release, ok := rp.snapshotAndAcquire()
+	snap, release, ok := rp.snapshotAndAcquire(nil)
 	defer release()
 	if ok {
 		t.Error("expected ok=false on triple-fail; helper would let scan proceed on a closed scanner")
