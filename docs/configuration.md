@@ -3748,6 +3748,8 @@ agents:
   untrusted-agent:
     listeners: [":8890"]
     mode: strict
+    rate_limit:
+      max_requests_per_minute: 30 # strict mode needs a number when the base is unlimited
     budget:
       max_requests_per_session: 100
 ```
@@ -3769,6 +3771,8 @@ agents:
   claude-code:
     source_cidrs: ["10.42.3.0/24"]
     mode: strict
+    rate_limit:
+      max_requests_per_minute: 30 # strict mode needs a number when the base is unlimited
   cursor:
     source_cidrs: ["10.42.5.0/24", "10.42.6.0/24"]
     mode: balanced
