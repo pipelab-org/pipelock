@@ -527,6 +527,9 @@ func (s *Scanner) ScanTextForCoreDLP(ctx context.Context, text string) TextDLPRe
 		reassemblyPatterns:        textDLPAllPatterns,
 		reassemblyPatternSelected: true,
 	}
+	if joined := joinedTextFrom(ctx); joined.text == text {
+		memo.awsJoinText, memo.awsJoinSource = joined.text, joined.source
+	}
 	matches := s.scanCoreDLPWithDecodes(text, memo)
 	incomplete := ctx.Err() != nil
 	res := finishAssembled(TextDLPResult{

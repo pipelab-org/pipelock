@@ -180,3 +180,21 @@ func TestAWSKeyRecoveryView(t *testing.T) {
 		t.Errorf("original=%v recovered=%v", original, recovered)
 	}
 }
+
+func TestAWSKeyCoreJoinedText(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	pieces := []string{"HELLO7", key[:9], key[9:], "9WORLD"}
+	text := strings.Join(pieces, "")
+	ctx := WithJoinedText(t.Context(), pieces...)
+	if !hasAWSAccessIDMatch(s.ScanTextForCoreDLP(ctx, text)) {
+		t.Error("core scan lost joined field boundaries")
+	}
+	if !s.ScanTextForCoreDLP(t.Context(), text).Clean {
+		t.Error("plain text acquired field boundaries")
+	}
+	if !s.ScanTextForCoreDLP(ctx, "unrelated text").Clean {
+		t.Error("joined context affected unrelated text")
+	}
+}
