@@ -124,7 +124,7 @@ type InterceptContext struct {
 	ClientIP  string
 	RequestID string
 	Agent     string
-	// policyAgent is what contract rules match on; see the function of that name.
+	// policyAgent is what policy matches on; see the function of that name.
 	policyAgent string
 	Profile     string
 	ActorAuth   envelope.ActorAuth
@@ -1642,7 +1642,7 @@ func newInterceptHandler(
 				ContentEncoding:  strings.Join(r.Header.Values("Content-Encoding"), ","),
 				MaxBytes:         ic.Config.RequestBodyScanning.MaxBodyBytes,
 				Scanner:          ic.Scanner,
-				AgentID:          ic.Agent,
+				AgentID:          cmp.Or(ic.policyAgent, ic.Agent),
 				Host:             r.URL.Hostname(),
 				Path:             r.URL.Path,
 				EntropyRoutePath: r.URL.EscapedPath(),

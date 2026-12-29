@@ -116,8 +116,8 @@ const (
 // because the request then goes through with the name in its log lines. A name
 // that is too long or that no scanner could check is replaced too.
 //
-// The original name still selects contract rules and authority grants, so hiding it
-// changes neither.
+// Policy that matches on the name still uses the original, so hiding it changes no
+// decision.
 //
 // The caller holds the reload lock, so a reload cannot close the scanners during
 // the check. baseHeld means that the caller already holds base in use.
@@ -158,8 +158,8 @@ func withPolicyAgent(ctx context.Context, id edition.AgentIdentity) context.Cont
 	return context.WithValue(ctx, ctxKeyPolicyAgent, id.PolicyName)
 }
 
-// policyAgent returns the name that contract rules and authority grants match on.
-// Pass it only to those two: it may hold a secret.
+// policyAgent returns the name that contract rules, authority grants and address
+// allowlists match on. Pass it only to those three: it may hold a secret.
 func policyAgent(ctx context.Context, agent string) string {
 	if name, ok := ctx.Value(ctxKeyPolicyAgent).(string); ok {
 		return name

@@ -2114,7 +2114,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			ContentEncoding:  strings.Join(r.Header.Values("Content-Encoding"), ","),
 			MaxBytes:         cfg.RequestBodyScanning.MaxBodyBytes,
 			Scanner:          sc,
-			AgentID:          agent,
+			AgentID:          policyAgent(r.Context(), agent),
 			Host:             r.URL.Hostname(),
 			Path:             r.URL.Path,
 			EntropyRoutePath: r.URL.EscapedPath(),

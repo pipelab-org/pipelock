@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+
 	"github.com/luckyPipewrench/pipelock/internal/authority"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -457,48 +460,60 @@ func TestRedactedAgentNameKeepsItsContract(t *testing.T) {
 		})
 	}
 	t.Run("intercepted request", func(t *testing.T) {
-		sniOff := false
-		addr, p, logs, _ := warnedNameProxy(t, func(cfg *config.Config) {
-			cfg.TLSInterception.Enabled = true
-			cfg.TLSInterception.MaxResponseBytes = 1 << 20
-			cfg.ForwardProxy.SNIVerification = &sniOff
-		})
-		cache, pool, _, _, _, _ := testInterceptSetup(t)
-		p.certCachePtr.Store(cache)
+		addr, p, logs, _ := warnedNameProxy(t, interceptEverything)
 		target := listenHold(t)
 		t.Cleanup(func() { _ = target.Close() })
-		host := target.Addr().String()
-		conn := dialProxy(t, addr)
-		defer func() { _ = conn.Close() }()
-		// The target never answers, so a request that gets past the gate would hang.
-		_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
-		_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", host, host, AgentHeader, secret)
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("CONNECT status = %d", resp.StatusCode)
-		}
 		// The contract arrives once the tunnel is open, so only the inner request can
 		// be refused by it.
-		p.contractLoaderPtr.Store(loader(t))
-		inner := tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13})
-		r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/v1/chat", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Write(inner); err != nil {
-			t.Fatal(err)
-		}
-		resp, err = http.ReadResponse(bufio.NewReader(inner), r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		check(t, resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), logs)
+		status, reason := interceptedRequest(t, p, addr, target.Addr().String(), secret, "", func() { p.contractLoaderPtr.Store(loader(t)) })
+		check(t, status, reason, logs)
 	})
+}
+
+func interceptEverything(cfg *config.Config) {
+	sniOff := false
+	cfg.TLSInterception.Enabled = true
+	cfg.TLSInterception.MaxResponseBytes = 1 << 20
+	cfg.ForwardProxy.SNIVerification = &sniOff
+}
+
+// interceptedRequest sends one POST through an intercepted tunnel that names agent,
+// and returns the status and block reason.
+func interceptedRequest(t *testing.T, p *Proxy, proxyAddr, host, agent, body string, tunnelOpen func()) (int, string) {
+	t.Helper()
+	cache, pool, _, _, _, _ := testInterceptSetup(t)
+	p.certCachePtr.Store(cache)
+	conn := dialProxy(t, proxyAddr)
+	t.Cleanup(func() { _ = conn.Close() })
+	// A target that never answers would hang a request that gets past the proxy.
+	_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", host, host, AgentHeader, agent)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", resp.StatusCode)
+	}
+	if tunnelOpen != nil {
+		tunnelOpen()
+	}
+	inner := tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13})
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/v1/chat", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", "text/plain")
+	if err := r.Write(inner); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.ReadResponse(bufio.NewReader(inner), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get(blockreason.HeaderReason)
 }
 
 // Authority grants name an agent too. A grant for the original name must still match.
@@ -553,6 +568,104 @@ func TestRedactedAgentNameKeepsItsAuthority(t *testing.T) {
 			}
 			if got := logs.String(); !strings.Contains(got, redactedAgentName) || strings.Contains(got, secret) {
 				t.Fatalf("audit log:\n%s", got)
+			}
+		})
+	}
+}
+
+// Address allowlists are chosen by agent name too. The build without agent profiles
+// keeps the one for _default, which a client can also declare.
+func TestRedactedAgentNameKeepsItsAddressAllowlist(t *testing.T) {
+	address := "0x" + strings.Repeat("1", 40)
+	setup := func(t *testing.T) (string, *Proxy, *auditLogBuffer) {
+		t.Helper()
+		logger, logs, _ := identityAuditLogger(t)
+		addr, p, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+			interceptEverything(cfg)
+			cfg.WebSocketProxy.Enabled = true
+			cfg.AddressProtection.Enabled = true
+			cfg.AddressProtection.AllowedAddresses = []string{"0x" + strings.Repeat("2", 40)}
+			cfg.AddressProtection.UnknownAction = config.ActionBlock
+			cfg.Agents = map[string]config.AgentProfile{edition.ProfileDefault: {AllowedAddresses: []string{address}}}
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name: "test warning", Regex: "^_default$", Severity: config.SeverityHigh, Action: config.ActionWarn,
+			})
+		})
+		t.Cleanup(cleanup)
+		return addr, p, logs
+	}
+	webSocket := func(messages ...string) func(*testing.T, string, *Proxy, string) bool {
+		return func(t *testing.T, _ string, p *Proxy, agent string) bool {
+			got := make(chan string, len(messages))
+			backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, _, _, err := ws.UpgradeHTTP(r, w)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				defer close(got)
+				for range messages {
+					msg, err := wsutil.ReadClientText(conn)
+					if err != nil {
+						return
+					}
+					got <- string(msg)
+				}
+			}))
+			defer backend.Close()
+			front := newIPv4Server(t, http.HandlerFunc(p.handleWebSocket))
+			defer front.Close()
+			conn, err := dialWSConnWithHeader(front.Listener.Addr().String(), backend.Listener.Addr().String(), http.Header{AgentHeader: {agent}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			for _, msg := range messages {
+				if err := wsutil.WriteClientText(conn, []byte(msg)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var received int
+			for range got {
+				received++
+			}
+			return received == len(messages)
+		}
+	}
+	for name, allowed := range map[string]func(*testing.T, string, *Proxy, string) bool{
+		"forward": func(t *testing.T, _ string, p *Proxy, agent string) bool {
+			backend := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			defer backend.Close()
+			installForwardTestDialer(p, backend.Listener.Addr().String())
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.example.com/v1/chat", strings.NewReader(address))
+			r.Header.Set(AgentHeader, agent)
+			r.Header.Set("Content-Type", "text/plain")
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, r)
+			return w.Code == http.StatusOK
+		},
+		"intercepted request": func(t *testing.T, proxyAddr string, p *Proxy, agent string) bool {
+			backend := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			defer backend.Close()
+			// The proxy does not trust this server, so an allowed request ends in 502.
+			status, _ := interceptedRequest(t, p, proxyAddr, backend.Listener.Addr().String(), agent, address, nil)
+			return status == http.StatusBadGateway
+		},
+		"websocket message":     webSocket(address),
+		"websocket split field": webSocket(`{"to":"`+address[:21]+`"}`, `{"to":"`+address[21:]+`"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for agent, want := range map[string]bool{edition.ProfileDefault: true, "ordinary-worker": false} {
+				addr, p, logs := setup(t)
+				if got := allowed(t, addr, p, agent); got != want {
+					t.Fatalf("agent %q: allowed = %t, want %t\n%s", agent, got, want, logs.String())
+				}
+				// A build with agent profiles recognizes _default and shows it.
+				if want && !strings.Contains(logs.String(), `"agent_auth":"matched"`) && (!strings.Contains(logs.String(), redactedAgentName) || strings.Contains(logs.String(), `"agent":"_default"`)) {
+					t.Fatalf("audit log:\n%s", logs.String())
+				}
 			}
 		})
 	}

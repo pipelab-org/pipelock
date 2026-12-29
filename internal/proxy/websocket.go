@@ -2144,7 +2144,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 		ContentType:     contentType,
 		MaxBytes:        maxBytes,
 		Scanner:         r.scanner,
-		AgentID:         r.agent,
+		AgentID:         policyAgent(ctx, r.agent),
 		Host:            r.hostname,
 		Path:            r.path,
 		Target:          r.targetURL,
@@ -2600,7 +2600,7 @@ func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger,
 	filteredMatches = r.filterClientFrameDLPMatches(filteredMatches)
 	var addrFindings []addressprotect.Finding
 	if checker := r.scanner.AddressChecker(); checker != nil {
-		addrFindings = checker.CheckText(string(scanInput), r.agent).Findings
+		addrFindings = checker.CheckText(string(scanInput), policyAgent(ctx, r.agent)).Findings
 	}
 	denied := r.handleClientTextFindings(log, filteredMatches, addrFindings)
 	if r.egress != nil {
@@ -2707,10 +2707,11 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 
 	var crossAddr []addressprotect.Finding
 	if checker := r.scanner.AddressChecker(); checker != nil {
-		combinedAddr := checker.CheckText(string(combined), r.agent)
+		agent := policyAgent(ctx, r.agent)
+		combinedAddr := checker.CheckText(string(combined), agent)
 		if len(combinedAddr.Findings) > 0 {
-			prevAddr := checker.CheckText(string(tail), r.agent)
-			currAddr := checker.CheckText(string(msg), r.agent)
+			prevAddr := checker.CheckText(string(tail), agent)
+			currAddr := checker.CheckText(string(msg), agent)
 			crossAddr = wsCrossMessageAddressFindings(combinedAddr.Findings, prevAddr.Findings, currAddr.Findings)
 		}
 	}
