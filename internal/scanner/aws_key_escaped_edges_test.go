@@ -103,11 +103,9 @@ func TestAWSKeyIsFoundByAWarmScanner(t *testing.T) {
 		for _, key := range []string{id, strings.ToLower(id)} {
 			for _, escape := range []string{"%s", "%%%02X", "%%25%02X", "&#%d;", `\u%04x`} {
 				for at := range key {
-					written := escape
+					written := key[at : at+1]
 					if escape != "%s" {
 						written = fmt.Sprintf(escape, key[at])
-					} else {
-						written = key[at : at+1]
 					}
 					whole := key[:at] + written + key[at+1:]
 					cut := len(key[:at]+written) + max(0, (len(key)-at-1)/2)

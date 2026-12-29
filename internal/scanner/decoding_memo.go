@@ -48,14 +48,17 @@ type decodingMemo struct {
 	receiptCards        bool           // strict policy follows the existing decode pipeline
 	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
 	joinedRequests      bool           // the text was put together from several requests
-	awsJoinText         string         // a text put together from pieces, for the AWS key check
-	awsJoinSource       string         // the same text with a line break between the pieces
-	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
-	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
-	minimumDecodedBytes int            // necessary output width for a restricted pattern partition
-	urlCardWork         uint64         // scan-local URL work makes a decoded result ineligible for caching
-	cardSource          bool           // match cards on their boundary-preserving source in a shared pass
-	cardText            bool           // preserve table and line boundaries for card-only scans
+	awsEscapedRead      bool           // the next two hold the last answer of escapedAWSKeyIDs
+	awsEscapedText      string
+	awsEscapedKeys      []string
+	awsJoinText         string        // a text put together from pieces, for the AWS key check
+	awsJoinSource       string        // the same text with a line break between the pieces
+	cardPolicyStrict    bool          // reconstructed card runs never use bare-text warn policy
+	urlCardDecodes      *decodingMemo // deferred card-only views finalize after the parent
+	minimumDecodedBytes int           // necessary output width for a restricted pattern partition
+	urlCardWork         uint64        // scan-local URL work makes a decoded result ineligible for caching
+	cardSource          bool          // match cards on their boundary-preserving source in a shared pass
+	cardText            bool          // preserve table and line boundaries for card-only scans
 	// urlAccounting marks a URL scan's memo. URL checks keep the inbound
 	// decode accounting for their direction, but their verdicts depend on
 	// whether a rescan finished cleanly, so a work-budget stop there is not

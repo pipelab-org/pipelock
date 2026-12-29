@@ -566,10 +566,17 @@ func resolveEscapes(text string) string {
 // from values joined without a mark between them. This reads the text as it came
 // in, so the edges of a key are still there.
 func escapedAWSKeyIDs(text string, decodes *decodingMemo) []string {
-	if decodes != nil && decodes.awsJoinSource != "" && text == decodes.awsJoinText {
+	if decodes == nil {
+		return keysBehindEscapes(text)
+	}
+	if decodes.awsJoinSource != "" && text == decodes.awsJoinText {
 		text = decodes.awsJoinSource
 	}
-	return keysBehindEscapes(text)
+	// The core rule and its configured copy ask about the same text.
+	if !decodes.awsEscapedRead || decodes.awsEscapedText != text {
+		decodes.awsEscapedRead, decodes.awsEscapedText, decodes.awsEscapedKeys = true, text, keysBehindEscapes(text)
+	}
+	return decodes.awsEscapedKeys
 }
 
 // hidesAWSKey reports whether escapedAWSKeyIDs finds a key in text. The proofs
