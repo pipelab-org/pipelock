@@ -1044,6 +1044,10 @@ func readRecordWithKeyring(path string, maxPayloadBytes uint64, keyring *Keyring
 		return diskRecord{}, "", false, recordReadError(err)
 	}
 
+	return decodeQueueRecord(data, maxPayloadBytes, keyring)
+}
+
+func decodeQueueRecord(data []byte, maxPayloadBytes uint64, keyring *Keyring) (diskRecord, string, bool, error) {
 	record, keyID, legacy, err := decryptDiskRecord(data, keyring)
 	if err != nil {
 		if errors.Is(err, errQueueKeyUnavailable) || errors.Is(err, ErrRecordAuthFailed) {
@@ -1062,6 +1066,29 @@ func readRecordWithKeyring(path string, maxPayloadBytes uint64, keyring *Keyring
 		return diskRecord{}, keyID, legacy, corruptRecordError(err)
 	}
 	return record, keyID, legacy, nil
+}
+
+// DecodeHistoryCopy authenticates one detached, encrypted record without
+// opening a queue, recovering leases or altering delivery state. This proves
+// storage integrity only. Callers must verify the historical signer and run.
+func DecodeHistoryCopy(data []byte, ring *Keyring) (Batch, error) {
+	const maxPayload = conductor.MaxAuditPayloadBytes
+	plain, err := recordReadLimit(maxPayload)
+	if err != nil {
+		return Batch{}, err
+	}
+	limit, err := encryptedRecordReadLimit(plain)
+	if err != nil {
+		return Batch{}, err
+	}
+	if ring == nil || int64(len(data)) > limit {
+		return Batch{}, ErrCorruptRecord
+	}
+	r, _, legacy, err := decodeQueueRecord(data, maxPayload, ring)
+	if err != nil || legacy {
+		return Batch{}, ErrCorruptRecord
+	}
+	return Batch{Envelope: r.Envelope, Payload: r.Payload}, nil
 }
 
 func corruptRecordError(err error) error {
