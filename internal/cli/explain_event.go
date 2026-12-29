@@ -587,9 +587,10 @@ type explainEventCorrelation struct {
 	blocked      int
 	unknown      int
 
-	first        explainEventReport
-	block        explainEventReport
-	blockSummary explainEventCorrelatedEvent
+	first             explainEventReport
+	block             explainEventReport
+	blockSummary      explainEventCorrelatedEvent
+	lastBlockEventPos int // 1-indexed position of the last blocking entry in events
 
 	events        []explainEventCorrelatedEvent
 	truncated     bool
@@ -725,6 +726,9 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	}
 	if appendToEvents {
 		c.events = append(c.events, summary)
+		if isBlock {
+			c.lastBlockEventPos = len(c.events)
+		}
 	}
 }
 
@@ -789,10 +793,18 @@ func (c *explainEventCorrelation) finish(skipped int) explainEventReport {
 		}
 	}
 	if !marked {
-		// The primary block fell past the listing bound. It stays listed so
-		// the reported event can always be found in the list.
+		// The primary event fell past the listing bound. It stays listed so
+		// the reported event can always be found in the list without exceeding
+		// the cap when preferLatest refreshes a capped stream.
 		primary.Primary = true
-		events = append(events, primary)
+		switch {
+		case c.preferLatest && c.blocked > explainEventMaxCorrelatedBlocks && c.lastBlockEventPos > 0 && c.lastBlockEventPos <= len(events):
+			events[c.lastBlockEventPos-1] = primary
+		case c.preferLatest && c.blocked == 0 && len(events) >= explainEventMaxCorrelated:
+			events[len(events)-1] = primary
+		default:
+			events = append(events, primary)
+		}
 	}
 	report.CorrelatedEvents = events
 	report.CorrelatedTotal = c.total
@@ -850,7 +862,11 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total; counts cover every event", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks))
 	}
 	if c.omittedBlocks > 0 {
-		notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
+		if c.preferLatest {
+			notes = append(notes, fmt.Sprintf("%d other blocking events are not listed", c.omittedBlocks))
+		} else {
+			notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
+		}
 	}
 	return notes
 }

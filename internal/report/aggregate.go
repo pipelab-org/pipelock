@@ -185,62 +185,74 @@ func isMCPTransport(ev *Event) bool {
 	return ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_")
 }
 
-// filterRedundantAirlockDenies drops airlock_deny records that duplicate a
-// companion blocked (scanner="airlock") record for the same denial.
-// Standalone airlock_deny records (direct HTTP/WS denials, or MCP denials when
-// blocked logging is disabled) are preserved.
-func filterRedundantAirlockDenies(events []*Event) []*Event {
-	denyReqIDs := make(map[string]int)
-	for _, ev := range events {
-		if ev.Event == eventAirlockDeny && ev.RequestID != "" {
-			denyReqIDs[ev.RequestID]++
+const airlockPairWindow = 5 * time.Second
+
+func airlockDenyMatchesBlock(deny, blk *Event) bool {
+	if !deny.Time.IsZero() && !blk.Time.IsZero() {
+		delta := blk.Time.Sub(deny.Time)
+		if delta < 0 || delta > airlockPairWindow {
+			return false
 		}
 	}
+	if deny.RequestID != "" {
+		return blk.RequestID == deny.RequestID
+	}
+	if !isMCPTransport(deny) || !isMCPTransport(blk) {
+		return false
+	}
+	return deny.Transport == "" || blk.Transport == "" || deny.Transport == blk.Transport
+}
 
-	pairedByReqID := make(map[string]int)
-	unpairedMCPByTransport := make(map[string]int)
-	unpairedMCPTotal := 0
-	for _, ev := range events {
-		if ev.Event != "blocked" || ev.Scanner != "airlock" {
+// filterRedundantAirlockDenies drops airlock_deny records that immediately
+// precede a companion blocked (scanner="airlock") record for the same denial.
+// Standalone airlock_deny records (direct HTTP/WS denials, earlier or later
+// unpaired denials on a shared tunnel, or MCP denials when blocked logging is
+// disabled) are preserved.
+func filterRedundantAirlockDenies(events []*Event) []*Event {
+	dropped := make([]bool, len(events))
+	anyDropped := false
+
+	for i, blk := range events {
+		if blk.Event != "blocked" || blk.Scanner != "airlock" {
 			continue
 		}
-		if ev.RequestID != "" && denyReqIDs[ev.RequestID] > 0 {
-			denyReqIDs[ev.RequestID]--
-			pairedByReqID[ev.RequestID]++
-			continue
-		}
-		if isMCPTransport(ev) {
-			if ev.Transport != "" {
-				unpairedMCPByTransport[ev.Transport]++
-			} else {
-				unpairedMCPTotal++
+		best := -1
+		var bestDelta time.Duration
+		for j := i - 1; j >= 0; j-- {
+			if dropped[j] || events[j].Event != eventAirlockDeny {
+				continue
+			}
+			deny := events[j]
+			if !airlockDenyMatchesBlock(deny, blk) {
+				continue
+			}
+			delta := blk.Time.Sub(deny.Time)
+			if deny.Time.IsZero() || blk.Time.IsZero() {
+				delta = 0
+			}
+			if best == -1 || delta < bestDelta {
+				best = j
+				bestDelta = delta
+				if delta == 0 {
+					break
+				}
 			}
 		}
+		if best >= 0 {
+			dropped[best] = true
+			anyDropped = true
+		}
 	}
 
-	if len(pairedByReqID) == 0 && len(unpairedMCPByTransport) == 0 && unpairedMCPTotal == 0 {
+	if !anyDropped {
 		return events
 	}
 
 	out := events[:0]
-	for _, ev := range events {
-		if ev.Event == eventAirlockDeny {
-			if ev.RequestID != "" && pairedByReqID[ev.RequestID] > 0 {
-				pairedByReqID[ev.RequestID]--
-				continue
-			}
-			if ev.RequestID == "" && isMCPTransport(ev) {
-				if ev.Transport != "" && unpairedMCPByTransport[ev.Transport] > 0 {
-					unpairedMCPByTransport[ev.Transport]--
-					continue
-				}
-				if unpairedMCPTotal > 0 {
-					unpairedMCPTotal--
-					continue
-				}
-			}
+	for i, ev := range events {
+		if !dropped[i] {
+			out = append(out, ev)
 		}
-		out = append(out, ev)
 	}
 	return out
 }

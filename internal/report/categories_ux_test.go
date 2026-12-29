@@ -216,6 +216,41 @@ func TestAggregate_AirlockDenyDeduplication(t *testing.T) {
 			t.Fatalf("Categories = %+v, want Domain Policy = 4", r.Categories)
 		}
 	})
+
+	t.Run("earlier MCP blocked row does not consume a later standalone airlock_deny", func(t *testing.T) {
+		r := Aggregate([]Event{
+			{Time: base, Event: "blocked", Protocol: "mcp", Transport: "mcp_stdio", Scanner: "airlock", RequestID: "1"},
+			{Time: base.Add(time.Minute), Event: "airlock_deny", Transport: "mcp_stdio", Method: "tools/call", Reason: "hard"},
+		}, Options{})
+		if r.Summary.Blocks != 2 {
+			t.Fatalf("Summary.Blocks = %d, want 2", r.Summary.Blocks)
+		}
+	})
+
+	t.Run("shared tunnel ID keeps standalone denial in its own timeline bucket", func(t *testing.T) {
+		morning := base.Add(time.Minute)
+		noon := base.Add(2 * time.Hour)
+		r := Aggregate([]Event{
+			{Time: morning, Event: "airlock_deny", Transport: "connect", RequestID: "req-tun", Reason: "drain"},
+			{Time: noon, Event: "airlock_deny", Transport: "connect", RequestID: "req-tun", Reason: "drain"},
+			{Time: noon.Add(time.Millisecond), Event: "blocked", Scanner: "airlock", RequestID: "req-tun"},
+		}, Options{})
+		if r.Summary.Blocks != 2 {
+			t.Fatalf("Summary.Blocks = %d, want 2", r.Summary.Blocks)
+		}
+		nonZeroBuckets := 0
+		for _, b := range r.Timeline {
+			if b.Blocks > 0 {
+				if b.Blocks != 1 {
+					t.Fatalf("timeline bucket %v has %d blocks, want 1 in each separate bucket (%+v)", b.Start, b.Blocks, r.Timeline)
+				}
+				nonZeroBuckets++
+			}
+		}
+		if nonZeroBuckets != 2 {
+			t.Fatalf("non-zero block buckets = %d, want 2 (%+v)", nonZeroBuckets, r.Timeline)
+		}
+	})
 }
 
 func TestAggregate_StrippedAndAskResponseOrWSScansStayInCategories(t *testing.T) {

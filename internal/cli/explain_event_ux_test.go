@@ -5,10 +5,12 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -127,6 +129,37 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		}
 		if directRep.Scanner != "dlp" || directRep.Time != "2026-04-01T10:00:05Z" {
 			t.Fatalf("direct report = %+v, want first block dlp at 10:00:05Z", directRep)
+		}
+	})
+
+	t.Run("long tunnel under --last stays within block cap and reports exact omissions", func(t *testing.T) {
+		longLines := make([]string, 0, explainEventMaxCorrelatedBlocks+2)
+		base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		for i := 1; i <= explainEventMaxCorrelatedBlocks+2; i++ {
+			ts := base.Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+			longLines = append(longLines, fmt.Sprintf(
+				`{"time":%q,"event":"blocked","method":"POST","url":"https://api.vendor.example/%d","request_id":"req-long-tunnel","scanner":"dlp","reason":"block %d"}`,
+				ts, i, i,
+			))
+		}
+		longLog := writeAuditLines(t, longLines...)
+		out, err := runExplainCmd(t, "event", "--last", "--blocked", "--json", "--log", longLog)
+		if err != nil {
+			t.Fatalf("--last long tunnel error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.CorrelatedEvents) != explainEventMaxCorrelatedBlocks {
+			t.Fatalf("len(CorrelatedEvents) = %d, want cap %d", len(rep.CorrelatedEvents), explainEventMaxCorrelatedBlocks)
+		}
+		lastEv := rep.CorrelatedEvents[len(rep.CorrelatedEvents)-1]
+		if !lastEv.Primary || lastEv.Sequence != explainEventMaxCorrelatedBlocks+2 {
+			t.Fatalf("last correlated event = %+v, want primary seq %d", lastEv, explainEventMaxCorrelatedBlocks+2)
+		}
+		if !strings.Contains(strings.Join(rep.Notes, "\n"), "2 other blocking events are not listed") {
+			t.Fatalf("notes = %v, want exact 2 omitted blocking events", rep.Notes)
 		}
 	})
 
