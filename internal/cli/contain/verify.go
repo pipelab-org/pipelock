@@ -896,6 +896,9 @@ func probeCurrentCAExport(ctx context.Context, env *probeEnv) (string, string) {
 	}
 	current, err := currentReader(ctx, env)
 	if err != nil {
+		if detail, ok := verifySudoCheckErrorDetail(err); ok {
+			return statusFail, detail
+		}
 		return statusFail, fmt.Sprintf("read the selected Pipelock CA: %v; run `pipelock contain ca-refresh` after the proxy is healthy", err)
 	}
 	if err := validateSingleCAPEM(current); err != nil {
@@ -932,6 +935,12 @@ func currentCAForVerify(ctx context.Context, env *probeEnv) ([]byte, error) {
 		return nil, fmt.Errorf("exec pipelock tls show-ca: %w", err)
 	}
 	if code != 0 {
+		if isSudoRefusal(out) {
+			return nil, errVerifySudoRefused
+		}
+		if sudoReportedError(out, code) {
+			return nil, errVerifySudoError
+		}
 		return nil, fmt.Errorf("pipelock tls show-ca exited %d", code)
 	}
 	return []byte(out), nil
@@ -3324,6 +3333,9 @@ func probeCABundle(ctx context.Context, env *probeEnv) (string, string) {
 	}
 	current, err := currentReader(ctx, env)
 	if err != nil {
+		if detail, ok := verifySudoCheckErrorDetail(err); ok {
+			return statusFail, detail
+		}
 		return statusFail, fmt.Sprintf("read the selected Pipelock CA to check %s: %v; run `pipelock contain ca-refresh` after the proxy is healthy", env.caBundlePath, err)
 	}
 	currentDER, err := firstCertificateDER(current)
@@ -3974,6 +3986,22 @@ const (
 	sudoCheckRefused   = "sudo -n refused this check. " + sudoCheckAdvice
 	sudoCheckError     = "sudo reported an error. " + sudoCheckAdvice
 )
+
+var (
+	errVerifySudoRefused = errors.New("sudo -n refused verification check")
+	errVerifySudoError   = errors.New("sudo reported an error during verification check")
+)
+
+func verifySudoCheckErrorDetail(err error) (string, bool) {
+	switch {
+	case errors.Is(err, errVerifySudoRefused):
+		return sudoCheckRefused, true
+	case errors.Is(err, errVerifySudoError):
+		return sudoCheckError, true
+	default:
+		return "", false
+	}
+}
 
 // sudoReportedError only selects wording for an unsuccessful probe. The
 // command and sudo share an output stream. A diagnostic prefix alone cannot

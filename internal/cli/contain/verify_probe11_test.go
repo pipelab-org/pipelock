@@ -78,13 +78,16 @@ func TestProbeCCLaunchAllowList_SkipOnSudoRefusal(t *testing.T) {
 
 func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 	// An operator can launch a registered tool while sudo refuses the
-	// verifier's separate request to run a check directly as the agent.
+	// verifier's separate request to run a check directly as the agent or proxy.
 	const refusal = "sudo-rs: I'm sorry operator. I'm afraid I can't do that\n"
+	caPEM := []byte(testPEMCA(t))
 	for _, tc := range []struct {
 		name string
 		run  func(context.Context, *probeEnv) (string, string)
 		want string
 	}{
+		{"ca bundle", probeCABundle, statusFail},
+		{"ca export", probeCurrentCAExport, statusFail},
 		{"workspace", probeWorkspaceAccess, statusFail},
 		{"executable", probeListedToolTargets, statusFail},
 		{"allow-list", probeCCLaunchAllowList, statusFail},
@@ -94,6 +97,12 @@ func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := makeProbeEnv(t)
 			env.operatorUser = "operator"
+			if err := os.WriteFile(env.caBundlePath, caPEM, 0o600); err != nil {
+				t.Fatalf("write CA bundle: %v", err)
+			}
+			if err := os.WriteFile(env.caExportPath, caPEM, 0o600); err != nil {
+				t.Fatalf("write CA export: %v", err)
+			}
 			target := filepath.Join(t.TempDir(), "report")
 			writeFakeWrapper(t, target, 0o755)
 			env.workspacePaths = []string{target}
@@ -113,7 +122,7 @@ func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 			if status != tc.want || !strings.Contains(detail, "sudo") || !strings.Contains(detail, "administrator") {
 				t.Fatalf("got %q, %q, want %q and advice for a sudo error", status, detail, tc.want)
 			}
-			for _, wrong := range []string{"grant-workspace", "not executable", "plk-launch exit", "curl failed", "NOPASSWD"} {
+			for _, wrong := range []string{"grant-workspace", "not executable", "plk-launch exit", "curl failed", "NOPASSWD", "ca-refresh", "show-ca"} {
 				if strings.Contains(detail, wrong) {
 					t.Errorf("misleading advice %q in %q", wrong, detail)
 				}
@@ -123,25 +132,71 @@ func TestVerifySudoDiagnosticDoesNotBlameTheToolOrWorkspace(t *testing.T) {
 }
 
 func TestVerifySudoDiagnosticPreservesCommandResults(t *testing.T) {
-	env := makeProbeEnv(t)
-	const warning = "sudo: warning from the command runner\n"
-	code := 5
-	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
-		return warning, code, nil
-	}
-	if status, _ := probeCCLaunchAllowList(t.Context(), env); status != statusPass {
-		t.Fatalf("sentinel rejection with warning: got %q, want pass", status)
-	}
-	code = 0
-	if status, detail := probeCCLaunchAllowList(t.Context(), env); status != statusFail || !strings.Contains(detail, "unexpectedly allowed") {
-		t.Fatalf("unexpected sentinel success with warning: got %q, %q", status, detail)
-	}
-	// Without an operator switch the probe invokes curl directly.
-	env.operatorUser = ""
-	code = 1
-	if status, detail := probeOperatorEgress(t.Context(), env); status != statusFail || !strings.Contains(detail, "operator curl failed") {
-		t.Fatalf("direct curl failure: got %q, %q", status, detail)
-	}
+	caPEM := []byte(testPEMCA(t))
+	t.Run("allow-list warning preserves exit 5 and exit 0", func(t *testing.T) {
+		env := makeProbeEnv(t)
+		const warning = "sudo: warning from the command runner\n"
+		code := 5
+		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+			return warning, code, nil
+		}
+		if status, _ := probeCCLaunchAllowList(t.Context(), env); status != statusPass {
+			t.Fatalf("sentinel rejection with warning: got %q, want pass", status)
+		}
+		code = 0
+		if status, detail := probeCCLaunchAllowList(t.Context(), env); status != statusFail || !strings.Contains(detail, "unexpectedly allowed") {
+			t.Fatalf("unexpected sentinel success with warning: got %q, %q", status, detail)
+		}
+	})
+
+	t.Run("direct operator curl failure preserves curl diagnostic", func(t *testing.T) {
+		// Without an operator switch the probe invokes curl directly.
+		env := makeProbeEnv(t)
+		env.operatorUser = ""
+		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+			return "sudo: warning from the command runner\n", 1, nil
+		}
+		if status, detail := probeOperatorEgress(t.Context(), env); status != statusFail || !strings.Contains(detail, "operator curl failed") {
+			t.Fatalf("direct curl failure: got %q, %q", status, detail)
+		}
+	})
+
+	t.Run("CA probes preserve fail on classic sudo refusal and non-sudo show-ca error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(context.Context, *probeEnv) (string, string)
+		}{
+			{"ca bundle", probeCABundle},
+			{"ca export", probeCurrentCAExport},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := makeProbeEnv(t)
+				if err := os.WriteFile(env.caBundlePath, caPEM, 0o600); err != nil {
+					t.Fatalf("write CA bundle: %v", err)
+				}
+				if err := os.WriteFile(env.caExportPath, caPEM, 0o600); err != nil {
+					t.Fatalf("write CA export: %v", err)
+				}
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return testSudoNeedsPwd, 1, nil
+				}
+				status, detail := tc.run(t.Context(), env)
+				if status != statusFail || !strings.Contains(detail, "sudo -n refused") || !strings.Contains(detail, "administrator") {
+					t.Fatalf("classic sudo refusal: got %q, %q", status, detail)
+				}
+				if strings.Contains(detail, "ca-refresh") || strings.Contains(detail, "show-ca") {
+					t.Errorf("misleading CA remedy in %q", detail)
+				}
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return "error: keystore missing\n", 1, nil
+				}
+				status, detail = tc.run(t.Context(), env)
+				if status != statusFail || !strings.Contains(detail, "pipelock tls show-ca exited 1") || !strings.Contains(detail, "ca-refresh") {
+					t.Fatalf("non-sudo show-ca exit 1: got %q, %q", status, detail)
+				}
+			})
+		}
+	})
 }
 
 func TestProbeCCLaunchAllowList_SkipOnMissingCCAgent(t *testing.T) {
