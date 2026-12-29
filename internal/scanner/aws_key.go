@@ -194,8 +194,9 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// Each request may bring text of its own, such as the name of an argument,
 		// that stands between the halves of a key. Words seldom hold the prefix
-		// in capitals, so there it is enough, with a digit after ASIA.
-		if text := view[i : i+awsKeyIDLen]; c.requests && (strings.HasPrefix(text, "AKIA") || strings.HasPrefix(text, "ASIA") && strings.ContainsAny(text, "0123456789")) {
+		// in capitals, so there it is enough, with a digit after ASIA. That text
+		// may move the digit further back than the length of a key.
+		if text := view[i:min(len(view), i+2*awsKeyIDLen)]; c.requests && (strings.HasPrefix(text, "AKIA") || strings.HasPrefix(text, "ASIA") && strings.ContainsAny(text, "0123456789")) {
 			return true
 		}
 		id := view[i : i+awsKeyIDLen]
