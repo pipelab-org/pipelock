@@ -72,10 +72,7 @@ func (t *mcpTerminalDecision) referenceError(reply []byte) []byte {
 	}
 	// Data that is not an object keeps its shape; the message still has the ID.
 	fields := map[string]json.RawMessage{}
-	if data := bytes.TrimSpace(detail.Data); len(data) == 0 || json.Unmarshal(data, &fields) == nil {
-		if fields == nil { // a JSON null
-			fields = map[string]json.RawMessage{}
-		}
+	if data := bytes.TrimSpace(detail.Data); len(data) == 0 || (data[0] == '{' && json.Unmarshal(data, &fields) == nil) {
 		fields[rpcErrorRequestIDKey], _ = json.Marshal(id)
 		detail.Data, _ = json.Marshal(fields)
 	}

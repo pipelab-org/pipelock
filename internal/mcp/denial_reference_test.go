@@ -76,7 +76,27 @@ func TestReferenceReply(t *testing.T) {
 		},
 		{
 			"no file, no command", config.DefaultLogOutput, id, `{"jsonrpc":"2.0","id":"a","error":{"code":-32001,"message":"m","data":null}}`,
-			`{"jsonrpc":"2.0","id":"a","error":{"code":-32001,"message":"m` + ref + `","data":{"request_id":"` + id + `"}}}`,
+			`{"jsonrpc":"2.0","id":"a","error":{"code":-32001,"message":"m` + ref + `","data":null}}`,
+		},
+		{
+			"string data", config.DefaultLogOutput, id, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":"detail"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m` + ref + `","data":"detail"}}`,
+		},
+		{
+			"number data", config.DefaultLogOutput, id, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":9007199254740993}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m` + ref + `","data":9007199254740993}}`,
+		},
+		{
+			"boolean data", config.DefaultLogOutput, id, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":false}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m` + ref + `","data":false}}`,
+		},
+		{
+			"null data with lookup", config.OutputFile, id, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":null}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m` + lookup + `","data":null}}`,
+		},
+		{
+			"null data in batch", config.OutputFile, id, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":null}}]`,
+			`[{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m` + lookup + `","data":null}}]`,
 		},
 		{
 			"data of another shape", config.DefaultLogOutput, id, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"m","data":[1]}}`,
