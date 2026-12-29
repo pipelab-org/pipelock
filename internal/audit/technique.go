@@ -12,6 +12,7 @@ import "strings"
 // Technique IDs follow the format T####[.###] (base or sub-technique).
 // Defensive events (kill switch deny, adaptive escalation, config reload) have
 // no technique mapping because they represent operator actions, not attacks.
+// Neither does "ratelimit": it counts requests an operator chose to cap.
 var techniqueMap = map[string]string{
 	// Exfiltration techniques (scanner pipeline layers 2-5, 8-9)
 	"dlp":               "T1048", // Exfiltration Over Alternative Protocol
@@ -19,7 +20,6 @@ var techniqueMap = map[string]string{
 	"subdomain_entropy": "T1048", // DNS subdomain exfiltration
 	"length":            "T1048", // Oversized URL exfiltration
 	"databudget":        "T1030", // Data Transfer Size Limits
-	"ratelimit":         "T1030", // Data Transfer Size Limits (burst)
 	"path_entropy":      "T1048", // Path-based entropy exfiltration
 	"env_leak":          "T1048", // Environment variable exfiltration
 

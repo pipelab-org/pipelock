@@ -24,7 +24,7 @@ var categoryMap = map[string]string{
 	"env_leak":             "DLP / Exfiltration",
 	"length":               "DLP / Exfiltration",
 	"databudget":           "DLP / Exfiltration",
-	"ratelimit":            "DLP / Exfiltration",
+	"ratelimit":            "Request Limit",
 	"body_dlp":             "DLP / Exfiltration",
 	"header_dlp":           "DLP / Exfiltration",
 	eventAddressProtection: "DLP / Exfiltration",
@@ -767,7 +767,7 @@ func buildDLPBreakdown(events []*Event) []DLPBreakdownEntry {
 		switch ev.Event {
 		case "blocked":
 			switch ev.Scanner {
-			case "dlp", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget", "ratelimit":
+			case "dlp", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget":
 				surface = surfaceURL
 			}
 		case eventBodyDLP:

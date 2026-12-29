@@ -48,11 +48,11 @@ Article 9 requires a continuous, iterative risk management process throughout th
 
 | Requirement | Pipelock Feature | Coverage |
 |-------------|-----------------|----------|
-| Identify and analyze known risks (Art. 9(2)(a)) | Ordered scanner pipeline classifies mediated network risks through URL validation, destination policy, DLP, entropy analysis, SSRF/rebinding protection, rate limiting, and data budgets | Partial |
+| Identify and analyze known risks (Art. 9(2)(a)) | Ordered scanner pipeline classifies mediated network risks through URL validation, destination policy, DLP, entropy analysis, SSRF/rebinding protection, and configured request and data limits | Partial |
 | Evaluate risks under foreseeable misuse (Art. 9(2)(b)) | Adversarial testing of bypass attempts (encoded secrets, DNS exfiltration, zero-width injection, split-key attacks) | Partial |
 | Post-market monitoring data (Art. 9(2)(c)) | Prometheus metrics (`/metrics`), JSON stats (`/stats`), structured audit logs | Partial |
 | Eliminate risks through design (Art. 9(5)(a)) | Capability separation restricts agent egress to the proxy in enforced deployments. Leak detection may retain selected environment and configured secret-file values in proxy memory; protect that process and its inputs | Partial |
-| Mitigation and control measures (Art. 9(5)(b)) | Multi-layer scanning, domain blocklist, rate limiting, DLP patterns, deterministic fail-closed enforcement | Full |
+| Mitigation and control measures (Art. 9(5)(b)) | Multi-layer scanning, domain blocklist, DLP patterns, deterministic fail-closed enforcement | Full |
 | Residual risk information to deployers (Art. 9(5)(c)) | Audit events document mediated scanner and policy decisions; `/stats` surfaces observed threats. Completeness still depends on deployment routing and sink delivery | Partial |
 | Prior defined metrics and thresholds (Art. 9(8)) | Configurable thresholds per scanner layer; Prometheus counters for block rates by category | Full |
 | Continuous lifecycle process (Art. 9(2)) | Hot-reload config (fsnotify + SIGHUP) for live policy updates without restart | Partial |
@@ -222,7 +222,7 @@ Mapping from individual Pipelock controls to both frameworks.
 | Capability separation | Enforced deployments restrict agent egress to the proxy. The proxy may retain selected environment and configured secret-file values in memory for leak detection | Art. 15(5) | GOVERN 1.2, MAP 1.1 |
 | SSRF protection | Private IP blocking and DNS rebinding prevention, except configured MCP upstreams, which allow local/private servers but retain metadata endpoint blocking | Art. 15(4-5) | MAP 2.1, MEASURE 2.7 |
 | Domain blocklist | Configurable deny/allow lists with wildcard support | Art. 9(5) | GOVERN 1.2, MANAGE 1.1 |
-| Rate limiting | Per-domain sliding window, base domain normalization | Art. 15(4) | MANAGE 1.1 |
+| Request limit | Optional, per site; set by the strict presets | Art. 15(4) | MANAGE 1.1 |
 | DLP scanning | 74 built-in credential patterns, custom regex, severity classification | Art. 15(5) | GOVERN 1.2, MEASURE 2.6 |
 | Env leak detection | Raw + base64 + hex, Shannon entropy > 3.0 | Art. 15(5) | MEASURE 2.6 |
 | Entropy analysis | Shannon entropy on URL path segments and query parameters | Art. 15(5) | MAP 2.1 |
@@ -293,7 +293,7 @@ Six of twelve GAI-specific risks in [NIST AI 600-1](https://nvlpubs.nist.gov/nis
 | GAI Risk | Pipelock Feature |
 |----------|-----------------|
 | Data Privacy | DLP scanning, env leak detection, entropy analysis |
-| Information Security | SSRF protection, rate limiting, capability separation |
+| Information Security | SSRF protection, DLP, capability separation |
 | Information Integrity | Content scanning, MCP response scanning |
 | Human-AI Configuration | Kill switch, operator task grants, opt-in MCP defer, fail-closed defaults |
 | Confabulation (tangential) | Optional phrase rules match known wording in responses; Pipelock doesn't check factual accuracy or detect hallucinations |

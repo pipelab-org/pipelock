@@ -214,3 +214,12 @@ func TestBuildConfig_Cursor(t *testing.T) {
 		t.Errorf("response action = %q, want block", cfg.ResponseScanning.Action)
 	}
 }
+
+func TestBuildConfig_NoRequestLimit(t *testing.T) {
+	for _, preset := range []string{AgentClaudeCode, AgentCursor, AgentGeneric} {
+		cfg := (&SuggestCfg{Preset: preset}).BuildConfig()
+		if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != config.NoRequestLimit {
+			t.Errorf("%s suggestion limits requests to %v a minute", preset, got)
+		}
+	}
+}

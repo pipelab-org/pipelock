@@ -35,7 +35,9 @@ fetch_proxy:
     # 4.5 catches random strings while allowing most base64 and hex.
     # Use 3.5 (strict) to also catch base64-encoded secrets.
     entropy_threshold: 4.5
-    max_requests_per_minute: 60
+    # No limit on how many requests an agent can make to one site. Set a number to
+    # have one; strict mode needs a number. docs/configuration.md says what counts.
+    max_requests_per_minute: unlimited
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"
@@ -701,6 +703,8 @@ seed_phrase_detection:
 #     budget:
 #       max_unique_domains_per_session: 50
 #       window_minutes: 60
+#     rate_limit:
+#       max_requests_per_minute: 30 # strict mode needs a number; also drops any base max_data_per_minute
 #   _default:
 #     mode: balanced
 

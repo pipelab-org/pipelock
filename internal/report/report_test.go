@@ -405,6 +405,27 @@ func TestAggregate_Categories(t *testing.T) {
 	}
 }
 
+// A request limit counts requests. Reporting it as a leak would tell an
+// operator that a busy web page tried to send out a secret.
+func TestAggregate_RequestLimitIsNotALeak(t *testing.T) {
+	limit, leak := Event{Event: "blocked", Scanner: "ratelimit"}, Event{Event: "blocked", Scanner: "dlp"}
+	r := Aggregate([]Event{limit, leak}, Options{})
+	got := map[string]int{}
+	for _, cat := range r.Categories {
+		got[cat.Name] = cat.Count
+		if cat.Name == "Request Limit" && len(cat.MITRETechniques) != 0 {
+			t.Errorf("request limit techniques = %v, want none", cat.MITRETechniques)
+		}
+	}
+	if got["Request Limit"] != 1 || got["DLP / Exfiltration"] != 1 {
+		t.Errorf("categories = %v", got)
+	}
+	want := []DLPBreakdownEntry{{Surface: "URL", Blocks: 1, Total: 1}}
+	if !reflect.DeepEqual(r.DLPBreakdown, want) {
+		t.Errorf("DLP breakdown = %+v, want %+v", r.DLPBreakdown, want)
+	}
+}
+
 func TestGenerate_ScanCategoriesDoNotInferPromptInjection(t *testing.T) {
 	var logs bytes.Buffer
 	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)

@@ -187,7 +187,7 @@ func (c *Config) ValidateAgentStrictRequestLimits() error {
 // gets the default limit instead; see PreserveConductorBundleLocalRuntimeState.
 func (c *Config) validateStrictRequestLimit() error {
 	if c.Mode == ModeStrict && c.FetchProxy.Monitoring.MaxReqPerMinute == NoRequestLimit {
-		return fmt.Errorf("strict mode needs a request limit: set %s to a number", requestLimitField)
+		return fmt.Errorf("strict mode needs a request limit: set %s to a number, such as the strict preset's 30", requestLimitField)
 	}
 	return nil
 }
