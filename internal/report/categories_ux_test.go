@@ -98,6 +98,8 @@ func TestLookupCategory_LocalProducerLabels(t *testing.T) {
 		"mcp_reset_authority":            categoryMCPToolAbuse,
 		"response_memory":                categoryResponseScanning,
 		"session_capacity":               categoryRequestLimit,
+		"tls_authority_mismatch":         categoryDomainFronting,
+		"tls_handshake_error":            categoryEnforcement,
 		"shield_oversize_scan_head":      categoryResponseScanning,
 		"shield_uninspectable":           categoryResponseScanning,
 		"structured_response":            categoryResponseScanning,
@@ -135,5 +137,35 @@ func TestGenerate_InformationalProxyEventsAreNotFindings(t *testing.T) {
 	}
 	if len(r.Evidence) != 2 {
 		t.Errorf("evidence = %d rows, want only the warning and block", len(r.Evidence))
+	}
+}
+
+// Records that differ from a routine shape in any one field stay in the report.
+func TestAggregate_NearMissContextEventsStayInReport(t *testing.T) {
+	shapes := map[string]string{
+		"tls_intercept":                "TLS MITM interception active",
+		"mediation_envelope_directory": "well-known signature directory requested",
+		"authenticated_artifact":       "official signed artifact verified before response release",
+	}
+	for scanner, reason := range shapes {
+		routine := Event{Event: "anomaly", Scanner: scanner, Reason: reason}
+		for name, mutate := range map[string]func(*Event){
+			"reason": func(ev *Event) { ev.Reason += ": failed" },
+			"score":  func(ev *Event) { ev.Score = 0.8 },
+			"action": func(ev *Event) { ev.Action = actionWarn },
+			"event":  func(ev *Event) { ev.Event = "blocked" },
+		} {
+			t.Run(scanner+"/"+name, func(t *testing.T) {
+				ev := routine
+				mutate(&ev)
+				r := Aggregate([]Event{ev}, Options{})
+				if r.Summary.TotalEvents != 1 || r.Summary.Blocks+r.Summary.Warnings != 1 {
+					t.Errorf("summary = %+v, want one finding", r.Summary)
+				}
+				if len(r.Evidence) != 1 {
+					t.Errorf("evidence = %d rows, want 1", len(r.Evidence))
+				}
+			})
+		}
 	}
 }

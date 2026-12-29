@@ -139,7 +139,6 @@ var categoryMap = map[string]string{
 
 	// Domain Fronting / TLS
 	"sni_mismatch":           categoryDomainFronting,
-	"tls_handshake_error":    categoryDomainFronting,
 	"tls_authority_mismatch": categoryDomainFronting,
 
 	// Domain & Request Policy
@@ -171,6 +170,7 @@ var categoryMap = map[string]string{
 	"identity_reload":                categoryEnforcement,
 	"parser":                         categoryEnforcement,
 	"context":                        categoryEnforcement,
+	"tls_handshake_error":            categoryEnforcement,
 }
 
 // Event types classified as blocks.
