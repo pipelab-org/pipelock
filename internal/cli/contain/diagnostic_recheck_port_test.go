@@ -22,6 +22,53 @@ func expectedDiagnosticVerifyCommand(port int) string {
 	return "pipelock contain verify --port " + strconv.Itoa(port)
 }
 
+func TestDiagnosticRecheckRecordedPortBeforeRepair(t *testing.T) {
+	env := newDoctorEnv(t, func([]string) (string, int, error) {
+		return "curl failed\nPLK_TIME_CONNECT=0.000000\n000", 7, nil
+	})
+	env.port = defaultProxyPort
+	env.dialCtx = func(context.Context, string, string, time.Duration) (net.Conn, error) {
+		return nil, os.ErrNotExist
+	}
+	env.filesystemProbe = func(context.Context, *probeEnv) (string, string) {
+		return statusFail, "managed launch runtime guard refused (exit=2): contained proxy doorway is not healthy on 127.0.0.1:8888"
+	}
+	env.dropCounter = nil
+	env.readFile = func(path string) ([]byte, error) {
+		if path == defaultNFTRulesPath {
+			return []byte(testUpgradeCustomHeader), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	for _, tc := range []struct {
+		name, status string
+		fn           func(context.Context, *doctorEnv) doctorResult
+	}{
+		{"gateway", statusFail, checkGatewayHealth},
+		{"filesystem", statusFail, checkFilesystemConfinement},
+		{"counter", statusUnknown, checkRawEgressBlocked},
+	} {
+		got := tc.fn(t.Context(), env)
+		if got.status != tc.status || got.class != classInfra || !strings.Contains(got.remediation, "--port 9432") ||
+			!strings.Contains(got.remediation, "8888") || strings.Contains(got.remediation, "repair containment.filesystem") {
+			t.Errorf("%s: got %+v, want %s with a port recheck", tc.name, got, tc.status)
+		}
+	}
+	invalid := strings.Replace(testUpgradeCustomHeader, "9432", "65536", 1)
+	for _, header := range []string{testUpgradeHeader, "bad header", "", invalid} {
+		env.readFile = func(string) ([]byte, error) { return []byte(header), nil }
+		got := checkGatewayHealth(t.Context(), env)
+		if !strings.Contains(got.remediation, "systemctl status") || strings.Contains(got.remediation, "--port") {
+			t.Errorf("matching or unknown port should keep the original repair: %+v", got)
+		}
+	}
+	env.port = 9432
+	env.readFile = func(string) ([]byte, error) { return []byte(testUpgradeHeader), nil }
+	if got := checkGatewayHealth(t.Context(), env); got.status != statusFail || !strings.Contains(got.remediation, "--port 8888") {
+		t.Errorf("legacy installation should name its default port: %+v", got)
+	}
+}
+
 func TestDiagnosticVerifyRemediesPreservePort(t *testing.T) {
 	for _, port := range []int{0, defaultProxyPort, 9432} {
 		for _, defect := range []string{"gateway", "filesystem", "chain reader", "doorway reader", "completed request", "postconnect", "missing timing", "no counter", "before error", "after error", "no delta", "unexpected exit"} {

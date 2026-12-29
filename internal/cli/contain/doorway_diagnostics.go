@@ -150,6 +150,11 @@ func observeDoorwayDefinitions(env *probeEnv, definitions []doorwayDefinition, r
 			legacy = true
 			continue
 		}
+		if definition.path == env.proxyForwarderServicePath || definition.path == env.namespaceForwarderServicePath {
+			if _, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" {
+				return fail(classInfra, fmt.Sprintf("managed doorway definition %s does not match the requested setup", definition.path), hint), false
+			}
+		}
 		if strings.Contains(definition.want, "Type=notify\n") && strings.Contains(string(body), "Type=simple\n") {
 			return fail(classInfra, fmt.Sprintf("managed namespace listener %s uses Type=simple without bind readiness", definition.path), remedy), false
 		}

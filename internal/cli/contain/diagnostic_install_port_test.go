@@ -256,6 +256,111 @@ func TestDiagnosticMissingConfigBeforeUpgrade(t *testing.T) {
 	}
 }
 
+func TestDiagnosticPortHintPreservesLegacyForwarder(t *testing.T) {
+	env := diagnosticDoorwayEnv(nil)
+	env.nftRulesPath = "/etc/pipelock/managed.nft"
+	want := renderContainedNamespaceForwarderUnit(env.pipelockTarget, env.agentUserName, env.port)
+	old, ok := legacyNamespaceForwarderDefinition(want)
+	if !ok {
+		t.Fatal("could not derive legacy namespace forwarder")
+	}
+	env.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case env.nftRulesPath:
+			return []byte(testUpgradeCustomHeader), nil
+		case env.namespaceForwarderServicePath:
+			return []byte(old), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	definitions := []doorwayDefinition{{path: env.namespaceForwarderServicePath, want: want}}
+	got, legacy := observeDoorwayDefinitions(env, definitions, installRemedyForPort(env.port), false)
+	if got.status != statusPass || !legacy {
+		t.Fatalf("a port hint changed legacy forwarder recognition: %+v, legacy=%v", got, legacy)
+	}
+}
+
+func TestDiagnosticProxyPortDisagreement(t *testing.T) {
+	for _, ports := range []struct{ saved, checked int }{{9432, defaultProxyPort}, {defaultProxyPort, 9432}} {
+		t.Run(strconv.Itoa(ports.saved), func(t *testing.T) {
+			probe := makeProbeEnv(t)
+			probe.port, probe.lookupUser = ports.checked, containTestLookup
+			probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
+			saved := renderNFTRules(1000, 988, 987, ports.saved, probe.nftTable, probe.nftChain)
+			probe.readFile = func(path string) ([]byte, error) {
+				if path == probe.nftRulesPath {
+					return []byte(saved), nil
+				}
+				return nil, os.ErrNotExist
+			}
+			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return nftListingForTest(saved), 0, nil
+			}
+			want := "--port " + strconv.Itoa(ports.saved)
+			check := func(label, status, detail string) {
+				t.Helper()
+				if status != statusFail || !strings.Contains(detail, want) || !strings.Contains(detail, strconv.Itoa(ports.checked)) ||
+					strings.Contains(detail, containmentHoleDetailPrefix) || strings.Contains(detail, "contain install") || strings.Contains(detail, "remove the offending") {
+					t.Errorf("%s = %s %q, want failure advising %q before repair", label, status, detail, want)
+				}
+			}
+			status, detail := probeNFTContainment(t.Context(), probe)
+			check("verify rules", status, detail)
+			doctor := &doctorEnv{port: ports.checked, agentUserName: testAgentUser}
+			result := doctorChainStructureReader(probe, doctor)(t.Context())
+			check("doctor rules", result.status, result.detail+" "+result.remediation)
+			if result.class != classInfra || !strings.Contains(result.remediation, want) {
+				t.Errorf("doctor must keep the failure actionable: %+v", result)
+			}
+
+			// A correctly installed launcher still fails a check against a different port.
+			body := canonicalLaunchScript(ports.saved, defaultCABundlePath)
+			probe.caBundlePath = defaultCABundlePath
+			if err := os.WriteFile(probe.launchPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			status, detail = probeLaunchEnvAllowList(t.Context(), probe)
+			check("launcher", status, detail)
+
+			installed := diagnosticDoorwayEnv(nil)
+			installed.port = ports.saved
+			observed := *installed
+			observed.port = ports.checked
+			observed.nftRulesPath = probe.nftRulesPath
+			observed.configPath = probe.configPath
+			observed.readFile = func(path string) ([]byte, error) {
+				switch path {
+				case probe.nftRulesPath:
+					return []byte(saved), nil
+				case probe.configPath:
+					return []byte("containment: {}\n"), nil
+				}
+				return installed.readFile(path)
+			}
+			status, detail = probeManagedDoorwaySockets(t.Context(), &observed, nil)
+			check("doorway", status, detail)
+
+			// A third port isn't explained by the disagreement. Keep the
+			// original warning when the live state also differs from the file.
+			other := renderNFTRules(1000, 988, 987, 10432, probe.nftTable, probe.nftChain)
+			probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return nftListingForTest(other), 0, nil
+			}
+			result = doctorChainStructureReader(probe, doctor)(t.Context())
+			if result.status != statusFail || !strings.Contains(result.detail, containmentHoleDetailPrefix) ||
+				strings.Contains(result.remediation, want) {
+				t.Errorf("unexpected advice for independent drift: %+v", result)
+			}
+
+			probe.port = ports.saved
+			if status, detail = probeLaunchEnvAllowList(t.Context(), probe); status != statusPass {
+				t.Errorf("matching launcher = %s %q", status, detail)
+			}
+		})
+	}
+}
+
 func TestDiagnosticMissingGuardedConfigPreviewsOriginalFile(t *testing.T) {
 	for _, port := range []int{defaultProxyPort, 9432} {
 		t.Run(strconv.Itoa(port), func(t *testing.T) {

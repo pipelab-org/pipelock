@@ -895,6 +895,11 @@ func probeLaunchEnvAllowList(_ context.Context, env *probeEnv) (string, string) 
 	// on install-time paths this probe does not rediscover, so demanding a value
 	// for them would refuse legitimate non-default installs.
 	if name, want, got, ok := firstLaunchEnvValueMismatch(assigns, env); !ok {
+		if want == proxyURLFor(env.port) {
+			if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && got == proxyURLFor(installed) {
+				return statusFail, fmt.Sprintf("plk-launch sets %s=%s, expected %s; %s", name, got, want, hint)
+			}
+		}
 		return statusFail, fmt.Sprintf("plk-launch env -i block sets %s=%s, expected %s; the contained agent would not be bound to this install's %s - reinstall with `%s`",
 			name, got, want, launchEnvValueSubject(name), installCommandForPort(env.port))
 	}
@@ -1801,6 +1806,8 @@ func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
 	status, detail, _ := advice.probeNFTContainmentClassified(ctx, env)
 	if advice.restoreConfig {
 		detail += "; " + missingConfigRemedy(env.port)
+	} else if advice.portHint != "" {
+		detail += "; " + advice.portHint
 	}
 	return status, detail
 }
@@ -1811,6 +1818,7 @@ func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
 type nftProbeAdvice struct {
 	restoreConfig bool
 	rulesDiffer   bool
+	portHint      string
 }
 
 func (advice *nftProbeAdvice) withRemedy(detail, remedy string, err error) string {
@@ -1917,6 +1925,12 @@ func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context,
 	}
 	if rule, ok := agentUIDConditionalAcceptBeforeDrop(lines, current, env.port); ok {
 		detail := containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + rule
+		// The requested boundary still fails. A live proxy rule that agrees
+		// with the saved port is a reason to check the port before editing it.
+		if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && lineHasAgentProxyLoopbackAllow(rule, current.agentUID, installed) {
+			advice.portHint = hint
+			detail = "live proxy rule allows a different port than requested: " + rule
+		}
 		if _, problem, _ := declaredContainmentLoopbackServicesForVerify(env, env.port); problem != "" {
 			detail += "; " + problem
 		}
@@ -2116,6 +2130,19 @@ func installedProxyPort(readFile func(string) ([]byte, error), path string) (int
 		return 0, fmt.Errorf("missing managed header in %s, cannot determine the installed proxy port", path)
 	}
 	return header.proxyPort, nil
+}
+
+// The saved port informs the next step only. Never redirect a probe or
+// change its result based on a header that could itself be out of date.
+func diagnosticPortHint(readFile func(string) ([]byte, error), path string, checked int) (int, string) {
+	if readFile == nil || path == "" || checked == 0 {
+		return 0, ""
+	}
+	installed, err := installedProxyPort(readFile, path)
+	if err != nil || installed == checked {
+		return 0, ""
+	}
+	return installed, fmt.Sprintf("this check used port %d, but the managed rules specify %d. If you meant to check that port, rerun with `--port %d` before making changes", checked, installed, installed)
 }
 
 func parseNFTRulesHeaderUIDs(data []byte) (nftRulesHeaderUIDs, bool, error) {
