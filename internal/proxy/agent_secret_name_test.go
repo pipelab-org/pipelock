@@ -11,9 +11,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
@@ -22,7 +22,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestSelfDeclaredAgentNameHoldsNoSecret(t *testing.T) {
@@ -39,7 +38,11 @@ func TestSelfDeclaredAgentNameHoldsNoSecret(t *testing.T) {
 	key := "AKIA" + "IOSFODNN7" + "QWERTYZ"
 	for name, tc := range map[string]struct{ header, query, want string }{
 		"ordinary header":      {header: "crewai-research", want: "crewai-research"},
-		"ordinary redacted":    {header: "redacted", want: "redacted"},
+		"reserved name":        {header: "redacted", want: redactedAgentName},
+		"reserved in a label":  {query: "-redacted-", want: redactedAgentName},
+		"close to reserved":    {header: "redacted-2", want: "redacted-2"},
+		"long name":            {header: strings.Repeat("a", 100), want: strings.Repeat("a", 64)},
+		"name past the check":  {header: strings.Repeat("a", maxDeclaredAgentName+1), want: redactedAgentName},
 		"header wins":          {header: "research", query: key, want: "research"},
 		"ordinary query":       {query: "build.bot_7", want: "build.bot_7"},
 		"no name":              {},
@@ -48,6 +51,7 @@ func TestSelfDeclaredAgentNameHoldsNoSecret(t *testing.T) {
 		"secret query":         {query: key, want: redactedAgentName},
 		"secret inside a name": {header: "bot-" + key, want: redactedAgentName},
 		// The logged name would end partway through the key.
+		"secret completed by cleaning":   {header: "ghp " + strings.Repeat("a1B2c3D4e5F6", 3), want: redactedAgentName},
 		"secret cut by the length limit": {header: strings.Repeat("a", 55) + " " + key, want: redactedAgentName},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -159,7 +163,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 		resolved: &edition.ResolvedAgent{Config: profileCfg, Scanner: profileScanner},
 	}
 	p.editionPtr.Store(&editionSnapshot{ed})
-	reverse := &ReverseProxyHandler{}
+	reverse := &ReverseProxyHandler{scPtr: p.ScannerPtr(), editionPtr: &p.editionPtr}
 	for _, name := range []string{"fixture-profile-" + "235", "ordinary-worker"} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 		r.Header.Set(AgentHeader, name)
@@ -168,7 +172,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 			want = redactedAgentName
 		}
 		resolved, forwardID := p.resolveAgentFromRequest(r)
-		reverseID := reverse.resolveAgentIdentity(r, cfg, ed, p.ScannerPtr().Load(), false)
+		reverseID := reverse.resolveAgentIdentity(r, cfg, ed)
 		if resolved != ed.resolved || forwardID.Name != want || reverseID.Name != want {
 			t.Fatalf("forward name=%q reverse name=%q want=%q; profile selection preserved=%t",
 				forwardID.Name, reverseID.Name, want, resolved == ed.resolved)
@@ -199,7 +203,7 @@ func TestAllowedRequestKeepsAgentNameSecretOutOfTheAuditLog(t *testing.T) {
 	})
 	sent := "view=details&agent=" + secret + "&a=1"
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?"+sent, nil)
-	if id := rp.resolveAgentIdentity(r, cfg, nil, p.ScannerPtr().Load(), false); id.Name != redactedAgentName {
+	if id := rp.resolveAgentIdentity(r, cfg, nil); id.Name != redactedAgentName {
 		t.Fatalf("name = %q", id.Name)
 	}
 	w := httptest.NewRecorder()
@@ -223,21 +227,21 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
 	id := edition.ResolveAgentIdentity(r, nil, "", false)
-	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("canceled inspection kept the name")
 	}
 	r = r.WithContext(t.Context())
 	sc.Close()
-	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("closed scanner kept the name")
 	}
 	active.Store(nil)
-	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("missing scanner kept the name")
 	}
 	profileSc := scanner.MustNew(cfg)
 	defer profileSc.Close()
-	if got := withoutSecretName(r, id, nil, profileSc, false); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, nil, profileSc); got.Name != redactedAgentName {
 		t.Fatal("missing base scanner beside profile scanner kept the name")
 	}
 }
@@ -296,37 +300,42 @@ func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.
 	}
 }
 
-// A reload can retire the scanner that a request still holds.
-func TestReverseChecksAgentNameWithTheScannerItHolds(t *testing.T) {
+// A reload can close the scanners of a request's snapshot before the name is
+// checked. The name selects contract rules, so an ordinary one must stay.
+func TestReverseAgentNameSurvivesAReloadedSnapshot(t *testing.T) {
 	cfg := reverseTestConfig()
-	held := scanner.MustNew(cfg)
-	t.Cleanup(held.Close)
-	var cfgPtr atomic.Pointer[config.Config]
-	cfgPtr.Store(cfg)
-	var scPtr atomic.Pointer[scanner.Scanner]
-	scPtr.Store(held)
-	rp := &ReverseProxyHandler{cfgPtr: &cfgPtr, scPtr: &scPtr}
-	snap, release, ok := rp.snapshotAndAcquire()
-	if !ok {
-		t.Fatal("could not hold the base scanner")
+	open := func() *scanner.Scanner {
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		return sc
 	}
-	closed := make(chan struct{})
-	go func() {
-		held.Close()
-		close(closed)
-	}()
-	defer func() {
-		release()
-		select {
-		case <-closed:
-		case <-time.After(testwait.Deadline(5 * time.Second)):
-			t.Error("base scanner did not close")
-		}
-	}()
-	waitForClosed(t, held, "held base scanner")
+	ed := func(profile *scanner.Scanner) edition.Edition {
+		return agentNameProfileEdition{resolved: &edition.ResolvedAgent{Config: cfg, Scanner: profile}}
+	}
+	retired := open()
+	retired.Close()
+	var base atomic.Pointer[scanner.Scanner]
+	base.Store(open())
+	var current atomic.Pointer[editionSnapshot]
+	current.Store(&editionSnapshot{Edition: ed(open())})
+	rp := &ReverseProxyHandler{scPtr: &base, editionPtr: &current, reloadMu: new(sync.RWMutex)}
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
-	if id := rp.resolveAgentIdentity(r, snap.cfg, snap.edition, snap.sc, ok); id.Name != "ordinary-worker" {
+	if id := rp.resolveAgentIdentity(r, cfg, ed(retired)); id.Name != "ordinary-worker" {
 		t.Fatalf("name = %q", id.Name)
+	}
+}
+
+// The placeholder must not read like a name that a client chose.
+func TestRedactedAgentNameIsReservedInSignedLabels(t *testing.T) {
+	label := func(name string) string {
+		got, err := envelope.FormatActor(name, envelope.ActorFormatSPIFFE, "vendor.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if !strings.HasSuffix(label(redactedAgentName), "/"+reservedAgentName) {
+		t.Fatalf("label = %q; update reservedAgentName", label(redactedAgentName))
 	}
 }

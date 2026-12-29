@@ -332,16 +332,41 @@ func (rp *ReverseProxyHandler) setEditionPtr(ptr *atomic.Pointer[editionSnapshot
 	rp.editionPtr = ptr
 }
 
-// resolveAgentIdentity uses the request's existing scanner hold when acquired.
-func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition, sc *scanner.Scanner, acquired bool) edition.AgentIdentity {
-	if ed != nil {
-		resolved, id := ed.ResolveAgent(r.Context(), r)
-		return withoutSecretName(r, id, sc, profileScanner(resolved), acquired)
+func (rp *ReverseProxyHandler) currentEdition() edition.Edition {
+	if rp.editionPtr == nil {
+		return nil
 	}
-	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), sc, nil, acquired)
+	if snap := rp.editionPtr.Load(); snap != nil {
+		return snap.Edition
+	}
+	return nil
 }
 
-func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config) edition.AgentIdentity {
+// resolveAgentIdentity names the agent from the request's own snapshot. It
+// checks the name with the current scanners under the reload lock, because a
+// reload may already be closing those of the snapshot.
+func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
+	id := rp.resolveDeclaredAgentIdentity(r, cfg, ed)
+	if rp.reloadMu != nil {
+		rp.reloadMu.RLock()
+		defer rp.reloadMu.RUnlock()
+	}
+	var base, profile *scanner.Scanner
+	if rp.scPtr != nil {
+		base = rp.scPtr.Load()
+	}
+	if current := rp.currentEdition(); current != nil {
+		resolved, _ := current.ResolveAgent(r.Context(), r)
+		profile = profileScanner(resolved)
+	}
+	return withoutSecretName(r, id, base, profile)
+}
+
+func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
+	if ed != nil {
+		_, identity := ed.ResolveAgent(r.Context(), r)
+		return identity
+	}
 	if rp.agentResolver != nil {
 		return rp.agentResolver(r)
 	}
@@ -713,11 +738,8 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 	if rp.egressRunPtr != nil {
 		snap.egressRun = rp.egressRunPtr.Load()
 	}
-	if rp.editionPtr != nil {
-		if editionSnap := rp.editionPtr.Load(); editionSnap != nil {
-			snap.edition = editionSnap.Edition
-		}
-	}
+	snap.edition = rp.currentEdition()
+
 	if rp.envelopeEmitterPtr != nil {
 		snap.admissionEmitter = rp.envelopeEmitterPtr.Load()
 	}
@@ -917,7 +939,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	agentAuth := agentAuthFromContext(r.Context())
 	resolvedIdentity := edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	if agent == "" {
-		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition, snap.sc, scOK)
+		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition)
 		agent = resolvedIdentity.Name
 		agentAuth = string(resolvedIdentity.Auth)
 	}

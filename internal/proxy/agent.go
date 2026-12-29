@@ -9,6 +9,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -95,19 +96,29 @@ func stripAgentHint(u *url.URL) {
 	u.RawQuery = q.Encode()
 }
 
-// redactedAgentName stands in for a self-declared agent name that holds a
-// secret. Brackets keep it distinct from accepted agent names.
-const redactedAgentName = "[redacted]"
+const (
+	// redactedAgentName stands in for a self-declared agent name that must not be
+	// shown. No client name can contain brackets.
+	redactedAgentName = "[redacted]"
+
+	// reservedAgentName is how redactedAgentName reads in a signed SPIFFE label.
+	reservedAgentName = "redacted"
+
+	// maxDeclaredAgentName bounds the check, which runs under the reload lock. A
+	// name is cut at 64 characters anyway.
+	maxDeclaredAgentName = 256
+)
 
 // withoutSecretName replaces a self-declared agent name that holds a secret.
 // The name goes into logs, receipts, session keys and signed actor labels, so it
 // is replaced once, before any of them reads it. The request keeps the original
 // header or query, and scanning still sees it. A match that only warns counts,
 // because the request then goes through with the name in its log lines. A name
-// that no scanner could check is replaced too.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner, baseHeld bool) edition.AgentIdentity {
-	// Check what was sent. The cleaned name is cut at a length limit, so it can
-	// hold part of a secret that no longer matches a pattern.
+// that is too long or that no scanner could check is replaced too.
+//
+// The caller holds the reload lock, or the scanners in use, so a reload cannot
+// close them during the check.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
 	var declared string
 	switch {
 	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
@@ -119,27 +130,29 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile 
 	default:
 		return id
 	}
-	if base == nil || !agentNameIsClean(r.Context(), base, declared, baseHeld) {
+	if len(declared) > maxDeclaredAgentName || strings.Trim(id.Name, "-") == reservedAgentName || base == nil {
 		id.Name = redactedAgentName
 		return id
 	}
-	if profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, declared, false) {
-		id.Name = redactedAgentName
+	// Cleaning a name can cut a secret short, and it can also complete one by
+	// turning another character into an underscore. Check both forms.
+	for _, name := range []string{declared, id.Name} {
+		if !agentNameIsClean(r.Context(), base, name) ||
+			profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, name) {
+			id.Name = redactedAgentName
+			break
+		}
 	}
 	return id
 }
 
-func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, declared string, held bool) bool {
-	// Close refuses new users as soon as retirement starts. An existing
-	// hold still protects this scan until the caller releases it.
-	if !held {
-		release, ok := sc.BeginUse()
-		if !ok {
-			return false
-		}
-		defer release()
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, name string) bool {
+	release, ok := sc.BeginUse()
+	if !ok {
+		return false
 	}
-	result := sc.ScanTextForDLPQuiet(ctx, declared)
+	defer release()
+	result := sc.ScanTextForDLPQuiet(ctx, name)
 	return result.Clean && len(result.InformationalMatches) == 0
 }
 
