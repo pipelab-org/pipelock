@@ -223,3 +223,38 @@ func TestCachedDetectorConcurrentScans(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// ScanValues judges each value alone. A match that only two values form together
+// is for Scan, which the caller runs on what it keeps.
+func TestScanValuesAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, dirty       string
+		aloneOK, joinedOK bool
+	}{
+		{"one value", "alpha", false, false},
+		{"two values together", "alphabeta", true, false},
+		{"ordinary text", "unrelated", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &countingDetector{dirty: map[string]scanner.TextDLPResult{tc.dirty: {Matches: []scanner.TextDLPMatch{{PatternName: "fixture"}}}}}
+			cached, err := NewCachedDetector(inner.detect, 1<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := cacheProducer().Project([]byte(`{"a":"alpha","b":"beta"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep, err := cached.ScanValues(t.Context(), p); err != nil || rep.Clean() != tc.aloneOK {
+				t.Errorf("each value alone: clean = %v, err = %v, want clean = %v", rep.Clean(), err, tc.aloneOK)
+			}
+			if rep, err := cached.Scan(t.Context(), p); err != nil || rep.Clean() != tc.joinedOK {
+				t.Errorf("full scan: clean = %v, err = %v, want clean = %v", rep.Clean(), err, tc.joinedOK)
+			}
+		})
+	}
+	var none *CachedDetector
+	if _, err := none.ScanValues(t.Context(), nil); err == nil {
+		t.Error("a missing detector returned a report")
+	}
+}
