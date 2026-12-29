@@ -131,7 +131,7 @@ or refuse delivery; treating a transform as allow would deliver the original.
 
 ### Look up a refusal
 
-When the hook blocks, it adds one line to the config's [audit log](../configuration.md#logging) if that log keeps blocked requests in a file. The block reason then ends with the event ID and the `pipelock explain event ID` command that explains it, including `--config` when the hook was given a config. `pipelock explain event --blocked` lists refusals later. The line names the kind of action (`terminal`, `tool`, `tool result` or `gateway message`) and the rule, not the Hermes tool name, arguments or message. It is not signed, and allowed or masked content is not recorded.
+When the hook blocks, it adds one line to the config's [audit log](../configuration.md#logging) if that log keeps blocked requests in a file. The block reason then ends with the event ID and the `pipelock explain event ID` command that explains it, including `--config` when the hook was given a config. `pipelock explain event --blocked` lists refusals later. The line names the kind of action (`terminal`, `tool`, `tool result` or `gateway message`) and the rule, not the Hermes tool name, arguments or message. It is not signed, and allowed or masked content is not recorded. A block still stands without a line or an ID if the line can't be written in time, or if the hook's `--timeout` has already run out.
 
 If the line can't be written within two seconds, the hook still blocks. It prints a warning on stderr and leaves the ID out of the reason. Use a writable regular file for `logging.file`. Hooks reject symbolic links at that path, even if the proxy can write through them.
 

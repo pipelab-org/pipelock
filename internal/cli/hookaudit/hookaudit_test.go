@@ -4,8 +4,11 @@
 package hookaudit
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -74,6 +77,8 @@ func TestRecordDoesNotBlockOnStalledStderr(t *testing.T) {
 
 func TestRecordHonorsCallerContext(t *testing.T) {
 	t.Run("expired context returns immediately without loading config", func(t *testing.T) {
+		// The real writer runs if the guard regresses, so keep it out of the tree.
+		logFile := filepath.Join(t.TempDir(), "audit.jsonl")
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		loaded := false
@@ -83,7 +88,7 @@ func TestRecordHonorsCallerContext(t *testing.T) {
 			Tool:    "tool",
 		}.Record(audit.HookRefusal{Scanner: "dlp", Reason: "test"}, func() config.LoggingConfig {
 			loaded = true
-			return config.LoggingConfig{Output: config.OutputFile, File: "audit.jsonl", IncludeBlocked: true}
+			return config.LoggingConfig{Output: config.OutputFile, File: logFile, IncludeBlocked: true}
 		})
 		if !rec.Failed || rec.ID != "" || loaded {
 			t.Fatalf("record = %+v, loaded = %v, want immediate failure without config load", rec, loaded)
@@ -101,9 +106,11 @@ func TestRecordHonorsCallerContext(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), budget)
 			defer cancel()
 
+			var stderr bytes.Buffer
 			start := time.Now()
 			rec := Recorder{
 				Context: ctx,
+				Stderr:  &stderr,
 				Client:  "test",
 				Tool:    "tool",
 				Write: func(string, audit.HookRefusal) error {
@@ -119,6 +126,9 @@ func TestRecordHonorsCallerContext(t *testing.T) {
 			}
 			if elapsed > budget {
 				t.Fatalf("Record took %v, exceeds caller budget %v", elapsed, budget)
+			}
+			if !strings.Contains(stderr.String(), "could not be recorded") {
+				t.Fatalf("writable stderr got no warning within the caller budget: %q", stderr.String())
 			}
 		})
 	})

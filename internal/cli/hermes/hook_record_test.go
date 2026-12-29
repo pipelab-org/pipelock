@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -281,5 +282,58 @@ func TestHookStdinTimeoutDoesNotDelayRefusalForRecording(t *testing.T) {
 	})
 	if _, err := os.Stat(filepath.Join(dir, "audit.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("timed-out refusal unexpectedly created audit log: %v", err)
+	}
+}
+
+type cancelOnWrite struct{ cancel context.CancelFunc }
+
+func (c cancelOnWrite) Write(p []byte) (int, error) {
+	c.cancel()
+	return len(p), nil
+}
+
+// The invocation can run out after the checks have decided to block. The block
+// is still delivered, but recording it would run past --timeout.
+func TestHookRefusalAfterInvocationEndsIsNotRecorded(t *testing.T) {
+	const marker = "warnmarker42"
+	const body = hookFileLogging + "dlp:\n  patterns:\n    - name: Test Warn Marker\n      regex: 'warnmarker[0-9]+'\n      severity: low\n      action: warn\n"
+	payload := hookPayload(t, HookEvent{HookEventName: HookPreToolCall, ToolName: hermesTerminalTool},
+		map[string]string{"command": "echo " + marker + " AKIA" + "Z7VRSQ5TJN2XMPLQ"})
+	for _, ended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ended=%v", ended), func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "pipelock.yaml")
+			if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cmd := hookCmd()
+			var out bytes.Buffer
+			cmd.SetIn(strings.NewReader(payload))
+			cmd.SetOut(&out)
+			// The warn-only finding is printed after the checks and before the
+			// record, which makes it the point to end the invocation.
+			cmd.SetErr(io.Discard)
+			if ended {
+				cmd.SetErr(cancelOnWrite{cancel: cancel})
+			}
+			if err := runHook(ctx, cmd, configPath); err != nil {
+				t.Fatal(err)
+			}
+			decision := decodeHookDecision(t, out.String())
+			if decision.Decision != DecisionBlock {
+				t.Fatalf("decision = %+v", decision)
+			}
+			_, statErr := os.Stat(filepath.Join(dir, "audit.jsonl"))
+			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatal(statErr)
+			}
+			recorded := statErr == nil
+			referenced := strings.Contains(decision.Reason, "[Pipelock ref: ")
+			if referenced == ended || recorded == ended {
+				t.Fatalf("ended=%v referenced=%v recorded=%v: %s", ended, referenced, recorded, decision.Reason)
+			}
+		})
 	}
 }

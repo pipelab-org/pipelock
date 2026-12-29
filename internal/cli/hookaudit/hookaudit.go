@@ -26,9 +26,9 @@ import (
 // the 10 seconds that setup configures.
 const Deadline = 2 * time.Second
 
-// diagReserve reserves a slice of Deadline for writing the best-effort failure
-// diagnostic to Stderr so a stalled pipe can never delay refusal delivery past
-// Deadline while writable stderr still receives the warning after a write timeout.
+// diagReserve is held back from the recording budget, which is Deadline or the
+// caller's shorter one, so writable stderr still gets the warning after a write
+// times out and a stalled pipe cannot delay the refusal past that budget.
 const diagReserve = 50 * time.Millisecond
 
 var (
@@ -75,7 +75,9 @@ func (r Recorder) Record(refusal audit.HookRefusal, loadLogging func() config.Lo
 	if write == nil {
 		write = appendRefusal
 	}
-	writeCtx, cancelWrite := context.WithTimeout(recordCtx, Deadline-diagReserve)
+	// A very short budget is split in half, so the write still gets a turn.
+	end, _ := recordCtx.Deadline()
+	writeCtx, cancelWrite := context.WithDeadline(recordCtx, end.Add(-min(diagReserve, time.Until(end)/2)))
 	defer cancelWrite()
 	err := withinDeadline(writeCtx, func(ctx context.Context) error {
 		logging := loadLogging()
