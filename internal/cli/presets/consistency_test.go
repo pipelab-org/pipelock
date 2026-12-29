@@ -253,11 +253,21 @@ func TestHostilePresetPatternComparisonRejectsAudienceDrift(t *testing.T) {
 	}
 }
 
+// applyPresetRequestLimitContract sets the one request-limit difference between
+// a preset and leaving the setting out: outside strict mode a new config has no
+// limit. A strict preset that loses its number is still a policy reduction.
+func applyPresetRequestLimitContract(cfg *config.Config) {
+	if cfg.Mode != config.ModeStrict {
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
+	}
+}
+
 func TestModePresetsDoNotDowngradeDefaultPolicy(t *testing.T) {
 	for _, name := range []string{config.ModeStrict, config.ModeBalanced, config.ModeAudit} {
 		t.Run(name, func(t *testing.T) {
 			before := config.Defaults()
 			before.Mode = name
+			applyPresetRequestLimitContract(before)
 			if name == config.ModeAudit {
 				enforce := false
 				// Apply the audit observation contract to the default baseline.

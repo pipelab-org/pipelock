@@ -49,7 +49,7 @@ func (s *SuggestCfg) BuildConfig() *config.Config {
 	case AgentClaudeCode, AgentCursor:
 		cfg.FetchProxy.Monitoring.EntropyThreshold = 5.0
 		cfg.FetchProxy.Monitoring.MaxURLLength = 4096
-		cfg.FetchProxy.Monitoring.MaxReqPerMinute = 120
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
 		cfg.ResponseScanning.Action = config.ActionBlock
 		cfg.FetchProxy.Monitoring.Blocklist = append(cfg.FetchProxy.Monitoring.Blocklist,
 			"*.webhook.site", "*.pipedream.net")
@@ -57,7 +57,7 @@ func (s *SuggestCfg) BuildConfig() *config.Config {
 		// generic-agent: warn mode, tolerant thresholds
 		cfg.FetchProxy.Monitoring.EntropyThreshold = 5.5
 		cfg.FetchProxy.Monitoring.MaxURLLength = 4096
-		cfg.FetchProxy.Monitoring.MaxReqPerMinute = 120
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit
 	}
 
 	// Merge extra domains

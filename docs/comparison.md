@@ -51,7 +51,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 | **MCP scanning** | Yes (bidirectional + tool drift) | Yes (native proxy) | No | No |
 | **Operator approval / overrides** | Operator API task grants + opt-in MCP `defer` (inline terminal prompts retired) | Yes (OS dialogs) | No | No |
 | **Entropy analysis** | Shannon entropy on URLs | No | No | No |
-| **Rate limiting** | Per-domain sliding window | No | No | No |
+| **Request limit** | Optional, per site | No | No | No |
 | **Audit logging** | Structured JSON (zerolog) | JSONL | Session logs | No |
 | **Prometheus metrics** | Yes | No | No | No |
 | **Multi-agent support** | Agent ID header + per-agent logs | Per-agent config | Per-session | No |
