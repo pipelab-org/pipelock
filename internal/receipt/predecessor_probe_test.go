@@ -129,7 +129,7 @@ func TestVerifyPredecessorAELRejectsMissingListedShard(t *testing.T) {
 
 // Another running process may expire an old shard between the listing and the
 // look at the file. That is not damage and must not stop this start.
-func TestListedChainCandidatesSkipsExpiredShard(t *testing.T) {
+func TestVerifyPredecessorAELSkipsExpiredShard(t *testing.T) {
 	_, key := generateTestKey(t)
 	dir := t.TempDir()
 	for range 2 {
