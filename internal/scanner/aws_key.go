@@ -48,6 +48,7 @@ type awsKeyContext struct {
 	view       awsKeyView
 	plus       bool // URL decoding made the view, so a space may have been a plus sign
 	junk       bool // the view dropped malformed percent escapes
+	requests   bool // the source was put together from several requests
 	scanned    bool
 	keys       map[string]struct{} // the key IDs in source
 	alnum      string              // the letters and digits of source, for a rebuilt view
@@ -64,7 +65,7 @@ type awsKeyContext struct {
 // which is the text before ForDLP or a join deleted anything from it.
 func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decodes *decodingMemo) *compiledPattern {
 	// Deleted spaces join words in a text from several requests as in any other,
-	// so that view keeps its check.
+	// so that view keeps a check.
 	if !p.awsKeyID || decodes != nil && decodes.joinedRequests && view != awsKeyUnspaced {
 		return p
 	}
@@ -75,7 +76,7 @@ func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decod
 		}
 	}
 	pattern := *p
-	pattern.awsKey = &awsKeyContext{source: source, view: view}
+	pattern.awsKey = &awsKeyContext{source: source, view: view, requests: decodes != nil && decodes.joinedRequests}
 	return &pattern
 }
 
@@ -190,6 +191,12 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		if !isAWSKeyIDPrefix(view[i:end]) {
 			continue
 		}
+		// Each request may bring text of its own, such as the name of an argument,
+		// that stands between the halves of a key. Words seldom hold the prefix
+		// in capitals, so there it is enough.
+		if prefix := view[i : i+awsKeyIDPrefixLen]; c.requests && prefix == strings.ToUpper(prefix) {
+			return true
+		}
 		id := view[i : i+awsKeyIDLen]
 		alone := func() bool {
 			return standsAlone(view, i, i+awsKeyIDLen, keyBefore(view, i), isAWSKeyIDPrefix(view[i+awsKeyIDLen:]), c.plus)
@@ -294,7 +301,8 @@ type joinedRequestsKey struct{}
 
 // withJoinedRequests marks the scan of text put together from several requests.
 // Its caller reports only what crosses from one request into another, so a key
-// needs no edge there unless a space splits it as well.
+// needs no edge there. Where a space splits the text as well, a key needs its edges
+// or a prefix in capitals.
 func withJoinedRequests(ctx context.Context) context.Context {
 	return context.WithValue(ctx, joinedRequestsKey{}, true)
 }

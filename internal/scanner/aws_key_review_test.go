@@ -216,6 +216,8 @@ func TestAWSKeyOverRequests(t *testing.T) {
 		"key inside runs":             {[]string{"HELLO7" + key[:9], key[9:] + "9WORLD"}, true},
 		"key with a space":            {[]string{"ref " + key[:6] + " " + key[6:12], key[12:] + " end"}, true},
 		"lowercase key with a space":  {[]string{"ref " + strings.ToLower(key[:6]) + " " + strings.ToLower(key[6:12]), strings.ToLower(key[12:]) + " end"}, true},
+		"names between the halves":    {[]string{"q " + key[:4], "q " + key[4:]}, true},
+		"longer names between":        {[]string{"query " + key[:9], "query " + key[9:]}, true},
 		"key with a space at the cut": {[]string{"ref " + key[:9] + " ", key[9:] + " end"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
