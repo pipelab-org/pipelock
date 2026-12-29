@@ -1353,7 +1353,7 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 | Capitals or lowercase, plain, in an env file, JSON or a URL | Yes |
 | Encoded (base64, hex, percent or HTML escapes) | Yes |
 | Split by spaces, line breaks or invisible characters | Yes. An `ASIA` ID also needs a digit, because words after "Asia" can come to the same length. |
-| Split over query values, hostname labels, DNS names or tool arguments | Yes, on the same terms. The place where two values meet counts as a space. |
+| Split over query values, hostname labels, DNS names, JSON fields or tool arguments | Yes, on the same terms, when the parts follow one another. The place where two values meet counts as a space. |
 | Split over requests, stream events or WebSocket messages | Yes, in the text the parts add up to |
 | Scrambled upper and lower case, in one piece | Yes, unless it touches a letter, a digit or `+ / - _`. In URL-decoded text a space counts as `+`. |
 | Scrambled case and also split | No |

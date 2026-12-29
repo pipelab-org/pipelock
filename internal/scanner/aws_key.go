@@ -5,6 +5,8 @@ package scanner
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -448,6 +450,22 @@ func HeaderPairForDLP(name, value string) (string, string) {
 		return lowerName, lowerValue
 	}
 	return name, value
+}
+
+// SplitAWSAccessKeyIDs returns the key IDs split over values that follow one
+// another. A key that one value holds is not among them. It reads the values
+// once and decodes nothing, so a caller can try several orders.
+func SplitAWSAccessKeyIDs(values []string) []string {
+	joined := awsKeyIDsIn(strings.Join(values, "\n"), false)
+	if len(joined) == 0 {
+		return nil
+	}
+	for _, value := range values {
+		for id := range awsKeyIDsIn(value, false) {
+			delete(joined, id)
+		}
+	}
+	return slices.Sorted(maps.Keys(joined))
 }
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that

@@ -2479,6 +2479,12 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		recordUniqueBodyDLPDrops(dropped, onDropped)
 		return uniqueBodyDLPMatches(allMatches)
 	}
+	// The joins below sort the fields, which can put other values between the
+	// halves of a split AWS key.
+	for _, id := range splitBodyAWSKeys(atoms) {
+		result := sc.ScanTextForDLPWithCardView(ctx, id, "")
+		allMatches = append(allMatches, filterMatches(result.Findings())...)
+	}
 	// These independent views share only the acquired scanner and immutable
 	// input. Scan them together, then apply destination policy and callbacks
 	// in source/sorted/cards/raw order, as on the serial path.
@@ -2603,6 +2609,40 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		}
 	}
 	return uniqueBodyDLPMatches(allMatches)
+}
+
+// splitBodyAWSKeys returns the AWS access key IDs split over the values of a
+// body, read in the order they were written and again by field name. A message
+// list repeats a field such as the role between two halves of a key.
+func splitBodyAWSKeys(atoms []extract.DLPAtom) []string {
+	var written []string
+	var name string // the last field name before the value
+	var names []string
+	byName := make(map[string][]string)
+	for _, atom := range atoms {
+		if atom.Key {
+			name = atom.Text
+			continue
+		}
+		written = append(written, atom.Text)
+		if _, ok := byName[name]; !ok {
+			names = append(names, name)
+		}
+		byName[name] = append(byName[name], atom.Text)
+	}
+	if len(written) < 2 {
+		return nil
+	}
+	ids := scanner.SplitAWSAccessKeyIDs(written)
+	if len(names) > 1 {
+		for _, name := range names {
+			if values := byName[name]; len(values) > 1 {
+				ids = append(ids, scanner.SplitAWSAccessKeyIDs(values)...)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // runBodyDLPViewScans joins optional workers before returning or propagating a

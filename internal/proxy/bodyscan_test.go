@@ -4908,3 +4908,54 @@ func TestScanRequestBodyOrderedNumberCardParity(t *testing.T) {
 		t.Fatal("split numeric card must still be detected by the sorted card view")
 	}
 }
+
+// A key split over the values of a JSON body is found whatever values stand
+// between its halves in sorted order. Ordinary values that meet are no key.
+func TestScanRequestBody_AWSKeySplitOverFields(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	message := func(content string) map[string]any { return map[string]any{"role": "tool", "content": content} }
+	for name, tc := range map[string]struct {
+		body  any
+		found bool
+	}{
+		"neighbor fields":      {map[string]any{"a": key[:10], "b": key[10:], "c": "NEXT"}, true},
+		"neighbor list items":  {map[string]any{"x": []string{"HELLO", key[:10], key[10:], "WORLD"}}, true},
+		"three list items":     {map[string]any{"x": []string{"HELLO", key[:7], key[7:12], key[12:], "WORLD"}}, true},
+		"messages":             {map[string]any{"messages": []any{message("Entry 1: totals"), message(key[:10]), message(key[10:]), message("ok")}, "max_tokens": 64}, true},
+		"lowercase messages":   {map[string]any{"messages": []any{message("id " + strings.ToLower(key[:10])), message(strings.ToLower(key[10:]) + " end")}}, true},
+		"first half only":      {map[string]any{"messages": []any{message("Entry 1: totals"), message(key[:10]), message("nothing")}, "max_tokens": 64}, false},
+		"inside longer values": {map[string]any{"x": []string{"HELLO7" + key[:10], key[10:] + "9WORLD"}}, false},
+		"regions":              {map[string]any{"region": "Asia", "segment": "Enterprise", "tier": "Customers"}, false},
+		"word list":            {map[string]any{"x": []string{"asia", "europe", "africa", "oceania", "america"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, result := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: bytes.NewReader(body), ContentType: "application/json",
+				MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
+			})
+			if result.Clean == tc.found {
+				t.Errorf("clean = %v, want %v: %s", result.Clean, !tc.found, result.Reason)
+			}
+		})
+	}
+}
+
+func BenchmarkSplitBodyAWSKeys(b *testing.B) {
+	atoms := make([]extract.DLPAtom, 0, 2000)
+	text := strings.Repeat("The office in Asia reviewed the report. ", 12)
+	for range 1000 {
+		atoms = append(atoms, extract.DLPAtom{ContextKey: "role", Text: "tool"}, extract.DLPAtom{ContextKey: "content", Text: text})
+	}
+	b.SetBytes(int64(1000 * (len(text) + 4)))
+	for b.Loop() {
+		if got := splitBodyAWSKeys(atoms); len(got) != 0 {
+			b.Fatal(got)
+		}
+	}
+}
