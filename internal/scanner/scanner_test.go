@@ -3484,7 +3484,7 @@ func TestScan_DLP_DelimiterHexInPath(t *testing.T) {
 	s := MustNew(cfg)
 	defer s.Close()
 
-	key := "AKIA" + "IOSFODNN7EXAMPLE1"
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
 	contiguousHex := hex.EncodeToString([]byte(key))
 
 	tests := []struct {

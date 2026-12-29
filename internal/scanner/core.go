@@ -660,13 +660,12 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, raw, encoding string, lowere
 	if lowered.preparedASCII != nil {
 		foldedInput = lowered.preparedASCII
 	}
-	view := awsKeyViewOf(encoding, false)
 	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered, decodes) {
 		if decodes.stopRequested() {
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.withAWSKeySource(raw, view, decodes).matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
+		if start, end, ok := p.withAWSKeyDecoded(raw, encoding, false, decodes).matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,

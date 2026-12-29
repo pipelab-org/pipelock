@@ -123,15 +123,17 @@ func TestAWSKeyFormats(t *testing.T) {
 	}
 }
 
-// A split key without a digit reads like words and isn't found. AWS's examples
-// use letters and the digits 2 to 7, so about one key in 28 has none.
+// A split ASIA key without a digit reads like words and isn't found. No word
+// starts with AKIA, so a split key of that kind needs none.
 func TestAWSKeySplitWithoutDigit(t *testing.T) {
-	key := "AKIA" + "QRSTUVWXYZABCDEF"
-	if len(awsKeyIDsIn("id "+awsJoinedSpaced(key, 4)+" ok", true)) > 0 {
-		t.Error("a split key without a digit counted")
-	}
-	if len(awsKeyIDsIn("id "+key+" ok", true)) == 0 {
-		t.Error("a whole key without a digit was missed")
+	tail := "QRSTUVWXYZABCDEF"
+	for prefix, split := range map[string]bool{"AKIA": true, "ASIA": false} {
+		if got := len(awsKeyIDsIn("id "+awsJoinedSpaced(prefix+tail, 4)+" ok", false)) > 0; got != split {
+			t.Errorf("split %s key without a digit found = %v, want %v", prefix, got, split)
+		}
+		if len(awsKeyIDsIn("id "+prefix+tail+" ok", false)) == 0 {
+			t.Errorf("whole %s key without a digit was missed", prefix)
+		}
 	}
 }
 

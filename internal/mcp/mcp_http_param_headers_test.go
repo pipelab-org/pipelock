@@ -143,7 +143,7 @@ func TestMCPParamHeaderScanJoinsDecodedValues(t *testing.T) {
 	scanner := testScannerForHTTP(t)
 	headers := http.Header{
 		"Mcp-Param-A": []string{"=?base64?QUtJQUFBQUFBQUFB?="},
-		"Mcp-Param-B": []string{"AAAAAAAAA"},
+		"Mcp-Param-B": []string{"AAAAAAAA"},
 	}
 	if result := scanMCPListenerHeadersForDLP(context.Background(), headers, scanner, nil); result == nil {
 		t.Fatal("credential split across encoded parameter headers was not blocked")

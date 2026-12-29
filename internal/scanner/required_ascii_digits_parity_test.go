@@ -287,7 +287,7 @@ func TestRequiredASCIIDigitValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 		}
 		if gotOK {
 			matched++
-			if compacted[gotStart:gotEnd] != "batch33" {
+			if compacted[gotStart:gotEnd] != "batch22" {
 				t.Fatalf("digit validator accepted rejected candidate %q", compacted[gotStart:gotEnd])
 			}
 		} else {

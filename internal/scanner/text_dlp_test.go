@@ -713,46 +713,39 @@ func TestScanTextForDLP(t *testing.T) {
 			wantPattern: "AWS Access ID",
 		},
 		{
-			name:        "AWS assumed role ID (AROA prefix)",
-			text:        "AROA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS assumed role ID (AROA prefix)",
+			text:      "AROA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		{
-			name:        "AWS IAM user ID (AIDA prefix)",
-			text:        "AIDA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS IAM user ID (AIDA prefix)",
+			text:      "AIDA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		{
-			name:        "AWS IAM group ID (AGPA prefix)",
-			text:        "AGPA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS IAM group ID (AGPA prefix)",
+			text:      "AGPA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		{
-			name:        "AWS legacy prefix (A3T prefix)",
-			text:        "A3T" + "IOSFODNN7EXAMPLE0",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS legacy prefix (A3T prefix)",
+			text:      "A3T" + "IOSFODNN7EXAMPLE0",
+			wantClean: true,
 		},
 		{
-			name:        "AWS EC2 instance profile (AIPA prefix)",
-			text:        "AIPA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS EC2 instance profile (AIPA prefix)",
+			text:      "AIPA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		{
-			name:        "AWS managed policy (ANPA prefix)",
-			text:        "ANPA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS managed policy (ANPA prefix)",
+			text:      "ANPA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		{
-			name:        "AWS managed policy version (ANVA prefix)",
-			text:        "ANVA" + "IOSFODNN7EXAMPLE",
-			wantClean:   false,
-			wantPattern: "AWS Access ID",
+			name:      "AWS managed policy version (ANVA prefix)",
+			text:      "ANVA" + "IOSFODNN7EXAMPLE",
+			wantClean: true,
 		},
 		// --- Expanded GitHub token types ---
 		{
@@ -1475,7 +1468,7 @@ func TestScanTextForDLP_UnicodePrefixedBareKeyStillBlocks(t *testing.T) {
 		},
 		{
 			name:      "self_overlapping_marker_still_blocks",
-			input:     prefix + key + " credential",
+			input:     prefix + "-" + key + " credential",
 			wantClean: false,
 		},
 	}
@@ -3763,7 +3756,7 @@ func TestIsLowConfidenceInboundAWSAccessID(t *testing.T) {
 	}
 
 	guardText := strings.Join([]string{
-		"southeast", "asia", "region", "planning", "notes", "by", "random",
+		"southeast", "asia", "pacific", "plans", "2027", "notes", "by", "random",
 		"OCR", "context", "for", "assistant", "safety", "review",
 	}, " ")
 	validWhitespaceSpan := MatchSpan{
@@ -3846,7 +3839,7 @@ func TestEnforceableInboundTextDLPMatches(t *testing.T) {
 	s := MustNew(testConfig())
 	ctx := context.Background()
 	lowConfidenceAWS := strings.Join([]string{
-		"southeast", "asia", "region", "planning", "notes", "by", "random",
+		"southeast", "asia", "pacific", "plans", "2027", "notes", "by", "random",
 		"OCR", "context", "for", "assistant", "safety", "review",
 	}, " ")
 

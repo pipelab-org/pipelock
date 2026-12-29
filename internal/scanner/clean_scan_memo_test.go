@@ -251,6 +251,8 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 		"compressionSourceKey":                     {"compressionSourceFrom"},
 		"dlpWarnBufferKey":                         {"bufferDLPWarning"},
 		"injectionWarnBufferKey":                   {"bufferInjectionWarning"},
+		"joinedRequestsKey":                        {"cleanScanContext", "scansJoinedRequests"},
+		"joinedTextKey":                            {"cleanScanContext", "joinedTextFrom"},
 		"scanWarnBufferKey":                        {"bufferScanWarning"},
 		"dlpWarnCtxKey":                            {"DLPWarnContextFromCtx"},
 		"inboundScanCtxKey":                        {"inboundDirection"},

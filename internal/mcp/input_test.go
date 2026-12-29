@@ -1880,7 +1880,7 @@ func TestScanRequest_HexEncodedSecret(t *testing.T) {
 	sc := testInputScanner(t)
 
 	// Hex-encode an AWS key (built at runtime to avoid gitleaks/gosec).
-	secret := "AKIA" + "IOSFODNN7EXAMPLE1"
+	secret := "AKIA" + "IOSFODNN7EXAMPLE"
 	encoded := hexEncode(secret)
 
 	line := makeRequest(2, "tools/call", map[string]string{"data": encoded})

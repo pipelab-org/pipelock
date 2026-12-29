@@ -1120,16 +1120,17 @@ func checkSSEDLPContext(ctx context.Context) error {
 
 // sseRollingEventText keeps the values from the canonical, wire-shaped event
 // while removing SSE field labels that can interrupt a split value at a
-// boundary. The id is left out: it persists from earlier events and sits
-// between the event and data values, so it would split a value across them.
-// Current-event checks still scan the complete canonical text, id included.
+// boundary. The id and retry values are left out: they sit between the event and
+// data values, so they would split a value across them. The id also persists
+// from earlier events. Current-event checks still scan the complete canonical
+// text with both.
 func sseRollingEventText(canonical, separator string) string {
 	var b strings.Builder
 	for line := range strings.SplitSeq(canonical, "\n") {
-		if strings.HasPrefix(line, "id:") {
+		if strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
 			continue
 		}
-		for _, field := range []string{"event:", "retry:", "data:"} {
+		for _, field := range []string{"event:", "data:"} {
 			if value, ok := strings.CutPrefix(line, field); ok {
 				value = strings.TrimPrefix(value, " ")
 				if value != "" {

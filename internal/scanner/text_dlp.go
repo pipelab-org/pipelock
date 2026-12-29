@@ -1014,6 +1014,11 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	}
 	originalDecodes.scanCtx = ctx
 	originalDecodes.joinedRequests = scansJoinedRequests(ctx)
+	if joined := joinedTextFrom(ctx); joined.text == text {
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = joined.text, joined.source
+	} else if opts.protocolSuffix != "" && text == opts.protocolPair {
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = text, strings.TrimSuffix(text, opts.protocolSuffix)+"\n"+opts.protocolSuffix
+	}
 	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
 	originalDecodes.inert, originalDecodes.inertTextLen = inert, len(text)
@@ -1905,7 +1910,6 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		}
 	}
 
-	awsView := awsKeyViewOf(encoding, proseSource != text)
 	var shape dlpShapeSummary
 	var candidates []int
 	if patterns == textDLPCardPatterns {
@@ -1991,7 +1995,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		if receiptCard {
 			p = p.forReceipt()
 		}
-		pattern := p.withAWSKeySource(proseSource, awsView, decodes)
+		pattern := p.withAWSKeyDecoded(proseSource, encoding, proseSource != text, decodes)
 		var example *textByteSpan
 		if p.genericCard {
 			example = &textByteSpan{}

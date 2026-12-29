@@ -330,6 +330,8 @@ func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 		return cleanScanScope{}, false
 	}
 	if ctx.Value(oauthAuthorizationAllowanceKey{}) != nil ||
+		ctx.Value(joinedRequestsKey{}) != nil ||
+		ctx.Value(joinedTextKey{}) != nil ||
 		ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerQueryAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerQueryReplayAllowanceContextKey{}) != nil ||

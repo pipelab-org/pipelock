@@ -48,6 +48,8 @@ type decodingMemo struct {
 	receiptCards        bool           // strict policy follows the existing decode pipeline
 	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
 	joinedRequests      bool           // the text was put together from several requests
+	awsJoinText         string         // a text put together from pieces, for the AWS key check
+	awsJoinSource       string         // the same text with a line break between the pieces
 	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
 	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
 	minimumDecodedBytes int            // necessary output width for a restricted pattern partition

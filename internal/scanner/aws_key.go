@@ -32,9 +32,6 @@ type awsKeyView uint8
 const (
 	awsKeyNormalized awsKeyView = iota // ForDLP deleted characters
 	awsKeyUnspaced                     // spaces were deleted as well
-	// awsKeyURLDecoded is a view in which a plus sign became a space. In base64
-	// that puts an edge where there is none.
-	awsKeyURLDecoded
 	// awsKeyRebuilt is a view the scanner put together from pieces, such as
 	// query values or hostname labels. The pieces around a key hide its edges.
 	awsKeyRebuilt
@@ -46,6 +43,7 @@ const (
 type awsKeyContext struct {
 	source  string
 	view    awsKeyView
+	plus    bool // URL decoding made the view, so a space may have been a plus sign
 	scanned bool
 	keys    map[string]struct{} // the key IDs in source
 	runs    map[string]int      // candidate occurrences already present in pieces
@@ -58,9 +56,29 @@ func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decod
 	if !p.awsKeyID || decodes != nil && decodes.joinedRequests {
 		return p
 	}
+	if decodes != nil && decodes.awsJoinSource != "" && source == decodes.awsJoinText {
+		source = decodes.awsJoinSource
+		if view == awsKeyNormalized {
+			view = awsKeyRebuilt
+		}
+	}
 	pattern := *p
 	pattern.awsKey = &awsKeyContext{source: source, view: view}
 	return &pattern
+}
+
+// withAWSKeyDecoded is withAWSKeySource for a view an encoding label names.
+// changed says the source differs from the view by more than normalization.
+func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed bool, decodes *decodingMemo) *compiledPattern {
+	view := awsKeyNormalized
+	if encoding == "subdomain" || encoding == encodingURL && changed {
+		view = awsKeyRebuilt
+	}
+	pattern := p.withAWSKeySource(source, view, decodes)
+	if pattern.awsKey != nil {
+		pattern.awsKey.plus = encoding == encodingURL
+	}
+	return pattern
 }
 
 // withAWSKeyTarget is withAWSKeySource for a URL view. pieces is empty for a
@@ -72,37 +90,24 @@ func (p *compiledPattern) withAWSKeyTarget(text, pieces string) *compiledPattern
 	return p.withAWSKeySource(pieces, awsKeyRebuilt, nil)
 }
 
-// awsKeyViewOf returns the kind of view an encoding label stands for. changed
-// says the source differs from the view by more than normalization.
-func awsKeyViewOf(encoding string, changed bool) awsKeyView {
-	switch {
-	case encoding == "subdomain", encoding == encodingURL && changed:
-		return awsKeyRebuilt
-	case encoding == encodingURL:
-		return awsKeyURLDecoded
-	}
-	return awsKeyNormalized
-}
-
 // acceptsAWSKey reports whether the candidate at view[start:end] is a key ID
 // that stands alone in the view, or holds one that stands alone in the source.
 // A deleted line break joins a key to the next line, so the view alone can't
 // rule a key out. A view that joined words can't rule one in either: they may
 // only look like a key.
 func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
-	inView := c.view == awsKeyNormalized || c.view == awsKeyURLDecoded
 	for i := start; i+awsKeyIDLen <= end; i++ {
 		if !isAWSKeyIDPrefix(view[i:end]) {
 			continue
 		}
 		id := view[i : i+awsKeyIDLen]
-		if inView && (c.scrambled() || oneLetterCase(id)) && standsAlone(view, i, i+awsKeyIDLen, false, false) {
+		if c.view == awsKeyNormalized && standsAlone(view, i, i+awsKeyIDLen, false, false, c.plus) {
 			return true
 		}
 		if !c.scanned {
-			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.scrambled())
+			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.plus)
 			if c.view == awsKeyRebuilt {
-				c.runs = awsKeyRunCounts(normalize.ForDLP(c.source))
+				c.runs = awsKeyRunCounts(spacedForDLP(c.source))
 				c.rebuilt = awsKeyRunCounts(view)
 			}
 		}
@@ -128,9 +133,6 @@ func awsKeyRunCounts(text string) map[string]int {
 	return counts
 }
 
-// scrambled reports whether a key in scrambled letter case counts in the view.
-func (c *awsKeyContext) scrambled() bool { return c.view != awsKeyURLDecoded }
-
 type joinedRequestsKey struct{}
 
 // withJoinedRequests marks the scan of text put together from several requests.
@@ -145,27 +147,42 @@ func scansJoinedRequests(ctx context.Context) bool {
 	return joined
 }
 
+type joinedTextKey struct{}
+
+type joinedText struct{ text, source string }
+
+// WithJoinedText marks the scan of text put together from pieces, such as the
+// end of one message and the start of the next. A key that no piece holds needs
+// no edge there. A piece that holds a lookalike is judged on its own.
+func WithJoinedText(ctx context.Context, pieces ...string) context.Context {
+	return context.WithValue(ctx, joinedTextKey{}, joinedText{text: strings.Join(pieces, ""), source: strings.Join(pieces, "\n")})
+}
+
+func joinedTextFrom(ctx context.Context) joinedText {
+	joined, _ := ctx.Value(joinedTextKey{}).(joinedText)
+	return joined
+}
+
 // awsKeyIDsIn returns the key IDs that stand alone in text. Spaces, line breaks
 // and other characters a view deletes may split the key or stand beside it. So
 // may an escaped line break.
 //
 // A key in scrambled letter case counts only unbroken, and not beside the
-// punctuation of base64. A split key needs a digit, because words that follow
-// the name of a continent can add up to the length of a key. scrambled is false
-// where scrambled case doesn't count at all.
-func awsKeyIDsIn(text string, scrambled bool) map[string]struct{} {
+// punctuation of base64. A split ASIA key needs a digit, because words after
+// the name of a continent can add up to the length of a key.
+//
+// plus says that a space in text may have been a plus sign, which is no edge for
+// a key in scrambled case.
+func awsKeyIDsIn(text string, plus bool) map[string]struct{} {
 	var keys map[string]struct{}
-	spaced := normalize.ForDLP(strings.Map(func(r rune) rune {
-		if normalize.DroppedByDLP(r) {
-			return ' '
-		}
-		return r
-	}, text))
+	spaced := spacedForDLP(text)
 	joined := make([]byte, 0, len(spaced))
 	cut := make([]bool, len(spaced)+1)
+	space := make([]bool, len(spaced)+1) // the cut may have been a plus sign
 	for i := 0; i < len(spaced); {
 		if n := gapLen(spaced[i:]); n > 0 {
 			cut[len(joined)] = true
+			space[len(joined)] = plus && spaced[i] == ' '
 			i += n
 			continue
 		}
@@ -173,12 +190,13 @@ func awsKeyIDsIn(text string, scrambled bool) map[string]struct{} {
 		i++
 	}
 	cut[0], cut[len(joined)] = true, true
+	space[0], space[len(joined)] = false, false
 	for i := 0; i+awsKeyIDLen <= len(joined); i++ {
 		if joined[i]|0x20 != 'a' {
 			continue
 		}
 		end := i + awsKeyIDLen
-		if !isAWSKeyIDPrefix(string(joined[i:end])) || !standsAlone(string(joined[max(0, i-1):min(len(joined), end+1)]), min(i, 1), min(i, 1)+awsKeyIDLen, cut[i], cut[end]) {
+		if !isAWSKeyIDPrefix(string(joined[i:end])) || !standsAlone(string(joined[max(0, i-1):min(len(joined), end+1)]), min(i, 1), min(i, 1)+awsKeyIDLen, cut[i], cut[end], false) {
 			continue
 		}
 		split := false
@@ -186,7 +204,9 @@ func awsKeyIDsIn(text string, scrambled bool) map[string]struct{} {
 			split = split || cut[j]
 		}
 		id := string(joined[i:end])
-		if one := oneLetterCase(id); !split && (one || scrambled) || split && one && strings.ContainsAny(id, "0123456789") {
+		one := oneLetterCase(id)
+		if split && one && (strings.EqualFold(id[:awsKeyIDPrefixLen], "AKIA") || strings.ContainsAny(id, "0123456789")) ||
+			!split && (one || !space[i] && !space[end]) {
 			if keys == nil {
 				keys = make(map[string]struct{})
 			}
@@ -196,13 +216,24 @@ func awsKeyIDsIn(text string, scrambled bool) map[string]struct{} {
 	return keys
 }
 
+// spacedForDLP is ForDLP with a space for each character it would remove.
+func spacedForDLP(text string) string {
+	return normalize.ForDLP(strings.Map(func(r rune) rune {
+		if normalize.DroppedByDLP(r) {
+			return ' '
+		}
+		return r
+	}, text))
+}
+
 // standsAlone reports whether text[start:end] is made of letters and digits and
 // has an edge on both sides. left and right mark an edge the caller knows of.
 //
 // The ends of the text and punctuation are edges. A key in one letter case also
 // ends at a letter in the other case. A key in scrambled case has no such edge,
 // and the punctuation of base64 is none for it: random data looks like that.
-func standsAlone(text string, start, end int, left, right bool) bool {
+// plus says that a space may have been a plus sign.
+func standsAlone(text string, start, end int, left, right, plus bool) bool {
 	id := text[start:end]
 	for i := range len(id) {
 		if !isASCIIAlnum(id[i]) {
@@ -219,7 +250,7 @@ func standsAlone(text string, start, end int, left, right bool) bool {
 		case b >= 'A' && b <= 'Z':
 			return lower
 		}
-		return upper || lower || !isBase64Mark(b)
+		return upper || lower || !isBase64Mark(b) && !(plus && b == ' ')
 	}
 	return (left || start == 0 || edge(text[start-1])) && (right || end == len(text) || edge(text[end]))
 }
@@ -259,7 +290,7 @@ func oneLetterCase(id string) bool {
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that
 // stands alone. It is for scans of plain lines, which decode nothing.
-func HoldsAWSAccessKeyID(text string) bool { return len(awsKeyIDsIn(text, true)) > 0 }
+func HoldsAWSAccessKeyID(text string) bool { return len(awsKeyIDsIn(text, false)) > 0 }
 
 // IsAWSAccessIDPattern reports whether regex is the built-in AWS Access ID
 // pattern, which only finds candidates.

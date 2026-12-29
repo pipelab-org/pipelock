@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -71,5 +72,72 @@ func TestAWSKeyRebuiltDecoy(t *testing.T) {
 		if got := s.ScanTextForDLP(t.Context(), text); !hasAWSAccessIDMatch(got) {
 			t.Errorf("split key missed in %q", text)
 		}
+	}
+}
+
+// Scrambled case counts in decoded text too. Only a space that URL decoding may
+// have made from a plus sign is no edge for it.
+func TestAWSKeyEncodedScrambledCase(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := scrambleCase("AKIA" + "Q9W8E7R6T5Y4U3I2")
+	for text, want := range map[string]bool{
+		"%41" + key[1:]:                                true,
+		"id=%41" + key[1:] + "&x=1":                    true,
+		"&#65;" + key[1:]:                              true,
+		base64.StdEncoding.EncodeToString([]byte(key)): true,
+		base64.StdEncoding.EncodeToString([]byte("a " + key + " b")): true,
+		"%7A+" + key + "+b": false,
+	} {
+		if got := hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)); got != want {
+			t.Errorf("scan of %q found = %v, want %v", text, got, want)
+		}
+		if got := hasAWSAccessIDMatch(s.ScanTextForCoreDLP(t.Context(), text)); got != want {
+			t.Errorf("core scan of %q found = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Pieces that touch a key only because they were joined don't hide it, and a
+// lookalike inside one piece isn't found by joining it to another.
+func TestAWSKeyJoinedText(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	chance := strings.Repeat("xY7", 8) + "aKiA" + "q9W8e7R6t5Y4u3I2" + "Zz9"
+	for _, tc := range []struct {
+		name        string
+		left, right string
+		found       bool
+	}{
+		{"key split between pieces", "HELLO7" + key[:9], key[9:] + "9WORLD", true},
+		{"lookalike in the first piece", chance, "next", false},
+		{"lookalike in the second piece", "first", chance, false},
+		{"lookalike beside a split key", chance + " " + key[:9], key[9:], true},
+		{"whole key at the seam", "text", key, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			joined := WithJoinedText(t.Context(), tc.left, tc.right)
+			if got := hasAWSAccessIDMatch(s.ScanTextForDLP(joined, tc.left+tc.right)); got != tc.found {
+				t.Errorf("joined messages found = %v, want %v", got, tc.found)
+			}
+			if got := hasAWSAccessIDMatch(s.ScanTextForDLPWithProtocolSuffix(t.Context(), tc.left, tc.right)); got != tc.found {
+				t.Errorf("joined values found = %v, want %v", got, tc.found)
+			}
+		})
+	}
+}
+
+// A result that is clean on its own must not answer for the same text joined
+// from pieces.
+func TestAWSKeyCleanResultIsNotSharedWithJoins(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	left, right := "HELLO7"+"AKIA"+"Q9W8E", "7R6T5Y4U3I2"+"9WORLD"
+	ctx := cleanMemoContext()
+	if r := s.ScanRequestFieldForDLP(ctx, left+right, left+right); !r.Clean {
+		t.Fatalf("matches %+v", r.Matches)
+	}
+	if r := s.ScanRequestFieldForDLP(WithJoinedText(ctx, left, right), left+right, left+right); r.Clean {
+		t.Error("the remembered clean result hid a split key")
 	}
 }
