@@ -306,6 +306,22 @@ func TestWindowsEvidenceMissingFileIsNotExist(t *testing.T) {
 	}
 }
 
+// A directory in an evidence file's place is a finding. Win32 calls it access
+// denied, which would read as evidence that could not be inspected.
+func TestWindowsEvidenceReplacedByDirectoryIsAFinding(t *testing.T) {
+	directory, err := OpenEvidenceDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = directory.Close() }()
+	if err := os.Mkdir(filepath.Join(directory.Name(), "shard.jsonl"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openEvidenceFileIn(directory, "shard.jsonl"); err == nil || IsEvidenceUnavailable(err) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("directory in place of a file = %v, want a finding", err)
+	}
+}
+
 // Another start's probe holds the lock exclusively for a moment. A writer
 // waits for it; an offline ceremony still refuses at once.
 func TestWindowsEvidenceWriterWaitsForProbe(t *testing.T) {

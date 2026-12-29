@@ -826,9 +826,8 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 	fr := cfg.FlightRecorder
 	explicitV3 := fr.EffectiveReceiptFormat() == config.ReceiptFormatV3
 	if fr.RequireReceipts && !explicitV3 {
-		selected, err := v3.DirectoryHasV3(fr.Dir)
-		if err == nil && !selected {
-			if platformErr := requiredStorageSupport(); platformErr != nil {
+		if platformErr := requiredStorageSupport(); platformErr != nil {
+			if selected, err := v3.DirectoryHasV3(fr.Dir); err == nil && !selected {
 				return doctorReportCheck{
 					Name: "flight_recorder", Surface: doctorSurfaceConfig,
 					Status: doctorStatusFail, Configured: true, Detail: platformErr.Error(),

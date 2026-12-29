@@ -162,6 +162,11 @@ func openWindowsRelative(parent *os.File, name string, directory, readAccess boo
 		// file would read as damage. The Win32 code keeps that meaning.
 		var ntStatus windows.NTStatus
 		if errors.As(err, &ntStatus) {
+			// Win32 reports a directory in a file's place as access denied, which
+			// would downgrade replaced evidence to evidence that can't be read.
+			if ntStatus == windows.STATUS_FILE_IS_A_DIRECTORY {
+				return nil, errors.New("evidence path is a directory, not a regular file")
+			}
 			return nil, ntStatus.Errno()
 		}
 		return nil, err

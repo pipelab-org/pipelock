@@ -57,10 +57,17 @@ func TestPlatformLegacyRequiredReceiptDiagnostics(t *testing.T) {
 		t.Fatalf("check hid platform warning: %s", out.String())
 	}
 
-	// A folder that can't be inspected doesn't silence the warning.
+	// A folder that can't be inspected doesn't silence the warning or the failure.
 	blocked := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	unusable := config.Defaults()
+	unusable.FlightRecorder = cfg.FlightRecorder
+	unusable.FlightRecorder.Enabled = true
+	unusable.FlightRecorder.Dir = blocked
+	if finding := checkDoctorFlightRecorder(unusable); finding.Status != doctorStatusFail {
+		t.Fatalf("doctor hid an unusable folder: %+v", finding)
 	}
 	body = strings.Replace(body, fmt.Sprintf("%q", cfg.FlightRecorder.Dir), fmt.Sprintf("%q", blocked), 1)
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {

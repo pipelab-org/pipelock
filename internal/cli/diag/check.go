@@ -150,9 +150,8 @@ Examples:
 			}
 
 			if cfg.FlightRecorder.RequireReceipts && cfg.FlightRecorder.EffectiveReceiptFormat() != config.ReceiptFormatV3 {
-				selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir)
-				if selectErr != nil || !selected {
-					if platformErr := requiredStorageSupport(); platformErr != nil {
+				if platformErr := requiredStorageSupport(); platformErr != nil {
+					if selected, selectErr := v3.DirectoryHasV3(cfg.FlightRecorder.Dir); selectErr != nil || !selected {
 						_, _ = fmt.Fprintf(out, "\n  [WARNING] %s\n", platformErr)
 					}
 				}
