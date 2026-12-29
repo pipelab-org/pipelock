@@ -123,7 +123,7 @@ func TestScanRequestBodyEntropyWarnRoutePreservesFindingAndProvenance(t *testing
 	}
 
 	req.EntropyRoutePath = "/v1/files"
-	req.Body = strings.NewReader(fakeAPIKey() + opaqueHighEntropyBodyValue())
+	req.Body = strings.NewReader(fakeAPIKey() + "\n" + opaqueHighEntropyBodyValue())
 	_, withDLP := scanRequestBody(context.Background(), req)
 	if len(withDLP.DLPMatches) == 0 || withDLP.Action != config.ActionBlock {
 		t.Fatalf("route warning hid a stronger DLP finding: %+v", withDLP)
