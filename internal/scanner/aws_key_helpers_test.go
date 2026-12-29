@@ -48,6 +48,15 @@ func TestHeaderTextForDLP(t *testing.T) {
 	if got := HeaderNameForDLP("X-" + canonical(key)); got != "x-"+strings.ToLower(key) {
 		t.Errorf("name with a key was not lowered: %q", got)
 	}
+	if got := HeaderNameForDLP(canonical("X-%41" + key[1:])); got != "x-"+strings.ToLower(key) {
+		t.Errorf("escaped name = %q", got)
+	}
+	if name, value := HeaderPairForDLP(canonical("X-%41"+key[1:9]), key[9:]); name+value != "x-"+strings.ToLower(key) {
+		t.Errorf("escaped pair = %q %q", name, value)
+	}
+	if got := HeaderNameForDLP("X-%41-Request"); got != "X-%41-Request" {
+		t.Errorf("ordinary escaped name = %q", got)
+	}
 	if got := HeaderNameForDLP("X-Request-Id"); got != "X-Request-Id" {
 		t.Errorf("ordinary name changed: %q", got)
 	}

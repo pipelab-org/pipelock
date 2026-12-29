@@ -500,9 +500,12 @@ func oneLetterCase(id string) bool {
 
 // HeaderNameForDLP returns a header name as DLP should read it. Go rewrites the
 // letter case of a name to "Like-This", which makes a key in it look scrambled.
+// So does an escape in the name, which decodes to a letter in its own case.
 func HeaderNameForDLP(name string) string {
-	if lower := strings.ToLower(name); HoldsAWSAccessKeyID(lower) {
-		return lower
+	for _, text := range []string{name, resolveEscapes(name)} {
+		if lower := strings.ToLower(text); HoldsAWSAccessKeyID(lower) {
+			return lower
+		}
 	}
 	return name
 }
@@ -510,9 +513,11 @@ func HeaderNameForDLP(name string) string {
 // HeaderPairForDLP is HeaderNameForDLP for a name and value that are joined. A
 // key split between them would mix the name's new letter case with the value's.
 func HeaderPairForDLP(name, value string) (string, string) {
-	lowerName, lowerValue := strings.ToLower(name), strings.ToLower(value)
-	if HoldsAWSAccessKeyID(lowerName+lowerValue) && !HoldsAWSAccessKeyID(lowerName) && !HoldsAWSAccessKeyID(lowerValue) {
-		return lowerName, lowerValue
+	for _, pair := range [][2]string{{name, value}, {resolveEscapes(name), resolveEscapes(value)}} {
+		lowerName, lowerValue := strings.ToLower(pair[0]), strings.ToLower(pair[1])
+		if HoldsAWSAccessKeyID(lowerName+lowerValue) && !HoldsAWSAccessKeyID(lowerName) && !HoldsAWSAccessKeyID(lowerValue) {
+			return lowerName, lowerValue
+		}
 	}
 	return name, value
 }

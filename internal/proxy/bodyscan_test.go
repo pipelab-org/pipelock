@@ -3413,7 +3413,7 @@ func TestScanRequestHeaders_KeyInName(t *testing.T) {
 	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
-	for _, name := range []string{"X-" + "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "IOSFODNN7EXAMPLE", "X-" + "AKIA" + "IOSFODNN7EXAMPLE" + "-Id"} {
+	for _, name := range []string{"X-" + "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "IOSFODNN7EXAMPLE", "X-" + "AKIA" + "IOSFODNN7EXAMPLE" + "-Id", "X-%41" + "KIA" + "IOSFODNN7EXAMPLE"} {
 		headers := http.Header{}
 		headers.Set(name, "1")
 		if result := scanRequestHeaders(context.Background(), headers, cfg, sc); result == nil || result.Clean {
