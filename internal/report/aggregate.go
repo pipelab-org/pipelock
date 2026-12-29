@@ -15,31 +15,144 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+const (
+	categoryDLP               = "DLP / Exfiltration"
+	categoryRequestLimit      = "Request Limit"
+	categoryResponseScanning  = "Response Scanning"
+	categoryWebSocketScanning = "WebSocket Scanning"
+	categorySSRF              = "SSRF"
+	categoryMCPToolAbuse      = "MCP / Tool Abuse"
+	categorySessionAdaptive   = "Session / Adaptive Policy"
+	categoryDomainFronting    = "Domain Fronting"
+	categoryDomainPolicy      = "Domain Policy"
+	categoryKillSwitch        = "Kill Switch"
+	categoryEnforcement       = "Enforcement / Integrity"
+	categoryAgentHooks        = "Agent Hooks"
+	categoryOther             = "Other"
+)
+
 // categoryMap maps scanner names and event types to human-readable categories.
 var categoryMap = map[string]string{
-	"dlp":                  "DLP / Exfiltration",
-	"entropy":              "DLP / Exfiltration",
-	"subdomain_entropy":    "DLP / Exfiltration",
-	"path_entropy":         "DLP / Exfiltration",
-	"env_leak":             "DLP / Exfiltration",
-	"length":               "DLP / Exfiltration",
-	"databudget":           "DLP / Exfiltration",
-	"ratelimit":            "Request Limit",
-	"body_dlp":             "DLP / Exfiltration",
-	"header_dlp":           "DLP / Exfiltration",
-	eventAddressProtection: "DLP / Exfiltration",
-	"response_scan":        "Response Scanning",
-	"ws_scan":              "WebSocket Scanning",
-	"ssrf":                 "SSRF",
-	"chain_detection":      "MCP / Tool Abuse",
-	"policy":               "MCP / Tool Abuse",
-	"mcp_unknown_tool":     "MCP / Tool Abuse",
-	"sni_mismatch":         "Domain Fronting",
-	"blocklist":            "Domain Policy",
-	"allowlist":            "Domain Policy",
-	"scheme":               "Domain Policy",
-	"redirect":             "Domain Policy",
-	"kill_switch_deny":     "Kill Switch",
+	// DLP / Exfiltration
+	"dlp":                                   categoryDLP,
+	"core_dlp":                              categoryDLP,
+	"dlp_reverse_url":                       categoryDLP,
+	"entropy":                               categoryDLP,
+	"subdomain_entropy":                     categoryDLP,
+	"path_entropy":                          categoryDLP,
+	"body_entropy":                          categoryDLP,
+	"env_leak":                              categoryDLP,
+	"length":                                categoryDLP,
+	"databudget":                            categoryDLP,
+	"budget":                                categoryDLP,
+	"budget_truncated":                      categoryDLP,
+	"body_dlp":                              categoryDLP,
+	"header_dlp":                            categoryDLP,
+	"file_sentry_dlp":                       categoryDLP,
+	"redaction":                             categoryDLP,
+	"cross_request_entropy":                 categoryDLP,
+	"cross_request_fragment":                categoryDLP,
+	"cross_request_fragment_owner_mismatch": categoryDLP,
+	"cross_request_fragment_capacity":       categoryDLP,
+	"cross_request_entropy_exceeded":        categoryDLP,
+	"cross_request_dlp_match":               categoryDLP,
+	"cross_request_entropy_anomaly":         categoryDLP,
+	eventAddressProtection:                  categoryDLP,
+
+	// Request Limits & Capacity
+	"ratelimit":                    categoryRequestLimit,
+	"denial_of_wallet":             categoryRequestLimit,
+	"request_scan_inflight_budget": categoryRequestLimit,
+	"tunnel_capacity":              categoryRequestLimit,
+
+	// Response & Content Scanning
+	"response_scan":           categoryResponseScanning,
+	"core_response":           categoryResponseScanning,
+	"response_size":           categoryResponseScanning,
+	"shield_oversize":         categoryResponseScanning,
+	"response_scan_error":     categoryResponseScanning,
+	"tls_response_blocked":    categoryResponseScanning,
+	"sse_stream":              categoryResponseScanning,
+	"unscannable_passthrough": categoryResponseScanning,
+	"browser_shield":          categoryResponseScanning,
+	"browser_cache":           categoryResponseScanning,
+	"media_policy":            categoryResponseScanning,
+	"body_prompt_injection":   categoryResponseScanning,
+	"a2a_response":            categoryResponseScanning,
+
+	// WebSocket Scanning
+	"ws_scan":    categoryWebSocketScanning,
+	"ws_blocked": categoryWebSocketScanning,
+
+	// SSRF
+	"ssrf":          categorySSRF,
+	"core_ssrf":     categorySSRF,
+	"ssrf_metadata": categorySSRF,
+
+	// MCP / Tool Abuse & Agent Policy
+	"chain_detection":               categoryMCPToolAbuse,
+	"policy":                        categoryMCPToolAbuse,
+	"mcp_unknown_tool":              categoryMCPToolAbuse,
+	"mcp_tool_policy":               categoryMCPToolAbuse,
+	"mcp_tool_scanning":             categoryMCPToolAbuse,
+	"tool_scanning":                 categoryMCPToolAbuse,
+	"mcp_input":                     categoryMCPToolAbuse,
+	"mcp_input_dlp":                 categoryMCPToolAbuse,
+	"mcp_input_injection":           categoryMCPToolAbuse,
+	"mcp_input_inspection":          categoryMCPToolAbuse,
+	"mcp_header_dlp":                categoryMCPToolAbuse,
+	"mcp_header_injection":          categoryMCPToolAbuse,
+	"mcp_header_inspection":         categoryMCPToolAbuse,
+	"mcp_response_inspection":       categoryMCPToolAbuse,
+	"mcp_protocol":                  categoryMCPToolAbuse,
+	"mcp_redirect":                  categoryMCPToolAbuse,
+	"mcp_redirect_output_dlp":       categoryMCPToolAbuse,
+	"mcp_redirect_output_injection": categoryMCPToolAbuse,
+	"mcp_defer":                     categoryMCPToolAbuse,
+	"mcp_session_binding":           categoryMCPToolAbuse,
+	"frozen_tool":                   categoryMCPToolAbuse,
+	"provenance":                    categoryMCPToolAbuse,
+	"contract":                      categoryMCPToolAbuse,
+	"taint_policy":                  categoryMCPToolAbuse,
+	"mediation_envelope":            categoryMCPToolAbuse,
+	"a2a_scan":                      categoryMCPToolAbuse,
+	"a2a_card_signature":            categoryMCPToolAbuse,
+	"a2a_header":                    categoryMCPToolAbuse,
+	"git_protection":                categoryMCPToolAbuse,
+	"agent_identity":                categoryMCPToolAbuse,
+
+	// Adaptive / Session Policy
+	"session_anomaly":      categorySessionAdaptive,
+	"adaptive_enforcement": categorySessionAdaptive,
+	"session_deny":         categorySessionAdaptive,
+
+	// Domain Fronting / TLS
+	"sni_mismatch":           categoryDomainFronting,
+	"tls_handshake_error":    categoryDomainFronting,
+	"tls_authority_mismatch": categoryDomainFronting,
+
+	// Domain & Request Policy
+	"blocklist":            categoryDomainPolicy,
+	"allowlist":            categoryDomainPolicy,
+	"scheme":               categoryDomainPolicy,
+	"redirect":             categoryDomainPolicy,
+	"path_traversal":       categoryDomainPolicy,
+	"crlf_injection":       categoryDomainPolicy,
+	"request_policy":       categoryDomainPolicy,
+	"airlock":              categoryDomainPolicy,
+	"airlock_deny":         categoryDomainPolicy,
+	"reverse_proxy_submit": categoryDomainPolicy,
+
+	// Kill Switch
+	"kill_switch_deny": categoryKillSwitch,
+	"kill_switch":      categoryKillSwitch,
+
+	// Enforcement & Integrity
+	"scanner_unavailable":     categoryEnforcement,
+	"receipt_emission":        categoryEnforcement,
+	"receipt_emission_failed": categoryEnforcement,
+	"parser":                  categoryEnforcement,
+	"context":                 categoryEnforcement,
 }
 
 // Event types classified as blocks.
@@ -47,6 +160,7 @@ var blockEventTypes = map[string]bool{
 	"blocked":          true,
 	"ws_blocked":       true,
 	"kill_switch_deny": true,
+	"airlock_deny":     true,
 }
 
 // timingEventTypes are per-request timing records. They describe requests
@@ -424,7 +538,9 @@ func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact boo
 	}
 }
 
-// lookupCategory returns the category name for an event, checking scanner first, then event type.
+// lookupCategory returns the category name for an event, checking scanner first,
+// then event type. Every blocking or warning event resolves to a category so
+// category totals never silently drop recorded security events.
 func lookupCategory(ev *Event) string {
 	if ev.Scanner != "" {
 		if cat, ok := categoryMap[ev.Scanner]; ok {
@@ -433,6 +549,12 @@ func lookupCategory(ev *Event) string {
 	}
 	if cat, ok := categoryMap[ev.Event]; ok {
 		return cat
+	}
+	if ev.Protocol == "hook" {
+		return categoryAgentHooks
+	}
+	if isBlockEvent(ev) || isWarnEvent(ev) {
+		return categoryOther
 	}
 	return ""
 }
@@ -767,15 +889,21 @@ func buildDLPBreakdown(events []*Event) []DLPBreakdownEntry {
 		switch ev.Event {
 		case "blocked":
 			switch ev.Scanner {
-			case "dlp", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget":
+			case "dlp", "core_dlp", "dlp_reverse_url", "env_leak", "entropy", "subdomain_entropy", "path_entropy", "length", "databudget":
 				surface = surfaceURL
+			case eventBodyDLP, "body_entropy", eventAddressProtection:
+				surface = surfaceBody
+			case eventHeaderDLP:
+				surface = surfaceHeader
+			case "mcp_input_dlp", "mcp_header_dlp":
+				surface = surfaceMCPArgs
 			}
 		case eventBodyDLP:
 			surface = surfaceBody
 		case eventHeaderDLP:
 			surface = surfaceHeader
 		case "mcp_input":
-			if ev.Scanner == "mcp_input" || ev.Scanner == "" {
+			if ev.Scanner == "mcp_input" || ev.Scanner == "mcp_input_dlp" || ev.Scanner == "" {
 				surface = surfaceMCPArgs
 			}
 		case eventAddressProtection:
@@ -817,10 +945,12 @@ func buildTransportBreakdown(events []*Event) []TransportBreakdownEntry {
 
 	for _, ev := range events {
 
-		// Determine transport from event type or transport field.
+		// Determine transport from event type, protocol, or transport field.
 		transport := "HTTP Fetch" // default
 		switch {
-		case ev.Transport == "mcp":
+		case ev.Protocol == "hook":
+			transport = "Agent Hook"
+		case ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_"):
 			transport = "MCP"
 		case ev.Transport == "ws" || ev.Transport == "websocket":
 			transport = "WebSocket"

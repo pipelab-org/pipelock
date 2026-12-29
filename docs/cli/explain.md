@@ -53,14 +53,16 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests, MCP events with a request ID and tool calls that a [Claude Code](../guides/claude-code.md#claude-code-hooks-pretooluse) or [Cursor](../guides/cursor.md) hook refused. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Add `--last` to jump straight to the full explanation of the latest matching event (combine with `--blocked`, `--since`, `--until`, `--save-receipt`, or `--json`). Each entry has the result, a short reason and the ID. The list covers logged web requests, MCP events with a request ID and tool calls that a [Claude Code](../guides/claude-code.md#claude-code-hooks-pretooluse) or [Cursor](../guides/cursor.md) hook refused. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests
 pipelock explain event --blocked                              # recorded blocks, including replies
+pipelock explain event --blocked --last                       # explain the latest block directly
+pipelock explain event --blocked --last --save-receipt ev.json # export signed proof of latest block
 pipelock explain event --blocked --since 2h                   # blocks in the last two hours
 pipelock explain event --since 14:00 --until 15:00            # activity around a time
-pipelock explain event req-abc-123                            # explain one
+pipelock explain event req-abc-123                            # explain one (or unique short prefix)
 pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
 ```
 
@@ -90,8 +92,11 @@ The recorder must contain a matching v1 action receipt. Evidence-only v2 or v3 r
 
 `pipelock explain event <id>` looks up a past decision in a Pipelock JSONL audit
 log and explains the operator-facing reason. It matches `request_id` first,
-then `event_id` and `id`, and it uses the configured DLP rules when redacting
-untrusted log content before printing it.
+then `event_id`, `id`, `action_id`, and `defer_id`, and it uses the configured
+DLP rules when redacting untrusted log content before printing it. When no exact
+match exists, a unique prefix of at least 8 characters for `req-`/`act_`/`evt_`
+IDs (or 6 characters otherwise) resolves the event; ambiguous prefixes fail
+closed and list matching IDs so you can supply more characters.
 
 The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 

@@ -40,6 +40,7 @@ const (
 // recentEvent is one request in the recent-activity list.
 type recentEvent struct {
 	ID      string `json:"id"`
+	rawID   string
 	Time    string `json:"time,omitempty"`
 	Outcome string `json:"outcome"`
 	// Sent marks a request that reached its destination with no decision logged.
@@ -352,6 +353,7 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 		}
 		events = append(events, recentEvent{
 			ID:      sanitizer.field(id),
+			rawID:   id,
 			Time:    report.Time,
 			Outcome: outcome,
 			Sent:    explainEventSentWithoutDecision(report),
@@ -869,6 +871,9 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		_, _ = fmt.Fprintf(w, "\nExplain one:        pipelock explain event ID%s\n", lookupArg)
 		if !report.BlockedOnly {
 			_, _ = fmt.Fprintf(w, "Only blocks:        pipelock explain event --blocked%s\n", lookupArg)
+			_, _ = fmt.Fprintf(w, "Latest block:       pipelock explain event --blocked --last%s\n", lookupArg)
+		} else {
+			_, _ = fmt.Fprintf(w, "Latest block:       pipelock explain event --blocked --last%s\n", lookupArg)
 		}
 		if report.AllowedNotLogged {
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests.")

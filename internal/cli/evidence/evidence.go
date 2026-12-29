@@ -10,6 +10,7 @@ package evidence
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 
 	"github.com/spf13/cobra"
@@ -29,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/signingflag"
 )
 
@@ -62,7 +65,12 @@ const (
 	evidenceServeShutdownTimeout   = 5 * time.Second
 )
 
+// resolveInspectionConfig is a seam so tests never read the developer's own
+// saved config.
+var resolveInspectionConfig = cliutil.ResolveConfigForInspection
+
 type viewOptions struct {
+	configFile     string
 	receiptDir     string
 	sessionID      string
 	locationID     string
@@ -81,6 +89,10 @@ directory and render a static, self-contained HTML report. The report
 includes the four-line bounded scorecard, a receipt timeline, and
 per-receipt decision explanations.
 
+Without --receipt-dir, the command reads flight_recorder.dir from --config or
+the saved Pipelock config, and uses the configured recorder public key
+(<signing_key_path>.pub) as a trusted signer when --trusted-signer is omitted.
+
 No server, no persistence, no license required. For the multi-agent
 cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 		Args: cobra.NoArgs,
@@ -88,8 +100,10 @@ cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 			return runView(cmd, opts)
 		},
 	}
+	cmd.Flags().StringVarP(&opts.configFile, "config", "c", "",
+		"config file path (default: saved config when --receipt-dir is omitted)")
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "",
-		"flight-recorder evidence directory holding action receipts")
+		"flight-recorder evidence directory holding action receipts (default: flight_recorder.dir from config)")
 	cmd.Flags().StringVar(&opts.sessionID, "session", "",
 		"session ID to render; if omitted, chooses by recorded request time")
 	cmd.Flags().StringVar(&opts.locationID, "location", "", "location path relative to the evidence directory")
@@ -100,27 +114,75 @@ cross-agent evidence console, see the Pro/Enterprise dashboard.`,
 		"output file path; defaults to stdout")
 	cmd.Flags().StringVar(&opts.title, "title", "Pipelock Evidence Report",
 		"report title shown in the HTML output")
-	_ = cmd.MarkFlagRequired("receipt-dir")
 	return cmd
 }
 
+func resolveViewConfigAndSigners(opts viewOptions) (receiptDir string, trusted map[string]evidenceview.TrustedKey, note string, err error) {
+	trusted, err = signingflag.ParseTrustedSigners(opts.trustedSigners)
+	if err != nil {
+		return "", nil, "", err
+	}
+	receiptDir = strings.TrimSpace(opts.receiptDir)
+	if receiptDir != "" && strings.TrimSpace(opts.configFile) == "" {
+		return receiptDir, trusted, "", nil
+	}
+	resolved, resolveErr := resolveInspectionConfig(opts.configFile)
+	if resolveErr != nil {
+		return "", nil, "", resolveErr
+	}
+	if resolved == "" {
+		if receiptDir == "" {
+			return "", nil, "", errors.New("--receipt-dir required: pass --receipt-dir or --config with flight_recorder.dir (no saved config found)")
+		}
+		return receiptDir, trusted, "", nil
+	}
+	cfg, loadErr := config.LoadForAuditLookup(resolved)
+	if loadErr != nil {
+		return "", nil, "", cliutil.DiscoveredConfigError(opts.configFile, resolved, fmt.Errorf("config load error: %w", loadErr))
+	}
+	if receiptDir == "" {
+		if cfg.FlightRecorder.Dir == "" {
+			return "", nil, "", fmt.Errorf("--receipt-dir required: config %s has no flight_recorder.dir; pass --receipt-dir", resolved)
+		}
+		receiptDir = cfg.FlightRecorder.Dir
+	}
+	if len(opts.trustedSigners) == 0 && cfg.FlightRecorder.SigningKeyPath != "" {
+		pubPath := filepath.Clean(cfg.FlightRecorder.SigningKeyPath + ".pub")
+		pub, pubErr := signing.LoadPublicKey(pubPath)
+		if pubErr != nil {
+			note = fmt.Sprintf("pipelock: note: configured recorder public key %s could not be loaded (%v); signature authenticity will show as unverified unless --trusted-signer is supplied.\n", pubPath, pubErr)
+		} else {
+			keyHex := hex.EncodeToString(pub)
+			if trusted == nil {
+				trusted = make(map[string]evidenceview.TrustedKey, 1)
+			}
+			trusted[keyHex] = evidenceview.TrustedKey{
+				Source:         "configured-recorder-key",
+				ProvenanceKind: "file",
+				Location:       pubPath,
+			}
+		}
+	}
+	return receiptDir, trusted, note, nil
+}
+
 func runView(cmd *cobra.Command, opts viewOptions) error {
-	_, err := validateReceiptDir(opts.receiptDir)
+	receiptDir, trusted, keyNote, err := resolveViewConfigAndSigners(opts)
 	if err != nil {
 		return err
 	}
-	if err := receiptinput.Refuse(opts.receiptDir, "evidence view", "the evidence scorecard"); err != nil {
+	_, err = validateReceiptDir(receiptDir)
+	if err != nil {
 		return err
 	}
-	location, locationErr := recorder.ResolveEvidenceLocation(opts.receiptDir, opts.locationID)
+	if err := receiptinput.Refuse(receiptDir, "evidence view", "the evidence scorecard"); err != nil {
+		return err
+	}
+	location, locationErr := recorder.ResolveEvidenceLocation(receiptDir, opts.locationID)
 	if locationErr != nil {
 		return fmt.Errorf("resolve evidence location: %w", locationErr)
 	}
 	if err := receiptinput.Refuse(location.Dir, "evidence view", "the evidence scorecard"); err != nil {
-		return err
-	}
-	trusted, err := signingflag.ParseTrustedSigners(opts.trustedSigners)
-	if err != nil {
 		return err
 	}
 	sessionID, note, err := resolveSession(location, opts.sessionID)
@@ -144,6 +206,9 @@ func runView(cmd *cobra.Command, opts viewOptions) error {
 
 	if _, err = w.Write(html); err != nil {
 		return err
+	}
+	if keyNote != "" {
+		_, _ = fmt.Fprint(cmd.ErrOrStderr(), keyNote)
 	}
 	if note != "" {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), note)

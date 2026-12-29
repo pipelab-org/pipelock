@@ -139,7 +139,7 @@ func resolveOptions(opts options, proxyOverride, caOverride bool) (options, erro
 			return opts, fmt.Errorf("load --config: %w", err)
 		}
 		if cfg.Logging.RecordsBlockedToFile() {
-			opts.lookupCommand = "pipelock explain event --blocked --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
+			opts.lookupCommand = "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
 		}
 		if !proxyOverride {
 			host, port, err := net.SplitHostPort(cfg.FetchProxy.Listen)

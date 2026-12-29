@@ -174,6 +174,7 @@ func explainEventCmd() *cobra.Command {
 	var auditLog string
 	var jsonOutput bool
 	var blockedOnly bool
+	var lastEvent bool
 	var limit int
 	var receiptOut string
 	var since, until string
@@ -183,15 +184,20 @@ func explainEventCmd() *cobra.Command {
 		Short: "Show what Pipelock recently did, or explain one event by id",
 		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
 latest first, with each one's result, reason and id. Add --blocked to list the
-latest blocks, including withheld replies. Add --since and --until when you know
-roughly when something happened. The list also has tool calls that a Claude Code
-or Cursor hook refused. Hooks do not record the calls they allow.
+latest blocks, including withheld replies. Add --last to immediately explain
+the latest matching request (combine with --blocked, --since, --until, or
+--save-receipt). Add --since and --until when you know roughly when something
+happened. The list also has tool calls that a Claude Code or Cursor hook
+refused. Hooks do not record the calls they allow.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
-the operator-facing reason. The lookup matches request_id first, then event_id
-and id for adjacent JSONL event streams. For blocks, the report uses the
-recorded remediation hint when available. Missing hints and obsolete MCP
-response retry advice use the current guidance from pipelock explain.
+the operator-facing reason. The lookup matches request_id first, then event_id,
+id, action_id, and defer_id for adjacent JSONL event streams. When no exact match
+exists, a unique prefix of at least 8 characters for req-/act_/evt_ IDs (or 6
+characters otherwise) resolves the event; ambiguous prefixes fail closed and
+list matching candidates. For blocks, the report uses the recorded remediation
+hint when available. Missing hints and obsolete MCP response retry advice use
+the current guidance from pipelock explain.
 
 When several events share one request_id, the report describes the first block
 or, if none blocked, the first warning. If neither exists, it selects a request
@@ -212,6 +218,12 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 && lastEvent {
+				return errors.New("--last cannot be combined with an event id")
+			}
+			if lastEvent && cmd.Flags().Changed("limit") {
+				return errors.New("--last cannot be combined with --limit")
+			}
 			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit") || cmd.Flags().Changed("since") || cmd.Flags().Changed("until")) {
 				return errors.New("--blocked, --limit, --since and --until list recent requests; leave out the id to use them")
 			}
@@ -219,8 +231,8 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if err != nil {
 				return err
 			}
-			if len(args) == 0 && receiptOut != "" {
-				return errors.New("--save-receipt needs the id of one event; run 'pipelock explain event' to list ids")
+			if len(args) == 0 && !lastEvent && receiptOut != "" {
+				return errors.New("--save-receipt needs the id of one event or --last; run 'pipelock explain event' to list ids")
 			}
 			if limit < 1 || limit > recentEventsMaxLimit {
 				return fmt.Errorf("--limit must be between 1 and %d", recentEventsMaxLimit)
@@ -256,18 +268,31 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
-			if len(args) == 0 {
+			if len(args) == 0 && !lastEvent {
 				return runRecentEvents(cmd, recentEventsOptions{
 					logPath: logPath, explicitLog: auditLog != "", configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
 					limit: limit, window: window, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
-			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
+			var targetID string
+			if len(args) == 1 {
+				targetID = args[0]
+			} else {
+				recent, skipped, recentErr := readRecentEvents(logPath, 1, recentFilter{window: window, blockedOnly: blockedOnly}, sanitizer)
+				if recentErr != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, recentErr)
+				}
+				if len(recent) == 0 {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, noMatchingLastEventError(logPath, blockedOnly, window, skipped))
+				}
+				targetID = recent[0].rawID
+			}
+			lookup, err := lookupExplainEvent(logPath, targetID, sanitizer)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
 			if !lookup.found {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("audit event %q not found in %s", args[0], logPath))
+				return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("audit event %q not found in %s", targetID, logPath))
 			}
 			report := lookup.report
 			report.ConfigFile = cfgLabel
@@ -301,7 +326,8 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 		},
 	}
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
-	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies")
+	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list recent blocks, including withheld replies (or with --last, explain the latest block)")
+	cmd.Flags().BoolVar(&lastEvent, "last", false, "explain the latest matching event instead of listing recent requests")
 	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
 	cmd.Flags().StringVar(&since, "since", "", "list only what happened after this time: 2h, 14:30, 2026-03-01 or \"2026-03-01 14:30\" (local time)")
 	cmd.Flags().StringVar(&until, "until", "", "list only what happened before this time (same forms as --since)")
@@ -372,6 +398,129 @@ func scanExplainEvent(r io.Reader, id string) (explainEventLookup, error) {
 	return scanExplainEventWithSanitizer(r, id, sanitizer)
 }
 
+func noMatchingLastEventError(logPath string, blockedOnly bool, window eventWindow, skipped int) error {
+	what := "event"
+	if blockedOnly {
+		what = "blocked event"
+	}
+	where := logPath
+	if window.set() {
+		where = fmt.Sprintf("%s (%s)", logPath, window.String())
+	}
+	if skipped > 0 {
+		return fmt.Errorf("no readable %s found in %s (%d malformed or undated audit log line(s) skipped)", what, where, skipped)
+	}
+	return fmt.Errorf("no %s found in %s", what, where)
+}
+
+const (
+	explainEventMinPrefixLen       = 6
+	explainEventMinTypedPrefixLen  = 8
+	explainEventMaxAmbiguousListed = 5
+)
+
+func explainEventPrefixEligible(id string) bool {
+	for _, typed := range []string{"req-", "act_", "act-", "evt_", "evt-", "def_", "def-"} {
+		if strings.HasPrefix(id, typed) {
+			return len(id) >= explainEventMinTypedPrefixLen
+		}
+	}
+	return len(id) >= explainEventMinPrefixLen
+}
+
+type explainEventPrefixTracker struct {
+	eligible   bool
+	query      string
+	firstID    string
+	firstField string
+	corr       explainEventCorrelation
+	fallback   explainEventReport
+	multi      bool
+	ambiguous  []string
+	seen       map[string]bool
+	moreCount  int
+}
+
+func newExplainEventPrefixTracker(id string) explainEventPrefixTracker {
+	return explainEventPrefixTracker{
+		eligible: explainEventPrefixEligible(id),
+		query:    id,
+	}
+}
+
+func (p *explainEventPrefixTracker) noteAmbiguous(candidate string, sanitizer explainEventSanitizer) {
+	if p.seen == nil {
+		p.seen = map[string]bool{}
+		if p.firstID != "" {
+			p.seen[p.firstID] = true
+			p.ambiguous = append(p.ambiguous, sanitizer.field(p.firstID))
+		}
+	}
+	if p.seen[candidate] {
+		return
+	}
+	p.seen[candidate] = true
+	if len(p.ambiguous) < explainEventMaxAmbiguousListed {
+		p.ambiguous = append(p.ambiguous, sanitizer.field(candidate))
+	} else {
+		p.moreCount++
+	}
+}
+
+func (p *explainEventPrefixTracker) observeRequest(raw map[string]any, reqID string, sanitizer explainEventSanitizer) {
+	if !p.eligible || reqID == "" || !strings.HasPrefix(reqID, p.query) {
+		return
+	}
+	if p.firstID == "" {
+		p.firstID = reqID
+		p.firstField = explainEventIDRequest
+		p.corr.add(raw, sanitizer.field(reqID), sanitizer)
+		return
+	}
+	if p.firstID == reqID {
+		if !p.multi {
+			p.corr.add(raw, sanitizer.field(reqID), sanitizer)
+		}
+		return
+	}
+	p.multi = true
+	p.corr = explainEventCorrelation{}
+	p.noteAmbiguous(reqID, sanitizer)
+}
+
+func (p *explainEventPrefixTracker) observeFallback(raw map[string]any, sanitizer explainEventSanitizer) {
+	if !p.eligible {
+		return
+	}
+	for _, field := range []string{explainEventIDEvent, explainEventIDGeneric, "action_id", "defer_id"} {
+		val := eventFieldString(raw, field)
+		if val == "" || !strings.HasPrefix(val, p.query) {
+			continue
+		}
+		if p.firstID == "" {
+			p.firstID = val
+			p.firstField = field
+			p.fallback = buildExplainEventReport(raw, sanitizer.field(val), field, sanitizer)
+			return
+		}
+		if p.firstID == val {
+			return
+		}
+		p.multi = true
+		p.fallback = explainEventReport{}
+		p.noteAmbiguous(val, sanitizer)
+		return
+	}
+}
+
+func (p *explainEventPrefixTracker) ambiguousError(kind string) error {
+	extra := ""
+	if p.moreCount > 0 {
+		extra = fmt.Sprintf(" (and %d more)", p.moreCount)
+	}
+	return fmt.Errorf("ambiguous event id prefix %q matches multiple %s: %s%s; provide a longer prefix or full id", p.query, kind, strings.Join(p.ambiguous, ", "), extra)
+}
+
 func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEventSanitizer) (explainEventLookup, error) {
 	var out explainEventLookup
 	if id == "" {
@@ -381,10 +530,12 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 	const maxAuditLineBytes = 1 << 20
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
-		corr          explainEventCorrelation
-		fallback      explainEventReport
-		fallbackFound bool
-		skipped       int
+		corr           explainEventCorrelation
+		fallback       explainEventReport
+		fallbackFound  bool
+		skipped        int
+		reqPrefix      = newExplainEventPrefixTracker(id)
+		fallbackPrefix = newExplainEventPrefixTracker(id)
 	)
 	for {
 		lineBytes, tooLong, err := readExplainEventAuditLine(br, maxAuditLineBytes)
@@ -400,6 +551,20 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 					out.skippedLines = skipped
 				case fallbackFound:
 					out.report = fallback
+					out.found = true
+					out.skippedLines = skipped
+				case reqPrefix.multi:
+					return out, reqPrefix.ambiguousError("request IDs")
+				case reqPrefix.firstID != "":
+					out.report = reqPrefix.corr.finish(skipped)
+					out.report.Notes = append(out.report.Notes, fmt.Sprintf("matched %s by unique prefix %q", explainEventIDRequest, sanitizer.field(id)))
+					out.found = true
+					out.skippedLines = skipped
+				case fallbackPrefix.multi:
+					return out, fallbackPrefix.ambiguousError("event IDs")
+				case fallbackPrefix.firstID != "":
+					out.report = fallbackPrefix.fallback
+					out.report.Notes = append(out.report.Notes, fmt.Sprintf("matched %s by unique prefix %q", fallbackPrefix.firstField, sanitizer.field(id)))
 					out.found = true
 					out.skippedLines = skipped
 				default:
@@ -421,19 +586,26 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 			skipped++
 			continue
 		}
-		if eventFieldString(raw, explainEventIDRequest) == id {
+		reqID := eventFieldString(raw, explainEventIDRequest)
+		if reqID == id {
 			corr.add(raw, id, sanitizer)
 			continue
+		}
+		if corr.total == 0 && !fallbackFound {
+			reqPrefix.observeRequest(raw, reqID, sanitizer)
 		}
 		if fallbackFound {
 			continue
 		}
 		matchedField := matchedExplainEventFallbackID(raw, id)
-		if matchedField == "" {
+		if matchedField != "" {
+			fallback = buildExplainEventReport(raw, id, matchedField, sanitizer)
+			fallbackFound = true
 			continue
 		}
-		fallback = buildExplainEventReport(raw, id, matchedField, sanitizer)
-		fallbackFound = true
+		if corr.total == 0 && reqPrefix.firstID == "" && !reqPrefix.multi {
+			fallbackPrefix.observeFallback(raw, sanitizer)
+		}
 	}
 }
 

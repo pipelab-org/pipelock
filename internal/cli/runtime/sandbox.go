@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +28,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+// sandboxStderrIsTerminal is a seam so tests can verify interactive-only hints.
+var sandboxStderrIsTerminal = func() bool {
+	info, err := os.Stderr.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
 
 // SandboxCmd returns the sandbox cobra command.
 func SandboxCmd() *cobra.Command {
@@ -261,6 +268,16 @@ Examples:
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 				"pipelock: launching sandboxed process %v (workspace=%s, mode=%s)\n",
 				command, workspace, cfg.Mode)
+			if auditFile != "" && logger.RecordsBlocked() && sandboxStderrIsTerminal != nil && sandboxStderrIsTerminal() {
+				lookupCmd := "pipelock explain event --blocked --last --log " + cliutil.QuoteCommandArg(auditFile, runtime.GOOS)
+				if configFile != "" {
+					lookupCmd = "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(configFile, runtime.GOOS)
+				}
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
+					"pipelock: if a request fails with \"403 Forbidden\", Pipelock may have stopped it. To see why:\n  %s\n"+
+						"pipelock: OS or sandbox denials (permission errors or blocked direct connections) come from Landlock/seccomp/netns, not the proxy, and are not in the proxy audit log.\n",
+					lookupCmd)
+			}
 
 			// ProxyHandler: each connection from the sandboxed agent goes
 			// through pipelock's full scanner pipeline via an HTTP server

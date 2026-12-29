@@ -411,7 +411,7 @@ func TestLaunchTellsThePersonWhereToLook(t *testing.T) {
 			if err := cmd.Execute(); err != nil || !launched {
 				t.Fatalf("launched=%v err=%v", launched, err)
 			}
-			if got := strings.Contains(stderr.String(), "pipelock explain event --blocked --config "); got != tt.want || stdout.Len() != 0 {
+			if got := strings.Contains(stderr.String(), "pipelock explain event --blocked --last --config "); got != tt.want || stdout.Len() != 0 {
 				t.Fatalf("hint = %t, want %t\nstdout: %s\nstderr: %s", got, tt.want, stdout.String(), stderr.String())
 			}
 		})

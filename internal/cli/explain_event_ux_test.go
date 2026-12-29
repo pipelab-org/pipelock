@@ -1,0 +1,242 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+)
+
+func TestExplainEvent_LastFlag(t *testing.T) {
+	lines := []string{
+		`{"time":"2026-04-01T10:00:00Z","event":"blocked","method":"GET","url":"https://api.vendor.example/first","request_id":"req-019d0000-0000-7000-8000-000000000001","scanner":"blocklist","reason":"destination is on the blocklist"}`,
+		`{"time":"2026-04-01T10:01:00Z","event":"blocked","method":"POST","url":"https://api.vendor.example/second","request_id":"req-019d0000-0000-7000-8000-000000000002","scanner":"core_ssrf","reason":"private IP literal"}`,
+		`{"time":"2026-04-01T10:02:00Z","event":"allowed","method":"GET","url":"https://api.vendor.example/third","request_id":"req-019d0000-0000-7000-8000-000000000003","status_code":200}`,
+	}
+	log := writeAuditLines(t, lines...)
+
+	t.Run("latest overall", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "--last", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, out)
+		}
+		if rep.ID != "req-019d0000-0000-7000-8000-000000000003" || rep.Outcome != explainEventOutcomeAllowed {
+			t.Fatalf("got ID=%q outcome=%q, want third allowed event", rep.ID, rep.Outcome)
+		}
+	})
+
+	t.Run("latest blocked", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "--blocked", "--last", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, out)
+		}
+		if rep.ID != "req-019d0000-0000-7000-8000-000000000002" || rep.Outcome != explainEventOutcomeBlocked || rep.Scanner != "core_ssrf" {
+			t.Fatalf("got ID=%q outcome=%q scanner=%q, want second blocked event", rep.ID, rep.Outcome, rep.Scanner)
+		}
+	})
+
+	t.Run("latest blocked within window", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "--blocked", "--last", "--until", "2026-04-01T10:00:30Z", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, out)
+		}
+		if rep.ID != "req-019d0000-0000-7000-8000-000000000001" {
+			t.Fatalf("got ID=%q, want first blocked event in window", rep.ID)
+		}
+	})
+
+	t.Run("flag rejections", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"event", "req-019d0000", "--last", "--log", log},
+			{"event", "--last", "--limit", "5", "--log", log},
+		} {
+			if out, err := runExplainCmd(t, args...); err == nil {
+				t.Errorf("%v unexpectedly succeeded:\n%s", args, out)
+			}
+		}
+	})
+
+	t.Run("no matching blocked event", func(t *testing.T) {
+		allowedOnly := writeAuditLines(t, lines[2])
+		out, err := runExplainCmd(t, "event", "--blocked", "--last", "--log", allowedOnly)
+		if err == nil {
+			t.Fatalf("expected error when no blocked event exists, got:\n%s", out)
+		}
+		if !strings.Contains(err.Error(), "no blocked event found") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+
+	t.Run("malformed only log reports skipped lines", func(t *testing.T) {
+		badLog := writeAuditLines(t, "not-json")
+		_, err := runExplainCmd(t, "event", "--last", "--log", badLog)
+		if err == nil || !strings.Contains(err.Error(), "malformed or undated") {
+			t.Fatalf("expected malformed/undated error, got: %v", err)
+		}
+	})
+}
+
+func TestExplainEvent_LastSaveReceipt(t *testing.T) {
+	reqID := "req-019d5555-6666-7000-8000-000000000001"
+	blockedLine := strings.ReplaceAll(recentBlockedLine, `"req-no"`, `"`+reqID+`"`)
+	fx := newReceiptFixture(t, []receipt.EmitOpts{
+		{ActionID: "act-other", RequestID: "req-other", Verdict: config.ActionAllow},
+		{ActionID: "act-no", RequestID: reqID, Verdict: config.ActionBlock, Layer: "core_dlp"},
+	}, blockedLine)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"via --blocked --last", []string{"event", "--blocked", "--last", "--config", fx.cfgPath}},
+		{"via unique short prefix", []string{"event", "req-019d5555", "--config", fx.cfgPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "proof.json")
+			out, err := runExplainCmd(t, append(tc.args, "--save-receipt", outPath)...)
+			if err != nil {
+				t.Fatalf("save receipt failed: %v\n%s", err, out)
+			}
+			data, err := os.ReadFile(filepath.Clean(outPath))
+			if err != nil {
+				t.Fatalf("read saved receipt: %v", err)
+			}
+			rec, err := receipt.Unmarshal(data)
+			if err != nil {
+				t.Fatalf("unmarshal saved receipt: %v", err)
+			}
+			if err := receipt.VerifyWithKey(rec, fx.keyHex); err != nil {
+				t.Fatalf("verify saved receipt: %v", err)
+			}
+			if !strings.Contains(out, "pipelock verify-receipt") {
+				t.Errorf("expected verify-receipt hint in output:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestExplainEvent_ShortIDPrefix(t *testing.T) {
+	lines := []string{
+		`{"time":"2026-04-01T10:00:00Z","event":"tunnel_open","method":"CONNECT","target":"api.vendor.example:443","request_id":"req-019daabb-1111-7000-8000-000000000001"}`,
+		`{"time":"2026-04-01T10:00:01Z","event":"blocked","method":"POST","url":"https://api.vendor.example/upload","request_id":"req-019daabb-1111-7000-8000-000000000001","scanner":"blocklist","reason":"blocked host"}`,
+		`{"time":"2026-04-01T10:00:02Z","event":"blocked","method":"GET","url":"https://api.vendor.example/other","request_id":"req-019daabb-2222-7000-8000-000000000002","scanner":"core_ssrf","reason":"private IP"}`,
+		`{"time":"2026-04-01T10:00:03Z","event":"blocked","method":"GET","url":"https://api.vendor.example/exact","request_id":"req-019daabb","scanner":"allowlist","reason":"not allowlisted"}`,
+		`{"time":"2026-04-01T10:00:04Z","event":"blocked","method":"GET","url":"https://api.vendor.example/act","action_id":"act_99887766aabb","scanner":"blocklist","reason":"fallback match"}`,
+		`{"time":"2026-04-01T10:00:05Z","event":"blocked","method":"GET","url":"https://api.vendor.example/act2","action_id":"act_55443322ccdd","scanner":"blocklist","reason":"other action"}`,
+		`{"time":"2026-04-01T10:00:06Z","event":"blocked","method":"GET","url":"https://api.vendor.example/act3","action_id":"act_55443322eeff","scanner":"blocklist","reason":"ambiguous action"}`,
+	}
+	log := writeAuditLines(t, lines...)
+
+	t.Run("unique request_id prefix resolves and correlates all lines", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "req-019daabb-1111", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if rep.ID != "req-019daabb-1111-7000-8000-000000000001" {
+			t.Fatalf("ID = %q, want full request_id", rep.ID)
+		}
+		if rep.CorrelatedTotal != 2 || rep.CorrelatedBlocked != 1 {
+			t.Fatalf("correlated total=%d blocked=%d, want 2/1", rep.CorrelatedTotal, rep.CorrelatedBlocked)
+		}
+		if !strings.Contains(strings.Join(rep.Notes, "\n"), "matched request_id by unique prefix") {
+			t.Errorf("expected prefix match note, got notes=%v", rep.Notes)
+		}
+	})
+
+	t.Run("exact match always wins over longer prefixes", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "req-019daabb", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if rep.ID != "req-019daabb" || rep.Scanner != "allowlist" {
+			t.Fatalf("got ID=%q scanner=%q, want exact match allowlist", rep.ID, rep.Scanner)
+		}
+	})
+
+	t.Run("ambiguous request_id prefix fails closed with candidates", func(t *testing.T) {
+		noExact := writeAuditLines(t, lines[0], lines[1], lines[2])
+		_, err := runExplainCmd(t, "event", "req-019daabb", "--log", noExact)
+		if err == nil {
+			t.Fatal("expected ambiguity error")
+		}
+		for _, want := range []string{
+			"ambiguous event id prefix",
+			"req-019daabb-1111-7000-8000-000000000001",
+			"req-019daabb-2222-7000-8000-000000000002",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("short prefix below minimum fails closed as not found", func(t *testing.T) {
+		_, err := runExplainCmd(t, "event", "req-019", "--log", log)
+		if err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected not found for too-short prefix, got: %v", err)
+		}
+	})
+
+	t.Run("unique fallback action_id prefix resolves", func(t *testing.T) {
+		out, err := runExplainCmd(t, "event", "act_9988", "--json", "--log", log)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if rep.ID != "act_99887766aabb" || rep.MatchedField != "action_id" {
+			t.Fatalf("got ID=%q matched_field=%q", rep.ID, rep.MatchedField)
+		}
+	})
+
+	t.Run("ambiguous fallback action_id prefix fails closed", func(t *testing.T) {
+		_, err := runExplainCmd(t, "event", "act_5544", "--log", log)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous event id prefix") {
+			t.Fatalf("expected ambiguity error, got: %v", err)
+		}
+	})
+
+	t.Run("sanitizes secret-bearing ambiguous prefix candidates", func(t *testing.T) {
+		fakeKey := "AKIA" + "IOSFODNN7EXAMPLE"
+		secretLog := writeAuditLines(t,
+			`{"time":"2026-04-01T10:00:00Z","event":"blocked","request_id":"req-secr1111-`+fakeKey+`","scanner":"dlp"}`,
+			`{"time":"2026-04-01T10:00:01Z","event":"blocked","request_id":"req-secr1111-safe","scanner":"dlp"}`,
+		)
+		_, err := runExplainCmd(t, "event", "req-secr1111", "--log", secretLog)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguity error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), fakeKey) {
+			t.Fatalf("secret leaked in ambiguity error: %v", err)
+		}
+	})
+}

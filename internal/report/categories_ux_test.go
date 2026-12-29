@@ -1,0 +1,74 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package report
+
+import (
+	"testing"
+	"time"
+)
+
+func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T) {
+	base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	events := []Event{
+		{Time: base, Event: "blocked", Scanner: "core_dlp", URL: "https://api.vendor.example/1"},
+		{Time: base.Add(time.Second), Event: "blocked", Scanner: "core_ssrf", URL: "http://169.254.169.254/"},
+		{Time: base.Add(2 * time.Second), Event: "blocked", Scanner: "ssrf_metadata", URL: "http://169.254.169.254/latest"},
+		{Time: base.Add(3 * time.Second), Event: "blocked", Scanner: "mcp_tool_policy", Protocol: "mcp", Transport: "mcp_stdio"},
+		{Time: base.Add(4 * time.Second), Event: "blocked", Scanner: "mcp_input_dlp", Protocol: "mcp", Transport: "mcp_http"},
+		{Time: base.Add(5 * time.Second), Event: "blocked", Scanner: "taint_policy", URL: "https://api.vendor.example/2"},
+		{Time: base.Add(6 * time.Second), Event: "blocked", Scanner: "contract", URL: "https://api.vendor.example/3"},
+		{Time: base.Add(7 * time.Second), Event: "blocked", Scanner: "browser_shield", URL: "https://api.vendor.example/4"},
+		{Time: base.Add(8 * time.Second), Event: "blocked", Scanner: "path_traversal", URL: "https://api.vendor.example/../etc"},
+		{Time: base.Add(9 * time.Second), Event: "airlock_deny", Scanner: "airlock", URL: "https://api.vendor.example/5"},
+		{Time: base.Add(10 * time.Second), Event: "blocked", Protocol: "hook", Tool: "Bash"},
+		{Time: base.Add(11 * time.Second), Event: "blocked", Scanner: "future_unknown_scanner", URL: "https://api.vendor.example/6"},
+		{Time: base.Add(12 * time.Second), Event: "allowed", URL: "https://api.vendor.example/ok"},
+	}
+
+	r := Aggregate(events, Options{})
+	if r.Summary.Blocks != 12 {
+		t.Fatalf("Summary.Blocks = %d, want 12", r.Summary.Blocks)
+	}
+	catTotal := 0
+	cats := map[string]int{}
+	for _, c := range r.Categories {
+		catTotal += c.Count
+		cats[c.Name] = c.Count
+	}
+	if catTotal != r.Summary.Blocks+r.Summary.Warnings {
+		t.Fatalf("sum(Categories) = %d, want Blocks+Warnings = %d (cats=%v)", catTotal, r.Summary.Blocks+r.Summary.Warnings, cats)
+	}
+	for name, want := range map[string]int{
+		"DLP / Exfiltration": 1,
+		"SSRF":               2,
+		"MCP / Tool Abuse":   4,
+		"Response Scanning":  1,
+		"Domain Policy":      2,
+		"Agent Hooks":        1,
+		"Other":              1,
+	} {
+		if cats[name] != want {
+			t.Errorf("category %q = %d, want %d (all=%v)", name, cats[name], want, cats)
+		}
+	}
+
+	dlp := map[string]int{}
+	for _, entry := range r.DLPBreakdown {
+		dlp[entry.Surface] = entry.Blocks
+	}
+	if dlp["URL"] != 1 || dlp["MCP Arguments"] != 1 {
+		t.Errorf("DLPBreakdown = %+v, want URL=1 and MCP Arguments=1", r.DLPBreakdown)
+	}
+
+	transports := map[string]int{}
+	for _, entry := range r.TransportBreakdown {
+		transports[entry.Transport] = entry.Blocks
+	}
+	if transports["Agent Hook"] != 1 {
+		t.Errorf("TransportBreakdown Agent Hook = %d, want 1 (%+v)", transports["Agent Hook"], r.TransportBreakdown)
+	}
+	if transports["MCP"] != 2 {
+		t.Errorf("TransportBreakdown MCP = %d, want 2 (%+v)", transports["MCP"], r.TransportBreakdown)
+	}
+}
