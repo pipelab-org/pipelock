@@ -658,6 +658,12 @@ func (c *Config) LegacyAskWarnings() []Warning {
 			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block", "strip", or "warn"`,
 		})
 	}
+	if c.ResponseScanning.AskTimeoutSeconds > 0 && !c.ResponseScanning.askTimeoutDefaulted {
+		warnings = append(warnings, Warning{
+			Field:   "response_scanning.ask_timeout_seconds",
+			Message: `deprecated no-op (interactive traffic approval is retired); remove response_scanning.ask_timeout_seconds`,
+		})
+	}
 	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {
 		warnings = append(warnings, Warning{
 			Field:   "behavioral_baseline.deviation_action",

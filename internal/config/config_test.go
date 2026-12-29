@@ -3510,6 +3510,69 @@ func TestApplyDefaults_AskTimeoutPreserved(t *testing.T) {
 	}
 }
 
+func TestLegacyAskWarnings_AskTimeoutSeconds(t *testing.T) {
+	t.Run("omitted_timeout_with_ask_action_does_not_warn_on_timeout", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = ActionAsk
+		cfg.ResponseScanning.AskTimeoutSeconds = 0
+		cfg.ApplyDefaults()
+		cfg.ApplyDefaults() // idempotent across repeated normalization
+		if cfg.ResponseScanning.AskTimeoutSeconds != 30 {
+			t.Fatalf("AskTimeoutSeconds = %d, want 30", cfg.ResponseScanning.AskTimeoutSeconds)
+		}
+		var sawAction, sawTimeout bool
+		for _, w := range cfg.LegacyAskWarnings() {
+			if w.Field == "response_scanning.action" {
+				sawAction = true
+			}
+			if w.Field == "response_scanning.ask_timeout_seconds" {
+				sawTimeout = true
+			}
+		}
+		if !sawAction || sawTimeout {
+			t.Fatalf("warnings = %+v, want action warning only", cfg.LegacyAskWarnings())
+		}
+	})
+
+	t.Run("explicit_timeout_with_block_action_warns", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = ActionBlock
+		cfg.ResponseScanning.AskTimeoutSeconds = 15
+		cfg.ApplyDefaults()
+		var sawTimeout bool
+		for _, w := range cfg.LegacyAskWarnings() {
+			if w.Field == "response_scanning.ask_timeout_seconds" {
+				sawTimeout = true
+			}
+		}
+		if !sawTimeout {
+			t.Fatalf("expected response_scanning.ask_timeout_seconds warning, got %+v", cfg.LegacyAskWarnings())
+		}
+	})
+
+	t.Run("explicit_timeout_with_ask_action_warns_on_both", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = ActionAsk
+		cfg.ResponseScanning.AskTimeoutSeconds = 30
+		cfg.ApplyDefaults()
+		var sawAction, sawTimeout bool
+		for _, w := range cfg.LegacyAskWarnings() {
+			if w.Field == "response_scanning.action" {
+				sawAction = true
+			}
+			if w.Field == "response_scanning.ask_timeout_seconds" {
+				sawTimeout = true
+			}
+		}
+		if !sawAction || !sawTimeout {
+			t.Fatalf("warnings = %+v, want both action and ask_timeout_seconds", cfg.LegacyAskWarnings())
+		}
+	})
+}
+
 func TestApplyDefaults_ResponseScanningSizeExemptScanDefaults(t *testing.T) {
 	t.Parallel()
 

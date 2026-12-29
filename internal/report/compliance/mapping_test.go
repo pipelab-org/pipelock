@@ -100,6 +100,10 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 				if c.Status != StatusCovered || len(c.Features) != 2 || c.Features[0] != featureMCPToolPolicy || c.Features[1] != featureSandbox {
 					t.Errorf("owasp_agentic_top_10/ASI02 = (%q, %v)", c.Status, c.Features)
 				}
+			case frameworkOWASPAgenticTop10 + "/ASI06":
+				if !strings.Contains(c.Evidence, "attempts an MCP tools/call") || !strings.Contains(c.Limitation, "without proving the target is another agent or that the call was delivered") {
+					t.Errorf("owasp_agentic_top_10/ASI06 wording drifted: evidence=%q limitation=%q", c.Evidence, c.Limitation)
+				}
 			case frameworkOWASPAgenticTop10 + "/ASI09":
 				sawASI09 = true
 				if c.Status != StatusPartial || len(c.Features) != 2 || c.Features[0] != featureKillSwitch || c.Features[1] != featureMCPToolPolicy {

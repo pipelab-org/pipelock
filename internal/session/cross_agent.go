@@ -3,18 +3,20 @@
 
 package session
 
-// CrossAgentBoundary identifies the proxied surface over which a contaminated
-// session emits to another agent. These are the boundaries pipelock already
-// sees in-line; it does not correlate distinct network identities (that is the
-// Pro multi-agent layer).
+// CrossAgentBoundary identifies the proxied surface where a contaminated
+// session attempts an outbound A2A request or MCP tool call. These are the
+// boundaries pipelock already sees in-line; it does not correlate distinct
+// network identities (that is the Pro multi-agent layer) or prove that an MCP
+// tool target is another agent.
 type CrossAgentBoundary string
 
 const (
 	// CrossAgentBoundaryA2ARequest marks an outbound A2A request body emitted
 	// by a contaminated session to a peer agent.
 	CrossAgentBoundaryA2ARequest CrossAgentBoundary = "a2a_request"
-	// CrossAgentBoundaryMCPToolCall marks an outbound MCP tools/call emitted by
-	// a contaminated session to a tool/peer agent.
+	// CrossAgentBoundaryMCPToolCall marks an attempted outbound MCP tools/call
+	// on a contaminated session, recorded before downstream policy gates decide
+	// delivery and without asserting that the tool is another agent.
 	CrossAgentBoundaryMCPToolCall CrossAgentBoundary = "mcp_tool_call"
 )
 

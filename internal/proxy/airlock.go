@@ -386,8 +386,10 @@ func classifyHard(method, transport string, isTLSIntercepted bool) (bool, string
 		return false, "airlock: hard tier blocks client-to-server WebSocket writes"
 
 	case TransportMCP:
-		// MCP classification is delegated to the frozen tool registry.
-		// Return allowed here; callers check FrozenToolRegistry separately.
+		// MCP tools/call hard/drain airlock enforcement runs directly in
+		// applyMCPAirlockGate (internal/mcp/pipeline_gates.go), which blocks
+		// tools/call at hard tier. FrozenToolRegistry enforces tool-inventory
+		// freezes separately.
 		return true, ""
 
 	default:

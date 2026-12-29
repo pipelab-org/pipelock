@@ -54,9 +54,9 @@ func OWASPAgenticTop10() Framework {
 				Name:     "Memory & Context Poisoning",
 				Status:   StatusPartial,
 				Features: []string{featureResponseScanning, featureFlightRecorder, featureSessionProfiling, featureAdaptiveEnforcement},
-				Evidence: "Response scanning runs any wording rules that are on and the flight recorder preserves forensic evidence. Session taint propagates across the agent boundaries pipelock proxies: when a contaminated session emits an A2A request body or an MCP tool call, a cross_agent taint source is recorded on the session and hostile-level propagation raises adaptive-enforcement risk.",
+				Evidence: "Response scanning runs any wording rules that are on and the flight recorder preserves forensic evidence. When a contaminated session sends an A2A request body or attempts an MCP tools/call, Pipelock records a cross_agent taint source on that session before downstream policy gates decide delivery, and enforced or unreadable hostile-level observations raise adaptive-enforcement risk.",
 				// Honest scope: propagation is single-session, not cross-identity.
-				Limitation: "Wording rules match known phrases and are optional. Propagation is scoped to a single proxied session. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
+				Limitation: "Wording rules match known phrases and are optional. Cross-agent recording marks attempted MCP or A2A calls on one proxied session without proving the target is another agent or that the call was delivered. Correlating distinct sessions to one logical agent (the multi-agent layer) and contamination over agent-to-agent paths that never transit the proxy remain deployment concerns, not binary-enforced.",
 			},
 			{
 				ID:       "ASI07",

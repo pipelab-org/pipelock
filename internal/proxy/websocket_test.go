@@ -2527,9 +2527,26 @@ func TestWSRelayResponseTaint_DeduplicatesBySourceAndPromptState(t *testing.T) {
 		t.Fatalf("first source = %+v, want clean observation", risk.Sources[0])
 	}
 	for i, source := range risk.Sources[1:] {
-		if source.MatchReason != "prompt_injection_pattern" {
-			t.Fatalf("prompt source %d = %+v, want prompt match reason", i, source)
+		if source.MatchReason != string(session.FindingUnattributed) {
+			t.Fatalf("prompt source %d = %+v, want %q match reason", i, source, session.FindingUnattributed)
 		}
+	}
+
+	// Non-wording hostile findings (such as inspection_incomplete) must also
+	// deduplicate once recorded for the same WebSocket target URL.
+	relay.targetURL = "wss://third.vendor.example/events"
+	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingInspectionIncomplete}) {
+		t.Fatal("first inspection_incomplete observation unexpectedly denied")
+	}
+	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingInspectionIncomplete}) {
+		t.Fatal("duplicate inspection_incomplete observation unexpectedly denied")
+	}
+	risk = p.sessionMgrPtr.Load().GetOrCreate(key).RiskSnapshot()
+	if len(risk.Sources) != 4 {
+		t.Fatalf("response sources after non-wording dedup = %+v, want 4", risk.Sources)
+	}
+	if got := risk.Sources[3].MatchReason; got != string(session.FindingInspectionIncomplete) {
+		t.Fatalf("non-wording source MatchReason = %q, want %q", got, session.FindingInspectionIncomplete)
 	}
 }
 

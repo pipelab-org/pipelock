@@ -421,6 +421,7 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.ResponseScanning.Action == ActionAsk && c.ResponseScanning.AskTimeoutSeconds <= 0 {
 		c.ResponseScanning.AskTimeoutSeconds = 30
+		c.ResponseScanning.askTimeoutDefaulted = true
 	}
 	for i := range c.ResponseScanning.MCPServers {
 		c.ResponseScanning.MCPServers[i].Server = strings.TrimSpace(c.ResponseScanning.MCPServers[i].Server)

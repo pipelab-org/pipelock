@@ -83,7 +83,7 @@ Wraps the OpenClaw gateway connection with bidirectional scanning:
 - **Tool scanning** detects rug-pull drift and lookalike tool names
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)
 - **Chain detection** catches suspicious tool call sequences (read-then-exfil patterns)
-- **Session binding** checks calls against the session's recorded tool names and warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the proxy has recorded a list.
+- **Session binding** is off by default in standard presets (enabled in `configs/hostile-model.yaml`). When enabled, it checks calls against the session's recorded tool names and warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the proxy has recorded a list.
 
 ### Layer 2: HTTP Proxy (fetch and forward)
 

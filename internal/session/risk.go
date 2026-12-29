@@ -155,7 +155,7 @@ func (sr *SessionRisk) Observe(observation RiskObservation) {
 	if observation.PromptHit {
 		source.Level = maxTaintLevel(source.Level, TaintExternalHostile)
 		if source.MatchReason == "" {
-			source.MatchReason = "prompt_injection_pattern"
+			source.MatchReason = hostileMatchReason(kinds)
 		}
 	}
 
