@@ -45,6 +45,57 @@ func TestAWSKeySplitOverSSEEvents(t *testing.T) {
 	}
 }
 
+// The fields and data lines of an event are separate values. One beside a split
+// key must not hide where the key starts or ends, in one event or over several.
+func TestAWSKeySplitOverSSEValues(t *testing.T) {
+	sc, cfg := defaultStreamScanner(t)
+	t.Cleanup(sc.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	first, second := key[:9], key[9:]
+	stream := func(events ...string) string { return strings.Join(events, "\n\n") + "\n\n" }
+	for name, tc := range map[string]struct {
+		body  string
+		found bool
+	}{
+		"data after an event name":        {stream("event: NOISE\ndata: " + first + "\ndata: " + second), true},
+		"data after data":                 {stream("data: NOISE\ndata: " + first + "\ndata: " + second + "\ndata: NEXT"), true},
+		"data after a retry text":         {stream("retry: NOISE\ndata: " + first + "\ndata: " + second), true},
+		"data over two events":            {stream("data: NOISE\ndata: "+first, "data: "+second+"\ndata: NEXT", "data: more"), true},
+		"event and data":                  {stream("event: " + first + "\ndata: " + second + "\ndata: NEXT"), true},
+		"event and data around a retry":   {stream("retry: NOISE\nevent: " + first + "\ndata: " + second), true},
+		"event and data in the prefix":    {stream("event: " + key[:2] + "\ndata: " + key[2:] + "\ndata: NEXT"), true},
+		"event and data over two events":  {stream("event: "+first+"\nretry: 1500", "data: "+second+"\ndata: NEXT"), true},
+		"id and data":                     {stream("id: " + first + "\ndata: " + second + "\ndata: NEXT"), true},
+		"retry and data":                  {stream("retry: " + first + "\ndata: " + second + "\ndata: NEXT"), true},
+		"named events":                    {stream("event: MSG\ndata: "+first, "event: MSG\ndata: "+second), true},
+		"lowercase event and data":        {stream("event: " + strings.ToLower(first) + "\ndata: " + strings.ToLower(second) + "\ndata: next"), true},
+		"regions":                         {stream("event: ASIA\ndata: PACIFIC\ndata: OFFICES\ndata: NORTH", "data: Asia"), false},
+		"ordinary events":                 {stream("event: content_block_delta\ndata: kiarostami", "event: media\ndata: siamese cats"), false},
+		"inside longer values":            {stream("data: NOISE" + first + "\ndata: " + second + "NEXT"), false},
+		"start cut off from a longer run": {stream("data: "+strings.Repeat("X", 119)+first, "data: "+second+"\ndata: NEXT"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			settings := cfg.ResponseScanning.SSEStreaming
+			settings.Action = config.ActionBlock
+			var out bytes.Buffer
+			err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(tc.body), &out, nil, sc, &settings, GenericSSEScanOptions{})
+			if tc.found != errors.Is(err, ErrSSEStreamFinding) || !tc.found && err != nil {
+				t.Errorf("block: found = %v, want %v (err=%v)", errors.Is(err, ErrSSEStreamFinding), tc.found, err)
+			}
+			settings.Action = config.ActionWarn
+			warned := 0
+			err = ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader(tc.body), &out, nil, sc, &settings, GenericSSEScanOptions{OnFinding: func(error) { warned++ }})
+			want := 0
+			if tc.found {
+				want = 1 // reported once, not again by each later event
+			}
+			if err != nil || warned != want {
+				t.Errorf("warn: %d findings, want %d (err=%v)", warned, want, err)
+			}
+		})
+	}
+}
+
 // Only a delay in a retry field is left out of the joined view. Any other text
 // there could be the first half of a secret.
 func TestSSESecretSplitOverRetryAndData(t *testing.T) {

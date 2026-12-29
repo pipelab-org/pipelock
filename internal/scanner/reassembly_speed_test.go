@@ -356,6 +356,14 @@ func TestSharedDecodedCoreNormalization(t *testing.T) {
 	if len(shared.store.decodedMatches) != 5 {
 		t.Fatal("texts that may hold an AWS key ID shared a result")
 	}
+	// The same letters without the line breaks are no key, whatever is stored.
+	apart, together := "PREV\n"+plain+"\nNEXT", "PREV"+plain+"NEXT"
+	for _, text := range []string{apart, together, apart, together} {
+		found := len(shared.matchDecoded(decodedMatchKey{scanner: sc, text: text, encoding: encodingBase64, core: true}, nil)) > 0
+		if found != (text == apart) {
+			t.Fatalf("AWS key ID in %q found = %v", text, found)
+		}
+	}
 	// One normalization maps the base letter that mark removal exposes to the
 	// credential byte. The raw source and that output stay different cache keys.
 	raw := plain[:4] + "\u0401" + plain[5:]

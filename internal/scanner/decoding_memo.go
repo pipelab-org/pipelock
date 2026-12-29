@@ -1445,7 +1445,9 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	}
 	origText := key.text
 	isReceipt := memo != nil && memo.receiptDecodes == s
-	if !isReceipt && len(origText) >= binaryDeltaMinBytes && s.tryBinaryDeltaMatchClean(origText, key, memo) {
+	// A clean result from an ordinary scan is no proof for joined requests, where
+	// an AWS key ID may run into its neighbors.
+	if !isReceipt && !key.joinedRequests && len(origText) >= binaryDeltaMinBytes && s.tryBinaryDeltaMatchClean(origText, key, memo) {
 		return nil
 	}
 	normFor := func(t string) string {
@@ -1461,7 +1463,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		// The AWS key check is the exception. It needs the characters that
 		// normalization deletes, so a text that may hold a key keeps its own.
 		normalized = normFor(key.text)
-		if normalized == key.text || !mayHoldAWSKey(normalized) {
+		if normalized == key.text || !MayHoldAWSAccessKeyID(normalized) {
 			key.text = normalized
 			key.normalizedCore = true
 		}

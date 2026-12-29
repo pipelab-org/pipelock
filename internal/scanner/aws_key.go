@@ -438,8 +438,9 @@ func gapLen(text string) (n int, gap bool) {
 	return 1, false
 }
 
-// mayHoldAWSKey reports whether text holds the prefix of a key ID in any case.
-func mayHoldAWSKey(text string) bool {
+// MayHoldAWSAccessKeyID reports whether text holds the prefix of an AWS access
+// key ID in any letter case. It is a cheap first look.
+func MayHoldAWSAccessKeyID(text string) bool {
 	for i := 0; i+awsKeyIDPrefixLen <= len(text); i++ {
 		if text[i]|0x20 == 'a' && isAWSKeyIDPrefix(text[i:]) {
 			return true

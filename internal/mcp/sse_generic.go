@@ -165,6 +165,7 @@ func ScanGenericSSEStreamWithOptions(
 	reader := transport.NewSSEReader(body)
 	tails := newSSETailState()
 	rollingDLP, payloadDLP := tails.tail(), tails.tail()
+	var awsKeys sseAWSKeys
 	// The card views are padded by the same bytes as the text they mirror.
 	rollingCards, payloadCards := tails.tail(), tails.tail()
 	var tail string
@@ -498,6 +499,28 @@ func ScanGenericSSEStreamWithOptions(
 				} else {
 					return findingErr
 				}
+			}
+		}
+		// A value beside a split AWS key hides its edges in the joined text. Look
+		// for one between the values, unless a scan above already reported.
+		splitKeys := awsKeys.next(text, rollingText)
+		if len(splitKeys) > 0 && !skipTailDLP && !resetDLPTail && !resetPayloadTail {
+			var found scanner.TextDLPResult
+			for _, id := range splitKeys {
+				result, dropped := once.textDLP(id, "", false)
+				if err := checkSSEDLPContext(ctx); err != nil {
+					return err
+				}
+				droppedDLP.record(dropped)
+				found = mergeInputDLP(found, result)
+			}
+			if len(found.Findings()) > 0 {
+				findingErr := sseDLPFindingError(found.Findings(), "dlp")
+				if scanner.CardRunAction(found.Findings(), cfg.Action) != config.ActionWarn {
+					return findingErr
+				}
+				onFinding(findingErr)
+				resetDLPTail = true
 			}
 		}
 		resetNumberTail := false

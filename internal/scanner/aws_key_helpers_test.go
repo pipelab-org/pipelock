@@ -126,6 +126,8 @@ func TestAWSKeyInSharedDecodedTextKeepsLineBreaks(t *testing.T) {
 	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
 	ctx, release := WithSharedDecodes(t.Context())
 	defer release()
+	// One store for all of them, so a later text can meet an earlier result.
+	store := &sharedDecodes{}
 	for _, padding := range []string{"", strings.Repeat("ordinary words, ", 8)} {
 		for text, want := range map[string]bool{
 			"PREV\n" + key + "\nNEXT":                      true,
@@ -133,10 +135,13 @@ func TestAWSKeyInSharedDecodedTextKeepsLineBreaks(t *testing.T) {
 			"PREV" + key + "NEXT":                          false,
 			"id " + key + " ok":                            true,
 		} {
-			memo := &decodingMemo{shared: &sharedDecodes{}, scanCtx: ctx}
-			key := decodedMatchKey{scanner: s, text: padding + text, encoding: encodingBase64, core: true}
-			if got := hasAWSAccessIDMatch(TextDLPResult{Matches: memo.matchDecodedKey(key)}); got != want {
-				t.Errorf("decoded %q found = %v, want %v", padding+text, got, want)
+			for _, joined := range []bool{false, true, false} {
+				memo := &decodingMemo{shared: store, scanCtx: ctx, joinedRequests: joined}
+				key := decodedMatchKey{scanner: s, text: padding + text, encoding: encodingBase64, core: true}
+				// Text joined from several requests needs no edge.
+				if got := hasAWSAccessIDMatch(TextDLPResult{Matches: memo.matchDecodedKey(key)}); got != (want || joined) {
+					t.Errorf("decoded %q (joined requests %v) found = %v", padding+text, joined, got)
+				}
 			}
 			// Encoded text as a whole is matched more widely, never less.
 			encoded := "x " + base64.StdEncoding.EncodeToString([]byte(padding+text))
@@ -249,5 +254,26 @@ func TestAWSKeyDNSPayloadKeepsDistinctBoundaries(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("DNS payload inspection lost the split record key beside an identical name")
+	}
+}
+
+// A stream remembers that a long decoded text was clean. An ordinary clean scan
+// is no proof for text joined from several requests.
+func TestAWSKeyCleanStreamResultIsNoProofForJoinedRequests(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	text := strings.Repeat("X", 140) + key + "Z"
+	for _, core := range []bool{true, false} {
+		ctx, _, release := WithStreamSharedDecodes(t.Context())
+		shared := sharedDecodesFrom(ctx)
+		for _, joined := range []bool{false, false, true, false, true} {
+			memo := &decodingMemo{shared: shared, scanCtx: ctx, joinedRequests: joined}
+			got := hasAWSAccessIDMatch(TextDLPResult{Matches: memo.matchDecodedKey(decodedMatchKey{scanner: s, text: text, encoding: encodingBase64, core: core})})
+			if got != joined {
+				t.Errorf("core %v, joined requests %v: found = %v", core, joined, got)
+			}
+		}
+		release()
 	}
 }
