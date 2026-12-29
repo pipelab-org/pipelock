@@ -4,8 +4,11 @@
 package report
 
 import (
+	"bytes"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 )
 
 func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T) {
@@ -93,7 +96,6 @@ func TestLookupCategory_LocalProducerLabels(t *testing.T) {
 		"issuer_numeric_card_join_stale": categoryEnforcement,
 		"issuer_query_replay_stale":      categoryEnforcement,
 		"mcp_reset_authority":            categoryMCPToolAbuse,
-		"mediation_envelope_directory":   categoryMCPToolAbuse,
 		"response_memory":                categoryResponseScanning,
 		"session_capacity":               categoryRequestLimit,
 		"shield_oversize_scan_head":      categoryResponseScanning,
@@ -104,5 +106,34 @@ func TestLookupCategory_LocalProducerLabels(t *testing.T) {
 		if got := lookupCategory(&Event{Event: "blocked", Scanner: label}); got != want {
 			t.Errorf("%s = %q, want %q", label, got, want)
 		}
+	}
+}
+
+func TestGenerate_InformationalProxyEventsAreNotFindings(t *testing.T) {
+	var logs bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := audit.NewResourceLogContext("GET", "https://api.vendor.example")
+	logger.LogAnomaly(ctx, "tls_intercept", "TLS MITM interception active", 0)
+	logger.LogAnomaly(ctx, "mediation_envelope_directory", "well-known signature directory requested", 0)
+	logger.LogAnomaly(ctx, "authenticated_artifact", "official signed artifact verified before response release", 0)
+	logger.LogAnomaly(ctx, "shield_oversize_scan_head", "only a prefix was scanned", 0)
+	logger.LogBlocked(ctx, "authenticated_artifact", "artifact verification failed")
+	logger.Close()
+
+	r, err := Generate(&logs, ParseOptions{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Summary.Blocks != 1 || r.Summary.Warnings != 1 {
+		t.Errorf("got %d blocks and %d warnings, want one of each", r.Summary.Blocks, r.Summary.Warnings)
+	}
+	if len(r.Categories) != 1 || r.Categories[0].Name != categoryResponseScanning || r.Categories[0].Count != 2 {
+		t.Errorf("categories = %+v, want two response scanning findings", r.Categories)
+	}
+	if len(r.Evidence) != 2 {
+		t.Errorf("evidence = %d rows, want only the warning and block", len(r.Evidence))
 	}
 }

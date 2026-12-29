@@ -123,7 +123,6 @@ var categoryMap = map[string]string{
 	"contract":                      categoryMCPToolAbuse,
 	"taint_policy":                  categoryMCPToolAbuse,
 	"mediation_envelope":            categoryMCPToolAbuse,
-	"mediation_envelope_directory":  categoryMCPToolAbuse,
 	"mcp_reset_authority":           categoryMCPToolAbuse,
 	"tool_drift":                    categoryMCPToolAbuse,
 	"a2a_scan":                      categoryMCPToolAbuse,
@@ -187,6 +186,25 @@ var blockEventTypes = map[string]bool{
 // as traffic nor lists them as security evidence.
 var timingEventTypes = map[string]bool{
 	"intercept_http": true,
+}
+
+func isReportContextEvent(ev *Event) bool {
+	if timingEventTypes[ev.Event] {
+		return true
+	}
+	if ev.Event != "anomaly" || ev.Action != "" || ev.Score != 0 {
+		return false
+	}
+	// These proxy producers use LogAnomaly to record routine activity.
+	switch ev.Scanner {
+	case "tls_intercept":
+		return ev.Reason == "TLS MITM interception active"
+	case "mediation_envelope_directory":
+		return ev.Reason == "well-known signature directory requested"
+	case "authenticated_artifact":
+		return ev.Reason == "official signed artifact verified before response release"
+	}
+	return false
 }
 
 // Event types classified as allowed/informational traffic.
@@ -269,9 +287,8 @@ func aggregate(events []*Event, opts Options) *Report {
 		title = DefaultTitle
 	}
 
-	// Timing records describe requests that verdict events already count.
-	// Drop them once here so no summary, breakdown or evidence view sees them.
-	events = slices.DeleteFunc(events, func(ev *Event) bool { return timingEventTypes[ev.Event] })
+	// Keep context records out of all summaries, breakdowns and evidence.
+	events = slices.DeleteFunc(events, isReportContextEvent)
 
 	r := &Report{
 		Title:     title,
