@@ -172,17 +172,49 @@ func TestUpgrade_UnsafeManagedConfigRefusesBeforeMutation(t *testing.T) {
 
 const testUpgradeHeader = "# operator=1000 pipelock-proxy=990 pipelock-agent=991\n"
 
+func TestUpgrade_RefusesMismatchedListenerBeforeUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name, listener, want string
+	}{
+		{"changed", "fetch_proxy:\n  listen: 127.0.0.1:9444\n", "9444"},
+		{"omitted", "", "8888"},
+		{"blank", "fetch_proxy:\n  listen: \"\"\n", "8888"},
+		{"null", "fetch_proxy: null\n", "8888"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testUpgradeEnv(t)
+			cfg := "metrics_listen: 127.0.0.1:9091\n" + tc.listener
+			if err := writeFileAtomic(env.configPath, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFileAtomic(env.nftRulesPath, []byte(testUpgradeCustomHeader), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
+				t.Fatalf("unexpected command before port refusal: %s %v", name, args)
+				return "", 0, nil
+			}
+			err := runUpgrade(t.Context(), env, upgradeOpts{})
+			if !errors.Is(err, errUpgradeConfig) || !strings.Contains(err.Error(), "fetch_proxy.listen") ||
+				!strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "9432") {
+				t.Fatalf("expected mismatch naming both ports, got %v", err)
+			}
+		})
+	}
+}
+
+const testUpgradeCustomHeader = "# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=9432\n"
+
 func TestUpgrade_VerifiesInstalledProxyPort(t *testing.T) {
 	const metrics = "metrics_listen: 127.0.0.1:9091\n"
 	const custom = metrics + "fetch_proxy:\n  listen: 127.0.0.1:9432\n"
-	const customHeader = "# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=9432\n"
 	for _, tc := range []struct {
 		name, cfg, header, want string
 		drift                   bool
 	}{
 		{name: "legacy default", cfg: metrics, header: testUpgradeHeader, want: "contain verify"},
-		{name: "custom", cfg: custom, header: customHeader, want: "contain verify --port 9432"},
-		{name: "installed port changed during verify", cfg: custom, header: customHeader, want: "contain verify --port 9432", drift: true},
+		{name: "custom", cfg: custom, header: testUpgradeCustomHeader, want: "contain verify --port 9432"},
+		{name: "installed port changed during verify", cfg: custom, header: testUpgradeCustomHeader, want: "contain verify --port 9432", drift: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := testUpgradeEnv(t)
@@ -206,6 +238,10 @@ func TestUpgrade_VerifiesInstalledProxyPort(t *testing.T) {
 				if name == env.pipelockTarget && len(args) > 0 && args[0] == "contain" {
 					verify = append(verify, args...)
 					if tc.drift {
+						// Both still agree, but verification tested the original port.
+						if err := writeFileAtomic(env.configPath, []byte(metrics), 0o600); err != nil {
+							t.Fatal(err)
+						}
 						if err := writeFileAtomic(env.nftRulesPath, []byte(testUpgradeHeader), 0o600); err != nil {
 							t.Fatal(err)
 						}

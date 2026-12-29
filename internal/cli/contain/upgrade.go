@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -832,6 +833,19 @@ func preflightUpgradeManagedConfig(ctx context.Context, env *upgradeEnv) (int, e
 	}
 	if _, err := containServiceReadOnlyPaths(data, port); err != nil {
 		return 0, fmt.Errorf("validate managed config %s for containment: %w", configPath, err)
+	}
+	// An upgrade replaces the binary, not the installed namespace or its
+	// forwarder. A valid listener on a different port would strand the tools.
+	var cfg struct {
+		FetchProxy struct {
+			Listen string `yaml:"listen"`
+		} `yaml:"fetch_proxy"`
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return 0, fmt.Errorf("read managed listener in %s: %w", configPath, err)
+	}
+	if configured := configuredProxyPort(cfg.FetchProxy.Listen, port); configured != port {
+		return 0, fmt.Errorf("fetch_proxy.listen in %s uses port %d but containment uses %d. Restore the matching listener before upgrading", configPath, configured, port)
 	}
 
 	binaryHashBefore, err := env.hashFile(env.pipelockTarget)

@@ -2384,11 +2384,7 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	}
 	// The runtime owns listener validation. A known port mismatch would
 	// otherwise surface only after service and network changes.
-	listen := cfg.FetchProxy.Listen
-	if listen == "" {
-		listen = config.DefaultListen
-	}
-	if port := proxyListenerPort(listen, env.proxyPort); port != env.proxyPort {
+	if port := configuredProxyPort(cfg.FetchProxy.Listen, env.proxyPort); port != env.proxyPort {
 		return fmt.Errorf("contain install config preflight failed for %s: fetch_proxy.listen uses port %d but setup selected %d. Use --proxy-port %d or change fetch_proxy.listen to use port %d", displayPath, port, env.proxyPort, port, env.proxyPort)
 	}
 	if err := requireContainWritePaths(env, cfg, displayPath, opts.dryRun); err != nil {

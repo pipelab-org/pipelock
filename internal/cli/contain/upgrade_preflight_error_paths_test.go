@@ -50,6 +50,15 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 			wantErr: "parse installed proxy port",
 		},
 		{
+			name: "listener has the wrong type",
+			arrange: func(t *testing.T, env *upgradeEnv) {
+				if err := writeFileAtomic(env.configPath, []byte(safeConfig+"fetch_proxy:\n  listen: [invalid]\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "read managed listener",
+		},
+		{
 			name: "config violates the containment contract",
 			arrange: func(t *testing.T, env *upgradeEnv) {
 				if err := writeFileAtomic(env.configPath, []byte("metrics_listen: 10.20.0.20:9091\n"), 0o600); err != nil {

@@ -423,6 +423,15 @@ func effectiveProxyPort(mapping *yaml.Node, fallback int) int {
 	return proxyListenerPort(scalarValue(mappingValue(fetchProxy, "listen")), fallback)
 }
 
+// Match config normalization for both setup and upgrade. The deployed
+// binary still validates the syntax and range of an explicit listener.
+func configuredProxyPort(listen string, fallback int) int {
+	if listen == "" {
+		listen = config.DefaultListen
+	}
+	return proxyListenerPort(listen, fallback)
+}
+
 func proxyListenerPort(listen string, fallback int) int {
 	_, port, err := net.SplitHostPort(strings.TrimSpace(listen))
 	if err != nil {
