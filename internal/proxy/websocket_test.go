@@ -3819,7 +3819,7 @@ func TestWSProxy_CrossMessageDLP_AWSKeyFormat(t *testing.T) {
 			proxyAddr, proxyCleanup := setupWSProxy(t, nil)
 			defer proxyCleanup()
 			conn := dialWS(t, proxyAddr, backendAddr)
-			defer conn.Close() //nolint:errcheck // test
+			defer func() { _ = conn.Close() }()
 
 			if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(tc.first)); err != nil {
 				t.Fatal(err)
