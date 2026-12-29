@@ -3055,6 +3055,7 @@ func stepEnableSystemUnit() step {
 				if err := runSystemctlCleanupUnit(ctx, env, "stop", "pipelock"); err != nil {
 					return fmt.Errorf("stop pipelock during rollback: %w", err)
 				}
+				env.previousServiceStopped = wasActive
 			}
 			if err := runOrErr(ctx, env, "systemctl", "daemon-reload"); err != nil {
 				return fmt.Errorf("systemctl daemon-reload after restoring pipelock state: %w", err)

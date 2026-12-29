@@ -281,6 +281,7 @@ type installEnv struct {
 	serviceAuditLog          string
 	deferServiceRestart      bool
 	serviceRestartPending    bool
+	previousServiceStopped   bool // set when rollback stops a service that was running
 	serviceReadOnlyPaths     []string
 }
 

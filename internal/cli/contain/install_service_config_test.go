@@ -83,6 +83,56 @@ func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
 	}
 }
 
+func TestRollbackReportsPreviousServiceLeftStopped(t *testing.T) {
+	for _, tc := range []string{"restored", "companion changed", "unit restore failed"} {
+		t.Run(tc, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			manifest := filepath.Join(env.integrityDir, "manifest.json")
+			mustWriteFile(t, manifest, "{}\n")
+			if err := os.Chmod(manifest, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			seedProspectiveServiceBinary(t, env)
+			mustWriteFile(t, env.systemUnitPath, "earlier unit\n")
+			env.previousServiceUID, env.previousProxyUID = "1000", "988"
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			err := runInstallSteps(t.Context(), env, []step{
+				stepStagePipelockConfig(installOpts{configSource: src}),
+				stepWriteSystemUnit(),
+				stepEnableSystemUnit(),
+				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+					switch tc {
+					case "companion changed":
+						mustWriteFile(t, manifest, "changed during install\n")
+					case "unit restore failed":
+						env.rename = func(string, string) error { return errors.New("rename refused") }
+					}
+					return false, errors.New("late failure")
+				}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "late failure") {
+				t.Fatalf("install error = %v", err)
+			}
+			restored := tc == "restored"
+			if strings.Contains(err.Error(), "rollback incomplete") == restored {
+				t.Errorf("rollback result = %v", err)
+			}
+			if !runnerSawSystemctl(runner, "stop", "pipelock") {
+				t.Fatalf("replacement was not stopped: %v", runner.calls)
+			}
+			last := runner.calls[len(runner.calls)-1]
+			if restarted := argvFor(last.name, last.args...) == argvFor(testSystemctl, "restart", "pipelock"); restarted != restored {
+				t.Errorf("restarted after rollback = %t, want %t: %v", restarted, restored, runner.calls)
+			}
+			if warned := strings.Contains(out.String(), "left the previous pipelock service stopped"); warned == restored {
+				t.Errorf("stopped service warning = %t\n%s", warned, out)
+			}
+		})
+	}
+}
+
 func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	seedManagedConfig(t, env)
