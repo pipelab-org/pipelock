@@ -119,12 +119,16 @@ func TestNonRootEnforceFilesystemCanarySkipsAndRefusesLaunch(t *testing.T) {
 		if path == cfgPath {
 			return yamlText, nil
 		}
+		if path == defaultNFTRulesPath {
+			return []byte("# operator=1000 pipelock-proxy=967 pipelock-agent=966 proxy-port=8888\n"), nil
+		}
 		return nil, os.ErrNotExist
 	}
 	started := false
 	env := &probeEnv{
 		configPath:    cfgPath,
 		configDir:     configDir,
+		nftRulesPath:  defaultNFTRulesPath,
 		agentUserName: "pipelock-agent",
 		proxyUserName: "pipelock-proxy",
 		agentHome:     home,

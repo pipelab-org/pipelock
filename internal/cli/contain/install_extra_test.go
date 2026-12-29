@@ -402,8 +402,91 @@ func TestStepStopUserService_NoOpWhenNoOperator(t *testing.T) {
 	}
 }
 
+func TestStepStopUserService_DoesNotWakeUserManager(t *testing.T) {
+	for _, state := range []string{"inactive", "failed", "deactivating", "activating", ""} {
+		t.Run(state, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
+			// Contacting the bus can itself start the manager and its enabled services.
+			runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+			s := stepStopUserService()
+			applied, err := s.apply(t.Context(), env)
+			if err != nil || applied {
+				t.Fatalf("apply: %v, %v", applied, err)
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.calls) != 1 || containsArg(runner.calls[0].args, "--user") {
+				t.Fatalf("expected only the system manager query, got %+v", runner.calls)
+			}
+		})
+	}
+}
+
+func TestStepStopUserService_UnavailableManager(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lookupFails bool
+		code        int
+		err         error
+	}{
+		{name: "operator lookup", lookupFails: true},
+		{name: "failed status", code: 1},
+		{name: "command error", err: errors.New("manager unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			if tc.lookupFails {
+				env.lookupUser = func(string) (*user.User, error) {
+					return nil, errors.New("operator unavailable")
+				}
+			}
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", tc.code, tc.err)
+			applied, err := stepStopUserService().apply(t.Context(), env)
+			if err != nil || applied || !strings.Contains(out.String(), "Skipped checking the personal proxy") {
+				t.Fatalf("apply = %v, %v, output %q", applied, err, out)
+			}
+			for _, call := range runner.calls {
+				if containsArg(call.args, "--user") {
+					t.Fatalf("contacted the user manager: %v", call.args)
+				}
+			}
+		})
+	}
+}
+
+func TestStepStopUserService_RequiresActivePersonalService(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		code        int
+		err         error
+	}{
+		{name: "inactive", state: "inactive", code: 3},
+		{name: "failed query", state: "active", code: 1},
+		{name: "command error", state: "active", err: errors.New("bus unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+			runner.on("systemctl --user -M operator@.host is-active pipelock", tc.state+"\n", tc.code, tc.err)
+			s := stepStopUserService()
+			if applied, err := s.apply(t.Context(), env); err != nil || applied {
+				t.Fatalf("apply: %v, %v", applied, err)
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.calls) != 2 || !containsArg(runner.calls[1].args, "is-active") {
+				t.Fatalf("expected only state checks, got %+v", runner.calls)
+			}
+		})
+	}
+}
+
 func TestStepStopUserService_StopsWhenActive(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
 	// runCmd returns "active" for is-active.
 	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
 	s := stepStopUserService()

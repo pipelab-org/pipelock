@@ -20,6 +20,7 @@ import (
 
 func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
 	s := stepStopUserService()
 	applied, err := s.apply(context.Background(), env)

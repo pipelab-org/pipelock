@@ -57,6 +57,13 @@ func writeLaunchProperties(ctx context.Context, stdout io.Writer, env *probeEnv)
 	if err != nil {
 		return err
 	}
+	if profile.Mode == config.ContainmentFilesystemModeEnforce {
+		port, err := installedProxyPort(env.readFile, env.nftRulesPath)
+		if err != nil {
+			return err
+		}
+		env.port = port
+	}
 	lines, err := enforcedLaunchPropertyLines(ctx, env, in, profile)
 	if err != nil {
 		return err

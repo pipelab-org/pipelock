@@ -2030,6 +2030,24 @@ type nftRulesHeaderUIDs struct {
 	proxyPort   int
 }
 
+// installedProxyPort reads the same installed namespace port as reload-nft-rules.
+// Existing launchers pass no port to launch-properties. A service's current
+// listen address is not evidence of the port installed in the namespace.
+func installedProxyPort(readFile func(string) ([]byte, error), path string) (int, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read installed proxy port from %s: %w", path, err)
+	}
+	header, ok, err := parseNFTRulesHeaderUIDs(data)
+	if err != nil {
+		return 0, fmt.Errorf("parse installed proxy port from %s: %w", path, err)
+	}
+	if !ok {
+		return 0, fmt.Errorf("missing managed header in %s, cannot determine the installed proxy port", path)
+	}
+	return header.proxyPort, nil
+}
+
 func parseNFTRulesHeaderUIDs(data []byte) (nftRulesHeaderUIDs, bool, error) {
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)

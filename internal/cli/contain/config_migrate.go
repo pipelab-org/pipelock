@@ -413,18 +413,18 @@ func containmentLoopbackServicesFromMapping(root *yaml.Node) ([]config.Containme
 // passes here and is refused by the runtime. Reading the port out of the same
 // config being validated keeps every caller agreeing with the runtime.
 //
-// The passed port remains the fallback, because a config that omits
-// fetch_proxy.listen genuinely runs on the installer's port.
+// Use the caller's comparison port when the raw mapping has no usable
+// listener. Installation checks the defaulted runtime value separately.
 func effectiveProxyPort(mapping *yaml.Node, fallback int) int {
 	fetchProxy := getMappingPath(mapping, []string{"fetch_proxy"})
 	if fetchProxy == nil {
 		return fallback
 	}
-	listen := strings.TrimSpace(scalarValue(mappingValue(fetchProxy, "listen")))
-	if listen == "" {
-		return fallback
-	}
-	_, port, err := net.SplitHostPort(listen)
+	return proxyListenerPort(scalarValue(mappingValue(fetchProxy, "listen")), fallback)
+}
+
+func proxyListenerPort(listen string, fallback int) int {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(listen))
 	if err != nil {
 		return fallback
 	}

@@ -34,6 +34,22 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 			wantErr: "read managed config",
 		},
 		{
+			name: "installed rules missing",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.nftRulesPath += ".missing"
+			},
+			wantErr: "read installed proxy port",
+		},
+		{
+			name: "installed port is invalid",
+			arrange: func(t *testing.T, env *upgradeEnv) {
+				if err := writeFileAtomic(env.nftRulesPath, []byte("# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=0\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "parse installed proxy port",
+		},
+		{
 			name: "config violates the containment contract",
 			arrange: func(t *testing.T, env *upgradeEnv) {
 				if err := writeFileAtomic(env.configPath, []byte("metrics_listen: 10.20.0.20:9091\n"), 0o600); err != nil {
@@ -103,7 +119,7 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 			}
 			tt.arrange(t, env)
 
-			err := preflightUpgradeManagedConfig(context.Background(), env)
+			_, err := preflightUpgradeManagedConfig(context.Background(), env)
 			if err == nil {
 				t.Fatalf("preflight accepted a state it must refuse (%s)", tt.name)
 			}
@@ -125,7 +141,7 @@ func TestPreflightUpgradeManagedConfigAcceptsACompliantHost(t *testing.T) {
 	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
 		return "Config validation: OK", 0, nil
 	}
-	if err := preflightUpgradeManagedConfig(context.Background(), env); err != nil {
+	if _, err := preflightUpgradeManagedConfig(context.Background(), env); err != nil {
 		t.Fatalf("preflight refused a compliant host: %v", err)
 	}
 }
@@ -152,7 +168,7 @@ func TestPreflightUpgradeManagedConfigRefusesAConfigThatChangedMidCheck(t *testi
 		return "Config validation: OK", 0, nil
 	}
 
-	err := preflightUpgradeManagedConfig(context.Background(), env)
+	_, err := preflightUpgradeManagedConfig(context.Background(), env)
 	if err == nil {
 		t.Fatal("preflight accepted a config that changed during its own validation")
 	}
