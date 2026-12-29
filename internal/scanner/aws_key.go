@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"context"
-	"html"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -17,7 +16,7 @@ import (
 // code here decides which candidates have the format of an access key ID.
 //
 // AWS's IAM identifier reference names AKIA for access keys and ASIA for
-// temporary ones. The other prefixes in the pattern name users, groups, roles,
+// temporary ones. The reference also names prefixes for users, groups, roles,
 // policies and instance profiles, which are not credentials:
 // https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html
 // The examples AWS publishes are 20 characters long.
@@ -42,13 +41,14 @@ const (
 // without one accepts every candidate, so a proof that text is clean, or a join
 // that can't show its pieces, never misses a key.
 type awsKeyContext struct {
-	source  string
-	view    awsKeyView
-	plus    bool // URL decoding made the view, so a space may have been a plus sign
-	junk    bool // the view dropped malformed percent escapes
-	scanned bool
-	keys    map[string]struct{} // the key IDs in source
-	alnum   string              // the letters and digits of source, for a rebuilt view
+	source     string
+	view       awsKeyView
+	plus       bool // URL decoding made the view, so a space may have been a plus sign
+	junk       bool // the view dropped malformed percent escapes
+	scanned    bool
+	keys       map[string]struct{} // the key IDs in source
+	alnum      string              // the letters and digits of source, for a rebuilt view
+	sourceRuns map[string]struct{} // source candidates, including embedded ones
 }
 
 // withAWSKeySource returns p ready to judge candidates in a view of source,
@@ -80,11 +80,28 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 		switch encoding {
 		case encodingURL:
 			if source == IterativeDecode(decodes.awsJoinText) {
-				source, view = IterativeDecode(decodes.awsJoinSource), awsKeyRebuilt
+				marked := IterativeDecode(decodes.awsJoinSource)
+				if strings.ReplaceAll(marked, "\n", "") != strings.ReplaceAll(source, "\n", "") {
+					var ok bool
+					marked, ok = awsKeyDecodedJoin(decodes.awsJoinText, decodes.awsJoinSource, source, encoding)
+					if !ok {
+						return p
+					}
+				}
+				source, view = marked, awsKeyRebuilt
 			}
 		case encodingHTML:
-			if source == html.UnescapeString(decodes.awsJoinText) {
-				source, view = html.UnescapeString(decodes.awsJoinSource), awsKeyRebuilt
+			decodedJoin, _ := decodeHTMLEntitiesChecked(decodes.awsJoinText)
+			if source == decodedJoin {
+				marked, _ := decodeHTMLEntitiesChecked(decodes.awsJoinSource)
+				if strings.ReplaceAll(marked, "\n", "") != strings.ReplaceAll(source, "\n", "") {
+					var ok bool
+					marked, ok = awsKeyDecodedJoin(decodes.awsJoinText, decodes.awsJoinSource, source, encoding)
+					if !ok {
+						return p
+					}
+				}
+				source, view = marked, awsKeyRebuilt
 			}
 		}
 	}
@@ -94,6 +111,50 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 		pattern.awsKey.junk = encoding == encodingURL && changed
 	}
 	return pattern
+}
+
+// awsKeyDecodedJoin projects value boundaries through the existing escape
+// decoder. Inserting a newline inside an escape before decoding would stop the
+// escape from decoding. A boundary inside one decoded byte follows that byte.
+// Unknown mappings retain the conservative candidate check at the caller.
+func awsKeyDecodedJoin(text, marked, decoded, encoding string) (string, bool) {
+	offsets := keywordDecodeOffsets(text, decoded, encoding)
+	if offsets == nil {
+		return "", false
+	}
+	var gaps []int
+	at := 0
+	for i := range len(marked) {
+		if at < len(text) && marked[i] == text[at] {
+			at++
+			continue
+		}
+		if marked[i] != '\n' {
+			return "", false
+		}
+		gaps = append(gaps, at)
+	}
+	if at != len(text) {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(decoded) + len(gaps))
+	next := 0
+	for i, span := range offsets {
+		gap := false
+		for next < len(gaps) && gaps[next] <= span.start {
+			gap = true
+			next++
+		}
+		if gap {
+			b.WriteByte('\n')
+		}
+		b.WriteByte(decoded[i])
+	}
+	if next < len(gaps) {
+		b.WriteByte('\n')
+	}
+	return b.String(), true
 }
 
 // withAWSKeyTarget is withAWSKeySource for a URL view. pieces is empty for a
@@ -133,7 +194,7 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 		// Nobody can say how much of a malformed escape a receiver drops, so
 		// letters left over from one don't hide a key it was put into.
-		if c.junk && !strings.Contains(c.source, id) {
+		if c.junk && !c.sourceHasKey(id) {
 			return true
 		}
 		// A key that only decoding brought out isn't in the source at all, so
@@ -143,6 +204,22 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 		}
 	}
 	return false
+}
+
+// sourceHasKey indexes candidate-sized source runs once. A malformed-escape
+// view can contain many distinct embedded candidates; searching the full source
+// separately for each would make their rejection quadratic.
+func (c *awsKeyContext) sourceHasKey(id string) bool {
+	if c.sourceRuns == nil {
+		c.sourceRuns = make(map[string]struct{})
+		for i := 0; i+awsKeyIDLen <= len(c.source); i++ {
+			if isAWSKeyIDPrefix(c.source[i:]) {
+				c.sourceRuns[c.source[i:i+awsKeyIDLen]] = struct{}{}
+			}
+		}
+	}
+	_, ok := c.sourceRuns[id]
+	return ok
 }
 
 // addRebuilt adds the keys that stand alone once every character a rebuilt view

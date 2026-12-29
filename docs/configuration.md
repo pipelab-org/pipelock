@@ -1362,7 +1362,7 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 
 The last three limits describe plain text. Inside encoded text, and in text joined from several requests, Pipelock can also find an ID that doesn't stand alone.
 
-The IDs AWS gives users, roles, groups, policies and instance profiles (`AIDA`, `AROA`, `AGPA`, `ANPA`, `ANVA`, `AIPA`) aren't credentials and don't match. Words can still match when they start with "Asia" and come to exactly 20 characters, as one word or with a digit among them.
+The IDs AWS gives users, roles, groups, policies and instance profiles (`AIDA`, `AROA`, `AGPA`, `ANPA`, `ANVA`, `AIPA`) aren't credentials and don't match. The candidate pattern's `A3T` prefix is not matched either. Words can still match when they start with "Asia" and come to exactly 20 characters, as one word or with a digit among them.
 
 An access key ID can't sign a request without its secret access key. Pipelock refuses a lone ID anyway, because the secret may leave separately. It finds the secret key only beside a label such as `aws_secret_access_key`.
 

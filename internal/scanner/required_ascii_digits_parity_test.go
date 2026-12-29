@@ -261,7 +261,7 @@ func TestRequiredASCIIDigitFrozenSpanParity(t *testing.T) {
 				}
 			}
 			gotStart, gotEnd, gotOK := p.matchSpanInJoinedView(compacted, cleaned, offsets)
-			wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned, offsets)
+			wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned)
 			if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 				t.Fatalf("digit joined span differs for %q on %q", expression, compacted)
 			}
@@ -281,7 +281,7 @@ func TestRequiredASCIIDigitValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 	for _, source := range []string{"ordinary", "batch1", "batch00 batch11 batch22 batch33", "batch0 0 batch1 1 batch2 2 batch3 3"} {
 		compacted, offsets := compactTextDLPWhitespaceWithOffsets(source)
 		gotStart, gotEnd, gotOK := p.matchSpanInJoinedView(compacted, source, offsets)
-		wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source, offsets)
+		wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source)
 		if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 			t.Fatalf("digit validator parity differs for %q", source)
 		}

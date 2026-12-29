@@ -185,7 +185,7 @@ func TestRequiredEqualsCompiledSpanReferenceParity(t *testing.T) {
 					}
 				}
 				gotStart, gotEnd, gotOK := p.matchSpanInJoinedView(compacted, cleaned, offsets)
-				wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned, offsets)
+				wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, cleaned)
 				if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 					t.Fatalf("joined span differs for %s on %q", p.name, compacted)
 				}
@@ -210,7 +210,7 @@ func TestRequiredEqualsValidatorsKeepLaterAcceptedSpan(t *testing.T) {
 			wantStart, wantEnd, wantOK := referenceRequiredEqualsMatchSpanInView(p, compacted, source)
 			if joined {
 				gotStart, gotEnd, gotOK = p.matchSpanInJoinedView(compacted, source, offsets)
-				wantStart, wantEnd, wantOK = referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source, offsets)
+				wantStart, wantEnd, wantOK = referenceRequiredEqualsMatchSpanInJoinedView(p, compacted, source)
 			}
 			if gotStart != wantStart || gotEnd != wantEnd || gotOK != wantOK {
 				t.Fatalf("validator parity differs on %q (joined=%v)", source, joined)
@@ -314,6 +314,6 @@ func referenceRequiredEqualsMatchSpanInView(p *compiledPattern, text, source str
 	return 0, 0, false
 }
 
-func referenceRequiredEqualsMatchSpanInJoinedView(p *compiledPattern, text, source string, offsets []int) (start, end int, ok bool) {
+func referenceRequiredEqualsMatchSpanInJoinedView(p *compiledPattern, text, source string) (start, end int, ok bool) {
 	return referenceRequiredEqualsMatchSpanInView(p, text, source)
 }
