@@ -49,7 +49,10 @@ func comparisonReadError(source string, err error) error {
 	if errors.Is(err, receipt.ErrReceiptGroupUnavailable) {
 		return fmt.Errorf("%s: %w (check file access and storage, keep the complete group and try again)", source, receipt.ErrReceiptGroupUnavailable)
 	}
-	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged, errComparisonRecorder, errComparisonGroup} {
+	for _, reason := range []error{
+		context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged, errComparisonRecorder, errComparisonGroup,
+		errHistoryOverlap, errHistoryOmission, errHistoryMismatch,
+	} {
 		if errors.Is(err, reason) {
 			return fmt.Errorf("%s: %w", source, reason)
 		}

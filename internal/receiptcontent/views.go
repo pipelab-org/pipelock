@@ -147,6 +147,11 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 }
 
 func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector) (Report, error) {
+	return scanViews(ctx, det, p, cleanCache, false)
+}
+
+// scanViews runs every view, or with atomsOnly the first alone.
+func scanViews(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, atomsOnly bool) (Report, error) {
 	rep := Report{kind: p.kind}
 	if det == nil {
 		return rep, errors.New("receiptcontent: scan requires a detector")
@@ -188,7 +193,7 @@ func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanC
 			rep.Findings = append(rep.Findings, Finding{Contextual: contextual, View: ViewAtom, Paths: []string{a.Path}, Fields: []string{a.Field}, Pattern: pattern, Identity: a.Identity, Key: a.Kind == AtomKey})
 		}
 	}
-	if len(rep.Findings) > 0 {
+	if len(rep.Findings) > 0 || atomsOnly {
 		return rep, nil
 	}
 

@@ -5,6 +5,7 @@ package evidence
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -75,6 +76,44 @@ type evidenceDoctorReport struct {
 	// base, kept apart from the structural findings above: sequence and hash
 	// structure says nothing about whether one run continues another.
 	Continuity []doctorContinuity
+	// Runs holds the recorder sessions with a valid opening or closing receipt.
+	// A live proxy has no close yet.
+	Runs map[string]doctorRun
+}
+
+// doctorRun is what a session's own control receipts say about it.
+type doctorRun struct {
+	opened time.Time
+	closed bool
+}
+
+// addRuns merges what one location says about each session. A key change opens
+// the same session again, so the latest opening is kept, and a close in any
+// location counts.
+func (r *evidenceDoctorReport) addRuns(runs map[string]doctorRun) {
+	for session, run := range runs {
+		seen := r.Runs[session]
+		if run.opened.After(seen.opened) {
+			seen.opened = run.opened
+		}
+		seen.closed = seen.closed || run.closed
+		r.Runs[session] = seen
+	}
+}
+
+// Unfinished lists the sessions with no valid close, newest first, so a run
+// that was just killed is never behind old ones.
+func (r evidenceDoctorReport) Unfinished() []string {
+	var open []string
+	for session, run := range r.Runs {
+		if !run.closed {
+			open = append(open, session)
+		}
+	}
+	slices.SortFunc(open, func(a, b string) int {
+		return cmp.Or(r.Runs[b].opened.Compare(r.Runs[a].opened), strings.Compare(a, b))
+	})
+	return open
 }
 
 // doctorContinuity is the link-file check for one base in one location.
@@ -216,6 +255,7 @@ type evidenceDoctor struct {
 	escrowRefs       map[string][]doctorEntryRef
 	continuity       []doctorContinuity
 	skipContinuity   bool
+	runs             map[string]doctorRun // see evidenceDoctorReport.Runs
 }
 
 func doctorCmd() *cobra.Command {
@@ -230,6 +270,11 @@ receipt-chain sequence collisions, raw-escrow sidecar collisions, chain gaps,
 missing genesis records, and a receipt run that closed without its signed
 native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
+
+Runs with no recorded end are listed: the doctor read a signed opening and no
+valid close. A proxy that is still running has no close yet, so the list does
+not affect the verdict or exit status. In older logs where several runs share
+one session, one close counts for all of them.
 
 Restart continuity is reported separately. Each process run writes its own
 chain; a run may leave an optional signed link file naming the exact tail of
@@ -392,7 +437,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
 	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
-	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int)}
+	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int), Runs: make(map[string]doctorRun)}
 	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
 		epochDirs = append(epochDirs, location.Dir)
@@ -408,9 +453,11 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			escrowRefs:     make(map[string][]doctorEntryRef),
 			nativeRuns:     make(map[string]doctorNativeClaim),
 			nativeRead:     nativeRead,
+			runs:           make(map[string]doctorRun),
 			skipContinuity: epochManaged,
 		}
 		d.scan()
+		report.addRuns(d.runs)
 		report.Continuity = append(report.Continuity, d.continuity...)
 		report.FilesRead += d.filesRead
 		report.Findings = append(report.Findings, d.findings...)
@@ -463,6 +510,7 @@ func (d *evidenceDoctor) scanSnapshot(scan func()) {
 		// not publish findings assembled from different versions of its files.
 		d.findings = nil
 		d.omitted = nil
+		d.runs = nil
 		d.structuralDamage = false
 		d.readIncomplete = true
 		d.continuity = []doctorContinuity{{Dir: d.dir, Err: err.Error()}}
@@ -617,7 +665,8 @@ func (d *evidenceDoctor) scanJSONL(name string) {
 		// edited record whose hash field was left intact would otherwise be
 		// reported healthy whenever no later record happens to reference it.
 		computed := recorder.ComputeHash(entry)
-		if computed != entry.Hash {
+		entryHashMatches := computed == entry.Hash
+		if !entryHashMatches {
 			d.addFinding("entry_hash_mismatch", fmt.Sprintf(
 				"%s seq %d: stored hash %s does not match contents (computed %s)",
 				name, entry.Sequence, shortDoctorHash(entry.Hash), shortDoctorHash(computed)))
@@ -636,11 +685,11 @@ func (d *evidenceDoctor) scanJSONL(name string) {
 		if entry.RawRef != "" {
 			d.escrowRefs[entry.RawRef] = append(d.escrowRefs[entry.RawRef], ref)
 		}
-		d.scanReceiptEntry(name, entry)
+		d.scanReceiptEntry(name, entry, entryHashMatches)
 	}
 }
 
-func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
+func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry, entryHashMatches bool) {
 	switch entry.Type {
 	case "action_receipt":
 		raw, ok := rawEntryDetail(entry)
@@ -674,7 +723,11 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Hash:     hash,
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
-		d.noteNativeRun(entry.SessionID, r)
+		// The run list uses the session label from the containing entry.
+		// Keep auditing damaged entries without drawing run observations from them.
+		if d.noteNativeRun(entry.SessionID, r) && entryHashMatches {
+			d.noteRunEnd(entry.SessionID, r.ActionRecord)
+		}
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -789,35 +842,58 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 	}
 }
 
+// noteRunEnd records when a session opened and whether it closed. Files are not
+// read in the order they were written, so a close always counts. A key change
+// opens the same session again; its latest opening is kept.
+func (d *evidenceDoctor) noteRunEnd(session string, record receipt.ActionRecord) {
+	if d.runs == nil {
+		return
+	}
+	run := d.runs[session]
+	switch record.SessionControl.Kind {
+	case receipt.SessionControlOpen:
+		if record.Timestamp.After(run.opened) {
+			run.opened = record.Timestamp
+		}
+	case receipt.SessionControlClose:
+		run.closed = true
+	default:
+		return
+	}
+	d.runs[session] = run
+}
+
 // noteNativeRun records the run an open or close names after that receipt
 // passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
 // receipt re-signed with a different key is not caught here; use verify-receipt
-// with a trusted key.
-func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
+// with a trusted key. It returns whether the control passed its own checks. A
+// conflict with another claim is a finding, but it can come from a damaged copy,
+// so it does not decide what the run list shows.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) bool {
 	ctrl := r.ActionRecord.SessionControl
 	if ctrl == nil || d.nativeRuns == nil {
-		return
+		return false
 	}
 	// A heartbeat names no run to audit. One that carries another payload does,
 	// and must not hide it behind its kind.
 	if ctrl.Kind == receipt.SessionControlHeartbeat && ctrl.Heartbeat != nil && ctrl.Open == nil && ctrl.Close == nil {
-		return
+		return false
 	}
 	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
-		return
+		return false
 	}
 	run, shapeErr := nativeControlRun(ctrl)
 	if shapeErr != nil {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, shapeErr))
-		return
+		return false
 	}
 	// The run ID becomes a directory name. Any other form, including an empty
 	// one, would skip the audit or look in the wrong place and could pass for
 	// a run from before native evidence.
 	if r.ActionRecord.RunNonce != run || !ael.ValidRunID(run) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
-		return
+		return false
 	}
 	claim := d.nativeRuns[run]
 	if nativeClaimDisagrees(claim, ctrl.Kind, session, r) {
@@ -829,7 +905,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 			claim.closed = true
 		}
 		d.nativeRuns[run] = claim
-		return
+		return true
 	}
 	switch ctrl.Kind {
 	case receipt.SessionControlOpen:
@@ -846,6 +922,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		}
 	}
 	d.nativeRuns[run] = claim
+	return true
 }
 
 // nativeControlRun returns the run id from the one payload that matches kind.
