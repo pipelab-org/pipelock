@@ -273,9 +273,13 @@ Setup keeps new log entries and receipts. If an existing audit log or receipt st
 
 Setup leaves the user and group IDs on new files unchanged during recovery. If two accounts used the same receipt directory, the previous service may be unable to read the new receipts. A closing report or runtime snapshot can also replace an earlier file. Setup reports incomplete recovery if it can't restore the original owner's access to a replaced file. It gives the total for each directory tree and names the first few files. Before reusing a removed account's user or group ID, inspect any paths the installer warns about.
 
-If rollback can't restore the previous unit, binary, configuration or companion files, it skips the automatic restart. It also skips the restart if it can't undo an ownership or permission change under the configuration or data directory. The previous service might need a file there, such as its private CA key. Pipelock can be stopped or still running the new version. Check which account needs access to each reported path before changing permissions. After fixing the errors, run the commands in the warning.
+If rollback can't restore the previous unit, binary, configuration or companion files, it skips the automatic restart of the system service. It also skips that restart if it can't undo an ownership or permission change under the configuration or data directory. The previous service might need a file there, such as its private CA key. Setup can't tell which files it needs, so a failed repair on an unused file can also delay the restart.
 
-Systemd can accept a restart before the previous service finishes starting. Check `systemctl status pipelock` and try a request through the proxy. If the service exited, check `sudo journalctl -u pipelock` for the cause.
+The system service may be stopped or still running the new version. Check which account needs access to each reported path before changing permissions. After fixing the errors, run the commands in the warning. Check `systemctl status pipelock` and, if the service exited, `sudo journalctl -u pipelock`.
+
+If setup stopped your personal Pipelock service, recovery tries to start it again separately. It can be running even when setup reports `rollback incomplete`. Check `systemctl --user is-active pipelock` from the account that ran it.
+
+Systemd can accept a restart before a service is ready. Try a request through the proxy to confirm it works.
 
 After `contain rollback` keeps the data, the saved record of operator access can outlast the permission itself. Before granting access again, setup checks for the operator's named entry on the data directory. If removal cleared that entry, a failed reinstall revokes the new grant. The installer doesn't take a snapshot of the host's access control lists. Masks and default entries can remain after removal of the operator's grant.
 
