@@ -146,3 +146,27 @@ func TestExplainEvent_ResponseRefusalSummary(t *testing.T) {
 		})
 	}
 }
+
+// These refusals can end a stream partway, so the text must not say that the
+// whole response was withheld or that the request was not sent.
+func TestExplainEvent_StoppedResponse(t *testing.T) {
+	log := writeAuditLines(t,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"`+scanner.AuditResponseScanError+`","reason":"response scan failed: response read error","request_id":"scan","time":"2026-03-01T09:30:00Z"}`,
+		`{"event":"blocked","method":"GET","url":"https://api.vendor.example","scanner":"`+scanner.AuditResponseReceiptFailed+`","reason":"receipt emission failed","request_id":"receipt","time":"2026-03-01T09:31:00Z"}`,
+	)
+	recent := recentJSON(t, "--log", log, "--blocked")
+	if len(recent.Events) != 2 {
+		t.Fatalf("recent events = %+v", recent.Events)
+	}
+	for _, event := range recent.Events {
+		out, err := runExplainCmd(t, "event", event.ID, "--log", log, "--json")
+		var report explainEventReport
+		if err != nil || json.Unmarshal([]byte(out), &report) != nil {
+			t.Fatalf("explain event %s err=%v:\n%s", event.ID, err, out)
+		}
+		if report.NotSent || !strings.Contains(report.Summary, "stopped a response") || !strings.Contains(report.Summary, "may already have reached the client") ||
+			!strings.Contains(event.Summary, "response stopped: ") {
+			t.Fatalf("%s: summary = %q, recent = %q, not sent = %v", event.ID, report.Summary, event.Summary, report.NotSent)
+		}
+	}
+}

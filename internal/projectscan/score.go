@@ -3,7 +3,8 @@
 
 package projectscan
 
-// computeScore calculates a security score from 0-100.
+// computeScore calculates a security score. A suggested config has no request
+// limit, so none is credited and the most it can reach is 95.
 // nil config means "unprotected" (no pipelock at all).
 func computeScore(cfg *SuggestCfg) int {
 	if cfg == nil {
@@ -29,9 +30,6 @@ func computeScore(cfg *SuggestCfg) int {
 
 	// Entropy analysis active (+10)
 	score += 10
-
-	// Rate limiting active (+5)
-	score += 5
 
 	// Git protection (+5)
 	if cfg.GitEnabled {

@@ -18,9 +18,9 @@ func TestComputeScore_GenericNoGit(t *testing.T) {
 	}
 	score := computeScore(cfg)
 	// Should get everything except git (5) and MCP (10)
-	// 20+15+15+10+10+10+5 = 85
-	if score != 85 {
-		t.Errorf("computeScore(generic, no git) = %d, want 85", score)
+	// 20+15+15+10+10+10 = 80
+	if score != 80 {
+		t.Errorf("computeScore(generic, no git) = %d, want 80", score)
 	}
 }
 
@@ -30,9 +30,9 @@ func TestComputeScore_GenericWithGit(t *testing.T) {
 		GitEnabled: true,
 	}
 	score := computeScore(cfg)
-	// 85 + 5 (git) = 90
-	if score != 90 {
-		t.Errorf("computeScore(generic, git) = %d, want 90", score)
+	// 80 + 5 (git) = 85
+	if score != 85 {
+		t.Errorf("computeScore(generic, git) = %d, want 85", score)
 	}
 }
 
@@ -42,9 +42,9 @@ func TestComputeScore_ClaudeCode(t *testing.T) {
 		GitEnabled: true,
 	}
 	score := computeScore(cfg)
-	// 90 + 10 (MCP) = 100
-	if score != 100 {
-		t.Errorf("computeScore(claude-code, git) = %d, want 100", score)
+	// 85 + 10 (MCP) = 95
+	if score != 95 {
+		t.Errorf("computeScore(claude-code, git) = %d, want 95", score)
 	}
 }
 
@@ -54,8 +54,8 @@ func TestComputeScore_CursorWithGit(t *testing.T) {
 		GitEnabled: true,
 	}
 	score := computeScore(cfg)
-	// 90 + 10 (MCP for cursor) = 100
-	if score != 100 {
-		t.Errorf("computeScore(cursor, git) = %d, want 100", score)
+	// 85 + 10 (MCP for cursor) = 95
+	if score != 95 {
+		t.Errorf("computeScore(cursor, git) = %d, want 95", score)
 	}
 }

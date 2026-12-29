@@ -49,6 +49,58 @@ func TestYAMLProducesLoadableConfigForEveryPreset(t *testing.T) {
 	}
 }
 
+// Every preset and the guide show a strict agent profile. Someone who turns one
+// on must get a config that starts, also over a base with no request limit.
+func TestStrictAgentExamplesLoad(t *testing.T) {
+	t.Parallel()
+	load := func(t *testing.T, text string) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range All {
+		t.Run(name, func(t *testing.T) {
+			data, err := YAML(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, example, found := strings.Cut(string(data), "\n# agents:\n")
+			example, after, ended := strings.Cut(example, "\n\n")
+			if !found || !ended || !strings.Contains(example, "mode: strict") {
+				t.Fatal("no strict agent example")
+			}
+			example = strings.ReplaceAll("\n"+example, "\n# ", "\n")
+			load(t, before+"\nagents:"+example+"\n\n"+after)
+		})
+	}
+	t.Run("guide", func(t *testing.T) {
+		base, err := YAML(config.ModeBalanced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		guide, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "configuration.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		examples := 0
+		for _, block := range strings.Split(string(guide), "```yaml\nagents:")[1:] {
+			block, _, _ = strings.Cut(block, "```")
+			if strings.Contains(block, "mode: strict") {
+				examples++
+				load(t, string(base)+"\nagents:"+block)
+			}
+		}
+		if examples < 3 {
+			t.Fatalf("found %d strict examples, want at least 3", examples)
+		}
+	})
+}
+
 func TestConfigAcceptsEveryPreset(t *testing.T) {
 	t.Parallel()
 

@@ -10,10 +10,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -21,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -608,6 +611,107 @@ func TestReverseEarlyRefusalsKeepAgentAndTag(t *testing.T) {
 			resp := httptest.NewRecorder()
 			rp.ServeHTTP(resp, req)
 			requireRefusalFields(t, sink, resp.Code, tc.scanner, profile, !tc.closeScanner)
+		})
+	}
+}
+
+// An intercepted request is refused when the live cross-request policy is gone.
+func TestInterceptMissingCrossRequestPolicyIsLogged(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+	cfg.CrossRequestDetection.Enabled = true
+	cfg.CrossRequestDetection.EntropyBudget.Enabled = true
+	logger, logs, _ := identityAuditLogger(t)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	p.ceeAdmissionLocked = func() { p.cfgPtr.Store(nil) }
+	h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics, ClientIP: "192.0.2.1", RequestID: "stale-policy", Proxy: p}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("the refused request was sent")
+		return nil, http.ErrAbortHandler
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/content", nil))
+	p.cfgPtr.Store(cfg)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "live cross-request policy unavailable") {
+		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+	}
+	requireOneBlockedLine(t, logs.String(), scanner.AuditScannerUnavailable)
+	if !strings.Contains(logs.String(), `"request_id":"stale-policy"`) {
+		t.Fatalf("no request ID: %s", logs.String())
+	}
+}
+
+func TestInterceptResponseReceiptUsesInterceptLogger(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.FlightRecorder.RequireReceipts = true
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	logger, logs, _ := identityAuditLogger(t)
+	ic := &InterceptContext{
+		TargetHost: "api.vendor.example", TargetPort: "443",
+		Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics,
+		ClientIP: "192.0.2.1", RequestID: "ic-receipt", Proxy: p,
+	}
+	w := httptest.NewRecorder()
+	blocked := interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), Verdict: config.ActionAllow,
+		Transport: "intercept", Method: http.MethodGet,
+		Target: "https://api.vendor.example/data", RequestID: ic.RequestID,
+	}, t.Context())
+	if !blocked || w.Code != http.StatusForbidden {
+		t.Fatalf("blocked=%t status=%d", blocked, w.Code)
+	}
+	entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseReceiptFailed)
+	if entry["request_id"] != ic.RequestID || entry["client_ip"] != ic.ClientIP {
+		t.Fatalf("blocked entry = %+v", entry)
+	}
+}
+
+// A server that ends its response early gets the same blocked line on each route.
+func TestTruncatedResponseIsFindable(t *testing.T) {
+	for _, surface := range []string{TransportForward, "intercept"} {
+		t.Run(surface, func(t *testing.T) {
+			cfg := testScannerConfig()
+			cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+			cfg.ForwardProxy.Enabled = true
+			cfg.ResponseScanning.Enabled = true
+			logger, logs, _ := identityAuditLogger(t)
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			p, err := New(cfg, logger, sc, metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, ContentLength: 500, Body: io.NopCloser(body), Request: r}, nil
+			})
+			w := httptest.NewRecorder()
+			if surface == TransportForward {
+				p.client = &http.Client{Transport: rt}
+				p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/content", nil))
+			} else {
+				h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics, ClientIP: "192.0.2.1", RequestID: "req-42", Proxy: p}, rt)
+				h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/content", nil))
+			}
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "response read error") {
+				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+			}
+			entry := requireOneBlockedLine(t, logs.String(), scanner.AuditResponseScanError)
+			if id := w.Header().Get(blockreason.HeaderRequestID); id == "" || entry["request_id"] != id || entry["client_ip"] != "192.0.2.1" {
+				t.Fatalf("blocked entry = %v, want request ID %q", entry, id)
+			}
 		})
 	}
 }

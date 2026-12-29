@@ -608,11 +608,14 @@ func (c *wsUpgradeWrite) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+const wsEvidenceUnavailable = scanner.WebSocketEvidenceReason
+
 func (r *wsRelay) refuseWSEgress() bool {
 	if !r.egress.refused() {
 		return false
 	}
-	r.writeClientClose(ws.StatusPolicyViolation, "WebSocket evidence unavailable")
-	r.writeUpstreamClose(ws.StatusPolicyViolation, "WebSocket evidence unavailable")
+	r.logEvidenceBlockOnce(blockLayerReceiptEmission, wsEvidenceUnavailable)
+	r.writeClientClose(ws.StatusPolicyViolation, wsEvidenceUnavailable)
+	r.writeUpstreamClose(ws.StatusPolicyViolation, wsEvidenceUnavailable)
 	return true
 }
