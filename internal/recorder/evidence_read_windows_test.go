@@ -367,3 +367,37 @@ func TestWindowsEvidenceLockRefusesJunction(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A link swapped in after the first look must open as the link, so the check on
+// the opened file refuses it. Comparing identities can't catch it: Go resolves
+// the earlier look by path, and by then the path leads to the same target.
+func TestWindowsEvidenceReadHandleDoesNotFollowLink(t *testing.T) {
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "evidence-proxy-0.jsonl")
+	if err := os.WriteFile(target, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	for path, wantErr := range map[string]error{target: nil, link: ErrEvidenceRefused} {
+		before, err := os.Stat(path) // resolved, as if the link had arrived later
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := openEvidenceReadHandle(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkOpenedEvidenceFile(before, opened); !errors.Is(err, wantErr) {
+			t.Errorf("%s: check = %v, want %v", filepath.Base(path), err, wantErr)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
