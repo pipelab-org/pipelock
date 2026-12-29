@@ -332,14 +332,13 @@ func (rp *ReverseProxyHandler) setEditionPtr(ptr *atomic.Pointer[editionSnapshot
 	rp.editionPtr = ptr
 }
 
-// resolveAgentIdentity checks the name with sc, the scanner the request already
-// holds, so a reload cannot close it midway.
-func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition, sc *scanner.Scanner) edition.AgentIdentity {
+// resolveAgentIdentity uses the request's existing scanner hold when acquired.
+func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition, sc *scanner.Scanner, acquired bool) edition.AgentIdentity {
 	if ed != nil {
 		resolved, id := ed.ResolveAgent(r.Context(), r)
-		return withoutSecretName(r, id, sc, profileScanner(resolved))
+		return withoutSecretName(r, id, sc, profileScanner(resolved), acquired)
 	}
-	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), sc, nil)
+	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), sc, nil, acquired)
 }
 
 func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config) edition.AgentIdentity {
@@ -918,7 +917,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	agentAuth := agentAuthFromContext(r.Context())
 	resolvedIdentity := edition.AgentIdentity{Name: agent, Auth: envelope.ActorAuth(agentAuth)}
 	if agent == "" {
-		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition, snap.sc)
+		resolvedIdentity = rp.resolveAgentIdentity(r, cfg, snap.edition, snap.sc, scOK)
 		agent = resolvedIdentity.Name
 		agentAuth = string(resolvedIdentity.Auth)
 	}

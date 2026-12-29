@@ -105,7 +105,7 @@ const redactedAgentName = "[redacted]"
 // header or query, and scanning still sees it. A match that only warns counts,
 // because the request then goes through with the name in its log lines. A name
 // that no scanner could check is replaced too.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner) edition.AgentIdentity {
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile *scanner.Scanner, baseHeld bool) edition.AgentIdentity {
 	// Check what was sent. The cleaned name is cut at a length limit, so it can
 	// hold part of a secret that no longer matches a pattern.
 	var declared string
@@ -119,22 +119,26 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, base, profile 
 	default:
 		return id
 	}
-	if base == nil || !agentNameIsClean(r.Context(), base, declared) {
+	if base == nil || !agentNameIsClean(r.Context(), base, declared, baseHeld) {
 		id.Name = redactedAgentName
 		return id
 	}
-	if profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, declared) {
+	if profile != nil && profile != base && !agentNameIsClean(r.Context(), profile, declared, false) {
 		id.Name = redactedAgentName
 	}
 	return id
 }
 
-func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, declared string) bool {
-	release, ok := sc.BeginUse()
-	if !ok {
-		return false
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, declared string, held bool) bool {
+	// Close refuses new users as soon as retirement starts. An existing
+	// hold still protects this scan until the caller releases it.
+	if !held {
+		release, ok := sc.BeginUse()
+		if !ok {
+			return false
+		}
+		defer release()
 	}
-	defer release()
 	result := sc.ScanTextForDLPQuiet(ctx, declared)
 	return result.Clean && len(result.InformationalMatches) == 0
 }

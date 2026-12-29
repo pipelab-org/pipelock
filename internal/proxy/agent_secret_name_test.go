@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
@@ -166,7 +167,7 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 			want = redactedAgentName
 		}
 		resolved, forwardID := p.resolveAgentFromRequest(r)
-		reverseID := reverse.resolveAgentIdentity(r, cfg, ed, p.ScannerPtr().Load())
+		reverseID := reverse.resolveAgentIdentity(r, cfg, ed, p.ScannerPtr().Load(), false)
 		if resolved != ed.resolved || forwardID.Name != want || reverseID.Name != want {
 			t.Fatalf("forward name=%q reverse name=%q want=%q; profile selection preserved=%t",
 				forwardID.Name, reverseID.Name, want, resolved == ed.resolved)
@@ -197,7 +198,7 @@ func TestAllowedRequestKeepsAgentNameSecretOutOfTheAuditLog(t *testing.T) {
 	})
 	sent := "view=details&agent=" + secret + "&a=1"
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?"+sent, nil)
-	if id := rp.resolveAgentIdentity(r, cfg, nil, p.ScannerPtr().Load()); id.Name != redactedAgentName {
+	if id := rp.resolveAgentIdentity(r, cfg, nil, p.ScannerPtr().Load(), false); id.Name != redactedAgentName {
 		t.Fatalf("name = %q", id.Name)
 	}
 	w := httptest.NewRecorder()
@@ -221,21 +222,21 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
 	id := edition.ResolveAgentIdentity(r, nil, "", false)
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("canceled inspection kept the name")
 	}
 	r = r.WithContext(t.Context())
 	sc.Close()
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("closed scanner kept the name")
 	}
 	active.Store(nil)
-	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil, false); got.Name != redactedAgentName {
 		t.Fatal("missing scanner kept the name")
 	}
 	profileSc := scanner.MustNew(cfg)
 	defer profileSc.Close()
-	if got := withoutSecretName(r, id, nil, profileSc); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, nil, profileSc, false); got.Name != redactedAgentName {
 		t.Fatal("missing base scanner beside profile scanner kept the name")
 	}
 }
@@ -294,19 +295,37 @@ func TestReverseProxyNilBaseScannerRedactsSecretBesideProfileScanner(t *testing.
 	}
 }
 
-// A reload can close the scanner in the shared pointer while a request is
-// served. The request holds its own, so an ordinary name stays.
+// A reload can retire the scanner that a request still holds.
 func TestReverseChecksAgentNameWithTheScannerItHolds(t *testing.T) {
 	cfg := reverseTestConfig()
-	held, closed := scanner.MustNew(cfg), scanner.MustNew(cfg)
+	held := scanner.MustNew(cfg)
 	t.Cleanup(held.Close)
-	closed.Close()
-	var shared atomic.Pointer[scanner.Scanner]
-	shared.Store(closed)
-	rp := &ReverseProxyHandler{scPtr: &shared}
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(held)
+	rp := &ReverseProxyHandler{cfgPtr: &cfgPtr, scPtr: &scPtr}
+	snap, release, ok := rp.snapshotAndAcquire()
+	if !ok {
+		t.Fatal("could not hold the base scanner")
+	}
+	closed := make(chan struct{})
+	go func() {
+		held.Close()
+		close(closed)
+	}()
+	defer func() {
+		release()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Error("base scanner did not close")
+		}
+	}()
+	waitForClosed(t, held, "held base scanner")
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
-	if id := rp.resolveAgentIdentity(r, cfg, nil, held); id.Name != "ordinary-worker" {
+	if id := rp.resolveAgentIdentity(r, snap.cfg, snap.edition, snap.sc, ok); id.Name != "ordinary-worker" {
 		t.Fatalf("name = %q", id.Name)
 	}
 }
