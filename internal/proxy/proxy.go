@@ -3760,11 +3760,7 @@ func (p *Proxy) resolveAgentFromRequest(r *http.Request) (*edition.ResolvedAgent
 		return &resolved, *p.childForwardIdentity
 	}
 	resolved, id := p.editionPtr.Load().ResolveAgent(r.Context(), r)
-	var profileScanner *scanner.Scanner
-	if resolved != nil {
-		profileScanner = resolved.Scanner
-	}
-	return resolved, withoutSecretName(r, id, &p.scannerPtr, profileScanner)
+	return resolved, withoutSecretName(r, id, p.scannerPtr.Load(), profileScanner(resolved))
 }
 
 // resolveAgentRuntimeFromRequest snapshots the request's resolved agent state

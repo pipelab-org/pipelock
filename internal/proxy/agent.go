@@ -6,9 +6,10 @@ package proxy
 import "github.com/luckyPipewrench/pipelock/internal/identitykey"
 
 import (
+	"context"
 	"net/http"
 	"net/url"
-	"sync/atomic"
+	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -102,8 +103,12 @@ const redactedAgentName = "[redacted]"
 // withoutSecretName replaces a self-declared agent name that holds a secret.
 // The name goes into logs, receipts, session keys and signed actor labels, so it
 // is replaced once, before any of them reads it. The request keeps the original
-// header, and header scanning still sees it.
-func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.Pointer[scanner.Scanner], profileScanner *scanner.Scanner) edition.AgentIdentity {
+// header or query, and scanning still sees it. A match that only warns counts,
+// because the request then goes through with the name in its log lines. A name
+// that no scanner could check is replaced too.
+func withoutSecretName(r *http.Request, id edition.AgentIdentity, scanners ...*scanner.Scanner) edition.AgentIdentity {
+	// Check what was sent. The cleaned name is cut at a length limit, so it can
+	// hold part of a secret that no longer matches a pattern.
 	var declared string
 	switch {
 	case id.Name == "" || id.Auth != envelope.ActorAuthSelfDeclared:
@@ -115,48 +120,36 @@ func withoutSecretName(r *http.Request, id edition.AgentIdentity, scPtr *atomic.
 	default:
 		return id
 	}
-	if scPtr == nil {
-		id.Name = redactedAgentName
-		return id
-	}
-	sc := scPtr.Load()
-	if sc == nil {
-		id.Name = redactedAgentName
-		return id
-	}
-	release, ok := sc.BeginUse()
-	if !ok {
-		// A reload closed this scanner. Its replacement is already published.
-		if sc = scPtr.Load(); sc != nil {
-			release, ok = sc.BeginUse()
+	checked := false
+	for i, sc := range scanners {
+		if sc == nil || slices.Contains(scanners[:i], sc) {
+			continue
+		}
+		checked = agentNameIsClean(r.Context(), sc, declared)
+		if !checked {
+			break
 		}
 	}
-	if !ok {
+	if !checked {
 		id.Name = redactedAgentName
-		return id
-	}
-	defer release()
-	// Check what was sent. The cleaned name is cut at a length limit, so it can
-	// hold part of a secret that no longer matches a pattern.
-	if agentNameNeedsRedaction(r, sc, declared) {
-		id.Name = redactedAgentName
-		return id
-	}
-	if profileScanner != nil && profileScanner != sc {
-		releaseProfile, ok := profileScanner.BeginUse()
-		if !ok {
-			id.Name = redactedAgentName
-			return id
-		}
-		defer releaseProfile()
-		if agentNameNeedsRedaction(r, profileScanner, declared) {
-			id.Name = redactedAgentName
-		}
 	}
 	return id
 }
 
-func agentNameNeedsRedaction(r *http.Request, sc *scanner.Scanner, declared string) bool {
-	result := sc.ScanTextForDLPQuiet(r.Context(), declared)
-	return !result.Clean || len(result.InformationalMatches) != 0
+func agentNameIsClean(ctx context.Context, sc *scanner.Scanner, declared string) bool {
+	release, ok := sc.BeginUse()
+	if !ok {
+		return false
+	}
+	defer release()
+	result := sc.ScanTextForDLPQuiet(ctx, declared)
+	return result.Clean && len(result.InformationalMatches) == 0
+}
+
+// profileScanner returns the scanner of the resolved agent profile, if any.
+func profileScanner(resolved *edition.ResolvedAgent) *scanner.Scanner {
+	if resolved == nil {
+		return nil
+	}
+	return resolved.Scanner
 }

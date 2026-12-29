@@ -333,15 +333,15 @@ func (rp *ReverseProxyHandler) setEditionPtr(ptr *atomic.Pointer[editionSnapshot
 }
 
 func (rp *ReverseProxyHandler) resolveAgentIdentity(r *http.Request, cfg *config.Config, ed edition.Edition) edition.AgentIdentity {
+	var base *scanner.Scanner
+	if rp.scPtr != nil {
+		base = rp.scPtr.Load()
+	}
 	if ed != nil {
 		resolved, id := ed.ResolveAgent(r.Context(), r)
-		var profileScanner *scanner.Scanner
-		if resolved != nil {
-			profileScanner = resolved.Scanner
-		}
-		return withoutSecretName(r, id, rp.scPtr, profileScanner)
+		return withoutSecretName(r, id, base, profileScanner(resolved))
 	}
-	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), rp.scPtr, nil)
+	return withoutSecretName(r, rp.resolveDeclaredAgentIdentity(r, cfg), base)
 }
 
 func (rp *ReverseProxyHandler) resolveDeclaredAgentIdentity(r *http.Request, cfg *config.Config) edition.AgentIdentity {
@@ -2213,17 +2213,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		r = r.WithContext(context.WithValue(r.Context(), reverseReceiptEffectKey{}, reverseReceiptEffect{
 			owner: rp.owner, cfg: cfg, options: reverseAllowReceipt, delivery: delivery,
 		}))
-	}
-	// Keep the original hint available to request inspection and remove it
-	// before Director constructs the upstream URL and transport signs it.
-	if resolvedIdentity.Name == redactedAgentName {
-		r = r.Clone(r.Context())
-		switch resolvedIdentity.SelectionMethod {
-		case edition.SelectionHeader:
-			r.Header.Del(AgentHeader)
-		case edition.SelectionQuery:
-			stripAgentHint(r.URL)
-		}
 	}
 	r, finishForward := egressTracker.trackForward(r)
 	defer finishForward()

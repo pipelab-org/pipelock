@@ -173,13 +173,14 @@ func TestSelfDeclaredAgentNameUsesProfileDLP(t *testing.T) {
 	}
 }
 
-func TestReverseSecretAgentHintStaysOutOfUpstreamRequest(t *testing.T) {
+// A match that only warns lets the request through, and its log lines name the
+// agent. The server still gets the request as the client sent it.
+func TestAllowedRequestKeepsAgentNameSecretOutOfTheAuditLog(t *testing.T) {
 	cfg := testScannerConfig()
-	cfg.RequestBodyScanning.Enabled = false
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
-		Name: "test reverse warning", Regex: "fixture-warn-[0-9]+", Severity: config.SeverityHigh, Action: config.ActionWarn,
+		Name: "test warning", Regex: "fixture-warn-[0-9]+", Severity: config.SeverityHigh, Action: config.ActionWarn,
 	})
-	logger, _, _ := identityAuditLogger(t)
+	logger, logs, _ := identityAuditLogger(t)
 	p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New())
 	if err != nil {
 		t.Fatal(err)
@@ -187,33 +188,24 @@ func TestReverseSecretAgentHintStaysOutOfUpstreamRequest(t *testing.T) {
 	t.Cleanup(p.Close)
 	upstream := &url.URL{Scheme: "http", Host: "api.vendor.example"}
 	rp := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), logger, metrics.New(), killswitch.New(cfg), nil, nil)
-	key := "AKIA" + "IOSFODNN7" + "QWERTYZ"
-	for _, tt := range []struct {
-		name, header, query, wantHeader string
-	}{
-		{name: "secret header", header: key},
-		{name: "secret query", query: "&agent=" + "fixture-warn-" + "127"},
-		{name: "ordinary header", header: "redacted", wantHeader: "redacted"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			hit := false
-			rp.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				hit = true
-				if r.Header.Get(AgentHeader) != tt.wantHeader || r.URL.RawQuery != "view=details" {
-					t.Error("upstream request did not preserve ordinary input and remove the secret identity hint")
-				}
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
-			})
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?view=details"+tt.query, nil)
-			if tt.header != "" {
-				r.Header.Set(AgentHeader, tt.header)
-			}
-			w := httptest.NewRecorder()
-			rp.ServeHTTP(w, r)
-			if w.Code != http.StatusOK || !hit {
-				t.Fatalf("status=%d upstream hit=%t, want 200 and upstream reached", w.Code, hit)
-			}
-		})
+	secret := "fixture-warn-" + "127"
+	var got string
+	rp.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.URL.RawQuery
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+	sent := "view=details&agent=" + secret + "&a=1"
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/content?"+sent, nil)
+	if id := rp.resolveAgentIdentity(r, cfg, nil); id.Name != redactedAgentName {
+		t.Fatalf("name = %q", id.Name)
+	}
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || got != sent {
+		t.Fatalf("status = %d, server got query %q, want %q", w.Code, got, sent)
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatalf("audit log:\n%s", logs.String())
 	}
 }
 
@@ -228,16 +220,16 @@ func TestSelfDeclaredAgentNameRedactsWhenInspectionIsUnavailable(t *testing.T) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	r.Header.Set(AgentHeader, "ordinary-worker")
 	id := edition.ResolveAgentIdentity(r, nil, "", false)
-	if got := withoutSecretName(r, id, &active, nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("canceled inspection kept the name")
 	}
 	r = r.WithContext(t.Context())
 	sc.Close()
-	if got := withoutSecretName(r, id, &active, nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("closed scanner kept the name")
 	}
 	active.Store(nil)
-	if got := withoutSecretName(r, id, &active, nil); got.Name != redactedAgentName {
+	if got := withoutSecretName(r, id, active.Load(), nil); got.Name != redactedAgentName {
 		t.Fatal("missing scanner kept the name")
 	}
 }
