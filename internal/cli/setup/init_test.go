@@ -443,7 +443,51 @@ func TestInitCmd_AllPresetsWriteLoadableConfig(t *testing.T) {
 			default:
 				t.Fatalf("mode = %q, want valid mode", cfg.Mode)
 			}
+			// Only the strict presets write a request limit into a new config.
+			if limited := cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited(); limited != (cfg.Mode == config.ModeStrict) {
+				t.Errorf("new %s config limits requests = %v", name, limited)
+			}
 		})
+	}
+}
+
+// Setup changes what a new config says. A number already in a file stays.
+func TestInitCmd_KeepsAnExistingRequestLimit(t *testing.T) {
+	home := t.TempDir()
+	configPath := filepath.Join(home, "pipelock.yaml")
+	run := func(args ...string) *config.Config {
+		t.Helper()
+		var buf bytes.Buffer
+		cmd := InitCmd()
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs(append([]string{"--scan-home", home, "--output", configPath, "--skip-canary"}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute: %v\n%s", err, buf.String())
+		}
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	cfg := run("--inspect-https")
+	if !cfg.TLSInterception.Enabled || cfg.FetchProxy.Monitoring.MaxReqPerMinute != config.NoRequestLimit {
+		t.Fatalf("new inspected config: inspection = %v, request limit = %v, want on and unlimited", cfg.TLSInterception.Enabled, cfg.FetchProxy.Monitoring.MaxReqPerMinute)
+	}
+	raw, err := os.ReadFile(filepath.Clean(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.Replace(raw, []byte("max_requests_per_minute: unlimited"), []byte("max_requests_per_minute: 60"), 1)
+	if bytes.Equal(old, raw) {
+		t.Fatal("the new config has no request limit line to change")
+	}
+	if err := os.WriteFile(configPath, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := run().FetchProxy.Monitoring.MaxReqPerMinute; got != 60 {
+		t.Errorf("request limit after running init again = %v, want the file's 60", got)
 	}
 }
 

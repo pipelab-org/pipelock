@@ -1,7 +1,9 @@
 # Pipelock quickstart config
-# Based on the balanced preset with two overrides for Docker Compose:
+# Based on the balanced preset with these overrides for Docker Compose:
 #   1. listen on 0.0.0.0 (container networking requires binding all interfaces)
 #   2. trust only the named test service through the private-IP SSRF check
+#   3. keep a limit on requests to one site, because the published image may be
+#      too old to read the `unlimited` that the preset writes
 #
 # Remove the test-service trust entry when adapting this config to production.
 

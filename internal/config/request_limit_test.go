@@ -80,11 +80,12 @@ func TestRequestLimitLoad(t *testing.T) {
 // it for new installs, so this test must be edited on purpose.
 func TestShippedRequestLimits(t *testing.T) {
 	want := map[string]config.RequestLimit{
-		"audit": 60, "balanced": 60, "strict": 30, "hostile-model": 15,
-		"claude-code": 120, "cursor": 120, "generic-agent": 120,
+		"strict": 30, "hostile-model": 15,
+		"audit": config.NoRequestLimit, "balanced": config.NoRequestLimit,
+		"claude-code": config.NoRequestLimit, "cursor": config.NoRequestLimit, "generic-agent": config.NoRequestLimit,
 	}
 	if got := config.Defaults().FetchProxy.Monitoring.MaxReqPerMinute; got != 60 {
-		t.Errorf("default limit = %v, want 60", got)
+		t.Errorf("limit when the setting is left out = %v, want 60", got)
 	}
 	for name, limit := range want {
 		cfg, err := config.Load(filepath.Join("..", "..", "configs", name+".yaml"))
@@ -94,6 +95,23 @@ func TestShippedRequestLimits(t *testing.T) {
 		if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != limit {
 			t.Errorf("%s limit = %v, want %v", name, got, limit)
 		}
+	}
+}
+
+// Turning strict mode on over a new balanced config must not leave it without a
+// limit. It is refused, and the message gives a number to use.
+func TestStrictModeOverNewPresetNeedsANumber(t *testing.T) {
+	cfg, err := config.Load(filepath.Join("..", "..", "configs", "balanced.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = config.ModeStrict
+	if _, err := cfg.ValidateWithWarnings(); err == nil || !strings.Contains(err.Error(), "max_requests_per_minute to a number, such as the strict preset's 30") {
+		t.Fatalf("strict mode without a limit: %v", err)
+	}
+	cfg.FetchProxy.Monitoring.MaxReqPerMinute = 30
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		t.Errorf("strict mode with 30: %v", err)
 	}
 }
 

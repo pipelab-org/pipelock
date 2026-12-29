@@ -51,7 +51,9 @@ fetch_proxy:
   monitoring:
     max_url_length: 4096
     entropy_threshold: 5.0
-    max_requests_per_minute: 120
+    # No limit on how many requests an agent can make to one site. Set a number to
+    # have one; strict mode needs a number. docs/configuration.md says what counts.
+    max_requests_per_minute: unlimited
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"
@@ -650,6 +652,8 @@ seed_phrase_detection:
 #     budget:
 #       max_unique_domains_per_session: 50
 #       window_minutes: 60
+#     rate_limit:
+#       max_requests_per_minute: 30 # strict mode needs a number; also drops any base max_data_per_minute
 #   _default:
 #     mode: balanced
 
