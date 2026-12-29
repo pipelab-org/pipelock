@@ -441,12 +441,21 @@ func (e *Emitter) scanActionContent(ctx context.Context, tmpl Receipt) (Receipt,
 		if err != nil {
 			return tmpl, nil, fmt.Errorf("marshal receipt content template: %w", err)
 		}
-		rep, cs, err := e.recorder.ScanReceiptContent(ctx, e.contentProducer(), raw)
+		// Text that reduction drops is never signed. It matters only when it makes a
+		// value a secret by itself, so every check that joins fields waits for the
+		// reduced template, unless a pattern needs nearby keywords.
+		// raw keeps the full text for this pass.
+		reducible := reduceActionTargets(&tmpl.ActionRecord)
+		scan := e.recorder.ScanReceiptContent
+		if reducible && !e.recorder.ReceiptSearchNeedsContext() {
+			scan = e.recorder.ScanReceiptValues
+		}
+		rep, cs, err := scan(ctx, e.contentProducer(), raw)
 		if err != nil {
 			return tmpl, cs, err
 		}
-		if cs != nil {
-			if reduceActionTargets(&tmpl.ActionRecord) {
+		if rep.Clean() {
+			if reducible {
 				continue // Bind the scan to the exact reduced template.
 			}
 			return tmpl, cs, nil
@@ -494,8 +503,8 @@ func IsContentScanCanceled(err error) bool {
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
-// reduceActionTargets removes URL content only after keyword-dependent
-// findings have established which values must remain redacted.
+// reduceActionTargets removes URL content. The caller first captures the full
+// text, which decides which values must remain redacted.
 func reduceActionTargets(record *ActionRecord) bool {
 	changed := false
 	reduce := func(value *string) {

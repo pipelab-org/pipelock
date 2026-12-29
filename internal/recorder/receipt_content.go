@@ -48,6 +48,45 @@ func (r *Recorder) ReceiptDetector() receiptcontent.Detector {
 	return nil
 }
 
+// admitContentScan waits for one of the recorder's inspection slots. The caller
+// runs its inspection with the returned context, then calls release.
+//
+// Receipt projections can spend very different amounts of CPU on fragment
+// views. Admit only as many active projections per recorder as the process has
+// CPUs, so a burst of short scans cannot keep a longer scan sharing a CPU with
+// the whole burst. The slot covers inspection only and is returned before
+// signing, appending or confirming.
+func (r *Recorder) admitContentScan(ctx context.Context) (context.Context, func(), error) {
+	slots := r.contentScanSlots
+	if slots == nil {
+		return ctx, func() {}, nil
+	}
+	select {
+	case slots <- struct{}{}:
+	default:
+		if wait := r.contentScanWait.Load(); wait != nil {
+			(*wait)()
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx, nil, errors.Join(scanner.ErrTextDLPIncomplete, ctx.Err())
+		}
+	}
+	if hold := r.contentScanHold.Load(); hold != nil {
+		(*hold)()
+	}
+	if err := ctx.Err(); err != nil {
+		<-slots
+		return ctx, nil, errors.Join(scanner.ErrTextDLPIncomplete, err)
+	}
+	// Different fragments can contain the same encoded segments. Reuse their
+	// exact decoder results within this projection. Every candidate still runs
+	// the detector with its own inspection budget.
+	shared, done := scanner.WithSharedDecodes(ctx)
+	return shared, func() { done(); <-slots }, nil
+}
+
 // ScanReceiptContent projects detail with the producer's registered schema
 // and scans the projection with this recorder's receipt detector. A clean
 // projection returns a ContentScan. Detector hits are returned in the report
@@ -56,6 +95,10 @@ func (r *Recorder) ReceiptDetector() receiptcontent.Detector {
 // *receiptcontent.RejectionError. With redaction disabled nothing is scanned
 // and the returned scan binds no content.
 func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Producer, detail []byte) (receiptcontent.Report, *ContentScan, error) {
+	return r.scanReceipt(ctx, p, detail, false)
+}
+
+func (r *Recorder) scanReceipt(ctx context.Context, p *receiptcontent.Producer, detail []byte, valuesOnly bool) (receiptcontent.Report, *ContentScan, error) {
 	if p == nil {
 		return receiptcontent.Report{}, nil, errors.New("recorder: receipt content scan requires a registered producer")
 	}
@@ -63,50 +106,22 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	if det == nil {
 		return receiptcontent.Report{}, &ContentScan{recorder: r, kind: p.Kind(), off: true}, nil
 	}
-	if slots := r.contentScanSlots; slots != nil {
-		// Receipt projections can spend very different amounts of CPU on
-		// fragment views. Admit only as many active projections per recorder
-		// as the process has CPUs, so a burst of short scans cannot keep a
-		// longer scan sharing a CPU with the whole burst. The slot covers inspection
-		// only and is returned before signing, appending or confirming.
-		acquired := false
-		select {
-		case slots <- struct{}{}:
-			acquired = true
-		default:
-			if wait := r.contentScanWait.Load(); wait != nil {
-				(*wait)()
-			}
-			select {
-			case slots <- struct{}{}:
-				acquired = true
-			case <-ctx.Done():
-			}
-		}
-		if acquired {
-			defer func() { <-slots }()
-			if hold := r.contentScanHold.Load(); hold != nil {
-				(*hold)()
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return receiptcontent.Report{}, nil, errors.Join(scanner.ErrTextDLPIncomplete, err)
-		}
-		// Different fragments can contain the same encoded segments. Reuse
-		// their exact decoder results within this projection. Every candidate
-		// still runs the detector with its own inspection budget.
-		var release func()
-		ctx, release = scanner.WithSharedDecodes(ctx)
-		defer release()
+	ctx, release, err := r.admitContentScan(ctx)
+	if err != nil {
+		return receiptcontent.Report{}, nil, err
 	}
+	defer release()
 	proj, err := p.Project(detail)
 	if err != nil {
 		return receiptcontent.Report{}, nil, err
 	}
 	var rep receiptcontent.Report
-	if r.contentDetector == nil && r.contentCache != nil {
+	switch {
+	case r.contentDetector == nil && r.contentCache != nil && valuesOnly:
+		rep, err = r.contentCache.ScanValues(ctx, proj)
+	case r.contentDetector == nil && r.contentCache != nil:
 		rep, err = r.contentCache.Scan(ctx, proj)
-	} else {
+	default:
 		rep, err = receiptcontent.Scan(ctx, det, proj)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -125,6 +140,22 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 		recorder: r, kind: p.Kind(), digest: proj.Digest(),
 		producer: p, detail: bytes.Clone(detail), mirror: mirror, hasMirror: ok,
 	}, nil
+}
+
+// ScanReceiptValues scans each value of detail alone. It is for detail the
+// producer will shorten before signing, so it never returns a ContentScan: the
+// producer must still pass what it keeps to ScanReceiptContent, which also joins
+// the values.
+func (r *Recorder) ScanReceiptValues(ctx context.Context, p *receiptcontent.Producer, detail []byte) (receiptcontent.Report, *ContentScan, error) {
+	rep, _, err := r.scanReceipt(ctx, p, detail, true)
+	return rep, nil, err
+}
+
+// ReceiptSearchNeedsContext reports whether the full scan must also read text the
+// producer is about to drop: a loaded pattern counts only near a keyword, or
+// the detector is a caller's own function that can't be asked.
+func (r *Recorder) ReceiptSearchNeedsContext() bool {
+	return r != nil && (r.contentCache == nil || r.contentDetector != nil || r.receiptScanner.HasKeywordDLP())
 }
 
 // recorderSessionProducer classifies a recorder session handle on its own.
