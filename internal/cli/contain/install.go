@@ -2032,7 +2032,7 @@ func stepStagePipelockConfig(opts installOpts) step {
 			if !migratedFilesRestored(env, migrated) {
 				// Config or binary undo may already have queued a restart.
 				// Their restored versions still need the previous companion files.
-				env.serviceRestartPending = false
+				withholdServiceRestart(env)
 				if cleanupErr == nil {
 					cleanupErr = errors.New("could not confirm migrated config files were restored")
 				}
@@ -2176,10 +2176,8 @@ func stepPromotePipelockConfig(opts installOpts) step {
 			if !configWritten {
 				return nil
 			}
-			if err := restoreBackup(env, managedPipelockConfigPath(env)); err != nil {
-				return err
-			}
-			return restartRestoredServiceIfNeeded(ctx, env)
+			err := restoreServiceInput(env, managedPipelockConfigPath(env))
+			return errors.Join(err, restartRestoredServiceIfNeeded(ctx, env))
 		},
 	}
 }
@@ -2643,7 +2641,7 @@ func stepInstallPipelockBinary() step {
 				errs = append(errs, err)
 			}
 			if binaryWritten {
-				if err := restoreBackup(env, env.pipelockTarget); err != nil {
+				if err := restoreServiceInput(env, env.pipelockTarget); err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -2800,13 +2798,16 @@ func stepWriteSystemUnit() step {
 			return true, nil
 		},
 		undo: func(ctx context.Context, env *installEnv) error {
-			if err := restoreBackup(env, env.systemUnitPath); err != nil {
-				return err
+			restoreErr := restoreServiceInput(env, env.systemUnitPath)
+			if env.serviceRestoreFailed {
+				return restoreErr
 			}
 			if err := runOrErr(ctx, env, "systemctl", "daemon-reload"); err != nil {
-				return err
+				// systemd still has the replacement unit loaded.
+				withholdServiceRestart(env)
+				return errors.Join(restoreErr, err)
 			}
-			return restartRestoredServiceIfNeeded(ctx, env)
+			return errors.Join(restoreErr, restartRestoredServiceIfNeeded(ctx, env))
 		},
 	}
 }
@@ -3153,8 +3154,27 @@ func validateProspectivePipelockConfig(ctx context.Context, env *installEnv) err
 	return nil
 }
 
+// restoreServiceInput restores a file the previous service starts from. If the
+// file itself is back, a failure to move an older archived backup is reported
+// but doesn't prevent the restart.
+func restoreServiceInput(env *installEnv, path string) error {
+	err := restoreBackup(env, path)
+	if err != nil && !env.restoredBackups[filepath.Clean(path)] {
+		withholdServiceRestart(env)
+	}
+	return err
+}
+
+// withholdServiceRestart cancels a queued restart and blocks later ones in this
+// rollback. Other undo steps can succeed and ask for a restart, but the previous
+// service can't run without everything it starts from.
+func withholdServiceRestart(env *installEnv) {
+	env.serviceRestoreFailed = true
+	env.serviceRestartPending = false
+}
+
 func restartRestoredServiceIfNeeded(ctx context.Context, env *installEnv) error {
-	if !env.installServiceStateKnown || !env.installServiceWasActive {
+	if !env.installServiceStateKnown || !env.installServiceWasActive || env.serviceRestoreFailed {
 		return nil
 	}
 	if env.deferServiceRestart {

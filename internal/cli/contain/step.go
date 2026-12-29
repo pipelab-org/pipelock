@@ -99,6 +99,7 @@ func rollbackApplied(ctx context.Context, env *installEnv, w io.Writer, applied 
 	env.deferServiceRestart = true
 	env.serviceRestartPending = false
 	env.previousServiceStopped = false
+	env.serviceRestoreFailed = false
 	_, _ = fmt.Fprintln(w, "rolling back applied steps:")
 	for i := len(applied) - 1; i >= 0; i-- {
 		s := applied[i]
@@ -129,7 +130,9 @@ func rollbackApplied(ctx context.Context, env *installEnv, w io.Writer, applied 
 		// A Type=simple unit can exit after systemctl reports success.
 		_, _ = fmt.Fprintln(w, "  [INFO] systemd accepted the restart request. Check the previous service with `systemctl status pipelock` and try a request.")
 	} else if env.previousServiceStopped {
-		_, _ = fmt.Fprintln(w, "  [WARN] Rollback left the previous pipelock service stopped. Fix the failures above, then run `systemctl start pipelock`.")
+		_, _ = fmt.Fprintln(w, "  [WARN] Rollback left the previous pipelock service stopped. Fix the failures above, then run `systemctl daemon-reload` and `systemctl start pipelock`.")
+	} else if env.serviceRestoreFailed && env.installServiceWasActive {
+		_, _ = fmt.Fprintln(w, "  [WARN] Rollback did not restart pipelock, so it may still be running the new version or settings. Fix the failures above, then run `systemctl daemon-reload` and `systemctl restart pipelock`.")
 	}
 	return errors.Join(errs...)
 }

@@ -282,6 +282,7 @@ type installEnv struct {
 	deferServiceRestart      bool
 	serviceRestartPending    bool
 	previousServiceStopped   bool // set when rollback stops a service that was running
+	serviceRestoreFailed     bool // set when rollback can't put back what the previous service runs from
 	serviceReadOnlyPaths     []string
 }
 

@@ -133,6 +133,93 @@ func TestRollbackReportsPreviousServiceLeftStopped(t *testing.T) {
 	}
 }
 
+// Several undo steps can each ask for a restart. One that succeeds must not
+// restart the service when another couldn't restore a file it starts from.
+func TestRollbackRestartsOnlyRestoredService(t *testing.T) {
+	const stopped, running = "left the previous pipelock service stopped", "did not restart pipelock"
+	for _, account := range []struct{ name, uid, warning string }{
+		{"other account", "1000", stopped},
+		{"proxy account", "988", running},
+	} {
+		for _, tc := range []struct {
+			name    string
+			path    func(*installEnv) string
+			archive bool // only an older backup can't be put back
+			reload  bool
+			restart bool
+		}{
+			{name: "restored", restart: true},
+			{name: "unit", path: func(e *installEnv) string { return e.systemUnitPath }},
+			{name: "config", path: managedPipelockConfigPath},
+			{name: "binary", path: func(e *installEnv) string { return e.pipelockTarget }},
+			{name: "unit archive", path: func(e *installEnv) string { return e.systemUnitPath }, archive: true, restart: true},
+			{name: "config archive", path: managedPipelockConfigPath, archive: true, restart: true},
+			{name: "unit reload", reload: true},
+		} {
+			t.Run(account.name+"/"+tc.name, func(t *testing.T) {
+				env, runner, out := newPreflightInstallEnv(t)
+				opts := installOpts{configSource: preflightManifestSource(t, env)}
+				seedManagedConfig(t, env)
+				mustWriteFile(t, env.pipelockTarget, "earlier binary\n")
+				mustWriteFile(t, env.systemUnitPath, "earlier unit\n")
+				refused := ""
+				if tc.path != nil {
+					refused = tc.path(env)
+				}
+				if tc.archive {
+					refused += ".bak"
+					mustWriteFile(t, refused, "older\n")
+				}
+				env.preflightBinaryHash = mustHashFile(t, env, env.pipelockBinary)
+				env.previousServiceUID, env.previousProxyUID = account.uid, "988"
+				runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+				runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+				applied := 0
+				err := runInstallSteps(t.Context(), env, []step{
+					stepStagePipelockConfig(opts),
+					stepPromotePipelockConfig(opts),
+					stepInstallPipelockBinary(),
+					stepWriteSystemUnit(),
+					stepEnableSystemUnit(),
+					{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
+						applied = len(runner.calls)
+						rename := env.rename
+						env.rename = func(from, to string) error {
+							if to == refused {
+								return errors.New("rename refused")
+							}
+							return rename(from, to)
+						}
+						if tc.reload {
+							runner.on(argvFor(testSystemctl, "daemon-reload"), "reload failed", 1, nil)
+						}
+						return false, errors.New("late failure")
+					}},
+				})
+				if err == nil || !strings.Contains(err.Error(), "late failure") ||
+					strings.Contains(err.Error(), "rollback incomplete") == (tc.name == "restored") {
+					t.Fatalf("install error = %v", err)
+				}
+				restarted := slices.ContainsFunc(runner.calls[applied:], func(c fakeCall) bool {
+					return argvFor(c.name, c.args...) == argvFor(testSystemctl, "restart", "pipelock")
+				})
+				if restarted != tc.restart {
+					t.Errorf("restarted = %t, want %t: %v", restarted, tc.restart, runner.calls[applied:])
+				}
+				for _, warning := range []string{stopped, running} {
+					want := !tc.restart && warning == account.warning
+					if got := strings.Contains(out.String(), warning); got != want {
+						t.Errorf("warning %q = %t, want %t\n%s", warning, got, want, out)
+					}
+				}
+				if strings.Contains(out.String(), "accepted the restart request") != tc.restart {
+					t.Errorf("restart message doesn't match the result\n%s", out)
+				}
+			})
+		}
+	}
+}
+
 func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	seedManagedConfig(t, env)
@@ -1148,7 +1235,7 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 		}
 		return rename(from, to)
 	}
-	env.serviceRestartPending = false
+	env.serviceRestartPending, env.serviceRestoreFailed = false, false // As at the start of a rollback.
 	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
 		t.Fatalf("undo = %v, restart pending = %t; want archive error and a restart", err, env.serviceRestartPending)
 	}
