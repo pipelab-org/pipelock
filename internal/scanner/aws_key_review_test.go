@@ -198,3 +198,39 @@ func TestAWSKeyCoreJoinedText(t *testing.T) {
 		t.Error("joined context affected unrelated text")
 	}
 }
+
+// Text put together from several requests keeps the format check for words that
+// only a deleted space joins. A key split over requests is still found.
+func TestAWSKeyOverRequests(t *testing.T) {
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	for name, tc := range map[string]struct {
+		requests []string
+		found    bool
+	}{
+		"words after Asia":            {[]string{"Southeast Asia region planning notes ", "and the next request"}, false},
+		"words over two requests":     {[]string{"Offices in Southeast Asia ", "Pacific regional planning notes"}, false},
+		"lowercase words":             {[]string{"southeast asia region planning notes ", "and the next request"}, false},
+		"key over two requests":       {[]string{"ref " + key[:9], key[9:] + " end"}, true},
+		"key inside runs":             {[]string{"HELLO7" + key[:9], key[9:] + "9WORLD"}, true},
+		"key with a space":            {[]string{"ref " + key[:6] + " " + key[6:12], key[12:] + " end"}, true},
+		"lowercase key with a space":  {[]string{"ref " + strings.ToLower(key[:6]) + " " + strings.ToLower(key[6:12]), strings.ToLower(key[12:]) + " end"}, true},
+		"key with a space at the cut": {[]string{"ref " + key[:9] + " ", key[9:] + " end"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fb := NewFragmentBuffer(65536, 1000, testWindowSecs)
+			t.Cleanup(fb.Close)
+			for _, request := range tc.requests {
+				fb.Append(testCEEIdentity(testSessionA), []byte(request))
+			}
+			found := false
+			for _, m := range fb.ScanForSecrets(t.Context(), testCEEStream(testSessionA), s) {
+				found = found || m.PatternName == patternNameAWSAccessID
+			}
+			if found != tc.found {
+				t.Errorf("found = %v, want %v", found, tc.found)
+			}
+		})
+	}
+}

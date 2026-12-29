@@ -63,7 +63,9 @@ type awsKeyContext struct {
 // withAWSKeySource returns p ready to judge candidates in a view of source,
 // which is the text before ForDLP or a join deleted anything from it.
 func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decodes *decodingMemo) *compiledPattern {
-	if !p.awsKeyID || decodes != nil && decodes.joinedRequests {
+	// Deleted spaces join words in a text from several requests as in any other,
+	// so that view keeps its check.
+	if !p.awsKeyID || decodes != nil && decodes.joinedRequests && view != awsKeyUnspaced {
 		return p
 	}
 	if decodes != nil && decodes.awsJoinSource != "" && source == decodes.awsJoinText {
@@ -292,7 +294,7 @@ type joinedRequestsKey struct{}
 
 // withJoinedRequests marks the scan of text put together from several requests.
 // Its caller reports only what crosses from one request into another, so a key
-// needs no edge there.
+// needs no edge there unless a space splits it as well.
 func withJoinedRequests(ctx context.Context) context.Context {
 	return context.WithValue(ctx, joinedRequestsKey{}, true)
 }
@@ -609,8 +611,11 @@ func keysBehindEscapes(text string) []string {
 }
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that
-// stands alone. It is for scans of plain lines, which decode nothing.
-func HoldsAWSAccessKeyID(text string) bool { return len(awsKeyIDsIn(text, false)) > 0 }
+// stands alone, also once its escapes are resolved. It is for scans of plain
+// lines, which decode nothing else.
+func HoldsAWSAccessKeyID(text string) bool {
+	return len(awsKeyIDsIn(text, false)) > 0 || len(keysBehindEscapes(text)) > 0
+}
 
 // IsAWSAccessIDPattern reports whether regex is the built-in AWS Access ID
 // pattern, which only finds candidates.

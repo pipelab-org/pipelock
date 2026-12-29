@@ -162,11 +162,14 @@ func TestScanDiffAWSKeyFormat(t *testing.T) {
 		line string
 		want int
 	}{
-		"key":           {"value=" + key, 1},
-		"lowercase key": {"value=" + strings.ToLower(key), 1},
-		"role ID":       {`"aws:userId": "AROA` + "Q2W3E4R5T6Y7U2I3O" + `:*"`, 0},
-		"heading":       {"## ASIA PACIFIC REGION DEPLOYMENT", 0},
-		"test name":     {"func TestAsia" + "RegionDeploymentSchedule(t *testing.T) {", 0},
+		"key":                    {"value=" + key, 1},
+		"lowercase key":          {"value=" + strings.ToLower(key), 1},
+		"after a percent escape": {"next=%2Fcb%3FAWSAccessKeyId%3D" + key + "%26x", 1},
+		"between JSON escapes":   {`{"body":"{\u0022id\u0022:\u0022` + key + `\u0022}"}`, 1},
+		"escaped role ID":        {"arn%3D" + "AROA" + "Q2W3E4R5T6Y7U2I3", 0},
+		"role ID":                {`"aws:userId": "AROA` + "Q2W3E4R5T6Y7U2I3O" + `:*"`, 0},
+		"heading":                {"## ASIA PACIFIC REGION DEPLOYMENT", 0},
+		"test name":              {"func TestAsia" + "RegionDeploymentSchedule(t *testing.T) {", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			diff := "diff --git a/fixture b/fixture\n--- a/fixture\n+++ b/fixture\n@@ -0,0 +1 @@\n+" + tc.line + "\n"
