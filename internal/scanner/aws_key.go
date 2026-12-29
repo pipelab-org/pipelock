@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"html"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -73,6 +74,20 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 	view := awsKeyNormalized
 	if encoding == "subdomain" || encoding == encodingURL && changed {
 		view = awsKeyRebuilt
+	}
+	// Decode the separated pieces too. Otherwise a decoded join loses its
+	// seams and can mistake the surrounding pieces for part of the key.
+	if p.awsKeyID && decodes != nil && decodes.awsJoinSource != "" {
+		switch encoding {
+		case encodingURL:
+			if source == IterativeDecode(decodes.awsJoinText) {
+				source, view = IterativeDecode(decodes.awsJoinSource), awsKeyRebuilt
+			}
+		case encodingHTML:
+			if source == html.UnescapeString(decodes.awsJoinText) {
+				source, view = html.UnescapeString(decodes.awsJoinSource), awsKeyRebuilt
+			}
+		}
 	}
 	pattern := p.withAWSKeySource(source, view, decodes)
 	if pattern.awsKey != nil {

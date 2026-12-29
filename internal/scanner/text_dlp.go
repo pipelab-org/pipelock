@@ -1050,7 +1050,7 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	// see the first pass's transforms; keep two passes for them.
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
 		usedCardOnlyShortcut := false
-		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 &&
+		if shared != nil && !originalDecodes.joinedRequests && originalDecodes.awsJoinSource == "" && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 &&
 			httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() {
 			// The merged scan charges shared decodes once. A separate card
 			// pass can charge them again, so replay only zero-cost proofs.
@@ -1255,7 +1255,7 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	})) {
 		return TextDLPResult{}, false
 	}
-	if shared != nil && !readableOnly && !s.hasDLPKeywords() && !opts.receiptCards &&
+	if shared != nil && !originalDecodes.joinedRequests && originalDecodes.awsJoinSource == "" && !readableOnly && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() && !originalDecodes.reassemblyIncomplete {
 		if text != cardView {

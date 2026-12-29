@@ -2334,6 +2334,14 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 		lowered.add(normalized)
 		return key.match(normalized, &lowered, nil)
 	}
+	// A joined view's AWS decision also depends on where its pieces meet.
+	// The content-only cache cannot answer for those piece boundaries.
+	if m.awsJoinSource != "" {
+		normalized := m.normalizeWithRun(key.text, run)
+		var lowered dlpLoweredBytes
+		lowered.add(normalized)
+		return key.match(normalized, &lowered, m)
+	}
 	if m.shared != nil {
 		return m.shared.matchDecoded(key, m)
 	}
