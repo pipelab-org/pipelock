@@ -127,10 +127,14 @@ func TestForwardSessionCapacityEvidence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.drive(t)
-			if got.status != tc.status || got.body != tc.body || got.upstream != 0 {
+			wantBody := tc.body
+			if tc.blockHeaders {
+				wantBody = reason + " [Pipelock ref: " + got.headers.Get(blockreason.HeaderRequestID) + "]\n"
+			}
+			if got.status != tc.status || got.body != wantBody || got.upstream != 0 {
 				t.Fatalf("response status=%d body=%q upstream=%d", got.status, got.body, got.upstream)
 			}
-			assertCapacityBlockHeaders(t, got, tc.blockHeaders, reason)
+			assertCapacityBlockHeaders(t, got, tc.blockHeaders, strings.TrimSuffix(wantBody, "\n"))
 			if len(got.blocked) != 1 {
 				t.Fatalf("blocked events=%d events=%s", len(got.blocked), got.events)
 			}

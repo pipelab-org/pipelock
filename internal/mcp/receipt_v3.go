@@ -608,8 +608,14 @@ func (w *mcpV3LocalWriter) writeMessageBefore(msg []byte, beforeWrite func()) er
 }
 
 func (w *mcpV3LocalWriter) writeDeniedMessage(msg []byte) error {
+	return w.signDenial(msg).deliver(msg)
+}
+
+func (w *mcpV3LocalWriter) signDenial(msg []byte) mcpSignedDenial {
 	reply := w.replyWriter(ParseMCPFrame(msg).ID)
-	return w.reportDenialFailure(msg, reply.writeDeniedMessage(msg))
+	signed := reply.signDenial(msg)
+	signed.deliver = func(msg []byte) error { return w.reportDenialFailure(msg, reply.writeDeniedMessage(msg)) }
+	return signed
 }
 
 func (w *mcpV3LocalWriter) writeInputDenial(br BlockedRequest, msg []byte) error {
@@ -651,6 +657,8 @@ type mcpV3ReplyWriter struct {
 	sendDenied          bool
 	streamFlushObserved *bool
 	takeAdmitted        func() (*v3.EffectToken, bool)
+	refusalAttempted    bool
+	refusalErr          error
 	recordedRefusalID   string
 	beforeDeniedWrite   func(string)
 }
@@ -709,16 +717,34 @@ func (w *mcpV3ReplyWriter) writeDeniedMessage(msg []byte) error {
 	return w.deliverDenial(msg, false, nil)
 }
 
+// signDenial records the refusal before its audit event is written, so the
+// event can name the signed action. Delivery reuses the recorded result.
+func (w *mcpV3ReplyWriter) signDenial([]byte) mcpSignedDenial {
+	if !w.finished {
+		w.signRefusal()
+	}
+	return mcpSignedDenial{id: w.recordedRefusalID, policyHash: firstNonEmpty(w.request.PolicyHash, w.opts.receiptPolicyHash()), deliver: w.writeDeniedMessage}
+}
+
+// signRefusal attempts the refusal once for this reply.
+func (w *mcpV3ReplyWriter) signRefusal() {
+	if w.refusalAttempted {
+		return
+	}
+	w.refusalAttempted = true
+	refusal := mcpV3ReplyEvidence(w.request)
+	if w.refusalErr = w.opts.refuseV3Reply(w.opts.warnContext(), refusal); w.refusalErr == nil {
+		w.recordedRefusalID = refusal.ActionID
+	}
+}
+
 func (w *mcpV3ReplyWriter) deliverDenial(msg []byte, signed bool, refusalErr error) error {
 	if w.finished {
 		return nil
 	}
 	if !signed && refusalErr == nil {
-		refusal := mcpV3ReplyEvidence(w.request)
-		refusalErr = w.opts.refuseV3Reply(w.opts.warnContext(), refusal)
-		if refusalErr == nil {
-			w.recordedRefusalID = refusal.ActionID
-		}
+		w.signRefusal()
+		refusalErr = w.refusalErr
 	}
 	if refusalErr != nil {
 		logMCPV3Error(w.log, refusalErr)
@@ -755,6 +781,7 @@ type mcpV3NetworkExchange struct {
 	replyEvidence                 receipt.EmitOpts
 	replyAdmitted                 bool
 	beforeDeniedWrite             func(string)
+	denied                        *mcpV3ReplyWriter // refusal recorded ahead of its delivery
 	sent, observed, wrote, framed bool
 }
 
@@ -910,9 +937,24 @@ func (w *mcpV3NetworkStreamWriter) localReplyWriter() transport.MessageWriter {
 	return &mcpV3LocalWriter{base: w.base, opts: opts, log: x.log, beforeDeniedWrite: x.beforeDeniedWrite}
 }
 
+// deniedReply is the one refusal of this exchange's buffered reply.
+func (x *mcpV3NetworkExchange) deniedReply() *mcpV3ReplyWriter {
+	if x.denied == nil {
+		opts := x.opts
+		opts.WarnContext = x.ctx
+		x.denied = &mcpV3ReplyWriter{opts: opts, log: x.log, request: x.send.request, beforeDeniedWrite: x.beforeDeniedWrite}
+	}
+	return x.denied
+}
+
 func (x *mcpV3NetworkExchange) deliverDeniedReply(base transport.MessageWriter, msg []byte) error {
-	opts := x.opts
-	opts.WarnContext = x.ctx
-	reply := mcpV3ReplyWriter{base: base, opts: opts, log: x.log, request: x.send.request, beforeDeniedWrite: x.beforeDeniedWrite}
+	reply := x.deniedReply()
+	reply.base = base
 	return reply.writeDeniedMessage(msg)
+}
+
+// signDenial records the refusal of a buffered reply before its audit event.
+func (x *mcpV3NetworkExchange) signDenial() (id, policyHash string) {
+	signed := x.deniedReply().signDenial(nil)
+	return signed.id, signed.policyHash
 }

@@ -439,7 +439,7 @@ func TestForwardBufferedOutcomeFraming(t *testing.T) {
 				// The existing full-response policy refuses 304 before the
 				// buffered write path. Its synthetic response keeps its framing.
 				baseline := httptest.NewRecorder()
-				writeFullResponseBlock(baseline, "")
+				writeFullResponseBlock(baseline, w.Header().Get(blockreason.HeaderRequestID))
 				if w.Code != baseline.Code || w.Body.String() != baseline.Body.String() || w.Header().Get("Content-Length") != baseline.Header().Get("Content-Length") {
 					t.Fatalf("304 refusal framing changed: status=%d length=%q body=%q", w.Code, w.Header().Get("Content-Length"), w.Body.String())
 				}

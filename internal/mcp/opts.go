@@ -156,10 +156,14 @@ type MCPProxyOpts struct {
 	nativeSSE             bool
 	nativeSSEPending      func() bool
 	nativeStdio           bool
-	// requestID is the proxy-minted ID of the HTTP request this copy serves. It
-	// is set only by the listener, which answers with it, so a refusal's audit
-	// record and its response headers carry the same ID. Stdio leaves it empty.
+	// requestID is the proxy-minted ID a refusal is audited and answered under.
+	// The listener sets it once per HTTP request, so the audit record and the
+	// response headers agree. Elsewhere it is empty until a blocked response
+	// needs one to sign its receipt under.
 	requestID string
+	// signResponseDenial records the v3 refusal of a buffered listener reply
+	// before the denial's audit event is written.
+	signResponseDenial func() (id, policyHash string)
 	// ListenerShutdownTimeout bounds graceful HTTP listener shutdown. Zero uses
 	// the existing five-second grace period.
 	ListenerShutdownTimeout time.Duration

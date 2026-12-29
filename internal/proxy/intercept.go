@@ -745,7 +745,7 @@ func newInterceptHandler(
 	_ = interceptSizeExemptScanBudget(ic)
 	taintCache := &interceptTaintConfigCache{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w = ic.Proxy.eventLookupWriter(w)
+		w = withBlockCard(ic.Proxy.eventLookupWriter(w), r)
 		taintIngress := captureHTTPTaintIngress(r)
 		r = ic.Proxy.withReceiptEvidence(r)
 		// Registered first so it runs last; see responseExposureHolds.

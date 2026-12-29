@@ -2678,6 +2678,9 @@ func RunHTTPListenerProxy(
 			responseBlocked = true
 			w.responseDenial(terminal)
 		}
+		if effect.send != nil {
+			reqOpts.signResponseDenial = effect.signDenial
+		}
 		var responseTerminal mcpDeferredTerminal
 		var responseStatus, responseReason string
 		var responseSize int64

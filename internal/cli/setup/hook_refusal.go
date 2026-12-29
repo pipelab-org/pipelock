@@ -4,19 +4,13 @@
 package setup
 
 import (
-	"context"
-	"errors"
-	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/cli/hookaudit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
@@ -44,40 +38,6 @@ type hookRefusals struct {
 	write func(path string, refusal audit.HookRefusal) error // nil outside tests
 }
 
-// hookRecordDeadline is well inside the 10-second limit setup gives each hook.
-const hookRecordDeadline = 2 * time.Second
-
-// withinHookDeadline stops waiting for a stuck disk, so the client always gets
-// the refusal. A client that hears nothing in time may run the tool call.
-func withinHookDeadline(write func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), hookRecordDeadline)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if recover() != nil { // a crash here would also lose the refusal
-				done <- errors.New("writing to the audit log failed")
-			}
-		}()
-		done <- write(ctx)
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return errors.New("writing to the audit log took too long")
-	}
-}
-
-// appendHookRefusal refuses a log that "pipelock explain event" will not read,
-// because its name is reserved for signed receipts.
-func appendHookRefusal(path string, refusal audit.HookRefusal) error {
-	if err := evidencename.RefuseReceiptName(path); err != nil {
-		return err
-	}
-	return audit.AppendHookRefusal(path, refusal)
-}
-
 type hookRecord struct {
 	id     string
 	failed bool
@@ -91,35 +51,10 @@ func (h hookRefusals) record(refusal audit.HookRefusal) hookRecord {
 	return h.recordWithLogging(refusal, func() config.LoggingConfig { return h.logging })
 }
 
-var errHookRecordingOff = errors.New("hook recording is off")
-
 func (h hookRefusals) recordWithLogging(refusal audit.HookRefusal, loadLogging func() config.LoggingConfig) hookRecord {
-	id := uuid.NewString()
-	refusal.RequestID = id
-	refusal.Client = h.client
-	refusal.Tool = h.tool
-	write := h.write
-	if write == nil {
-		write = appendHookRefusal
-	}
-	err := withinHookDeadline(func(ctx context.Context) error {
-		logging := loadLogging()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !logging.RecordsBlockedToFile() {
-			return errHookRecordingOff
-		}
-		return write(logging.File, refusal)
-	})
-	if errors.Is(err, errHookRecordingOff) {
-		return hookRecord{}
-	}
-	if err != nil {
-		_, _ = fmt.Fprintf(h.stderr, "pipelock: the tool call was refused, but the refusal could not be recorded: %v\n", err)
-		return hookRecord{failed: true}
-	}
-	return hookRecord{id: id}
+	recorder := hookaudit.Recorder{Stderr: h.stderr, Client: h.client, Tool: h.tool, Write: h.write}
+	recorded := recorder.Record(refusal, loadLogging)
+	return hookRecord{id: recorded.ID, failed: recorded.Failed}
 }
 
 func (h hookRefusals) recordDecision(decision decide.Decision) hookRecord {
@@ -161,19 +96,16 @@ func (h hookRefusals) recordInputProblem(reason string) hookRecord {
 // lookup is the command that explains one recorded refusal. It names the
 // config only when the command would not find that config by itself.
 func (h hookRefusals) lookup(id string) string {
-	command := "pipelock explain event " + id
+	command := hookaudit.LookupCommand(id)
 	if h.configFile == "" {
 		return command
 	}
-	path, err := filepath.Abs(h.configFile)
-	if err != nil {
-		path = h.configFile
-	}
+	path := hookaudit.AbsConfigPath(h.configFile)
 	// The person's terminal may not have the agent's PIPELOCK_CONFIG.
 	if found, err := cliutil.DiscoverConfigPathStrict(); err == nil && path == found && os.Getenv("PIPELOCK_CONFIG") == "" {
 		return command
 	}
-	return command + " --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
+	return command + hookaudit.ConfigArg(path)
 }
 
 // forPerson adds the lookup command or reports a failed write.

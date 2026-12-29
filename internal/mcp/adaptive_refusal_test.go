@@ -237,7 +237,7 @@ func TestAdaptiveUniformRefusalMCPListenerStreamFraming(t *testing.T) {
 				if got := response.Result().Header.Get("Content-Length"); got != fmt.Sprint(response.Body.Len()) {
 					t.Fatalf("Content-Length=%q for %d refusal bytes", got, response.Body.Len())
 				}
-			} else if err := writeMCPDenial(opts, descriptor, stream, message); err != nil {
+			} else if err := writeMCPDenial(opts, descriptor, stream, &message); err != nil {
 				t.Fatal(err)
 			}
 			body := response.Body.Bytes()

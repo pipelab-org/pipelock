@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/cli/hookaudit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -37,7 +38,7 @@ func hookLogConfig(t *testing.T, logging string) (configFile, logFile string) {
 
 const hookLogOn = "logging:\n  output: file\n  file: audit.jsonl\n  include_blocked: true\n"
 
-var hookEventID = regexp.MustCompile(`explain event ([0-9a-f-]{36})`)
+var hookEventID = regexp.MustCompile(`explain event (req-[0-9a-f-]{36})`)
 
 func runRefusalHook(t *testing.T, client, configFile, input string) (stdout, stderr string) {
 	t.Helper()
@@ -508,7 +509,7 @@ func TestHookRecordDoesNotHoldUpTheRefusal(t *testing.T) {
 				if !record.failed || record.id != "" || !strings.Contains(stderr.String(), "could not be recorded") {
 					t.Fatalf("record = %+v, stderr = %q", record, stderr.String())
 				}
-			case <-time.After(testwait.Deadline(5 * hookRecordDeadline)):
+			case <-time.After(testwait.Deadline(5 * hookaudit.Deadline)):
 				t.Fatal("the refusal waited for the audit log")
 			}
 		})
