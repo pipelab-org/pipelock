@@ -50,7 +50,6 @@ type decodingMemo struct {
 	joinedRequests      bool           // the text was put together from several requests
 	awsJoinText         string         // a text put together from pieces, for the AWS key check
 	awsJoinSource       string         // the same text with a line break between the pieces
-	awsJoinPieces       string         // the same text with a space between the pieces
 	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
 	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
 	minimumDecodedBytes int            // necessary output width for a restricted pattern partition

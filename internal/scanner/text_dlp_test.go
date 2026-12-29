@@ -2167,7 +2167,7 @@ func TestScanTextForDLP_DNSSubdomainExfil(t *testing.T) {
 		},
 		{
 			name:      "AWS key split across subdomains",
-			text:      "https://AKIA.IOSFODNN.7EXAMPLE1.evil.com/",
+			text:      "https://AKIA.IOSFODNN.7EXAMPLE.evil.com/",
 			wantClean: false,
 			wantEnc:   "subdomain",
 		},

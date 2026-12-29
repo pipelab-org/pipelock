@@ -594,14 +594,11 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 		}
 	}
 
-	// Subdomain dot-collapse. The pieces this view joins are the stretches of
-	// cleaned between its dots, as in the configured copy of the rule. Judged
-	// against text, words that only a deleted line break joined would count as a
-	// key put together from pieces. The view above judges those against text.
+	// Subdomain dot-collapse.
 	if !decodes.stopRequested() && strings.Contains(cleaned, ".") {
 		dotless := removeHostnameDots(cleaned)
 		if dotless != cleaned {
-			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, cleaned, "subdomain", decodes, positions, matchingSubdomain)...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, text, "subdomain", decodes, positions, matchingSubdomain)...)
 		}
 	}
 
@@ -1005,9 +1002,9 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// A DNS-over-HTTPS query is also read as the message it carries. Every
 	// name, record payload and fixed-width field, and their decodings, reach
 	// the floor, which configured exemptions never narrow.
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, true) {
+	for _, view := range dnsQueryDLPTexts(parsed.RawQuery) {
+		targets = append(targets, dlpTarget{view.text, dlpViewLabel("doh"), view.pieces})
+		for _, d := range decodes.decode(view.text, true) {
 			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 		}
 	}

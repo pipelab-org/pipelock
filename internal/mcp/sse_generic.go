@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -345,21 +344,8 @@ func ScanGenericSSEStreamWithOptions(
 			return err
 		}
 		droppedDLP.record(droppedMatches)
-		for _, view := range [][3]string{
-			{string(event), cardPayloadText, ""},
-			{rollingText, cardRollingText, sseRollingEventText(text, "\n")},
-			{idDataText, cardIDDataText, sseIDDataEventText(text, "\n")},
-		} {
-			var result scanner.TextDLPResult
-			var dropped []scanner.TextDLPMatch
-			if view[2] != "" && view[2] != view[0] {
-				// A metadata/data join has its own piece boundaries. It cannot
-				// reuse an ordinary scan of the same concatenated bytes.
-				joinedCtx := scanner.WithJoinedText(eventCtx, strings.Split(view[2], "\n")...)
-				result, dropped = keepUnsuppressedDLP(sc.ScanTextForDLPWithCardView(joinedCtx, view[0], view[1]), opts.Target, opts.Suppress)
-			} else {
-				result, dropped = once.textDLP(view[0], view[1], false)
-			}
+		for _, view := range [][2]string{{string(event), cardPayloadText}, {rollingText, cardRollingText}, {idDataText, cardIDDataText}} {
+			result, dropped := once.textDLP(view[0], view[1], false)
 			if err := checkSSEDLPContext(ctx); err != nil {
 				return err
 			}
@@ -522,9 +508,12 @@ func ScanGenericSSEStreamWithOptions(
 			if numCard != numJoined {
 				scanner.SyncStreamWindow(eventCtx, sc, "number:card", numCard, "")
 			}
-			result, droppedMatches := once.joinedDLP(numberTail, numberText, numCard, true)
+			result, droppedMatches := once.textDLP(numJoined, numCard, true)
 			if err := checkSSEDLPContext(ctx); err != nil {
 				return err
+			}
+			if result.Err() == nil {
+				priorDLP.put(numJoined, numCard, true, result)
 			}
 			droppedDLP.record(droppedMatches)
 			if len(result.Findings()) > 0 && scanner.CardRunAction(result.Findings(), cfg.Action) == config.ActionWarn {
@@ -554,26 +543,29 @@ func ScanGenericSSEStreamWithOptions(
 		{
 			var warnings []scanner.TextDLPMatch
 			for _, view := range fieldTail.Views(frame) {
-				if view.Key != "" && ctx.Err() == nil && prevFieldClean[view.Key].contains(strconv.Itoa(len(view.Tail))+":"+view.Joined) {
+				if view.Key != "" && ctx.Err() == nil && prevFieldClean[view.Key].contains(view.Joined) {
 					continue
 				}
 				var result scanner.TextDLPResult
 				var droppedMatches []scanner.TextDLPMatch
-				if cached, ok := once.lookupCleanDLP(view.Joined, len(view.Tail)+1); ok {
+				if cached, ok := once.lookupCleanDLP(view.Joined); ok {
 					result = cached
 				} else {
 					if view.Key != "" {
 						scanner.SyncStreamWindow(eventCtx, sc, "field:"+view.Key, view.Joined, "")
 					}
-					result, droppedMatches = keepUnsuppressedDLP(sc.ScanTextForDLP(scanner.WithJoinedText(eventCtx, view.Tail, view.Value), view.Joined), opts.Target, opts.Suppress)
+					result, droppedMatches = keepUnsuppressedDLP(sc.ScanTextForDLP(eventCtx, view.Joined), opts.Target, opts.Suppress)
 				}
 				if err := checkSSEDLPContext(ctx); err != nil {
 					return err
 				}
+				if result.Err() == nil {
+					priorDLP.put(view.Joined, view.Joined, false, result)
+				}
 				droppedDLP.record(droppedMatches)
 				if len(result.Findings()) == 0 {
 					if view.Key != "" && result.Clean && !result.Incomplete && len(droppedMatches) == 0 && ctx.Err() == nil {
-						recordSSEFieldCleanRing(prevFieldClean, view.Key, strconv.Itoa(len(view.Tail))+":"+view.Joined, &cleanRingBytes, maxSSEFieldCleanRingBytes)
+						recordSSEFieldCleanRing(prevFieldClean, view.Key, view.Joined, &cleanRingBytes, maxSSEFieldCleanRingBytes)
 					}
 					continue
 				}
@@ -895,8 +887,8 @@ func (c *ssePriorDLPCache) put(text, card string, typed bool, result scanner.Tex
 // card view and retained traffic remain intact, including a card prefix after
 // a warning in the same field. The existing probe budget bounds suffix work.
 func scanNewSSEDLPWarnings(ctx context.Context, sc *scanner.Scanner, result scanner.TextDLPResult, view sseDLPContinuation, opts GenericSSEScanOptions) (scanner.TextDLPResult, error) {
-	scan := func(text, cards, joinTail string) scanner.TextDLPResult {
-		if ctx.Err() == nil && joinTail == "" {
+	scan := func(text, cards string) scanner.TextDLPResult {
+		if ctx.Err() == nil {
 			if cached, ok := view.priorCache.get(text, cards, view.typed); ok {
 				return cached
 			}
@@ -907,23 +899,16 @@ func scanNewSSEDLPWarnings(ctx context.Context, sc *scanner.Scanner, result scan
 				scanner.RegisterStreamSubWindow(ctx, sc, view.slot+":card", cards)
 			}
 		}
-		scanCtx := ctx
-		if joinTail != "" {
-			scanCtx = scanner.WithJoinedText(ctx, joinTail, view.value)
-		}
 		var r scanner.TextDLPResult
 		if view.typed {
-			r = sc.ScanTextForDLPQuietWithTypedCardView(scanCtx, text, cards)
+			r = sc.ScanTextForDLPQuietWithTypedCardView(ctx, text, cards)
 		} else {
-			r = sc.ScanTextForDLPQuietWithCardView(scanCtx, text, cards)
+			r = sc.ScanTextForDLPQuietWithCardView(ctx, text, cards)
 		}
 		r, _ = keepUnsuppressedDLP(r, opts.Target, opts.Suppress)
-		if joinTail == "" {
-			view.priorCache.put(text, cards, view.typed, r)
-		}
 		return r
 	}
-	prior := scan(view.tail, view.cardTail, "")
+	prior := scan(view.tail, view.cardTail)
 	if err := prior.Err(); err != nil {
 		return result, fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 	}
@@ -950,7 +935,7 @@ func scanNewSSEDLPWarnings(ctx context.Context, sc *scanner.Scanner, result scan
 	if suffix == view.tail {
 		return fresh, nil
 	}
-	next := scan(suffix+view.value, view.cardTail+view.cardValue, suffix)
+	next := scan(suffix+view.value, view.cardTail+view.cardValue)
 	if err := next.Err(); err != nil {
 		return result, fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 	}

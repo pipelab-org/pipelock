@@ -1353,11 +1353,14 @@ HTTP JSON request bodies, MCP request envelopes, scan API tool arguments, hook p
 | Capitals or lowercase, plain, in an env file, JSON or a URL | Yes |
 | Encoded (base64, hex, percent or HTML escapes) | Yes |
 | Split by spaces, line breaks or invisible characters | Yes. An `ASIA` ID also needs a digit, because words after "Asia" can come to the same length. |
-| Split over query values, hostname labels, requests or WebSocket messages | Yes |
+| Split over query values, hostname labels, DNS names or tool arguments | Yes, on the same terms. The place where two values meet counts as a space. |
+| Split over requests, stream events or WebSocket messages | Yes, in the text the parts add up to |
 | Scrambled upper and lower case, in one piece | Yes, unless it touches a letter, a digit or `+ / - _`. In URL-decoded text a space counts as `+`. |
-| Scrambled case and also split by spaces | No |
+| Scrambled case and also split | No |
 | Touching a digit or a letter in the same case, or inside a longer run | No |
 | Longer than 20 characters | No. AWS allows up to 128 but publishes only 20. |
+
+The last three limits describe plain text. Inside encoded text, and in text joined from several requests, Pipelock can also find an ID that doesn't stand alone.
 
 The IDs AWS gives users, roles, groups, policies and instance profiles (`AIDA`, `AROA`, `AGPA`, `ANPA`, `ANVA`, `AIPA`) aren't credentials and don't match. Words can still match when they start with "Asia" and come to exactly 20 characters, as one word or with a digit among them.
 

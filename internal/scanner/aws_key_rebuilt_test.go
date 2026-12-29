@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func TestAWSKeyRebuiltViewsJudgeDeletedBreaksAsThePlainViewDoes(t *testing.T) {
 				{"scrambled key between percent-escaped spaces", "x%20%61" + "KiAq9W8e7R6t5Y4u3I2" + "%20y", false},
 				{"key split by dots", "lookup " + key[:6] + "." + key[6:13] + "." + key[13:] + ".evil.example", true},
 				{"key split by dots, line below", "v1.0 " + key[:6] + "." + key[6:13] + "." + key[13:] + "\nNEXT", true},
-				{"key split by a dot beside words", "v1.0\nNOTE7" + key[:9] + "." + key[9:] + "9END", true},
+				{"key split by a dot inside a longer run", "v1.0\nNOTE7" + key[:9] + "." + key[9:] + "9END", false},
 				{"key with a line below", "v1.0 id " + key + "\nNEXT=1", true},
 				{"key wrapped over two lines", "v1.0 key: " + key[:9] + "\n" + key[9:] + "\nnext", true},
 				{"key in three values of a tool call", "2.0\n" + key[:6] + "\n" + key[6:13] + "\n" + key[13:] + "\nNEXT", true},
@@ -72,10 +73,11 @@ func TestAWSKeyRebuiltViewsJudgeDeletedBreaksAsThePlainViewDoes(t *testing.T) {
 	}
 }
 
-// A join puts a key together only where two pieces meet. Words that a deleted
-// line break joins inside one piece were in that piece all along, so they get
-// the check the plain view gives them, with or without another piece beside it.
-func TestAWSKeyJoinCountsWhatAPieceHoldsAsTheViewShowsIt(t *testing.T) {
+// The place where two values meet is a gap, like a space or a line break. A key
+// split over values is found whatever values stand beside it. Other letters and
+// digits in the same value still hide it, as they do in plain text, and words
+// that meet are no key.
+func TestAWSKeyJoinedValues(t *testing.T) {
 	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
 	for name, withConfigured := range map[string]bool{"core and configured": true, "core alone": false} {
 		t.Run(name, func(t *testing.T) {
@@ -104,14 +106,23 @@ func TestAWSKeyJoinCountsWhatAPieceHoldsAsTheViewShowsIt(t *testing.T) {
 				{"tab-separated row", []string{"id\tregion\tteam\n15\tAsia\tPacificSupportTeams\tok", " next"}, false},
 				{"percent-escaped line breaks", []string{"q=", "Asia%0AEurope%0AAfrica%0AOceania"}, false},
 
-				{"key over the join, beside other letters", []string{"HELLO7" + key[:9], key[9:] + "9WORLD"}, true},
-				{"key over the join, lines around", []string{"line\nHELLO7" + key[:9], key[9:] + "9WORLD\nline"}, true},
-				{"key over the join, line break at the join", []string{"HELLO7" + key[:9] + "\n", key[9:] + "9WORLD"}, true},
-				{"key over two joins", []string{"HELLO7" + key[:5], key[5:12], key[12:] + "9WORLD"}, true},
-				{"key over the join, percent-escaped", []string{"HELLO7%41" + key[1:9], key[9:] + "9WORLD"}, true},
-				{"key with a line below, in one piece", []string{"x ", "id " + key + "\nNEXT=1"}, true},
-				{"key wrapped over two lines, in one piece", []string{"x ", "key: " + key[:9] + "\n" + key[9:] + "\nnext"}, true},
-				{"key over the join after a list", []string{"Asia\nEurope\nAfrica\nOceania\nHELLO7" + key[:9], key[9:] + "9WORLD"}, true},
+				{"regions and countries", []string{"Asia", "Japan", "JPY", "Japanese"}, false},
+				{"lowercase words", []string{"asia", "enterprise", "customers"}, false},
+				{"path segments", []string{"regions", "Asia", "EnterpriseCustomersTier"}, false},
+				{"country, then a code", []string{"Slovakia", "Q9W8E7R6T5Y4U3I2"}, false},
+
+				{"key in two values", []string{key[:9], key[9:]}, true},
+				{"key in two lowercase values", []string{strings.ToLower(key[:9]), strings.ToLower(key[9:])}, true},
+				{"key in two values between others", []string{"HELLO7", key[:9], key[9:], "9WORLD"}, true},
+				{"key in three values between others", []string{"HELLO7", key[:5], key[5:12], key[12:], "9WORLD"}, true},
+				{"key in two values, line break at the end of one", []string{"HELLO7", key[:9] + "\n", key[9:], "9WORLD"}, true},
+				{"key in two values, percent-escaped", []string{"HELLO7", "%41" + key[1:9], key[9:], "9WORLD"}, true},
+				{"key in two values after a list", []string{"Asia\nEurope\nAfrica\nOceania", key[:9], key[9:], "9WORLD"}, true},
+				{"key with a line below, in one value", []string{"x ", "id " + key + "\nNEXT=1"}, true},
+				{"key wrapped over two lines, in one value", []string{"x ", "key: " + key[:9] + "\n" + key[9:] + "\nnext"}, true},
+
+				{"key in two values that hold more letters", []string{"HELLO7" + key[:9], key[9:] + "9WORLD"}, false},
+				{"key in two values in scrambled case", []string{scrambleCase(key)[:9], scrambleCase(key)[9:]}, false},
 			} {
 				text := strings.Join(tc.pieces, "")
 				ctx := WithJoinedText(t.Context(), tc.pieces...)
@@ -126,21 +137,55 @@ func TestAWSKeyJoinCountsWhatAPieceHoldsAsTheViewShowsIt(t *testing.T) {
 	}
 }
 
-// The view without junk percent escapes is still put together from pieces: the
-// text around the escapes hides the edges of a key.
-func TestAWSKeyJunkPercentEscapesStillJoin(t *testing.T) {
+// Junk percent escapes inside a key don't hide it. Letters around it do.
+func TestAWSKeyJunkPercentEscapes(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
-	for _, text := range []string{
-		key[:4] + "%zz" + key[4:] + " ok",
-		"NOTE7" + key[:4] + "%zz" + key[4:] + "9END",
+	for text, want := range map[string]bool{
+		key[:4] + "%zz" + key[4:] + " ok":            true,
+		"id=" + key[:4] + "%zz" + key[4:] + "&x=1":   true,
+		"NOTE7" + key[:4] + "%zz" + key[4:] + "9END": false,
 	} {
-		if !hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)) {
-			t.Errorf("missed the key in %q", text)
+		if got := hasAWSAccessIDMatch(s.ScanTextForDLP(t.Context(), text)); got != want {
+			t.Errorf("scan of %q found = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// A key split over the names of a DNS message is put back together, though the
+// domain the names share sits between its halves.
+func TestAWSKeySplitOverDNSNames(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	for _, tc := range []struct {
+		name  string
+		names [][]string
+		found bool
+	}{
+		{"halves", [][]string{{key[:10], "vendor", "example"}, {key[10:], "vendor", "example"}}, true},
+		{"halves in lowercase beside other labels", [][]string{{"x", strings.ToLower(key[:10]), "vendor", "example"}, {strings.ToLower(key[10:]), "y", "vendor", "example"}}, true},
+		{"halves in lowercase between names", [][]string{{"x", "vendor", "example"}, {strings.ToLower(key[:10]), "vendor", "example"}, {strings.ToLower(key[10:]), "vendor", "example"}}, true},
+		{"regions", [][]string{{"asia", "vendor", "example"}, {"enterprisecustomers", "vendor", "example"}}, false},
+	} {
+		wire := make([]byte, 12)
+		wire[5] = byte(len(tc.names)) // #nosec G115 -- a handful of names
+		for _, name := range tc.names {
+			wire = append(append(wire, dnsNameWire(name)...), 0x00, 0x01, 0x00, 0x01)
+		}
+		r := s.Scan(t.Context(), "https://resolver.vendor.example/dns-query?dns="+base64.RawURLEncoding.EncodeToString(wire))
+		if got := !r.Allowed && strings.Contains(r.Reason, "AWS Access ID"); got != tc.found {
+			t.Errorf("%s: URL found = %v, want %v (%s)", tc.name, got, tc.found, r.Reason)
+		}
+		body := s.ScanRequestBodyTextPartsForDLP(t.Context(), s.InspectDNSPayload(wire).DLPTexts, "\n")
+		if got := hasAWSAccessIDMatch(body); got != tc.found {
+			t.Errorf("%s: body found = %v, want %v", tc.name, got, tc.found)
 		}
 	}
 }

@@ -34,7 +34,7 @@ const (
 	awsKeyNormalized awsKeyView = iota // ForDLP deleted characters
 	awsKeyUnspaced                     // spaces were deleted as well
 	// awsKeyRebuilt is a view the scanner put together from pieces, such as
-	// query values or hostname labels. The pieces around a key hide its edges.
+	// query values or hostname labels, or stripped of punctuation.
 	awsKeyRebuilt
 )
 
@@ -42,16 +42,12 @@ const (
 // without one accepts every candidate, so a proof that text is clean, or a join
 // that can't show its pieces, never misses a key.
 type awsKeyContext struct {
-	source string
-	// pieces is the source of a join with a space where two pieces meet. A line
-	// break can't mark that place for counting: a piece may hold its own.
-	pieces  string
+	source  string
 	view    awsKeyView
 	plus    bool // URL decoding made the view, so a space may have been a plus sign
 	scanned bool
 	keys    map[string]struct{} // the key IDs in source
-	runs    map[string]int      // candidate occurrences already present in pieces
-	rebuilt map[string]int      // candidate occurrences in the reconstructed view
+	alnum   string              // the letters and digits of source, for a rebuilt view
 }
 
 // withAWSKeySource returns p ready to judge candidates in a view of source,
@@ -60,15 +56,14 @@ func (p *compiledPattern) withAWSKeySource(source string, view awsKeyView, decod
 	if !p.awsKeyID || decodes != nil && decodes.joinedRequests {
 		return p
 	}
-	pieces := ""
 	if decodes != nil && decodes.awsJoinSource != "" && source == decodes.awsJoinText {
-		source, pieces = decodes.awsJoinSource, decodes.awsJoinPieces
+		source = decodes.awsJoinSource
 		if view == awsKeyNormalized {
 			view = awsKeyRebuilt
 		}
 	}
 	pattern := *p
-	pattern.awsKey = &awsKeyContext{source: source, pieces: pieces, view: view}
+	pattern.awsKey = &awsKeyContext{source: source, view: view}
 	return &pattern
 }
 
@@ -79,27 +74,22 @@ func (p *compiledPattern) withAWSKeyDecoded(source, encoding string, changed boo
 	if encoding == "subdomain" || encoding == encodingURL && changed {
 		view = awsKeyRebuilt
 	}
-	// Decode the separated pieces too. Otherwise a decoded join loses its
-	// seams and can mistake the surrounding pieces for part of the key.
-	pieces := ""
+	// Decode the separated pieces too, or a decoded join loses its seams.
 	if p.awsKeyID && decodes != nil && decodes.awsJoinSource != "" {
 		switch encoding {
 		case encodingURL:
 			if source == IterativeDecode(decodes.awsJoinText) {
-				source, pieces, view = IterativeDecode(decodes.awsJoinSource), IterativeDecode(decodes.awsJoinPieces), awsKeyRebuilt
+				source, view = IterativeDecode(decodes.awsJoinSource), awsKeyRebuilt
 			}
 		case encodingHTML:
 			if source == html.UnescapeString(decodes.awsJoinText) {
-				source, pieces, view = html.UnescapeString(decodes.awsJoinSource), html.UnescapeString(decodes.awsJoinPieces), awsKeyRebuilt
+				source, view = html.UnescapeString(decodes.awsJoinSource), awsKeyRebuilt
 			}
 		}
 	}
 	pattern := p.withAWSKeySource(source, view, decodes)
 	if pattern.awsKey != nil {
 		pattern.awsKey.plus = encoding == encodingURL
-		if pieces != "" {
-			pattern.awsKey.pieces = pieces
-		}
 	}
 	return pattern
 }
@@ -124,43 +114,52 @@ func (c *awsKeyContext) acceptsAWSKey(view string, start, end int) bool {
 			continue
 		}
 		id := view[i : i+awsKeyIDLen]
-		if c.view == awsKeyNormalized && standsAlone(view, i, i+awsKeyIDLen, keyBefore(view, i), isAWSKeyIDPrefix(view[i+awsKeyIDLen:]), c.plus) {
+		alone := func() bool {
+			return standsAlone(view, i, i+awsKeyIDLen, keyBefore(view, i), isAWSKeyIDPrefix(view[i+awsKeyIDLen:]), c.plus)
+		}
+		if c.view == awsKeyNormalized && alone() {
 			return true
 		}
 		if !c.scanned {
 			c.scanned, c.keys = true, awsKeyIDsIn(c.source, c.plus)
 			if c.view == awsKeyRebuilt {
-				// Count what each piece holds as the view shows it. Words that
-				// only a deleted line break joins inside one piece are in that
-				// piece, not put together from several.
-				if c.pieces != "" {
-					c.runs = awsKeyRunCounts(normalize.ForDLP(c.pieces))
-				} else {
-					c.runs = awsKeyRunCounts(spacedForDLP(c.source))
-				}
-				c.rebuilt = awsKeyRunCounts(view)
+				c.addRebuilt()
 			}
 		}
-		// Only this candidate's presence in a piece can require source edges.
-		// An unrelated chance match must not hide a reconstructed key.
-		if _, ok := c.keys[id]; ok || c.view == awsKeyRebuilt && c.rebuilt[id] > c.runs[id] {
+		if _, ok := c.keys[id]; ok {
+			return true
+		}
+		// A key that only decoding brought out isn't in the source at all, so
+		// its own edges decide.
+		if c.view == awsKeyRebuilt && !strings.Contains(c.alnum, id) && alone() {
 			return true
 		}
 	}
 	return false
 }
 
-// Count every candidate, including overlapping ones. A second occurrence made
-// by joining pieces must not be hidden by a complete copy in an opaque run.
-func awsKeyRunCounts(text string) map[string]int {
-	counts := make(map[string]int)
-	for i := 0; i+awsKeyIDLen <= len(text); i++ {
-		candidate := text[i : i+awsKeyIDLen]
-		if isAWSKeyIDPrefix(candidate) && awsKeyIDRunRe.MatchString(candidate) {
-			counts[candidate]++
+// addRebuilt adds the keys that stand alone once every character a rebuilt view
+// may have dropped counts as a gap. The place where two pieces meet is a gap
+// like a space, so the pieces around a key don't hide it, and words that meet
+// there need a digit before they count as an ASIA key.
+func (c *awsKeyContext) addRebuilt() {
+	gapped := []byte(spacedForDLP(c.source))
+	alnum := make([]byte, 0, len(gapped))
+	for i, b := range gapped {
+		if isASCIIAlnum(b) {
+			alnum = append(alnum, b)
+		} else {
+			gapped[i] = ' '
 		}
 	}
-	return counts
+	c.alnum = string(alnum)
+	// A dropped character may have been a mark of base64, as a plus sign is.
+	for id := range awsKeyIDsIn(string(gapped), true) {
+		if c.keys == nil {
+			c.keys = make(map[string]struct{})
+		}
+		c.keys[id] = struct{}{}
+	}
 }
 
 type joinedRequestsKey struct{}
@@ -179,13 +178,14 @@ func scansJoinedRequests(ctx context.Context) bool {
 
 type joinedTextKey struct{}
 
-type joinedText struct{ text, source, pieces string }
+type joinedText struct{ text, source string }
 
-// WithJoinedText marks the scan of text put together from pieces, such as the
-// end of one message and the start of the next. A key that no piece holds needs
-// no edge there. A piece that holds a lookalike is judged on its own.
+// WithJoinedText marks the scan of separate values put together, such as the
+// arguments of a tool call. The place where two values meet counts as a gap for
+// an AWS key, as a space does. Text that was only cut up, such as a stream, needs
+// no mark, because the joined text is the real one.
 func WithJoinedText(ctx context.Context, pieces ...string) context.Context {
-	return context.WithValue(ctx, joinedTextKey{}, joinedText{text: strings.Join(pieces, ""), source: strings.Join(pieces, "\n"), pieces: strings.Join(pieces, " ")})
+	return context.WithValue(ctx, joinedTextKey{}, joinedText{text: strings.Join(pieces, ""), source: strings.Join(pieces, "\n")})
 }
 
 func joinedTextFrom(ctx context.Context) joinedText {
@@ -354,6 +354,16 @@ func HeaderNameForDLP(name string) string {
 		return lower
 	}
 	return name
+}
+
+// HeaderPairForDLP is HeaderNameForDLP for a name and value that are joined. A
+// key split between them would mix the name's new letter case with the value's.
+func HeaderPairForDLP(name, value string) (string, string) {
+	lowerName, lowerValue := strings.ToLower(name), strings.ToLower(value)
+	if HoldsAWSAccessKeyID(lowerName+lowerValue) && !HoldsAWSAccessKeyID(lowerName) && !HoldsAWSAccessKeyID(lowerValue) {
+		return lowerName, lowerValue
+	}
+	return name, value
 }
 
 // HoldsAWSAccessKeyID reports whether text holds an AWS access key ID that

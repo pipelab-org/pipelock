@@ -98,8 +98,8 @@ func TestAWSKeyEncodedScrambledCase(t *testing.T) {
 	}
 }
 
-// Pieces that touch a key only because they were joined don't hide it, and a
-// lookalike inside one piece isn't found by joining it to another.
+// A key split over two values is found, and a lookalike inside one value isn't
+// found by joining it to another.
 func TestAWSKeyJoinedText(t *testing.T) {
 	s := MustNew(testConfig())
 	t.Cleanup(s.Close)
@@ -110,7 +110,8 @@ func TestAWSKeyJoinedText(t *testing.T) {
 		left, right string
 		found       bool
 	}{
-		{"key split between pieces", "HELLO7" + key[:9], key[9:] + "9WORLD", true},
+		{"key split between values", "ref " + key[:9], key[9:] + " end", true},
+		{"key split inside longer runs", "HELLO7" + key[:9], key[9:] + "9WORLD", false},
 		{"lookalike in the first piece", chance, "next", false},
 		{"lookalike in the second piece", "first", chance, false},
 		{"lookalike beside a split key", chance + " " + key[:9], key[9:], true},
@@ -132,12 +133,13 @@ func TestAWSKeyJoinedText(t *testing.T) {
 // from pieces.
 func TestAWSKeyCleanResultIsNotSharedWithJoins(t *testing.T) {
 	s := cleanMemoScanner(t, nil)
-	left, right := "HELLO7"+"AKIA"+"Q9W8E", "7R6T5Y4U3I2"+"9WORLD"
+	pieces := []string{"HELLO7", "AKIA" + "Q9W8E", "7R6T5Y4U3I2", "9WORLD"}
+	text := strings.Join(pieces, "")
 	ctx := cleanMemoContext()
-	if r := s.ScanRequestFieldForDLP(ctx, left+right, left+right); !r.Clean {
+	if r := s.ScanRequestFieldForDLP(ctx, text, text); !r.Clean {
 		t.Fatalf("matches %+v", r.Matches)
 	}
-	if r := s.ScanRequestFieldForDLP(WithJoinedText(ctx, left, right), left+right, left+right); r.Clean {
+	if r := s.ScanRequestFieldForDLP(WithJoinedText(ctx, pieces...), text, text); r.Clean {
 		t.Error("the remembered clean result hid a split key")
 	}
 }

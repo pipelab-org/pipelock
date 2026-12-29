@@ -3921,8 +3921,8 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			// In "all" mode, scan name+value concatenation to catch secrets
 			// split across the header name:value boundary.
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
-				combined := name + scanVal
-				combinedResult := sc.ScanTextForDLP(scanner.WithJoinedText(ctx, name, scanVal), combined)
+				pairName, pairValue := scanner.HeaderPairForDLP(name, scanVal)
+				combinedResult := sc.ScanTextForDLP(ctx, pairName+pairValue)
 				observed.text(combinedResult)
 				addMatches(name, scanVal, requestPolicyDLPMatches(combinedResult, bodyCfg.PatternActions))
 			}

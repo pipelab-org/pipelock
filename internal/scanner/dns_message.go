@@ -78,9 +78,18 @@ func (s *Scanner) InspectDNSPayload(payload []byte) DNSPayloadInspection {
 	if !ok {
 		return DNSPayloadInspection{}
 	}
+	var texts []string
+	for _, view := range msg.dlpTexts() {
+		texts = append(texts, view.text)
+		// With a space where two values meet, a key split over them still has
+		// edges.
+		if strings.Contains(view.pieces, "\x00") {
+			texts = append(texts, strings.ReplaceAll(view.pieces, "\x00", " "))
+		}
+	}
 	return DNSPayloadInspection{
 		Parsed:       true,
-		DLPTexts:     msg.dlpTexts(),
+		DLPTexts:     texts,
 		EntropyTexts: msg.entropyTexts(),
 	}
 }
@@ -132,8 +141,8 @@ func parseDNSQueryValue(rawValue string) (dnsMessage, bool) {
 // spelling, beside any other parameters, is tried. These views only add
 // targets, so reading more than the strict form cannot relax a verdict; the
 // entropy relief stays on parseDNSQuery's strict form.
-func dnsQueryDLPTexts(rawQuery string) []string {
-	var out []string
+func dnsQueryDLPTexts(rawQuery string) []dnsDLPText {
+	var out []dnsDLPText
 	for _, pair := range rawQuerySecurityPairs(rawQuery) {
 		if !pair.hasValue || IterativeDecode(pair.key) != dnsQueryParam {
 			continue
@@ -326,10 +335,29 @@ func readDNSName(msg []byte, start int) (labels []string, pointers []byte, next 
 	return nil, nil, 0, false
 }
 
-func (m dnsMessage) dlpTexts() []string {
+// dnsDLPText is one DLP view of a DNS message. pieces is the same text with a
+// mark between the values it was joined from, and empty for a single value.
+type dnsDLPText struct{ text, pieces string }
+
+// sharedDomainLabels returns how many labels every name ends with.
+func (m dnsMessage) sharedDomainLabels() int {
+	first := m.names[0].labels
+	shared := len(first)
+	for _, name := range m.names[1:] {
+		n := 0
+		for n < shared && n < len(name.labels) &&
+			strings.EqualFold(first[len(first)-1-n], name.labels[len(name.labels)-1-n]) {
+			n++
+		}
+		shared = n
+	}
+	return shared
+}
+
+func (m dnsMessage) dlpTexts() []dnsDLPText {
 	seen := make(map[string]struct{})
-	var out []string
-	add := func(text string) {
+	var out []dnsDLPText
+	addView := func(text, pieces string) {
 		if text == "" {
 			return
 		}
@@ -337,8 +365,10 @@ func (m dnsMessage) dlpTexts() []string {
 			return
 		}
 		seen[text] = struct{}{}
-		out = append(out, text)
+		out = append(out, dnsDLPText{text, pieces})
 	}
+	add := func(text string) { addView(text, "") }
+	addJoined := func(values []string) { addView(strings.Join(values, ""), strings.Join(values, "\x00")) }
 	for _, name := range m.names {
 		for _, label := range name.labels {
 			add(label)
@@ -347,18 +377,22 @@ func (m dnsMessage) dlpTexts() []string {
 			continue
 		}
 		add(strings.Join(name.labels, "."))
-		add(strings.Join(name.labels, ""))
+		addJoined(name.labels)
 	}
 	// One view of every label of every name joined without separators, so a
 	// value split across two names is seen whole. The wire bytes between the
 	// names can be printable (a type or class of '.' bytes), which is enough
 	// to break the match in the message's own decoded view.
 	if len(m.names) > 1 {
-		var all []string
+		var all, own []string
+		shared := m.sharedDomainLabels()
 		for _, name := range m.names {
 			all = append(all, name.labels...)
+			own = append(own, name.labels[:len(name.labels)-shared]...)
 		}
-		add(strings.Join(all, ""))
+		addJoined(all)
+		// The domain the names share would sit between the two halves.
+		addJoined(own)
 	}
 	for _, blob := range m.blobs {
 		add(string(blob))

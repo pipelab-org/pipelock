@@ -175,7 +175,8 @@ func scanMCPListenerHeadersForTarget(
 			}
 			if mcpListenerShouldScanHeaderNames(cfg) {
 				extraCheck := egressMetrics(ctx).BeginEgressCheck()
-				result = sc.ScanTextForDLP(scanner.WithJoinedText(ctx, name, scanVal), name+scanVal)
+				pairName, pairValue := scanner.HeaderPairForDLP(name, scanVal)
+				result = sc.ScanTextForDLP(ctx, pairName+pairValue)
 				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 				extraCheck.Finish(egressobserve.Text(result))
 				if !result.Clean {

@@ -8671,9 +8671,9 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 	for _, dnsVal := range dnsQueryValues {
 		if msg, ok := parseDNSQueryValue(dnsVal); ok {
-			for _, text := range msg.dlpTexts() {
-				targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-				for _, d := range decodes.decode(text, true) {
+			for _, view := range msg.dlpTexts() {
+				targets = append(targets, dlpTarget{view.text, dlpViewLabel("doh"), view.pieces})
+				for _, d := range decodes.decode(view.text, true) {
 					targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 				}
 			}

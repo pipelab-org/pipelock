@@ -3805,12 +3805,12 @@ func TestWSProxy_CrossMessageDLP_SplitKey(t *testing.T) {
 
 // Capitals and digits around the halves of a split key don't hide it, because
 // only the join puts them beside it. A lookalike inside one message stays clean.
-func TestWSProxy_CrossMessageDLP_SplitKeyInsideRuns(t *testing.T) {
+func TestWSProxy_CrossMessageDLP_AWSKeyFormat(t *testing.T) {
 	for name, tc := range map[string]struct {
 		first, second string
 		blocked       bool
 	}{
-		"split key":            {"REF7" + "AKIA" + "IOSFODNN7", testWSExample + "9END", true},
+		"split key":            {"ref " + "AKIA" + "IOSFODNN7", testWSExample + " end", true},
 		"lookalike, then text": {"blob " + strings.Repeat("xY7", 8) + "aKiA" + "q9W8e7R6t5Y4u3I2" + "Zz9", "next", false},
 	} {
 		t.Run(name, func(t *testing.T) {

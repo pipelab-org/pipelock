@@ -1015,10 +1015,10 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	originalDecodes.scanCtx = ctx
 	originalDecodes.joinedRequests = scansJoinedRequests(ctx)
 	if joined := joinedTextFrom(ctx); joined.text == text {
-		originalDecodes.awsJoinText, originalDecodes.awsJoinSource, originalDecodes.awsJoinPieces = joined.text, joined.source, joined.pieces
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = joined.text, joined.source
 	} else if opts.protocolSuffix != "" && text == opts.protocolPair {
 		prefix := strings.TrimSuffix(text, opts.protocolSuffix)
-		originalDecodes.awsJoinText, originalDecodes.awsJoinSource, originalDecodes.awsJoinPieces = text, prefix+"\n"+opts.protocolSuffix, prefix+" "+opts.protocolSuffix
+		originalDecodes.awsJoinText, originalDecodes.awsJoinSource = text, prefix+"\n"+opts.protocolSuffix
 	}
 	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()

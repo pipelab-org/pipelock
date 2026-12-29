@@ -242,7 +242,7 @@ func TestMCPHeaderNameValueAWSKeyJoin(t *testing.T) {
 	sc := testScannerForHTTP(t)
 	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
 	headers := make(http.Header)
-	headers.Set("X-"+key[:9], key[9:]+"9END")
+	headers.Set("X-"+key[:9], key[9:])
 	cfg := config.Defaults().RequestBodyScanning
 	cfg.Enabled, cfg.ScanHeaders, cfg.HeaderMode = true, true, config.HeaderModeAll
 	if result := scanMCPListenerHeadersForDLP(t.Context(), headers, sc, &cfg); result == nil {

@@ -169,9 +169,9 @@ func oldURLDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	// Also noise-strip the concatenation to defeat inserted garbage params
 	// (e.g., "?part1=sk-ant-&mid=%20&part2=AAAA" → "sk-ant-AAAA...").
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, true) {
+	for _, view := range dnsQueryDLPTexts(parsed.RawQuery) {
+		targets = append(targets, dlpTarget{view.text, dlpViewLabel("doh"), view.pieces})
+		for _, d := range decodes.decode(view.text, true) {
 			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 		}
 	}

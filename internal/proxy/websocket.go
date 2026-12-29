@@ -2260,7 +2260,7 @@ func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Log
 	back := wsLookback{tail: string(prevTail), tailCards: string(prevTail), message: string(payload), messageCards: string(payload)}
 	scanCtx, unreadReason := r.clientUploadCompressionContext(ctx)
 	scanInputCheck := r.egressMetrics().BeginEgressCheck()
-	scanInputResult := r.scanner.ScanTextForDLP(scanner.WithJoinedText(scanCtx, back.tail, back.message), string(scanInput))
+	scanInputResult := r.scanner.ScanTextForDLP(scanCtx, string(scanInput))
 	scanInputCheck.Finish(egressobserve.Text(scanInputResult))
 	if halt, blocked := r.handleClientTextResult(scanCtx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
 		return true, blocked
@@ -2414,7 +2414,7 @@ func (r *wsRelay) scanClientNumberText(ctx context.Context, log *audit.Logger, t
 
 func (r *wsRelay) decideClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte, back wsLookback) (halt, blocked bool) {
 	resultCheck := r.egressMetrics().BeginEgressCheck()
-	result := r.scanner.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, back.tail, back.message), string(text), string(cards))
+	result := r.scanner.ScanTextForDLPWithTypedCardView(ctx, string(text), string(cards))
 	resultCheck.Finish(egressobserve.Text(result))
 	return r.handleClientTextResult(ctx, log, text, result, wsClientTextOptions{crossMessage: true, lookback: back})
 }
@@ -2559,7 +2559,7 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 		if cut == len(tail) {
 			continue
 		}
-		joined, err := r.scanExempt(scanner.WithJoinedText(ctx, tail[cut:], back.message), tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)
+		joined, err := r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)
 		if err != nil {
 			return nil, err
 		}
@@ -2655,7 +2655,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		}
 	}
 	combinedDLPCheck := r.egressMetrics().BeginEgressCheck()
-	combinedDLP := r.scanner.ScanTextForDLPQuietWithCardView(scanner.WithJoinedText(ctx, tailStr, string(msg)), combinedStr, combinedCards)
+	combinedDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, combinedStr, combinedCards)
 	combinedDLPCheck.Finish(egressobserve.Text(combinedDLP))
 	prevDLPCheck := r.egressMetrics().BeginEgressCheck()
 	prevDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, tailStr, prevCards)
@@ -3755,7 +3755,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					controlCtx, unreadReason := r.clientUploadCompressionContext(ctx)
 					scanner.SyncStreamWindow(controlCtx, r.scanner, "ws:control:ext", joined, "")
 					extCheck := r.egressMetrics().BeginEgressCheck()
-					result := r.scanner.ScanTextForDLP(scanner.WithJoinedText(controlCtx, previous, string(payload)), joined)
+					result := r.scanner.ScanTextForDLP(controlCtx, joined)
 					extCheck.Finish(egressobserve.Text(result))
 					if halt, policy := r.handleClientTextResult(controlCtx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true, lookback: wsLookback{
 						tail: previous, tailCards: previous, message: string(payload), messageCards: string(payload),
@@ -4001,7 +4001,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				}
 				back := wsLookback{tail: string(prevTail), tailCards: string(prevCardTail), message: string(scanMessage), messageCards: string(cardMsg)}
 				resultCheck := r.egressMetrics().BeginEgressCheck()
-				result := r.scanner.ScanTextForDLPWithCardView(scanner.WithJoinedText(textCtx, back.tail, back.message), scanStr, cardStr)
+				result := r.scanner.ScanTextForDLPWithCardView(textCtx, scanStr, cardStr)
 				resultCheck.Finish(egressobserve.Text(result))
 				if len(scanInput) > 0 {
 					if halt, policy := r.handleClientTextResult(textCtx, log, scanInput, result, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
