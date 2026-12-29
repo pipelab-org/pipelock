@@ -46,7 +46,7 @@ type dependencies struct {
 
 // Cmd returns the exec command. It does not start or modify the proxy service.
 func Cmd() *cobra.Command {
-	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir, terminal: stderrIsTerminal})
+	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir, terminal: cliutil.StderrIsTerminal})
 }
 
 func newCmd(deps dependencies) *cobra.Command {
@@ -122,11 +122,6 @@ Examples:
 	cmd.Flags().StringVar(&opts.printEnv, "print-env", "", "check readiness and print environment: sh, pwsh, cmd, or json")
 	cmd.Flags().BoolVar(&opts.requireIntercept, "require-intercept", false, "require TLS interception and a valid CA before launching")
 	return cmd
-}
-
-func stderrIsTerminal() bool {
-	info, err := os.Stderr.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 func resolveOptions(opts options, proxyOverride, caOverride bool) (options, error) {

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
@@ -83,11 +82,6 @@ type containRunEnv struct {
 	terminal func() bool
 }
 
-func containStderrIsTerminal() bool {
-	info, err := os.Stderr.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
-
 type postureEmission struct {
 	path          string
 	capsuleSHA256 string
@@ -102,7 +96,7 @@ func defaultContainRunEnv() containRunEnv {
 		runInHostNamespace:     runInHostNetworkNamespace,
 		loadConfig:             func(configFile string) (*config.Config, error) { return config.Load(filepath.Clean(configFile)) },
 		newLifecycle:           newContainRunLifecycle,
-		terminal:               containStderrIsTerminal,
+		terminal:               cliutil.StderrIsTerminal,
 	}
 }
 
@@ -373,7 +367,7 @@ func runContainRun(
 	_, _ = fmt.Fprintf(stdout, "pipelock contain run: launching %s as %s\n", tool, env.probe.agentUserName)
 	isTTY := env.terminal
 	if isTTY == nil {
-		isTTY = containStderrIsTerminal
+		isTTY = cliutil.StderrIsTerminal
 	}
 	if runCfg.Logging.RecordsBlockedToFile() && isTTY() {
 		lookupCmd := "pipelock explain event --blocked --last --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)

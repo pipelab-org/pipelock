@@ -64,6 +64,37 @@ func TestExplainEvent_LastFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("latest explanation excludes related decisions outside window", func(t *testing.T) {
+		sharedID := strings.ReplaceAll(lines[1], "000000000002", "000000000001")
+		log := writeAuditLines(t, lines[0], sharedID)
+		out, err := runExplainCmd(t, "event", "--last", "--blocked", "--since", "2026-04-01T10:00:30Z", "--until", "2026-04-01T10:01:30Z", "--json", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Scanner != "core_ssrf" || rep.Time != "2026-04-01T10:01:00Z" || rep.NotSent {
+			t.Fatalf("unexpected windowed report: %s", out)
+		}
+	})
+
+	t.Run("latest adjacent event with no request ID", func(t *testing.T) {
+		log := writeAuditLines(t, lines[0], `{"time":"2026-04-01T10:01:00Z","event":"blocked","event_id":"evt_adjacent","scanner":"blocklist"}`)
+		out, err := runExplainCmd(t, "event", "--last", "--blocked", "--json", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep explainEventReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.ID != "evt_adjacent" || rep.MatchedField != "event_id" || rep.NotSent {
+			t.Fatalf("unexpected adjacent event report: %s", out)
+		}
+	})
+
 	t.Run("flag rejections", func(t *testing.T) {
 		for _, args := range [][]string{
 			{"event", "req-019d0000", "--last", "--log", log},
@@ -135,6 +166,20 @@ func TestExplainEvent_LastSaveReceipt(t *testing.T) {
 }
 
 func TestExplainEvent_ShortIDPrefix(t *testing.T) {
+	t.Run("prefix length boundaries", func(t *testing.T) {
+		for _, prefix := range []string{"req-", "act_", "evt_", "def_"} {
+			if explainEventPrefixEligible(prefix+"abc") || !explainEventPrefixEligible(prefix+"abcd") {
+				t.Errorf("wrong length boundary for typed prefix %q", prefix)
+			}
+		}
+		if explainEventPrefixEligible("act-a") || !explainEventPrefixEligible("act-ab") {
+			t.Error("wrong length boundary for an untyped prefix")
+		}
+		if explainEventPrefixEligible("ééééé") || !explainEventPrefixEligible("éééééé") {
+			t.Error("untyped minimum counts characters, not bytes")
+		}
+	})
+
 	lines := []string{
 		`{"time":"2026-04-01T10:00:00Z","event":"tunnel_open","method":"CONNECT","target":"api.vendor.example:443","request_id":"req-019daabb-1111-7000-8000-000000000001"}`,
 		`{"time":"2026-04-01T10:00:01Z","event":"blocked","method":"POST","url":"https://api.vendor.example/upload","request_id":"req-019daabb-1111-7000-8000-000000000001","scanner":"blocklist","reason":"blocked host"}`,
@@ -222,6 +267,26 @@ func TestExplainEvent_ShortIDPrefix(t *testing.T) {
 		_, err := runExplainCmd(t, "event", "act_5544", "--log", log)
 		if err == nil || !strings.Contains(err.Error(), "ambiguous event id prefix") {
 			t.Fatalf("expected ambiguity error, got: %v", err)
+		}
+	})
+
+	t.Run("distinct IDs across fields on one row are ambiguous", func(t *testing.T) {
+		log := writeAuditLines(t, `{"event":"blocked","request_id":"lookup-req","event_id":"lookup-event","action_id":"lookup-act"}`)
+		_, err := runExplainCmd(t, "event", "lookup-", "--log", log)
+		for _, want := range []string{"ambiguous event id prefix", "lookup-req", "lookup-event", "lookup-act"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error %v missing %q", err, want)
+			}
+		}
+	})
+
+	t.Run("unreadable rows leave prefix uniqueness unproven", func(t *testing.T) {
+		log := writeAuditLines(t, lines[4], "not-json")
+		if _, err := runExplainCmd(t, "event", "act_9988", "--log", log); err == nil || !strings.Contains(err.Error(), "cannot verify event id prefix") {
+			t.Fatalf("expected an incomplete lookup error, got %v", err)
+		}
+		if _, err := runExplainCmd(t, "event", "act_99887766aabb", "--log", log); err != nil {
+			t.Fatalf("exact lookup must still work: %v", err)
 		}
 	})
 

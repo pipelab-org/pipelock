@@ -40,7 +40,6 @@ const (
 // recentEvent is one request in the recent-activity list.
 type recentEvent struct {
 	ID      string `json:"id"`
-	rawID   string
 	Time    string `json:"time,omitempty"`
 	Outcome string `json:"outcome"`
 	// Sent marks a request that reached its destination with no decision logged.
@@ -197,17 +196,18 @@ func eventClockOccurrence(clock, ref time.Time, forward bool) time.Time {
 }
 
 func (ranks recentRanks) note(raw map[string]any, id string, seq int, blockedOnly bool) {
-	name := eventFieldString(raw, "event")
-	if blockedOnly {
-		if explainEventIsBlocking(name, explainEventVerdict(raw), raw) {
-			ranks[id] = seq
-		}
-		return
-	}
-	// A close line ends a connection and records no decision of its own.
-	if name != string(audit.EventTunnelClose) && name != string(audit.EventWSClose) {
+	if recentEventCandidate(raw, blockedOnly) {
 		ranks[id] = seq
 	}
+}
+
+func recentEventCandidate(raw map[string]any, blockedOnly bool) bool {
+	name := eventFieldString(raw, "event")
+	if blockedOnly {
+		return explainEventIsBlocking(name, explainEventVerdict(raw), raw)
+	}
+	// A close line ends a connection and records no decision of its own.
+	return name != string(audit.EventTunnelClose) && name != string(audit.EventWSClose)
 }
 
 // latest returns at most limit ids, latest first.
@@ -229,6 +229,7 @@ func (ranks recentRanks) trim(limit int) {
 type recentFilter struct {
 	window      eventWindow
 	blockedOnly bool
+	explainLast *explainEventLookup
 	// proxiedOnly leaves out agent hook refusals, which say nothing about
 	// whether a client's traffic reaches Pipelock.
 	proxiedOnly bool
@@ -251,9 +252,9 @@ func readRecentEvents(path string, limit int, filter recentFilter, sanitizer exp
 	return scanRecentEvents(f, limit, filter, sanitizer)
 }
 
-// eachAuditRequestLine calls visit for every readable line that has a request
-// id, and returns how many lines could not be parsed.
-func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string, seq int)) (int, error) {
+// eachAuditLine calls visit for every readable line, and returns how many
+// lines could not be parsed.
+func eachAuditLine(r io.Reader, visit func(raw map[string]any, id string, seq int)) (int, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	skipped, seq := 0, 0
 	for {
@@ -278,10 +279,8 @@ func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string,
 			skipped++
 			continue
 		}
-		if id := eventFieldString(raw, explainEventIDRequest); id != "" {
-			seq++
-			visit(raw, id, seq)
-		}
+		seq++
+		visit(raw, eventFieldString(raw, explainEventIDRequest), seq)
 	}
 }
 
@@ -292,8 +291,14 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	ranks := recentRanks{}
 	checksum := sha256.New()
 	undated := 0
-	skipped, err := eachAuditRequestLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
+	var adjacent map[string]any
+	var adjacentID, adjacentField string
+	var adjacentSeq int
+	skipped, err := eachAuditLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
 		if filter.proxiedOnly && raw["protocol"] == audit.ProtocolHook {
+			return
+		}
+		if id == "" && filter.explainLast == nil {
 			return
 		}
 		in, readable := filter.window.contains(raw)
@@ -301,6 +306,17 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 			undated++
 		}
 		if !in {
+			return
+		}
+		if id == "" {
+			if recentEventCandidate(raw, filter.blockedOnly) {
+				for _, field := range explainEventIDFields[1:] {
+					if value := eventFieldString(raw, field); value != "" {
+						adjacent, adjacentID, adjacentField, adjacentSeq = raw, value, field, seq
+						break
+					}
+				}
+			}
 			return
 		}
 		ranks.note(raw, id, seq, filter.blockedOnly)
@@ -320,14 +336,14 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	picked := ranks.latest(limit)
 	chosen := make(map[string]*explainEventCorrelation, len(picked))
 	for _, id := range picked {
-		chosen[id] = &explainEventCorrelation{primaryOnly: true}
+		chosen[id] = &explainEventCorrelation{primaryOnly: filter.explainLast == nil}
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, skipped, fmt.Errorf("reread audit log: %w", err)
 	}
 	checksum.Reset()
 	prefix := &io.LimitedReader{R: r, N: prefixSize}
-	if _, err := eachAuditRequestLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, _ int) {
+	if _, err := eachAuditLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, _ int) {
 		corr := chosen[id]
 		if corr == nil {
 			return
@@ -343,17 +359,30 @@ func scanRecentEvents(r io.ReadSeeker, limit int, filter recentFilter, sanitizer
 	if prefix.N != 0 || !bytes.Equal(prefixChecksum, checksum.Sum(nil)) {
 		return nil, skipped, errors.New("the audit log changed while it was being read; run the command again")
 	}
+	if adjacent != nil && (len(picked) == 0 || adjacentSeq > ranks[picked[0]]) {
+		report := buildExplainEventReport(adjacent, adjacentID, adjacentField, sanitizer)
+		report = explainEventPromoteDeny(report, explainEventIsBlocking(eventFieldString(adjacent, "event"), explainEventVerdict(adjacent), adjacent))
+		*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped}
+		return nil, skipped, nil
+	}
 
 	events := make([]recentEvent, 0, len(picked))
 	for _, id := range picked {
-		report := chosen[id].finish(skipped + chosen[id].outside)
+		corr := chosen[id]
+		report := corr.finish(skipped + corr.outside)
+		if filter.explainLast != nil {
+			if corr.outside > 0 {
+				report.Notes = append(report.Notes, fmt.Sprintf("%d related audit log line(s) outside the requested time window", corr.outside))
+			}
+			*filter.explainLast = explainEventLookup{report: report, found: true, skippedLines: skipped}
+			return nil, skipped, nil
+		}
 		outcome := report.Outcome
 		if outcome == "" {
 			outcome = explainEventOutcomeUnknown
 		}
 		events = append(events, recentEvent{
 			ID:      sanitizer.field(id),
-			rawID:   id,
 			Time:    report.Time,
 			Outcome: outcome,
 			Sent:    explainEventSentWithoutDecision(report),

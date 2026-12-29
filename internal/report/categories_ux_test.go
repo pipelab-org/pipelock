@@ -21,9 +21,11 @@ func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T
 		{Time: base.Add(7 * time.Second), Event: "blocked", Scanner: "browser_shield", URL: "https://api.vendor.example/4"},
 		{Time: base.Add(8 * time.Second), Event: "blocked", Scanner: "path_traversal", URL: "https://api.vendor.example/../etc"},
 		{Time: base.Add(9 * time.Second), Event: "airlock_deny", Scanner: "airlock", URL: "https://api.vendor.example/5"},
-		{Time: base.Add(10 * time.Second), Event: "blocked", Protocol: "hook", Tool: "Bash"},
+		{Time: base.Add(10 * time.Second), Event: "blocked", Scanner: "policy", Protocol: "hook", Tool: "Bash"},
 		{Time: base.Add(11 * time.Second), Event: "blocked", Scanner: "future_unknown_scanner", URL: "https://api.vendor.example/6"},
-		{Time: base.Add(12 * time.Second), Event: "allowed", URL: "https://api.vendor.example/ok"},
+		{Time: base.Add(12 * time.Second), Event: "allowed", Scanner: "allowlist", URL: "https://api.vendor.example/ok"},
+		{Time: base.Add(13 * time.Second), Event: "response_scan", Action: "allow"},
+		{Time: base.Add(14 * time.Second), Event: "anomaly", Scanner: "future_warning", Message: "unmapped audit detail"},
 	}
 
 	r := Aggregate(events, Options{})
@@ -35,6 +37,9 @@ func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T
 	for _, c := range r.Categories {
 		catTotal += c.Count
 		cats[c.Name] = c.Count
+		if c.Name == categoryOther && len(c.SampleEvidence) != 0 {
+			t.Errorf("Other repeated unclassified event text: %v", c.SampleEvidence)
+		}
 	}
 	if catTotal != r.Summary.Blocks+r.Summary.Warnings {
 		t.Fatalf("sum(Categories) = %d, want Blocks+Warnings = %d (cats=%v)", catTotal, r.Summary.Blocks+r.Summary.Warnings, cats)
@@ -46,7 +51,7 @@ func TestAggregate_CategoriesReconcileAllShippedScannersAndFallback(t *testing.T
 		"Response Scanning":  1,
 		"Domain Policy":      2,
 		"Agent Hooks":        1,
-		"Other":              1,
+		"Other":              2,
 	} {
 		if cats[name] != want {
 			t.Errorf("category %q = %d, want %d (all=%v)", name, cats[name], want, cats)

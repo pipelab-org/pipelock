@@ -104,10 +104,7 @@ type showReport struct {
 }
 
 // guardStderrIsTerminal is a seam so tests can verify interactive-only hints.
-var guardStderrIsTerminal = func() bool {
-	info, err := os.Stderr.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
+var guardStderrIsTerminal = cliutil.StderrIsTerminal
 
 func printGuardLookupHint(w io.Writer, cfg *config.Config, configFile string, isTTY func() bool) {
 	if cfg == nil || !cfg.Logging.RecordsBlockedToFile() || isTTY == nil || !isTTY() {

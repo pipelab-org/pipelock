@@ -30,10 +30,7 @@ import (
 )
 
 // sandboxStderrIsTerminal is a seam so tests can verify interactive-only hints.
-var sandboxStderrIsTerminal = func() bool {
-	info, err := os.Stderr.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
+var sandboxStderrIsTerminal = cliutil.StderrIsTerminal
 
 // SandboxCmd returns the sandbox cobra command.
 func SandboxCmd() *cobra.Command {

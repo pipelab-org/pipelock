@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -309,11 +310,9 @@ func aggregate(events []*Event, opts Options) *Report {
 			}
 		}
 
-		// Classify into summary buckets.
-		classifyEvent(ev, &r.Summary)
-
-		// Map to categories.
-		categorizeEvent(ev, catData, opts.Redact)
+		if classifyEvent(ev, &r.Summary) {
+			categorizeEvent(ev, catData, opts.Redact)
+		}
 	}
 
 	r.Summary.UniqueDomains = len(domainSet)
@@ -438,29 +437,30 @@ func extractModeFromDetail(detail string) string {
 }
 
 // classifyEvent updates summary counters based on the event type and action.
-func classifyEvent(ev *Event, s *Summary) {
+func classifyEvent(ev *Event, s *Summary) bool {
+	blocks, warnings := s.Blocks, s.Warnings
 	evType := ev.Event
 
 	if blockEventTypes[evType] {
 		s.Blocks++
 		if evType == eventKillSwitchDeny {
 			s.Criticals++
-			return
+			return true
 		}
 		if eventSeverity(ev) == severityCritical {
 			s.Criticals++
 		}
-		return
+		return true
 	}
 
 	if allowedEventTypes[evType] {
 		s.Allowed++
-		return
+		return false
 	}
 
 	if warnEventTypes[evType] {
 		s.Warnings++
-		return
+		return true
 	}
 
 	// Action-based classification for scan events.
@@ -501,14 +501,12 @@ func classifyEvent(ev *Event, s *Summary) {
 	if !countedCritical && eventSeverity(ev) == severityCritical {
 		s.Criticals++
 	}
+	return s.Blocks > blocks || s.Warnings > warnings
 }
 
 // categorizeEvent maps an event to a category and accumulates stats.
 func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact bool) {
 	catName := lookupCategory(ev)
-	if catName == "" {
-		return
-	}
 
 	acc, ok := cats[catName]
 	if !ok {
@@ -529,8 +527,8 @@ func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact boo
 		acc.techniques[ev.MITRETechnique] = true
 	}
 
-	// Collect sample evidence.
-	if len(acc.samples) < maxSampleEvidence {
+	// Unmapped records have no producer contract for sample text.
+	if catName != categoryOther && len(acc.samples) < maxSampleEvidence {
 		sample := eventSample(ev, redact)
 		if sample != "" {
 			acc.samples = append(acc.samples, sample)
@@ -542,6 +540,9 @@ func categorizeEvent(ev *Event, cats map[string]*categoryAccumulator, redact boo
 // then event type. Every blocking or warning event resolves to a category so
 // category totals never silently drop recorded security events.
 func lookupCategory(ev *Event) string {
+	if ev.Protocol == audit.ProtocolHook {
+		return categoryAgentHooks
+	}
 	if ev.Scanner != "" {
 		if cat, ok := categoryMap[ev.Scanner]; ok {
 			return cat
@@ -550,13 +551,7 @@ func lookupCategory(ev *Event) string {
 	if cat, ok := categoryMap[ev.Event]; ok {
 		return cat
 	}
-	if ev.Protocol == "hook" {
-		return categoryAgentHooks
-	}
-	if isBlockEvent(ev) || isWarnEvent(ev) {
-		return categoryOther
-	}
-	return ""
+	return categoryOther
 }
 
 // eventSeverity determines the severity label for an event.
@@ -948,7 +943,7 @@ func buildTransportBreakdown(events []*Event) []TransportBreakdownEntry {
 		// Determine transport from event type, protocol, or transport field.
 		transport := "HTTP Fetch" // default
 		switch {
-		case ev.Protocol == "hook":
+		case ev.Protocol == audit.ProtocolHook:
 			transport = "Agent Hook"
 		case ev.Protocol == "mcp" || ev.Transport == "mcp" || strings.HasPrefix(ev.Transport, "mcp_"):
 			transport = "MCP"

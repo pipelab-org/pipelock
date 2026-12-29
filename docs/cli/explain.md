@@ -68,6 +68,10 @@ pipelock explain event req-abc-123 --save-receipt event.json  # save its signed 
 
 `--since` and `--until` take a length of time such as `2h`, a clock time, a date, a date and time in quotes, or an RFC 3339 time. Times without a zone are local. A clock time means the last time the clock showed it. If an `--until` clock time falls before `--since`, it means that time on the next day. `--until` with a date includes that whole day. With either flag, the list shows only what happened inside the window, and a log line whose time can't be read is counted as skipped.
 
+`--last` uses the same time window for the full explanation. It can also select
+a row without a request ID when that row has a supported event, action, or
+defer ID.
+
 Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
 
 `pipelock status`, `pipelock doctor` and `pipelock logs` use the same search order when they need a config. If discovery or loading fails, the command reports the error. When you name the log with `--log` and omit both `--config` and `--save-receipt`, `explain event` can still read the log and tells you when it used only built-in redaction rules. `pipelock run` warns when it starts on built-in defaults while a saved config exists.
@@ -94,9 +98,10 @@ The recorder must contain a matching v1 action receipt. Evidence-only v2 or v3 r
 log and explains the operator-facing reason. It matches `request_id` first,
 then `event_id`, `id`, `action_id`, and `defer_id`, and it uses the configured
 DLP rules when redacting untrusted log content before printing it. When no exact
-match exists, a unique prefix of at least 8 characters for `req-`/`act_`/`evt_`
+match exists, a unique prefix of at least 8 characters for `req-`/`act_`/`evt_`/`def_`
 IDs (or 6 characters otherwise) resolves the event; ambiguous prefixes fail
-closed and list matching IDs so you can supply more characters.
+closed and list matching IDs so you can supply more characters. Use the full
+ID if unreadable log lines prevent the command from checking uniqueness.
 
 The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 

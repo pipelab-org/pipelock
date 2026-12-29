@@ -62,7 +62,7 @@ func TestExplainReceipt_RequestIDAndSafeLookupCommand(t *testing.T) {
 			name: "decision with flag-shaped action_id omits lookup command",
 			ar: receipt.ActionRecord{
 				Version:   1,
-				ActionID:  "--config=/etc/passwd",
+				ActionID:  "--help",
 				Verdict:   "block",
 				Timestamp: fixedTime,
 			},
