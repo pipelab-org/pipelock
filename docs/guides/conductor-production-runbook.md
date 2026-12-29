@@ -1183,7 +1183,8 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
      arrives under the new ID.
 
   Preserve closing records, original recorder files, and any batch left in
-  `dead/` for offline comparison. A normal shutdown cannot deliver a batch that
+  `dead/` for [offline comparison](receipt-verification.md#checking-a-retained-batch-after-an-outage).
+  A normal shutdown cannot deliver a batch that
   is already older than the freshness window.
 - **Operator tokens.** Tokens are file-mounted. Rotate by writing a new token to
   the Secret and restarting the consuming server; there is no in-flight token
