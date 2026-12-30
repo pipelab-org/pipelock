@@ -2167,7 +2167,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 	applyWebSocketContentEntropyConfig(&bodyReq, r.cfg)
 	applyBodyScanRedaction(&bodyReq, r.redaction)
 	bodyCheck := r.egressMetrics().BeginEgressCheck()
-	buf, result := scanRequestBody(requestFieldContext(ctx, r.agent, r.clientIP, r.actorAuth), bodyReq)
+	buf, result := scanRequestBody(requestFieldContext(ctx, r.agent, r.clientIP, r.actorAuth, bodyReq.Host, r.reqPolicyHeaders), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
 	r.egress.exemptions(SiteWSContentOriginal, result.exemptions(dropped))
 	return buf, result

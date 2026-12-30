@@ -1682,7 +1682,7 @@ func newInterceptHandler(
 			applyBodyScanRedaction(&bodyReq, redaction)
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
-			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth, bodyReq.Host, r.Header), bodyReq)
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)

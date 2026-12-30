@@ -1,0 +1,798 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"regexp/syntax"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+// An agent sends its whole conversation with every model call. The scan of a body
+// reads each string alone, and then all of them joined, for a value that is split
+// between two. One walk over the joined text shares one decoding limit, so a long
+// conversation of ordinary text reached it, and was refused again on every retry.
+//
+// Joined text is therefore read in sections. Each has its own limit, and holds
+// sectionContextBytes of the text on both sides, so anything that lies within that
+// distance is whole in one of them. What a section holds is a function of its bytes
+// and of this Scanner, so the result is remembered for the requester. The next call
+// reads only the sections that changed.
+//
+// What this gives up: a value whose pieces are further apart than that and also
+// encoded, in a text longer than sectionWholeBytes. Without encoding, no rule
+// reaches that far, apart from one that spans ordinary text, such as
+// "start[\s\S]*end". For those the whole text is matched as well (spansText).
+
+const (
+	// sectionWholeBytes is the longest text read in one piece.
+	sectionWholeBytes = 128 << 10
+	// sectionMinBytes and sectionMaxBytes bound the distance between two cuts.
+	sectionMinBytes = 32 << 10
+	sectionMaxBytes = 128 << 10
+	// sectionContextBytes is read again on each side of a section.
+	sectionContextBytes = 16 << 10
+	// sectionPieceBytes is how a section that reaches a limit is divided further.
+	sectionPieceBytes = 8 << 10
+	// sectionPhase is a multiple of the group length of every codec: 8 characters
+	// of base32, 4 of base64, 3 of a percent escape and 2 of hex.
+	sectionPhase = 24
+	// sectionRunBytes is the length from which an encoded run may be cut.
+	sectionRunBytes = 4 << 10
+	// sectionCutMask selects one of so many places where a cut is possible.
+	sectionCutMask = 1<<10 - 1
+	// sectionSecretFactor covers what encoding adds to a known secret.
+	sectionSecretFactor = 4
+)
+
+// textSection is one section with its context.
+type textSection struct{ start, end int }
+
+// sectionRunByte marks the bytes that can continue an encoded run or an escape.
+var sectionRunByte = func() (t [256]bool) {
+	for c := range t {
+		t[c] = c >= utf8.RuneSelf || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			strings.IndexByte(`+/=_-%&;#\`, byte(c)) >= 0
+	}
+	return t
+}()
+
+// sectionGear spreads a byte over a word for the rolling hash.
+var sectionGear = func() (t [256]uint64) {
+	x := uint64(0x9e3779b97f4a7c15)
+	for i := range t {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		t[i] = x
+	}
+	return t
+}()
+
+// sectionsOf divides text. The bytes before a place decide whether it is cut, never
+// its offset. A message added, changed or removed anywhere then moves the cuts next
+// to it and leaves the other sections as they were.
+func sectionsOf(text string, around int) []textSection {
+	type cut struct{ at, run int } // run is where the encoded run around the cut starts
+	var (
+		cuts     []cut
+		hash     uint64
+		last     int
+		run      int
+		best     cut
+		bestHash uint64
+	)
+	add := func(c cut) {
+		cuts = append(cuts, c)
+		last, best, bestHash = c.at, cut{}, 0
+	}
+	for i := range len(text) {
+		c := text[i]
+		hash = hash<<1 + sectionGear[c]
+		v, at := hash>>20, i // the last 44 bytes decide
+		if !sectionRunByte[c] {
+			run, at = i+1, i+1
+			if at-last < sectionMinBytes {
+				continue
+			}
+			if v&sectionCutMask == 0 {
+				add(cut{at, run})
+				continue
+			}
+			v |= 1 << 63 // the end of a run is better than its middle
+		} else if i-last < sectionMinBytes || i-run < sectionRunBytes || (i-run)%sectionPhase != 0 {
+			continue
+		}
+		// When no place is selected, the one with the highest hash is taken. Two
+		// texts with a passage in common soon agree on one again.
+		if v >= bestHash {
+			best, bestHash = cut{at, run}, v
+		}
+		if i-last >= sectionMaxBytes {
+			add(best)
+		}
+	}
+	cuts = append(cuts, cut{at: len(text)})
+	sections := make([]textSection, 0, len(cuts))
+	from := cut{}
+	for _, c := range cuts {
+		if c.at > from.at {
+			sections = append(sections, textSection{sectionStart(text, from.at, from.run, around), sectionEnd(text, c.at, around)})
+			from = c
+		}
+	}
+	return sections
+}
+
+// sectionStart is where the context before a cut begins: between two runs, or in a
+// long one at a whole number of groups from its start, so it decodes as it does in
+// the whole text.
+func sectionStart(text string, at, run, around int) int {
+	start := at - around
+	if start <= 0 {
+		return 0
+	}
+	if run <= start {
+		return run + (start-run)/sectionPhase*sectionPhase
+	}
+	// Another run is around the start. Include all of it unless it is too long.
+	for i := start; i > max(0, start-around); i-- {
+		if !sectionRunByte[text[i-1]] {
+			return i
+		}
+	}
+	for i := start; i < at; i++ {
+		if !sectionRunByte[text[i]] {
+			return i
+		}
+	}
+	return start
+}
+
+func sectionEnd(text string, at, around int) int {
+	end := min(len(text), at+around)
+	for limit := min(len(text), end+around); end < limit && sectionRunByte[text[end]]; {
+		end++
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	return end
+}
+
+// sectionPieces divides a section, or a string, that reached a limit.
+func sectionPieces(text string, yield func(string) bool) {
+	for at := 0; at < len(text); at += sectionPieceBytes {
+		start := sectionStart(text, at, at, sectionPieceBytes)
+		end := sectionEnd(text, min(len(text), at+sectionPieceBytes), sectionPieceBytes)
+		if !yield(text[start:end]) {
+			return
+		}
+	}
+}
+
+// sectionContext is the text read on each side of a section. A known secret may be
+// longer than any credential format.
+func (s *Scanner) sectionContext() int {
+	around := sectionContextBytes
+	for _, secrets := range [][]string{s.envSecrets, s.fileSecrets} {
+		for _, secret := range secrets {
+			around = max(around, sectionSecretFactor*len(secret))
+		}
+	}
+	return around
+}
+
+const (
+	// sectionGapUnit is the longest unit whose repetition is padding.
+	sectionGapUnit = 12
+	// sectionGapKeep stays at each end of a run of it.
+	sectionGapKeep = 1 << 10
+)
+
+// shortenSectionGaps cuts the middle out of long runs of spaces and invisible
+// characters, and of any short unit that repeats, such as an escaped space. Text
+// that decoding drops could otherwise push the parts of a value into different
+// sections. The strings themselves are scanned with all of it.
+func shortenSectionGaps(text string) string {
+	text = shortenOpaqueGaps(text)
+	var out strings.Builder
+	kept := 0
+	for i := 0; i+2*sectionGapKeep < len(text); {
+		unit, end := repeatedUnit(text, i)
+		if unit == 0 {
+			i += sectionGapKeep
+			continue
+		}
+		start := i
+		for start > kept && text[start-1] == text[start-1+unit] {
+			start--
+		}
+		// Whole groups go, so an encoded run around the gap keeps its phase.
+		step := unit * sectionPhase
+		if drop := (end - start - 2*sectionGapKeep) / step * step; drop > 0 {
+			out.WriteString(text[kept : start+sectionGapKeep])
+			kept = start + sectionGapKeep + drop
+		}
+		i = end
+	}
+	if kept == 0 {
+		return text
+	}
+	out.WriteString(text[kept:])
+	return out.String()
+}
+
+// repeatedUnit returns the length of a unit that repeats from at for longer than
+// sectionGapKeep bytes, and where that ends.
+func repeatedUnit(text string, at int) (unit, end int) {
+	for unit = 1; unit <= sectionGapUnit; unit++ {
+		end = at + unit
+		for end < len(text) && text[end] == text[end-unit] {
+			end++
+		}
+		if end-at > sectionGapKeep {
+			return unit, end
+		}
+	}
+	return 0, at
+}
+
+const (
+	sectionVariantInbound byte = 1 << iota
+	sectionVariantTyped
+	sectionVariantCards
+	sectionVariantText
+	sectionVariantField
+	sectionVariantDLP   byte = 0x40
+	sectionVariantWords byte = 0x20
+)
+
+// sectionResult is what a section's scan found. It holds no text: rule names,
+// offsets and a digest of the matched value.
+type sectionResult struct {
+	matches, informational []TextDLPMatch
+}
+
+// sectionResultMemo keeps results by requester, like cleanScanMemo. A result with
+// findings is kept too. It says what a new scan would say, and every rule about
+// destinations, suppression and actions is applied to it afterwards.
+type sectionResultMemo = cleanScanMemo[*sectionResult]
+
+// sectionResultLimit is the number of results in a generation of a requester. A
+// conversation of 5 MB has about 500 sections in all its views.
+const sectionResultLimit = 1 << 13
+
+// sectionValueBytes is the shortest matched value whose digest is kept. The digest
+// of a card or identity number would give the number away.
+const sectionValueBytes = 20
+
+func (r *sectionResult) retainable() bool {
+	return !slices.ContainsFunc(slices.Concat(r.matches, r.informational), func(m TextDLPMatch) bool {
+		return m.genericCard || m.hasValueIdentity && m.span.ByteEnd-m.span.ByteStart < sectionValueBytes
+	})
+}
+
+// sectionScanContext gives the scan of one section its own compression records, so
+// its result does not depend on the rest of the body. done books what the caller
+// must know about, and reports whether the result may be remembered: not when the
+// section holds a compressed file, whose reading the whole body answers for.
+func sectionScanContext(ctx context.Context) (scan context.Context, done func() bool) {
+	ctx = context.WithValue(ctx, compressionSourceKey{}, (*compressionSourceRef)(nil))
+	parent := httpUploadCompressionFrom(ctx)
+	if parent == nil {
+		touchCtx, touched := withCleanScanCompressionObserver(ctx)
+		return touchCtx, func() bool { return !touched.Load() }
+	}
+	parent.mu.Lock()
+	own := &uploadCompression{remaining: parent.remaining}
+	parent.mu.Unlock()
+	return context.WithValue(ctx, uploadCompressionKey{}, own), func() bool { return parent.include(own) }
+}
+
+// include books a section's reads of compressed files. It reports whether there
+// were none.
+func (u *uploadCompression) include(section *uploadCompression) bool {
+	section.mu.Lock()
+	defer section.mu.Unlock()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	none := section.unread.kind == ""
+	if !none {
+		u.unread.record(section.unread)
+	}
+	for key, read := range section.reads {
+		if !read.Recognized {
+			continue
+		}
+		none = false
+		if _, known := u.reads[key]; !known {
+			if u.reads == nil {
+				u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+			}
+			u.reads[key] = read
+			u.remaining = max(0, u.remaining-read.ReadBytes)
+		}
+	}
+	return none
+}
+
+// runSections reads the sections side by side, a few at a time in the whole
+// process, and returns when all have ended.
+func (s *Scanner) runSections(ctx context.Context, n int, read func(int)) {
+	var (
+		wait    sync.WaitGroup
+		mu      sync.Mutex
+		stopped any
+	)
+	for i := range n {
+		select {
+		case sectionSlots <- struct{}{}:
+		case <-ctx.Done():
+			wait.Wait()
+			return
+		}
+		wait.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					mu.Lock()
+					stopped = p
+					mu.Unlock()
+				}
+				<-sectionSlots
+			}()
+			read(i)
+		})
+	}
+	wait.Wait()
+	if stopped != nil {
+		panic(stopped)
+	}
+}
+
+// sectionSlots bounds the memory and the processors that sections take.
+var sectionSlots = make(chan struct{}, max(1, min(8, runtime.GOMAXPROCS(0))))
+
+// ScanJoinedTextForDLP scans text that a caller joined from the strings of one
+// body, and the typed card view that belongs to it.
+func (s *Scanner) ScanJoinedTextForDLP(ctx context.Context, text, cardView string) TextDLPResult {
+	return s.scanJoinedDLP(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+}
+
+// ScanRequestDocumentForDLP scans the document a body consists of. The caller scans
+// its card runs with ScanJSONCardRuns.
+func (s *Scanner) ScanRequestDocumentForDLP(ctx context.Context, document string) TextDLPResult {
+	return s.scanJoinedDLP(ctx, document, "", textDLPOptions{emitWarns: true, scanSecretLeak: true})
+}
+
+func (s *Scanner) scanJoinedDLP(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
+	var whole TextDLPResult
+	if max(len(text), len(cardView)) <= sectionWholeBytes {
+		if opts.typedCardView {
+			whole = s.scanTypedField(ctx, text, cardView, opts)
+		} else {
+			whole = s.scanTextDLPViews(ctx, text, cardView, opts)
+		}
+		if !limitedByDecoding(whole) || ctx.Err() != nil {
+			return whole
+		}
+	}
+	return s.scanDLPSections(ctx, text, cardView, opts, whole)
+}
+
+// ScanBodyFieldForDLP is ScanRequestFieldForDLP for a string of a request body. A
+// string that reaches the decoding limit as a whole is read in sections.
+func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string) TextDLPResult {
+	opts := textDLPOptions{emitWarns: true, scanSecretLeak: true}
+	key, reuse := s.sectionKey(ctx, sectionVariantDLP|sectionVariantField, text, cardView)
+	if reuse {
+		if known, ok := s.sectionResults.lookup(key); ok {
+			return s.finishSections(ctx, known.matches, known.informational, opts)
+		}
+	}
+	whole := s.ScanRequestFieldForDLP(ctx, text, cardView)
+	if !limitedByDecoding(whole) || ctx.Err() != nil {
+		return whole
+	}
+	result := s.scanDLPSections(ctx, text, cardView, opts, whole)
+	if text == cardView {
+		// Its numbers were read as one document above. No section can do that.
+		for _, m := range s.ScanJSONCardRuns(ctx, text) {
+			if m.IsInformational() {
+				result.InformationalMatches = append(result.InformationalMatches, m)
+			} else {
+				result.Matches = append(result.Matches, m)
+			}
+		}
+		opts.emitWarns = false
+		result = s.finishSections(ctx, result.Matches, result.InformationalMatches, opts)
+	}
+	found := &sectionResult{result.Matches, result.InformationalMatches}
+	if reuse && !result.Incomplete && !HasInspectionLimit(result.Matches) && found.retainable() && ctx.Err() == nil && len(result.InformationalMatches) == 0 {
+		s.sectionResults.remember(key, found)
+	}
+	return result
+}
+
+// limitedByDecoding reports a result whose only reason for being unfinished is the
+// decoding limit.
+func limitedByDecoding(r TextDLPResult) bool {
+	return slices.ContainsFunc(r.Matches, func(m TextDLPMatch) bool { return m.PatternName == UninspectableEncodedContentPattern })
+}
+
+// withoutDecodingLimit drops the limit from the findings of a text that is read
+// again in smaller parts. What was found stays.
+func withoutDecodingLimit(matches []TextDLPMatch) []TextDLPMatch {
+	return slices.DeleteFunc(slices.Clone(matches), func(m TextDLPMatch) bool { return m.PatternName == UninspectableEncodedContentPattern })
+}
+
+func (s *Scanner) sectionKey(ctx context.Context, variant byte, parts ...string) (cleanScanKey, bool) {
+	scope, ok := cleanScanContext(ctx)
+	if !ok || scope.body != nil {
+		return cleanScanKey{}, false
+	}
+	if inboundDirection(ctx) {
+		variant |= sectionVariantInbound
+	}
+	return s.sectionResults.key(variant, scope.requester, parts...), true
+}
+
+// scanDLPSections reads both views in sections. whole has what a scan of them in
+// one piece found before it reached the limit, if there was one.
+func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, opts textDLPOptions, whole TextDLPResult) TextDLPResult {
+	scan := opts
+	scan.emitWarns, scan.section = false, true
+	type part struct {
+		text, cards bool
+		body        string
+	}
+	var parts []part
+	if text == cardView {
+		parts = []part{{true, true, text}}
+	} else {
+		parts = []part{{true, false, text}, {false, true, cardView}}
+	}
+	matches, informational := withoutDecodingLimit(whole.Matches), slices.Clone(whole.InformationalMatches)
+	incomplete := false
+	if s.dlpSpansText && text != "" {
+		matches = append(matches, s.matchWholeText(text)...)
+	}
+	around := s.sectionContext()
+	for _, p := range parts {
+		if p.body == "" {
+			continue
+		}
+		body := shortenSectionGaps(p.body)
+		sections := sectionsOf(body, around)
+		results := make([]TextDLPResult, len(sections))
+		done := make([]bool, len(sections))
+		s.runSections(ctx, len(sections), func(i int) {
+			results[i] = s.scanDLPSection(ctx, body, sections[i], p.text, p.cards, scan)
+			done[i] = true
+		})
+		for i, r := range results {
+			incomplete = incomplete || r.Incomplete || !done[i]
+			matches = append(matches, r.Matches...)
+			informational = append(informational, r.InformationalMatches...)
+		}
+	}
+	result := s.finishSections(ctx, matches, informational, opts)
+	if incomplete || ctx.Err() != nil {
+		result.Incomplete, result.Clean = true, false
+	}
+	return result
+}
+
+// finishSections merges findings as the scan of one text does.
+func (s *Scanner) finishSections(ctx context.Context, matches, informational []TextDLPMatch, opts textDLPOptions) TextDLPResult {
+	all := deduplicateMatches(slices.Concat(matches, informational))
+	var result TextDLPResult
+	for _, m := range all {
+		if m.IsInformational() {
+			result.InformationalMatches = append(result.InformationalMatches, m)
+		} else {
+			result.Matches = append(result.Matches, m)
+		}
+	}
+	result.Clean = len(result.Matches) == 0
+	if opts.emitWarns {
+		s.EmitTextDLPWarnMatches(ctx, slices.Concat(result.InformationalMatches, result.Matches))
+	}
+	return result
+}
+
+// sectionMargin is the text on each side of a section with which a finding must
+// repeat. A cut can end a number or a word early, and make something of the rest.
+const sectionMargin = 4 << 10
+
+func (s *Scanner) scanDLPSection(ctx context.Context, body string, at textSection, asText, asCards bool, opts textDLPOptions) TextDLPResult {
+	section := body[at.start:at.end]
+	left, right := sectionStart(body, at.start, at.start, sectionMargin), sectionEnd(body, at.end, sectionMargin)
+	wide := body[left:right]
+	variant := sectionVariantDLP
+	if opts.typedCardView {
+		variant |= sectionVariantTyped
+	}
+	if asText {
+		variant |= sectionVariantText
+	}
+	if asCards {
+		variant |= sectionVariantCards
+	}
+	key, reuse := s.sectionKey(ctx, variant, body[left:at.start], section, body[at.end:right])
+	if reuse {
+		if known, ok := s.sectionResults.lookup(key); ok && ctx.Err() == nil {
+			return TextDLPResult{Matches: known.matches, InformationalMatches: known.informational}
+		}
+	}
+	scan := func(part string) (TextDLPResult, bool) {
+		scanCtx, done := sectionScanContext(ctx)
+		text, cards := "", ""
+		if asText {
+			text = part
+		}
+		if asCards {
+			cards = part
+		}
+		r := s.scanTextDLPViews(scanCtx, text, cards, opts)
+		return r, done()
+	}
+	result, own := scan(section)
+	if limitedByDecoding(result) && len(section) > sectionPieceBytes && ctx.Err() == nil {
+		result = TextDLPResult{
+			Matches:              withoutDecodingLimit(result.Matches),
+			InformationalMatches: result.InformationalMatches,
+			Incomplete:           result.Incomplete,
+		}
+		sectionPieces(section, func(piece string) bool {
+			r, pieceOwn := scan(piece)
+			own = own && pieceOwn
+			result.Incomplete = result.Incomplete || r.Incomplete
+			result.Matches = append(result.Matches, r.Matches...)
+			result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
+			return ctx.Err() == nil
+		})
+	}
+	if len(wide) > len(section) && len(result.Matches)+len(result.InformationalMatches) > 0 {
+		confirmed, wideOwn := scan(wide)
+		own = own && wideOwn
+		if !limitedByDecoding(confirmed) && !confirmed.Incomplete {
+			result.Matches = repeatedFindings(result.Matches, confirmed)
+			result.InformationalMatches = repeatedFindings(result.InformationalMatches, confirmed)
+		}
+	}
+	found := &sectionResult{slices.Clip(result.Matches), slices.Clip(result.InformationalMatches)}
+	if reuse && own && !result.Incomplete && !HasInspectionLimit(result.Matches) && found.retainable() && ctx.Err() == nil {
+		s.sectionResults.remember(key, found)
+	}
+	return result
+}
+
+// repeatedFindings keeps the findings that a scan with more text around them also
+// made, under any encoding.
+func repeatedFindings(found []TextDLPMatch, wide TextDLPResult) []TextDLPMatch {
+	return slices.DeleteFunc(found, func(m TextDLPMatch) bool {
+		same := func(w TextDLPMatch) bool { return w.PatternName == m.PatternName }
+		return !m.IsInspectionLimit() && !slices.ContainsFunc(wide.Matches, same) && !slices.ContainsFunc(wide.InformationalMatches, same)
+	})
+}
+
+// matchWholeText matches the rules on a whole text as it is, for those that span
+// ordinary text.
+func (s *Scanner) matchWholeText(text string) []TextDLPMatch {
+	cleaned := normalize.ForDLP(text)
+	var lowered dlpLoweredBytes
+	lowered.add(cleaned)
+	return s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPNonCardPatterns)
+}
+
+// ScanJoinedTextForInjection is the wording counterpart of ScanJoinedTextForDLP.
+func (s *Scanner) ScanJoinedTextForInjection(ctx context.Context, text string) ResponseScanResult {
+	if len(text) <= sectionWholeBytes {
+		whole := s.ScanResponseOutbound(ctx, text)
+		if whole.ScanError != injectionDecodeLimitReason || ctx.Err() != nil {
+			return whole
+		}
+		return s.scanInjectionSections(ctx, text, foundBeforeLimit(whole))
+	}
+	return s.scanInjectionSections(ctx, text)
+}
+
+// ScanBodyFieldForInjection is ScanRequestFieldForInjection for a string of a
+// request body. One that reaches the decoding limit is read in sections.
+func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) ResponseScanResult {
+	key, reuse := s.sectionKey(ctx, sectionVariantWords|sectionVariantField, text)
+	if reuse {
+		if _, ok := s.sectionResults.lookup(key); ok {
+			return s.scanInjectionSections(ctx, text)
+		}
+	}
+	whole := s.ScanRequestFieldForInjection(ctx, text)
+	if whole.ScanError != injectionDecodeLimitReason || ctx.Err() != nil {
+		return whole
+	}
+	before := foundBeforeLimit(whole)
+	result := s.scanInjectionSections(ctx, text, before)
+	if _, nothing := cleanInjectionResult(before); reuse && nothing && !result.Failed() {
+		s.sectionResults.remember(key, &sectionResult{}) // that sections decide it
+	}
+	return result
+}
+
+// foundBeforeLimit is what a scan found before it reached the decoding limit.
+func foundBeforeLimit(whole ResponseScanResult) ResponseScanResult {
+	whole.InspectionIncomplete, whole.ScanError = false, ""
+	whole.Clean = len(whole.Matches) == 0
+	return whole
+}
+
+func (s *Scanner) scanInjectionSections(ctx context.Context, text string, results ...ResponseScanResult) ResponseScanResult {
+	if s.wordingSpansText {
+		outbound := context.WithValue(ctx, outboundInjectionContextKey{}, true)
+		results = append(results, s.scanResponseMatchesWithOptions(outbound, text, "", nil, responseScanOptions{skipEncodedDecode: true}, newResponseMatchMemo(len(text))))
+	}
+	body := shortenSectionGaps(text)
+	sections := sectionsOf(body, sectionContextBytes)
+	first := len(results)
+	results = append(results, make([]ResponseScanResult, len(sections))...)
+	s.runSections(ctx, len(sections), func(i int) {
+		results[first+i] = s.scanInjectionSection(ctx, body[sections[i].start:sections[i].end])
+	})
+	result := mergeInjectionSections(results)
+	if err := ctx.Err(); err != nil && !result.Failed() {
+		result.Clean, result.ScanError = false, err.Error()
+	}
+	return result
+}
+
+func (s *Scanner) scanInjectionSection(ctx context.Context, section string) ResponseScanResult {
+	scope, reuse := cleanScanContext(ctx)
+	reuse = reuse && scope.body == nil
+	var key cleanScanKey
+	if reuse {
+		key = s.cleanFieldInjection.key(cleanScanSection, scope.requester, section)
+		if known, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
+			return known.result()
+		}
+	}
+	scanCtx, done := sectionScanContext(ctx)
+	result := s.ScanResponseOutbound(scanCtx, section)
+	own := done()
+	if result.ScanError == injectionDecodeLimitReason && len(section) > sectionPieceBytes && ctx.Err() == nil {
+		pieces := []ResponseScanResult{foundBeforeLimit(result)}
+		sectionPieces(section, func(piece string) bool {
+			pieceCtx, done := sectionScanContext(ctx)
+			pieces = append(pieces, s.ScanResponseOutbound(pieceCtx, piece))
+			own = done() && own
+			return ctx.Err() == nil
+		})
+		result = mergeInjectionSections(pieces)
+	}
+	if reuse && own && ctx.Err() == nil {
+		if field, clean := cleanInjectionResult(result); clean {
+			s.cleanFieldInjection.remember(key, field)
+		}
+	}
+	return result
+}
+
+// mergeInjectionSections joins the results of sections that overlap. A phrase in
+// the overlap is found twice, so each one counts as often as in the section that
+// has it most.
+func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
+	merged := ResponseScanResult{Clean: true}
+	type phrase struct{ rule, text string }
+	counts := make(map[phrase]int)
+	for i := range results {
+		r := results[i]
+		found := r.Matches
+		mergeResponseBodyEvidence(&r, &merged)
+		r.Clean = r.Clean && merged.Clean
+		r.InspectionIncomplete = r.InspectionIncomplete || merged.InspectionIncomplete
+		if merged.ScanError != "" {
+			r.ScanError = merged.ScanError
+		}
+		if i > 0 && !merged.Assessment.IsBenign() && r.Assessment.InspectionCompleted() {
+			r.Assessment = merged.Assessment
+		}
+		r.Matches = merged.Matches
+		here := make(map[phrase]int)
+		for _, m := range found {
+			p := phrase{m.PatternName, m.MatchText}
+			if here[p]++; here[p] > counts[p] {
+				counts[p] = here[p]
+				r.Matches = append(r.Matches, m)
+			}
+		}
+		merged = r
+	}
+	return merged
+}
+
+// spansText reports whether a match of the expression can run across ordinary text
+// for further than a section sees: an unlimited repeat of something that takes both
+// letters and spaces, or a long limited one.
+func spansText(expression string) bool {
+	re, err := syntax.Parse(expression, syntax.Perl)
+	if err != nil {
+		return true
+	}
+	width, unlimited := expressionWidth(re)
+	return unlimited || width > sectionContextBytes/utf8.UTFMax
+}
+
+// expressionWidth is the longest match in characters. A repeat of letters alone, or
+// of spaces alone, is not counted: tokens and gaps are never that long in a
+// section, which goes on to the end of a token and shortens long gaps.
+func expressionWidth(re *syntax.Regexp) (width int, unlimited bool) {
+	switch re.Op {
+	case syntax.OpLiteral:
+		return len(re.Rune), false
+	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return 1, false
+	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
+		inner, unlimited := expressionWidth(re.Sub[0])
+		if re.Op != syntax.OpRepeat || re.Max < 0 {
+			letters, spaces := expressionTakes(re.Sub[0])
+			return inner, unlimited || letters && spaces
+		}
+		return inner * re.Max, unlimited
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			w, u := expressionWidth(sub)
+			width, unlimited = max(width, w), unlimited || u
+		}
+		return width, unlimited
+	default:
+		for _, sub := range re.Sub {
+			w, u := expressionWidth(sub)
+			width, unlimited = width+w, unlimited || u
+		}
+		return width, unlimited
+	}
+}
+
+// expressionTakes reports whether a repeat of the expression can be read over words
+// of any kind, and over the spaces between them. A list of certain words cannot.
+func expressionTakes(re *syntax.Regexp) (letters, spaces bool) {
+	switch re.Op {
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return true, true
+	case syntax.OpLiteral:
+		return false, strings.ContainsAny(string(re.Rune), " \n")
+	case syntax.OpCharClass:
+		var small, large int // letters of either case
+		for i := 0; i < len(re.Rune); i += 2 {
+			lo, hi := re.Rune[i], re.Rune[i+1]
+			small += max(0, int(min(hi, 'z')-max(lo, 'a'))+1)
+			large += max(0, int(min(hi, 'Z')-max(lo, 'A'))+1)
+			spaces = spaces || lo <= ' ' && hi >= ' ' || lo <= '\n' && hi >= '\n'
+		}
+		return max(small, large) > 13, spaces
+	}
+	for _, sub := range re.Sub {
+		l, s := expressionTakes(sub)
+		letters, spaces = letters || l, spaces || s
+	}
+	return letters, spaces
+}
+
+// patternsSpanText reports whether any rule needs the whole text.
+func patternsSpanText(sets ...[]*compiledPattern) bool {
+	for _, patterns := range sets {
+		for _, p := range patterns {
+			if p.re != nil && spansText(p.re.String()) {
+				return true
+			}
+		}
+	}
+	return false
+}

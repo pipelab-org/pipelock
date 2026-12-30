@@ -615,7 +615,7 @@ func TestCleanScanMemo_ActiveScopesStayAdmitted(t *testing.T) {
 		m.remember(keys[i], i)
 	}
 	for round := range 256 {
-		now = now.Add(cleanScanIdle)
+		now = now.Add(cleanScanYield - time.Nanosecond)
 		newcomer := m.key(cleanScanFieldDLP, fmt.Sprint(cleanScanScopes+round), cleanMemoProse)
 		m.remember(newcomer, round)
 		if _, ok := m.lookup(newcomer); ok {
@@ -625,6 +625,30 @@ func TestCleanScanMemo_ActiveScopesStayAdmitted(t *testing.T) {
 			if got, ok := m.lookup(key); !ok || got != i {
 				t.Fatalf("active scope %d lost in round %d", i, round)
 			}
+		}
+	}
+}
+
+// When every slot is taken, the requester that was quiet longest makes room.
+func TestCleanScanMemo_QuietScopeYields(t *testing.T) {
+	now := time.Time{}
+	m := cleanScanMemo[int]{now: func() time.Time { return now }}
+	var keys [cleanScanScopes]cleanScanKey
+	for i := range keys {
+		keys[i] = m.key(cleanScanFieldDLP, fmt.Sprint(i), cleanMemoProse)
+		m.remember(keys[i], i)
+		now = now.Add(time.Second)
+	}
+	now = now.Add(cleanScanYield)
+	m.lookup(keys[0]) // the oldest, but active
+	newcomer := m.key(cleanScanFieldDLP, "new", cleanMemoProse)
+	m.remember(newcomer, 99)
+	if got, ok := m.lookup(newcomer); !ok || got != 99 {
+		t.Fatal("a new requester got no slot")
+	}
+	for i, key := range keys {
+		if _, ok := m.lookup(key); ok != (i != 1) {
+			t.Fatalf("scope %d kept=%v", i, ok)
 		}
 	}
 }

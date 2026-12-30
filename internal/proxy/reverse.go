@@ -2627,7 +2627,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
 	bodyCheck := rp.metrics.BeginEgressCheck()
-	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
+	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth, bodyReq.Host, r.Header), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
 	if err := reverseEgressTrackerFromContext(r.Context()).recordExemptions(SiteReverseBodyOriginal, result.exemptions(droppedBody)); err != nil {
 		blockedErr := newReceiptEmissionBlockedRequest(err)

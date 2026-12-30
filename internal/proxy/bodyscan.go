@@ -1073,13 +1073,33 @@ type BodyScanRequest struct {
 // be updated in place, and this path does not re-encode.
 const compressedRequestRewriteReason = "compressed request body would be rewritten and cannot be forwarded unchanged"
 
-// Only infrastructure-bound identities can reuse scans. A caller-supplied
-// label or a shared default cannot distinguish clients behind one address.
-func requestFieldContext(ctx context.Context, agent, clientIP string, auth envelope.ActorAuth) context.Context {
-	if auth != envelope.ActorAuthBound || agent == "" || clientIP == "" || strings.ContainsRune(agent, 0) {
+// scanReuseCredentialHeaders carry the credential a client authenticates to the
+// upstream with.
+var scanReuseCredentialHeaders = []string{headerNameAuthorization, "X-Api-Key", "X-Goog-Api-Key", "Api-Key"}
+
+// requestFieldContext names the requester whose earlier scans this one may reuse.
+// An infrastructure-bound identity is one. A caller-supplied label or a shared
+// default cannot distinguish clients behind one address, but the credential they
+// present to the upstream does: whoever holds it can already act as its owner
+// there. The scanner keeps a salted digest of the name and nothing else. A client
+// with neither gets no reuse.
+func requestFieldContext(ctx context.Context, agent, clientIP string, auth envelope.ActorAuth, host string, headers http.Header) context.Context {
+	if clientIP == "" || strings.ContainsRune(agent, 0) {
 		return ctx
 	}
-	return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
+	if auth == envelope.ActorAuthBound && agent != "" {
+		return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
+	}
+	var credential strings.Builder
+	for _, name := range scanReuseCredentialHeaders {
+		for _, value := range headers.Values(name) {
+			fmt.Fprintf(&credential, "%s\x00%d\x00%s", name, len(value), value)
+		}
+	}
+	if credential.Len() == 0 || host == "" {
+		return ctx
+	}
+	return scanner.WithCleanScanScope(ctx, strings.Join([]string{"credential", agent, clientIP, strings.ToLower(host), credential.String()}, "\x00"))
 }
 
 // scanRequestBodyAttempt reads, buffers, and scans an HTTP request body for
@@ -1541,7 +1561,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			perFieldCtx, replayPerField := scanner.BufferInjectionWarnings(injectionCtx)
 			injOutcome.replayPerField = replayPerField
 			for _, text := range texts {
-				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
+				injectionResult := req.Scanner.ScanBodyFieldForInjection(perFieldCtx, text)
 				// A failed scan can hold findings too; they name the refusal.
 				if !injectionResult.Clean {
 					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
@@ -1569,7 +1589,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 				if ctx.Err() != nil {
 					return
 				}
-				res := req.Scanner.ScanResponseOutbound(sortedCtx, joinEdges(sortedTexts))
+				res := req.Scanner.ScanJoinedTextForInjection(sortedCtx, joinEdges(sortedTexts))
 				if res.Failed() {
 					injOutcome.sortedErr = res.ScanError
 					return
@@ -1587,7 +1607,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 						return
 					}
 					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
-						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
+						fieldResult := req.Scanner.ScanJoinedTextForInjection(fieldCtx, jf)
 						if fieldResult.Failed() {
 							injOutcome.fieldErr = fieldResult.ScanError
 							return
@@ -1597,7 +1617,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 				})
 			}
 			if ctx.Err() == nil {
-				res := req.Scanner.ScanResponseOutbound(inOrderCtx, joinedInOrder)
+				res := req.Scanner.ScanJoinedTextForInjection(inOrderCtx, joinedInOrder)
 				if res.Failed() {
 					injOutcome.inOrderErr = res.ScanError
 				} else if !res.Clean {
@@ -1720,7 +1740,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 	} else {
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
-			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
+			injectionResult := req.Scanner.ScanBodyFieldForInjection(injectionCtx, text)
 			if !injectionResult.Clean {
 				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
 			}
@@ -1734,14 +1754,14 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			return stopIncompleteBodyScan(result, scanErr)
 		}
 		joinedInOrder := joinEdges(texts)
-		joinedInOrderResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
+		joinedInOrderResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, joinedInOrder)
 		if joinedInOrderResult.Failed() {
 			return stopIncompleteBodyScan(result, joinedInOrderResult.ScanError)
 		}
 		if !joinedInOrderResult.Clean {
 			inOrderInjection = joinedInOrderResult.Matches
 		}
-		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinEdges(sortedTexts))
+		joinedResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, joinEdges(sortedTexts))
 		if joinedResult.Failed() {
 			return stopJoinedScan(joinedResult.ScanError)
 		}
@@ -1750,7 +1770,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		}
 		if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
 			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
-				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
+				fieldResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, jf)
 				if fieldResult.Failed() {
 					return stopJoinedScan(fieldResult.ScanError)
 				}
@@ -2487,7 +2507,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		if allowEmbeddedSigV4 {
 			result = sc.ScanRequestBodyTextPartsWithCardViews(ctx, []string{text}, []string{cards[i]}, "")
 		} else {
-			result = sc.ScanRequestFieldForDLP(ctx, text, cards[i])
+			result = sc.ScanBodyFieldForDLP(ctx, text, cards[i])
 		}
 		noteSigV4(result)
 		if len(result.Findings()) > 0 {
@@ -2526,7 +2546,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			if allowEmbeddedSigV4 {
 				raw = sc.ScanRequestBodyTextPartsWithCardViews(rawCtx, []string{views.rawDocument}, []string{""}, "")
 			} else {
-				raw = sc.ScanTextForDLPWithCardView(rawCtx, views.rawDocument, "")
+				raw = sc.ScanRequestDocumentForDLP(rawCtx, views.rawDocument)
 			}
 		}
 	}
@@ -2554,7 +2574,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			if allowEmbeddedSigV4 {
 				cardsResult = sc.ScanRequestBodyTextPartsWithCardAtoms(cardsCtx, nil, atoms, bodyDLPJoinSeparator)
 			} else {
-				cardsResult = sc.ScanTextForDLPWithTypedCardView(cardsCtx, "", cardView)
+				cardsResult = sc.ScanJoinedTextForDLP(cardsCtx, "", cardView)
 			}
 		}
 	}
@@ -2577,7 +2597,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				} else {
 					// The card or sorted view scans extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
 					// in the same parallel batch; avoid duplicating that card pass here.
-					ordered = sc.ScanTextForDLPWithTypedCardView(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
+					ordered = sc.ScanJoinedTextForDLP(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
 				}
 			}
 		}
@@ -2595,9 +2615,9 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				result = sc.ScanRequestBodyTextPartsWithCardAtoms(sortedCtx, sorted, atoms, bodyDLPJoinSeparator)
 			}
 		} else if splitCardView {
-			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, "")
+			result = sc.ScanJoinedTextForDLP(sortedCtx, sortedText, "")
 		} else {
-			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, cardView)
+			result = sc.ScanJoinedTextForDLP(sortedCtx, sortedText, cardView)
 		}
 	})
 	noteSigV4(ordered)

@@ -552,6 +552,7 @@ type textDLPOptions struct {
 	receiptCards    bool // strict card floor on every decoded receipt view
 	skipURLUserinfo bool // component recursion stays within one text scan
 	typedCardView   bool // only extractor-produced boundaries carry numeric provenance
+	section         bool // text is a part of a document, so its numbers are not read as one
 	emitWarns       bool
 	scanSecretLeak  bool
 	patterns        textDLPPatternSet
@@ -656,7 +657,9 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 		scrubbedParts = append(scrubbedParts, scrubbed)
 		detections = append(detections, partDetections...)
 	}
-	result := s.scanTextDLPViews(ctx, strings.Join(scrubbedParts, separator), extract.JoinCardAtoms(scrubbedCards, separator), textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+	// A section holds the text without the signed part, so what is remembered about
+	// it says nothing about the text a route without this exception would send.
+	result := s.scanJoinedDLP(ctx, strings.Join(scrubbedParts, separator), extract.JoinCardAtoms(scrubbedCards, separator), textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
 
 	for i, atom := range scrubbedCards {
 		if atom.Key {
@@ -1166,7 +1169,7 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	}
 	trimmed := strings.TrimSpace(runText)
 	structured := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
-	if !opts.typedCardView || structured {
+	if !opts.section && (!opts.typedCardView || structured) {
 		runs, limit = jsonnumber.CardRunsWithLimit(runText, extract.MaxExtractDepth)
 	}
 	// Only a structured document is refused over budget. Scalar text such as a
