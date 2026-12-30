@@ -223,10 +223,11 @@ pipelock run --config pipelock.yaml &
 # Test through the proxy (should succeed)
 HTTPS_PROXY=http://127.0.0.1:8888 curl -s https://example.com
 
-# Test DLP through CONNECT tunnel (should be blocked)
+# Test DLP through CONNECT tunnel with a fake AWS key (should be blocked)
+FAKE_KEY="AKIA""IOSFODNN7EXAMPLE"
 HTTPS_PROXY=http://127.0.0.1:8888 \
   curl -s "https://httpbin.org/post" \
-  -d "token=AKIAIOSFODNN7EXAMPLE"
+  -d "token=${FAKE_KEY}"
 ```
 
 Check the pipelock logs (stderr) for scan results.
