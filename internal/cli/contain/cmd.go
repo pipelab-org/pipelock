@@ -39,7 +39,8 @@ Subcommands:
               List recorded workspace grants (path, mode, owner, expiry, status).
   ca-refresh  Rebuild the combined CA bundle after a CA rotation.
 
-Use install --dry-run to preview setup and see which changes need permission.
+Run pipelock contain install --dry-run as root to see which changes
+need permission.
 The verify and doctor checks leave a stopped system proxy stopped.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,

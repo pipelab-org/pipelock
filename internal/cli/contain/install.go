@@ -97,8 +97,9 @@ The installed binary is pinned at install time (SHA-256 stored in
 /etc/pipelock/integrity/binary-pin.sha256); subsequent verify runs
 re-hash and compare so a swapped binary is caught on the next probe.
 
-With --dry-run, exit 0 means the plan was printed. Check [REQUIRED] for
-permissions still needed and [DEFERRED] for checks left to installation.
+Run the preview as root so it can read the firewall rules. With --dry-run,
+exit 0 means the plan was printed. Check [REQUIRED] for permissions still
+needed and [DEFERRED] for checks left to installation.
 
 Exit codes:
   0  Steps applied, already in place, or preview printed.
@@ -254,6 +255,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	if err := preflightInstallNFTRules(ctx, env, target.checkPath); err != nil {
 		if !opts.dryRun {
 			err = errors.Join(err, revokeInstallRefusalDoorways(ctx, env, target.checkPath))
+		} else if !installEnvIsRoot(env) {
+			err = fmt.Errorf("%w\nPreview stopped before checking proxy changes. "+
+				"If access to the firewall rules was denied, repeat the preview as root with --dry-run and the same operator and settings", err)
 		}
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}

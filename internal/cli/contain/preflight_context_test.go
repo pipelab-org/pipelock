@@ -14,7 +14,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -88,7 +87,15 @@ func TestDoctorCommandStableContext(t *testing.T) {
 func TestInstallNFTPreflightBeforeMutation(t *testing.T) {
 	policy := reconcileTestPolicy()
 	healthy := wrapNFTListingForTest(nftListingFromRulesBodyForTest(policy.rules, 20))
-	for _, dryRun := range []bool{true, false} {
+	for _, mode := range []struct {
+		name   string
+		dryRun bool
+		euid   int
+	}{
+		{"operator preview", true, 1000},
+		{"root preview", true, 0},
+		{"install", false, 0},
+	} {
 		for _, tc := range []struct {
 			name, live, want string
 			code             int
@@ -100,8 +107,9 @@ func TestInstallNFTPreflightBeforeMutation(t *testing.T) {
 			{"empty observation", "", "chain", 0, false},
 			{"missing identity on installed host", healthy, "lookup pipelock-agent", 0, true},
 		} {
-			t.Run(tc.name+"/dry="+strconv.FormatBool(dryRun), func(t *testing.T) {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				env, runner, _ := newFakeEnv(t)
+				env.euid = func() int { return mode.euid }
 				binDir := installContainCommandFixtures(t)
 				env.nftPath = filepath.Join(binDir, "nft")
 				stat := env.stat
@@ -133,9 +141,15 @@ func TestInstallNFTPreflightBeforeMutation(t *testing.T) {
 				env.writeFile = func(string, []byte, os.FileMode) error { mutations++; return errors.New("unexpected write") }
 				env.chmod = func(string, os.FileMode) error { mutations++; return errors.New("unexpected chmod") }
 				env.chown = func(string, int, int) error { mutations++; return errors.New("unexpected chown") }
-				err := runInstall(t.Context(), env, installOpts{dryRun: dryRun, configSource: src})
+				err := runInstall(t.Context(), env, installOpts{dryRun: mode.dryRun, configSource: src})
 				if err == nil || !strings.Contains(err.Error(), tc.want) || cliutil.ExitCodeOf(err) != cliutil.ExitConfig {
 					t.Fatalf("install error=%v, want preflight refusal containing %q", err, tc.want)
+				}
+				operatorPreview := mode.dryRun && mode.euid != 0
+				for _, hint := range []string{"before checking proxy changes", "as root", "--dry-run"} {
+					if strings.Contains(err.Error(), hint) != operatorPreview {
+						t.Fatalf("operator preview=%t, wanted matching guidance for %q in %v", operatorPreview, hint, err)
+					}
 				}
 				if tc.missingUser && (!strings.Contains(err.Error(), "restore the missing managed user") || !strings.Contains(err.Error(), defaultNFTChain)) {
 					t.Fatalf("missing identity on a present chain did not name the refusal: %v", err)
