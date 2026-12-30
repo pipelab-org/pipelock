@@ -369,7 +369,7 @@ func TestDiagnosticPortHintDoesNotMaskIndependentDrift(t *testing.T) {
 	)
 	savedRules := renderNFTRules(1000, 988, 987, savedPort, defaultNFTTable, defaultNFTChain)
 
-	t.Run("nft_saved_port_plus_bypass_hole", func(t *testing.T) {
+	t.Run("nft_saved_port_plus_independent_rule", func(t *testing.T) {
 		probe := makeProbeEnv(t)
 		probe.port, probe.lookupUser = checkedPort, containTestLookup
 		probe.nftRulesPath = filepath.Join(t.TempDir(), "managed.nft")
@@ -377,26 +377,45 @@ func TestDiagnosticPortHintDoesNotMaskIndependentDrift(t *testing.T) {
 			if path == probe.nftRulesPath {
 				return []byte(savedRules), nil
 			}
+			if path == probe.configPath {
+				return []byte("containment: {}\n"), nil
+			}
 			return nil, os.ErrNotExist
 		}
-		listing := nftListingForTest(savedRules)
-		holeRule := "meta skuid 987 ip daddr 198.51.100.10 tcp dport 443 accept # handle 1099"
-		anchor := "meta skuid 987 ip daddr 127.0.0.1 tcp dport 9432 accept"
-		listing = strings.Replace(listing, anchor, anchor+"\n\t\t"+holeRule, 1)
-		probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
-			return listing, 0, nil
-		}
-
-		status, detail := probeNFTContainment(t.Context(), probe)
-		if status != statusFail || !strings.Contains(detail, containmentHoleDetailPrefix) ||
-			!strings.Contains(detail, "198.51.100.10") || strings.Contains(detail, "--port 9432") {
-			t.Errorf("verify rules hid bypass hole behind port hint: %s %q", status, detail)
-		}
-		doctor := &doctorEnv{port: checkedPort, agentUserName: testAgentUser}
-		result := doctorChainStructureReader(probe, doctor)(t.Context())
-		if result.status != statusFail || !strings.Contains(result.detail, containmentHoleDetailPrefix) ||
-			!strings.Contains(result.detail, "198.51.100.10") || strings.Contains(result.remediation, "--port 9432") {
-			t.Errorf("doctor rules hid bypass hole behind port hint: %+v", result)
+		const anchor = "meta skuid 987 ip daddr 127.0.0.1 tcp dport 9432 accept"
+		const accept = "ip daddr 198.51.100.10 tcp dport 443 accept # handle 1099"
+		for _, tc := range []struct {
+			name, rule, want, remedy string
+			wantHole                 bool
+		}{
+			{"agent_uid", "meta skuid 987 " + accept, "198.51.100.10", "remove the offending", true},
+			{"no_uid", accept, "unexpected verdict before agent drop", "inspect the unexpected", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				listing := strings.Replace(nftListingForTest(savedRules), anchor, anchor+"\n\t\t"+tc.rule, 1)
+				probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return listing, 0, nil
+				}
+				check := func(label, status, detail, remedy string) {
+					t.Helper()
+					if status != statusFail || !strings.Contains(detail, tc.want) ||
+						strings.Contains(detail, containmentHoleDetailPrefix) != tc.wantHole ||
+						strings.Contains(detail+remedy, "--port 9432") {
+						t.Errorf("%s hid independent rule: %s %q %q", label, status, detail, remedy)
+					}
+				}
+				status, detail := probeNFTContainment(t.Context(), probe)
+				check("verify", status, detail, "")
+				doctor := &doctorEnv{
+					port: checkedPort, agentUserName: testAgentUser,
+					readFile: probe.readFile, nftRulesPath: probe.nftRulesPath,
+				}
+				result := doctorChainStructureReader(probe, doctor)(t.Context())
+				check("doctor", result.status, result.detail, result.remediation)
+				if !strings.Contains(result.remediation, tc.remedy) {
+					t.Errorf("doctor remedy = %q, want %q", result.remediation, tc.remedy)
+				}
+			})
 		}
 	})
 

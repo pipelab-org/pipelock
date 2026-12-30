@@ -1933,14 +1933,17 @@ func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context,
 	if rule, ok := agentUIDBareAcceptBeforeDrop(lines, current.agentUID); ok {
 		return statusFail, fmt.Sprintf(containmentBypassDetailFormat, rule), false
 	}
+	const unexpectedVerdict = "chain contains unexpected verdict before agent drop"
 	if rule, ok := agentUIDConditionalAcceptBeforeDrop(lines, current, env.port); ok {
 		detail := containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + rule
-		// The requested boundary still fails. A live proxy rule that agrees
-		// with the saved port is a reason to check the port before editing it,
-		// unless another conditional accept would still bypass the saved port.
+		// A port mismatch still fails. Suggest retrying with the saved port
+		// only if no independent verdict would remain before the agent drop.
 		if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && lineHasAgentProxyLoopbackAllow(rule, current.agentUID, installed) {
 			if hole, hasHole := agentUIDConditionalAcceptBeforeDrop(lines, current, installed); hasHole {
 				detail = containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + hole
+			} else if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, installed) {
+				detail = fmt.Sprintf("%s; checked port %d differs from managed port %d", unexpectedVerdict, env.port, installed)
+				advice.portHint = "inspect the unexpected nftables verdict before changing proxy rules"
 			} else {
 				advice.portHint = hint
 				detail = "live proxy rule allows a different port than requested: " + rule
@@ -2000,7 +2003,7 @@ func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context,
 		return statusFail, fmt.Sprintf("chain present but current agent uid %d tcp/53 DNS drop rule missing or appears after the agent catch-all drop", current.agentUID), false
 	}
 	if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, env.port) {
-		return statusFail, "chain contains unexpected verdict before agent drop", false
+		return statusFail, unexpectedVerdict, false
 	}
 	if env.nftPersistUnitPath != "" && env.nftRulesPath != "" {
 		// Persistence failures are reported as structural. The only consumer
