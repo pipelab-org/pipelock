@@ -76,13 +76,15 @@ class Decide(unittest.TestCase):
             comment("2026-01-07T00:00:00Z", "Sign our CLA", "CLAassistant", "COLLABORATOR", "User"),
             comment("2026-01-08T00:00:00Z", "Nice declarative code", "maintainer", "OWNER", "User"),
             comment("2026-01-09T00:00:00Z", "Please sign the CLA", None, "MEMBER"),
-            comment("2026-01-10T00:00:00Z", "CLA check summary", "helper[bot]", "COLLABORATOR", "Bot"),
+            comment("2026-01-11T00:00:00Z", "Thanks, your CLA is already signed", "maintainer", "OWNER", "User"),
+            comment("2026-01-12T00:00:00Z", "Please sign the agreement linked above", "maintainer", "OWNER", "User"),
+            comment("2026-01-10T00:00:00Z", "Please sign the CLA", "helper[bot]", "COLLABORATOR", "Bot"),
         ])
-        self.assertEqual([a.day for a in asks], [2, 3, 9])
+        self.assertEqual([a.day for a in asks], [2, 3, 9, 12])
 
 
 class Run(unittest.TestCase):
-    def run_with(self, comments, *, post=True, status="pending", fail=(), status_pages=None, pulls=None):
+    def run_with(self, comments, *, post=True, status="pending", fail=(), status_pages=None, pulls=None, fresh=None):
         posted = []
         status_calls = []
 
@@ -103,6 +105,10 @@ class Run(unittest.TestCase):
                 return [pulls if pulls is not None else [
                     pull(), pull(number=8, state="open", head={"sha": "b" * 40, "repo": {"full_name": REPO}})
                 ]]
+            if path.endswith("/pulls/7"):
+                return fresh or (pulls or [pull()])[0]
+            if "/status" in path and "f" * 40 in path:
+                return [{"total_count": 1, "statuses": [{"context": "license/cla", "state": "success"}]}]
             if "/status" in path:
                 status_calls.append(path)
                 if status_pages is not None:
@@ -136,6 +142,16 @@ class Run(unittest.TestCase):
         codes, extra, _, _ = self.run_with(two_asks, pulls=pushed)
         self.assertEqual(codes, [0] * 6)
         self.assertEqual(extra, [])
+
+    def test_a_push_signature_or_close_while_looking_posts_nothing(self):
+        for fresh in (pull(head={"sha": "f" * 40, "repo": {"full_name": "new-person/project"}}),
+                      pull(state="closed"), pull(draft=True)):
+            codes, posted, _, out = self.run_with([], fresh=fresh)
+            self.assertEqual((codes, posted), ([0] * 6, []))
+            self.assertIn("nothing posted", out)
+        codes, posted, _, _ = self.run_with([], fail=("/pulls/7",))
+        self.assertEqual(posted, [])
+        self.assertTrue(all(codes))
 
     def test_paginated_and_incomplete_combined_status(self):
         pages = [
