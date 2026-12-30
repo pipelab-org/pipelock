@@ -568,7 +568,18 @@ func TestRunInstall_DryRunPrintsPlan(t *testing.T) {
 }
 
 func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
+	t.Run("default port", func(t *testing.T) {
+		testInstallWithExistingUsers(t, defaultProxyPort, "pipelock contain verify")
+	})
+	t.Run("selected port", func(t *testing.T) {
+		testInstallWithExistingUsers(t, 9432, "pipelock contain verify --port 9432")
+	})
+}
+
+func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
+	t.Helper()
 	env, runner, buf := newFakeEnv(t)
+	env.proxyPort = port
 	binDir := installContainCommandFixtures(t)
 	env.nftPath = filepath.Join(binDir, "nft")
 
@@ -588,7 +599,11 @@ func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
 		t.Fatalf("write ca export: %v", err)
 	}
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+	cfg := "mode: balanced\nforward_proxy:\n  enabled: true\n"
+	if port != defaultProxyPort {
+		cfg += fmt.Sprintf("fetch_proxy:\n  listen: 127.0.0.1:%d\n", port)
+	}
+	if err := os.WriteFile(src, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -611,8 +626,8 @@ func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
 			t.Fatalf("expected install artifact %s: %v", path, err)
 		}
 	}
-	if !strings.Contains(buf.String(), "install complete") {
-		t.Fatalf("missing success output:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "install complete — run `"+verify+"` to confirm.") {
+		t.Fatalf("missing verification command %q:\n%s", verify, buf.String())
 	}
 	if _, err := os.Stat(pendingServiceInstallPath(env)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("completed install left a pending restart: %v", err)
@@ -630,7 +645,7 @@ func TestRunInstall_UpgradeRotatesExistingBackups(t *testing.T) {
 	if err := os.WriteFile(cfg1, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 		t.Fatalf("write cfg1: %v", err)
 	}
-	if err := os.WriteFile(cfg2, []byte("mode: strict\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfg2, []byte("mode: strict\nforward_proxy:\n  enabled: true\nfetch_proxy:\n  listen: 127.0.0.1:9999\n"), 0o600); err != nil {
 		t.Fatalf("write cfg2: %v", err)
 	}
 

@@ -1265,8 +1265,9 @@ func TestReloadNFTRulesWarnsOnAbsentManagedConfig(t *testing.T) {
 	if len(fx.warnings) != 1 {
 		t.Fatalf("expected exactly one absent-config warning, got %v", fx.warnings)
 	}
-	if !strings.Contains(fx.warnings[0], "not found") || !strings.Contains(fx.warnings[0], "contain install") {
-		t.Fatalf("warning = %q, want it to say the config was not found and name `pipelock contain install`", fx.warnings[0])
+	if !strings.Contains(fx.warnings[0], "not found") || !strings.Contains(fx.warnings[0], "contain install") ||
+		!strings.Contains(fx.warnings[0], "--config ./pipelock.yaml --dry-run") {
+		t.Fatalf("warning = %q, want missing configuration and a preview with a source file", fx.warnings[0])
 	}
 }
 

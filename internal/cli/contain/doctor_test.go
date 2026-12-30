@@ -401,7 +401,8 @@ func TestDoctorDropCounterReaderUsesLiveDoctorOverrides(t *testing.T) {
 }
 
 func TestDoctorChainStructureReader(t *testing.T) {
-	healthy := nftListingForTest(renderNFTRules(1000, 988, 987, 8888, defaultNFTTable, defaultNFTChain))
+	rules := renderNFTRules(1000, 988, 987, defaultProxyPort, defaultNFTTable, defaultNFTChain)
+	healthy := nftListingForTest(rules)
 	base := makeProbeEnv(t, func(e *probeEnv) {
 		e.operatorUser = testOperatorUser
 		e.lookupUser = containTestLookup
@@ -410,7 +411,7 @@ func TestDoctorChainStructureReader(t *testing.T) {
 			if path == e.configPath {
 				return nil, os.ErrNotExist
 			}
-			return []byte(renderNFTRules(1000, 988, 987, 8888, e.nftTable, e.nftChain)), nil
+			return []byte(rules), nil
 		}
 		e.runCmd = func(context.Context, string, ...string) (string, int, error) {
 			return healthy, 0, nil
@@ -421,6 +422,34 @@ func TestDoctorChainStructureReader(t *testing.T) {
 	if res := reader(context.Background()); res.status != statusPass || !strings.Contains(res.detail, "enforcement is observed") {
 		t.Fatalf("clean structure = (%q, %q)", res.status, res.detail)
 	}
+
+	t.Run("saved rules differ from healthy live listing", func(t *testing.T) {
+		probe := *base
+		probe.readFile = func(path string) ([]byte, error) {
+			if path == probe.nftRulesPath {
+				return []byte(rules + "# local note\n"), nil
+			}
+			return base.readFile(path)
+		}
+		res := doctorChainStructureReader(&probe, doctor)(t.Context())
+		if res.status != statusFail || !strings.Contains(res.detail, "rules differ") || res.remediation != nftReloadRemedy {
+			t.Errorf("saved rules drift = %+v", res)
+		}
+	})
+
+	t.Run("unreadable listener config", func(t *testing.T) {
+		probe := *base
+		probe.readFile = func(path string) ([]byte, error) {
+			if path == probe.configPath {
+				return nil, os.ErrPermission
+			}
+			return base.readFile(path)
+		}
+		res := doctorChainStructureReader(&probe, doctor)(t.Context())
+		if res.status != statusUnknown || !strings.Contains(res.detail, "read managed listener config") || res.remediation == nftReloadRemedy {
+			t.Errorf("unreadable config = %+v", res)
+		}
+	})
 
 	base.runCmd = func(context.Context, string, ...string) (string, int, error) {
 		return nftListingForTest(strings.Replace(healthy,
@@ -446,7 +475,7 @@ func TestDoctorChainStructureReader(t *testing.T) {
 			"ip daddr 10.0.0.0/8 accept\n\t\tmeta skuid 987 ip daddr 127.0.0.1 tcp dport 8888 accept", 1)), 0, nil
 	}
 	if res := reader(context.Background()); res.status != statusFail {
-		t.Fatalf("unscoped accept structure = (%q, %q), want unknown", res.status, res.detail)
+		t.Fatalf("unscoped accept structure = (%q, %q), want fail", res.status, res.detail)
 	}
 
 	base.runCmd = func(context.Context, string, ...string) (string, int, error) {

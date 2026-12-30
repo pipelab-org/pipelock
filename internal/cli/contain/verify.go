@@ -895,6 +895,21 @@ func probeLaunchEnvAllowList(_ context.Context, env *probeEnv) (string, string) 
 	// on install-time paths this probe does not rediscover, so demanding a value
 	// for them would refuse legitimate non-default installs.
 	if name, want, got, ok := firstLaunchEnvValueMismatch(assigns, env); !ok {
+		if want == proxyURLFor(env.port) {
+			if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && got == proxyURLFor(installed) {
+				installedEnv := *env
+				installedEnv.port = installed
+				otherName, otherWant, otherGot, installedOK := firstLaunchEnvValueMismatch(assigns, &installedEnv)
+				if installedOK {
+					return statusFail, fmt.Sprintf("plk-launch sets %s=%s, expected %s; %s", name, got, want, hint)
+				}
+				if otherWant != proxyURLFor(installed) {
+					name, want, got = otherName, otherWant, otherGot
+				} else if otherGot != proxyURLFor(env.port) {
+					name, want, got = otherName, proxyURLFor(env.port), otherGot
+				}
+			}
+		}
 		return statusFail, fmt.Sprintf("plk-launch env -i block sets %s=%s, expected %s; the contained agent would not be bound to this install's %s - reinstall with `%s`",
 			name, got, want, launchEnvValueSubject(name), installCommandForPort(env.port))
 	}
@@ -1797,8 +1812,31 @@ func probeManagedConfigMetrics(_ context.Context, env *probeEnv) (string, string
 // probeNFTContainment verifies the installed nftables boundary structure,
 // ordering, UID ownership, and persistence wiring.
 func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
-	status, detail, _ := probeNFTContainmentClassified(ctx, env)
+	var advice nftProbeAdvice
+	status, detail, _ := advice.probeNFTContainmentClassified(ctx, env)
+	if advice.restoreConfig {
+		detail += "; " + missingConfigRemedy(env.port)
+	} else if advice.portHint != "" {
+		detail += "; " + advice.portHint
+	}
 	return status, detail
+}
+
+// A missing listener configuration and a confirmed difference in the rules
+// can coexist. Preserve both observations, but restore the configuration
+// before recommending any reconciliation based on it.
+type nftProbeAdvice struct {
+	restoreConfig bool
+	rulesDiffer   bool
+	portHint      string
+}
+
+func (advice *nftProbeAdvice) withRemedy(detail, remedy string, err error) string {
+	if errors.Is(err, errMissingListenerConfig) {
+		advice.restoreConfig = true
+		return detail
+	}
+	return detail + "; " + remedy
 }
 
 // probeNFTContainmentClassified is probeNFTContainment plus whether a FAIL
@@ -1806,7 +1844,7 @@ func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
 // rather than from a confirmed structural problem. contain verify treats both
 // as FAIL; doctor needs the distinction to report an unreadable chain as
 // inconclusive and a confirmed missing rule as FAIL.
-func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
+func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
 	// Structural checks and remedy prediction share one file observation.
 	snapshot := *env
 	snapshot.readFile, _ = snapshotReconcileReads(env.readFile)
@@ -1829,7 +1867,7 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 					if predictionErr != nil {
 						detail += "; " + predictionErr.Error()
 					}
-					detail += "; " + remedy
+					detail = advice.withRemedy(detail, remedy, predictionErr)
 				}
 			}
 			return statusFail, detail, false
@@ -1863,12 +1901,18 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 			return
 		}
 		if predictionErr == nil && (plan.kernelChanged || plan.fileChanged) {
+			const drift = "managed nft rules differ from the reconciliation plan"
+			if advice.restoreConfig {
+				advice.rulesDiffer = true
+				resultDetail += "; " + drift
+				return
+			}
 			if resultStatus == statusPass {
-				resultStatus, resultDetail = statusFail, "managed nft rules differ from the reconciliation plan"
+				resultStatus, resultDetail = statusFail, drift
 			}
 			resultDetail += "; " + remedy
 		} else if predictionErr != nil && resultStatus == statusPass {
-			resultStatus, resultDetail = statusFail, predictionErr.Error()+"; "+remedy
+			resultStatus, resultDetail = statusFail, advice.withRemedy(predictionErr.Error(), remedy, predictionErr)
 		}
 	}()
 	// The base-chain contract comes first. Without the output hook no rule in
@@ -1889,8 +1933,22 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 	if rule, ok := agentUIDBareAcceptBeforeDrop(lines, current.agentUID); ok {
 		return statusFail, fmt.Sprintf(containmentBypassDetailFormat, rule), false
 	}
+	const unexpectedVerdict = "chain contains unexpected verdict before agent drop"
 	if rule, ok := agentUIDConditionalAcceptBeforeDrop(lines, current, env.port); ok {
 		detail := containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + rule
+		// A port mismatch still fails. Suggest retrying with the saved port
+		// only if no independent verdict would remain before the agent drop.
+		if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && lineHasAgentProxyLoopbackAllow(rule, current.agentUID, installed) {
+			if hole, hasHole := agentUIDConditionalAcceptBeforeDrop(lines, current, installed); hasHole {
+				detail = containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + hole
+			} else if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, installed) {
+				detail = fmt.Sprintf("%s; checked port %d differs from managed port %d", unexpectedVerdict, env.port, installed)
+				advice.portHint = "inspect the unexpected nftables verdict before changing proxy rules"
+			} else {
+				advice.portHint = hint
+				detail = "live proxy rule allows a different port than requested: " + rule
+			}
+		}
 		if _, problem, _ := declaredContainmentLoopbackServicesForVerify(env, env.port); problem != "" {
 			detail += "; " + problem
 		}
@@ -1911,6 +1969,10 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 		return statusFail, "chain present but containment.agent_listener owner guard is missing or malformed", false
 	}
 	if agentListener == "" && chainLinesHaveAgentListenerGuardLine(lines) {
+		if errors.Is(listenerReadErr, os.ErrNotExist) {
+			advice.restoreConfig = true
+			return statusFail, "chain contains a containment.agent_listener owner guard but the managed config is missing", false
+		}
 		return statusFail, "chain contains a containment.agent_listener owner guard but no listener is configured", false
 	}
 	if current.operatorKnown && !chainLinesHaveSkuidAcceptForUID(lines, current.operatorUID) {
@@ -1941,7 +2003,7 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 		return statusFail, fmt.Sprintf("chain present but current agent uid %d tcp/53 DNS drop rule missing or appears after the agent catch-all drop", current.agentUID), false
 	}
 	if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, env.port) {
-		return statusFail, "chain contains unexpected verdict before agent drop", false
+		return statusFail, unexpectedVerdict, false
 	}
 	if env.nftPersistUnitPath != "" && env.nftRulesPath != "" {
 		// Persistence failures are reported as structural. The only consumer
@@ -2068,6 +2130,37 @@ type nftRulesHeaderUIDs struct {
 	proxyUID    int
 	agentUID    int
 	proxyPort   int
+}
+
+// installedProxyPort reads the same installed namespace port as reload-nft-rules.
+// Existing launchers pass no port to launch-properties. A service's current
+// listen address is not evidence of the port installed in the namespace.
+func installedProxyPort(readFile func(string) ([]byte, error), path string) (int, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read installed proxy port from %s: %w", path, err)
+	}
+	header, ok, err := parseNFTRulesHeaderUIDs(data)
+	if err != nil {
+		return 0, fmt.Errorf("parse installed proxy port from %s: %w", path, err)
+	}
+	if !ok {
+		return 0, fmt.Errorf("missing managed header in %s, cannot determine the installed proxy port", path)
+	}
+	return header.proxyPort, nil
+}
+
+// The saved port informs the next step only. Never redirect a probe or
+// change its result based on a header that could itself be out of date.
+func diagnosticPortHint(readFile func(string) ([]byte, error), path string, checked int) (int, string) {
+	if readFile == nil || path == "" || checked == 0 {
+		return 0, ""
+	}
+	installed, err := installedProxyPort(readFile, path)
+	if err != nil || installed == checked {
+		return 0, ""
+	}
+	return installed, fmt.Sprintf("this check used port %d, but the managed rules specify %d. If you meant to check that port, rerun with `--port %d` before making changes", checked, installed, installed)
 }
 
 func parseNFTRulesHeaderUIDs(data []byte) (nftRulesHeaderUIDs, bool, error) {
@@ -2663,10 +2756,11 @@ func declaredContainmentLoopbackServicesForVerify(env *probeEnv, proxyPort int) 
 // or more expired entries: services holds the unexpired ones, which a probe
 // can still check, and the probe must still FAIL naming the expired entry.
 type verifyLoopbackDeclaration struct {
-	services   []config.ContainmentLoopbackService
-	problem    string
-	unusable   bool
-	lapsedOnly bool
+	services      []config.ContainmentLoopbackService
+	problem       string
+	unusable      bool
+	lapsedOnly    bool
+	configMissing bool
 }
 
 func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackDeclaration {
@@ -2678,7 +2772,10 @@ func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackD
 			// than reporting no problem at all: an operator who expects a
 			// declared service reachable needs to know verify found no
 			// managed config to read it from.
-			return verifyLoopbackDeclaration{problem: fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath)}
+			return verifyLoopbackDeclaration{
+				configMissing: true,
+				problem:       fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath),
+			}
 		}
 		return verifyLoopbackDeclaration{problem: fmt.Sprintf("managed config %s could not be read (%v); treating the declared set as empty until it is readable again", env.configPath, err)}
 	}

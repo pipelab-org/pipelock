@@ -43,6 +43,8 @@ sudo pipelock contain run -- claude
 sudo pipelock contain run -- codex --ask-for-approval never
 ```
 
+If you installed on port `9432`, use `sudo pipelock contain run --port 9432 -- claude` for a direct launch. Add `--dry-run` before `--` to check the setup without starting the tool. The installed `plk claude` and `plk-claude` commands already use the installation port. If a check reports a different port in the managed rules, confirm which port you intended and repeat the check with `--port` before changing the rules. The check keeps using the port you requested, which defaults to `8888`.
+
 Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrappers hand a redirected file straight to systemd, which SELinux refuses for files in home and temporary directories, so on Fedora and other SELinux systems pipe their output instead: `plk-claude | tee session.log`.
 
 For `contain run` without `--lifecycle-output`, a Ctrl-C, SIGTERM or SIGHUP received by Pipelock is forwarded to the tool's service. Pipelock asks systemd to kill the service if it still has work after 5 seconds or you interrupt again. On a pseudo-terminal, Ctrl-C goes through the terminal to the tool. `contain run` reports a cleanup error with the unit name if systemd can't confirm the service stopped. In that case, the workspace change statement is unavailable. Once cleanup is confirmed, normal workspace reporting applies. The command returns the tool's status when available, or 128 plus the signal number when the interrupt ended the launcher. The installed `plk-*` wrappers don't do this: interrupting one whose output isn't a terminal can leave its tool running, contained, until you stop its unit.
@@ -255,9 +257,17 @@ Flags:
 |---|---|---|
 | `--dry-run` | false | Print the planned steps without mutating state. |
 | `--operator-user` | `$SUDO_USER` | Operator account that the `plk-*` wrappers run from. |
-| `--proxy-port` | `8888` | Pipelock listen port baked into wrappers and the systemd unit. |
+| `--proxy-port` | `8888` | Proxy port for the agent namespace and wrappers. It must match the port in `fetch_proxy.listen`. |
 | `--pipelock-binary` | current process | Pipelock binary to install. Hashed and pinned at install time. |
 | `--config` | (required if not already in place) | Source `pipelock.yaml` copied to `/etc/pipelock/pipelock.yaml`. |
+
+For a different port, set `fetch_proxy.listen` in the source configuration to a matching address such as `127.0.0.1:9432`. Use `--proxy-port 9432` on both the preview and installation commands above. The flag sets the port in the agent's network namespace. It doesn't rewrite the proxy's listener. Preview and setup report a port mismatch before changing the host. If you installed for your own account, run `sudo pipelock contain verify --port 9432` and `sudo pipelock contain doctor --port 9432`, then try a registered tool as the operator.
+
+When you install for someone else with `--operator-user`, test a registered tool as that operator. With `sudo`, `contain verify` compares the invoking account with the operator recorded in the rules. A different administrator can see a mismatch. A root job without an operator can check the rules but can't verify the operator's home with filesystem enforcement enabled. The same limits apply to verification during an upgrade.
+
+With filesystem enforcement enabled, the launch check reads the installed port from the managed nftables rules. A binary update can correct that check without rewriting the wrappers. If the rules are unreadable or their managed header is missing or invalid, the check stops the launch. Older managed headers without a port use 8888.
+
+If the managed configuration is missing, `contain verify` fails the namespace check before connecting to the proxy socket. A connection can start the service, which needs that file. Restore the saved file or preview a repair with the original source, port and operator options. For example, if you installed for your own account on port 9432, run `sudo pipelock contain install --config ./pipelock.yaml --proxy-port 9432 --dry-run`. Check the plan before removing `--dry-run`.
 
 The installed config must set `forward_proxy.enabled: true`. Contained agents reach the internet through Pipelock's forward proxy (`CONNECT` tunnels and absolute-URI requests). `contain install` refuses omitted, null, blank, or false forwarding settings before changing the system, including reinstalls and dry runs, and checks the staged config again before promotion. Set the field in the `--config` file before installing, or edit `/etc/pipelock/pipelock.yaml` before reinstalling without `--config`. General fetch-only configurations and `pipelock init` defaults remain supported. `contain verify` can still pass with the forward proxy off; [`contain doctor`](#pipelock-contain-doctor) diagnoses the runtime configuration.
 
@@ -294,7 +304,7 @@ Real installs validate after creating the service identity and before config pro
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
 2. Lay down `/etc/pipelock/` and `/var/lib/pipelock/` with strict ownership and permissions, copy `pipelock.yaml`, and set proxy ownership on the config/data roots. Agent-readable config artifacts stay traversable under `/etc/pipelock`; proxy-owned runtime state stays private under `/var/lib/pipelock`.
 3. Copy the pipelock binary into a system path the agent user cannot replace, then compute and pin its SHA-256 at `/etc/pipelock/integrity/binary-pin.sha256`. Subsequent `verify` runs re-hash the binary and compare against the pin.
-4. Migrate the user-mode systemd unit (if present), write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA.
+4. Check whether the operator's systemd user manager is active. Only then check the personal `pipelock.service` and stop it if active, even on a different port. Write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA. The personal unit keeps its login settings. If both services use the same address, the personal one can fail to start at login and clients using that address can reach the system proxy instead.
 5. Bootstrap the combined CA bundle at `/etc/pipelock/combined-ca.pem` from the system trust store plus the Pipelock CA.
 6. Install the private agent network namespace and its socket-activated proxy bridge, add the Pipelock CA to the contained agent's per-user NSS database so Chromium-family browsers trust it, then install the nftables containment ruleset: deny direct outbound traffic from the agent user while allowing the operator and `pipelock-proxy` to reach the internet. When `containment.agent_listener` is set, a preceding log-and-drop rule restricts its host loopback address and port to `pipelock-proxy` and root. Browser trust requires `certutil` (`libnss3-tools` on Debian/Ubuntu, `mozilla-nss-tools` on SUSE, `nss` on Arch, or `nss-tools` on Red Hat-family distributions); installation fails rather than reporting ready when it cannot be established. Raw-egress drops are classed in nft logs (`direct_dns_blocked` or `not_routing_through_pipelock`) and counted before the terminal drop.
 7. Write `/etc/pipelock/contain/tools.list`, the runtime allowlist consumed by `plk-launch`.
@@ -355,12 +365,12 @@ Upgrade performs a containment-aware binary update in one fail-closed command. I
 
 The sequence is:
 
-1. Validate the managed config with the integrity-pinned deployed binary and require containment-safe metrics before any binary or service change.
+1. Read the installed proxy port from the managed nftables rules and validate the managed config with the integrity-pinned deployed binary. Missing rules, a missing or invalid managed header, a mismatched listener port or unsafe metrics stop the upgrade before any binary or service change.
 2. Download and verify the candidate release by invoking the **deployed** binary's `pipelock update --yes` (Ed25519 manifest + checksums + optional cosign), which replaces the binary only after those checks pass.
 3. Re-pin the SHA-256 integrity hash against the newly deployed binary at `/etc/pipelock/integrity/binary-pin.sha256`.
 4. Add the containment marker to `/etc/systemd/system/pipelock.service` if it is absent, so a host installed before the containment runtime guard existed gains that protection on upgrade rather than only on reinstall. This edits one `Environment=` line inside `[Service]` and leaves the rest of the unit alone; it is a no-op on a unit that already carries the marker.
 5. Restart the `pipelock.service` systemd unit and wait for readiness.
-6. Run `contain verify` and repeat the managed-config check. Exit 0 means every probe passed.
+6. Run `contain verify` on the port recorded in the installed nftables rules. Repeat the managed configuration check and roll back if the installed port changed. Exit 0 means every probe passed.
    A failing probe exits 1 and a skipped or inconclusive probe exits 2, so
    both roll the upgrade back.
 

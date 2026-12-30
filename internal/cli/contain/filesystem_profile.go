@@ -593,8 +593,12 @@ func filesystemOperatorHome(env *probeEnv, mode string) (string, error) {
 	return user.HomeDir, nil
 }
 
+func missingConfigRemedy(port int) string {
+	return fmt.Sprintf("restore the saved config or preview `%s --config ./pipelock.yaml --dry-run` with your original file and setup options", installCommandForPort(port))
+}
+
 func missingManagedConfigError(path string, port int) error {
-	return fmt.Errorf("managed config %s is missing; run `%s` to restore the managed config", path, installCommandForPort(port))
+	return fmt.Errorf("managed config %s is missing; %s", path, missingConfigRemedy(port))
 }
 
 func loadProbeConfig(env *probeEnv) (*config.Config, error) {
@@ -618,6 +622,13 @@ func loadProbeConfig(env *probeEnv) (*config.Config, error) {
 		// Empty configPath still names the default file; there is no test
 		// seam that turns a missing file into off.
 		if errors.Is(err, os.ErrNotExist) {
+			// The launcher has no port argument. Prefer the installed port
+			// for repair advice when the rules can still be read.
+			if env != nil && env.nftRulesPath != "" {
+				if installed, readErr := installedProxyPort(read, env.nftRulesPath); readErr == nil {
+					port = installed
+				}
+			}
 			return nil, missingManagedConfigError(path, port)
 		}
 		return nil, fmt.Errorf("read containment config %s: %w", path, err)

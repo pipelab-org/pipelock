@@ -63,6 +63,7 @@ type doctorEnv struct {
 	doorwaySockets func(ctx context.Context) doctorResult
 	dialCtx        dialFunc
 	readFile       func(path string) ([]byte, error)
+	nftRulesPath   string
 	stat           func(path string) (os.FileInfo, error)
 	configPath     string
 	// displayUnitPath locates the managed display unit and, beside it, the
@@ -115,6 +116,7 @@ func defaultDoctorEnv() *doctorEnv {
 		platformFamily:   platform.family,
 		operatorUser:     counterEnv.operatorUser,
 		workspaceInvPath: counterEnv.workspaceInvPath,
+		nftRulesPath:     counterEnv.nftRulesPath,
 		configDir:        counterEnv.configDir,
 		groupIDs:         counterEnv.groupIDs,
 		now:              counterEnv.now,
@@ -163,20 +165,28 @@ func doctorChainStructureReader(base *probeEnv, env *doctorEnv) func(context.Con
 	return func(ctx context.Context) doctorResult {
 		probe := doctorCounterProbeEnv(base, env)
 		probe.nftPersistUnitPath = ""
-		status, detail, readErr := probeNFTContainmentClassified(ctx, &probe)
+		var advice nftProbeAdvice
+		status, detail, readErr := advice.probeNFTContainmentClassified(ctx, &probe)
 		switch {
 		case status == statusPass:
 			return pass("managed chain structure is as installed; enforcement is observed by the raw-egress check")
 		case status == statusFail && strings.Contains(detail, "nft reconciliation conflict:"):
 			return fail(classInfra, detail, detail)
+		case advice.portHint != "":
+			return fail(classInfra, detail, advice.portHint)
+		case advice.restoreConfig:
+			if advice.rulesDiffer {
+				return fail(classInfra, detail, missingConfigRemedy(env.port))
+			}
+			return unknown("managed chain structure could not establish containment: "+detail, missingConfigRemedy(env.port))
 		case status == statusFail && strings.Contains(detail, nftReloadRemedy):
 			return fail(classInfra, detail, nftReloadRemedy)
 		case status == statusFail && strings.Contains(detail, containmentHoleDetailPrefix):
 			return fail(classInfra, detail, "remove the offending nftables rule and "+installRemedyForPort(env.port))
 		case status == statusFail && !readErr:
-			return unknownInfra("managed chain structure could not establish containment: "+detail, env.port)
+			return env.unknownInfra("managed chain structure could not establish containment: " + detail)
 		default:
-			return unknownInfra("managed chain structure could not be read: "+detail, env.port)
+			return env.unknownInfra("managed chain structure could not be read: " + detail)
 		}
 	}
 }
@@ -573,9 +583,16 @@ func unknown(detail, remediation string) doctorResult {
 	}
 }
 
+func (env *doctorEnv) portRemedy(otherwise string) string {
+	if _, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" {
+		return hint
+	}
+	return otherwise
+}
+
 // unknownInfra returns an inconclusive infrastructure-attribution result.
-func unknownInfra(detail string, port int) doctorResult {
-	return unknown(detail, rawEgressAttributionRemediation(port))
+func (env *doctorEnv) unknownInfra(detail string) doctorResult {
+	return unknown(detail, env.portRemedy(rawEgressAttributionRemediation(env.port)))
 }
 
 type doctorCheck struct {
@@ -645,7 +662,11 @@ func checkFilesystemConfinement(ctx context.Context, env *doctorEnv) doctorResul
 	case statusSkip:
 		return skip(detail, "rerun "+verifyCommandForPort(env.port)+" on Linux as root")
 	default:
-		return fail(classInfra, detail, filesystemDoctorRemediation(detail))
+		remedy := filesystemDoctorRemediation(detail)
+		if strings.Contains(detail, "contained proxy doorway is not healthy") {
+			remedy = env.portRemedy(remedy)
+		}
+		return fail(classInfra, detail, remedy)
 	}
 }
 
@@ -909,7 +930,7 @@ func checkGatewayHealth(ctx context.Context, env *doctorEnv) doctorResult {
 	if err != nil {
 		return fail(classInfra,
 			fmt.Sprintf("could not connect to the proxy at %s: %v", addr, err),
-			"start the service: systemctl status pipelock (or `"+verifyCommandForPort(env.port)+"`)")
+			env.portRemedy("inspect `systemctl status pipelock`, then run `"+verifyCommandForPort(env.port)+"` after restoring the service"))
 	}
 	_ = conn.Close()
 	return pass(fmt.Sprintf("proxy accepting connections on %s", addr))
@@ -1158,14 +1179,14 @@ func formatObservedHTTPCode(code int, ok bool) string {
 // established exclusively by check 6's direct-egress canary.
 func checkManagedChainStructure(ctx context.Context, env *doctorEnv) doctorResult {
 	if env.chainStructure == nil {
-		return unknownInfra("managed chain structure reader is unavailable", env.port)
+		return env.unknownInfra("managed chain structure reader is unavailable")
 	}
 	return env.chainStructure(ctx)
 }
 
 func checkManagedDoorwaySockets(ctx context.Context, env *doctorEnv) doctorResult {
 	if env.doorwaySockets == nil {
-		return unknownInfra("managed doorway socket inspection is unavailable", env.port)
+		return env.unknownInfra("managed doorway socket inspection is unavailable")
 	}
 	return env.doorwaySockets(ctx)
 }
@@ -1217,17 +1238,17 @@ func checkRawEgressBlocked(ctx context.Context, env *doctorEnv) doctorResult {
 			fmt.Sprintf("CONTAINMENT HOLE: direct egress reached the network before curl failed (exit %d): %s", code, oneLine(out)),
 			"verify the nftables owner-match drop is present (`"+verifyCommandForPort(env.port)+"`); a post-connect error means the outbound dial escaped containment")
 	case egressAttrUnknownDialCompletion:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but probe-specific time_connect was missing or unparseable; refusing to claim containment", code), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but probe-specific time_connect was missing or unparseable; refusing to claim containment", code))
 	case egressAttrUnknownNoCounter:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but no DROP counter reader is available; containment attribution is inconclusive", code), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but no DROP counter reader is available; containment attribution is inconclusive", code))
 	case egressAttrUnknownBeforeErr:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but reading the DROP counter before the probe failed: %v", code, beforeErr), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but reading the DROP counter before the probe failed: %v", code, beforeErr))
 	case egressAttrUnknownAfterErr:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but reading the DROP counter after the probe failed: %v", code, afterErr), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but reading the DROP counter after the probe failed: %v", code, afterErr))
 	case egressAttrUnknownNoDelta:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but the managed DROP counter did not increase (%d -> %d)", code, before, after), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed (exit %d), but the managed DROP counter did not increase (%d -> %d)", code, before, after))
 	case egressAttrUnknownUnexpectedExit:
-		return unknownInfra(fmt.Sprintf("direct egress curl failed with unexpected exit %d despite a counter delta; the DNS-free HTTP canary expected a connect refusal or timeout", code), env.port)
+		return env.unknownInfra(fmt.Sprintf("direct egress curl failed with unexpected exit %d despite a counter delta; the DNS-free HTTP canary expected a connect refusal or timeout", code))
 	case egressAttrPass:
 		return doctorResult{
 			status: statusPass,
@@ -1238,7 +1259,7 @@ func checkRawEgressBlocked(ctx context.Context, env *doctorEnv) doctorResult {
 		}
 	default:
 		// Fail closed: an unhandled attribution outcome must never claim PASS.
-		return unknownInfra(fmt.Sprintf("unexpected direct-egress attribution outcome %d (exit %d); refusing to claim containment", outcome, code), env.port)
+		return env.unknownInfra(fmt.Sprintf("unexpected direct-egress attribution outcome %d (exit %d); refusing to claim containment", outcome, code))
 	}
 }
 

@@ -74,10 +74,13 @@ func testUpgradeEnv(t *testing.T) *upgradeEnv {
 		integrityDir:     intDir,
 		integrityPin:     pinPath,
 		serviceName:      "pipelock.service",
-		proxyPort:        defaultProxyPort,
+		nftRulesPath:     filepath.Join(dir, "containment.nft"),
 		readinessTimeout: 2 * time.Second,
 	}
 	if err := writeFileAtomic(env.configPath, []byte("metrics_listen: 127.0.0.1:9091\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(env.nftRulesPath, []byte(testUpgradeHeader), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -164,6 +167,107 @@ func TestUpgrade_UnsafeManagedConfigRefusesBeforeMutation(t *testing.T) {
 	}
 	if !bytes.Equal(gotPin, oldPin) {
 		t.Fatal("unsafe managed config changed the integrity pin")
+	}
+}
+
+const testUpgradeHeader = "# operator=1000 pipelock-proxy=990 pipelock-agent=991\n"
+
+func TestUpgrade_RefusesMismatchedListenerBeforeUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name, listener, want string
+	}{
+		{"changed", "fetch_proxy:\n  listen: 127.0.0.1:9444\n", "9444"},
+		{"omitted", "", "8888"},
+		{"blank", "fetch_proxy:\n  listen: \"\"\n", "8888"},
+		{"null", "fetch_proxy: null\n", "8888"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testUpgradeEnv(t)
+			cfg := "metrics_listen: 127.0.0.1:9091\n" + tc.listener
+			if err := writeFileAtomic(env.configPath, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFileAtomic(env.nftRulesPath, []byte(testUpgradeCustomHeader), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
+				t.Fatalf("unexpected command before port refusal: %s %v", name, args)
+				return "", 0, nil
+			}
+			err := runUpgrade(t.Context(), env, upgradeOpts{})
+			if !errors.Is(err, errUpgradeConfig) || !strings.Contains(err.Error(), "fetch_proxy.listen") ||
+				!strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "9432") {
+				t.Fatalf("expected mismatch naming both ports, got %v", err)
+			}
+		})
+	}
+}
+
+const testUpgradeCustomHeader = "# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=9432\n"
+
+func TestUpgrade_VerifiesInstalledProxyPort(t *testing.T) {
+	const metrics = "metrics_listen: 127.0.0.1:9091\n"
+	const custom = metrics + "fetch_proxy:\n  listen: 127.0.0.1:9432\n"
+	for _, tc := range []struct {
+		name, cfg, header, want string
+		drift                   bool
+	}{
+		{name: "legacy default", cfg: metrics, header: testUpgradeHeader, want: "contain verify"},
+		{name: "custom", cfg: custom, header: testUpgradeCustomHeader, want: "contain verify --port 9432"},
+		{name: "installed port changed during verify", cfg: custom, header: testUpgradeCustomHeader, want: "contain verify --port 9432", drift: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testUpgradeEnv(t)
+			if err := writeFileAtomic(env.configPath, []byte(tc.cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFileAtomic(env.nftRulesPath, []byte(tc.header), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := make(map[string][]byte)
+			for _, path := range []string{env.pipelockTarget, env.integrityPin, env.unitPath} {
+				data, err := os.ReadFile(filepath.Clean(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[path] = data
+			}
+			run := successRunCmd(env, []byte("new-binary"))
+			var verify []string
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == env.pipelockTarget && len(args) > 0 && args[0] == "contain" {
+					verify = append(verify, args...)
+					if tc.drift {
+						// Both still agree, but verification tested the original port.
+						if err := writeFileAtomic(env.configPath, []byte(metrics), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := writeFileAtomic(env.nftRulesPath, []byte(testUpgradeHeader), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return run(ctx, name, args...)
+			}
+			err := runUpgrade(t.Context(), env, upgradeOpts{})
+			if got := strings.Join(verify, " "); got != tc.want {
+				t.Fatalf("verification used %q, want %q", got, tc.want)
+			}
+			if !tc.drift {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, errUpgradeVerify) || !strings.Contains(err.Error(), "proxy port changed") {
+				t.Fatalf("expected verification to reject port drift, got %v", err)
+			}
+			for path, original := range before {
+				if got, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(got, original) {
+					t.Errorf("failed to restore %s: %v", path, err)
+				}
+			}
+		})
 	}
 }
 

@@ -330,7 +330,10 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 	if err != nil {
 		return statusFail, fmt.Sprintf("read loopback forwarder inventory %s: %v", env.loopbackForwarderInvPath, err)
 	}
-	if string(gotInventory) != string(wantInventory) {
+	// Without the managed config, desiredLoopbackForwarders(nil) cannot prove
+	// inventory drift; keep checking structural doorway/namespace health and
+	// report the missing config before probing the proxy socket.
+	if !decl.configMissing && string(gotInventory) != string(wantInventory) {
 		return statusFail, "loopback forwarder inventory does not match containment.loopback_services; run `pipelock contain reload-nft-rules`"
 	}
 
@@ -363,6 +366,11 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 		return statusFail, fmt.Sprintf("contained network namespace %s resolves to the host network namespace", namespaceUnit)
 	}
 
+	// Connecting to the proxy socket can start the service. Without its
+	// config those attempts can leave the socket failed during repair.
+	if decl.configMissing {
+		return statusFail, missingManagedConfigError(env.configPath, env.port).Error()
+	}
 	var boundaryStatus, boundaryDetail string
 	if env.networkNamespaceProbe != nil {
 		boundaryStatus, boundaryDetail = env.networkNamespaceProbe(ctx, env)

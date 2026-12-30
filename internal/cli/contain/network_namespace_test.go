@@ -4,6 +4,7 @@
 package contain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -817,6 +819,136 @@ func TestContainedLaunchWrapperNoDisplayNoBind(t *testing.T) {
 	}
 }
 
+func TestProbeAgentNetworkNamespaceMissingConfigDoesNotActivateProxy(t *testing.T) {
+	for _, port := range []int{defaultProxyPort, 9432} {
+		t.Run(strconv.Itoa(port), func(t *testing.T) {
+			env := allPassEnv(t)
+			env.port = port
+			run := env.networkNamespaceProbe
+			calls := 0
+			env.networkNamespaceProbe = func(ctx context.Context, p *probeEnv) (string, string) {
+				calls++
+				return run(ctx, p)
+			}
+			read := env.readFile
+			env.readFile = func(path string) ([]byte, error) {
+				if path == env.configPath {
+					return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+				}
+				return read(path)
+			}
+			status, detail := probeAgentNetworkNamespace(t.Context(), env)
+			want := expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run"
+			if status != statusFail || calls != 0 || !strings.Contains(detail, want) {
+				t.Fatalf("missing config: status=%s probes=%d detail=%q, want failure before activation with %q", status, calls, detail, want)
+			}
+			env.readFile = read
+			status, detail = probeAgentNetworkNamespace(t.Context(), env)
+			if status != statusPass || calls != 1 {
+				t.Fatalf("restored config: status=%s probes=%d detail=%q", status, calls, detail)
+			}
+		})
+	}
+}
+
+func TestProbeAgentNetworkNamespaceMissingConfigWithLoopbackInventory(t *testing.T) {
+	service := config.ContainmentLoopbackService{
+		Host: "127.0.0.1", Port: 9200, Owner: "search-team", Reason: "local index", ExpiresAt: futureExpiryForTest,
+	}
+	invBytes, err := json.MarshalIndent(desiredLoopbackForwarders([]config.ContainmentLoopbackService{service}), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invBytes = append(invBytes, '\n')
+	restoredConfig := []byte("containment:\n  loopback_services:\n    - host: 127.0.0.1\n      port: 9200\n      owner: search-team\n      reason: local index\n      expires_at: " + futureExpiryForTest + "\n")
+
+	for _, port := range []int{defaultProxyPort, 9432} {
+		t.Run(strconv.Itoa(port), func(t *testing.T) {
+			env := allPassEnv(t)
+			env.port = port
+			unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+			unit := loopbackForwarderUnitBase(service.Host, service.Port)
+			socketPath := filepath.Join(unitDir, unit+".socket")
+			relayPath := filepath.Join(unitDir, unit+".service")
+			nsForwarderPath := filepath.Join(unitDir, unit+"-netns.service")
+			doorwayPath := declaredLoopbackDoorwayPath(service.Host, service.Port)
+
+			origLstat := env.lstat
+			env.lstat = func(path string) (os.FileInfo, error) {
+				if path == doorwayPath {
+					return fakeFileInfo{mode: os.ModeSocket | 0o600}, nil
+				}
+				return origLstat(path)
+			}
+			run := env.networkNamespaceProbe
+			calls := 0
+			env.networkNamespaceProbe = func(ctx context.Context, p *probeEnv) (string, string) {
+				calls++
+				return run(ctx, p)
+			}
+			baseRead := env.readFile
+			missingConfig := true
+			env.readFile = func(path string) ([]byte, error) {
+				switch path {
+				case env.configPath:
+					if missingConfig {
+						return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+					}
+					return restoredConfig, nil
+				case env.loopbackForwarderInvPath:
+					return invBytes, nil
+				case socketPath:
+					return []byte(renderDeclaredLoopbackSocketUnit(env.agentUserName, service)), nil
+				case relayPath:
+					return []byte(renderDeclaredLoopbackForwarderUnit(env.pipelockTarget, env.proxyUserName, service)), nil
+				case nsForwarderPath:
+					return []byte(renderDeclaredLoopbackNamespaceForwarderUnit(env.pipelockTarget, env.agentUserName, service)), nil
+				}
+				return baseRead(path)
+			}
+
+			status, detail := probeAgentNetworkNamespace(t.Context(), env)
+			want := "`" + expectedDiagnosticInstallCommand(port) + " --config ./pipelock.yaml --dry-run`"
+			if status != statusFail || calls != 0 || !strings.Contains(detail, want) || strings.Contains(detail, "reload-nft-rules") {
+				t.Fatalf("missing config with loopback inventory: status=%s probes=%d detail=%q, want failure before activation with %q and without reload-nft-rules", status, calls, detail, want)
+			}
+
+			missingConfig = false
+			status, detail = probeAgentNetworkNamespace(t.Context(), env)
+			if status != statusPass || calls != 1 {
+				t.Fatalf("restored config with loopback inventory: status=%s probes=%d detail=%q", status, calls, detail)
+			}
+		})
+	}
+}
+
+func TestRunVerifyEnforcementOnlyMissingConfigDoesNotActivateProxy(t *testing.T) {
+	env := allPassEnv(t)
+	env.port = 9432
+	calls := 0
+	run := env.networkNamespaceProbe
+	env.networkNamespaceProbe = func(ctx context.Context, p *probeEnv) (string, string) {
+		calls++
+		return run(ctx, p)
+	}
+	read := env.readFile
+	env.readFile = func(path string) ([]byte, error) {
+		if path == env.configPath {
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+		}
+		return read(path)
+	}
+
+	cmd := newVerifyCmd(t)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	err := runVerify(cmd, env, verifyOpts{enforcementOnly: true})
+	want := "`pipelock contain install --proxy-port 9432 --config ./pipelock.yaml --dry-run`"
+	if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || calls != 0 || !strings.Contains(out.String(), want) {
+		t.Fatalf("enforcement-only missing config: err=%v probes=%d out=%s; want ExitGeneral, probes=0, and %q", err, calls, out.String(), want)
+	}
+}
+
 func TestProbeAgentNetworkNamespace(t *testing.T) {
 	for _, tt := range []struct {
 		name                 string
@@ -920,6 +1052,7 @@ func TestProbeAgentNetworkNamespace(t *testing.T) {
 				port:                          8888,
 				proxyUserName:                 "pipelock-proxy",
 				agentUserName:                 "pipelock-agent",
+				configPath:                    filepath.Join(root, "pipelock.yaml"),
 				networkNamespaceUnitPath:      filepath.Join(root, containedNetworkNamespaceUnit),
 				proxyForwarderSocketPath:      filepath.Join(root, containedProxyForwarderUnit+".socket"),
 				proxyForwarderServicePath:     filepath.Join(root, containedProxyForwarderUnit+".service"),
@@ -934,6 +1067,7 @@ func TestProbeAgentNetworkNamespace(t *testing.T) {
 				},
 			}
 			for path, body := range map[string]string{
+				env.configPath:                    "{}\n",
 				env.networkNamespaceUnitPath:      renderContainedNetworkNamespaceUnit(),
 				env.proxyForwarderSocketPath:      renderContainedProxySocketUnit(env.agentUserName),
 				env.proxyForwarderServicePath:     renderContainedProxyForwarderUnit(env.pipelockTarget, env.proxyUserName, env.port),

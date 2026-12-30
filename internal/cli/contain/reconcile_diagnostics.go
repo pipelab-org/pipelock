@@ -12,6 +12,8 @@ import (
 
 const nftReloadRemedy = "run `pipelock contain reload-nft-rules`"
 
+var errMissingListenerConfig = errors.New("managed listener config is missing; reload preserves the existing guard")
+
 // predictNFTReconciliation uses the executor's planner. Reload cannot restore
 // an unreadable header or change installed identities/ports; those require
 // install. Never recommend a reload using the probe's overridden port.
@@ -33,7 +35,7 @@ func predictNFTReconciliation(env *probeEnv, live string, current containmentUID
 		return nftReconcilePlan{}, doorwayInspectionRemedy, fmt.Errorf("read managed listener config: %w", err)
 	}
 	if errors.Is(err, os.ErrNotExist) && strings.Contains(string(persisted), "pipelock_agent_listener_blocked") {
-		return nftReconcilePlan{}, installRemedyForPort(env.port), errors.New("managed listener config is missing; reload preserves the existing guard")
+		return nftReconcilePlan{}, missingConfigRemedy(env.port), errMissingListenerConfig
 	}
 	listener, err := agentListenerFromConfigBytes(data)
 	if err != nil {

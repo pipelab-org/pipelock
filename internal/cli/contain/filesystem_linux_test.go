@@ -119,12 +119,16 @@ func TestNonRootEnforceFilesystemCanarySkipsAndRefusesLaunch(t *testing.T) {
 		if path == cfgPath {
 			return yamlText, nil
 		}
+		if path == defaultNFTRulesPath {
+			return []byte("# operator=1000 pipelock-proxy=967 pipelock-agent=966 proxy-port=8888\n"), nil
+		}
 		return nil, os.ErrNotExist
 	}
 	started := false
 	env := &probeEnv{
 		configPath:    cfgPath,
 		configDir:     configDir,
+		nftRulesPath:  defaultNFTRulesPath,
 		agentUserName: "pipelock-agent",
 		proxyUserName: "pipelock-proxy",
 		agentHome:     home,
@@ -236,6 +240,18 @@ func TestLaunchPropertiesMissingConfigNamesInstallRemedy(t *testing.T) {
 	err := writeLaunchProperties(context.Background(), io.Discard, env)
 	if err == nil || err.Error() != want {
 		t.Fatalf("helper err=%v", err)
+	}
+	env.port = defaultProxyPort
+	env.nftRulesPath = filepath.Join(filepath.Dir(missing), "managed.nft")
+	env.readFile = func(path string) ([]byte, error) {
+		if path == env.nftRulesPath {
+			return []byte("# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=9432\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	err = writeLaunchProperties(t.Context(), io.Discard, env)
+	if err == nil || !strings.Contains(err.Error(), "contain install --proxy-port 9432 --config ./pipelock.yaml --dry-run") {
+		t.Fatalf("expected a repair preview with a source file and installed port, got %v", err)
 	}
 }
 

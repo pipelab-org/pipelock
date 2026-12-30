@@ -71,10 +71,13 @@ func installCmd() *cobra.Command {
 		Short: "Install the containment model (creates users, unit, nft rules, wrappers)",
 		Long: `Install the kernel-level nftables workstation containment model.
 
-Creates the pipelock-proxy and pipelock-agent system users, migrates the
-user-mode systemd unit to a system unit, installs nftables owner-match
-rules, writes wrapper scripts, installs the sudoers entry, and bootstraps
-the combined CA bundle.
+Creates the pipelock-proxy and pipelock-agent system users and installs a
+system service, nftables owner-match rules, wrapper scripts, a sudoers
+entry and the combined CA bundle.
+
+Setup can stop the operator's personal pipelock.service. Its login settings
+stay in place. If both proxies use the same address, the personal service
+may fail to start at the next login.
 
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
@@ -122,7 +125,7 @@ Exit codes:
 
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "print the planned steps without mutating state")
 	cmd.Flags().StringVar(&opts.operatorUser, "operator-user", "", "operator user the pipelock-agent wrappers run from (default: $SUDO_USER)")
-	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "pipelock listen port baked into wrappers and the unit")
+	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "proxy port for the agent namespace and wrappers (must match fetch_proxy.listen)")
 	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "path to the pipelock binary to install (default: current process)")
 	cmd.Flags().StringVar(&opts.configSource, "config", "", "source pipelock.yaml to copy to /etc/pipelock/pipelock.yaml")
 
@@ -254,7 +257,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitGeneral, err)
 	}
-	_, _ = fmt.Fprintln(env.out, "install complete — run `pipelock contain verify` to confirm.")
+	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` to confirm.\n", verifyCommandForPort(env.proxyPort))
 	printPostInstallNextActions(env)
 	return nil
 }
@@ -2379,6 +2382,11 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	if !cfg.ForwardProxy.Enabled {
 		return fmt.Errorf("contain install config preflight failed for %s: containment requires forward_proxy.enabled: true for CONNECT and absolute-URI requests; set forward_proxy.enabled: true in this config and rerun contain install; refusing config promotion, binary installation, service restart, or nftables loading", displayPath)
 	}
+	// The runtime owns listener validation. A known port mismatch would
+	// otherwise surface only after service and network changes.
+	if port := configuredProxyPort(cfg.FetchProxy.Listen, env.proxyPort); port != env.proxyPort {
+		return fmt.Errorf("contain install config preflight failed for %s: fetch_proxy.listen uses port %d but setup selected %d. Use --proxy-port %d or change fetch_proxy.listen to use port %d", displayPath, port, env.proxyPort, port, env.proxyPort)
+	}
 	if err := requireContainWritePaths(env, cfg, displayPath, opts.dryRun); err != nil {
 		return err
 	}
@@ -2760,12 +2768,13 @@ func stepStopUserService() step {
 		name: "stop-user-pipelock",
 		desc: "stop the operator's user-mode pipelock.service (if running)",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			if env.operatorUser == "" {
+			stopped = false
+			if env.operatorUser == "" || !operatorManagerActive(ctx, env) {
 				return false, nil
 			}
 			// Best-effort: query is-active first; only stop if active.
-			out, _, _ := env.runCmd(ctx, "systemctl", "--user", "-M", env.operatorUser+"@.host", "is-active", "pipelock")
-			if strings.TrimSpace(out) != systemctlActive {
+			out, code, err := env.runCmd(ctx, "systemctl", "--user", "-M", env.operatorUser+"@.host", "is-active", "pipelock")
+			if err != nil || code != 0 || strings.TrimSpace(out) != systemctlActive {
 				return false, nil
 			}
 			if err := runOrErr(ctx, env, "systemctl", "--user", "-M", env.operatorUser+"@.host", "stop", "pipelock"); err != nil {
@@ -2783,6 +2792,37 @@ func stepStopUserService() step {
 			}
 			return runOrErr(ctx, env, "systemctl", "--user", "-M", env.operatorUser+"@.host", "start", "pipelock")
 		},
+	}
+}
+
+// Even an is-active query via systemctl --user -M can start an idle user
+// manager and its login services. Ask the system manager first. This is a
+// snapshot, not a lock against a concurrent logout.
+func operatorManagerActive(ctx context.Context, env *installEnv) bool {
+	uid, err := operatorUIDFromEnv(env)
+	if err == nil && uid >= 0 {
+		unit := fmt.Sprintf("user@%d.service", uid)
+		out, code, err := env.runCmd(ctx, "systemctl", "show", "--property=ActiveState", "--value", unit)
+		if err == nil && code == 0 {
+			if active, known := installUnitActive(out); known {
+				return active
+			}
+		}
+	}
+	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the personal proxy.\n", env.operatorUser)
+	return false
+}
+
+// systemd keeps a unit active during a reload or mount refresh. A start
+// or stop in progress doesn't establish either state.
+func installUnitActive(state string) (active, known bool) {
+	switch strings.TrimSpace(state) {
+	case systemctlActive, "reloading", "refreshing":
+		return true, true
+	case systemctlInactive, systemctlFailed:
+		return false, true
+	default:
+		return false, false
 	}
 }
 
@@ -3007,12 +3047,9 @@ func stepEnableSystemUnit() step {
 			if code != 0 {
 				return false, fmt.Errorf("read pipelock service active state: systemctl exited %d: %s", code, oneLine(activeOut))
 			}
-			switch strings.TrimSpace(activeOut) {
-			case systemctlActive, "reloading", "refreshing":
-				wasActive = true
-			case systemctlInactive, "failed":
-				wasActive = false
-			default:
+			var known bool
+			wasActive, known = installUnitActive(activeOut)
+			if !known {
 				return false, fmt.Errorf("pipelock service active state %q is unresolved; retry install once systemd reports a stable state", oneLine(activeOut))
 			}
 			enabledOut, _, _ := env.runCmd(ctx, "systemctl", "is-enabled", "pipelock")
