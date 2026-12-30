@@ -127,14 +127,20 @@ class SnapshotVersion(unittest.TestCase):
         self.git("checkout", "-q", main)
         self.assertTrue(self.version().startswith("3.9.1-snapshot.1."))
 
-    def test_every_number_the_release_preflight_accepts_counts(self):
+    def test_a_large_release_number_counts_or_stops_the_build(self):
+        # internal/rules/bundle_test.go checks that Pipelock can read the largest one.
         self.commit("v3.9.0")
-        for tag, base in (("v3.9.1000000000", "3.9.1000000001"), ("v3.9.9223372036854775807", "3.9.9223372036854775808"),
-                          ("v99999999999999999999.0.0", "99999999999999999999.0.1")):
+        for tag, base in (("v3.9.1000000000", "3.9.1000000001"), ("v3.9.9223372036854775806", "3.9.9223372036854775807")):
             self.commit(tag)
             self.assertTrue(self.version().startswith(f"{base}-snapshot."), tag)
         self.commit("v" + "9" * 126 + ".0.0")  # one character past the release limit, so never a release
-        self.assertTrue(self.version().startswith("99999999999999999999.0.1-snapshot."))
+        self.assertTrue(self.version().startswith("3.9.9223372036854775807-snapshot."))
+        for tag in ("v3.9.9223372036854775807", "v3.9223372036854775808.0", "v99999999999999999999.0.0"):
+            self.commit(tag)
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0, tag)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("too large", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "the stand-in is a shell script")
     def test_refuses_when_git_fails_or_answers_nonsense(self):

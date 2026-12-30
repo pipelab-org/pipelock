@@ -788,6 +788,7 @@ func TestCheckMinPipelock(t *testing.T) {
 		{"current exceeds min", "1.2.0", "1.3.0", false},
 		{"current below min", "1.4.0", "1.3.0", true},
 		{"main build meets the last release", "3.9.0", "3.9.1-snapshot.2553.gc3d9b71a6fc9", false},
+		{"largest main build version is readable", "3.9.0", "3.9.9223372036854775807-snapshot.2553.gc3d9b71a6fc9", false},
 		{"main build is below the next release", "3.9.1", "3.9.1-snapshot.2553.gc3d9b71a6fc9", true},
 		{"major below", "2.0.0", "1.3.0", true},
 		{"major above", "1.0.0", "2.0.0", false},

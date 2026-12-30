@@ -28,6 +28,7 @@ NUMBER = rb"(0|[1-9][0-9]*)"
 # release candidate, verifier or floating v3 tag, and no leading zeros.
 STABLE = re.compile(rb"refs/tags/v%b\.%b\.%b" % (NUMBER, NUMBER, NUMBER))
 MAX_REF = len("refs/tags/v") + 128  # cliutil.MaxProductReleaseVersionLength
+MAX_NUMBER = 2**63 - 1  # internal/rules reads each version number into a Go int
 
 
 def lines(*args):
@@ -57,7 +58,10 @@ def snapshot_version():
     if not stable:
         raise ValueError("no stable release tag in this history")
     major, minor, patch = max(stable)
-    return f"{major}.{minor}.{patch + 1}-snapshot.{count}.g{commit[:12]}"
+    patch += 1
+    if max(major, minor, patch) > MAX_NUMBER:
+        raise ValueError(f"{major}.{minor}.{patch} is too large for Pipelock to read")
+    return f"{major}.{minor}.{patch}-snapshot.{count}.g{commit[:12]}"
 
 
 if __name__ == "__main__":
