@@ -105,6 +105,37 @@ func TestInstallWritePathsAccept(t *testing.T) {
 	}
 }
 
+func TestInstallEvidenceSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings string
+		fileLog        bool
+	}{
+		{"disabled", "flight_recorder: {enabled: false, dir: DATA/recorder}\nlogging: {output: stdout, file: DATA/unused}", false},
+		{"no_directory", "logging: {output: file, file: DATA/logs/shift.log}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			path := managedPipelockConfigPath(env)
+			mustWriteFile(t, path, "forward_proxy: {enabled: true}\n"+strings.ReplaceAll(tc.settings, "DATA", env.dataDir)+"\n")
+			if err := requireContainForwardProxy(env, path, path, installOpts{}, false); err != nil {
+				t.Fatal(err)
+			}
+			printPostInstallNextActions(env)
+			summary := out.String()
+			if !strings.Contains(summary, "receipts: off") || strings.Contains(summary, env.recorderDir()) || strings.Contains(summary, "evidence timer") {
+				t.Errorf("inert recorder: %s", summary)
+			}
+			if tc.fileLog {
+				if !strings.Contains(summary, filepath.Join(env.logsDir(), "shift.log")) {
+					t.Errorf("missing configured log: %s", summary)
+				}
+			} else if !strings.Contains(summary, "logs:     no file") || strings.Contains(summary, "unused") {
+				t.Errorf("stdout only: %s", summary)
+			}
+		})
+	}
+}
+
 func TestInstallWritePathsInitMigration(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -170,6 +201,9 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if !bytes.Equal(before, after) {
 				t.Fatal("source config changed")
 			}
+			if !strings.Contains(out.String(), "evidence timer") || !strings.Contains(out.String(), "original directory") || !strings.Contains(out.String(), env.recorderDir()) {
+				t.Fatalf("missing notice about the separate managed recorder: %s", out)
+			}
 			if tc.dryRun {
 				assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 				if _, err := os.Stat(env.dataDir); !errors.Is(err, os.ErrNotExist) {
@@ -190,7 +224,7 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 				if want := filepath.Join(env.logsDir(), "audit.log"); cfg.Logging.File != want {
 					t.Fatalf("audit log = %q, want %q", cfg.Logging.File, want)
 				}
-				if !strings.Contains(out.String(), "receipts: "+env.recorderDir()) {
+				if !strings.Contains(out.String(), "receipts: "+env.recorderDir()) || !strings.Contains(out.String(), cfg.Logging.File) {
 					t.Fatalf("summary: %s", out)
 				}
 			}

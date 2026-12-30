@@ -1462,13 +1462,10 @@ func writeDoctorLine(w io.Writer, c doctorCheck, res doctorResult) {
 	}
 }
 
-// printEvidencePaths emits the resolved evidence/receipts paths after the
-// doctor result summary. Operators running doctor are typically debugging
-// containment and need to know where to find audit logs and receipts.
+// These are the standard paths. The diagnostic does not read the proxy's
+// logging and recorder settings here.
 func printEvidencePaths(w io.Writer) {
-	// Use the same default paths from the install env so there is a single
-	// source of truth for the filesystem layout.
-	_, _ = fmt.Fprintln(w, "Evidence paths:")
+	_, _ = fmt.Fprintln(w, "Evidence paths: standard locations only")
 	_, _ = fmt.Fprintf(w, "  logs:     %s\n", filepath.Join(defaultDataDir, "logs"))
 	_, _ = fmt.Fprintf(w, "  receipts: %s\n", filepath.Join(defaultDataDir, "recorder"))
 }

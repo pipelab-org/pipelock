@@ -254,6 +254,10 @@ sudo pipelock contain install --config ./pipelock.yaml --dry-run
 sudo pipelock contain install --config ./pipelock.yaml
 ```
 
+**Check the managed receipts separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directory shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
+
+New receipt files may require administrator access. With the generated configuration, an administrator can check the structure of the managed files with `sudo /usr/local/bin/pipelock evidence doctor /var/lib/pipelock/recorder`. Check the file count as well as the verdict. To verify signatures or check a [v3 recorder](receipts/versioning.md#receipt-v3), follow the [receipt verification guide](guides/flight-recorder.md).
+
 Flags:
 
 | Flag | Default | Purpose |
@@ -285,7 +289,9 @@ If you change the personal proxy's port without restarting it, setup checks the 
 
 Use the address from the preview. A system proxy listening on all interfaces can also take a personal address such as `127.0.0.2:8888`. In that case, permission for `127.0.0.1:8888` won't match.
 
-Setup checks the operator's standard systemd user unit, its login links and direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. When setup reports an unknown address, check the unit before proceeding. Check custom unit locations, shell wrappers, dynamic settings and other users' services separately.
+For the running service, setup checks the TCP addresses held by the main process of the operator's `pipelock.service`. It can find this process even after you move the unit file. Restore a moved file before relying on rollback to restart that service.
+
+For the next login, setup reads the operator's `~/.config/systemd/user/pipelock.service`, its local drop-ins and login links. It checks direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. If setup can't determine an address, check the service before proceeding. Check system-wide user units, other unit locations, shell wrappers, dynamic settings and other users' login services separately.
 
 ### Choosing and checking a port
 
@@ -390,7 +396,7 @@ On success, `install` prints a **Next steps** block with:
 
 - **sudo secure_path check** -- if `/usr/local/bin` is not in sudo's `secure_path`, a warning explains how to add it. Without this, `sudo pipelock ...` reports "command not found" even though the binary is installed. Install emits guidance rather than silently editing sudoers.
 - **Agent registration** -- the exact command to register the first agent tool (`sudo pipelock contain add-tool <name> --target /path/to/<tool>`) and how to invoke it (`plk-<name> [args...]`).
-- **Evidence paths** -- where audit logs and signed receipts are written (`/var/lib/pipelock/logs` and `/var/lib/pipelock/recorder`).
+- **Managed proxy configuration** shows the configured audit log file and receipt directory. It also tells you if file logging or recording is off. The preview prints the same settings. Neither checks for new records.
 
 ### Check a launch as the operator
 
@@ -819,10 +825,10 @@ tools skip; unattributable raw-egress failures report `unknown` rather than
 claiming containment. A check that reports `off`, such as `filesystem_confinement`
 when `containment.filesystem.mode` is `off`, doesn't change the exit code.
 
-After the result summary, `doctor` prints the resolved evidence paths so operators know where to find audit logs and signed receipts:
+After the result summary, `doctor` lists the standard directories. Check `logging.file`, `logging.output` and `flight_recorder` in the managed configuration to see which outputs the proxy uses.
 
 ```text
-Evidence paths:
+Evidence paths: standard locations only
   logs:     /var/lib/pipelock/logs
   receipts: /var/lib/pipelock/recorder
 ```

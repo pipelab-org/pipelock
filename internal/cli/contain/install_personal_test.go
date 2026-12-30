@@ -26,6 +26,8 @@ func TestPersonalProxyRunningAndLoginAddresses(t *testing.T) {
 		{name: "changes at next login", saved: managed, enabled: true, live: []string{other}, wantTake: true},
 		{name: "manual service changed for next start", saved: managed, live: []string{other}},
 		{name: "still in use now", saved: other, enabled: true, live: []string{managed}, wantStop: true},
+		{name: "active without a home unit", live: []string{managed}, wantStop: true},
+		{name: "different port without a home unit", live: []string{other}},
 		{name: "second listener conflicts", saved: other, live: []string{other, "0.0.0.0:8888"}, wantStop: true},
 		{name: "same port different IP", saved: other, live: []string{"127.0.0.2:8888"}},
 		{name: "both in use", saved: managed, enabled: true, live: []string{managed}, wantTake: true, wantStop: true},
@@ -51,6 +53,7 @@ func TestPersonalProxyRunningAndLoginAddresses(t *testing.T) {
 			msg := out.String()
 			if strings.Contains(msg, "--stop-user-proxy") != tc.wantStop ||
 				strings.Contains(msg, "--take-user-proxy-address "+managed) != tc.wantTake ||
+				strings.Contains(msg, "Could not compare") ||
 				strings.Contains(msg, "could not confirm its current address") != tc.unknown ||
 				strings.Contains(msg, "is running on "+managed) != (tc.wantStop && !tc.unknown) {
 				t.Fatalf("wrong permissions or explanation: %s", msg)

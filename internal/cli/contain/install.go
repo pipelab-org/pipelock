@@ -180,6 +180,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.previousAuditLog = ""
 	env.previousRecorderDir = ""
 	env.serviceAuditLog = ""
+	env.recorderConfigured = false
 	env.serviceReadOnlyPaths = nil
 	if opts.operatorUser != "" {
 		env.operatorUser = opts.operatorUser
@@ -268,6 +269,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
 		printPlan(env.out, "pipelock contain install — planned steps:", steps)
+		printInstallEvidence(env)
 		return nil
 	}
 
@@ -430,10 +432,25 @@ func printPostInstallNextActions(env *installEnv) {
 	_, _ = fmt.Fprintf(env.out, "    Then wrap the agent with:\n")
 	_, _ = fmt.Fprintf(env.out, "      plk-<name> [args...]\n")
 
-	// 3. Evidence / receipts location.
-	_, _ = fmt.Fprintf(env.out, "  - Evidence and receipts are written to:\n")
-	_, _ = fmt.Fprintf(env.out, "      logs:     %s\n", env.logsDir())
-	_, _ = fmt.Fprintf(env.out, "      receipts: %s\n", env.recorderDir())
+	printInstallEvidence(env)
+}
+
+// Report settings from the checked configuration. Setup does not run an
+// evidence check or change the directory in an existing user timer.
+func printInstallEvidence(env *installEnv) {
+	_, _ = fmt.Fprintln(env.out, "  Managed proxy configuration")
+	if env.serviceAuditLog == "" {
+		_, _ = fmt.Fprintln(env.out, "    logs:     no file output")
+	} else {
+		_, _ = fmt.Fprintf(env.out, "    logs:     %q\n", env.serviceAuditLog)
+	}
+	if !env.recorderConfigured {
+		_, _ = fmt.Fprintln(env.out, "    receipts: off (flight recorder disabled or no directory configured)")
+		return
+	}
+	_, _ = fmt.Fprintf(env.out, "    receipts: %s\n", env.recorderDir())
+	_, _ = fmt.Fprintln(env.out, "    Any evidence timer installed by 'pipelock init' keeps its original directory.")
+	_, _ = fmt.Fprintln(env.out, "    Check the managed recorder separately if the directories differ.")
 }
 
 // checkSudoSecurePath runs `sudo -V` and checks whether /usr/local/bin is in
@@ -2425,9 +2442,8 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	// An all-interface host listener can occupy another loopback address
 	// even though the private network uses 127.0.0.1.
 	env.plannedProxyListen = cfg.FetchProxy.Listen
-	if !opts.dryRun {
-		env.serviceAuditLog = env.auditLogPath(cfg.Logging)
-	}
+	env.serviceAuditLog = env.auditLogPath(cfg.Logging)
+	env.recorderConfigured = cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != ""
 	return nil
 }
 

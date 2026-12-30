@@ -45,9 +45,6 @@ func checkPersonalProxyChange(ctx context.Context, env *installEnv, opts install
 	if err == nil {
 		proxy, err = env.readPersonalProxy(operator.HomeDir)
 	}
-	if err == nil && proxy.listen == "" {
-		return nil
-	}
 	managed := env.plannedProxyListen
 	if managed == "" {
 		managed = systemdListenAddress("127.0.0.1", env.proxyPort)
@@ -55,7 +52,7 @@ func checkPersonalProxyChange(ctx context.Context, env *installEnv, opts install
 	managed = strings.TrimSpace(managed)
 	address, known := cliutil.LocalListenerConflict(strings.TrimSpace(proxy.listen), managed)
 	var required error
-	if err != nil || !known {
+	if err != nil || (proxy.listen != "" && !known) {
 		if announce {
 			_, _ = fmt.Fprintf(env.out, "  [WARN] Could not compare the personal pipelock.service address for %s with the managed listener. Check the login service before installing.\n", env.operatorUser)
 		}
@@ -67,6 +64,8 @@ func checkPersonalProxyChange(ctx context.Context, env *installEnv, opts install
 			required = fmt.Errorf("choose a different fetch_proxy.listen and matching --proxy-port or pass --take-user-proxy-address %s", address)
 		}
 	}
+	// The running service can outlive the unit file in the operator's home
+	// or come from a system-wide user unit. Check it independently.
 	if !opts.stopUserProxy && operator != nil {
 		required = errors.Join(required, checkRunningPersonalProxy(ctx, env, operator.Uid, managed, address))
 	}

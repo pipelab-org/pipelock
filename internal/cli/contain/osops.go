@@ -284,6 +284,7 @@ type installEnv struct {
 	previousAuditLog         string
 	previousRecorderDir      string
 	serviceAuditLog          string
+	recorderConfigured       bool
 	deferServiceRestart      bool
 	serviceRestartPending    bool
 	previousServiceStopped   bool // set when rollback stops a service that was running
