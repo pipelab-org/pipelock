@@ -95,7 +95,8 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 				return
 			}
-			if ctx.Err() != nil {
+			// A refusal that forwards nothing keeps its own reason.
+			if ctx.Err() != nil && (*body != nil || result.Clean) {
 				*body, *result = stopIncompleteBodyScan(*result, ctx.Err().Error())
 				return
 			}
