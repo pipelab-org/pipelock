@@ -1,0 +1,395 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func sectionProse(r *rand.Rand, size int) string {
+	words := strings.Fields(`func return the file error build test value request open string index module parse handler config of a and to in line path import package result index.go main.ts x := y; if (a > b) { } 42 1731 v1.2.3 /usr/local/bin https://docs.vendor.example/a/b?c=1 "quoted" done`)
+	var b strings.Builder
+	for b.Len() < size {
+		b.WriteString(words[r.Intn(len(words))])
+		b.WriteByte(" \n"[r.Intn(12)/11])
+	}
+	return b.String()
+}
+
+func sectionRandom(seed int64) *rand.Rand {
+	return rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic synthetic text.
+}
+
+func sectionNames(r TextDLPResult) (names []string) {
+	for _, m := range r.Findings() {
+		names = append(names, m.PatternName)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// Every byte is in a section, with the promised context on both sides of every cut.
+func TestSectionsCoverTheText(t *testing.T) {
+	r := sectionRandom(1)
+	alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	run := make([]byte, 700<<10)
+	for i := range run {
+		run[i] = alphabet[r.Intn(len(alphabet))]
+	}
+	for name, text := range map[string]string{
+		"prose":     sectionProse(r, 700<<10),
+		"one run":   string(run),
+		"one byte":  strings.Repeat("A", 700<<10),
+		"spaces":    strings.Repeat(" ", 700<<10),
+		"multibyte": strings.Repeat("жё—😀 ", 60<<10),
+		"both":      sectionProse(r, 90<<10) + string(run[:90<<10]) + sectionProse(r, 90<<10),
+		"short":     "short",
+	} {
+		_, sections := sectionsOf(text, sectionContextBytes)
+		if sections[0].start != 0 || sections[len(sections)-1].end != len(text) {
+			t.Fatalf("%s: the ends are not covered: %v", name, sections)
+		}
+		for i, s := range sections {
+			if s.end-s.start > sectionMaxBytes+6*sectionContextBytes {
+				t.Errorf("%s: section %d has %d bytes", name, i, s.end-s.start)
+			}
+			if i > 0 && sections[i-1].end-s.start < 2*sectionContextBytes-sectionPhase-4 && name != "multibyte" {
+				t.Errorf("%s: sections %d and %d share %d bytes", name, i-1, i, sections[i-1].end-s.start)
+			}
+		}
+	}
+}
+
+// An edit anywhere leaves the sections away from it as they were.
+func TestSectionsFollowTheText(t *testing.T) {
+	r := sectionRandom(2)
+	run := make([]byte, 2<<20)
+	for i := range run {
+		run[i] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"[r.Intn(32)]
+	}
+	for name, text := range map[string]string{"prose": sectionProse(r, 2<<20), "one run": string(run)} {
+		known := make(map[string]bool)
+		_, before := sectionsOf(text, sectionContextBytes)
+		for _, s := range before {
+			known[text[s.start:s.end]] = true
+		}
+		half := len(text) / 2
+		for edit, changed := range map[string]string{
+			"appended":  text + " one more message",
+			"prepended": "x " + text,
+			"inserted":  text[:half] + " one more message " + text[half:],
+			"removed":   text[:half] + " " + text[half+sectionPhase*4000:],
+		} {
+			if name == "one run" && !strings.HasSuffix(edit, "pended") {
+				continue // the rest of the run then has another start, and other groups
+			}
+			fresh := 0
+			_, after := sectionsOf(changed, sectionContextBytes)
+			for _, s := range after {
+				if !known[changed[s.start:s.end]] {
+					fresh++
+				}
+			}
+			if fresh > 5 {
+				t.Errorf("%s, %s: %d of %d sections are new", name, edit, fresh, len(before))
+			}
+		}
+	}
+}
+
+// sectionDeepEscape is short, and nested past every depth bound.
+func sectionDeepEscape() string {
+	return `\` + strings.Repeat("u005c", 200) + "u0021!=" + strings.Repeat("3D", 200) + "21!"
+}
+
+func sectionSecrets() map[string]string {
+	return map[string]string{
+		"AWS Access ID":      "AK" + "IA" + "Q7RZ3NBWKX5TMD2P",
+		"GitHub Token":       "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV",
+		"Credit Card Number": "4539" + "1488" + "0343" + "6467",
+	}
+}
+
+var sectionEncodings = map[string]func(string) string{
+	"plain":  func(s string) string { return s },
+	"base64": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
+	"base32": func(s string) string { return base32.StdEncoding.EncodeToString([]byte(s)) },
+	"hex":    func(s string) string { return hex.EncodeToString([]byte(s)) },
+	"percent": func(s string) string {
+		var b strings.Builder
+		for i := range len(s) {
+			fmt.Fprintf(&b, "%%%02X", s[i])
+		}
+		return b.String()
+	},
+}
+
+// A value is found wherever the cuts happen to be.
+func TestSectionsFindValuesAnywhere(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	r := sectionRandom(3)
+	text := sectionProse(r, 140<<10)
+	_, sections := sectionsOf(text, sectionContextBytes)
+	if len(sections) < 2 {
+		t.Fatalf("%d sections", len(sections))
+	}
+	for rule, secret := range sectionSecrets() {
+		for encoding, encode := range sectionEncodings {
+			value := encode(secret)
+			// At a cut, at both ends of the context, and in between.
+			at := sections[1].start + sectionContextBytes
+			offsets := []int{len(value) / 2}
+			if encoding == "base64" && !raceEnabled {
+				offsets = []int{0, len(value) / 2, len(value), -sectionContextBytes + len(value)/2, sectionContextBytes - len(value)/2}
+			} else if raceEnabled && rule != "AWS Access ID" {
+				continue
+			}
+			for _, offset := range offsets {
+				i := at - offset
+				i += strings.IndexByte(text[i:], ' ')
+				got := s.ScanJoinedTextForDLP(t.Context(), text[:i]+" "+value+text[i:], text[:i]+" "+value+text[i:])
+				if !slices.Contains(sectionNames(got), rule) {
+					t.Errorf("%s in %s at %d: found %v", rule, encoding, i, sectionNames(got))
+				}
+			}
+		}
+	}
+}
+
+// Padding between two pieces does not take them out of each other's section.
+func TestSectionsIgnorePadding(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	r := sectionRandom(4)
+	left, right := sectionProse(r, 40<<10), sectionProse(r, 40<<10)
+	value := base64.StdEncoding.EncodeToString([]byte("gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"))
+	for name, unit := range map[string]string{"spaces": " ", "tabs": " \t", "invisible": "\u200b", "percent": "%20", "entity": "&#32;", "lines": "\r\n"} {
+		near := left + "\n" + value[:18] + strings.Repeat(unit, 40) + "\n" + value[18:] + "\n" + right
+		if !slices.Contains(sectionNames(s.ScanJoinedTextForDLP(t.Context(), near, "")), "GitHub Token") {
+			t.Logf("%s: not found with little padding either", name)
+			continue
+		}
+		far := left + "\n" + value[:18] + strings.Repeat(unit, 90<<10/len(unit)) + "\n" + value[18:] + "\n" + right
+		if got := s.ScanJoinedTextForDLP(t.Context(), far, ""); !slices.Contains(sectionNames(got), "GitHub Token") {
+			t.Errorf("%s: padding hid the value: %v", name, sectionNames(got))
+		}
+	}
+}
+
+func TestShortenSectionGaps(t *testing.T) {
+	r := sectionRandom(5)
+	prose := sectionProse(r, 300<<10)
+	if shortenSectionGaps(prose) != prose {
+		t.Fatal("ordinary text changed")
+	}
+	for _, unit := range []string{"=", "%20", "- ", "\\u0020"} {
+		text := "before " + strings.Repeat(unit, 100<<10/len(unit)) + " after"
+		got := shortenSectionGaps(text)
+		if len(got) > 4*sectionGapKeep || !strings.HasPrefix(got, "before "+unit) || !strings.HasSuffix(got, unit+" after") || (len(text)-len(got))%sectionPhase != 0 {
+			t.Errorf("%q: %d bytes left", unit, len(got))
+		}
+	}
+}
+
+// A cut can end a number early. What is left of it is no finding.
+func TestSectionsConfirmFindingsNearACut(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	card := "4111" + "1111" + "1111" + "1111"
+	body := strings.Repeat("~ ", 40<<10) + "id " + card + " " + strings.Repeat("7", 16) + " end" + strings.Repeat(" ~", 40<<10)
+	whole := s.ScanTextForDLPWithTypedCardView(t.Context(), body, body)
+	at := strings.Index(body, card)
+	opts := textDLPOptions{scanSecretLeak: true, typedCardView: true, section: true}
+	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32))
+	if slices.Contains(sectionNames(got), "Credit Card Number") != slices.Contains(sectionNames(whole), "Credit Card Number") {
+		t.Fatalf("section says %v, the whole text %v", sectionNames(got), sectionNames(whole))
+	}
+	// One that is really there is kept.
+	real := body[:at] + card + " end" + body[at:]
+	if got := s.scanDLPSection(t.Context(), sectionText{text: real}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32)); !slices.Contains(sectionNames(got), "Credit Card Number") {
+		t.Fatalf("lost a card at a cut: %v", sectionNames(got))
+	}
+}
+
+// A rule that runs over ordinary text needs all of it.
+func TestSectionsMatchRulesThatSpanText(t *testing.T) {
+	text := sectionProse(sectionRandom(6), 400<<10)
+	text = "wide" + "start " + text + " wideend"
+	for name, build := range map[string]func(*config.Config){
+		"dlp": func(c *config.Config) {
+			c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Wide", Regex: `widestart[\s\S]*wideend`, Severity: config.SeverityHigh})
+		},
+		"wording": func(c *config.Config) {
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Patterns = append(c.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Wide", Regex: `widestart[\s\S]*wideend`})
+		},
+	} {
+		s := cleanMemoScanner(t, build)
+		if s.dlpSpansText != (name == "dlp") || s.wordingSpansText != (name == "wording") {
+			t.Fatalf("%s: dlp=%v wording=%v", name, s.dlpSpansText, s.wordingSpansText)
+		}
+		if name == "dlp" {
+			if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "Wide") {
+				t.Errorf("not found: %v", sectionNames(got))
+			}
+			continue
+		}
+		if got := s.ScanJoinedTextForInjection(t.Context(), text); got.Clean || !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "Wide" }) {
+			t.Errorf("not found: %+v", got)
+		}
+	}
+	if s := cleanMemoScanner(t, nil); s.dlpSpansText || s.wordingSpansText {
+		t.Fatal("no shipped rule spans ordinary text")
+	}
+}
+
+func TestSpansText(t *testing.T) {
+	for expression, want := range map[string]bool{
+		`AKIA[A-Z0-9]{16}`:                  false,
+		`key\s*=\s*[A-Za-z0-9+/]{20,}`:      false,
+		`postgres://[^\s:/?#]*:[^\s/?#@]+@`: false,
+		`(?:(?:secure|external)\s+)*link`:   false,
+		`a[^\n]{0,200}b`:                    false,
+		`a[\s\S]*b`:                         true,
+		`(?s)a.+b`:                          true,
+		`a[^x]{3,}b`:                        true,
+		`a(?:\w+\s+)*b`:                     true,
+		`(?i)a[a-z ]*b`:                     true,
+		`a[A-Z ]*b`:                         true,
+		`a(?:[^\n]{0,1000}\n){0,20}b`:       true,
+		`(`:                                 true,
+	} {
+		if got := spansText(expression); got != want {
+			t.Errorf("%s: %v", expression, got)
+		}
+	}
+}
+
+// The second scan answers from the first, with the same findings and warnings, and
+// only for the same requester.
+func TestSectionResultsAreRemembered(t *testing.T) {
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Notice", Regex: `notice-[a-z]{20}`, Severity: config.SeverityLow, Action: config.ActionWarn})
+	})
+	var mu sync.Mutex
+	warnings := 0
+	s.SetDLPWarnHook(func(context.Context, string, string) { mu.Lock(); warnings++; mu.Unlock() })
+	text := sectionProse(sectionRandom(7), 300<<10) + " gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV notice-abcdefghijklmnopqrst "
+	ctx := WithCleanScanScope(t.Context(), "one")
+	first := s.ScanJoinedTextForDLP(ctx, text, "")
+	if first.Clean || !slices.Equal(sectionNames(first), []string{"GitHub Token", "Notice"}) || warnings != 1 {
+		t.Fatalf("findings %v, %d warnings", sectionNames(first), warnings)
+	}
+	stored := s.sectionResults.size()
+	if stored < 3 {
+		t.Fatalf("%d results stored", stored)
+	}
+	second := s.ScanJoinedTextForDLP(ctx, text, "")
+	if fmt.Sprintf("%+v", second) != fmt.Sprintf("%+v", first) || warnings != 2 || s.sectionResults.size() != stored {
+		t.Fatalf("second scan: %+v, %d warnings, %d results", second, warnings, s.sectionResults.size())
+	}
+	s.ScanJoinedTextForDLP(WithCleanScanScope(t.Context(), "two"), text, "")
+	if s.sectionResults.size() != 2*stored {
+		t.Fatal("two requesters shared a result")
+	}
+	s.ScanJoinedTextForDLP(t.Context(), text, "")
+	if s.sectionResults.size() != 2*stored {
+		t.Fatal("a result was stored for no requester")
+	}
+	// A longer conversation adds a few sections.
+	s.ScanJoinedTextForDLP(ctx, text+sectionProse(sectionRandom(8), 4<<10), "")
+	if added := s.sectionResults.size() - 2*stored; added > 3 {
+		t.Fatalf("%d of %d sections were read again", added, stored)
+	}
+}
+
+// The digest of a short number would give it away, and an unfinished section or one
+// with a real file is read again.
+func TestSectionResultsNotRemembered(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	prose := sectionProse(sectionRandom(9), 300<<10)
+	opts := textDLPOptions{scanSecretLeak: true, typedCardView: true, section: true}
+	scan := func(ctx context.Context, name, text string) {
+		t.Helper()
+		before := s.sectionResults.size()
+		s.scanDLPSection(ctx, sectionText{text: text}, textSection{0, len(text)}, true, true, opts, new(atomic.Int32))
+		if s.sectionResults.size() != before {
+			t.Errorf("%s was remembered", name)
+		}
+	}
+	ctx := WithCleanScanScope(t.Context(), "one")
+	scan(ctx, "a card", prose[:9000]+" card 4539"+"1488"+"0343"+"6467 "+prose[:9000])
+	deep := sectionDeepEscape()
+	scan(ctx, "an unfinished section", prose[:9000]+" "+deep+" ")
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	scan(ended, "an ended scan", prose[:9000])
+	before := s.sectionResults.size()
+	s.scanDLPSection(ctx, sectionText{text: prose[:9000]}, textSection{0, 9000}, true, true, opts, new(atomic.Int32))
+	if s.sectionResults.size() != before+1 {
+		t.Error("an ordinary section was not remembered")
+	}
+}
+
+// What was found before the limit stays when the text is read again in sections.
+func TestSectionsKeepFindingsMadeBeforeTheLimit(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	deep := sectionDeepEscape()
+	token := "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	scans := map[string]func() TextDLPResult{
+		"joined": func() TextDLPResult { return s.ScanJoinedTextForDLP(t.Context(), token+" "+deep, "") },
+	}
+	if !raceEnabled { // each takes seconds, up to every limit
+		scans["field"] = func() TextDLPResult { return s.ScanBodyFieldForDLP(t.Context(), deep+" "+token, "") }
+		scans["long"] = func() TextDLPResult {
+			return s.ScanJoinedTextForDLP(t.Context(), deep+" "+sectionProse(sectionRandom(10), 130<<10)+token, "")
+		}
+	}
+	for name, scan := range scans {
+		if got := scan(); got.Clean || !slices.Contains(sectionNames(got), "GitHub Token") || !slices.Contains(sectionNames(got), UninspectableEncodedContentPattern) {
+			t.Errorf("%s: %v", name, sectionNames(got))
+		}
+	}
+}
+
+func TestSectionsStopWithTheRequest(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	text := sectionProse(sectionRandom(11), 300<<10)
+	if got := s.ScanJoinedTextForDLP(ctx, text, text); got.Clean || !got.Incomplete {
+		t.Fatalf("DLP: %+v", got)
+	}
+	if got := s.ScanJoinedTextForInjection(ctx, text); got.Clean || !got.Failed() {
+		t.Fatalf("wording: %+v", got)
+	}
+}
+
+// A phrase in the overlap counts once, and two phrases count twice.
+func TestSectionsCountPhrases(t *testing.T) {
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.ResponseScanning.Enabled = true
+		c.ResponseScanning.Patterns = append(c.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Marker", Regex: `marker phrase`})
+	})
+	text := sectionProse(sectionRandom(12), 300<<10)
+	_, sections := sectionsOf(text, sectionContextBytes)
+	at := sections[1].start + sectionContextBytes
+	at += strings.IndexByte(text[at:], ' ')
+	for want := 1; want <= 2; want++ {
+		text = text[:at] + " marker phrase " + text[at:]
+		if got := s.ScanJoinedTextForInjection(t.Context(), text); got.Clean || len(got.Matches) != want {
+			t.Errorf("%d phrases, %d matches", want, len(got.Matches))
+		}
+	}
+}

@@ -271,7 +271,7 @@ const injectionSparseEditCost = 32 // two offsets and a string
 
 func (a injectionDecodeAlignment) cost() int {
 	if !a.ok {
-		return int(^uint(0) >> 1)
+		return maxDecodeTotalBytes + 1
 	}
 	return a.changed + len(a.edits)*injectionSparseEditCost
 }
@@ -299,9 +299,6 @@ func (q *injectionDecodeQueue) align(head int, parent, view injectionDecodeView)
 // removed bytes in the charge. Only discount views within the matching index
 // edit limit, so densely edited views pay the full decode byte charge.
 func (a injectionDecodeAlignment) prepare(text string, remaining int) (storedInjectionView, int) {
-	if !a.ok {
-		return storedInjectionView{}, 0
-	}
 	cost := injectionPackedCost + a.cost()
 	if len(a.edits) == 0 || cost >= len(text) || cost > remaining {
 		return storedInjectionView{}, 0

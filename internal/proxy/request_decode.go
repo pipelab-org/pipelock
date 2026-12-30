@@ -6,7 +6,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"slices"
 	"time"
@@ -16,106 +15,73 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-const (
-	// Most bodies up to this size finish within the ordinary limits. Starting
-	// them there keeps their smaller memory charge, so they still run side by
-	// side; the few that run out retry once with the expanded limits.
-	expandedRequestMinBytes = 1 << 20
-	requestBodyScanTimeout  = 5 * time.Minute
-)
+const requestBodyScanTimeout = 5 * time.Minute
 
 var errRequestScanTimeout = errors.New("request body scan ran out of time")
 
-// Keep the original bounded input across attempts, including compressed bytes.
-// Redaction produces a separate buffer and each attempt rebuilds scan state.
 type requestBodyInput struct {
-	finalize     func(*[]byte, *BodyScanResult)
-	raw          []byte
-	err          error
-	readDone     bool
-	decodedBytes int
-	expanded     bool
-	ended        bool // the request ended before its secret scan finished
-}
-
-func (in *requestBodyInput) read(req BodyScanRequest) ([]byte, error) {
-	if !in.readDone {
-		in.raw, in.err = io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
-		in.readDone = true
-	}
-	return in.raw, in.err
+	finalize func(*[]byte, *BodyScanResult)
+	ended    bool // the request ended before its secret scan finished
 }
 
 func scanRequestBody(ctx context.Context, req BodyScanRequest) ([]byte, BodyScanResult) {
 	return scanRequestBodyWithin(ctx, req, requestBodyScanTimeout)
 }
 
-// One deadline covers both attempts and their admission waits. The duration is
-// internal so tests can exercise expiry without waiting five minutes.
+// One deadline covers the scan and its admission wait. The duration is internal so
+// tests can exercise expiry without waiting five minutes. Warnings, dropped
+// findings and allows are published once the result is settled.
 func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout time.Duration) ([]byte, BodyScanResult) {
 	parent := ctx
 	timed, cancel := context.WithTimeoutCause(parent, timeout, errRequestScanTimeout)
 	defer cancel()
 	ctx = requestScanContext{Context: timed, caller: parent}
-	var input requestBodyInput
-	for {
-		attemptCtx, publishWarnings := scanner.BufferScanWarnings(ctx)
-		attemptCtx, publishInjection := scanner.BufferInjectionWarnings(attemptCtx)
-		attemptReq := req
-		var drops []droppedBodyDLPMatch
-		if req.OnDroppedDLP != nil {
-			attemptReq.OnDroppedDLP = func(match scanner.TextDLPMatch, reason string) {
-				drops = append(drops, droppedBodyDLPMatch{match: match, reason: reason})
-			}
+	attemptCtx, publishWarnings := scanner.BufferScanWarnings(ctx)
+	attemptCtx, publishInjection := scanner.BufferInjectionWarnings(attemptCtx)
+	attemptReq := req
+	var drops []droppedBodyDLPMatch
+	if req.OnDroppedDLP != nil {
+		attemptReq.OnDroppedDLP = func(match scanner.TextDLPMatch, reason string) {
+			drops = append(drops, droppedBodyDLPMatch{match: match, reason: reason})
 		}
-		var allows []scanner.CredentialAudienceAllow
-		if req.OnCredentialAudienceAllows != nil {
-			attemptReq.OnCredentialAudienceAllows = func(got []scanner.CredentialAudienceAllow) error {
-				allows = append(allows, got...)
-				return nil
-			}
-		}
-		retry := false
-		input.finalize = func(body *[]byte, result *BodyScanResult) {
-			// A completed finding that already blocks outlives the deadline.
-			timedOut := func() bool {
-				return errors.Is(context.Cause(ctx), errRequestScanTimeout) && !completedFindingBlocks(*result, req)
-			}
-			if timedOut() {
-				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
-				return
-			}
-			retry = ctx.Err() == nil && !input.expanded && input.decodedBytes <= expandedRequestMinBytes &&
-				!req.websocketMessage() && retryBodyDecode(*result, req)
-			if retry {
-				return
-			}
-			publishInjection()
-			publishWarnings()
-			for _, drop := range drops {
-				req.OnDroppedDLP(drop.match, drop.reason)
-			}
-			if timedOut() {
-				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
-				return
-			}
-			// Publishing can end the request. A result the scan already settled
-			// for an ended request keeps its own reason.
-			if ctx.Err() != nil && !input.ended {
-				*body, *result = stopIncompleteBodyScan(*result, ctx.Err().Error())
-				return
-			}
-			if result.Clean && len(allows) != 0 {
-				result.CredentialAudienceReceiptErr = req.OnCredentialAudienceAllows(uniqueCredentialAudienceAllows(allows))
-			}
-		}
-		body, result := scanRequestBodyAttempt(attemptCtx, attemptReq, &input)
-		if retry {
-			input.expanded = true
-			continue
-		}
-		return body, result
 	}
+	var allows []scanner.CredentialAudienceAllow
+	if req.OnCredentialAudienceAllows != nil {
+		attemptReq.OnCredentialAudienceAllows = func(got []scanner.CredentialAudienceAllow) error {
+			allows = append(allows, got...)
+			return nil
+		}
+	}
+	var input requestBodyInput
+	input.finalize = func(body *[]byte, result *BodyScanResult) {
+		// A completed finding that already blocks outlives the deadline.
+		timedOut := func() bool {
+			return errors.Is(context.Cause(ctx), errRequestScanTimeout) && !completedFindingBlocks(*result, req)
+		}
+		if timedOut() {
+			*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
+			return
+		}
+		publishInjection()
+		publishWarnings()
+		for _, drop := range drops {
+			req.OnDroppedDLP(drop.match, drop.reason)
+		}
+		if timedOut() {
+			*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
+			return
+		}
+		// Publishing can end the request. A result the scan already settled
+		// for an ended request keeps its own reason.
+		if ctx.Err() != nil && !input.ended {
+			*body, *result = stopIncompleteBodyScan(*result, ctx.Err().Error())
+			return
+		}
+		if result.Clean && len(allows) != 0 {
+			result.CredentialAudienceReceiptErr = req.OnCredentialAudienceAllows(uniqueCredentialAudienceAllows(allows))
+		}
+	}
+	return scanRequestBodyAttempt(attemptCtx, attemptReq, &input)
 }
 
 func requestScanTimeoutResult(received int) BodyScanResult {
@@ -123,17 +89,6 @@ func requestScanTimeoutResult(received int) BodyScanResult {
 		Action: config.ActionBlock, Reason: errRequestScanTimeout.Error(), ScanError: errRequestScanTimeout.Error(),
 		BodyBytes: received, observed: httpEgressObservation{incomplete: true},
 	}
-}
-
-// Retry only decoding exhaustion, never unread formats, parser failures,
-// cancellation, or a request whose completed findings already require a block.
-func retryBodyDecode(result BodyScanResult, req BodyScanRequest) bool {
-	exhausted := result.ScanError == "injection inspection incomplete: decoding limit reached" ||
-		slices.ContainsFunc(result.DLPMatches, func(m scanner.TextDLPMatch) bool { return m.PatternName == scanner.UninspectableEncodedContentPattern })
-	if !exhausted || result.ScanError != "" && result.ScanError != "injection inspection incomplete: decoding limit reached" || result.RedactionBlockReason != "" || result.FileInspectionBlock || result.isRequestMemoryStop() {
-		return false
-	}
-	return !completedFindingBlocks(result, req)
 }
 
 // completedFindingBlocks reports whether the caller's policy refuses the request

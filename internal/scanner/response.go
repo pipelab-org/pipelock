@@ -527,7 +527,7 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
 			proof = memo.deltaProof
 		}
-		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: 4 * decodeLimitsFor(ctx).bytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
+		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
 	if result.Clean || result.Failed() || s.responseAction != config.ActionStrip {

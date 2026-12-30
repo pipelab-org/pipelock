@@ -1173,7 +1173,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
 	// compressed input and, after a supported coding, the decoded bytes.
-	raw, err := input.read(req)
+	raw, err := io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
 	if err != nil {
 		result := BodyScanResult{
 			Clean:  false,
@@ -1276,11 +1276,6 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		return finish(scanned, BodyScanResult{Clean: true})
 	}
 
-	// A retry releases the preceding admission before reaching this point.
-	input.decodedBytes = len(buf)
-	if !req.websocketMessage() && (input.expanded || len(buf) > expandedRequestMinBytes) {
-		ctx = scanner.WithRequestBodyDecodeBudget(ctx)
-	}
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
 	if err != nil {
 		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error(), neverScanned: true}

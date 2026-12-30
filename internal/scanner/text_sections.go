@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
@@ -35,20 +36,23 @@ import (
 const (
 	// sectionWholeBytes is the longest text read in one piece.
 	sectionWholeBytes = 128 << 10
-	// sectionMinBytes and sectionMaxBytes bound the distance between two cuts.
-	sectionMinBytes = 32 << 10
-	sectionMaxBytes = 128 << 10
+	// sectionReachBytes is the least distance between two cuts. The usual one is
+	// twice that, and sectionMaxBytes the greatest.
+	sectionReachBytes = 32 << 10
+	sectionMaxBytes   = 128 << 10
 	// sectionContextBytes is read again on each side of a section.
 	sectionContextBytes = 16 << 10
 	// sectionPieceBytes is how a section that reaches a limit is divided further.
 	sectionPieceBytes = 8 << 10
+	// sectionSplits is how many sections of one text may be divided further. Text
+	// made to reach the limit everywhere would otherwise take that much more work
+	// before it is refused.
+	sectionSplits = 8
 	// sectionPhase is a multiple of the group length of every codec: 8 characters
 	// of base32, 4 of base64, 3 of a percent escape and 2 of hex.
 	sectionPhase = 24
 	// sectionRunBytes is the length from which an encoded run may be cut.
 	sectionRunBytes = 4 << 10
-	// sectionCutMask selects one of so many places where a cut is possible.
-	sectionCutMask = 1<<10 - 1
 	// sectionSecretFactor covers what encoding adds to a known secret.
 	sectionSecretFactor = 4
 )
@@ -77,103 +81,153 @@ var sectionGear = func() (t [256]uint64) {
 	return t
 }()
 
-// sectionsOf divides text. The bytes before a place decide whether it is cut, never
-// its offset. A message added, changed or removed anywhere then moves the cuts next
-// to it and leaves the other sections as they were.
-func sectionsOf(text string, around int) []textSection {
-	type cut struct{ at, run int } // run is where the encoded run around the cut starts
-	var (
-		cuts     []cut
-		hash     uint64
-		last     int
-		run      int
-		best     cut
-		bestHash uint64
-	)
-	add := func(c cut) {
-		cuts = append(cuts, c)
-		last, best, bestHash = c.at, cut{}, 0
+// sectionText is a text that is read in sections.
+type sectionText struct {
+	text string
+	runs []textSection // the encoded runs long enough to be cut
+}
+
+// sectionCut is a place where a text may be divided.
+type sectionCut struct {
+	at   int
+	rank uint64
+}
+
+// sectionsOf divides text. A place is cut when nothing within sectionReachBytes of
+// it ranks higher, and its rank is made of the bytes before it. So a cut depends on
+// the text around it and on nothing else: a message added, changed or removed
+// anywhere leaves the sections away from it as they were.
+func sectionsOf(text string, around int) (sectionText, []textSection) {
+	body := sectionText{text: text}
+	places := body.places()
+	cuts := make([]int, 0, len(text)/sectionReachBytes+1)
+	last := 0
+	add := func(at int) {
+		// Text without a highest place, such as one repeated character, is cut at
+		// the best of those it has.
+		for at-last > sectionMaxBytes {
+			best := sectionCut{at: runeStartAt(text, last+sectionMaxBytes)}
+			from, _ := slices.BinarySearchFunc(places, last+sectionReachBytes, comparePlace)
+			for _, p := range places[from:] {
+				if p.at > last+sectionMaxBytes {
+					break
+				}
+				if p.rank >= best.rank {
+					best = p
+				}
+			}
+			cuts, last = append(cuts, best.at), best.at
+		}
+		cuts, last = append(cuts, at), at
 	}
+	// window holds the places before the current one that nothing after them, and
+	// nothing within reach before them, has outranked.
+	var window []sectionCut
+	highest := func(p sectionCut) {
+		if p.at-last >= sectionReachBytes && len(text)-p.at >= sectionReachBytes {
+			add(p.at)
+		}
+	}
+	for _, p := range places {
+		for len(window) > 0 && p.at-window[0].at > sectionReachBytes {
+			highest(window[0])
+			window = window[1:]
+		}
+		for len(window) > 0 && window[len(window)-1].rank < p.rank {
+			window = window[:len(window)-1]
+		}
+		window = append(window, p)
+	}
+	for _, p := range window {
+		highest(p)
+		break
+	}
+	if last < len(text) {
+		add(len(text))
+	}
+	sections := make([]textSection, 0, len(cuts))
+	from := 0
+	for _, at := range cuts {
+		sections = append(sections, textSection{body.before(from, around), body.after(at, around)})
+		from = at
+	}
+	return body, sections
+}
+
+func comparePlace(p sectionCut, at int) int { return p.at - at }
+
+func runeStartAt(text string, at int) int {
+	for at < len(text) && !utf8.RuneStart(text[at]) {
+		at++
+	}
+	return at
+}
+
+// places finds where the text may be cut: after a run, or in a long one at a whole
+// number of groups from its start. One in sixteen is enough.
+func (t *sectionText) places() []sectionCut {
+	var (
+		places []sectionCut
+		hash   uint64
+		run    int
+	)
+	text := t.text
 	for i := range len(text) {
 		c := text[i]
 		hash = hash<<1 + sectionGear[c]
-		v, at := hash>>20, i // the last 44 bytes decide
+		rank := hash >> 20 // the last 44 bytes decide
 		if !sectionRunByte[c] {
-			run, at = i+1, i+1
-			if at-last < sectionMinBytes {
-				continue
+			if i-run >= sectionRunBytes {
+				t.runs = append(t.runs, textSection{run, i})
 			}
-			if v&sectionCutMask == 0 {
-				add(cut{at, run})
-				continue
+			run = i + 1
+			if rank&15 == 0 {
+				places = append(places, sectionCut{run, rank | 1<<63}) // better than inside one
 			}
-			v |= 1 << 63 // the end of a run is better than its middle
-		} else if i-last < sectionMinBytes || i-run < sectionRunBytes || (i-run)%sectionPhase != 0 {
-			continue
-		}
-		// When no place is selected, the one with the highest hash is taken. Two
-		// texts with a passage in common soon agree on one again.
-		if v >= bestHash {
-			best, bestHash = cut{at, run}, v
-		}
-		if i-last >= sectionMaxBytes {
-			add(best)
+		} else if rank&15 == 0 && i-run >= sectionRunBytes && (i-run)%sectionPhase == 0 {
+			places = append(places, sectionCut{i, rank})
 		}
 	}
-	cuts = append(cuts, cut{at: len(text)})
-	sections := make([]textSection, 0, len(cuts))
-	from := cut{}
-	for _, c := range cuts {
-		if c.at > from.at {
-			sections = append(sections, textSection{sectionStart(text, from.at, from.run, around), sectionEnd(text, c.at, around)})
-			from = c
-		}
+	if len(text)-run >= sectionRunBytes {
+		t.runs = append(t.runs, textSection{run, len(text)})
 	}
-	return sections
+	return places
 }
 
-// sectionStart is where the context before a cut begins: between two runs, or in a
-// long one at a whole number of groups from its start, so it decodes as it does in
-// the whole text.
-func sectionStart(text string, at, run, around int) int {
+// before is where the context of a section begins that starts at a cut: between two
+// runs, or in a long one at a whole number of groups from its start, so that it
+// decodes as it does in the whole text.
+func (t *sectionText) before(at, around int) int {
 	start := at - around
 	if start <= 0 {
 		return 0
 	}
-	if run <= start {
-		return run + (start-run)/sectionPhase*sectionPhase
+	i, _ := slices.BinarySearchFunc(t.runs, start, func(r textSection, at int) int { return r.end - at })
+	if i < len(t.runs) && t.runs[i].start <= start && start < t.runs[i].end {
+		return t.runs[i].start + (start-t.runs[i].start)/sectionPhase*sectionPhase
 	}
-	// Another run is around the start. Include all of it unless it is too long.
-	for i := start; i > max(0, start-around); i-- {
-		if !sectionRunByte[text[i-1]] {
-			return i
-		}
-	}
-	for i := start; i < at; i++ {
-		if !sectionRunByte[text[i]] {
-			return i
-		}
+	for start > 0 && sectionRunByte[t.text[start-1]] {
+		start--
 	}
 	return start
 }
 
-func sectionEnd(text string, at, around int) int {
-	end := min(len(text), at+around)
-	for limit := min(len(text), end+around); end < limit && sectionRunByte[text[end]]; {
+// after is where the context of a section ends. It takes in the run it falls in,
+// unless that is long.
+func (t *sectionText) after(at, around int) int {
+	end := min(len(t.text), at+around)
+	for limit := min(len(t.text), end+sectionRunBytes); end < limit && sectionRunByte[t.text[end]]; {
 		end++
 	}
-	for end < len(text) && !utf8.RuneStart(text[end]) {
-		end++
-	}
-	return end
+	return runeStartAt(t.text, end)
 }
 
-// sectionPieces divides a section, or a string, that reached a limit.
+// sectionPieces divides a section that reached a limit.
 func sectionPieces(text string, yield func(string) bool) {
+	body := sectionText{text: text}
+	body.places()
 	for at := 0; at < len(text); at += sectionPieceBytes {
-		start := sectionStart(text, at, at, sectionPieceBytes)
-		end := sectionEnd(text, min(len(text), at+sectionPieceBytes), sectionPieceBytes)
-		if !yield(text[start:end]) {
+		if !yield(text[body.before(at, sectionPieceBytes):body.after(min(len(text), at+sectionPieceBytes), sectionPieceBytes)]) {
 			return
 		}
 	}
@@ -470,12 +524,12 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 		if p.body == "" {
 			continue
 		}
-		body := shortenSectionGaps(p.body)
-		sections := sectionsOf(body, around)
+		var splits atomic.Int32
+		body, sections := sectionsOf(shortenSectionGaps(p.body), around)
 		results := make([]TextDLPResult, len(sections))
 		done := make([]bool, len(sections))
 		s.runSections(ctx, len(sections), func(i int) {
-			results[i] = s.scanDLPSection(ctx, body, sections[i], p.text, p.cards, scan)
+			results[i] = s.scanDLPSection(ctx, body, sections[i], p.text, p.cards, scan, &splits)
 			done[i] = true
 		})
 		for i, r := range results {
@@ -513,9 +567,10 @@ func (s *Scanner) finishSections(ctx context.Context, matches, informational []T
 // repeat. A cut can end a number or a word early, and make something of the rest.
 const sectionMargin = 4 << 10
 
-func (s *Scanner) scanDLPSection(ctx context.Context, body string, at textSection, asText, asCards bool, opts textDLPOptions) TextDLPResult {
+func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at textSection, asText, asCards bool, opts textDLPOptions, splits *atomic.Int32) TextDLPResult {
+	body := whole.text
 	section := body[at.start:at.end]
-	left, right := sectionStart(body, at.start, at.start, sectionMargin), sectionEnd(body, at.end, sectionMargin)
+	left, right := whole.before(at.start, sectionMargin), whole.after(at.end, sectionMargin)
 	wide := body[left:right]
 	variant := sectionVariantDLP
 	if opts.typedCardView {
@@ -546,7 +601,7 @@ func (s *Scanner) scanDLPSection(ctx context.Context, body string, at textSectio
 		return r, done()
 	}
 	result, own := scan(section)
-	if limitedByDecoding(result) && len(section) > sectionPieceBytes && ctx.Err() == nil {
+	if limitedByDecoding(result) && len(section) > sectionPieceBytes && splits.Add(1) <= sectionSplits && ctx.Err() == nil {
 		result = TextDLPResult{
 			Matches:              withoutDecodingLimit(result.Matches),
 			InformationalMatches: result.InformationalMatches,
@@ -639,12 +694,12 @@ func (s *Scanner) scanInjectionSections(ctx context.Context, text string, result
 		outbound := context.WithValue(ctx, outboundInjectionContextKey{}, true)
 		results = append(results, s.scanResponseMatchesWithOptions(outbound, text, "", nil, responseScanOptions{skipEncodedDecode: true}, newResponseMatchMemo(len(text))))
 	}
-	body := shortenSectionGaps(text)
-	sections := sectionsOf(body, sectionContextBytes)
+	var splits atomic.Int32
+	body, sections := sectionsOf(shortenSectionGaps(text), sectionContextBytes)
 	first := len(results)
 	results = append(results, make([]ResponseScanResult, len(sections))...)
 	s.runSections(ctx, len(sections), func(i int) {
-		results[first+i] = s.scanInjectionSection(ctx, body[sections[i].start:sections[i].end])
+		results[first+i] = s.scanInjectionSection(ctx, body.text[sections[i].start:sections[i].end], &splits)
 	})
 	result := mergeInjectionSections(results)
 	if err := ctx.Err(); err != nil && !result.Failed() {
@@ -653,7 +708,7 @@ func (s *Scanner) scanInjectionSections(ctx context.Context, text string, result
 	return result
 }
 
-func (s *Scanner) scanInjectionSection(ctx context.Context, section string) ResponseScanResult {
+func (s *Scanner) scanInjectionSection(ctx context.Context, section string, splits *atomic.Int32) ResponseScanResult {
 	scope, reuse := cleanScanContext(ctx)
 	reuse = reuse && scope.body == nil
 	var key cleanScanKey
@@ -666,7 +721,7 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, section string) Resp
 	scanCtx, done := sectionScanContext(ctx)
 	result := s.ScanResponseOutbound(scanCtx, section)
 	own := done()
-	if result.ScanError == injectionDecodeLimitReason && len(section) > sectionPieceBytes && ctx.Err() == nil {
+	if result.ScanError == injectionDecodeLimitReason && len(section) > sectionPieceBytes && splits.Add(1) <= sectionSplits && ctx.Err() == nil {
 		pieces := []ResponseScanResult{foundBeforeLimit(result)}
 		sectionPieces(section, func(piece string) bool {
 			pieceCtx, done := sectionScanContext(ctx)

@@ -599,7 +599,7 @@ func resolveEscapesWithContext(ctx context.Context, text string) string {
 	for spent, round := 0, 0; round < maxDecodeRounds; round++ {
 		// Share the work limit of the other decoders, which refuse outbound
 		// text that runs past it.
-		if spent += len(text); requestDecodeStopped(ctx) || spent > decodeLimitsFor(ctx).bytes || !strings.ContainsAny(text, `%&\`) {
+		if spent += len(text); scanContextDone(ctx) || spent > maxDecodeTotalBytes || !strings.ContainsAny(text, `%&\`) {
 			break
 		}
 		// One pass per round: the bounded HTML decoder here would multiply
