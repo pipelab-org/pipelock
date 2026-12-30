@@ -1237,7 +1237,8 @@ suppress:
 		buf := &strings.Builder{}
 		cmd.SetOut(buf)
 		cmd.SetErr(buf)
-		return buf.String(), cmd.Execute()
+		err := cmd.Execute()
+		return buf.String(), err
 	}
 
 	// Positive control: valid diff with suppressed finding exits 0.
