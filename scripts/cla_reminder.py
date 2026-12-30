@@ -28,7 +28,7 @@ MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FIRST_ASK = timedelta(hours=24)
 SECOND_ASK = timedelta(days=7)
 MAX_ASKS = 2
-MENTION = re.compile(r"\bCLA\b|contributor license agreement", re.IGNORECASE)
+MENTION = re.compile(r"\bCLA\b|contributor\W+license\W+agreement", re.IGNORECASE)
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 
 FIRST = (
@@ -84,7 +84,8 @@ def earlier_asks(comments: list[dict]) -> list[datetime]:
             and bool(MENTION.search(body))
         )
         if ours or maintainer:
-            asks.append(when(comment["created_at"]))
+            # An edit can add the request later, so the wait starts at the latest version.
+            asks.append(when(comment.get("updated_at") or comment["created_at"]))
     return sorted(asks)
 
 

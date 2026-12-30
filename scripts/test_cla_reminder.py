@@ -77,10 +77,17 @@ class Decide(unittest.TestCase):
             comment("2026-01-08T00:00:00Z", "Nice declarative code", "maintainer", "OWNER", "User"),
             comment("2026-01-09T00:00:00Z", "Please sign the CLA", None, "MEMBER"),
             comment("2026-01-11T00:00:00Z", "Thanks, your CLA is already signed", "maintainer", "OWNER", "User"),
-            comment("2026-01-12T00:00:00Z", "Please finish the contributor license agreement", "maintainer", "OWNER", "User"),
+            comment("2026-01-12T00:00:00Z", "Please finish the **Contributor License\n> Agreement**", "maintainer", "OWNER", "User"),
             comment("2026-01-10T00:00:00Z", "Please sign the CLA", "helper[bot]", "COLLABORATOR", "Bot"),
         ])
         self.assertEqual([a.day for a in asks], [2, 3, 9, 11, 12])
+
+
+    def test_an_edited_comment_counts_from_the_edit(self):
+        edited = {**comment("2026-01-01T00:00:00Z", "The CLA is still open", "m", "OWNER", "User"), "updated_at": "2026-01-10T00:00:00Z"}
+        asks = cla.earlier_asks([edited])
+        self.assertIsNone(cla.next_message(pull(), asks, REPO, cla.when("2026-01-16T23:00:00Z")))
+        self.assertIsNotNone(cla.next_message(pull(), asks, REPO, cla.when("2026-01-17T00:00:00Z")))
 
 
 class Run(unittest.TestCase):
@@ -147,8 +154,8 @@ class Run(unittest.TestCase):
 
     def test_the_post_follows_one_fresh_read_with_comments_last(self):
         self.run_with([])
-        first = self.reads.index("POST")
-        self.assertEqual(self.reads[first - 3:first + 1], ["7", "status", "comments", "POST"])
+        self.assertEqual(self.reads[:5], ["pulls", "7", "status", "comments", "POST"])
+        self.assertEqual(self.reads.count("7"), self.reads.count("pulls"))
         # A maintainer's request that lands before that comment read uses up the last ask.
         asked = [comment("2026-01-02T00:00:00Z", cla.MARKER), comment("2026-01-09T12:00:00Z", "Please sign the CLA", "m", "MEMBER", "User")]
         self.assertEqual(self.run_with(asked)[1], [])
