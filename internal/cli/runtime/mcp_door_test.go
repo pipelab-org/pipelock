@@ -272,6 +272,10 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 		"`azp` rather than `client_id`",
 		"save only the keys with `\"use\": \"sig\"` and `\"alg\": \"RS256\"`",
 		"`RSA-OAEP` encryption key",
+		"temporary file in the same directory and rename it",
+		"offlineSessionMaxLifespanEnabled",
+		"Client Offline Session Idle",
+		"Client Offline Session Max",
 	} {
 		if !strings.Contains(jwtSection, phrase) {
 			t.Fatalf("Keycloak JWT section missing %q", phrase)
@@ -291,6 +295,8 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 	for _, phrase := range []string{
 		"pipelock: listener authentication refused",
 		"pipelock: listener authentication unavailable",
+		"door admission failures",
+		"Enforcing tool-policy `403` refusals",
 	} {
 		if !strings.Contains(startSection, phrase) {
 			t.Fatalf("Start the listener section missing %q", phrase)

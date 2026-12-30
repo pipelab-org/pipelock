@@ -34,6 +34,7 @@ time and another host validates it with its own clock. The rule used here:
 | Defer / airlock timeouts | `internal/mcp/defer_resolver.go`, `internal/cli/runtime` | No | Local fail-closed timers; no remote-stamped validity. |
 | Rate limits / adaptive windows / session TTLs | `internal/scanner`, `internal/decide`, `internal/session`, `internal/mcp/chains` | No | Local accounting windows. Skew relaxation is not applicable. |
 | License-service webhook timestamp tolerance | `enterprise/licenseservice/polar.go` | Yes, third-party webhook | Already has explicit bounded tolerance; outside tolerance fails closed. |
+| MCP door OAuth token validity | `internal/mcp/door/verifier.go:Verify` | Yes, external OAuth issuer | `iat` and `nbf` use bounded `maxClockSkew` (15s); `exp` stays strict so skew never extends a token past expiry. |
 
 ## Tests / Proof Commands
 

@@ -416,6 +416,26 @@ func TestVerifierStartupAndDiscovery(t *testing.T) {
 	if metadata["resource"] != testResource || v.MetadataPath() != "/.well-known/oauth-protected-resource/mcp" {
 		t.Fatal(metadata)
 	}
+	rawScopes, ok := metadata["scopes_supported"].([]any)
+	if !ok || len(rawScopes) != 1 || rawScopes[0] != "tools:read" {
+		t.Fatalf("scopes_supported = %#v, want [tools:read]", metadata["scopes_supported"])
+	}
+	noScopeCfg := cfg.Clone()
+	noScopeCfg.RequiredScopes = nil
+	noScopeV, err := New(Options{Config: noScopeCfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noScopeV.Close()
+	wNoScopes := httptest.NewRecorder()
+	noScopeV.WriteMetadata(wNoScopes)
+	var noScopeMeta map[string]any
+	if err := json.Unmarshal(wNoScopes.Body.Bytes(), &noScopeMeta); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := noScopeMeta["scopes_supported"]; present {
+		t.Fatalf("unexpected scopes_supported when required_scopes is empty: %#v", noScopeMeta)
+	}
 	w = httptest.NewRecorder()
 	v.WriteFailure(w, errors.New("private details"))
 	if w.Code != 503 || strings.Contains(w.Body.String(), "private details") {
@@ -645,6 +665,90 @@ func TestVerifierCanonicalClaims(t *testing.T) {
 			}
 			response.Store(b)
 			assertStatus(t, introspectionVerifier, testRequest("opaque"), http.StatusServiceUnavailable)
+		})
+	}
+}
+
+func TestClockSkewBoundaries(t *testing.T) {
+	fixedNow := time.Unix(1_800_000_000, 0).UTC()
+	key := testKey(t)
+	cfg := testConfig()
+	testKeys(t, &cfg, jose.JSONWebKey{Key: &key.PublicKey, KeyID: "pinned", Algorithm: string(jose.RS256), Use: "sig"})
+	jwtVerifier, err := New(Options{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jwtVerifier.Close()
+	jwtVerifier.now = func() time.Time { return fixedNow }
+
+	var response atomic.Value
+	response.Store([]byte("{}"))
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(response.Load().([]byte))
+	}))
+	defer srv.Close()
+	introCfg := cfg.Clone()
+	introCfg.Mode = config.MCPDoorIntrospection
+	introCfg.JWKSFile = ""
+	introCfg.ClientID = "verifier"
+	introCfg.IntrospectionURL = srv.URL
+	introCfg.ClientSecretFile = filepath.Join(t.TempDir(), "secret")
+	writeTestFile(t, introCfg.ClientSecretFile, []byte("fixture-secret"))
+	introVerifier, err := New(Options{Config: introCfg, Transport: srv.Client().Transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer introVerifier.Close()
+	introVerifier.now = func() time.Time { return fixedNow }
+
+	baseClaims := func() map[string]any {
+		return map[string]any{
+			"iss": testIssuer, "aud": testResource, "sub": "subject", "client_id": testClient,
+			"exp":   fixedNow.Add(5 * time.Minute).Unix(),
+			"iat":   fixedNow.Unix(),
+			"jti":   "skew-token",
+			"scope": "tools:read", "active": true,
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		status int
+	}{
+		{"iat within skew +1s", func(c map[string]any) { c["iat"] = fixedNow.Add(time.Second).Unix() }, http.StatusOK},
+		{"iat at skew boundary +15s", func(c map[string]any) { c["iat"] = fixedNow.Add(maxClockSkew).Unix() }, http.StatusOK},
+		{"iat past skew +16s", func(c map[string]any) { c["iat"] = fixedNow.Add(maxClockSkew + time.Second).Unix() }, http.StatusUnauthorized},
+		{"nbf at skew boundary +15s", func(c map[string]any) { c["nbf"] = fixedNow.Add(maxClockSkew).Unix() }, http.StatusOK},
+		{"nbf past skew +16s", func(c map[string]any) { c["nbf"] = fixedNow.Add(maxClockSkew + time.Second).Unix() }, http.StatusUnauthorized},
+		{"exp strict at now", func(c map[string]any) { c["exp"] = fixedNow.Unix(); c["iat"] = fixedNow.Add(-time.Minute).Unix() }, http.StatusUnauthorized},
+		{"exp strict -1s", func(c map[string]any) {
+			c["exp"] = fixedNow.Add(-time.Second).Unix()
+			c["iat"] = fixedNow.Add(-time.Minute).Unix()
+		}, http.StatusUnauthorized},
+		{"jwt exp not after iat inside skew", func(c map[string]any) {
+			c["iat"] = fixedNow.Add(10 * time.Second).Unix()
+			c["exp"] = fixedNow.Add(10 * time.Second).Unix()
+		}, http.StatusUnauthorized},
+	} {
+		t.Run("jwt/"+tc.name, func(t *testing.T) {
+			c := baseClaims()
+			tc.mutate(c)
+			assertStatus(t, jwtVerifier, testRequest(signTest(t, key, c, "at+jwt")), tc.status)
+		})
+		if tc.name == "jwt exp not after iat inside skew" {
+			continue
+		}
+		t.Run("introspection/"+tc.name, func(t *testing.T) {
+			c := baseClaims()
+			tc.mutate(c)
+			b, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Store(b)
+			assertStatus(t, introVerifier, testRequest("opaque"), tc.status)
 		})
 	}
 }
