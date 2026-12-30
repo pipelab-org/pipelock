@@ -255,10 +255,11 @@ const (
 	sectionGapKeep = 1 << 10
 )
 
-// shortenSectionGaps cuts the middle out of long runs of spaces and invisible
-// characters, and of any short unit that repeats, such as an escaped space. Text
-// that decoding drops could otherwise push the parts of a value into different
-// sections. The strings themselves are scanned with all of it.
+// shortenSectionGaps cuts the middle out of long runs of spaces, invisible
+// characters, combining marks, repeated short units, and mixed encoded
+// whitespace or invisible escapes. Text that decoding drops could otherwise push
+// the parts of a value into different sections. The strings themselves are
+// scanned with all of it.
 func shortenSectionGaps(text string) string {
 	text = shortenOpaqueGaps(text)
 	var out strings.Builder
@@ -281,11 +282,235 @@ func shortenSectionGaps(text string) string {
 		}
 		i = end
 	}
+	if kept > 0 {
+		out.WriteString(text[kept:])
+		text = out.String()
+	}
+	return shortenEncodedGaps(text)
+}
+
+// shortenEncodedGaps collapses long runs of mixed or non-periodic encoded
+// whitespace, control, invisible, and combining-mark escapes (percent, JSON
+// unicode, HTML entities, and quoted-printable) on token boundaries while
+// keeping at least sectionGapKeep bytes at each end. Runs already reduced by
+// the periodic pass stay untouched so their phase alignment is preserved.
+func shortenEncodedGaps(text string) string {
+	const encodedGapMinRun = 3 * sectionGapKeep
+	if len(text) <= encodedGapMinRun || !strings.ContainsAny(text, `%&=\`) {
+		return text
+	}
+	var out strings.Builder
+	kept := 0
+	runStart, prefixEnd, tailPos := -1, 0, 0
+	hasEncoded := false
+	flush := func(end int) {
+		if runStart >= 0 && hasEncoded && end-runStart > encodedGapMinRun && prefixEnd > 0 && tailPos > prefixEnd {
+			out.WriteString(text[kept:prefixEnd])
+			out.WriteString(opaqueKeptBreak(text[prefixEnd:tailPos]))
+			kept = tailPos
+		}
+		runStart, prefixEnd, tailPos, hasEncoded = -1, 0, 0, false
+	}
+	for i := 0; i < len(text); {
+		n, encoded := encodedGapTokenLen(text, i)
+		if n == 0 {
+			flush(i)
+			if text[i] < utf8.RuneSelf {
+				i++
+			} else {
+				_, size := utf8.DecodeRuneInString(text[i:])
+				i += max(1, size)
+			}
+			continue
+		}
+		if runStart < 0 {
+			runStart, tailPos = i, i
+		}
+		if encoded {
+			hasEncoded = true
+		}
+		end := i + n
+		if prefixEnd == 0 && end-runStart >= sectionGapKeep {
+			prefixEnd = end
+		}
+		for end-tailPos > sectionGapKeep {
+			tn, _ := encodedGapTokenLen(text, tailPos)
+			if tn == 0 || end-(tailPos+tn) < sectionGapKeep {
+				break
+			}
+			tailPos += tn
+		}
+		i = end
+	}
+	flush(len(text))
 	if kept == 0 {
 		return text
 	}
 	out.WriteString(text[kept:])
 	return out.String()
+}
+
+// encodedGapTokenLen returns the byte length of one raw or encoded gap token at
+// text[i:], or 0 if text[i:] does not begin a gap token.
+func encodedGapTokenLen(text string, i int) (int, bool) {
+	c := text[i]
+	switch c {
+	case '%', '=':
+		if c == '=' {
+			if i+2 < len(text) && text[i+1] == '\r' && text[i+2] == '\n' {
+				return 3, true
+			}
+			if i+1 < len(text) && text[i+1] == '\n' {
+				return 2, true
+			}
+		}
+		if n := encodedHexGapLen(text, i, c); n > 0 {
+			return n, true
+		}
+		return 0, false
+	case '\\':
+		if i+1 < len(text) {
+			switch text[i+1] {
+			case 'r', 'n', 't':
+				return 2, true
+			case 'u', 'U':
+				if text[i+1] == 'u' && i+6 <= len(text) {
+					if v, ok := parseHexUint(text[i+2 : i+6]); ok && opaqueGapRune(rune(v)) {
+						return 6, true
+					}
+				}
+			}
+		}
+		return 0, false
+	case '&':
+		if n := encodedHTMLGapLen(text, i); n > 0 {
+			return n, true
+		}
+		return 0, false
+	}
+	if c < utf8.RuneSelf {
+		if opaqueGapRune(rune(c)) {
+			return 1, false
+		}
+		return 0, false
+	}
+	r, size := utf8.DecodeRuneInString(text[i:])
+	if (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
+		return size, false
+	}
+	return 0, false
+}
+
+// encodedHexGapLen matches 1 to 4 prefix-hex bytes (e.g. %20, %2520, %e2%80%8b,
+// =20, =C2=A0) that decode to a single UTF-8 rune satisfying opaqueGapRune.
+func encodedHexGapLen(text string, i int, prefix byte) int {
+	var buf [utf8.UTFMax]byte
+	pos := i
+	for k := range len(buf) {
+		next, b, ok := parsePrefixedHexByte(text, pos, prefix)
+		if !ok {
+			return 0
+		}
+		buf[k] = b
+		pos = next
+		if k == 0 && b < utf8.RuneSelf {
+			if opaqueGapRune(rune(b)) {
+				return pos - i
+			}
+			return 0
+		}
+		if utf8.FullRune(buf[:k+1]) {
+			r, size := utf8.DecodeRune(buf[:k+1])
+			if size == k+1 && (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
+				return pos - i
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func parsePrefixedHexByte(text string, pos int, prefix byte) (next int, b byte, ok bool) {
+	if pos >= len(text) || text[pos] != prefix {
+		return 0, 0, false
+	}
+	p := pos + 1
+	// Peel nested percent layers such as %2520 or %252520.
+	if prefix == '%' {
+		for layers := 0; layers < 8 && p+3 < len(text) && text[p] == '2' && text[p+1] == '5'; layers++ {
+			p += 2
+		}
+	}
+	if p+2 > len(text) {
+		return 0, 0, false
+	}
+	v, ok := parseHexUint(text[p : p+2])
+	if !ok {
+		return 0, 0, false
+	}
+	return p + 2, byte(v), true
+}
+
+func encodedHTMLGapLen(text string, i int) int {
+	rest := text[i:]
+	for _, named := range []string{"&nbsp;", "&Tab;", "&NewLine;", "&ensp;", "&emsp;", "&thinsp;", "&zwj;", "&zwnj;"} {
+		if strings.HasPrefix(rest, named) {
+			return len(named)
+		}
+	}
+	if len(rest) < 4 || rest[1] != '#' {
+		return 0
+	}
+	semi := strings.IndexByte(rest[:min(len(rest), 12)], ';')
+	if semi < 3 {
+		return 0
+	}
+	body := rest[2:semi]
+	var r uint32
+	if body[0] == 'x' || body[0] == 'X' {
+		if len(body) < 2 || len(body) > 7 {
+			return 0
+		}
+		v, ok := parseHexUint(body[1:])
+		if !ok {
+			return 0
+		}
+		r = v
+	} else {
+		if len(body) > 8 {
+			return 0
+		}
+		for j := range len(body) {
+			if body[j] < '0' || body[j] > '9' {
+				return 0
+			}
+			r = r*10 + uint32(body[j]-'0')
+		}
+	}
+	if r <= utf8.MaxRune && opaqueGapRune(rune(r)) {
+		return semi + 1
+	}
+	return 0
+}
+
+func parseHexUint(s string) (uint32, bool) {
+	var v uint32
+	for i := range len(s) {
+		c := s[i]
+		var d uint32
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint32(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | d
+	}
+	return v, len(s) > 0
 }
 
 // repeatedUnit returns the length of a unit that repeats from at for longer than

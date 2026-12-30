@@ -203,6 +203,50 @@ func TestShortenSectionGaps(t *testing.T) {
 	}
 }
 
+// Non-periodic combining marks and mixed encoded whitespace must not push two
+// halves of a secret into different sections.
+func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	r := sectionRandom(51)
+	left, right := sectionProse(r, 50<<10), sectionProse(r, 50<<10)
+	awsKey := "AK" + "IA" + "Q9X2" + "M7P4" + "K8L3" + "V6N9"
+	ghTok := "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	b64GH := base64.StdEncoding.EncodeToString([]byte(ghTok))
+
+	makeMixed := func(seed int64, units []string, targetBytes int) string {
+		rng := sectionRandom(seed)
+		var b strings.Builder
+		for b.Len() < targetBytes {
+			b.WriteString(units[rng.Intn(len(units))])
+		}
+		return b.String()
+	}
+
+	t.Run("combining marks", func(t *testing.T) {
+		marks := []string{"\u0300", "\u0301", "\u0302", "\u0303", "\u0304", "\u0305", "\u0306", "\u0307"}
+		text := left + " " + awsKey[:10] + makeMixed(52, marks, 160<<10) + awsKey[10:] + " " + right
+		if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "AWS Access ID") {
+			t.Fatalf("combining-mark padding hid AWS Access ID: %v", sectionNames(got))
+		}
+	})
+
+	for name, pad := range map[string]string{
+		"percent mixed":        makeMixed(53, []string{"%20", "%09", "%0a", "%0d"}, 160<<10),
+		"percent 1800b blocks": strings.Repeat(strings.Repeat("%20", 600)+strings.Repeat("%09", 600), 46),
+		"percent double layer": makeMixed(54, []string{"%2520", "%2509"}, 160<<10),
+		"html entities mixed":  makeMixed(55, []string{"&#32;", "&#9;", "&#x20;", "&#10;"}, 160<<10),
+		"json unicode mixed":   makeMixed(56, []string{`\u0020`, `\u0009`, `\u000a`, `\u200b`}, 160<<10),
+		"qp mixed":             makeMixed(57, []string{"=20", "=09", "=\n"}, 160<<10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			text := left + "\n" + b64GH[:18] + pad + b64GH[18:] + "\n" + right
+			if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "GitHub Token") {
+				t.Fatalf("%s: padding hid GitHub Token: %v", name, sectionNames(got))
+			}
+		})
+	}
+}
+
 // A cut can end a number early. What is left of it is no finding.
 func TestSectionsConfirmFindingsNearACut(t *testing.T) {
 	s := cleanMemoScanner(t, nil)

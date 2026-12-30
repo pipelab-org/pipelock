@@ -112,7 +112,9 @@ func opaqueRuneStart(text string, at int) int {
 	return at
 }
 
-func opaqueGapRune(r rune) bool { return unicode.IsSpace(r) || normalize.IsControlOrInvisible(r) }
+func opaqueGapRune(r rune) bool {
+	return unicode.IsSpace(r) || normalize.DroppedByDLP(r) || unicode.Is(unicode.Mn, r)
+}
 
 // shortenOpaqueGaps cuts the middle out of long runs of spaces, controls and
 // invisible characters, and keeps a line break that the middle held. A
