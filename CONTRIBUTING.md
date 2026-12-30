@@ -103,7 +103,7 @@ The advisory pull-request workflow runs each target in a separate job on Go 1.27
 
 ## Pull Requests
 
-Describe the problem, what changed and how you tested it. Include the commands, observed results and any limits on what you checked. Address review feedback before merge. For security-sensitive work, record the human review and the disposition of each finding in the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
+Search the open PRs first, and fix one problem per PR. Describe the problem, what changed and how you tested it. Include the commands, observed results and any limits on what you checked. Address review feedback before merge. For security-sensitive work, record the human review and the disposition of each finding in the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
 ### Review Standard
 
@@ -309,7 +309,7 @@ Pipelock keeps its direct dependency set intentionally small. Any new dependency
 
 ## Contributor License Agreement
 
-We use a [Contributor License Agreement](https://cla-assistant.io/pipelab-org/pipelock) (CLA) for all contributions. Follow the signing instructions on your first PR.
+We use a [Contributor License Agreement](https://cla-assistant.io/pipelab-org/pipelock) (CLA) for all contributions. Follow the signing instructions on your first PR. We start reviewing and running CI after you sign. If the check stays pending, make sure your commits use an email linked to your GitHub account.
 
 The CLA is based on the [Apache Individual Contributor License Agreement](https://www.apache.org/licenses/icla.pdf). It grants the project the right to use your contribution under the project's license terms while you retain ownership of your work.
 
