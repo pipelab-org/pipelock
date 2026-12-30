@@ -986,7 +986,7 @@ class Workflow(unittest.TestCase):
         writer = next(s for s in steps if s.get("id") == "manifest")
         self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")
 
-    def test_the_same_source_gives_the_same_bytes_in_any_clone(self):
+    def test_public_builds_keep_the_settings_that_make_rebuilds_match(self):
         # ShortCommit's length follows the clone's size and core.abbrev.
         import yaml
         config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
@@ -999,10 +999,12 @@ class Workflow(unittest.TestCase):
                 flags = " ".join(build["ldflags"])
                 self.assertIn("cliutil.GitCommit={{ slice .FullCommit 0 12 }}", flags)
                 self.assertLessEqual({t.strip() for t in re.findall(r"\{\{(.*?)\}\}", flags)}, allowed)
-                self.assertIn("-trimpath", build["flags"])
-                self.assertIn("-buildvcs=false", build["flags"])
+                self.assertEqual(build["flags"], ["-trimpath", "-buildvcs=false"])
+                self.assertEqual(build["env"], ["CGO_ENABLED=0"])
                 # More than one compiler worker can change the bytes from run to run.
                 self.assertEqual(build["gcflags"], ["all=-c=1"])
+                # A target override would replace these settings for that target only.
+                self.assertNotIn("overrides", build)
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_the_build_gets_the_public_keys_or_stops(self):
