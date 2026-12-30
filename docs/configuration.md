@@ -1293,7 +1293,7 @@ Core safety-floor patterns (`AWS Access ID`, `AWS Secret Key`, `GitHub Token`, `
 | MySQL Connection String | `mysql://user:pass@` | critical |
 | MongoDB Connection String | `mongodb(+srv)://user:pass@` | critical |
 | Redis Connection String | `redis(s)://user:pass@` | critical |
-| GCP Service Account Key (always-on core pattern, not part of the 74 default count) | `"type":"service_account"` | critical |
+| GCP Service Account Key (always-on core pattern, not part of the 74 default count) | a `type` field set to `service_account` in JSON | critical |
 | GCP Service Account Private Key ID | `"private_key_id":"<40 hex>"` | high |
 | Azure Storage Account Key | `AccountKey=<88-char base64>` | critical |
 | Azure SAS Token | `sig=<base64>%3D` / decoded `sig=<base64>=` | high |
