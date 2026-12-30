@@ -285,6 +285,52 @@ func TestRecorderMigrationPreservesFormat(t *testing.T) {
 	}
 }
 
+func TestRecorderMigrationUnreadableSource(t *testing.T) {
+	home := t.TempDir()
+	source := filepath.Join(home, "archive")
+	if err := os.Mkdir(source, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(source, 0o700) }) // #nosec G302 -- restore access for TempDir cleanup.
+	if _, err := os.ReadDir(source); err == nil {
+		t.Skip("test account can read a directory with no permissions")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                string
+		uid                 int
+		preview, deferCheck bool
+	}{
+		{name: "operator preview", uid: 1000, preview: true, deferCheck: true},
+		{name: "root preview", preview: true},
+		{name: "root install"},
+		{name: "operator outside preview", uid: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			env.newSystemService = true
+			env.euid = func() int { return tc.uid }
+			ctx := &configMigrationContext{env: env, operatorHome: home, configDir: home, preview: tc.preview}
+			doc, err := parseSingleYAMLDocument([]byte("flight_recorder:\n  dir: archive\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = migrateRecorderDir(ctx, documentMapping(doc))
+			if tc.deferCheck {
+				if err != nil || !strings.Contains(out.String(), "[DEFERRED] Cannot check the receipt format") {
+					t.Fatalf("expected deferred receipt check, got %v, %q", err, out)
+				}
+			} else if !errors.Is(err, os.ErrPermission) || strings.Contains(out.String(), "[DEFERRED]") {
+				t.Fatalf("expected permission failure, got %v, %q", err, out)
+			}
+			if _, err := os.Lstat(env.recorderDir()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected destination to remain absent, got %v", err)
+			}
+		})
+	}
+}
+
 func TestRecorderMigrationUnclearFormat(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
 	env.newSystemService = true

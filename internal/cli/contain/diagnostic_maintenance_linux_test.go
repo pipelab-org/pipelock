@@ -8,9 +8,14 @@ package contain
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // Both the namespace health request and the runtime mount assertion use
@@ -82,6 +87,126 @@ func TestStandaloneDiagnosticsRespectMaintenance(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMaintenanceStillChecksFilesystem(t *testing.T) {
+	withFilesystemCanaryRoot(t, t.TempDir())
+	for _, tc := range []struct {
+		name, state, want, detail string
+		code                      int
+	}{
+		{name: "healthy", state: "ActiveState=inactive\nSubState=dead\n", want: statusUnknown, detail: "cannot read the operator home"},
+		{name: "failure", state: "ActiveState=inactive\nSubState=dead\n", code: 11, want: statusFail, detail: "operator home canary was visible"},
+		{name: "state unavailable", code: 11, want: statusFail, detail: "operator home canary was visible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			env := filesystemCanaryEnv(func(_ context.Context, name string, args ...string) (string, int, error) {
+				if name == testSystemctl && containsArg(args, "--property=ActiveState,SubState") {
+					return tc.state, 0, nil
+				}
+				if name != systemdRunPath || containsArg(args, "assert-agent-netns") {
+					t.Fatalf("unexpected command: %s %v", name, args)
+				}
+				calls++
+				if containsArg(args, "--property=ProtectSystem=strict") {
+					return "", tc.code, nil
+				}
+				return "", 0, nil
+			})
+			env.standaloneDiagnostic = true
+			env.serviceName = defaultServiceName
+			env.runtimeMountProbe = nil
+			status, detail := probeFilesystemConfinement(t.Context(), env)
+			if calls != 2 || status != tc.want || !strings.Contains(detail, tc.detail) || !strings.Contains(detail, "runtime mount check not measured") {
+				t.Fatalf("baseline and canary calls=%d, result=(%s, %q)", calls, status, detail)
+			}
+		})
+	}
+}
+
+func TestMaintenanceStillChecksNamespacesAndPublishedServices(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		outside, drift, expired bool
+	}{
+		{name: "healthy"},
+		{name: "process", outside: true},
+		{name: "published service", drift: true},
+		{name: "both", outside: true, drift: true},
+		{name: "expired loopback service", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := allPassEnv(t)
+			env.networkNamespaceProbe = probeContainedProxyReachability
+			env.agentProcessNetnsProbe = nil
+			env.procRoot = t.TempDir()
+			env.readDir = os.ReadDir
+			pid := filepath.Join(env.procRoot, "102")
+			if err := os.Mkdir(pid, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			link := env.readLink
+			env.readLink = func(path string) (string, error) {
+				if path == filepath.Join(pid, "ns", "net") {
+					if tc.outside {
+						return "net:[100]", nil
+					}
+					return "net:[200]", nil
+				}
+				return link(path)
+			}
+			read := env.readFile
+			env.readFile = func(path string) ([]byte, error) {
+				switch {
+				case path == filepath.Join(pid, "status"):
+					return []byte("Uid:\t987\t987\t987\t987\n"), nil
+				case path == filepath.Join(pid, "stat"):
+					return procStatFixture("102", "12345"), nil
+				case tc.drift && path == publishedServiceRecordPath(env.loopbackForwarderInvPath):
+					return []byte("stale"), nil
+				case tc.expired && path == env.configPath:
+					return []byte(loopbackConfigYAML(loopbackEntryYAML("127.0.0.1", 9201, expiredLoopbackTestStamp))), nil
+				default:
+					return read(path)
+				}
+			}
+			run := env.runCmd
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == testSystemctl && containsArg(args, "--property=ActiveState,SubState") {
+					return "ActiveState=inactive\nSubState=dead\n", 0, nil
+				}
+				if name == systemdRunPath && strings.HasSuffix(args[len(args)-1], "/health") {
+					t.Fatal("proxy probe could activate stopped service")
+				}
+				return run(ctx, name, args...)
+			}
+			var out bytes.Buffer
+			cmd := newVerifyCmd(t)
+			cmd.SetOut(&out)
+			err := runVerify(cmd, env, verifyOpts{enforcementOnly: true, jsonOutput: true})
+			want, wantStatus := cliutil.ExitConfig, statusUnknown
+			if tc.outside || tc.drift || tc.expired {
+				want, wantStatus = cliutil.ExitGeneral, statusFail
+			}
+			var got probeRecord
+			for line := range strings.Lines(out.String()) {
+				var rec probeRecord
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					t.Fatal(err)
+				}
+				if rec.Name == "agent_network_namespace" {
+					got = rec
+				}
+			}
+			if cliutil.ExitCodeOf(err) != want || got.Status != wantStatus || !strings.Contains(got.Detail, "contained proxy reachability not measured") ||
+				strings.Contains(got.Detail, "outside the managed network namespace") != tc.outside ||
+				strings.Contains(got.Detail, "published service records do not match") != tc.drift ||
+				strings.Contains(got.Detail, "owner-9201") != tc.expired {
+				t.Fatalf("exit=%d, want %d; probe=%+v", cliutil.ExitCodeOf(err), want, got)
+			}
+		})
 	}
 }
 

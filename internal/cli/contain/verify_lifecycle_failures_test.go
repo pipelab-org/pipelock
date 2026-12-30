@@ -583,7 +583,7 @@ func TestProbeBinaryIntegrity_VerifiesEffectiveServiceCommandAndRunningImage(t *
 			if strings.Contains(detail, "restarting pipelock.service") != tc.wantRestartAdvice {
 				t.Fatalf("unexpected restart advice in %q", detail)
 			}
-			if tc.wantRestartAdvice && (!strings.Contains(detail, "verify the replacement") ||
+			if tc.wantRestartAdvice && (!strings.Contains(detail, "verify the replacement before restarting pipelock.service") ||
 				!strings.Contains(detail, "`pipelock contain verify --port 9432` as root")) {
 				t.Fatalf("expected verification advice and a recheck on the selected port, got %q", detail)
 			}

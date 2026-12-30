@@ -33,6 +33,10 @@ func (s scriptedRun) cmd(_ context.Context, _ string, args ...string) (string, i
 func newDoctorEnv(t *testing.T, run scriptedRun) *doctorEnv {
 	t.Helper()
 	env := defaultDoctorEnv()
+	// Preparing a mount check resolves the service user and groups before
+	// calling the injected runner. Keep both lookups off the test host.
+	env.lookupUser = containTestLookup
+	env.groupIDs = func(u *user.User) ([]string, error) { return []string{u.Gid}, nil }
 	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
 		if name == "/usr/bin/systemd-run" {
 			return "LOOPBACK_PASS", 0, nil
