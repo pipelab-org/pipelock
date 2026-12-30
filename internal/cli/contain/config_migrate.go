@@ -113,9 +113,6 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 	if err := migrateDirectFiles(ctx, mapping); err != nil {
 		return nil, ctx.artifacts, err
 	}
-	if err := migrateSaltSource(ctx, mapping); err != nil {
-		return nil, ctx.artifacts, err
-	}
 	if err := migrateTLSCA(ctx, mapping); err != nil {
 		return nil, ctx.artifacts, err
 	}
@@ -772,7 +769,7 @@ func migrateDirectFiles(ctx *configMigrationContext, mapping *yaml.Node) error {
 	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
 		return err
 	}
-	return nil
+	return migrateSaltSource(ctx, mapping)
 }
 
 func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []string, dest string, mode os.FileMode) error {
@@ -787,8 +784,7 @@ func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []stri
 			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Relative paths use the managed directory.\n", field)
 			return nil
 		}
-		status, detail := describeCopySource(ctx.operatorHome, src)
-		_, _ = fmt.Fprintf(ctx.env.out, "  [%s] %s %s\n", status, field, detail)
+		ctx.previewCopy(field, src)
 		return nil
 	}
 	if !ok {
@@ -799,6 +795,11 @@ func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []stri
 	}
 	n.Value = dest
 	return nil
+}
+
+func (ctx *configMigrationContext) previewCopy(field, src string) {
+	status, detail := describeCopySource(ctx.operatorHome, src)
+	_, _ = fmt.Fprintf(ctx.env.out, "  [%s] %s %s\n", status, field, detail)
 }
 
 // Use file metadata only. Do not expose the configured path or read the file
@@ -1086,6 +1087,7 @@ func migrateScalarDir(ctx *configMigrationContext, root *yaml.Node, path []strin
 }
 
 func migrateSaltSource(ctx *configMigrationContext, root *yaml.Node) error {
+	const field = "learn.privacy.salt_source"
 	n := getMappingPath(root, []string{"learn", "privacy", "salt_source"})
 	if n == nil || n.Kind != yaml.ScalarNode {
 		return nil
@@ -1095,12 +1097,20 @@ func migrateSaltSource(ctx *configMigrationContext, root *yaml.Node) error {
 		return nil
 	}
 	src, ok := ctx.resolveMigratablePath(strings.TrimPrefix(value, "file:"))
+	if ctx.preview {
+		if ok {
+			ctx.previewCopy(field, src)
+		} else {
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Use an absolute file path.\n", field)
+		}
+		return nil
+	}
 	if !ok {
 		return nil
 	}
 	dest := filepath.Join(ctx.env.configDir, "learn-privacy-salt")
 	if err := copyConfigFile(ctx, src, dest, modePinSecret); err != nil {
-		return fmt.Errorf("migrate learn.privacy.salt_source: %w", err)
+		return fmt.Errorf("migrate %s: %w", field, err)
 	}
 	n.Value = "file:" + dest
 	return nil

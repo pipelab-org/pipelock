@@ -106,8 +106,9 @@ func TestInstallPreviewIncomingFilesBeforeValidation(t *testing.T) {
 				"mediation_envelope: {signing_key_path: envelope.txt}\n"+
 				"mcp_binary_integrity: {manifest_path: manifest.json}\n"+
 				"learn_lock: {roster_path: list.json}\n"+
+				"learn: {privacy: {salt_source: 'file:"+filepath.Join(filepath.Dir(src), "private.txt")+"'}}\n"+
 				"flight_recorder: {signing_key_path: recovery.txt}\n")
-			want := []string{"license_file", "mediation_envelope.signing_key_path", "mcp_binary_integrity.manifest_path", "learn_lock.roster_path"}
+			want := []string{"license_file", "mediation_envelope.signing_key_path", "mcp_binary_integrity.manifest_path", "learn_lock.roster_path", "learn.privacy.salt_source"}
 			calls := 0
 			env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error {
 				calls++
@@ -131,12 +132,58 @@ func TestInstallPreviewIncomingFilesBeforeValidation(t *testing.T) {
 			if strings.Contains(got, "flight_recorder.signing_key_path") || strings.Contains(got, "recovery.txt") {
 				t.Fatal("recorder recovery is not a simple file copy")
 			}
-			for _, name := range []string{"keys", "license.token", "integrity/manifest.json", "roster.json"} {
+			for _, name := range []string{"keys", "license.token", "integrity/manifest.json", "roster.json", "learn-privacy-salt"} {
 				if _, err := os.Lstat(filepath.Join(env.configDir, name)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("preview staged %s (%v)", name, err)
 				}
 			}
 			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+		})
+	}
+}
+
+func TestInstallPreviewIncomingFilesSaltSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"existing", "file:local", "will be copied from the operator's home"},
+		{"missing", "file:missing", "is missing from the operator's home"},
+		{"outside", "file:outside", "keeps its configured path"},
+		{"literal", "example-value", ""},
+		{"variable", "${EXAMPLE_VAR}", ""},
+		{"blank", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, out := newPreflightInstallEnv(t)
+			src := preflightManifestSource(t, env)
+			dir := filepath.Dir(src)
+			if tc.name == "outside" {
+				dir = t.TempDir()
+			}
+			value := tc.value
+			if strings.HasPrefix(value, "file:") {
+				path := filepath.Join(dir, "private.txt")
+				value = "file:" + path
+				if tc.name != "missing" {
+					mustWriteFile(t, path, "inert fixture")
+				}
+			}
+			data := []byte("learn:\n  privacy:\n    salt_source: '" + value + "'\n")
+			if _, err := previewContainWritablePaths(env, src, data, true); err != nil {
+				t.Fatal(err)
+			}
+			msg := out.String()
+			if tc.want == "" && msg != "" || tc.want != "" && !strings.Contains(msg, "learn.privacy.salt_source "+tc.want) {
+				t.Fatalf("unexpected copy notice %q", msg)
+			}
+			for _, private := range []string{"private.txt", "inert fixture", "example-value", "EXAMPLE_VAR"} {
+				if strings.Contains(msg, private) {
+					t.Fatal("preview disclosed a private setting")
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(env.configDir, "learn-privacy-salt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("preview staged the file")
+			}
 		})
 	}
 }
