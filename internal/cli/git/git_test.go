@@ -368,7 +368,7 @@ func TestScanDiffCmd_CleanMetadataOnlyDiffs(t *testing.T) {
 		},
 		{
 			name: "no prefix",
-			diff: "diff --git main.go main.go\n--- main.go\n+++ main.go\n@@ -1,2 +1,3 @@\n package main\n+import \"fmt\"\n",
+			diff: "diff --git main.go main.go\n--- main.go\n+++ main.go\n@@ -1 +1,2 @@\n package main\n+import \"fmt\"\n",
 		},
 		{
 			name: "clean text with binary summary",

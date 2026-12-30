@@ -379,7 +379,7 @@ runs:
         fi
 
         if [ "$FINDINGS" -gt 0 ]; then
-          jq -r '.[] | "  \(.file):\(.line)  \(.pattern) (\(.severity))"' < "$SCAN_OUT"
+          jq -r '.[] | "  \(.file):\(.line)  \(.pattern) (\(.severity))" | gsub("[\r\n]"; " ")' < "$SCAN_OUT"
           if [ "$PIPELOCK_FAIL_ON_FINDINGS" = "true" ]; then
             echo "::error::Secrets detected in PR diff (${FINDINGS}). Failing because fail-on-findings is enabled."
             exit 1
