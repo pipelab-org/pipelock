@@ -915,7 +915,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	// Build prefix pre-filter for fast DLP short-circuiting on clean input.
 	s.dlpPreFilter = newDLPPreFilter(s.dlpPatterns)
 	s.dlpSpansText = patternsSpanText(s.dlpPatterns, s.core.dlpPatterns)
-	s.sectionResults.limit = sectionResultLimit
+	s.sectionResults.limit, s.sectionPhrases.limit = sectionResultLimit, sectionResultLimit
 	var windowLiterals []string
 	for _, group := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
 		for _, p := range group {

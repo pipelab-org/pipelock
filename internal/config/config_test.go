@@ -9770,6 +9770,8 @@ func TestLoad_InflightBudgetBoundsDefaultBody(t *testing.T) {
 		{"  max_inflight_scan_bytes: 6291456\n", 6291456, false},
 		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 5242880\n", 5242880, false},
 		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 8388608\n", 0, true},
+		// A stated body limit is kept. A smaller in-flight budget does not rewrite it.
+		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 16777216\n", 0, true},
 	} {
 		path := filepath.Join(t.TempDir(), "pipelock.yaml")
 		if err := os.WriteFile(path, []byte("reverse_proxy:\n  enabled: true\n  listen: 127.0.0.1:0\n  upstream: https://api.vendor.example\n"+tc.yaml), 0o600); err != nil {

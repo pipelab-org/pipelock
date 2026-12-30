@@ -216,8 +216,8 @@ func TestSectionsConfirmFindingsNearACut(t *testing.T) {
 		t.Fatalf("section says %v, the whole text %v", sectionNames(got), sectionNames(whole))
 	}
 	// One that is really there is kept.
-	real := body[:at] + card + " end" + body[at:]
-	if got := s.scanDLPSection(t.Context(), sectionText{text: real}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32)); !slices.Contains(sectionNames(got), "Credit Card Number") {
+	kept := body[:at] + card + " end" + body[at:]
+	if got := s.scanDLPSection(t.Context(), sectionText{text: kept}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32)); !slices.Contains(sectionNames(got), "Credit Card Number") {
 		t.Fatalf("lost a card at a cut: %v", sectionNames(got))
 	}
 }
