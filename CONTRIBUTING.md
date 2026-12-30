@@ -137,6 +137,23 @@ The required checks are **security-scan**, **test (1.26)**, **test (1.27)**, **t
 - **After merge.** Pushes to `main` run the full Go 1.26 race suites. Starting another run, even for an older commit, can cancel a run in progress. CI reruns failed race tests to classify the failure. A passing retry doesn't turn the original job green. The [nightly flake search](.github/workflows/ci-flake-hunter.yaml) repeats tests and the [weekly timing check](.github/workflows/ci-shard-drift.yaml) flags slow tests and overloaded shards.
 - **Releases.** Use a successful `main` CI run for the exact candidate commit. Separately, the [release workflow](.github/workflows/release.yaml) runs the race suites on both Go versions. It can run a shorter set only if a full [Release tests](.github/workflows/release-tests.yaml) run on that commit meets the [reuse criteria](scripts/release_test_plan.py).
 
+#### Check a main build yourself
+
+Pipelock builds are reproducible. A successful `main` run uploads a small `accepted-<commit>` artifact. Its `manifest.json` has the SHA-256 of every file that run built and tested. To check one, use the Go version named in the manifest and the GoReleaser version pinned in the [workflow](.github/workflows/ci.yaml). Work in a clean checkout, with `GOFLAGS`, `GOAMD64` and `GOEXPERIMENT` unset:
+
+```bash
+RUN=<run ID>; COMMIT=<full commit ID>
+gh run download "$RUN" --repo pipelab-org/pipelock --name "accepted-$COMMIT" --dir ../accepted
+git checkout --detach "$COMMIT"
+export $(python3 scripts/public_keys.py env)
+export PIPELOCK_SNAPSHOT_VERSION="$(jq -r .version ../accepted/manifest.json)" GOVERSION="$(go env GOVERSION)"
+goreleaser build --snapshot --clean --id pipelock --single-target
+sha256sum dist/pipelock_*/pipelock
+jq -r '.files[] | select(.id == "pipelock") | "\(.sha256)  \(.goos)/\(.goarch)"' ../accepted/manifest.json
+```
+
+The digest for your platform should match. Take the version from the manifest, because the commit's own version changes once it has a release tag.
+
 For changes to Go tests or fixtures, CI also publishes a report comparing selected tests against the base. It highlights skips and removed tests. A single observation can reflect a flaky test or a changed dependency. Build failures, timeouts and tests that already pass on the base don't count as evidence. The report doesn't gate merging.
 
 ## Testing

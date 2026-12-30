@@ -986,6 +986,22 @@ class Workflow(unittest.TestCase):
         writer = next(s for s in steps if s.get("id") == "manifest")
         self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")
 
+    def test_nothing_stamped_into_a_binary_depends_on_the_clone(self):
+        # ShortCommit's length follows the clone's size and core.abbrev.
+        import yaml
+        config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
+        public = [b for b in config["builds"] if b["id"] in fa.IDS]
+        self.assertEqual(len(public), len(fa.IDS))
+        allowed = {".Version", ".CommitDate", ".Env.GOVERSION", ".Env.LICENSE_PUBLIC_KEY", ".Env.RULES_KEYRING_HEX",
+                   ".Env.RELEASE_KEYRING_HEX", "slice .FullCommit 0 12"}
+        for build in public:
+            with self.subTest(build=build["id"]):
+                flags = " ".join(build["ldflags"])
+                self.assertIn("cliutil.GitCommit={{ slice .FullCommit 0 12 }}", flags)
+                self.assertLessEqual({t.strip() for t in re.findall(r"\{\{(.*?)\}\}", flags)}, allowed)
+                self.assertIn("-trimpath", build["flags"])
+                self.assertIn("-buildvcs=false", build["flags"])
+
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_the_build_gets_the_public_keys_or_stops(self):
         build = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")

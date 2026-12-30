@@ -28,11 +28,14 @@ builds:
     goarch:
       - amd64
       - arm64
+    # Everything here must come out the same in any clone, so that a local build
+    # of a commit is byte for byte CI's. That rules out ShortCommit: its length
+    # depends on the clone's size and on core.abbrev.
     ldflags:
       - -s -w
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.Version={{.Version}}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.BuildDate={{.CommitDate}}
-      - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GitCommit={{.ShortCommit}}
+      - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GitCommit={{ slice .FullCommit 0 12 }}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GoVersion={{.Env.GOVERSION}}
       - -X github.com/luckyPipewrench/pipelock/internal/proxy.Version={{.Version}}
       - -X github.com/luckyPipewrench/pipelock/internal/license.PublicKeyHex={{.Env.LICENSE_PUBLIC_KEY}}
@@ -94,7 +97,7 @@ builds:
       - -s -w
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.Version={{.Version}}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.BuildDate={{.CommitDate}}
-      - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GitCommit={{.ShortCommit}}
+      - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GitCommit={{ slice .FullCommit 0 12 }}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GoVersion={{.Env.GOVERSION}}
     # Release packaging uses the frozen, smoke-tested binary when
     # PIPELOCK_FROZEN_DIR names one (scripts/frozen_artifact.py adopt); the
