@@ -2498,7 +2498,7 @@ jobs:
   # pinned Go and GoReleaser and the release build flags, and
   # scripts/frozen_artifact.py records each binary's SHA-256 against an
   # inventory it holds independently of GoReleaser's output. They carry
-  # scripts/snapshot-version.sh's version, so they are development evidence,
+  # scripts/snapshot_version.py's version, so they are development evidence,
   # never a release candidate. A main push embeds the public verification keys,
   # so its build can check signed rule bundles, licenses and Stable updates.
   # Pull request and merge group builds get none of these inputs, only the
@@ -2574,7 +2574,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          version="$(./scripts/snapshot-version.sh)"
+          version="$(python3 scripts/snapshot_version.py)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # A main build without them would look usable and then refuse signed rules.
@@ -2634,9 +2634,12 @@ jobs:
         run: |
           set -euo pipefail
           version="$VERSION"
+          # On their own lines, so a failure stops the step instead of leaving a blank.
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          go_version="$(go env GOVERSION)"
           python3 scripts/frozen_artifact.py write dist dist/manifest.json \
-            --version "$version" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
-            --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --version "$version" --commit "$GITHUB_SHA" --tree "$tree" \
+            --go "$go_version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           digest="$(sha256sum dist/manifest.json | cut -d' ' -f1)"

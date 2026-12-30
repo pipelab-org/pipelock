@@ -917,20 +917,22 @@ class Workflow(unittest.TestCase):
             self.assertEqual(outputs["manifest_sha256"], hashlib.sha256((dist / "manifest.json").read_bytes()).hexdigest())
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux freeze tools")
-    def test_freeze_stops_when_the_manifest_cannot_be_encoded(self):
-        # a failure inside echo "$(...)" doesn't stop a script, even with pipefail.
+    def test_freeze_stops_when_a_manifest_input_fails(self):
+        # A failure inside another command's arguments doesn't stop a script, even with pipefail.
         writer = next(s for s in self.jobs["freeze"]["steps"] if s.get("id") == "manifest")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            make_dist(root)
-            (root / "scripts").mkdir()
-            shutil.copy2(ROOT / "scripts" / "frozen_artifact.py", root / "scripts")
-            inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\nbase64() {{ return 1; }}\n"
-            env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2", VERSION="3.9.1-snapshot.7.gabc",
-                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
-            result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("manifest_base64", (root / "outputs").read_text())
+        for failing in ("git", "go", "base64"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                make_dist(root)
+                (root / "scripts").mkdir()
+                shutil.copy2(ROOT / "scripts" / "frozen_artifact.py", root / "scripts")
+                inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\n{failing}() {{ return 1; }}\n"
+                env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2",
+                           VERSION="3.9.1-snapshot.7.gabc", GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+                (root / "outputs").touch()
+                result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("manifest_base64", (root / "outputs").read_text())
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_smoke_checks_the_original_manifest_before_running_binaries(self):
@@ -981,7 +983,7 @@ class Workflow(unittest.TestCase):
         # One step names the build; the binaries and the manifest both take that name.
         steps = self.jobs["freeze"]["steps"]
         name = next(s for s in steps if s.get("id") == "version")
-        self.assertIn('version="$(./scripts/snapshot-version.sh)"', name["run"])
+        self.assertIn('version="$(python3 scripts/snapshot_version.py)"', name["run"])
         self.assertEqual(build_step["env"]["PIPELOCK_SNAPSHOT_VERSION"], "${{ steps.version.outputs.version }}")
         writer = next(s for s in steps if s.get("id") == "manifest")
         self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")

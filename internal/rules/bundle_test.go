@@ -863,7 +863,7 @@ func TestCompareReleaseVersions(t *testing.T) {
 		{"03.9.1", "3.9.1", 0, false},
 		{"3.9.1-rc.01", "3.9.1-rc.1", 0, false},
 		{"3.9.1-rc.99999999999999999999", "3.9.1-rc.100000000000000000000", -1, true},
-		// CI's main builds, named by scripts/snapshot-version.sh.
+		// CI's main builds, named by scripts/snapshot_version.py.
 		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.1-snapshot.999.gffffffffffff", 1, true},
 		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.1-rc.20261230.2", 1, true},
 		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.0", 1, true},

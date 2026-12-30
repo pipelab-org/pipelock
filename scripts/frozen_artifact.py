@@ -6,7 +6,7 @@
 A freeze builds the public release targets once and records each binary's
 SHA-256 in manifest.json; artifact-smoke runs exactly those bytes on every
 shipped platform. ci.yaml freezes one development build per commit (a
-scripts/snapshot-version.sh version, never a release candidate); a green main
+scripts/snapshot_version.py version, never a release candidate); a green main
 push run's frozen artifact is the opt-in nightly, and the only one that embeds
 the public verification keyrings. That run's accepted artifact also carries the
 manifest, so a local build of the commit can be checked against it.

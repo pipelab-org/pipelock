@@ -1,16 +1,17 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for scripts/snapshot-version.sh against real throwaway repositories."""
+"""Tests for scripts/snapshot_version.py against real throwaway repositories."""
 
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parent / "snapshot-version.sh"
+SCRIPT = pathlib.Path(__file__).resolve().parent / "snapshot_version.py"
 
 
 def order(version):
@@ -23,7 +24,7 @@ def order(version):
     return [int(n) for n in core.split(".")], not pre, parts
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "requires bash and git")
+@unittest.skipUnless(shutil.which("git"), "requires git")
 class SnapshotVersion(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -47,8 +48,8 @@ class SnapshotVersion(unittest.TestCase):
         for tag in tags:
             self.git("tag", "-a", tag, "-m", tag)
 
-    def run_script(self, cwd=None):
-        return subprocess.run(["bash", str(SCRIPT)], cwd=cwd or self.repo, capture_output=True, text=True)
+    def run_script(self, cwd=None, env=None):
+        return subprocess.run([sys.executable, str(SCRIPT)], cwd=cwd or self.repo, env=env, capture_output=True, text=True)
 
     def version(self):
         result = self.run_script()
@@ -126,28 +127,40 @@ class SnapshotVersion(unittest.TestCase):
         self.git("checkout", "-q", main)
         self.assertTrue(self.version().startswith("3.9.1-snapshot.1."))
 
-    def test_a_number_too_long_to_add_to_is_ignored(self):
+    def test_every_number_the_release_preflight_accepts_counts(self):
         self.commit("v3.9.0")
-        self.commit("v3.9.9223372036854775807", "v9999999999.0.0")
-        self.assertTrue(self.version().startswith("3.9.1-snapshot.2."))
-        self.commit("v3.9.999999999")
-        self.assertTrue(self.version().startswith("3.9.1000000000-snapshot.3."))
+        for tag, base in (("v3.9.1000000000", "3.9.1000000001"), ("v3.9.9223372036854775807", "3.9.9223372036854775808"),
+                          ("v99999999999999999999.0.0", "99999999999999999999.0.1")):
+            self.commit(tag)
+            self.assertTrue(self.version().startswith(f"{base}-snapshot."), tag)
+        self.commit("v" + "9" * 126 + ".0.0")  # one character past the release limit, so never a release
+        self.assertTrue(self.version().startswith("99999999999999999999.0.1-snapshot."))
 
+    @unittest.skipIf(os.name == "nt", "the stand-in is a shell script")
     def test_refuses_when_git_fails_or_answers_nonsense(self):
         self.commit("v3.9.0")
+        self.commit("v3.10.0")
         real = shutil.which("git")
         fakes = self.tmp / "bin"
         fakes.mkdir()
+        env = {**os.environ, "PATH": f"{fakes}:{os.environ['PATH']}"}
+        fake = fakes / "git"
         for command in ("tag", "rev-parse --verify", "rev-list", "rev-parse --is-shallow-repository"):
-            for answer in ("exit 128", "exit 0", "echo nonsense; exit 0"):
+            # The last one answers in part and then fails, which must count as a failure.
+            for answer in ("exit 128", "exit 0", "echo nonsense; exit 0", "echo v3.9.0; exit 2"):
                 with self.subTest(command=command, answer=answer):
-                    fake = fakes / "git"
-                    fake.write_text(f'#!/bin/bash\ncase "$*" in "{command}"*) {answer};; esac\nexec "{real}" "$@"\n')
+                    fake.write_text(f'#!/bin/sh\ncase "$*" in "{command}"*) {answer};; esac\nexec "{real}" "$@"\n')
                     fake.chmod(0o755)
-                    env = {**os.environ, "PATH": f"{fakes}:{os.environ['PATH']}"}
-                    result = subprocess.run(["bash", str(SCRIPT)], cwd=self.repo, env=env, capture_output=True, text=True)
+                    result = self.run_script(env=env)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_refuses_without_git(self):
+        self.commit("v3.9.0")
+        result = self.run_script(env={**os.environ, "PATH": str(self.tmp)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
     def test_refuses_without_a_stable_tag(self):
         self.commit("v3.10.0-rc.1")
