@@ -23,7 +23,8 @@ import (
 const InlineSuppressPattern = `(?://|#)\s*pipelock:ignore(?:\s+(.+?))?\s*$`
 
 var (
-	suppressRe = regexp.MustCompile(InlineSuppressPattern)
+	suppressRe   = regexp.MustCompile(InlineSuppressPattern)
+	hunkHeaderRe = regexp.MustCompile(`^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$`)
 
 	maxDiffLineNumber = int(^uint(0)>>1) - 1
 )
@@ -86,9 +87,59 @@ func parseDiffStructured(diffText string) diffParseResult {
 	var currentFile string
 	var lineNum int
 	var inHunk bool
+	var oldRemaining, newRemaining int
 
 	for i, line := range lines {
 		inputLineNum := i + 1
+		orphan := func(content string) {
+			result.orphans = append(result.orphans, addedLine{lineNum: inputLineNum, content: content})
+		}
+
+		// Hunk counts, not header-looking content, determine where the body ends.
+		// The final split element is a terminator, not an empty context line.
+		if inHunk && (oldRemaining > 0 || newRemaining > 0) {
+			switch {
+			case strings.HasPrefix(line, "+"):
+				if newRemaining == 0 || currentFile == "" {
+					orphan(line[1:])
+				} else {
+					result.attributed[currentFile] = append(result.attributed[currentFile], addedLine{lineNum: lineNum, content: line[1:]})
+				}
+				if newRemaining > 0 {
+					newRemaining--
+					lineNum = nextDiffLineNumber(lineNum)
+				}
+				continue
+			case strings.HasPrefix(line, "-"):
+				if oldRemaining == 0 {
+					orphan(line)
+				} else {
+					oldRemaining--
+				}
+				continue
+			case strings.HasPrefix(line, `\ `):
+				continue
+			case strings.HasPrefix(line, " ") || (line == "" && i < len(lines)-1):
+				if oldRemaining == 0 || newRemaining == 0 {
+					orphan(line)
+				} else {
+					oldRemaining--
+					newRemaining--
+					lineNum = nextDiffLineNumber(lineNum)
+				}
+				continue
+			default:
+				// Preserve interrupted or truncated hunks as unverifiable even
+				// if this line begins a recognizable header for the next file.
+				orphan(line)
+				inHunk = false
+			}
+		}
+		if inHunk && strings.HasPrefix(line, "+") {
+			// Extra additions, including +++ text, cannot become file headers.
+			orphan(line[1:])
+			continue
+		}
 
 		if line == "GIT binary patch" {
 			result.hasRecognizableStructure = true
@@ -160,7 +211,7 @@ func parseDiffStructured(diffText string) diffParseResult {
 
 		// Parse hunk header for line numbers: @@ -X,Y +Z,W @@
 		if strings.HasPrefix(line, "@@") {
-			lineNum, inHunk = parseHunkNewStartOK(line)
+			lineNum, oldRemaining, newRemaining, inHunk = parseHunkHeader(line)
 			if inHunk {
 				result.hasRecognizableStructure = true
 			} else {
@@ -172,36 +223,17 @@ func parseDiffStructured(diffText string) diffParseResult {
 			continue
 		}
 
-		// Added lines start with "+" (but not "+++")
-		if strings.HasPrefix(line, "+") {
-			content := line[1:] // strip leading "+"
-			if currentFile == "" || !inHunk {
-				result.orphans = append(result.orphans, addedLine{
-					lineNum: inputLineNum,
-					content: content,
-				})
-				continue
-			}
-			result.attributed[currentFile] = append(result.attributed[currentFile], addedLine{
-				lineNum: lineNum,
-				content: content,
-			})
-			lineNum = nextDiffLineNumber(lineNum)
-		} else if strings.HasPrefix(line, "-") {
-			// Removed lines don't increment the new-file line counter
+		if strings.HasPrefix(line, `\ `) {
+			// No-newline metadata consumes neither side of a hunk.
 			continue
-		} else if strings.HasPrefix(line, `\ `) {
-			// "\ No newline at end of file" is diff metadata, not content.
-			continue
-		} else if inHunk && (line == "" || strings.HasPrefix(line, " ")) {
-			// Context lines increment the counter
-			lineNum = nextDiffLineNumber(lineNum)
-		} else if strings.TrimSpace(line) != "" {
-			result.orphans = append(result.orphans, addedLine{
-				lineNum: inputLineNum,
-				content: strings.TrimPrefix(line, "+"),
-			})
 		}
+		if strings.HasPrefix(line, "+") || (inHunk && (strings.HasPrefix(line, "-") || strings.HasPrefix(line, " "))) || strings.TrimSpace(line) != "" {
+			orphan(strings.TrimPrefix(line, "+"))
+		}
+	}
+
+	if inHunk && (oldRemaining > 0 || newRemaining > 0) {
+		result.orphans = append(result.orphans, addedLine{lineNum: len(lines), content: "incomplete diff hunk"})
 	}
 
 	return result
@@ -225,53 +257,41 @@ func parseHunkNewStart(hunkLine string) int {
 }
 
 func parseHunkNewStartOK(hunkLine string) (int, bool) {
-	// Format: @@ -old_start[,old_count] +new_start[,new_count] @@
-	idx := strings.Index(hunkLine, "+")
-	if idx < 0 {
-		return 1, false
-	}
-
-	rest := hunkLine[idx+1:]
-	// new_start ends at "," or " "
-	end := strings.IndexAny(rest, ", ")
-	if end < 0 {
-		end = len(rest)
-	}
-
-	n, err := strconv.Atoi(rest[:end])
-	if err != nil || n < 0 || n > maxDiffLineNumber {
-		return 1, false
-	}
-	// A whole-file deletion emits "@@ -X,Y +0,0 @@": new_start 0 with new_count 0.
-	// Such a hunk adds no lines, so it is a valid hunk that contributes nothing to
-	// attribute. Accept it so a legitimate file deletion is not rejected as
-	// unattributed content. new_start 0 is only valid when new_count is also 0
-	// (there is no line 0 to add content at), so a "+0,N" with N > 0 stays rejected.
-	if n == 0 {
-		if hunkNewCountZero(rest, end) {
-			return n, true
-		}
-		return 1, false
-	}
-	return n, true
+	start, _, _, ok := parseHunkHeader(hunkLine)
+	return start, ok
 }
 
-// hunkNewCountZero reports whether the new-side count in a hunk header is
-// explicitly zero, which marks a deletion hunk. rest is the substring after the
-// "+" in the header and startEnd is the index in rest where the new_start token
-// ends. A header with no explicit count (e.g. "+0 ") is not a deletion hunk
-// because the count then defaults to 1.
-func hunkNewCountZero(rest string, startEnd int) bool {
-	if startEnd >= len(rest) || rest[startEnd] != ',' {
-		return false
+// parseHunkHeader follows Git's unified hunk format: omitted counts mean one,
+// and a zero start is valid only for an empty range.
+func parseHunkHeader(line string) (newStart, oldCount, newCount int, ok bool) {
+	fields := hunkHeaderRe.FindStringSubmatch(line)
+	if fields == nil {
+		return 1, 0, 0, false
 	}
-	countStr := rest[startEnd+1:]
-	countEnd := strings.IndexAny(countStr, " @")
-	if countEnd < 0 {
-		countEnd = len(countStr)
+	_, oldCount, oldOK := parseHunkRange(fields[1], fields[2])
+	newStart, newCount, newOK := parseHunkRange(fields[3], fields[4])
+	if !oldOK || !newOK {
+		return 1, 0, 0, false
 	}
-	c, err := strconv.Atoi(countStr[:countEnd])
-	return err == nil && c == 0
+	return newStart, oldCount, newCount, true
+}
+
+func parseHunkRange(startText, countText string) (start, count int, ok bool) {
+	start, err := strconv.Atoi(startText)
+	if err != nil || start < 0 || start > maxDiffLineNumber {
+		return 0, 0, false
+	}
+	count = 1
+	if countText != "" {
+		count, err = strconv.Atoi(countText)
+		if err != nil || count < 0 || count > maxDiffLineNumber {
+			return 0, 0, false
+		}
+	}
+	if count > 0 && (start == 0 || count-1 > maxDiffLineNumber-start) {
+		return 0, 0, false
+	}
+	return start, count, true
 }
 
 // IsCoreFloorPattern reports whether a finding belongs to a core floor.
@@ -386,8 +406,9 @@ var (
 
 // ScanDiffResult holds findings and suppressed findings from a diff scan.
 type ScanDiffResult struct {
-	Findings   []Finding
-	Suppressed []Finding // Findings suppressed by inline pipelock:ignore comments
+	Findings        []Finding
+	Suppressed      []Finding // Findings suppressed by inline pipelock:ignore comments
+	UnverifiableErr error     // Non-nil when input had unverifiable structure or orphans alongside findings
 }
 
 // ScanDiff scans diff text for DLP pattern matches in added lines.
@@ -421,6 +442,7 @@ func ScanDiff(diffText string, patterns []CompiledDLPPattern) (ScanDiffResult, e
 			orphanDiffFile: rawInputLines(diffText),
 		}, patterns)
 		if len(result.Findings) > 0 {
+			result.UnverifiableErr = ErrNoDiffHeaders
 			return result, nil
 		}
 		return ScanDiffResult{}, ErrNoDiffHeaders
@@ -447,6 +469,7 @@ func ScanDiff(diffText string, patterns []CompiledDLPPattern) (ScanDiffResult, e
 	result := scanAddedLines(scanInput, patterns)
 	if len(parsed.orphans) > 0 {
 		if len(result.Findings) > 0 {
+			result.UnverifiableErr = ErrUnattributedAddedLines
 			return result, nil
 		}
 		return result, ErrUnattributedAddedLines
