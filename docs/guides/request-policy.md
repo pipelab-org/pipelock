@@ -92,7 +92,7 @@ parse and opaque knobs: duplicate GraphQL fragment names, fragment cycles, unres
 spreads, expansion-budget exhaustion, and a duplicated top-level discriminator key
 (including case-insensitive aliases, where JSON parsers disagree on which value wins). GraphQL JSON bodies always block exact duplicate keys at any depth, noncanonical aliases of `query` and `operationName`, and invalid UTF-8 with reason `invalid_graphql_json_keys`, independently of `on_parse_error`. Those key checks run on a body Pipelock decoded, or on a body with no content coding. They don't run on bytes left inside a coding Pipelock refused to decode. Keys in `variables` and `extensions` remain case-sensitive. If a route-matched body is
 uninspectable (unread, over `request_body_scanning.max_body_bytes` default
-5 MiB, or a read error), it is blocked outright before these knobs apply. A request
+16 MiB, or a read error), it is blocked outright before these knobs apply. A request
 with no body, and a rule that doesn't inspect a body, still skip the read.
 
 ## Non-GraphQL JSON APIs: the discriminator predicate

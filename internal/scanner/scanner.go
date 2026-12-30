@@ -363,6 +363,7 @@ type Scanner struct {
 	cleanStretches            cleanScanMemo[*stretchFacts]
 	historyStretches          cleanScanMemo[*stretchFacts] // apart, so neither takes the other's scopes
 	sectionResults            sectionResultMemo
+	sectionPhrases            cleanScanMemo[*phraseResult]
 	dlpSpansText              bool // a configured rule can match across ordinary text of any length
 	wordingSpansText          bool
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs

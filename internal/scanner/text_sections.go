@@ -306,8 +306,7 @@ const (
 	sectionVariantCards
 	sectionVariantText
 	sectionVariantField
-	sectionVariantDLP   byte = 0x40
-	sectionVariantWords byte = 0x20
+	sectionVariantDLP byte = 0x40
 )
 
 // sectionResult is what a section's scan found. It holds no text: rule names,
@@ -430,12 +429,17 @@ func (s *Scanner) ScanRequestDocumentForDLP(ctx context.Context, document string
 func (s *Scanner) scanJoinedDLP(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
 	var whole TextDLPResult
 	if max(len(text), len(cardView)) <= sectionWholeBytes {
+		quiet := opts
+		quiet.emitWarns = false
 		if opts.typedCardView {
-			whole = s.scanTypedField(ctx, text, cardView, opts)
+			whole = s.scanTypedField(ctx, text, cardView, quiet)
 		} else {
-			whole = s.scanTextDLPViews(ctx, text, cardView, opts)
+			whole = s.scanTextDLPViews(ctx, text, cardView, quiet)
 		}
 		if !limitedByDecoding(whole) || ctx.Err() != nil {
+			if opts.emitWarns {
+				s.EmitTextDLPWarnMatches(ctx, slices.Concat(whole.InformationalMatches, whole.Matches))
+			}
 			return whole
 		}
 	}
@@ -443,35 +447,47 @@ func (s *Scanner) scanJoinedDLP(ctx context.Context, text, cardView string, opts
 }
 
 // ScanBodyFieldForDLP is ScanRequestFieldForDLP for a string of a request body. A
-// string that reaches the decoding limit as a whole is read in sections.
+// string that reaches the decoding limit as a whole is read in sections. Results
+// that ScanRequestFieldForDLP does not remember, because of a finding or of bytes
+// that only looked like a compressed file, are remembered here.
 func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string) TextDLPResult {
 	opts := textDLPOptions{emitWarns: true, scanSecretLeak: true}
 	key, reuse := s.sectionKey(ctx, sectionVariantDLP|sectionVariantField, text, cardView)
+	scanCtx, done := ctx, func() bool { return false }
+	var touched *atomic.Bool
 	if reuse {
-		if known, ok := s.sectionResults.lookup(key); ok {
+		if known, ok := s.sectionResults.lookup(key); ok && ctx.Err() == nil {
 			return s.finishSections(ctx, known.matches, known.informational, opts)
 		}
+		scanCtx, done = sectionScanContext(ctx)
+		scanCtx, touched = withCleanScanCompressionObserver(scanCtx)
 	}
-	whole := s.ScanRequestFieldForDLP(ctx, text, cardView)
-	if !limitedByDecoding(whole) || ctx.Err() != nil {
-		return whole
-	}
-	result := s.scanDLPSections(ctx, text, cardView, opts, whole)
-	if text == cardView {
-		// Its numbers were read as one document above. No section can do that.
-		for _, m := range s.ScanJSONCardRuns(ctx, text) {
-			if m.IsInformational() {
-				result.InformationalMatches = append(result.InformationalMatches, m)
-			} else {
-				result.Matches = append(result.Matches, m)
-			}
+	fieldCtx, warn := BufferDLPWarnings(scanCtx)
+	result := s.ScanRequestFieldForDLP(fieldCtx, text, cardView)
+	own := done()
+	worth := touched != nil && touched.Load() || len(result.Matches)+len(result.InformationalMatches) > 0
+	if !limitedByDecoding(result) || ctx.Err() != nil {
+		warn()
+	} else {
+		if scanCtx = ctx; reuse {
+			scanCtx, done = sectionScanContext(ctx)
 		}
-		opts.emitWarns = false
-		result = s.finishSections(ctx, result.Matches, result.InformationalMatches, opts)
+		result = s.scanDLPSections(scanCtx, text, cardView, opts, result)
+		own = done() && own
+		if text == cardView {
+			// No section can read its numbers as one document.
+			for _, m := range s.ScanJSONCardRuns(ctx, text) {
+				if m.IsInformational() {
+					result.InformationalMatches = append(result.InformationalMatches, m)
+				} else {
+					result.Matches = append(result.Matches, m)
+				}
+			}
+			result = s.finishSections(ctx, result.Matches, result.InformationalMatches, textDLPOptions{})
+		}
 	}
-	found := &sectionResult{result.Matches, result.InformationalMatches}
-	if reuse && !result.Incomplete && !HasInspectionLimit(result.Matches) && found.retainable() && ctx.Err() == nil && len(result.InformationalMatches) == 0 {
-		s.sectionResults.remember(key, found)
+	if own && worth {
+		s.rememberSection(ctx, key, result)
 	}
 	return result
 }
@@ -624,12 +640,28 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 			result.InformationalMatches = repeatedFindings(result.InformationalMatches, confirmed)
 		}
 	}
-	found := &sectionResult{slices.Clip(result.Matches), slices.Clip(result.InformationalMatches)}
-	if reuse && own && !result.Incomplete && !HasInspectionLimit(result.Matches) && found.retainable() && ctx.Err() == nil {
-		s.sectionResults.remember(key, found)
+	if reuse && own {
+		s.rememberSection(ctx, key, result)
 	}
 	return result
 }
+
+// rememberSection keeps a complete result.
+func (s *Scanner) rememberSection(ctx context.Context, key cleanScanKey, result TextDLPResult) {
+	if result.Incomplete || HasInspectionLimit(result.Matches) || ctx.Err() != nil {
+		return
+	}
+	found := noFindings
+	if len(result.Matches)+len(result.InformationalMatches) > 0 {
+		found = &sectionResult{slices.Clip(result.Matches), slices.Clip(result.InformationalMatches)}
+	}
+	if found.retainable() {
+		s.sectionResults.remember(key, found)
+	}
+}
+
+// noFindings is shared by all results without one.
+var noFindings = &sectionResult{}
 
 // repeatedFindings keeps the findings that a scan with more text around them also
 // made, under any encoding.
@@ -664,20 +696,41 @@ func (s *Scanner) ScanJoinedTextForInjection(ctx context.Context, text string) R
 // ScanBodyFieldForInjection is ScanRequestFieldForInjection for a string of a
 // request body. One that reaches the decoding limit is read in sections.
 func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) ResponseScanResult {
-	key, reuse := s.sectionKey(ctx, sectionVariantWords|sectionVariantField, text)
+	scope, reuse := cleanScanContext(ctx)
+	reuse = reuse && scope.body == nil
+	var key, phraseKey cleanScanKey
+	scanCtx, done := ctx, func() bool { return false }
+	var touched *atomic.Bool
 	if reuse {
-		if _, ok := s.sectionResults.lookup(key); ok {
-			return s.scanInjectionSections(ctx, text)
+		key = s.cleanFieldInjection.key(cleanScanBodyField, scope.requester, text)
+		if known, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
+			return known.result()
 		}
+		phraseKey = s.sectionPhrases.key(cleanScanBodyField, scope.requester, text)
+		if known, ok := s.recallPhrases(ctx, phraseKey, text); ok {
+			s.reportWarnedPhrases(ctx, known)
+			return known
+		}
+		scanCtx, done = sectionScanContext(ctx)
+		scanCtx, touched = withCleanScanCompressionObserver(scanCtx)
 	}
-	whole := s.ScanRequestFieldForInjection(ctx, text)
-	if whole.ScanError != injectionDecodeLimitReason || ctx.Err() != nil {
-		return whole
+	result := s.ScanRequestFieldForInjection(scanCtx, text)
+	own := done()
+	worth := touched != nil && touched.Load()
+	if result.ScanError == injectionDecodeLimitReason && ctx.Err() == nil {
+		worth = true
+		if scanCtx = ctx; reuse {
+			scanCtx, done = sectionScanContext(ctx)
+		}
+		result = s.scanInjectionSections(scanCtx, text, foundBeforeLimit(result))
+		own = done() && own
 	}
-	before := foundBeforeLimit(whole)
-	result := s.scanInjectionSections(ctx, text, before)
-	if _, nothing := cleanInjectionResult(before); reuse && nothing && !result.Failed() {
-		s.sectionResults.remember(key, &sectionResult{}) // that sections decide it
+	if own && ctx.Err() == nil {
+		if field, clean := cleanInjectionResult(result); !clean {
+			s.rememberPhrases(phraseKey, text, result)
+		} else if worth {
+			s.cleanFieldInjection.remember(key, field)
+		}
 	}
 	return result
 }
@@ -689,7 +742,8 @@ func foundBeforeLimit(whole ResponseScanResult) ResponseScanResult {
 	return whole
 }
 
-func (s *Scanner) scanInjectionSections(ctx context.Context, text string, results ...ResponseScanResult) ResponseScanResult {
+func (s *Scanner) scanInjectionSections(caller context.Context, text string, results ...ResponseScanResult) ResponseScanResult {
+	ctx, _ := BufferInjectionWarnings(caller) // reported once, below
 	if s.wordingSpansText {
 		outbound := context.WithValue(ctx, outboundInjectionContextKey{}, true)
 		results = append(results, s.scanResponseMatchesWithOptions(outbound, text, "", nil, responseScanOptions{skipEncodedDecode: true}, newResponseMatchMemo(len(text))))
@@ -705,7 +759,109 @@ func (s *Scanner) scanInjectionSections(ctx context.Context, text string, result
 	if err := ctx.Err(); err != nil && !result.Failed() {
 		result.Clean, result.ScanError = false, err.Error()
 	}
+	if !result.Failed() {
+		s.reportWarnedPhrases(caller, result)
+	}
 	return result
+}
+
+func (s *Scanner) reportWarnedPhrases(ctx context.Context, result ResponseScanResult) {
+	names := make([]string, 0, len(result.WarnedMatches))
+	for _, m := range result.WarnedMatches {
+		names = append(names, m.PatternName)
+	}
+	s.ReportInjectionWarnings(ctx, names)
+}
+
+// phraseResult is a complete wording result with findings. It says where each
+// phrase stands in a view of the text, not what it says.
+type phraseResult struct {
+	field           cleanInjectionField
+	matches, warned []ResponseMatch
+}
+
+// phraseLimit is the length in characters at which a reported phrase is cut.
+const phraseLimit = 100
+
+// phraseViews makes the views of a text that a phrase can be read from again.
+func phraseViews(text string) func(label string) string {
+	views := make(map[string]string)
+	var view func(label string) string
+	view = func(label string) string {
+		if v, ok := views[label]; ok {
+			return v
+		}
+		var v string
+		switch label {
+		case ViewForMatching:
+			v = normalize.ForMatching(exciseVerifiedImageDataURLs(text))
+		case ViewInvisibleSpaced:
+			v = normalize.ForMatchingSpaced(exciseVerifiedImageDataURLs(text))
+		case ViewLeetspeak:
+			v = normalize.Leetspeak(view(ViewForMatching))
+		case ViewVowelFold:
+			v = normalize.FoldVowels(view(ViewForMatching))
+		}
+		views[label] = v
+		return v
+	}
+	return view
+}
+
+func phraseAt(view string, m ResponseMatch) (string, bool) {
+	if !m.span.Valid() || m.span.ByteEnd > len(view) {
+		return "", false
+	}
+	phrase := view[m.span.ByteStart:m.span.ByteEnd]
+	if runes := []rune(phrase); len(runes) > phraseLimit {
+		phrase = string(runes[:phraseLimit])
+	}
+	return phrase, true
+}
+
+// rememberPhrases keeps a result whose phrases can all be read from the text again.
+func (s *Scanner) rememberPhrases(key cleanScanKey, text string, result ResponseScanResult) {
+	bare := result
+	bare.Clean, bare.Matches, bare.WarnedMatches = true, nil, nil
+	field, rest := cleanInjectionResult(bare)
+	if !rest {
+		return
+	}
+	view := phraseViews(text)
+	strip := func(matches []ResponseMatch) ([]ResponseMatch, bool) {
+		kept := slices.Clone(matches)
+		for i, m := range kept {
+			if phrase, ok := phraseAt(view(m.span.ViewLabel), m); !ok || phrase != m.MatchText {
+				return nil, false
+			}
+			kept[i].MatchText = ""
+		}
+		return kept, true
+	}
+	matches, ok := strip(result.Matches)
+	warned, warnedOK := strip(result.WarnedMatches)
+	if ok && warnedOK {
+		s.sectionPhrases.remember(key, &phraseResult{field, matches, warned})
+	}
+}
+
+func (s *Scanner) recallPhrases(ctx context.Context, key cleanScanKey, text string) (ResponseScanResult, bool) {
+	known, ok := s.sectionPhrases.lookup(key)
+	if !ok || ctx.Err() != nil {
+		return ResponseScanResult{}, false
+	}
+	view := phraseViews(text)
+	fill := func(matches []ResponseMatch) []ResponseMatch {
+		filled := slices.Clone(matches)
+		for i, m := range filled {
+			filled[i].MatchText, _ = phraseAt(view(m.span.ViewLabel), m)
+		}
+		return filled
+	}
+	result := known.field.result()
+	result.Matches, result.WarnedMatches = fill(known.matches), fill(known.warned)
+	result.Clean = len(result.Matches) == 0
+	return result, true
 }
 
 func (s *Scanner) scanInjectionSection(ctx context.Context, section string, splits *atomic.Int32) ResponseScanResult {
@@ -716,6 +872,13 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, section string, spli
 		key = s.cleanFieldInjection.key(cleanScanSection, scope.requester, section)
 		if known, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
 			return known.result()
+		}
+	}
+	phraseKey := cleanScanKey{}
+	if reuse {
+		phraseKey = s.sectionPhrases.key(cleanScanSection, scope.requester, section)
+		if known, ok := s.recallPhrases(ctx, phraseKey, section); ok {
+			return known
 		}
 	}
 	scanCtx, done := sectionScanContext(ctx)
@@ -734,6 +897,8 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, section string, spli
 	if reuse && own && ctx.Err() == nil {
 		if field, clean := cleanInjectionResult(result); clean {
 			s.cleanFieldInjection.remember(key, field)
+		} else {
+			s.rememberPhrases(phraseKey, section, result)
 		}
 	}
 	return result
@@ -745,11 +910,23 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, section string, spli
 func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 	merged := ResponseScanResult{Clean: true}
 	type phrase struct{ rule, text string }
-	counts := make(map[phrase]int)
+	counts := [2]map[phrase]int{{}, {}}
+	add := func(kind int, all, found []ResponseMatch) []ResponseMatch {
+		here := make(map[phrase]int)
+		for _, m := range found {
+			p := phrase{m.PatternName, m.MatchText}
+			if here[p]++; here[p] > counts[kind][p] {
+				counts[kind][p] = here[p]
+				all = append(all, m)
+			}
+		}
+		return all
+	}
 	for i := range results {
 		r := results[i]
-		found := r.Matches
+		matches, warned := add(0, merged.Matches, r.Matches), add(1, merged.WarnedMatches, r.WarnedMatches)
 		mergeResponseBodyEvidence(&r, &merged)
+		r.Matches, r.WarnedMatches = matches, warned
 		r.Clean = r.Clean && merged.Clean
 		r.InspectionIncomplete = r.InspectionIncomplete || merged.InspectionIncomplete
 		if merged.ScanError != "" {
@@ -757,15 +934,6 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 		}
 		if i > 0 && !merged.Assessment.IsBenign() && r.Assessment.InspectionCompleted() {
 			r.Assessment = merged.Assessment
-		}
-		r.Matches = merged.Matches
-		here := make(map[phrase]int)
-		for _, m := range found {
-			p := phrase{m.PatternName, m.MatchText}
-			if here[p]++; here[p] > counts[p] {
-				counts[p] = here[p]
-				r.Matches = append(r.Matches, m)
-			}
 		}
 		merged = r
 	}

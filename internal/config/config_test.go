@@ -9758,6 +9758,33 @@ func TestValidate_RequestBodyScanning_InvalidAction(t *testing.T) {
 	}
 }
 
+// A reverse-proxy budget below the default body limit was valid before that limit
+// rose. The file still loads, and the budget bounds the body.
+func TestLoad_InflightBudgetBoundsDefaultBody(t *testing.T) {
+	for _, tc := range []struct {
+		yaml   string
+		want   int
+		reject bool
+	}{
+		{"", DefaultRequestBodyBytes, false},
+		{"  max_inflight_scan_bytes: 6291456\n", 6291456, false},
+		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 5242880\n", 5242880, false},
+		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 8388608\n", 0, true},
+	} {
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte("reverse_proxy:\n  enabled: true\n  listen: 127.0.0.1:0\n  upstream: https://api.vendor.example\n"+tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if (err != nil) != tc.reject {
+			t.Fatalf("%q: %v", tc.yaml, err)
+		}
+		if err == nil && cfg.RequestBodyScanning.MaxBodyBytes != tc.want {
+			t.Errorf("%q: max_body_bytes=%d, want %d", tc.yaml, cfg.RequestBodyScanning.MaxBodyBytes, tc.want)
+		}
+	}
+}
+
 func TestValidate_RequestBodyScanning_InvalidMaxBodyBytes(t *testing.T) {
 	cfg := Defaults()
 	cfg.RequestBodyScanning.Enabled = true
@@ -9925,8 +9952,8 @@ func TestApplyDefaults_RequestBodyScanning_ConditionalDefaults(t *testing.T) {
 	if cfg.RequestBodyScanning.Action != ActionWarn {
 		t.Fatalf("expected default action %q, got %q", ActionWarn, cfg.RequestBodyScanning.Action)
 	}
-	if cfg.RequestBodyScanning.MaxBodyBytes != 5*1024*1024 {
-		t.Fatalf("expected default max_body_bytes 5MB, got %d", cfg.RequestBodyScanning.MaxBodyBytes)
+	if cfg.RequestBodyScanning.MaxBodyBytes != 16*1024*1024 {
+		t.Fatalf("expected default max_body_bytes 16 MiB, got %d", cfg.RequestBodyScanning.MaxBodyBytes)
 	}
 	if cfg.ReverseProxy.MaxInflightScanBytes != DefaultReverseProxyMaxInflightScanBytes {
 		t.Fatalf("expected default reverse_proxy.max_inflight_scan_bytes %d, got %d", DefaultReverseProxyMaxInflightScanBytes, cfg.ReverseProxy.MaxInflightScanBytes)

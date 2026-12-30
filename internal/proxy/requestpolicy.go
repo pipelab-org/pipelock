@@ -56,7 +56,7 @@ func (p *Proxy) setupRequestPolicy(cfg *config.Config) error {
 	return nil
 }
 
-const defaultRequestPolicyMaxBodyBytes = 5 * 1024 * 1024
+const defaultRequestPolicyMaxBodyBytes = config.DefaultRequestBodyBytes
 
 // requestPolicyInput is the per-request data a transport hands to
 // applyRequestPolicy. BodyRead reports whether Body is a complete copy of the

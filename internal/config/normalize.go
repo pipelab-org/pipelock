@@ -773,10 +773,15 @@ func (c *Config) ApplyDefaults() {
 
 	// Request body scanning defaults
 	if c.RequestBodyScanning.MaxBodyBytes == 0 {
-		c.RequestBodyScanning.MaxBodyBytes = 5 * 1024 * 1024 // 5MB default
+		c.RequestBodyScanning.MaxBodyBytes = DefaultRequestBodyBytes
 	}
 	if c.ReverseProxy.MaxInflightScanBytes == 0 {
 		c.ReverseProxy.MaxInflightScanBytes = DefaultReverseProxyMaxInflightScanBytes
+	}
+	// A budget chosen when the default body limit was lower still loads. It
+	// bounds one body as well.
+	if budget := c.ReverseProxy.MaxInflightScanBytes; c.RequestBodyScanning.MaxBodyBytes == DefaultRequestBodyBytes && budget > 0 && budget < DefaultRequestBodyBytes {
+		c.RequestBodyScanning.MaxBodyBytes = budget
 	}
 	if c.RequestBodyScanning.Enabled || c.RequestBodyScanning.ContentEntropyEnabled {
 		if c.RequestBodyScanning.ContentEntropyAction == "" {

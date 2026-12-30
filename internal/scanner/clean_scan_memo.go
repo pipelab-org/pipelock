@@ -36,6 +36,7 @@ const (
 	cleanScanFieldInjection
 	cleanScanStretch
 	cleanScanSection
+	cleanScanBodyField
 )
 
 // Bits recording which result slices were nil, so a remembered result is
@@ -397,6 +398,9 @@ func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView str
 	}
 	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
 	result := s.ScanTextForDLPWithCardView(scanCtx, text, cardView)
+	if compressionTouched.Load() {
+		markCleanScanCompressionTouched(ctx)
+	}
 	if result.Clean && !result.Incomplete && !compressionTouched.Load() && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && ctx.Err() == nil {
 		var nilSlices uint8
 		if result.Matches == nil {
@@ -504,6 +508,9 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 	}
 	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
 	result := s.ScanResponseOutbound(scanCtx, text)
+	if compressionTouched.Load() {
+		markCleanScanCompressionTouched(ctx)
+	}
 	if field, clean := cleanInjectionResult(result); clean && !compressionTouched.Load() && ctx.Err() == nil {
 		if body := scope.body; body != nil {
 			body.mu.Lock()
