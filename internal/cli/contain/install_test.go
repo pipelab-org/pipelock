@@ -226,6 +226,7 @@ func newFakeEnv(t *testing.T) (*installEnv, *fakeRunner, *bytes.Buffer) {
 		rfbSocketPath:       filepath.Join(root, "run", "pipelock-agent-display", "rfb.sock"),
 		runCmd:              runner.run,
 		readPersonalProxy:   func(string) (personalProxy, error) { return personalProxy{}, nil },
+		personalListeners:   func(int, int) []string { return nil },
 		dialCtx: func(_ context.Context, _, _ string, _ time.Duration) (net.Conn, error) {
 			client, server := net.Pipe()
 			_ = server.Close()

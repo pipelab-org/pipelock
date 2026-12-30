@@ -5,8 +5,10 @@ package contain
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,6 +25,65 @@ func writePersonalText(t *testing.T, path, text string) {
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestPersonalListeners(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	if got := personalListeners(os.Getpid(), os.Geteuid()); !slices.Contains(got, ln.Addr().String()) {
+		t.Fatalf("own listener missing: got %v, want %s", got, ln.Addr())
+	}
+}
+
+func TestPersonalListenerIdentity(t *testing.T) {
+	const (
+		header = "sl local_address rem_address st tx_queue tr tm retrnsmt uid inode\n"
+		rows   = "0: 0100007F:22B8 00000000:0000 0A 0:0 0:0 0 1000 0 31\n" + // another process, same user
+			"1: 0100007F:22B8 0100007F:FFFF 01 0:0 0:0 0 1000 0 32\n" + // established
+			"2: 0100007F:49C1 00000000:0000 0A 0:0 0:0 0 1000 0 33\n" // our listener
+	)
+	proc := t.TempDir()
+	inspect := func() []string { return personalListenersAt(proc, 37, 1000) }
+	wantUnknown := func() {
+		t.Helper()
+		if got := inspect(); got != nil {
+			t.Fatalf("expected unknown, got %v", got)
+		}
+	}
+	wantUnknown()
+	status := filepath.Join(proc, "37/status")
+	writePersonalText(t, status, "Uid:\t1000 1000 1000 1000\n")
+	wantUnknown()
+	fds := filepath.Join(proc, "37/fd")
+	if err := os.Mkdir(fds, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, link := range map[string]string{"1": "/dev/null", "5": "socket:[32]", "6": "socket:[33]", "7": "socket:[34]"} {
+		if err := os.Symlink(link, filepath.Join(fds, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantUnknown()
+	writePersonalText(t, filepath.Join(proc, "net/tcp"), header+rows)
+	if got := inspect(); !slices.Equal(got, []string{"127.0.0.1:18881"}) {
+		t.Fatalf("wrong IPv4 address: %v", got)
+	}
+	tcp6 := filepath.Join(proc, "net/tcp6")
+	writePersonalText(t, tcp6, header+"3: 00000000000000000000000000000000:22B8 00000000:0000 0A 0:0 0:0 0 1000 0 34\n")
+	if got := inspect(); !slices.Equal(got, []string{"127.0.0.1:18881", "[::]:8888"}) {
+		t.Fatalf("wrong listeners: %v", got)
+	}
+	if personalListenersAt(proc, 1, 1000) != nil || personalListenersAt(proc, 37, -1) != nil {
+		t.Fatal("invalid service identity accepted")
+	}
+	writePersonalText(t, status, "Uid:\t1000 1001 1000 1000\n")
+	wantUnknown()
+	writePersonalText(t, status, "Uid:\t1000 1000 1000 1000\n")
+	writePersonalText(t, filepath.Join(fds, "8"), "not a descriptor")
+	wantUnknown()
 }
 
 func TestPersonalProxyUnit(t *testing.T) {

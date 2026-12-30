@@ -11,3 +11,5 @@ import "errors"
 func readPersonalProxy(string) (personalProxy, error) {
 	return personalProxy{}, errors.New("personal systemd services require Linux")
 }
+
+func personalListeners(int, int) []string { return nil }

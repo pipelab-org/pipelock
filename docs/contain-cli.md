@@ -281,6 +281,8 @@ sudo pipelock contain install --operator-user operator --config ./pipelock.yaml 
 
 Setup leaves the operator's personal proxy running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the personal proxy requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. At the next login the personal service may fail to bind, and clients using its address can reach the system proxy instead.
 
+If you change the personal proxy's port without restarting it, setup checks the port in use and the one saved for login separately. For example, if the running proxy uses port 18881 and will use 8888 at login, taking 8888 only needs the address permission. If setup can't confirm the running address and the saved address conflicts, check the personal service before deciding whether to stop it.
+
 Use the address from the preview. A system proxy listening on all interfaces can also take a personal address such as `127.0.0.2:8888`. In that case, permission for `127.0.0.1:8888` won't match.
 
 Setup checks the operator's standard systemd user unit, its login links and direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. When setup reports an unknown address, check the unit before proceeding. Check custom unit locations, shell wrappers, dynamic settings and other users' services separately.

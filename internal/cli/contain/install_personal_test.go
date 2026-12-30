@@ -9,6 +9,87 @@ import (
 	"testing"
 )
 
+const testPersonalState = "systemctl --user -M operator@.host show --property=ActiveState,MainPID pipelock"
+
+func TestPersonalProxyRunningAndLoginAddresses(t *testing.T) {
+	const (
+		managed = "127.0.0.1:8888"
+		other   = "127.0.0.1:18881"
+	)
+	for _, tc := range []struct {
+		name, saved        string
+		live               []string
+		enabled            bool
+		wantStop, wantTake bool
+		unknown            bool
+	}{
+		{name: "changes at next login", saved: managed, enabled: true, live: []string{other}, wantTake: true},
+		{name: "manual service changed for next start", saved: managed, live: []string{other}},
+		{name: "still in use now", saved: other, enabled: true, live: []string{managed}, wantStop: true},
+		{name: "second listener conflicts", saved: other, live: []string{other, "0.0.0.0:8888"}, wantStop: true},
+		{name: "same port different IP", saved: other, live: []string{"127.0.0.2:8888"}},
+		{name: "both in use", saved: managed, enabled: true, live: []string{managed}, wantTake: true, wantStop: true},
+		{name: "unknown with saved conflict", saved: managed, enabled: true, unknown: true, wantTake: true, wantStop: true},
+		{name: "unknown without saved conflict", saved: other, enabled: true, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			env.readPersonalProxy = func(string) (personalProxy, error) {
+				return personalProxy{enabled: tc.enabled, listen: tc.saved}, nil
+			}
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+			runner.on(testPersonalState, "MainPID=63\nActiveState=active\n", 0, nil)
+			env.personalListeners = func(pid, uid int) []string {
+				if pid != 63 || uid != 1000 {
+					t.Fatalf("inspecting pid=%d uid=%d", pid, uid)
+				}
+				return tc.live
+			}
+			if err := checkPersonalProxyChange(t.Context(), env, installOpts{dryRun: true}, true); err != nil {
+				t.Fatal(err)
+			}
+			msg := out.String()
+			if strings.Contains(msg, "--stop-user-proxy") != tc.wantStop ||
+				strings.Contains(msg, "--take-user-proxy-address "+managed) != tc.wantTake ||
+				strings.Contains(msg, "could not confirm its current address") != tc.unknown ||
+				strings.Contains(msg, "is running on "+managed) != (tc.wantStop && !tc.unknown) {
+				t.Fatalf("wrong permissions or explanation: %s", msg)
+			}
+			// Permission to take the address must never consent to a stop.
+			changed, err := stepStopUserService(installOpts{takeUserProxyAddress: managed}).apply(t.Context(), env)
+			if changed || (err != nil) != tc.wantStop {
+				t.Fatalf("changed=%t, err=%v", changed, err)
+			}
+			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+		})
+	}
+}
+
+func TestPersonalProxyRechecksRunningService(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	const managed = "127.0.0.1:8888"
+	env.readPersonalProxy = func(string) (personalProxy, error) {
+		return personalProxy{enabled: true, listen: "127.0.0.1:18881"}, nil
+	}
+	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+	runner.on(testPersonalState, "ActiveState=active\nMainPID=37\n", 0, nil)
+	env.personalListeners = func(pid, _ int) []string {
+		if pid == 37 {
+			return []string{"127.0.0.1:18881"}
+		}
+		return []string{managed}
+	}
+	if err := checkPersonalProxyChange(t.Context(), env, installOpts{}, true); err != nil {
+		t.Fatal(err)
+	}
+	runner.on(testPersonalState, "ActiveState=reloading\nMainPID=38\n", 0, nil)
+	changed, err := stepStopUserService(installOpts{}).apply(t.Context(), env)
+	if changed || err == nil || !strings.Contains(err.Error(), "--stop-user-proxy") {
+		t.Fatalf("missed current conflict: changed=%t err=%v", changed, err)
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+}
+
 func TestPersonalProxyPermissionScope(t *testing.T) {
 	const address = "127.0.0.1:8888"
 	for _, tc := range []struct {
@@ -36,7 +117,8 @@ func TestPersonalProxyPermissionScope(t *testing.T) {
 			}
 			if tc.running {
 				runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-				runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+				runner.on(testPersonalState, "ActiveState=active\nMainPID=42\n", 0, nil)
+				env.personalListeners = func(int, int) []string { return []string{address} }
 			}
 			opts := installOpts{stopUserProxy: tc.stop, takeUserProxyAddress: tc.take, replaceProxyUsers: []string{"previous"}, dryRun: true}
 			if err := checkPersonalProxyChange(t.Context(), env, opts, true); err != nil {

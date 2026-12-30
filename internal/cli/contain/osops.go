@@ -42,6 +42,7 @@ type installEnv struct {
 	// replace it with runCmd, which inherits the installer's environment.
 	checkServiceConfig func(context.Context, serviceenv.CheckOptions) error
 	readPersonalProxy  func(string) (personalProxy, error)
+	personalListeners  func(pid, uid int) []string
 	dialCtx            dialFunc
 	wait               waitFunc
 
@@ -308,6 +309,7 @@ func defaultInstallEnv(out io.Writer) *installEnv {
 		readFile:                      os.ReadFile,
 		readFileBounded:               readContainFileBounded,
 		readPersonalProxy:             readPersonalProxy,
+		personalListeners:             personalListeners,
 		readDir:                       os.ReadDir,
 		writeFile:                     writeFileAtomic,
 		removeFile:                    os.Remove,

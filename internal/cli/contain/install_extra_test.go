@@ -408,7 +408,7 @@ func TestStepStopUserService_DoesNotWakeUserManager(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
 			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
 			// Contacting the bus can itself start the manager and its enabled services.
-			runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+			runner.on(testPersonalState, "ActiveState=active\nMainPID=42\n", 0, nil)
 			s := stepStopUserService(installOpts{stopUserProxy: true})
 			applied, err := s.apply(t.Context(), env)
 			if err != nil || applied {
@@ -470,7 +470,7 @@ func TestStepStopUserService_RequiresActivePersonalService(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newFakeEnv(t)
 			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-			runner.on("systemctl --user -M operator@.host is-active pipelock", tc.state+"\n", tc.code, tc.err)
+			runner.on(testPersonalState, "ActiveState="+tc.state+"\n", tc.code, tc.err)
 			s := stepStopUserService(installOpts{stopUserProxy: true})
 			if applied, err := s.apply(t.Context(), env); err != nil || applied {
 				t.Fatalf("apply: %v, %v", applied, err)
@@ -478,7 +478,7 @@ func TestStepStopUserService_RequiresActivePersonalService(t *testing.T) {
 			if err := s.undo(t.Context(), env); err != nil {
 				t.Fatal(err)
 			}
-			if len(runner.calls) != 2 || !containsArg(runner.calls[1].args, "is-active") {
+			if len(runner.calls) != 2 || !containsArg(runner.calls[1].args, "--property=ActiveState,MainPID") {
 				t.Fatalf("expected only state checks, got %+v", runner.calls)
 			}
 			if strings.Contains(out.String(), "Could not confirm the personal proxy state") != (tc.state != "inactive") {
@@ -493,7 +493,7 @@ func TestStepStopUserService_StopsWhenActive(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
 			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
-			runner.on("systemctl --user -M operator@.host is-active pipelock", state+"\n", 0, nil)
+			runner.on(testPersonalState, "ActiveState="+state+"\n", 0, nil)
 			s := stepStopUserService(installOpts{stopUserProxy: true})
 			applied, err := s.apply(t.Context(), env)
 			if err != nil || !applied || !runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") {

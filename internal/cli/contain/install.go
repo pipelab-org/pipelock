@@ -83,10 +83,11 @@ that account with --replace-proxy-user. This also applies when the service
 is stopped. Use --dry-run to see which accounts would change.
 
 Setup leaves the operator's personal pipelock.service running unless you
-pass --stop-user-proxy. To take a known login address, specify it with
---take-user-proxy-address. These permissions are independent. Login settings
-stay in place, so the personal service can fail at the next login. Choose
-a different managed listen port and matching --proxy-port to keep both.
+pass --stop-user-proxy. Setup checks the running service separately from
+the address saved for the next login. To take a known login address, specify
+it with --take-user-proxy-address. These permissions are independent. Login
+settings stay in place, so the personal service can fail at the next login.
+Choose a separate managed listen port and matching --proxy-port to keep both.
 
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
@@ -2810,7 +2811,10 @@ func stepStopUserService(opts installOpts) step {
 			if err := checkPersonalProxyChange(ctx, env, opts, false); err != nil {
 				return false, err
 			}
-			if !opts.stopUserProxy || !personalProxyRunning(ctx, env) {
+			if !opts.stopUserProxy {
+				return false, nil
+			}
+			if _, active := personalProxyState(ctx, env); !active {
 				return false, nil
 			}
 			if err := runOrErr(ctx, env, "systemctl", "--user", "-M", env.operatorUser+"@.host", "stop", "pipelock"); err != nil {
@@ -2831,7 +2835,7 @@ func stepStopUserService(opts installOpts) step {
 	}
 }
 
-// Even an is-active query via systemctl --user -M can start an idle user
+// Even a status query via systemctl --user -M can start an idle user
 // manager and its login services. Ask the system manager first. This is a
 // snapshot, not a lock against a concurrent logout.
 func operatorManagerActive(ctx context.Context, env *installEnv) bool {

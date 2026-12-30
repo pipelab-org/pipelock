@@ -7,21 +7,87 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
 const personalUnitDir = ".config/systemd/user"
 
 var errPersonalAddress = errors.New("personal proxy address is unknown")
+
+func personalListeners(pid, uid int) []string {
+	return personalListenersAt("/proc", pid, uid)
+}
+
+// Inspect only the user unit's main process. A port held by some other
+// process under the same account isn't a reason to stop this service.
+// Match its socket descriptors against listeners in the installer's network
+// namespace. A missing or incomplete view gives no evidence of separation.
+func personalListenersAt(proc string, pid, uid int) []string {
+	if pid <= 1 || uid < 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(filepath.Join(proc, strconv.Itoa(pid)))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	status, err := root.ReadFile("status")
+	if err != nil {
+		return nil
+	}
+	if owner, err := effectiveUIDFromProcStatus(status); err != nil || owner != uid {
+		return nil
+	}
+	fds, err := root.Open("fd")
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = fds.Close() }()
+	names, err := fds.Readdirnames(-1)
+	if err != nil {
+		return nil
+	}
+	sockets := make(map[string]bool)
+	for _, name := range names {
+		link, err := root.Readlink("fd/" + name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // An unrelated descriptor may have closed in the meantime.
+		}
+		if err != nil {
+			return nil
+		}
+		if strings.HasPrefix(link, "socket:[") {
+			sockets[link] = true
+		}
+	}
+	var listeners []string
+	for _, table := range []string{"tcp", "tcp6"} {
+		err := cliutil.WalkTCPListeners(filepath.Join(proc, "net", table), func(ip net.IP, port uint16, inode uint64) {
+			if sockets["socket:["+strconv.FormatUint(inode, 10)+"]"] {
+				listeners = append(listeners, net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+			}
+		})
+		if table == "tcp6" && errors.Is(err, fs.ErrNotExist) {
+			continue // IPv6 can be disabled on the host.
+		}
+		if err != nil {
+			return nil
+		}
+	}
+	return listeners
+}
 
 // Inspect the standard per-user unit, without executing user code or asking
 // systemd to open a login session. WantedBy alone does not enable a unit.
