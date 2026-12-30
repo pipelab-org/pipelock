@@ -73,7 +73,11 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 		}
 		retry := false
 		input.finalize = func(body *[]byte, result *BodyScanResult) {
-			if errors.Is(context.Cause(ctx), errRequestScanTimeout) {
+			// A completed finding that already blocks outlives the deadline.
+			timedOut := func() bool {
+				return errors.Is(context.Cause(ctx), errRequestScanTimeout) && !completedFindingBlocks(*result, req)
+			}
+			if timedOut() {
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 				return
 			}
@@ -87,7 +91,7 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 			for _, drop := range drops {
 				req.OnDroppedDLP(drop.match, drop.reason)
 			}
-			if errors.Is(context.Cause(ctx), errRequestScanTimeout) {
+			if timedOut() {
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 				return
 			}
@@ -123,6 +127,12 @@ func retryBodyDecode(result BodyScanResult, req BodyScanRequest) bool {
 	if !exhausted || result.ScanError != "" && result.ScanError != "injection inspection incomplete: decoding limit reached" || result.RedactionBlockReason != "" || result.FileInspectionBlock || result.isRequestMemoryStop() {
 		return false
 	}
+	return !completedFindingBlocks(result, req)
+}
+
+// completedFindingBlocks reports whether the caller's policy refuses the request
+// for something the scan did find, apart from any limit it reached.
+func completedFindingBlocks(result BodyScanResult, req BodyScanRequest) bool {
 	matches := slices.DeleteFunc(slices.Clone(result.DLPMatches), scanner.TextDLPMatch.IsInspectionLimit)
 	cfg := req.policy
 	if cfg == nil {
@@ -136,13 +146,13 @@ func retryBodyDecode(result BodyScanResult, req BodyScanRequest) bool {
 	completed.DLPMatches = matches
 	if shouldHardBlockBodyCriticalDLP(completed, req.Host, cfg) ||
 		enforce && requestBodyDLPAction(matches, req.Action, req.PatternActions) == config.ActionBlock {
-		return false
+		return true
 	}
 	if enforce && (result.EntropyFinding != nil && result.EntropyAction == config.ActionBlock ||
 		addressprotect.StrictestAction(result.AddressFindings) == config.ActionBlock) {
-		return false
+		return true
 	}
-	return !shouldHardBlockBodyPromptInjection(result, req.Host, cfg)
+	return shouldHardBlockBodyPromptInjection(result, req.Host, cfg)
 }
 
 // A deadline is a temporary inspection failure, not a content-policy decision.

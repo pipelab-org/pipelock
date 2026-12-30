@@ -16,8 +16,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func smallDecodeRetryBody() string {
@@ -199,6 +199,44 @@ func TestRequestScanDeadlineStopsWalk(t *testing.T) {
 	}
 }
 
+// A deadline that arrives after a blocking finding must not erase it from the
+// refusal, its status or its score. A finding that only warns blocks nothing,
+// so the deadline stays the reason.
+func TestRequestScanDeadlineKeepsBlockingFinding(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+		config.DLPPattern{Name: "Deadline finding", Regex: `deadline-finding`, Severity: config.SeverityHigh},
+		config.DLPPattern{Name: "Deadline trigger", Regex: `deadline-trigger`, Severity: config.SeverityHigh})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	for _, action := range []string{config.ActionBlock, config.ActionWarn} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			body, r := scanRequestBody(ctx, BodyScanRequest{
+				Body: strings.NewReader("deadline-finding deadline-trigger"), ContentType: "text/plain", MaxBytes: 1 << 20,
+				Scanner: sc, Action: action, DisablePatterns: []string{"Deadline trigger"},
+				OnDroppedDLP: func(scanner.TextDLPMatch, string) { cancel(errRequestScanTimeout) },
+			})
+			if body != nil || r.Clean || r.Action != config.ActionBlock {
+				t.Fatal("expired scan returned a body to forward")
+			}
+			blocked := action == config.ActionBlock
+			if bodyResultHasFinding(r) != blocked || (r.ScanError == errRequestScanTimeout.Error()) == blocked {
+				t.Fatalf("finding kept=%v error=%q, want blocking=%v", bodyResultHasFinding(r), r.ScanError, blocked)
+			}
+			wantStatus, wantSignal := http.StatusServiceUnavailable, session.WordingRefusalSignal()
+			if blocked {
+				wantStatus, wantSignal = http.StatusForbidden, session.SignalBlock
+			}
+			if requestBodyRefusalStatus(r) != wantStatus || bodyRefusalSignal(r, session.SignalBlock) != wantSignal {
+				t.Fatalf("status=%d, want %d with its matching score", requestBodyRefusalStatus(r), wantStatus)
+			}
+		})
+	}
+}
+
 func TestRequestExpandedBodyThreshold(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
@@ -208,19 +246,25 @@ func TestRequestExpandedBodyThreshold(t *testing.T) {
 	q := newRequestScans(1<<30, 0)
 	q.live = quietMemory
 	useRequestScans(t, q)
-	for _, size := range []int{expandedRequestMinBytes, expandedRequestMinBytes + 1} {
+	for _, tc := range []struct {
+		size             int
+		surface          string
+		ordinary, charge int64
+	}{
+		{size: expandedRequestMinBytes, ordinary: expandedRequestMinBytes * requestScanCost},
+		{size: expandedRequestMinBytes + 1, charge: q.large.size},
+		// A WebSocket frame keeps the ordinary decoding limits at any size.
+		{size: expandedRequestMinBytes + 1, surface: "websocket_frame", ordinary: (expandedRequestMinBytes + 1) * requestScanCost},
+	} {
+		size := tc.size
 		body := strings.Repeat("!", size-len("threshold-marker")) + "threshold-marker"
 		called := false
-		_, r := scanRequestBody(t.Context(), BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionBlock, DisablePatterns: []string{"Threshold marker"}, OnDroppedDLP: func(scanner.TextDLPMatch, string) {
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: tc.surface, Action: config.ActionBlock, DisablePatterns: []string{"Threshold marker"}, OnDroppedDLP: func(scanner.TextDLPMatch, string) {
 			called = true
 			q.mu.Lock()
 			defer q.mu.Unlock()
-			if size == expandedRequestMinBytes {
-				if q.ordinary.used != int64(size)*requestScanCost || q.large.used != 0 {
-					t.Error("threshold body lost ordinary admission")
-				}
-			} else if q.ordinary.used != 0 || q.large.used != q.large.size {
-				t.Error("larger body missed expanded admission")
+			if q.ordinary.used != tc.ordinary || q.large.used != tc.charge {
+				t.Errorf("size=%d surface=%q charged ordinary=%d large=%d", size, tc.surface, q.ordinary.used, q.large.used)
 			}
 		}})
 		if !r.Clean || !called {
