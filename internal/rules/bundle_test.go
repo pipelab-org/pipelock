@@ -787,6 +787,8 @@ func TestCheckMinPipelock(t *testing.T) {
 		{"exact match", "1.3.0", "1.3.0", false},
 		{"current exceeds min", "1.2.0", "1.3.0", false},
 		{"current below min", "1.4.0", "1.3.0", true},
+		{"main build meets the last release", "3.9.0", "3.9.1-snapshot.2553.gc3d9b71a6fc9", false},
+		{"main build is below the next release", "3.9.1", "3.9.1-snapshot.2553.gc3d9b71a6fc9", true},
 		{"major below", "2.0.0", "1.3.0", true},
 		{"major above", "1.0.0", "2.0.0", false},
 		{"pre-release current below final min", "1.3.0", "1.3.0-alpha1", true},
@@ -861,6 +863,11 @@ func TestCompareReleaseVersions(t *testing.T) {
 		{"03.9.1", "3.9.1", 0, false},
 		{"3.9.1-rc.01", "3.9.1-rc.1", 0, false},
 		{"3.9.1-rc.99999999999999999999", "3.9.1-rc.100000000000000000000", -1, true},
+		// CI's main builds, named by scripts/snapshot-version.sh.
+		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.1-snapshot.999.gffffffffffff", 1, true},
+		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.1-rc.20261230.2", 1, true},
+		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.0", 1, true},
+		{"3.9.1-snapshot.2553.gc3d9b71a6fc9", "3.9.1", -1, true},
 	} {
 		order, ok := CompareReleaseVersions(tc.a, tc.b)
 		if order != tc.order || ok != tc.ok {

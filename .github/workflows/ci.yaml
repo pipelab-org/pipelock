@@ -2592,6 +2592,19 @@ jobs:
               echo "::error::${name} must be comma-separated 64-hex Ed25519 public keys"; exit 1
             }
           done
+          # As in release.yaml: one key never vouches for two kinds of thing.
+          IFS=',' read -r -a rules_keys <<< "${RULES_KEYRING_HEX,,}"
+          IFS=',' read -r -a release_keys <<< "${RELEASE_KEYRING_HEX,,}"
+          for key in "${rules_keys[@]}" "${release_keys[@]}"; do
+            [[ "$key" != "${LICENSE_PUBLIC_KEY,,}" ]] || {
+              echo "::error::LICENSE_PUBLIC_KEY must not appear in another keyring"; exit 1
+            }
+          done
+          for key in "${release_keys[@]}"; do
+            [[ ",${RULES_KEYRING_HEX,,}," != *",${key},"* ]] || {
+              echo "::error::RELEASE_KEYRING_HEX must not reuse a rules signing key"; exit 1
+            }
+          done
 
       # Public verification keys, and only on a main push.
       - name: Build the public targets once
@@ -2620,7 +2633,8 @@ jobs:
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           digest="$(sha256sum dist/manifest.json | cut -d' ' -f1)"
           echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
-          echo "manifest_base64=$(base64 < dist/manifest.json | tr -d '\n')" >> "$GITHUB_OUTPUT"
+          manifest_base64="$(base64 < dist/manifest.json | tr -d '\n')"
+          echo "manifest_base64=$manifest_base64" >> "$GITHUB_OUTPUT"
           printf 'manifest sha256 %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
 
       # All six main jobs check the very archive the nightly record names.
@@ -3056,7 +3070,7 @@ jobs:
         run: |
           set -euo pipefail
           digest="${FROZEN_DIGEST#sha256:}"
-          [[ "$FROZEN_ID" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[0-9]+$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+          [[ "$FROZEN_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
             echo "freeze reported no artifact identity" >&2
             exit 1
           }

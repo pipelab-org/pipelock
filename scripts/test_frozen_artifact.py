@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -800,9 +801,9 @@ class Workflow(unittest.TestCase):
     def test_freeze_is_unprivileged_and_required(self):
         freeze, smoke, build = self.jobs["freeze"], self.jobs["artifact-smoke"], self.jobs["build"]
         self.assertEqual(freeze["permissions"], {"contents": "read"})
-        # Public verification keys only, and test_only_a_main_push_embeds_the_public_keys limits when.
-        self.assertEqual(set(re.findall(r"secrets\.(\w+)", json.dumps(freeze))), set(self.KEYS))
-        self.assertNotIn("secrets.", json.dumps(smoke))
+        self.assertEqual(self.other_secret_uses(freeze), [])
+        for job in (smoke, build):
+            self.assertNotRegex(json.dumps(job), re.compile("secrets", re.I))
         self.assertIn("freeze", build["needs"])
         self.assertIn("artifact-smoke", build["needs"])
         script = build["steps"][0]["run"]
@@ -915,6 +916,22 @@ class Workflow(unittest.TestCase):
             self.assertEqual(base64.b64decode(outputs["manifest_base64"], validate=True), (dist / "manifest.json").read_bytes())
             self.assertEqual(outputs["manifest_sha256"], hashlib.sha256((dist / "manifest.json").read_bytes()).hexdigest())
 
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux freeze tools")
+    def test_freeze_stops_when_the_manifest_cannot_be_encoded(self):
+        # a failure inside echo "$(...)" doesn't stop a script, even with pipefail.
+        writer = next(s for s in self.jobs["freeze"]["steps"] if s.get("id") == "manifest")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_dist(root)
+            (root / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts" / "frozen_artifact.py", root / "scripts")
+            inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\nbase64() {{ return 1; }}\n"
+            env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2", VERSION="3.9.1-snapshot.7.gabc",
+                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+            result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("manifest_base64", (root / "outputs").read_text())
+
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_smoke_checks_the_original_manifest_before_running_binaries(self):
         freeze, smoke = self.jobs["freeze"], self.jobs["artifact-smoke"]
@@ -981,25 +998,64 @@ class Workflow(unittest.TestCase):
         for key in self.KEYS:
             self.assertEqual(guard["env"][key], "${{ secrets." + key + " }}")
             self.assertEqual(build["env"][key], "${{ " + main_push + " && secrets." + key + " || '' }}")
-        for step in steps:
-            if step not in (guard, build):
-                self.assertNotIn("secrets.", json.dumps(step))
+        self.assertEqual(self.other_secret_uses(self.jobs["freeze"]), [])
+
+    def other_secret_uses(self, freeze):
+        """Every mention of secrets in the job except the three public keys, in the two steps and the exact
+        main-push expressions they are allowed in. Any other spelling, place or name is left over."""
+        rest = copy.deepcopy(freeze)
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        for name, value in (("Verify the embedded public keys", "${{ secrets.%s }}"),
+                            ("Build the public targets once", "${{ " + main_push + " && secrets.%s || '' }}")):
+            step = next(s for s in rest["steps"] if s.get("name") == name)
+            for key in self.KEYS:
+                if step["env"].get(key) == value % key:
+                    del step["env"][key]
+        return re.findall(r"secrets.{0,40}", json.dumps(rest), re.I)
+
+    def test_any_other_use_of_a_secret_in_the_freeze_is_noticed(self):
+        # naming the allowed keys is not enough; where and how they are read matters too.
+        def step(job, name):
+            return next(s for s in job["steps"] if s.get("name") == name)
+        build, guard = "Build the public targets once", "Verify the embedded public keys"
+        leaks = {
+            "job env": lambda j: j.update(env={"X": "${{ secrets.LICENSE_PUBLIC_KEY }}"}),
+            "extra build env": lambda j: step(j, build)["env"].update(X="${{ secrets.RELEASE_KEYRING_HEX }}"),
+            "ungated build key": lambda j: step(j, build)["env"].update(RULES_KEYRING_HEX="${{ secrets.RULES_KEYRING_HEX }}"),
+            "in a script": lambda j: step(j, guard).update(run="echo ${{ secrets.LICENSE_PUBLIC_KEY }}"),
+            "bracket": lambda j: step(j, build)["env"].update(X="${{ secrets['SIGNING_KEY'] }}"),
+            "upper case": lambda j: step(j, guard)["env"].update(X="${{ SECRETS.SIGNING_KEY }}"),
+            "all of them": lambda j: j["steps"].append({"run": "echo '${{ toJSON(secrets) }}'"}),
+        }
+        for name, leak in leaks.items():
+            with self.subTest(leak=name):
+                job = copy.deepcopy(self.jobs["freeze"])
+                leak(job)
+                self.assertNotEqual(self.other_secret_uses(job), [])
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_a_main_build_refuses_a_missing_or_malformed_key(self):
         guard = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Verify the embedded public keys")
-        key = "ab" * 32
-        good = {"LICENSE_PUBLIC_KEY": key, "RULES_KEYRING_HEX": f"{key},{'cd' * 32}", "RELEASE_KEYRING_HEX": key}
+        key, rules, release = "ab" * 32, "cd" * 32, "ef" * 32
+        good = {"LICENSE_PUBLIC_KEY": key, "RULES_KEYRING_HEX": f"{rules},{'01' * 32}", "RELEASE_KEYRING_HEX": f"{release},{'23' * 32}"}
 
         def check(**change):
             return subprocess.run(["bash", "-c", guard["run"]], env={**os.environ, **good, **change},
                                   capture_output=True).returncode
         self.assertEqual(check(), 0)
         for name in self.KEYS:
-            for bad in ("", key[:-1], key + "0", "zz" * 32, key + ",", "," + key, key + "\n" + key):
+            new = "45" * 32
+            for bad in ("", new[:-1], new + "0", "zz" * 32, new + ",", "," + new, new + "\n" + new):
                 with self.subTest(name=name, bad=bad):
                     self.assertNotEqual(check(**{name: bad}), 0)
+        self.assertEqual(check(**{name: "45" * 32 for name in self.KEYS[:1]}), 0)
         self.assertNotEqual(check(LICENSE_PUBLIC_KEY=f"{key},{key}"), 0)
+        # no key may serve two purposes, in any position or letter case.
+        for change in ({"RULES_KEYRING_HEX": f"{rules},{key.upper()}"}, {"RELEASE_KEYRING_HEX": f"{release},{key}"},
+                       {"RELEASE_KEYRING_HEX": rules}, {"RELEASE_KEYRING_HEX": f"{release},{('01' * 32)}"},
+                       {"RELEASE_KEYRING_HEX": rules.upper()}):
+            with self.subTest(shared=change):
+                self.assertNotEqual(check(**change), 0)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux gate tools")
     def test_the_gate_keeps_the_accepted_manifest_beside_the_record(self):
@@ -1029,7 +1085,7 @@ class Workflow(unittest.TestCase):
             "schema": 1, "commit": COMMIT, "run_id": "100", "run_attempt": "2", "freeze_attempt": "1",
             "artifact_id": 5, "artifact_digest": "sha256:" + digest, "manifest_sha256": good["MANIFEST_SHA256"]}, manifest))
         changed = base64.b64encode(manifest + b" ").decode()
-        for change in ({"FROZEN_ID": ""}, {"FROZEN_ID": "x"}, {"FROZEN_DIGEST": ""}, {"FROZEN_DIGEST": "x"},
+        for change in ({"FROZEN_ID": ""}, {"FROZEN_ID": "x"}, {"FROZEN_ID": "0"}, {"FROZEN_ID": "05"}, {"FROZEN_ATTEMPT": "01"}, {"FROZEN_DIGEST": ""}, {"FROZEN_DIGEST": "x"},
                        {"FROZEN_ATTEMPT": ""}, {"MANIFEST_SHA256": ""}, {"MANIFEST_SHA256": "0" * 64},
                        {"MANIFEST_BASE64": ""}, {"MANIFEST_BASE64": changed}, {"MANIFEST_BASE64": "%%%"}):
             with self.subTest(change=change):

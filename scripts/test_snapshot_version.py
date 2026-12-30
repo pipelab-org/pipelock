@@ -16,6 +16,9 @@ SCRIPT = pathlib.Path(__file__).resolve().parent / "snapshot-version.sh"
 def order(version):
     """SemVer precedence for X.Y.Z and X.Y.Z-pre: numbers compare as numbers and sort below words."""
     core, _, pre = version.partition("-")
+    for number in [*core.split("."), *(p for p in pre.split(".") if p.isdigit())]:
+        if number != str(int(number)):
+            raise ValueError(f"{version}: SemVer refuses the leading zero in {number}")
     parts = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")] if pre else []
     return [int(n) for n in core.split(".")], not pre, parts
 
@@ -27,6 +30,7 @@ class SnapshotVersion(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
+        self.commits = 0
         self.git("init", "-q", ".")
 
     def git(self, *args, cwd=None):
@@ -37,7 +41,9 @@ class SnapshotVersion(unittest.TestCase):
                               capture_output=True, text=True).stdout.strip()
 
     def commit(self, *tags):
-        self.git("commit", "-q", "--allow-empty", "-m", "change")
+        # A number in the message keeps two commits made in one second from being the same commit.
+        self.commits += 1
+        self.git("commit", "-q", "--allow-empty", "-m", f"change {self.commits}")
         for tag in tags:
             self.git("tag", "-a", tag, "-m", tag)
 
@@ -83,14 +89,51 @@ class SnapshotVersion(unittest.TestCase):
         self.commit("v3.9.1-preview.202612291712", "v3.10.0-rc.1", "verifier-v9.9.9", "v4")
         self.assertTrue(self.version().startswith("3.9.1-snapshot.2."))
 
+    def test_merging_an_older_hotfix_release_never_lowers_the_version(self):
+        self.commit("v3.9.0")
+        self.git("branch", "release")
+        self.commit("v3.10.0")
+        self.commit()
+        before = self.version()
+        self.assertTrue(before.startswith("3.10.1-snapshot."))
+        main = self.git("symbolic-ref", "--short", "HEAD")
+        self.git("checkout", "-q", "release")
+        self.commit("v3.9.1")
+        self.git("checkout", "-q", main)
+        self.git("merge", "-q", "--no-ff", "-m", "bring the hotfix back", "release")
+        merged = self.version()
+        self.commit()
+        self.assertGreater(order(merged), order(before))
+        self.assertGreater(order(self.version()), order(merged))
+
+    def test_the_highest_tag_wins_whatever_its_kind_or_place(self):
+        self.commit("v3.9.0")
+        self.git("tag", "v3.10.0")  # lightweight, on the same commit as an annotated tag
+        self.assertTrue(self.version().startswith("3.10.1-snapshot.1."))
+        self.commit("v3.2.0")
+        self.assertTrue(self.version().startswith("3.10.1-snapshot.2."))
+
+    def test_a_malformed_tag_is_ignored_and_never_stops_the_build(self):
+        self.commit("v3.9.0")
+        self.commit("v3.9.0.1", "v3.09.5", "v03.10.0", "v3.10", "v3.10.0x", "vv3.11.0")
+        self.assertTrue(self.version().startswith("3.9.1-snapshot.2."))
+
+    def test_an_unmerged_tag_does_not_count(self):
+        self.commit("v3.9.0")
+        main = self.git("symbolic-ref", "--short", "HEAD")
+        self.git("checkout", "-q", "-b", "other")
+        self.commit("v4.0.0")
+        self.git("checkout", "-q", main)
+        self.assertTrue(self.version().startswith("3.9.1-snapshot.1."))
+
     def test_refuses_without_a_stable_tag(self):
         self.commit("v3.10.0-rc.1")
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
 
-    def test_refuses_a_malformed_tag(self):
-        self.commit("v3.9.0.1")
+    def test_refuses_when_only_malformed_tags_exist(self):
+        self.commit("v3.9.0.1", "v3.09.0")
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
