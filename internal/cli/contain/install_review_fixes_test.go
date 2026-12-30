@@ -356,16 +356,13 @@ func plantResolvableDefaultTools(t *testing.T, env *installEnv, names ...string)
 		_, ok := targets[path]
 		return ok
 	}
+	// Filter only the default tool names. Preflight also needs to check
+	// unrelated executables such as /bin/bash in the same directories.
+	hideDefaultTools(env)
 	origStat := env.stat
 	env.stat = func(path string) (os.FileInfo, error) {
 		if _, ok := targets[path]; ok {
 			return fakeFileInfo{mode: 0o755}, nil
-		}
-		if strings.HasPrefix(path, "/home/"+env.agentUserName+"/.local/bin/") ||
-			strings.HasPrefix(path, "/usr/local/bin/") ||
-			strings.HasPrefix(path, "/usr/bin/") ||
-			strings.HasPrefix(path, "/bin/") {
-			return nil, os.ErrNotExist
 		}
 		return origStat(path)
 	}
