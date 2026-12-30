@@ -6,12 +6,105 @@ package contain
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 )
+
+func TestInstallOperatorHomeNotice(t *testing.T) {
+	const (
+		base     = "forward_proxy: {enabled: true}\nmetrics_listen: 127.0.0.1:9091\n"
+		enforced = "containment: {filesystem: {mode: enforce}}\n"
+		oldHome  = "/srv/reports"
+		warning  = "Registered tools cannot start"
+	)
+	previous := resolveOperatorHome
+	t.Cleanup(func() { resolveOperatorHome = previous })
+	for _, tc := range []struct {
+		name, home, resolved, source, installed string
+		want                                    string
+	}{
+		{name: "fresh default", home: oldHome, source: base, want: warning},
+		{name: "explicit", home: oldHome, source: base + enforced, want: warning},
+		{name: "link outside", home: "/home/operator", resolved: oldHome, source: base, want: warning},
+		{name: "link inside", home: "/home/operator", resolved: "/home/reports", source: base},
+		{name: "original outside", home: oldHome, resolved: "/home/operator", source: base, want: warning},
+		{name: "installed", home: oldHome, installed: base + enforced, want: warning},
+		{name: "inherit enforcement", home: oldHome, source: base, installed: base + enforced, want: warning},
+		{name: "retain older setting", home: oldHome, source: base, installed: base},
+		{name: "no profile", home: oldHome, installed: base},
+		{name: "explicit off", home: oldHome, source: base + "containment: {filesystem: {mode: off}}\n", installed: base + enforced},
+		{name: "blank", home: oldHome, source: base + "containment: {filesystem: {mode: null}}\n"},
+		{name: "root", home: "/root", source: base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			writePreflightToolsList(t, env)
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				u, err := lookup(name)
+				if name == env.operatorUser && err == nil {
+					u.HomeDir = tc.home
+				}
+				return u, err
+			}
+			resolveOperatorHome = func(string) (string, error) {
+				if tc.resolved == "" {
+					return "", os.ErrNotExist
+				}
+				return tc.resolved, nil
+			}
+			var opts installOpts
+			if tc.installed != "" {
+				mustWriteFile(t, managedPipelockConfigPath(env), tc.installed)
+			}
+			if tc.source != "" {
+				opts.configSource = writePreflightConfig(t, "reports.yaml", tc.source)
+			}
+			for _, dry := range []bool{true, false} {
+				out.Reset()
+				opts.dryRun = dry
+				if err := runInstall(t.Context(), env, opts); err != nil {
+					t.Fatalf("dry run %t: %v", dry, err)
+				}
+				got := out.String()
+				if tc.want == "" {
+					if strings.Contains(got, warning) {
+						t.Fatalf("unexpected home warning, dry run %t: %s", dry, got)
+					}
+				} else if strings.Count(got, tc.want) != 1 || !strings.Contains(got, "--operator-user") || !strings.Contains(got, oldHome) {
+					t.Errorf("missing or repeated operator home guidance, dry run %t", dry)
+				}
+				if dry {
+					assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+				}
+			}
+		})
+	}
+}
+
+func TestInstallOperatorHomeUnknown(t *testing.T) {
+	env, _, out := newPreflightInstallEnv(t)
+	previous := resolveOperatorHome
+	t.Cleanup(func() { resolveOperatorHome = previous })
+	resolveOperatorHome = func(string) (string, error) { return "", os.ErrPermission }
+	reportInstallOperatorHome(env, installOpts{}, nil, config.ContainmentFilesystem{Mode: config.ContainmentFilesystemModeEnforce})
+	if !strings.Contains(out.String(), "[DEFERRED] Cannot resolve the home") || strings.Contains(out.String(), "[WARN]") {
+		t.Fatalf("unresolved home: %s", out.String())
+	}
+
+	out.Reset()
+	env.stat = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+	reportInstallOperatorHome(env, installOpts{configSource: "reports.yaml"}, []byte("mode: balanced\n"), config.ContainmentFilesystem{})
+	if !strings.Contains(out.String(), "[DEFERRED] Cannot determine whether filesystem enforcement") || strings.Contains(out.String(), "[WARN]") {
+		t.Fatalf("unreadable installation: %s", out.String())
+	}
+}
 
 func TestApplyFreshFilesystemDefault(t *testing.T) {
 	env, _, _ := newFakeEnv(t)

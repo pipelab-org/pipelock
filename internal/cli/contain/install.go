@@ -78,6 +78,11 @@ Creates the pipelock-proxy and pipelock-agent system users and installs a
 system service, nftables owner-match rules, wrapper scripts, a sudoers
 entry and the combined CA bundle.
 
+With filesystem enforcement, registered tools can start only if the
+operator's home and its resolved path are under /home or /root. A fresh
+install enables this restriction when the mode is omitted. Check the
+preview for the account you selected with --operator-user.
+
 If the system service runs or would start under a different account, name
 that account with --replace-proxy-user. This also applies when the service
 is stopped. Use --dry-run to see which accounts would change.
@@ -260,7 +265,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		// or directories for a service that cannot start.
 		return cliutil.ExitCodeError(cliutil.ExitConfig, missingManagedPipelockConfigError(target.unitPath))
 	}
-	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts, opts.dryRun); err != nil {
+	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts, true); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 	if err := preflightInstallNFTRules(ctx, env, target.checkPath); err != nil {
@@ -2444,13 +2449,13 @@ func missingManagedPipelockConfigError(path string) error {
 
 // General config validation permits fetch-only operation. Containment needs
 // forwarding because its clients use CONNECT and absolute-URI requests.
-func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts, reportCopies bool) error {
+func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts, initial bool) error {
 	data, err := env.readFile(checkPath)
 	if err != nil {
 		return fmt.Errorf("contain install config preflight failed for %s: read config: %w; refusing config promotion, binary installation, service restart, or nftables loading", displayPath, err)
 	}
 	if opts.configSource != "" {
-		data, err = previewContainWritablePaths(env, opts.configSource, data, reportCopies)
+		data, err = previewContainWritablePaths(env, opts.configSource, data, initial && opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("contain install config preflight failed for %s: parse config for migration preview: %w", displayPath, err)
 		}
@@ -2473,6 +2478,9 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	if err := requireContainWritePaths(env, cfg, displayPath, opts.dryRun); err != nil {
 		return err
 	}
+	if initial {
+		reportInstallOperatorHome(env, opts, data, cfg.Containment.Filesystem)
+	}
 	// An all-interface host listener can occupy another loopback address
 	// even though the private network uses 127.0.0.1.
 	env.plannedProxyListen = cfg.FetchProxy.Listen
@@ -2480,6 +2488,46 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	env.recorderConfigured = cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != ""
 	env.receiptFormat = cfg.FlightRecorder.ReceiptFormat
 	return nil
+}
+
+// A system service can start even when the operator's tools cannot. Report
+// the launch restriction before setup changes the host. The launcher still
+// checks the actual home and filesystem profile on every invocation.
+func reportInstallOperatorHome(env *installEnv, opts installOpts, data []byte, profile config.ContainmentFilesystem) {
+	if profile.Mode == config.ContainmentFilesystemModeOff {
+		return
+	}
+	home, err := operatorHomeDir(env)
+	if err == nil && refuseUnsupportedOperatorHome(home) == nil {
+		home, err = resolveOperatorHome(home)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && refuseUnsupportedOperatorHome(home) == nil) {
+			return
+		}
+	}
+	// Only a source without an explicit mode can inherit enforcement. Use
+	// the staging decision without printing the install message twice.
+	if opts.configSource != "" && profile.Mode == "" {
+		preview := *env
+		preview.out = io.Discard
+		candidate, modeErr := applyFreshFilesystemDefault(&preview, data)
+		var planned struct {
+			Containment config.ContainmentConfig `yaml:"containment"`
+		}
+		if modeErr != nil || yaml.Unmarshal(candidate, &planned) != nil {
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] Cannot determine whether filesystem enforcement will hide the operator's home. Check the installed settings and run a registered tool as the operator.")
+			return
+		}
+		profile = planned.Containment.Filesystem
+	}
+	if profile.EffectiveMode() != config.ContainmentFilesystemModeEnforce {
+		return
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(env.out, "  [DEFERRED] Cannot resolve the home directory for %s. Check that it resolves under /home or /root before launching a registered tool.\n", env.operatorUser)
+		return
+	}
+	_, _ = fmt.Fprintf(env.out, "  [WARN] Registered tools cannot start for %s. Filesystem enforcement cannot hide the operator home %q. "+
+		"Check --operator-user. The home and its resolved path must be under /home or /root.\n", env.operatorUser, home)
 }
 
 // pipelockConfigPreflightTargetFor resolves which config path preflight checks

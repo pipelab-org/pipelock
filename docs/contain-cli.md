@@ -256,6 +256,8 @@ The two services can have the same name, `pipelock.service`, and different setti
 
 Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
 
+**Check the operator's home.** A fresh installation turns on [filesystem enforcement](#filesystem-confinement) when you omit the mode. The operator's home and the path it resolves to must both be under `/home` or `/root`. For example, a system service can start while registered tools refuse to launch for an operator whose home is `/srv/reports`. Check the account selected by `--operator-user` in the preview. If the account is correct, it needs a supported home to launch tools with enforcement.
+
 Run the preview as root so it can read the firewall rules. If that check fails, the preview exits 2 before checking which proxy changes need permission. Keep `--dry-run`, the same operator and the same settings when retrying.
 
 A preview without root can defer some later checks. For example, it may lack access to a private directory or a directory on sudo's `secure_path`. It marks these checks `[DEFERRED]` and the installer repeats them before making changes.
