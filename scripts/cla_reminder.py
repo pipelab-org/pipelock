@@ -28,9 +28,7 @@ MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FIRST_ASK = timedelta(hours=24)
 SECOND_ASK = timedelta(days=7)
 MAX_ASKS = 2
-# "Please sign the CLA" is an ask. "Your CLA is signed" isn't.
-ASK = re.compile(r"\bsign\b", re.IGNORECASE)
-AGREEMENT = re.compile(r"\bCLA\b|\bagreement\b", re.IGNORECASE)
+MENTION = re.compile(r"\bCLA\b|contributor license agreement", re.IGNORECASE)
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 
 FIRST = (
@@ -68,7 +66,10 @@ def awaiting_signature(pull: dict, statuses: list[dict], repo: str) -> bool:
 
 
 def earlier_asks(comments: list[dict]) -> list[datetime]:
-    """Our own marked comments, plus any maintainer comment in the conversation asking for the signature."""
+    """Our own marked comments, plus any maintainer comment in the conversation that mentions the CLA.
+
+    Any mention counts, whatever it says. Guessing at wording would nag someone a person already told.
+    """
     asks = []
     for comment in comments:
         body = comment["body"] or ""
@@ -80,7 +81,7 @@ def earlier_asks(comments: list[dict]) -> list[datetime]:
             comment["author_association"] in MAINTAINERS
             and user.get("type") != "Bot"
             and login.lower() != "claassistant"
-            and bool(ASK.search(body) and AGREEMENT.search(body))
+            and bool(MENTION.search(body))
         )
         if ours or maintainer:
             asks.append(when(comment["created_at"]))
@@ -120,10 +121,15 @@ def commit_statuses(repo: str, sha: str) -> list[dict]:
     return statuses
 
 
-def still_waiting(repo: str, number: int) -> bool:
-    """Read the pull request again right before posting, in case of a push or a signature since the list."""
+def message_due(repo: str, number: int, now: datetime) -> str | None:
+    """Decide from one fresh read of the pull request, its CLA status and its comments, in that order."""
     pull = gh(f"repos/{repo}/pulls/{number}")
-    return eligible_pull(pull, repo) and awaiting_signature(pull, commit_statuses(repo, pull["head"]["sha"]), repo)
+    if not eligible_pull(pull, repo):
+        return None
+    if not awaiting_signature(pull, commit_statuses(repo, pull["head"]["sha"]), repo):
+        return None
+    comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    return next_message(pull, earlier_asks(comments), repo, now)
 
 
 def error_detail(error: Exception) -> str:
@@ -142,18 +148,11 @@ def run(repo: str, post: bool, now: datetime) -> int:
         try:
             if not eligible_pull(listed, repo):
                 continue
-            statuses = commit_statuses(repo, listed["head"]["sha"])
-            if not awaiting_signature(listed, statuses, repo):
-                continue
-            message = next_message(
-                listed, earlier_asks(pages(f"repos/{repo}/issues/{number}/comments?per_page=100")), repo, now
-            )
+            message = message_due(repo, number, now)
             if message is None:
-                print(f"#{number}: waiting for a signature, nothing due")
+                print(f"#{number}: nothing due")
             elif not post:
                 print(f"#{number}: would post\n{message}")
-            elif not still_waiting(repo, number):
-                print(f"#{number}: changed while we looked, nothing posted")
             else:
                 gh("--method", "POST", f"repos/{repo}/issues/{number}/comments", "--input", "-",
                    stdin=json.dumps({"body": message}))

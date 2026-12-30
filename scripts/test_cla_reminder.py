@@ -77,19 +77,21 @@ class Decide(unittest.TestCase):
             comment("2026-01-08T00:00:00Z", "Nice declarative code", "maintainer", "OWNER", "User"),
             comment("2026-01-09T00:00:00Z", "Please sign the CLA", None, "MEMBER"),
             comment("2026-01-11T00:00:00Z", "Thanks, your CLA is already signed", "maintainer", "OWNER", "User"),
-            comment("2026-01-12T00:00:00Z", "Please sign the agreement linked above", "maintainer", "OWNER", "User"),
+            comment("2026-01-12T00:00:00Z", "Please finish the contributor license agreement", "maintainer", "OWNER", "User"),
             comment("2026-01-10T00:00:00Z", "Please sign the CLA", "helper[bot]", "COLLABORATOR", "Bot"),
         ])
-        self.assertEqual([a.day for a in asks], [2, 3, 9, 12])
+        self.assertEqual([a.day for a in asks], [2, 3, 9, 11, 12])
 
 
 class Run(unittest.TestCase):
     def run_with(self, comments, *, post=True, status="pending", fail=(), status_pages=None, pulls=None, fresh=None):
         posted = []
         status_calls = []
+        self.reads = []
 
         def gh(*args, stdin=None):
             path = next(a for a in args if a.startswith("repos/"))
+            self.reads.append("POST" if "POST" in args else path.split("?")[0].split("/")[-1])
             if any(part in path for part in fail):
                 raise subprocess.CalledProcessError(
                     1, "gh", stderr="gh: Resource not accessible by integration (HTTP 403)\n"
@@ -143,12 +145,20 @@ class Run(unittest.TestCase):
         self.assertEqual(codes, [0] * 6)
         self.assertEqual(extra, [])
 
-    def test_a_push_signature_or_close_while_looking_posts_nothing(self):
+    def test_the_post_follows_one_fresh_read_with_comments_last(self):
+        self.run_with([])
+        first = self.reads.index("POST")
+        self.assertEqual(self.reads[first - 3:first + 1], ["7", "status", "comments", "POST"])
+        # A maintainer's request that lands before that comment read uses up the last ask.
+        asked = [comment("2026-01-02T00:00:00Z", cla.MARKER), comment("2026-01-09T12:00:00Z", "Please sign the CLA", "m", "MEMBER", "User")]
+        self.assertEqual(self.run_with(asked)[1], [])
+
+    def test_a_signed_push_close_or_draft_since_the_list_posts_nothing(self):
         for fresh in (pull(head={"sha": "f" * 40, "repo": {"full_name": "new-person/project"}}),
                       pull(state="closed"), pull(draft=True)):
             codes, posted, _, out = self.run_with([], fresh=fresh)
             self.assertEqual((codes, posted), ([0] * 6, []))
-            self.assertIn("nothing posted", out)
+            self.assertIn("nothing due", out)
         codes, posted, _, _ = self.run_with([], fail=("/pulls/7",))
         self.assertEqual(posted, [])
         self.assertTrue(all(codes))
