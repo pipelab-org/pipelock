@@ -58,7 +58,7 @@ func targetUnixSocketFilter() []unix.SockFilter {
 		bpfRet(unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)),
 		bpfJumpEq(unix.SYS_SOCKET, 0, 3),
 		bpfLoad(offsetArgs0),
-		bpfJumpEq(unix.AF_UNIX, 0, 1),
+		bpfJumpEq(unix.AF_UNIX, 0, 7),
 		bpfRet(unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)),
 		bpfJumpEq(unix.SYS_SOCKETPAIR, 0, 5),
 		bpfLoad(offsetArgs0 + 8),
