@@ -376,7 +376,7 @@ func encodedGapTokenLen(text string, i int) (int, bool) {
 				return 2, true
 			case 'u', 'U':
 				if text[i+1] == 'u' && i+6 <= len(text) {
-					if v, ok := parseHexUint(text[i+2 : i+6]); ok && opaqueGapRune(rune(v)) {
+					if v, ok := parseHexUint(text[i+2 : i+6]); ok && opaqueGapRune(rune(v)) { // #nosec G115 -- four hex digits
 						return 6, true
 					}
 				}
@@ -449,7 +449,7 @@ func parsePrefixedHexByte(text string, pos int, prefix byte) (next int, b byte, 
 	if !ok {
 		return 0, 0, false
 	}
-	return p + 2, byte(v), true
+	return p + 2, byte(v), true // #nosec G115 -- two hex digits
 }
 
 // htmlNamedEntityMax is the longest HTML5 name. The decoder and this cut share it
