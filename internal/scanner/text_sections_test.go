@@ -526,6 +526,44 @@ func TestSectionsUnfinishedEveryTime(t *testing.T) {
 	}
 }
 
+// Matching the unread tail must not glue the two views, or one view to itself.
+func TestSectionStopDoesNotInventATokenAtTheJoin(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := WithSectionStops(t.Context())
+	sectionStopsFrom(ctx).Store(sectionStops)
+	head := strings.Repeat("A", 36)
+	tail := "gh" + "p_"
+	text := head + "\n" + sectionProse(sectionRandom(61), 200<<10) + "\n" + tail
+	cards := tail + "\n" + sectionProse(sectionRandom(62), 200<<10) + "\n" + head
+	if slices.Contains(sectionNames(TextDLPResult{Matches: s.MatchTextAsWritten(text)}), "GitHub Token") ||
+		slices.Contains(sectionNames(TextDLPResult{Matches: s.MatchTextAsWritten(cards)}), "GitHub Token") {
+		t.Fatal("a single view already holds a GitHub token")
+	}
+	if got := s.ScanJoinedTextForDLP(ctx, text, text); slices.Contains(sectionNames(got), "GitHub Token") {
+		t.Fatal("reading one view twice invented a GitHub token")
+	}
+	if got := s.ScanJoinedTextForDLP(ctx, text, cards); slices.Contains(sectionNames(got), "GitHub Token") {
+		t.Fatal("joining the two views invented a GitHub token")
+	}
+}
+
+// A string left unread after the cap still has its card view matched as written.
+func TestSectionStopStillReadsTheCardView(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := WithSectionStops(t.Context())
+	sectionStopsFrom(ctx).Store(sectionStops)
+	text := sectionProse(sectionRandom(63), 400)
+	token := "gh" + "p_" + strings.Repeat("B", 36)
+	cards := "id " + token + "\n" + text
+	if slices.Contains(sectionNames(TextDLPResult{Matches: s.MatchTextAsWritten(text)}), "GitHub Token") {
+		t.Fatal("the plain view already holds a GitHub token")
+	}
+	got := s.ScanBodyFieldForDLP(ctx, text, cards)
+	if !slices.Contains(sectionNames(got), "GitHub Token") || !limitedByDecoding(got) {
+		t.Fatalf("card view: %v", sectionNames(got))
+	}
+}
+
 // After enough of them the rest is not decoded, but still matched as written.
 func TestSectionsStopDecodingHostileText(t *testing.T) {
 	s := cleanMemoScanner(t, nil)

@@ -769,7 +769,11 @@ func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string
 	}
 	stops := sectionStopsFrom(ctx)
 	if stops.Load() >= sectionStops && len(text) >= sectionStopBytes {
-		return s.finishSections(ctx, append(s.MatchTextAsWritten(text), uninspectableEncodedContentMatch()), nil, opts)
+		found := s.MatchTextAsWritten(text)
+		if cardView != text {
+			found = append(found, s.MatchTextAsWritten(cardView)...)
+		}
+		return s.finishSections(ctx, append(found, uninspectableEncodedContentMatch()), nil, opts)
 	}
 	fieldCtx, warn := BufferDLPWarnings(scanCtx)
 	result := s.ScanRequestFieldForDLP(fieldCtx, text, cardView)
@@ -873,8 +877,13 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 		}
 	}
 	if stops.Load() >= sectionStops {
-		// Some sections were not decoded. Read all of it at least as it is written.
-		matches = append(matches, s.MatchTextAsWritten(text+cardView)...)
+		// Some sections were not decoded. Read each view as it is written.
+		// Joining the views, or a view to itself, builds a credential that
+		// neither one holds.
+		matches = append(matches, s.MatchTextAsWritten(text)...)
+		if cardView != text {
+			matches = append(matches, s.MatchTextAsWritten(cardView)...)
+		}
 	}
 	result := s.finishSections(ctx, matches, informational, opts)
 	if incomplete || ctx.Err() != nil {
