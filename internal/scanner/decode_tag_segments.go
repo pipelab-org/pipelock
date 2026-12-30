@@ -138,7 +138,7 @@ func (w *tagSegmentWalk) next() (hidden, ordinary []tagSegment) {
 
 // expand decodes one segment. It reports false when the allowance ends the walk.
 func (w *tagSegmentWalk) expand(segment tagSegment) bool {
-	if scanContextDone(w.opts.mode.ctx) {
+	if requestDecodeStopped(w.opts.mode.ctx) {
 		w.hiddenCut = true
 		return false
 	}

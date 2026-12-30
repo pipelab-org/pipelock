@@ -299,7 +299,7 @@ func (s *Scanner) ScanURLCoreFloorWithContext(ctx context.Context, rawURL string
 		// The text scan's decoding stopped at an inspection bound, so the URL was
 		// not fully inspected even though it does not parse.
 		if decodes.inspectionIncomplete() {
-			return decodes.urlInspectionResult()
+			return urlInspectionLimitResult(decodes.compressionIssue)
 		}
 		// Parsing a different URL component must not discard recoverable
 		// query credentials or a credential split across userinfo. Inspection
@@ -2410,7 +2410,7 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	}
 	candidates := nestedURLCandidatesWithDecodes(nativeOAuthNestedTarget(ctx, parsed).RawQuery, s.maxURLLength, &decodes)
 	if !decodes.inbound && decodes.inspectionIncomplete() {
-		return decodes.urlInspectionResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 	if len(candidates) == 0 {
 		return Result{Allowed: true}
@@ -4371,7 +4371,7 @@ type decodeBudgetMode struct {
 }
 
 func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decodeBudgetMode, sources *keywordDecodeSources) ([]decodedResult, bool) {
-	if scanContextDone(mode.ctx) {
+	if requestDecodeStopped(mode.ctx) {
 		return nil, false
 	}
 	if s == "" {
@@ -4431,7 +4431,7 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 	// differs. The first part already expanded those texts' other layers.
 	var roots []decodedResult
 	for i := -1; i < len(collected); i++ {
-		if scanContextDone(opts.mode.ctx) {
+		if requestDecodeStopped(opts.mode.ctx) {
 			return collected, false
 		}
 		text := s
@@ -4499,7 +4499,7 @@ type decodeStepOptions struct {
 }
 
 func decodeEncodingsOnceInto(out []decodedResult, s string, opts decodeStepOptions) ([]decodedResult, bool) {
-	if scanContextDone(opts.ctx) {
+	if requestDecodeStopped(opts.ctx) {
 		return out, false
 	}
 	minPrefix, withHTML, includeURL := opts.minPrefix, opts.withHTML, opts.includeURL
@@ -4679,7 +4679,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// A configured content finding must not hide an exhausted outbound walk
 	// from callers that release ordinary findings under warn or audit policy.
 	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-		return decodes.urlInspectionResult(), warnMatches
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
 	for _, target := range targets {
 		if target.text == "" {
@@ -4883,7 +4883,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// runs. Views first decoded here (configured-pattern targets, query
 	// subsequences) can still reach a bound, and are refused the same way.
 	if decodes.inspectionIncomplete() {
-		return decodes.urlInspectionResult(), warnMatches
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
 
 	return Result{Allowed: true}, deduplicateWarnMatches(warnMatches)
@@ -5391,7 +5391,7 @@ func (s *Scanner) checkSecretsInURLWithDecodes(secrets []string, parsed *url.URL
 		}
 
 		if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-			return decodes.urlInspectionResult()
+			return urlInspectionLimitResult(decodes.compressionIssue)
 		}
 		hits := newKnownValueWindowHits(texts)
 		for _, secret := range secrets {
@@ -5483,7 +5483,7 @@ func (s *Scanner) knownPrefixPatternResult(parsed *url.URL, decodes *decodingMem
 func (s *Scanner) checkCanaryInURLWithDecodes(parsed *url.URL, decodes *decodingMemo) Result {
 	matches := s.scanCanaryTextWithDecodes(parsed.String(), decodes)
 	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-		return decodes.urlInspectionResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 	if len(matches) > 0 {
 		m := matches[0]
@@ -8334,7 +8334,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 	complete := true
 	// admit records one view and reports whether the walk may continue.
 	admit := func(d decodedResult) (added, more bool) {
-		if scanContextDone(opts.ctx) {
+		if requestDecodeStopped(opts.ctx) {
 			complete = false
 			return false, false
 		}
@@ -8368,7 +8368,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 	views := scratch[:0]
 	head := 0
 	for ; head < len(queue) && len(out) < decodeLimitsFor(opts.ctx).candidates && consumed < decodeLimitsFor(opts.ctx).bytes; head++ {
-		if scanContextDone(opts.ctx) {
+		if requestDecodeStopped(opts.ctx) {
 			return out, false
 		}
 		var stepComplete bool

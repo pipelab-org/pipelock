@@ -1874,16 +1874,6 @@ func (m *decodingMemo) inspectionLimitReached() bool {
 	return m != nil && (m.incomplete || (!m.inbound || !m.urlAccounting) && m.compressionIssue.refuses(m.scanCtx))
 }
 
-func (m *decodingMemo) urlInspectionResult() Result {
-	if m != nil && m.decodeStopped && !m.inspectionLimitReached() {
-		return Result{Allowed: false, Reason: "request context cancelled", Scanner: ScannerContext, Hint: HintForScanner(ScannerContext)}
-	}
-	if m == nil {
-		return urlInspectionLimitResult(compressionIssue{})
-	}
-	return urlInspectionLimitResult(m.compressionIssue)
-}
-
 // decodeHTML is decodeHTMLEntities that records a chain left undecoded at the
 // pass limit.
 func (m *decodingMemo) decodeHTML(text string) string {
@@ -1970,7 +1960,7 @@ func (m *decodingMemo) recordDecode(result memoDecode) {
 	if !result.complete {
 		// A canceled walk read no further content. Keep an earlier bound, but
 		// do not invent a content-limit finding from the interruption itself.
-		if m.terminalCanceled() {
+		if requestDecodeStopped(m.scanCtx) {
 			m.decodeStopped = true
 		} else {
 			m.incomplete = true

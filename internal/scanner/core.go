@@ -1070,7 +1070,7 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// Content findings above take precedence. A URL whose decoding stopped at
 	// a work bound was not fully inspected, and the floor refuses it.
 	if decodes.inspectionIncomplete() || !urlPercentDecodeConverges(parsed) {
-		return decodes.urlInspectionResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 
 	return Result{Allowed: true}

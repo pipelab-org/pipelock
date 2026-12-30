@@ -34,6 +34,12 @@ func requestBodyDecode(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(requestDecodeBudgetKey{}) == true
 }
 
+// requestDecodeStopped reports that an expanded walk should end early. Ordinary
+// walks are short, so they finish and keep what they find after a caller leaves.
+func requestDecodeStopped(ctx context.Context) bool {
+	return requestBodyDecode(ctx) && scanContextDone(ctx)
+}
+
 type decodeLimits struct{ candidates, bytes int }
 
 func decodeLimitsFor(ctx context.Context) decodeLimits {

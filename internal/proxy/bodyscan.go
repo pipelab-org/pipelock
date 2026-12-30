@@ -1108,7 +1108,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		}
 		// Early returns can skip the final DLP context check. A cancellation
 		// during later processing cannot undo a completed DLP inspection.
-		if !dlpFinished && ctx.Err() != nil {
+		input.ended = !dlpFinished && ctx.Err() != nil
+		if input.ended {
 			observed.incomplete = true
 		}
 		observed.found = observed.found || len(audienceAllows) > 0

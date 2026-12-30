@@ -35,7 +35,7 @@ func TestDecodeWalkCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			counted := &cancelAfterDecodeChecks{Context: ctx, cancel: cancel, left: checks}
 			views, complete := decodeEncodingsForScan(text, true, 0, decodeBudgetMode{
-				ctx: counted, inbound: inbound, reportWorkLimits: true, skipCompression: true,
+				ctx: WithRequestBodyDecodeBudget(counted), inbound: inbound, reportWorkLimits: true, skipCompression: true,
 			}, nil)
 			cancel()
 			if complete || counted.left > 0 || len(views) >= 100 {
@@ -46,16 +46,21 @@ func TestDecodeWalkCancellation(t *testing.T) {
 }
 
 func TestDecodeCancellationKeepsFailureCause(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+	ended, cancel := context.WithCancel(t.Context())
 	cancel()
+	// An ordinary walk is bounded, so a caller leaving does not cut it short.
+	if views, complete := decodeEncodingsForScan(`\u0041`, true, 0, decodeBudgetMode{ctx: ended}, nil); !complete || len(views) == 0 {
+		t.Fatal("an ended request cut an ordinary walk short")
+	}
+	ctx := WithRequestBodyDecodeBudget(ended)
 	memo := decodingMemo{scanCtx: ctx}
 	memo.recordDecode(memoDecode{complete: false})
-	if !memo.inspectionIncomplete() || memo.inspectionLimitReached() || memo.urlInspectionResult().Scanner != ScannerContext {
+	if !memo.inspectionIncomplete() || memo.inspectionLimitReached() {
 		t.Fatal("cancellation became a content-limit finding")
 	}
 	memo.incomplete = true
 	memo.recordDecode(memoDecode{complete: false})
-	if !memo.inspectionLimitReached() || !IsURLInspectionLimitResult(memo.urlInspectionResult()) {
+	if !memo.inspectionLimitReached() {
 		t.Fatal("cancellation erased an earlier work-limit refusal")
 	}
 	sc := inspectionLimitScanner(t)
@@ -66,9 +71,5 @@ func TestDecodeCancellationKeepsFailureCause(t *testing.T) {
 	secret := sc.ScanTextForDLP(ctx, inspectionLimitAWSKey())
 	if secret.Clean || secret.Err() == nil || len(secret.Findings()) == 0 || HasInspectionLimit(secret.Matches) {
 		t.Fatal("cancellation lost a direct finding or invented a decode limit")
-	}
-	floor := sc.ScanURLCoreFloorWithContext(ctx, "https://api.vendor.example/ordinary")
-	if floor.Allowed || floor.Scanner != ScannerContext {
-		t.Fatal("canceled URL floor was reported clean or as a content finding")
 	}
 }

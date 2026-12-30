@@ -100,7 +100,7 @@ func newOutboundDecodeState(out []decodedResult, queue []string, seen *decodeSee
 }
 
 func (s *outboundDecodeState) admit(d decodedResult) bool {
-	if scanContextDone(s.opts.ctx) {
+	if requestDecodeStopped(s.opts.ctx) {
 		return false
 	}
 	if len(d.text) < max(s.opts.minPrefix, 1) || s.seen.has(d.text) {
@@ -119,7 +119,7 @@ func (s *outboundDecodeState) admit(d decodedResult) bool {
 // Byte exhaustion cannot be resumed and never receives another allowance.
 func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 	for s.head < len(s.queue) {
-		if scanContextDone(s.opts.ctx) {
+		if requestDecodeStopped(s.opts.ctx) {
 			return s.out, false, false
 		}
 		if !s.loaded {
@@ -179,7 +179,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	freeRoots := len(queue)
 	complete := true
 	admit := func(d decodedResult) bool {
-		if scanContextDone(opts.ctx) {
+		if requestDecodeStopped(opts.ctx) {
 			return false
 		}
 		if len(d.text) < max(opts.minPrefix, 1) {
@@ -204,7 +204,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	var scratch [16]decodedResult
 	views := scratch[:0]
 	for head := 0; head < len(queue); head++ {
-		if scanContextDone(opts.ctx) {
+		if requestDecodeStopped(opts.ctx) {
 			return out, false
 		}
 		var stepComplete bool
@@ -281,7 +281,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 // discovering work they did not inspect remains an incomplete scan.
 func resumedDecodePhasesClosed(ctx context.Context, tail []decodedResult, seen *decodeSeen) bool {
 	for _, view := range tail {
-		if scanContextDone(ctx) {
+		if requestDecodeStopped(ctx) {
 			return false
 		}
 		if view.encoding == encodingUnicodeTags {

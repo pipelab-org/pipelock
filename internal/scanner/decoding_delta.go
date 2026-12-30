@@ -37,7 +37,7 @@ func decodeKnownPrefixDeltaWithArena(ctx context.Context, key decodingMemoKey, b
 
 	baseIdx := make(map[string]int, len(base.views))
 	for i, view := range base.views {
-		if scanContextDone(ctx) {
+		if requestDecodeStopped(ctx) {
 			return memoDecode{}, false
 		}
 		if len(view.text) >= minimum {
@@ -52,7 +52,7 @@ func decodeKnownPrefixDeltaWithArena(ctx context.Context, key decodingMemoKey, b
 	views := scratch[:0]
 	basePrefix, consumed := 0, 0
 	for head := -1; head < len(out); head++ {
-		if scanContextDone(ctx) {
+		if requestDecodeStopped(ctx) {
 			return memoDecode{}, false
 		}
 		text := key.text

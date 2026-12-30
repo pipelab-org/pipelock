@@ -32,6 +32,7 @@ type requestBodyInput struct {
 	readDone     bool
 	decodedBytes int
 	expanded     bool
+	ended        bool // the request ended before its secret scan finished
 }
 
 func (in *requestBodyInput) read(req BodyScanRequest) ([]byte, error) {
@@ -95,8 +96,9 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 				return
 			}
-			// A refusal that forwards nothing keeps its own reason.
-			if ctx.Err() != nil && (*body != nil || result.Clean) {
+			// Publishing can end the request. A result the scan already settled
+			// for an ended request keeps its own reason.
+			if ctx.Err() != nil && !input.ended {
 				*body, *result = stopIncompleteBodyScan(*result, ctx.Err().Error())
 				return
 			}

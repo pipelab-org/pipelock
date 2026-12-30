@@ -324,6 +324,8 @@ func (m *cleanScanMemo[V]) size() int {
 // compression sources are carried on every proxied HTTP request; fields that
 // trigger compression inspection or carrier-boundary checks are never stored
 // in the memo, so cached entries are independent of those values.
+// The request decode budget only decides whether a scan can finish, and only a
+// finished clean scan is stored, so an entry holds under either budget.
 // TestCleanScanMemo_ContextReaders pins which functions read each value.
 func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 	if ctx == nil || ctx.Err() != nil {
