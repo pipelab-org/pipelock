@@ -1,11 +1,19 @@
 # MCP and Tools
 
+**MCP Server**:
+A program that provides tools, resources or prompts to a client over the Model Context Protocol. It can have its own file and network permissions.
+_Avoid_: MCP proxy, client
+
+**MCP Gateway**:
+A service that routes a client's requests to one or more **MCP Servers**. When a gateway is the **MCP Upstream**, the client's connection and the gateway's outgoing connections are separate.
+_Avoid_: host containment, forward proxy
+
 **MCP Proxy**:
-A mediator of supported Model Context Protocol traffic between a client and an **MCP Upstream**.
+A mediator for messages between a client and an **MCP Upstream**. Its checks cover the messages that pass through it.
 _Avoid_: MCP server, all tool activity
 
 **MCP Upstream**:
-The configured server on the far side of an **MCP Proxy**.
+The **MCP Server** or **MCP Gateway** that receives requests from an **MCP Proxy**.
 _Avoid_: agent-selected web destination, MCP client
 
 **Tool Definition**:

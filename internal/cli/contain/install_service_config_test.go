@@ -100,7 +100,7 @@ func TestRollbackReportsPreviousServiceLeftStopped(t *testing.T) {
 			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
 			err := runInstallSteps(t.Context(), env, []step{
 				stepStagePipelockConfig(installOpts{configSource: src}),
-				stepWriteSystemUnit(),
+				stepWriteSystemUnit(installOpts{}),
 				stepEnableSystemUnit(),
 				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
 					switch tc {
@@ -179,7 +179,7 @@ func TestRollbackRestartsOnlyRestoredService(t *testing.T) {
 					stepStagePipelockConfig(opts),
 					stepPromotePipelockConfig(opts),
 					stepInstallPipelockBinary(),
-					stepWriteSystemUnit(),
+					stepWriteSystemUnit(installOpts{}),
 					stepEnableSystemUnit(),
 					{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
 						applied = len(runner.calls)
@@ -246,6 +246,9 @@ func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 		t.Fatal("both validation phases did not run")
 	}
 	early, prospective := observed[0], observed[1]
+	if early.ExpectedUser != "" || prospective.ExpectedUser != env.proxyUserName || prospective.OnLoadedUID != nil {
+		t.Fatal("installation must remember the previous service user and independently require the managed account before starting")
+	}
 	// Independent contracts: config/containment.go defines the managed marker, and
 	// TestRenderSystemUnit_StateHomeIsWritable owns writable state placement.
 	wantEnvironment := []string{"PIPELOCK_CONTAINMENT_MANAGED=1", "XDG_STATE_HOME=" + filepath.Join(env.dataDir, "state")}
@@ -929,7 +932,7 @@ func TestInterruptedRuntimeInstallRestartsOnUnchangedRerun(t *testing.T) {
 					change = stepInstallPipelockBinary()
 				case "unit":
 					mustWriteFile(t, env.systemUnitPath, "old unit")
-					change = stepWriteSystemUnit()
+					change = stepWriteSystemUnit(installOpts{})
 				case "config":
 					configBody += "tls_interception:\n  enabled: false\n"
 					change = stepPromotePipelockConfig(opts)

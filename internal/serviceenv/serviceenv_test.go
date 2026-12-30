@@ -119,6 +119,41 @@ func fixtureOptions() CheckOptions {
 	return CheckOptions{Binary: "/usr/local/bin/pipelock", ConfigFile: candidatePath, Service: Unit, RequireBuildCompatibility: true}
 }
 
+func TestProspectiveServiceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		account string
+		refuse  bool
+	}{
+		{"pipelock-proxy", false},
+		{"1000", false},
+		{"previous", true},
+		{"", true},
+		{"unresolved", true},
+	} {
+		t.Run("user="+tc.account, func(t *testing.T) {
+			f := newFixture(t)
+			opts := fixtureOptions()
+			opts.ExpectedUser = "pipelock-proxy"
+			f.properties["User"] = typed("s", tc.account)
+			lookup := f.b.identity
+			f.b.identity = func(name, group string, additional []string) (identity, error) {
+				if tc.account == "unresolved" && name == opts.ExpectedUser {
+					return identity{}, errors.New("unavailable")
+				}
+				id, err := lookup(name, group, additional)
+				if name != opts.ExpectedUser && name != "1000" {
+					id.UID = 999
+				}
+				return id, err
+			}
+			err := check(t.Context(), opts, f.b)
+			if (err != nil) != tc.refuse || (f.executions == 0) != tc.refuse {
+				t.Fatalf("prospective account, err=%v executions=%d", err, f.executions)
+			}
+		})
+	}
+}
+
 func TestConfigurationEnvironmentPrecedence(t *testing.T) {
 	f := newFixture(t)
 	f.properties["manager:Environment"] = typed("as", []string{config.EnvKillSwitchAPIToken + "=manager", config.EnvLicenseKey + "=manager-license", "LD_PRELOAD=/untrusted"})

@@ -1,6 +1,23 @@
 # Transport Mode Comparison
 
-Pipelock supports multiple proxy modes, each with different scanning capabilities. Choosing the right mode determines what security checks apply to your agent's traffic.
+Pipelock can check traffic that reaches it. Installing a binary or container image makes the software available. `pipelock init` writes a configuration. Neither step changes how an existing tool connects.
+
+## Which process makes the request?
+
+Suppose an assistant downloads a report and saves a draft. If it asks a mail server to send the draft, the mail server can make its own connections. Check how each program starts, where it runs and which requests reach Pipelock.
+
+| What you're setting up | What to check |
+| --- | --- |
+| An existing tool and a running proxy | `pipelock run` starts the proxy. [`pipelock exec`](../cli/exec.md) gives a command proxy settings. A program can ignore them. A healthy proxy confirms that the service is available. |
+| One command with a Linux sandbox | [`pipelock sandbox`](../cli/sandbox.md) starts its own proxy. Check the reported network and file restrictions. With a private network, direct internet connections fail. A fallback to proxy settings alone depends on the program using them. |
+| A Linux job with declared file access | The [Guard preview](../cli/guard.md) requires a private network and restricts access to files. It keeps the caller's environment. Check which local programs the job can ask to act on its behalf. |
+| Registered tools on a managed Linux host | [`pipelock contain install`](../contain-cli.md#pipelock-contain-install) sets up accounts, a system proxy and network rules. Launch a registered tool through the managed path. Check the route and the tool's access to the draft directory separately. |
+| A tool server or gateway | The [Model Context Protocol (MCP) proxy](../glossary/mcp-and-tools/GLOSSARY.md) checks messages on the configured connection. A server that downloads the report needs its own network controls. |
+| An existing browser, another container or a remote service | Check what routes that process can use. [Putting a proxy next to a workload](../cli/init-sidecar.md) only restricts direct connections when the surrounding network enforces the policy. |
+
+Running a job unattended changes who's available to approve a request. It doesn't change the job's network or file permissions. A successful download alone can't tell you which proxy handled it. Check the request in that proxy's records and, if available, verify its [signed receipt](../evidence/README.md).
+
+The transport determines what Pipelock can inspect. For example, with HTTPS passthrough Pipelock can check the tunnel destination while the request body stays encrypted.
 
 ## Mode Summary
 
@@ -182,7 +199,9 @@ ws://localhost:8888/ws?url=wss://api.example.com/stream
 
 ### MCP stdio proxy (`pipelock mcp proxy -- COMMAND`)
 
-Wraps a local MCP server process with full bidirectional message scanning.
+Pipelock starts a local MCP server and checks messages in both directions over standard input and output. Use `--child-proxy` to give the server web proxy settings it can ignore. Use `--sandbox` for process restrictions on supported systems. These options can't be combined. The Linux sandbox has an HTTP and HTTPS bridge. The macOS option uses a `sandbox-exec` profile without that bridge.
+
+With `--upstream`, the server or gateway runs separately. Adding `--listen` to an HTTP upstream accepts HTTP clients. A running web proxy can also host the MCP listener with `pipelock run --mcp-listen` and `--mcp-upstream`. The client must use the MCP listener. The local sandbox option can't restrict the remote service.
 
 **Scanning:**
 - Response scanning: secrets, and wording rules that are on, in tool results
@@ -196,7 +215,7 @@ Wraps a local MCP server process with full bidirectional message scanning.
 
 **CPU use:** Over stdio a proxy serves one client, so it uses at most four CPUs, also with `--upstream`. Set `GOMAXPROCS` to choose another number. A proxy started with `--listen` can serve many clients and has no such limit.
 
-**Use when:** Running local MCP servers (filesystem, database, custom tools) and you want to scan all tool interactions.
+**Use when:** You start a local tool server and want to check the messages that pass between it and the MCP client.
 
 ```json
 {

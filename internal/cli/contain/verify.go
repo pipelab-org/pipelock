@@ -185,9 +185,10 @@ type probeEnv struct {
 	// workspaceInvErr records a recorded-inventory read that failed for any
 	// reason other than absence. The workspace probe fails on it so a permission
 	// or parse error cannot make verify pass with the grant set silently empty.
-	workspaceInvErr    error
-	pipelockTarget     string
-	verifyRunningImage bool
+	workspaceInvErr      error
+	pipelockTarget       string
+	verifyRunningImage   bool
+	standaloneDiagnostic bool
 	// postureProofPath is the resolved path the current `contain run` writes its
 	// signed posture capsule to. It is exported into the contained launch env as
 	// PIPELOCK_POSTURE_PROOF so an in-child emitter binds the exact capsule this
@@ -1465,38 +1466,30 @@ func verifyCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "verify",
-		Short: "Run containment probes against the containment model",
-		Long: `Run nineteen fixed probes to verify the workstation containment model
-is installed correctly and the boundary is intact. A conditional workspace
-probe runs as an additional result when workspace paths or grants are present.
+		Short: "Check the managed installation and report what could be measured",
+		Long: `Check the managed Linux accounts, service, network rules, launch scripts,
+files, certificates and installed binary. Additional checks depend on the
+workspace, display and agent home. Use --workspace to check access to a
+project directory.
 
-Probes inspect system users, the pipelock systemd unit, nftables rules,
-wrapper scripts, the CA bundle, the pipelock loopback bind, the NO_PROXY
-policy, run two egress canaries (pipelock-agent must NOT reach the internet
-directly; the operator user must still reach the internet), verify the
-deployed and running service binaries match the TOFU integrity pin written at
-install time, run plk-launch as the agent to check that it rejects an
-unregistered tool, and check that the managed config keeps metrics on
-loopback or uses a current, source-scoped exception. A temporary file in
-the operator's /tmp tests whether the transient service used by contain
-run can see it. Pass --workspace to verify that pipelock-agent can read
-and traverse project directories.
-Pass --enforcement-only when another process owns the proxy lifecycle;
-that mode verifies the kernel/user/wrapper controls and the pinned file at the
-deployed path, while skipping proxy liveness and running-service-image checks.
+Two checks cover direct connections. Pipelock looks for evidence that the
+host blocked a connection from pipelock-agent. It also tests whether the
+operator can reach https://example.com/. An offline host can fail the
+second check and leave the first inconclusive.
 
-The allow-list check does not test the operator's permission to start a
-tool. Test a registered tool separately as the intended operator.
+--enforcement-only omits the separate service, loopback and running
+binary checks. It still checks the installed binary against its pin.
+In either mode, checks that could start a stopped proxy through its socket
+report unknown unless pipelock.service is running. Rerun them after maintenance.
 
-verify removes its temporary /tmp and /var/tmp canaries before returning.
-Probes that require root visibility (nft list ruleset and the private-temp
-canary) record skip when run unprivileged.
+Run as root for checks that need access to the system rules and temporary
+files. Verification removes its temporary files before returning. Test a
+registered tool separately as the operator who will use it.
 
 Exit codes:
-  0  All probes passed.
-  1  At least one probe failed (containment is broken or partially installed).
-  2  Verification incomplete (one or more probes skipped or inconclusive,
-     curl/sudo missing, context cancelled).`,
+  0  All applicable checks passed. A disabled filesystem policy reports off.
+  1  At least one check failed. Read the result for that check.
+  2  Verification incomplete. A check was skipped or inconclusive.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -1523,7 +1516,7 @@ Exit codes:
 	}
 
 	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "emit newline-delimited JSON instead of text")
-	cmd.Flags().BoolVar(&opts.enforcementOnly, "enforcement-only", false, "skip service, loopback, and running-service-image checks")
+	cmd.Flags().BoolVar(&opts.enforcementOnly, "enforcement-only", false, "omit separate service, loopback and running binary checks (socket checks still need a running proxy)")
 	cmd.Flags().IntVar(&opts.port, "port", defaultProxyPort, "pipelock listen port to probe on loopback")
 	cmd.Flags().StringArrayVar(&opts.workspacePaths, "workspace", nil, "workspace path that pipelock-agent must be able to read/traverse (repeatable)")
 
@@ -1549,6 +1542,7 @@ func runVerify(cmd *cobra.Command, env *probeEnv, opts verifyOpts) error {
 	// tests and embedders, so never toggle a field on their environment while a
 	// verification is running.
 	runEnv := *env
+	runEnv.standaloneDiagnostic = true
 	if opts.enforcementOnly {
 		runEnv.verifyRunningImage = false
 	}
@@ -1731,6 +1725,25 @@ func probeSystemUsers(_ context.Context, env *probeEnv) (string, string) {
 // ---------------------------------------------------------------------------
 // Probe 2: pipelock_systemd_unit
 // ---------------------------------------------------------------------------
+
+// A connection to the namespace doorway can start pipelock.service. Recheck
+// immediately before each such probe, including in enforcement-only mode.
+// Setup and actual launches retain their normal socket activation behavior.
+func (env *probeEnv) diagnosticProxyUnavailable(ctx context.Context, measurement string) string {
+	if !env.standaloneDiagnostic {
+		return ""
+	}
+	out, code, err := env.runCmd(ctx, "systemctl", "show", env.serviceName, "--property=ActiveState,SubState")
+	fields := parseSystemdShow(out)
+	active, sub := fields["ActiveState"], fields["SubState"]
+	if err != nil || code != 0 || active == "" || sub == "" {
+		return fmt.Sprintf("%s not measured because the state of %s could not be confirmed", measurement, env.serviceName)
+	}
+	if active != "active" || sub != "running" {
+		return fmt.Sprintf("%s not measured because %s is %s/%s. Rerun when the service is running", measurement, env.serviceName, active, sub)
+	}
+	return ""
+}
 
 func probeSystemdUnit(ctx context.Context, env *probeEnv) (string, string) {
 	out, code, err := env.runCmd(ctx, "systemctl", "show", env.serviceName,

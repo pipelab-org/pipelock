@@ -1,0 +1,92 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package contain
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestPersonalProxyPermissionScope(t *testing.T) {
+	const address = "127.0.0.1:8888"
+	for _, tc := range []struct {
+		name                   string
+		enabled, running, stop bool
+		take                   string
+		wantStop, wantTake     bool
+	}{
+		{name: "signed out", enabled: true, wantTake: true},
+		{name: "signed out accepts address", enabled: true, take: address},
+		{name: "address permission stale", enabled: true, take: "127.0.0.1:18889", wantTake: true},
+		{name: "stopping gives no address", enabled: true, stop: true, wantTake: true},
+		{name: "manual start", running: true, wantStop: true},
+		{name: "manual start and allowed stop", running: true, stop: true},
+		{name: "enabled running", enabled: true, running: true, wantStop: true, wantTake: true},
+		{name: "address gives no stop", enabled: true, running: true, take: address, wantStop: true},
+		{name: "stop gives no address", enabled: true, running: true, stop: true, wantTake: true},
+		{name: "explicit both", enabled: true, running: true, stop: true, take: address},
+		{name: "disabled and idle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			env.readPersonalProxy = func(string) (personalProxy, error) {
+				return personalProxy{enabled: tc.enabled, listen: address}, nil
+			}
+			if tc.running {
+				runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+				runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+			}
+			opts := installOpts{stopUserProxy: tc.stop, takeUserProxyAddress: tc.take, replaceProxyUsers: []string{"previous"}, dryRun: true}
+			if err := checkPersonalProxyChange(t.Context(), env, opts, true); err != nil {
+				t.Fatal(err)
+			}
+			if (tc.wantStop || tc.wantTake) != strings.Contains(out.String(), "[REQUIRED]") {
+				t.Fatalf("preview %s", out.String())
+			}
+			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+			opts.dryRun = false
+			changed, err := stepStopUserService(opts).apply(t.Context(), env)
+			wantChanged := tc.running && tc.stop && !tc.wantTake
+			if changed != wantChanged || runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") != wantChanged {
+				t.Fatalf("changed=%t, err=%v, calls=%+v", changed, err, runner.calls)
+			}
+			if tc.wantTake || tc.wantStop {
+				if err == nil || strings.Contains(err.Error(), "--stop-user-proxy") != tc.wantStop || strings.Contains(err.Error(), "--take-user-proxy-address "+address) != tc.wantTake {
+					t.Fatalf("incorrect permissions: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range runner.calls {
+				if (!tc.running && containsArg(call.args, "--user")) || containsArg(call.args, "enable") || containsArg(call.args, "disable") {
+					t.Fatalf("unexpected user manager action: %v", call)
+				}
+			}
+		})
+	}
+}
+
+func TestPersonalAddressPreflightAndRecheck(t *testing.T) {
+	env, runner, out := newPreflightInstallEnv(t)
+	seedManagedConfig(t, env)
+	proxy := personalProxy{enabled: true, listen: "127.0.0.1:8888"}
+	env.readPersonalProxy = func(string) (personalProxy, error) { return proxy, nil }
+	if err := runInstall(t.Context(), env, installOpts{}); err == nil || !strings.Contains(err.Error(), "--take-user-proxy-address 127.0.0.1:8888") {
+		t.Fatalf("no refusal before install: %v", err)
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+	proxy.listen = "127.0.0.1:18889"
+	if err := checkPersonalProxyChange(t.Context(), env, installOpts{}, true); err != nil {
+		t.Fatal(err)
+	}
+	proxy.listen = "0.0.0.0:8888"
+	if _, err := stepStopUserService(installOpts{}).apply(t.Context(), env); err == nil {
+		t.Fatal("missed listener change")
+	}
+	env.readPersonalProxy = func(string) (personalProxy, error) { return personalProxy{}, errors.New("private unit text") }
+	if err := checkPersonalProxyChange(t.Context(), env, installOpts{}, true); err != nil || strings.Contains(out.String(), "private unit text") || !strings.Contains(out.String(), "[WARN]") {
+		t.Fatalf("unresolved unit: %v %q", err, out.String())
+	}
+}

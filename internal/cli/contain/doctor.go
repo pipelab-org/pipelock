@@ -630,6 +630,7 @@ func checkRuntimeSocketIsolation(ctx context.Context, env *doctorEnv) doctorResu
 // the same socket for all three.
 func filesystemProbeEnvForDoctor(env *doctorEnv) *probeEnv {
 	probe := defaultProbeEnv()
+	probe.standaloneDiagnostic = true
 	if env == nil {
 		return probe
 	}
@@ -661,6 +662,8 @@ func checkFilesystemConfinement(ctx context.Context, env *doctorEnv) doctorResul
 		return doctorResult{status: statusFilesystemOff, detail: detail}
 	case statusSkip:
 		return skip(detail, "rerun "+verifyCommandForPort(env.port)+" on Linux as root")
+	case statusUnknown:
+		return unknown(detail, "rerun this check when pipelock.service is running")
 	default:
 		remedy := filesystemDoctorRemediation(detail)
 		if strings.Contains(detail, "contained proxy doorway is not healthy") {
@@ -1283,6 +1286,8 @@ func doctorCmd() *cobra.Command {
 		Long: `Run live checks of proxy connectivity, direct egress restrictions and
 the tools available to the contained agent. Run as root so doctor can
 run client checks as the agent.
+The filesystem check reports unknown if it cannot confirm pipelock.service
+is running. Connecting through the managed socket could start a stopped proxy.
 
 Checks 2–4 report the HTTP status or client error. A failed request alone
 doesn't tell you whether Pipelock blocked it or the tool ignored the proxy.

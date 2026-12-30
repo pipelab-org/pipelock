@@ -192,7 +192,7 @@ func TestRollbackRequiresRestoredAccess(t *testing.T) {
 				stepRepairManagedConfigMode(),
 				stepChownToProxy("config", func(e *installEnv) string { return e.configDir }),
 				stepChownToProxy("data", dataDir),
-				stepWriteSystemUnit(),
+				stepWriteSystemUnit(installOpts{}),
 				stepEnableSystemUnit(),
 				{name: "late", apply: func(context.Context, *installEnv) (bool, error) {
 					runner.calls = nil // Count only rollback actions.

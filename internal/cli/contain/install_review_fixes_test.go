@@ -22,7 +22,7 @@ func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
-	s := stepStopUserService()
+	s := stepStopUserService(installOpts{stopUserProxy: true})
 	applied, err := s.apply(context.Background(), env)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
@@ -53,7 +53,7 @@ func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 func TestStepStopUserService_UndoNoOpWhenNoOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	env.operatorUser = ""
-	s := stepStopUserService()
+	s := stepStopUserService(installOpts{stopUserProxy: true})
 	if err := s.undo(context.Background(), env); err != nil {
 		t.Fatalf("undo: %v", err)
 	}
@@ -543,4 +543,24 @@ func execRealCommand(t *testing.T, name string, args ...string) cmdResult {
 		return cmdResult{output: err.Error(), exit: -1}
 	}
 	return cmdResult{output: out, exit: code}
+}
+
+func TestInstallLeavesPersonalProxyRunningByDefault(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+	runner.on("systemctl --user -M operator@.host is-active pipelock", "active\n", 0, nil)
+	for _, s := range installSteps(installOpts{}) {
+		if s.name != "stop-user-pipelock" {
+			continue
+		}
+		changed, err := s.apply(t.Context(), env)
+		if err != nil || changed || runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") {
+			t.Fatalf("unrequested interruption: changed=%v err=%v calls=%v", changed, err, runner.calls)
+		}
+		if err := s.undo(t.Context(), env); err != nil || runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "start", "pipelock") {
+			t.Fatalf("unrequested restart: err=%v calls=%v", err, runner.calls)
+		}
+		return
+	}
+	t.Fatal("missing personal service step")
 }

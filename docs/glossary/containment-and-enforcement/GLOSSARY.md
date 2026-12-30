@@ -1,23 +1,35 @@
 # Containment and Enforcement
 
 **Host Containment**:
-A managed host boundary that restricts an agent's network access under supported conditions.
+A managed environment for tools that run under a separate account with restricted network access. **Filesystem Confinement** is a separate choice.
 _Avoid_: automatic whole-host protection, filesystem confinement
 
 **Sandbox**:
-A launch boundary for an individual agent process with operating-system restrictions where available.
+A restricted environment for a command and the processes it starts. Its **Launch Posture** describes which network and file restrictions took effect.
 _Avoid_: host containment, unconditional full isolation
 
 **Cooperative Launch**:
-An agent launch arrangement that directs cooperating programs through a proxy without itself enforcing that path against programs that ignore it.
+A way to start a command with proxy settings that programs can choose to follow. A program that ignores those settings can still connect directly unless another control restricts it.
 _Avoid_: kernel-enforced containment, sandbox
+
+**Operator**:
+The person or account authorized to start registered tools under **Host Containment**. The administrator who sets it up can be someone else.
+_Avoid_: proxy service account, managed tool account
+
+**Personal Proxy**:
+A proxy service managed under a user's own account. It can have different settings and a different signing key from a **System Proxy**.
+_Avoid_: system proxy, host containment
+
+**System Proxy**:
+A proxy service the host manages independently of a user's login. Starting it doesn't require other programs to use it.
+_Avoid_: whole-host coverage, personal proxy
 
 **Network Namespace**:
 An operating-system boundary with its own network view and connectivity.
 _Avoid_: filesystem confinement, proxy setting
 
 **Filesystem Confinement**:
-Restrictions on an agent's filesystem visibility or access within an applicable boundary.
+Limits on which files a process can see, read or change. A private **Network Namespace** alone doesn't set these limits.
 _Avoid_: network containment, automatic protection of every host file
 
 **Launch Posture**:

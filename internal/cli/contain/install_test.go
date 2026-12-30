@@ -219,11 +219,13 @@ func newFakeEnv(t *testing.T) (*installEnv, *fakeRunner, *bytes.Buffer) {
 	t.Helper()
 	root := t.TempDir()
 	runner := newFakeRunner()
+	runner.on(testSystemIdentityQuery, testSystemMissing, 4, nil)
 	out := &bytes.Buffer{}
 	env := &installEnv{
 		displayTmpfilesPath: filepath.Join(root, "etc", "tmpfiles.d", "pipelock-agent-display.conf"),
 		rfbSocketPath:       filepath.Join(root, "run", "pipelock-agent-display", "rfb.sock"),
 		runCmd:              runner.run,
+		readPersonalProxy:   func(string) (personalProxy, error) { return personalProxy{}, nil },
 		dialCtx: func(_ context.Context, _, _ string, _ time.Duration) (net.Conn, error) {
 			client, server := net.Pipe()
 			_ = server.Close()
@@ -538,8 +540,8 @@ func TestRunInstall_DryRunSucceedsWithoutMutation(t *testing.T) {
 	// Dry-run may validate the config, but it must not shell out for
 	// service or nft mutation.
 	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
-	if len(runner.calls) != 2 {
-		t.Errorf("dry-run calls: got %v, want nft observation and config preflight", runner.calls)
+	if len(runner.calls) != 3 {
+		t.Errorf("dry-run calls: got %v, want nft and service observations plus config preflight", runner.calls)
 	}
 	if !strings.Contains(buf.String(), "planned steps") {
 		t.Errorf("missing 'planned steps' header: %q", buf.String())
@@ -1490,7 +1492,7 @@ func TestStepCreateUser_CallsUseradd(t *testing.T) {
 
 func TestStepWriteSystemUnit_IdempotentOnReapply(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
-	s := stepWriteSystemUnit()
+	s := stepWriteSystemUnit(installOpts{})
 	a1, err := s.apply(context.Background(), env)
 	if err != nil {
 		t.Fatalf("apply 1: %v", err)
@@ -1514,7 +1516,7 @@ func TestStepWriteSystemUnit_UndoRestoresBackup(t *testing.T) {
 	if err := os.WriteFile(env.systemUnitPath, prior, 0o600); err != nil {
 		t.Fatalf("seed unit: %v", err)
 	}
-	s := stepWriteSystemUnit()
+	s := stepWriteSystemUnit(installOpts{})
 	if _, err := s.apply(context.Background(), env); err != nil {
 		t.Fatalf("apply: %v", err)
 	}

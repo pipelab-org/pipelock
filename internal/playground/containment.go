@@ -379,10 +379,10 @@ func ContainmentAvailable() bool {
 	return runContainVerify("verify")
 }
 
-// ContainmentEnforced checks whether the containment boundary is active without
-// requiring the stock pipelock service or loopback listener to be running. The
-// live playground owns the proxy lifecycle for each session, so its start gate
-// needs the kernel/user/wrapper enforcement probes, not proxy liveness.
+// ContainmentEnforced skips the separate service, loopback and running
+// binary checks. Socket-dependent probes still need a running system proxy.
+// An incomplete result keeps the start gate closed, including while the
+// system proxy is stopped for maintenance.
 func ContainmentEnforced() bool {
 	return runContainVerify("verify", "--enforcement-only")
 }

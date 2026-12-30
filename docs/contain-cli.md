@@ -1,6 +1,8 @@
 # `pipelock contain`, host containment lifecycle
 
-`pipelock contain` is the operator CLI for installing, verifying, and rolling back containment on a single Linux host. It splits one workstation into the operator account, `pipelock-proxy`, and `pipelock-agent`. The agent runs in a private network namespace with no route off-host. A socket forwarder exposes only the Pipelock proxy inside that namespace, while nftables owner-match rules keep the agent UID denied if a process ever runs outside the managed launch path. The install is idempotent and rolls back applied steps after a failure.
+Use `pipelock contain` on Linux to launch registered tools under a separate account with a private network. The operator starts a tool as `pipelock-agent`. A local socket connects it to the system proxy running as `pipelock-proxy`. A tool that needs a direct internet connection can fail. See [filesystem confinement](#filesystem-confinement) for what the tool can read and write.
+
+Installing or starting a proxy alone leaves other programs on their existing network. [Cooperative launch](cli/exec.md) points a command at a running proxy. The [Linux sandbox](cli/sandbox.md) starts its own proxy for one command. An [MCP proxy](guides/transport-modes.md) checks messages between a client and a tool server. Check the server's network access where it runs.
 
 The subcommands are:
 
@@ -11,7 +13,7 @@ The subcommands are:
 | `run` | Verify the containment boundary, emit a signed posture capsule, then launch a registered tool as `pipelock-agent` | writes proof + starts process |
 | `audit-workspace` | Compare workspace control paths with a host-local baseline | only with `--record` (root only) |
 | `verify` | Check the installation and report pass, fail, skip, unknown or off for each probe | no |
-| `doctor` | Live self-test that proves common tooling reaches the internet *through* the proxy, with per-check remediation | no |
+| `doctor` | Try requests with common clients and check direct network access separately | no |
 | `rollback` | Remove host containment and the deployed Pipelock executable. Keeps config and data by default. | yes (root only) |
 | `add-tool` | Register an additional tool wrapper under `/usr/local/bin/plk-<name>` after install | yes (root only) |
 | `explain` | Explain a contain egress block event and print remediation | no |
@@ -32,7 +34,7 @@ Managed containment uses separate Linux accounts so the host can restrict the ag
 - **`pipelock-proxy`**, runs `pipelock` itself. Owns the config, the CA bundle, the binary-integrity pin. The agent user cannot read its state directory.
 - **`pipelock-agent`**, runs the AI agent process in a private network namespace. It has its own loopback interface and no external route. A namespace-bound socket at `127.0.0.1:<proxy-port>` forwards to `pipelock-proxy` in the host namespace.
 
-The agent runs with reduced capabilities (no privileged ports, no raw sockets, no NET_ADMIN). Traffic owned by the agent UID cannot bypass the proxy: the kernel owner-match refuses to forward those packets anywhere else. The rule keys on the socket owner (UID), so keeping host setuid/sudo policy tight is still an operator responsibility, a setuid or file-capability helper reachable by the agent could egress under a different UID (see "Remaining operator responsibilities"). This is why a signed posture capsule grades `kernel_observed` (the boundary was kernel-refused at attestation time) rather than an airtight continuous `kernel_enforced`, which is reserved for a future eBPF/LSM kernel-gate.
+The agent runs without raw sockets or network administration privileges. The private network has no direct route off the host. The managed nftables rules also restrict outgoing traffic by socket owner. A separate program under a different account can have its own network access. Keep privileged helpers and sudo permissions scoped to the jobs that need them. A signed launch posture records what Pipelock checked at launch (`kernel_observed`). It can't establish what every process did later.
 
 ## `pipelock contain run`
 
@@ -49,13 +51,14 @@ Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrap
 
 For `contain run` without `--lifecycle-output`, a Ctrl-C, SIGTERM or SIGHUP received by Pipelock is forwarded to the tool's service. Pipelock asks systemd to kill the service if it still has work after 5 seconds or you interrupt again. On a pseudo-terminal, Ctrl-C goes through the terminal to the tool. `contain run` reports a cleanup error with the unit name if systemd can't confirm the service stopped. In that case, the workspace change statement is unavailable. Once cleanup is confirmed, normal workspace reporting applies. The command returns the tool's status when available, or 128 plus the signal number when the interrupt ended the launcher. The installed `plk-*` wrappers don't do this: interrupting one whose output isn't a terminal can leave its tool running, contained, until you stop its unit.
 
-Before it starts the tool, `contain run` fails closed unless every containment probe passes:
+A local tool can work through an installed shortcut while `contain run` refuses to start it. For example, `plk codex --version` can print a version on an offline host. The shortcut doesn't run the full installation checks. `contain run` needs evidence that the host blocked a direct connection by the agent and that the operator could reach `https://example.com/`. If either check is inconclusive, investigate before relying on the installation.
 
-- system users, systemd service, nftables owner-match rules, wrappers, CA bundle, loopback proxy, `NO_PROXY`, binary-integrity pin, allowlist enforcement, and registered tool targets must all be healthy;
-- the direct-egress canary from `pipelock-agent` must fail while the operator can still reach the internet, proving the negative probe is meaningful rather than a generic outage;
-- a transient service launched as `pipelock-agent` must not see operator canaries in either `/tmp` or `/var/tmp`, proving the launch has private temporary directories;
-- the agent network namespace must differ from the host namespace, reject a host loopback canary, and reach the namespace-bound Pipelock proxy socket;
-- `pipelock-agent` must not be able to run `sudo -n true`, so the launch path refuses a host where the agent can trivially sudo back out.
+The launch checks also cover the following conditions.
+
+- The system accounts, service, network rules, wrappers, CA bundle, local proxy, `NO_PROXY`, binary pin, tool list and registered tool paths must pass their checks.
+- A temporary service running as `pipelock-agent` must be unable to see the operator's test files in `/tmp` and `/var/tmp`.
+- The agent needs a separate network namespace. A test connection to a host loopback service must fail, and the namespace must reach its Pipelock proxy socket.
+- The agent must be unable to run `sudo -n true` successfully.
 
 After preflight, and before it launches, `contain run` prints a **session contract**: the exact boundary the agent is about to receive, derived from the same preflight state the launch uses. It lists the agent user, the proxy egress posture, the posture-capsule destination, whether the agent's `/tmp` is private, the registered tools, and every workspace grant with its owner, creation time, expiry, and status:
 
@@ -168,7 +171,7 @@ A bundle transfers committed objects and refs without copying the agent clone's 
 Exit codes:
 
 - **0**, preflight passed and either `--dry-run` printed the session contract, or the posture capsule was written and the agent process exited successfully.
-- **1**, containment was broken, posture emission failed, or the launched agent exited non-zero. A recorded workspace grant that has expired fails preflight at probe 15 (`workspace_access`) and also exits 1, with or without `--dry-run`, and no contract is printed. A grant that expires after probe 15 passes is refused by the final expiry check with exit 2 after the contract prints. Nothing launches in either case. The error names the expired grants and the `grant-workspace` or `revoke-workspace` command that clears them.
+- **1**, a required check failed or was inconclusive, posture emission failed, or the launched agent exited non-zero. A recorded workspace grant that has expired fails preflight at probe 15 (`workspace_access`) and also exits 1, with or without `--dry-run`, and no contract is printed. A grant that expires after probe 15 passes is refused by the final expiry check with exit 2 after the contract prints. Nothing launches in either case. The error names the expired grants and the `grant-workspace` or `revoke-workspace` command that clears them.
 - **2**, usage/precondition error, such as not running as root, an invalid tool name, or an invalid port.
 
 Remaining operator responsibilities: register tools with `contain add-tool`, grant workspace ACLs with `contain grant-workspace`, keep the Pipelock service running as `pipelock-proxy`, and keep host-level setuid/sudo policy tight. The built-in sudo canary catches direct `pipelock-agent -> root` sudo access; it is not a full filesystem audit of every possible setuid helper on the host.
@@ -257,11 +260,34 @@ Flags:
 |---|---|---|
 | `--dry-run` | false | Print the planned steps without mutating state. |
 | `--operator-user` | `$SUDO_USER` | Operator account that the `plk-*` wrappers run from. |
+| `--replace-proxy-user NAME` | none | Replace a system proxy that runs or would start under this account. Accepts a name or numeric user ID. Repeat for distinct accounts. |
+| `--stop-user-proxy` | false | Stop the operator's running personal `pipelock.service`. Leave login settings unchanged. |
+| `--take-user-proxy-address ADDRESS` | none | Let the system proxy use this address when the operator's personal proxy is set to use it at login. Use the exact address shown in the preview. |
 | `--proxy-port` | `8888` | Proxy port for the agent namespace and wrappers. It must match the port in `fetch_proxy.listen`. |
 | `--pipelock-binary` | current process | Pipelock binary to install. Hashed and pinned at install time. |
 | `--config` | (required if not already in place) | Source `pipelock.yaml` copied to `/etc/pipelock/pipelock.yaml`. |
 
-For a different port, set `fetch_proxy.listen` in the source configuration to a matching address such as `127.0.0.1:9432`. Use `--proxy-port 9432` on both the preview and installation commands above. The flag sets the port in the agent's network namespace. It doesn't rewrite the proxy's listener. Preview and setup report a port mismatch before changing the host. If you installed for your own account, run `sudo pipelock contain verify --port 9432` and `sudo pipelock contain doctor --port 9432`, then try a registered tool as the operator.
+### Keeping or replacing an existing proxy
+
+Run the preview first. Exit 0 from `--dry-run` means the plan was printed. Look for `[REQUIRED]` beside permissions still needed and `[DEFERRED]` beside checks left to installation.
+
+A stopped system service still has a configured account. A running process can have a different account from the one configured for its next start. Setup checks both. A fresh installation or a repair under the same account needs no account change permission.
+
+For example, a fleet job replacing a system service that runs as `previous` can use its normal administrator privileges and name the expected account. Setup doesn't prompt for approval on each machine.
+
+```bash
+sudo pipelock contain install --operator-user operator --config ./pipelock.yaml --replace-proxy-user previous
+```
+
+Setup leaves the operator's personal proxy running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the personal proxy requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. At the next login the personal service may fail to bind, and clients using its address can reach the system proxy instead.
+
+Use the address from the preview. A system proxy listening on all interfaces can also take a personal address such as `127.0.0.2:8888`. In that case, permission for `127.0.0.1:8888` won't match.
+
+Setup checks the operator's standard systemd user unit, its login links and direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. When setup reports an unknown address, check the unit before proceeding. Check custom unit locations, shell wrappers, dynamic settings and other users' services separately.
+
+### Choosing and checking a port
+
+For a different port, set `fetch_proxy.listen` in the source configuration to a matching address such as `127.0.0.1:9432`. Use `--proxy-port 9432` for both the preview and installation. The flag sets the port in the agent's network namespace. It doesn't rewrite the proxy's listener. Preview and setup report a port mismatch before changing the host. If you installed for your own account, run `sudo pipelock contain verify --port 9432` and `sudo pipelock contain doctor --port 9432`, then try a registered tool as the operator.
 
 When you install for someone else with `--operator-user`, test a registered tool as that operator. With `sudo`, `contain verify` compares the invoking account with the operator recorded in the rules. A different administrator can see a mismatch. A root job without an operator can check the rules but can't verify the operator's home with filesystem enforcement enabled. The same limits apply to verification during an upgrade.
 
@@ -273,6 +299,8 @@ The installed config must set `forward_proxy.enabled: true`. Contained agents re
 
 Install and `reload-nft-rules` share the same chain observation check: only a failed listing that confirms a missing table or chain counts as absence. An empty successful response is unknown and refuses nftables reconciliation. Install checks the existing nftables chain for reconciliation conflicts before changing users, files, or services. Dry-run performs the same read-only check and needs permission to read nftables state. An unreadable or empty observation refuses the install. On a clean host with no managed chain, missing managed users produce an explicit deferred check because their UIDs aren't known yet. Real install checks again with the created identities before applying rules. If the chain is already present and `pipelock-proxy` or `pipelock-agent` doesn't exist, install stops before creating users or changing rules. Restore that user, then rerun install so the existing planner can classify the chain. A listener or loopback error names the config file that was parsed.
 
+### Recovering from an incomplete installation
+
 If a step fails, `install` runs the undo steps in reverse order. For example, if validation rejects a configuration, setup restores the permissions it changed on existing directories and on matching files it reused. If the installer can't safely restore a file, such as one replaced during setup, it reports `rollback incomplete`. Check the reported paths before retrying.
 
 When setup backs up a file that already has a `.bak`, it archives the earlier backup even if the two files match. If setup fails, undo can then restore both files. A later `pipelock contain rollback` needs the backup to tell a pre-existing file from one that setup created.
@@ -280,6 +308,17 @@ When setup backs up a file that already has a `.bak`, it archives the earlier ba
 If a later step fails, setup tries to restore the owners and groups it changed under the configuration and data directories. Once setup has confirmed that the earlier service was running under the existing proxy account, it keeps the ownership changes that let that service restart. It reports this exception.
 
 Setup keeps new log entries and receipts. If an existing audit log or receipt stream of the managed service or the service it replaced grew, setup can undo an ownership change after checking that the file still starts with all its original bytes. For the earlier service, this covers its own files at the paths in the managed configuration that setup replaced. A relative receipt directory isn't covered.
+
+A replacement can serve requests before a later step fails. If the services use separate recorders, keep both histories and their public verification keys. The service that made the decision signed its receipt. Restarting the previous service doesn't transfer that signature.
+
+If rollback removed the replacement settings, an administrator can search its retained audit log with [`pipelock explain event`](cli/explain.md) and export one receipt. For a file-based recorder, set `flight_recorder.dir` in a private temporary configuration to the retained recorder directory. Set `flight_recorder.signing_key_path` to a path such as `/path/to/review` and put the replacement's trusted public key at `/path/to/review.pub`. The export doesn't need a private key at that path.
+
+```bash
+pipelock explain event REQUEST_ID --config ./review.yaml --log /path/to/audit.log --save-receipt ./decision.json --json
+pipelock verify-receipt ./decision.json --key /path/to/review.pub
+```
+
+Use the request ID from the retained log. The administrator can share the exported receipt with an authorized reader who verifies it against the trusted public key. This checks the recorded decision. It can't establish that every request was recorded.
 
 Setup leaves the user and group IDs on new files unchanged during recovery. If two accounts used the same receipt directory, the previous service may be unable to read the new receipts. A closing report or runtime snapshot can also replace an earlier file. Setup reports incomplete recovery if it can't restore the original owner's access to a replaced file. It gives the total for each directory tree and names the first few files. Before reusing a removed account's user or group ID, inspect any paths the installer warns about.
 
@@ -295,6 +334,8 @@ After `contain rollback` keeps the data, the saved record of operator access can
 
 For a previously loaded containment table, it restores the captured prior contents; if those contents could not be captured, it keeps the loaded table and reports `rollback incomplete`. For declared loopback services and published services, rollback puts back their unit files and records but restarts only the entries that attempt still declares and that haven't expired. A doorway the attempt removed or found expired stays stopped and disabled even when a later step fails. A real install that refuses the early nft preflight still closes owned doorways revoked by either the installed policy or the candidate, under the same reconciliation lock. A published doorway whose operator, relay target, or listen address changes is one of those revocations even though its unit name stays the same. If closing a recorded loopback or published doorway fails, or restoring one of its unit files fails, removal leaves that doorway's unit files and inventory in place so the next attempt can find them. Rollback with `--keep-data=false` also leaves the config directory in place while those records still have to be retried. It does not open or renew grants; `--dry-run` only reports the refusal. The next successful reconciliation deletes its unit files, or puts back a file that was at the same path before Pipelock installed the unit. The error also names any file or unit restore that could not finish and tells the operator to rerun `pipelock contain install` as root.
 
+### Configuration checks and installation steps
+
 Before replacing the service binary, writing the system unit, restarting Pipelock, or loading nftables rules, install validates the candidate with the selected binary using the local service's configuration environment and static user identity.
 
 When the manager and service identity are available, `--dry-run` reads your `--config` file and checks relative paths from `/etc/pipelock`. The service user does not need access to your source directory. A dry run does not copy license or key files from your home. It can fail if the file is missing or check an older copy already in place. If the service check has to wait, for example because `/etc/pipelock` does not exist yet, the plan says that validation was deferred.
@@ -304,7 +345,7 @@ Real installs validate after creating the service identity and before config pro
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
 2. Lay down `/etc/pipelock/` and `/var/lib/pipelock/` with strict ownership and permissions, copy `pipelock.yaml`, and set proxy ownership on the config/data roots. Agent-readable config artifacts stay traversable under `/etc/pipelock`; proxy-owned runtime state stays private under `/var/lib/pipelock`.
 3. Copy the pipelock binary into a system path the agent user cannot replace, then compute and pin its SHA-256 at `/etc/pipelock/integrity/binary-pin.sha256`. Subsequent `verify` runs re-hash the binary and compare against the pin.
-4. Check whether the operator's systemd user manager is active. Only then check the personal `pipelock.service` and stop it if active, even on a different port. Write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA. The personal unit keeps its login settings. If both services use the same address, the personal one can fail to start at login and clients using that address can reach the system proxy instead.
+4. Recheck the proposed service changes. Stop the operator's running personal proxy only with permission. Write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA. Check systemd overrides if the installed service would start under a different account.
 5. Bootstrap the combined CA bundle at `/etc/pipelock/combined-ca.pem` from the system trust store plus the Pipelock CA.
 6. Install the private agent network namespace and its socket-activated proxy bridge, add the Pipelock CA to the contained agent's per-user NSS database so Chromium-family browsers trust it, then install the nftables containment ruleset: deny direct outbound traffic from the agent user while allowing the operator and `pipelock-proxy` to reach the internet. When `containment.agent_listener` is set, a preceding log-and-drop rule restricts its host loopback address and port to `pipelock-proxy` and root. Browser trust requires `certutil` (`libnss3-tools` on Debian/Ubuntu, `mozilla-nss-tools` on SUSE, `nss` on Arch, or `nss-tools` on Red Hat-family distributions); installation fails rather than reporting ready when it cannot be established. Raw-egress drops are classed in nft logs (`direct_dns_blocked` or `not_routing_through_pipelock`) and counted before the terminal drop.
 7. Write `/etc/pipelock/contain/tools.list`, the runtime allowlist consumed by `plk-launch`.
@@ -351,7 +392,7 @@ As the operator selected during setup, run a registered tool without adding `sud
 
 On versions of `sudo-rs` that lack support for argument wildcards, the old rule can pass `visudo` and still block the operator. The new rule names the exact launcher without an argument pattern. The launcher still checks the tool against the managed list.
 
-A binary upgrade leaves the existing rule in place. To replace it, review the [install steps](#pipelock-contain-install) and rerun `contain install` with the same operator and proxy settings. Setup can stop the operator's personal `pipelock.service` and start the system service.
+A binary upgrade leaves the existing rule in place. To replace it, review the [install steps](#pipelock-contain-install) and rerun `contain install` with the same operator and proxy settings. Setup can start the system service. [Check the proposed changes](#keeping-or-replacing-an-existing-proxy) before replacing an existing proxy.
 
 ### nftables version compatibility
 
@@ -400,6 +441,10 @@ Exit codes:
 - **2**, precondition error (not root, deployed binary missing or not a regular file, or no integrity pin).
 
 ## `pipelock contain verify`
+
+During maintenance, `verify` and `doctor` leave a stopped system proxy stopped. Checking the proxy from the private network or testing the managed runtime mounts would connect to a socket that can start it. Those checks report `unknown` if they can't confirm that `pipelock.service` is running. Rerun them after maintenance. Other failures still produce exit 1. An incomplete check with no failures produces exit 2.
+
+`--enforcement-only` omits the separate unit, loopback and running binary checks. It still needs a running service to complete the socket checks. Setup and real tool launches can start the proxy.
 
 Verify normally makes no host changes. It walks 19 fixed probes (numbered 1-14, 16, 19, 20, 21, and 27) plus the conditional workspace probe, numbered 15, when workspaces are configured. Probes 17 and 18 are published by `contain run`, not `verify`. When `containment.display` is enabled, or a prior display install is detected, verify adds `22 agent_display`. The Xvnc backend adds `23 agent_display_rfb`, `24 viewer_service`, and `25 viewer_rfb_access`; an agent home directory always adds `26 legacy_viewer_acl` to catch stale pre-namespace ACLs, whatever the current backend. It prints pass, fail, skip, unknown, or off for each probe. Probe 27 reports off when `containment.filesystem.mode` is omitted or `off`; that result is not a pass and does not fail the command.
 
@@ -708,6 +753,8 @@ This makes compatible tooling work; it does **not** widen egress. Direct (proxy-
 `contain run` requires systemd 254 or newer and starts the agent in a transient service with private `/tmp` and `/var/tmp`. `contain verify` creates and removes canaries in both host directories, then proves the transient service cannot see them before `contain run` advertises private temporary storage in its session contract. Do not use `/tmp` to hand secrets to or from the agent: it is intentionally not shared. The supported, audited way to share a directory with the agent is a workspace grant (`contain grant-workspace`), which is recorded, listable, and revocable.
 
 ## `pipelock contain doctor`
+
+If the service is stopped, the runtime mount check reports [what it couldn't measure](#pipelock-contain-verify). A failed client request can also reflect an unavailable service.
 
 `contain verify` checks the installation. `contain doctor` tests whether curl, Python and Node can reach a chosen URL and separately checks direct network access. Run it as root so it can run client checks as the agent.
 

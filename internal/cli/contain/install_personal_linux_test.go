@@ -1,0 +1,222 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package contain
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func writePersonalText(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPersonalProxyUnit(t *testing.T) {
+	const (
+		alternate  = "127.0.0.1:18889"
+		configText = "fetch_proxy:\n  listen: " + alternate + "\n"
+	)
+	for _, tc := range []struct {
+		name, args, config, listen string
+		enabled, absolute, unknown bool
+	}{
+		{name: "not enabled by WantedBy", listen: config.DefaultListen},
+		{name: "default enabled", enabled: true, listen: config.DefaultListen},
+		{name: "absolute link", enabled: true, absolute: true, args: "--listen=" + alternate, listen: alternate},
+		{name: "quoted path", enabled: true, args: `--config "%h/report file.yaml"`, config: configText, listen: alternate},
+		{name: "single quote", enabled: true, args: "-c '%h/report file.yaml'", config: configText, listen: alternate},
+		{name: "default from config", args: "--config=%h/proxy.yaml", config: "mode: balanced\n", listen: config.DefaultListen},
+		{name: "relative to home", args: "--config ./proxy.yaml", config: configText, listen: alternate},
+		{name: "relative outside home", args: "--config ../proxy.yaml", config: configText, unknown: true},
+		{name: "explicit overrides config", args: "--config /outside.yaml --listen " + alternate, listen: alternate},
+		{name: "port in other option", args: "--mcp-listen " + alternate, listen: config.DefaultListen},
+		{name: "short and extra flags", args: "--mode balanced -l" + alternate, listen: alternate},
+		{name: "last listener", args: "-l " + config.DefaultListen + " --listen=" + alternate, listen: alternate},
+		{name: "config unreadable", args: "--config %h/missing.yaml", unknown: true},
+		{name: "outside home", args: "-c %h/../config.yaml", unknown: true},
+		{name: "unresolved expansion", args: "--listen $BIND", unknown: true},
+		{name: "invalid config", args: "-c %h/proxy.yaml", config: "[", unknown: true},
+		{name: "invalid address", args: "--listen somewhere", unknown: true},
+		{name: "missing value", args: "--listen", unknown: true},
+		{name: "ambiguous quote", args: "--listen 'bad", unknown: true},
+		{name: "mixed quoting", args: "--config 'start' \"end\"", unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			unit := filepath.Join(home, personalUnitDir, defaultServiceName)
+			if tc.config != "" {
+				file := "proxy.yaml"
+				if strings.Contains(tc.args, "report file") {
+					file = "report file.yaml"
+				}
+				writePersonalText(t, filepath.Join(home, file), tc.config)
+			}
+			writePersonalText(t, unit, "[Unit]\nDescription=Example\n[Service]\nExecStart=/opt/pipelock run \\\n # continued command\n "+tc.args+"\n[Install]\nWantedBy=default.target\n")
+			if tc.enabled {
+				link := filepath.Join(filepath.Dir(unit), "default.target.wants", defaultServiceName)
+				if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				dest := "../pipelock.service"
+				if tc.absolute {
+					dest = unit
+				}
+				if err := os.Symlink(dest, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := readPersonalProxy(home)
+			if (err != nil) != tc.unknown || got.enabled != tc.enabled || got.listen != tc.listen {
+				t.Fatalf("got %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestPersonalProxyFiles(t *testing.T) {
+	home := t.TempDir()
+	unit := filepath.Join(home, personalUnitDir, defaultServiceName)
+	if proxy, err := readPersonalProxy(home); err != nil || proxy != (personalProxy{}) {
+		t.Fatalf("absent %+v, %v", proxy, err)
+	}
+	for _, bad := range []string{"/", "."} {
+		if _, err := readPersonalProxy(bad); !errors.Is(err, errPersonalAddress) {
+			t.Fatal(err)
+		}
+	}
+	writePersonalText(t, unit, "[Service]\nExecStart=/opt/pipelock run\n")
+	dropIn := filepath.Join(unit+".d", "override.conf")
+	writePersonalText(t, dropIn, "[Service]\nExecStart=\nExecStart=/opt/pipelock run -l 127.0.0.1:18889\n")
+	if proxy, err := readPersonalProxy(home); err != nil || proxy.listen != "127.0.0.1:18889" {
+		t.Fatalf("drop-in %+v, %v", proxy, err)
+	}
+	for _, text := range []string{
+		"[Service]\nExecStart=/opt/pipelock run\n",
+		"[Service]\nExecStart=\nExecStart=/bin/sh other\n",
+		strings.Repeat("x", maxCmdOutputBytes+1),
+	} {
+		writePersonalText(t, dropIn, text)
+		if _, err := readPersonalProxy(home); err == nil {
+			t.Fatal("unexpected known address")
+		}
+	}
+	if err := os.Remove(dropIn); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(dropIn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPersonalProxy(home); err == nil {
+		t.Fatal("pipe was accepted")
+	}
+}
+
+func TestPersonalProxyLoginLink(t *testing.T) {
+	home := t.TempDir()
+	absent := filepath.Join(home, "absent")
+	if p, err := readPersonalProxy(absent); err != nil || p != (personalProxy{}) {
+		t.Fatalf("absent home: %+v, %v", p, err)
+	}
+	unit := filepath.Join(home, personalUnitDir, defaultServiceName)
+	link := filepath.Join(filepath.Dir(unit), "default.target.requires", defaultServiceName)
+	writePersonalText(t, link, "not an enablement link")
+	if _, err := readPersonalProxy(home); err == nil {
+		t.Fatal("an unreadable login link was treated as disabled")
+	}
+	if _, err := readPersonalProxy(link); err == nil {
+		t.Fatal("regular file accepted as home")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../other.service", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPersonalProxy(home); !errors.Is(err, errPersonalAddress) {
+		t.Fatalf("inferred an address from a different unit: %v", err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../pipelock.service", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPersonalProxy(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing enabled unit: %v", err)
+	}
+	writePersonalText(t, unit, "[Service]\nExecStart=/opt/pipelock run\n")
+	if proxy, err := readPersonalProxy(home); err != nil || !proxy.enabled || proxy.listen != config.DefaultListen {
+		t.Fatalf("login requirement: %+v, %v", proxy, err)
+	}
+}
+
+func TestPersonalProxyWorkingDirectory(t *testing.T) {
+	home := t.TempDir()
+	unit := filepath.Join(home, personalUnitDir, defaultServiceName)
+	writePersonalText(t, unit, "[Service]\nExecStart=/opt/pipelock run -c local.yaml\n")
+	writePersonalText(t, filepath.Join(home, "local.yaml"), "fetch_proxy:\n  listen: 127.0.0.1:8888\n")
+	writePersonalText(t, filepath.Join(home, "reports", "local.yaml"), "fetch_proxy:\n  listen: 127.0.0.1:18889\n")
+	if err := unix.Mkfifo(unit+".d", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPersonalProxy(home); err == nil {
+		t.Fatal("treated unreadable overrides as absent")
+	}
+	if err := os.Remove(unit + ".d"); err != nil {
+		t.Fatal(err)
+	}
+	override := filepath.Join(unit+".d", "20-reports.conf")
+	writePersonalText(t, override, "[Service]\nWorkingDirectory=%h/reports\n")
+	writePersonalText(t, filepath.Join(unit+".d", "10-home.conf"), "[Service]\nWorkingDirectory=~\n")
+	writePersonalText(t, filepath.Join(unit+".d", "30-old.conf.bak"), "[Service]\nWorkingDirectory=/old\n")
+	if proxy, err := readPersonalProxy(home); err != nil || proxy.listen != "127.0.0.1:18889" {
+		t.Fatalf("effective working directory: %+v, %v", proxy, err)
+	}
+	writePersonalText(t, override, "[Service]\nWorkingDirectory=%t/runtime\n")
+	if _, err := readPersonalProxy(home); !errors.Is(err, errPersonalAddress) {
+		t.Fatalf("assumed a dynamic working directory: %v", err)
+	}
+}
+
+func TestPersonalProxyConflictUsesPlannedHostListener(t *testing.T) {
+	const other = "127.0.0.2:8888"
+	env, runner, out := newPreflightInstallEnv(t)
+	seedManagedConfig(t, env)
+	env.readPersonalProxy = func(string) (personalProxy, error) {
+		return personalProxy{enabled: true, listen: other}, nil
+	}
+	if err := runInstall(t.Context(), env, installOpts{dryRun: true}); err != nil || strings.Contains(out.String(), "--take-user-proxy-address") {
+		t.Fatalf("two different loopback addresses: %v, %s", err, out.String())
+	}
+	source := writePreflightConfig(t, "planned.yaml", "fetch_proxy:\n  listen: 0.0.0.0:8888\nforward_proxy:\n  enabled: true\n")
+	opts := installOpts{configSource: source, dryRun: true}
+	want := "--take-user-proxy-address " + other
+	out.Reset()
+	if err := runInstall(t.Context(), env, opts); err != nil || !strings.Contains(out.String(), want) {
+		t.Fatalf("preview missed %s: %v, %s", want, err, out.String())
+	}
+	opts.dryRun = false
+	opts.takeUserProxyAddress = "127.0.0.1:8888"
+	if err := runInstall(t.Context(), env, opts); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected refusal with %q, got %v", want, err)
+	}
+	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+	opts.takeUserProxyAddress = other
+	if err := checkPersonalProxyChange(t.Context(), env, opts, false); err != nil {
+		t.Fatal(err)
+	}
+}

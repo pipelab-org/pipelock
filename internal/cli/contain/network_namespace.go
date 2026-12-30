@@ -669,6 +669,9 @@ func probeNetworkNamespaceBoundary(ctx context.Context, env *probeEnv) (string, 
 // probeContainedProxyReachability checks the whole proxy doorway from the
 // agent namespace, including the host relay and the proxy HTTP handler.
 func probeContainedProxyReachability(ctx context.Context, env *probeEnv) (string, string) {
+	if reason := env.diagnosticProxyUnavailable(ctx, "contained proxy reachability"); reason != "" {
+		return statusUnknown, reason
+	}
 	proxyArgs := namespaceProbeSystemdRunArgs(env, []string{
 		env.curlPath,
 		"--noproxy", "*",

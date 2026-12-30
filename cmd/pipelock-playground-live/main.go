@@ -650,7 +650,7 @@ func (containVerifier) Verify(_ context.Context) error {
 		return errors.New("containment requires root (run the server as root, or use --dev to run uncontained)")
 	}
 	if !playground.ContainmentEnforced() {
-		return errors.New("'pipelock contain verify --enforcement-only' did not pass; containment enforcement is not installed")
+		return errors.New("containment verification failed or was incomplete. Run 'pipelock contain verify --enforcement-only' as root for details. A stopped system proxy can leave checks incomplete")
 	}
 	return nil
 }
