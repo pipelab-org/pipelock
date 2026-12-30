@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import hashlib
 import io
 import json
@@ -792,7 +791,7 @@ class Fetch(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    """ci.yaml wires the freeze into required build evidence without signing keys or write access."""
+    """ci.yaml wires the freeze into required build evidence without secrets."""
 
     def setUp(self):
         import yaml
@@ -801,8 +800,7 @@ class Workflow(unittest.TestCase):
     def test_freeze_is_unprivileged_and_required(self):
         freeze, smoke, build = self.jobs["freeze"], self.jobs["artifact-smoke"], self.jobs["build"]
         self.assertEqual(freeze["permissions"], {"contents": "read"})
-        self.assertEqual(self.other_secret_uses(freeze), [])
-        for job in (smoke, build):
+        for job in (freeze, smoke, build):
             self.assertNotRegex(json.dumps(job), re.compile("secrets", re.I))
         self.assertIn("freeze", build["needs"])
         self.assertIn("artifact-smoke", build["needs"])
@@ -988,91 +986,24 @@ class Workflow(unittest.TestCase):
         writer = next(s for s in steps if s.get("id") == "manifest")
         self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")
 
-    KEYS = ("LICENSE_PUBLIC_KEY", "RULES_KEYRING_HEX", "RELEASE_KEYRING_HEX")
-
-    def test_only_a_main_push_embeds_the_public_keys(self):
-        steps = self.jobs["freeze"]["steps"]
-        build = next(s for s in steps if s.get("name") == "Build the public targets once")
-        guard = next(s for s in steps if s.get("name") == "Verify the embedded public keys")
-        self.assertLess(steps.index(guard), steps.index(build))
-        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-        self.assertEqual(guard["if"], "${{ " + main_push + " }}")
-        for key in self.KEYS:
-            self.assertEqual(guard["env"][key], "${{ secrets." + key + " }}")
-            self.assertEqual(build["env"][key], "${{ " + main_push + " && secrets." + key + " || '' }}")
-        self.assertEqual(self.other_secret_uses(self.jobs["freeze"]), [])
-
-    def other_secret_uses(self, freeze):
-        """Every mention of secrets in the job except the three public keys, in the two steps and the exact
-        main-push expressions they are allowed in. Any other spelling, place or name is left over."""
-        rest = copy.deepcopy(freeze)
-        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-        for name, value in (("Verify the embedded public keys", "${{ secrets.%s }}"),
-                            ("Build the public targets once", "${{ " + main_push + " && secrets.%s || '' }}")):
-            step = next(s for s in rest["steps"] if s.get("name") == name)
-            for key in self.KEYS:
-                if step["env"].get(key) == value % key:
-                    del step["env"][key]
-        return re.findall(r"secrets.{0,40}", json.dumps(rest), re.I)
-
-    def test_any_other_use_of_a_secret_in_the_freeze_is_noticed(self):
-        # naming the allowed keys is not enough; where and how they are read matters too.
-        def step(job, name):
-            return next(s for s in job["steps"] if s.get("name") == name)
-        build, guard = "Build the public targets once", "Verify the embedded public keys"
-        leaks = {
-            "job env": lambda j: j.update(env={"X": "${{ secrets.LICENSE_PUBLIC_KEY }}"}),
-            "extra build env": lambda j: step(j, build)["env"].update(X="${{ secrets.RELEASE_KEYRING_HEX }}"),
-            "ungated build key": lambda j: step(j, build)["env"].update(RULES_KEYRING_HEX="${{ secrets.RULES_KEYRING_HEX }}"),
-            "in a script": lambda j: step(j, guard).update(run="echo ${{ secrets.LICENSE_PUBLIC_KEY }}"),
-            "bracket": lambda j: step(j, build)["env"].update(X="${{ secrets['SIGNING_KEY'] }}"),
-            "upper case": lambda j: step(j, guard)["env"].update(X="${{ SECRETS.SIGNING_KEY }}"),
-            "all of them": lambda j: j["steps"].append({"run": "echo '${{ toJSON(secrets) }}'"}),
-        }
-        for name, leak in leaks.items():
-            with self.subTest(leak=name):
-                job = copy.deepcopy(self.jobs["freeze"])
-                leak(job)
-                self.assertNotEqual(self.other_secret_uses(job), [])
-
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
-    def test_a_main_build_refuses_a_missing_or_malformed_key(self):
-        guard = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Verify the embedded public keys")
-        key, rules, release = "ab" * 32, "cd" * 32, "ef" * 32
-        good = {"LICENSE_PUBLIC_KEY": key, "RULES_KEYRING_HEX": f"{rules},{'01' * 32}", "RELEASE_KEYRING_HEX": f"{release},{'23' * 32}"}
-
-        def check(cwd=ROOT, **change):
-            return subprocess.run(["bash", "-c", guard["run"]], env={**os.environ, **good, **change},
-                                  cwd=cwd, capture_output=True).returncode
-        self.assertEqual(check(), 0)
-        for name in self.KEYS:
-            new = "45" * 32
-            for bad in ("", new[:-1], new + "0", "zz" * 32, new + ",", "," + new, new + "\n" + new):
-                with self.subTest(name=name, bad=bad):
-                    self.assertNotEqual(check(**{name: bad}), 0)
-        self.assertEqual(check(**{name: "45" * 32 for name in self.KEYS[:1]}), 0)
-        self.assertNotEqual(check(LICENSE_PUBLIC_KEY=f"{key},{key}"), 0)
-        # no key may serve two purposes, in any position or letter case.
-        for change in ({"RULES_KEYRING_HEX": f"{rules},{key.upper()}"}, {"RELEASE_KEYRING_HEX": f"{release},{key}"},
-                       {"RELEASE_KEYRING_HEX": rules}, {"RELEASE_KEYRING_HEX": f"{release},{('01' * 32)}"},
-                       {"RELEASE_KEYRING_HEX": rules.upper()}):
-            with self.subTest(shared=change):
-                self.assertNotEqual(check(**change), 0)
-        # The rules key every binary compiles in counts as a rules key too.
-        keyring = (ROOT / "internal" / "rules" / "keyring.go").read_text()
-        builtin = re.search(r'^var DefaultKeyringHex = "([0-9a-f]{64})"$', keyring, re.M).group(1)
-        self.assertEqual(check(RULES_KEYRING_HEX=builtin), 0)
-        for name in ("LICENSE_PUBLIC_KEY", "RELEASE_KEYRING_HEX"):
-            with self.subTest(builtin_used_as=name):
-                self.assertNotEqual(check(**{name: builtin}), 0)
-                self.assertNotEqual(check(**{name: builtin.upper()}), 0)
-        for source in (None, "", keyring.replace(builtin, ""), keyring.replace("DefaultKeyringHex", "Renamed")):
-            with self.subTest(source=source and len(source)), tempfile.TemporaryDirectory() as tmp:
-                if source is not None:
-                    path = Path(tmp) / "internal" / "rules" / "keyring.go"
-                    path.parent.mkdir(parents=True)
-                    path.write_text(source)
-                self.assertNotEqual(check(cwd=tmp), 0)
+    def test_the_build_gets_the_public_keys_or_stops(self):
+        build = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")
+        self.assertEqual(set(build["env"]), {"PIPELOCK_SNAPSHOT_VERSION"})
+        names = ("LICENSE_PUBLIC_KEY", "RULES_KEYRING_HEX", "RELEASE_KEYRING_HEX")
+        show = " ".join(f'"${name}"' for name in names)
+        for prints, code in (("\n".join(f"{n}=key-{n}" for n in names), 0), ("", 1), ("LICENSE_PUBLIC_KEY=half", 1)):
+            with self.subTest(code=code, prints=prints), tempfile.TemporaryDirectory() as tmp:
+                stubs = (f"go() {{ echo go1.26.12; }}\npython3() {{ [ \"$*\" = \"scripts/public_keys.py env\" ] || exit 9; "
+                         f"printf '%s\\n' '{prints}'; return {code}; }}\n"
+                         f"goreleaser() {{ printf '%s\\n' {show} > built; }}\n")
+                env = {k: v for k, v in os.environ.items() if k not in names}
+                result = subprocess.run(["bash", "-c", stubs + build["run"]], cwd=tmp, env=env, capture_output=True)
+                built = Path(tmp) / "built"
+                self.assertEqual(result.returncode == 0, code == 0, result.stderr)
+                self.assertEqual(built.exists(), code == 0)
+                if code == 0:
+                    self.assertEqual(built.read_text().split(), [f"key-{n}" for n in names])
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux gate tools")
     def test_the_gate_keeps_the_accepted_manifest_beside_the_record(self):

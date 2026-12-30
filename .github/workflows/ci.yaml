@@ -2499,11 +2499,9 @@ jobs:
   # scripts/frozen_artifact.py records each binary's SHA-256 against an
   # inventory it holds independently of GoReleaser's output. They carry
   # scripts/snapshot_version.py's version, so they are development evidence,
-  # never a release candidate. A main push embeds the public verification keys,
-  # so its build can check signed rule bundles, licenses and Stable updates.
-  # Pull request and merge group builds get none of these inputs, only the
-  # official rules key that internal/rules/keyring.go always compiles in. No
-  # signing key is here.
+  # never a release candidate. They embed the public verification keys from
+  # scripts/public-keys.json, so they can check signed rule bundles, licenses
+  # and Stable updates. No secrets and no signing key are here.
   # build-binaries above keeps the OSS build and its checks. artifact-smoke runs
   # exactly these bytes on each platform. A green main push run's frozen
   # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch). Its
@@ -2577,54 +2575,15 @@ jobs:
           version="$(python3 scripts/snapshot_version.py)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # A main build without them would look usable and then refuse signed rules.
-      - name: Verify the embedded public keys
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        env:
-          LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
-          RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
-          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
-        run: |
-          set -euo pipefail
-          [[ "$LICENSE_PUBLIC_KEY" =~ ^[0-9A-Fa-f]{64}$ ]] || {
-            echo "::error::LICENSE_PUBLIC_KEY must be a 64-hex Ed25519 public key"; exit 1
-          }
-          for name in RULES_KEYRING_HEX RELEASE_KEYRING_HEX; do
-            [[ "${!name}" =~ ^[0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*$ ]] || {
-              echo "::error::${name} must be comma-separated 64-hex Ed25519 public keys"; exit 1
-            }
-          done
-          # One key never vouches for two kinds of thing. Every binary also
-          # trusts the rules key compiled into internal/rules/keyring.go.
-          builtin="$(sed -nE 's/^var DefaultKeyringHex = "([0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*)"$/\1/p' internal/rules/keyring.go)"
-          [[ "$builtin" =~ ^[0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*$ ]] || {
-            echo "::error::can't read DefaultKeyringHex from internal/rules/keyring.go"; exit 1
-          }
-          rules_keyring="${builtin,,},${RULES_KEYRING_HEX,,}"
-          IFS=',' read -r -a rules_keys <<< "$rules_keyring"
-          IFS=',' read -r -a release_keys <<< "${RELEASE_KEYRING_HEX,,}"
-          for key in "${rules_keys[@]}" "${release_keys[@]}"; do
-            [[ "$key" != "${LICENSE_PUBLIC_KEY,,}" ]] || {
-              echo "::error::LICENSE_PUBLIC_KEY must not appear in another keyring"; exit 1
-            }
-          done
-          for key in "${release_keys[@]}"; do
-            [[ ",${rules_keyring}," != *",${key},"* ]] || {
-              echo "::error::RELEASE_KEYRING_HEX must not reuse a rules signing key"; exit 1
-            }
-          done
-
-      # Public verification keys, and only on a main push.
       - name: Build the public targets once
         env:
-          LICENSE_PUBLIC_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.LICENSE_PUBLIC_KEY || '' }}
-          RULES_KEYRING_HEX: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.RULES_KEYRING_HEX || '' }}
-          RELEASE_KEYRING_HEX: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.RELEASE_KEYRING_HEX || '' }}
           PIPELOCK_SNAPSHOT_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           GOVERSION="$(go env GOVERSION)"
           export GOVERSION
+          public_keys="$(python3 scripts/public_keys.py env)"
+          while IFS= read -r line; do export "${line?}"; done <<< "$public_keys"
           goreleaser build --snapshot --clean --id pipelock --id pipelock-verifier
 
       - name: Write the digest manifest

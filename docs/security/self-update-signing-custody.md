@@ -15,6 +15,12 @@ and uploads `release.json.sig` as a release asset.
 keyring embedded into release binaries. The private manifest signing key is not
 referenced by the release workflow.
 
+Development builds of `main` take the same public keys from
+[`scripts/public-keys.json`](../../scripts/public-keys.json), because their
+workflow also runs on pull requests and reads no secrets. When a public key
+changes, change it there too. The release and Preview workflows stop while the
+two differ.
+
 ## Current Signing Custody
 
 The private manifest signing key is kept off persistent host storage and loaded
