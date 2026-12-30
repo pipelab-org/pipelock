@@ -59,9 +59,10 @@ class PublicKeys(unittest.TestCase):
     def test_match_accepts_the_same_keys_and_nothing_else(self):
         keys = self.load(self.good())
         pk.match(keys, dict(keys, RULES_KEYRING_HEX=f"{RULES2.upper()},{RULES}"))
+        pk.match(keys, dict(keys, RULES_KEYRING_HEX=f"{RULES2},{RULES},{RULES.upper()}"))
         for name in pk.NAMES.values():
             other = "e5" * 32
-            for value in (None, "", other, keys[name] + "," + other, keys[name] + ",", keys[name] + "," + keys[name]):
+            for value in (None, "", other, keys[name] + "," + other, keys[name] + ",", "," + keys[name], keys[name] + " "):
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
                     environ = dict(keys)
                     if value is None:

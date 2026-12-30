@@ -48,10 +48,10 @@ def load(root=ROOT):
 
 
 def match(keys, environ):
-    """A keyring is a set, so its order and letter case don't matter. A missing one never matches."""
+    """A keyring is a set, so order, letter case and repeats don't matter. A missing one never matches."""
     for name, value in keys.items():
         have = environ.get(name, "").lower().split(",")
-        if sorted(have) != sorted(value.split(",")):
+        if set(have) != set(value.split(",")):
             raise ValueError(f"{name} in the repository settings is not the one in scripts/public-keys.json")
 
 
