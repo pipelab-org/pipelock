@@ -793,12 +793,13 @@ func recordHeaderDLPObservation(m *metrics.Metrics, action, agent string, matche
 // record, and a credential match has already emitted this counter.
 func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, ctx audit.LogContext, action, agent string, result BodyScanResult) {
 	if result.InspectionIncomplete != "" {
-		// Other findings have their own events, and none of them names the limit.
+		// Delivered audit-mode incomplete bodies are always observed as warnings,
+		// even when request_body_scanning.action is "block" alongside another finding.
 		if m != nil && len(result.DLPMatches) == 0 {
-			m.RecordIncompleteBodyInspection(action, agent)
+			m.RecordIncompleteBodyInspection(config.ActionWarn, agent)
 		}
 		if logger != nil {
-			logger.LogIncompleteBodyInspection(ctx, action, 1, []string{appendUnreadUpload(result.incompleteNote(), result.FileInspectionIncomplete)})
+			logger.LogIncompleteBodyInspection(ctx, config.ActionWarn, 1, []string{appendUnreadUpload(result.incompleteNote(), result.FileInspectionIncomplete)})
 		}
 		return
 	}
@@ -1112,6 +1113,9 @@ func requestFieldContext(ctx context.Context, agent, clientIP string, auth envel
 	var credential strings.Builder
 	for _, name := range scanReuseCredentialHeaders {
 		for _, value := range headers.Values(name) {
+			if strings.TrimSpace(value) == "" {
+				continue
+			}
 			fmt.Fprintf(&credential, "%s\x00%d\x00%s", name, len(value), value)
 		}
 	}
@@ -1677,12 +1681,13 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
 	}
 	if len(preRedactionDLP) > 0 {
-		if ctx.Err() != nil || slices.ContainsFunc(matches, isEncodedContentLimit) {
+		postIncomplete := ctx.Err() != nil || slices.ContainsFunc(matches, isEncodedContentLimit)
+		if postIncomplete {
 			result.beforeRedaction = preRedactionDLP
 		}
 		if len(result.DLPMatches) == 0 {
 			result.DLPMatches = preRedactionDLP
-			result.RedactedDLPOnly = redactReport != nil && redactReport.Applied
+			result.RedactedDLPOnly = !postIncomplete && redactReport != nil && redactReport.Applied
 			action = config.StrongestAction(action, requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions))
 		}
 	}

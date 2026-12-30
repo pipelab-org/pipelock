@@ -637,7 +637,7 @@ func TestIncompleteBodyAfterRedaction(t *testing.T) {
 	}{
 		{name: "nothing found", after: []scanner.TextDLPMatch{limit}},
 		{name: "core before", after: []scanner.TextDLPMatch{limit}, before: []scanner.TextDLPMatch{core}, refuse: true},
-		{name: "core before to a trusted host", after: []scanner.TextDLPMatch{limit}, before: []scanner.TextDLPMatch{core}, trusted: true},
+		{name: "core before to a trusted host", after: []scanner.TextDLPMatch{limit}, before: []scanner.TextDLPMatch{core}, trusted: true, refuse: true},
 		{name: "core before beside another", after: []scanner.TextDLPMatch{limit, other}, before: []scanner.TextDLPMatch{core}, trusted: true, refuse: true},
 		{name: "limit before only", before: []scanner.TextDLPMatch{limit}, after: []scanner.TextDLPMatch{limit}},
 	} {
@@ -689,4 +689,59 @@ func TestIncompleteBodyAdaptiveNeutral(t *testing.T) {
 	if after := relay.rec.(*SessionState).ThreatScore(); after != before {
 		t.Fatalf("score %v became %v", before, after)
 	}
+}
+
+// Delivered audit-mode incomplete scans must log action="warn" even when
+// request_body_scanning.action is "block" and a non-core finding is present.
+func TestIncompleteBodyAuditBlockLogsWarnAction(t *testing.T) {
+	for _, surface := range []string{"intercept", "reverse"} {
+		t.Run(surface, func(t *testing.T) {
+			cfg := incompleteConfig(false, config.ActionBlock)
+			cfg.DLP.Patterns = append(slices.Clone(cfg.DLP.Patterns), config.DLPPattern{
+				Name: "Audit NonCore Marker", Regex: `audit-noncore-[0-9]{8}`, Severity: config.SeverityHigh,
+			})
+			h := newIncompleteHarness(t, surface, cfg)
+			body := compressedLimitBody() + " audit-noncore-12345678"
+			if refused, _ := h.send(t, body, "text/plain", ""); refused {
+				t.Fatalf("%s: refused in audit mode\n%s", surface, h.logs.String())
+			}
+			type entry struct {
+				Event    string
+				Action   string
+				Patterns []string
+			}
+			found := false
+			for line := range strings.SplitSeq(strings.TrimSpace(h.logs.String()), "\n") {
+				var e entry
+				if err := json.Unmarshal([]byte(line), &e); err != nil {
+					t.Fatalf("log line: %v", err)
+				}
+				if e.Event == string(audit.EventBodyDLP) && strings.Contains(strings.Join(e.Patterns, ", "), incompleteNote) {
+					found = true
+					if e.Action != config.ActionWarn {
+						t.Fatalf("%s: delivered incomplete body logged action=%q, want %q: %s", surface, e.Action, config.ActionWarn, line)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("%s: no incomplete body event logged\n%s", surface, h.logs.String())
+			}
+		})
+	}
+}
+
+// On audit-mode deadline expiry, a plaintext core credential separated by
+// spaces must still block.
+func TestIncompleteBodyDeadlineBlocksSpacedCoreCredential(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := incompleteConfig(false, config.ActionWarn)
+		spacedAWS := "AKIA " + "Q9X2 " + "M7P4 " + "K8L3 " + "V6N9"
+		req := incompleteRequest(t, cfg, strings.Repeat("a", 1<<10)+" "+spacedAWS, "text/plain")
+		req.Body = slowBody{req.Body}
+		body, r := scanRequestBody(t.Context(), req)
+		if body != nil || r.Clean || !slices.Contains(dlpMatchNames(r.DLPMatches), "AWS Access ID") {
+			t.Fatalf("spaced core credential bypassed audit deadline: refused=%v clean=%v matches=%v reason=%q",
+				body == nil, r.Clean, dlpMatchNames(r.DLPMatches), r.Reason)
+		}
+	})
 }

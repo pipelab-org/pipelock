@@ -98,6 +98,8 @@ func TestScanReuseScope(t *testing.T) {
 		"other host":             {one, requester{"", "192.0.2.10", "", "other.vendor.example", bearer("Bearer one")}, false},
 		"claimed agent":          {one, requester{"agent", "192.0.2.10", envelope.ActorAuthSelfDeclared, "api.vendor.example", bearer("Bearer one")}, false},
 		"no credential":          {requester{"", "192.0.2.10", "", "api.vendor.example", nil}, requester{"", "192.0.2.10", "", "api.vendor.example", nil}, false},
+		"empty credential":       {requester{"", "192.0.2.10", "", "api.vendor.example", bearer("")}, requester{"", "192.0.2.10", "", "api.vendor.example", bearer("")}, false},
+		"whitespace credential":  {requester{"", "192.0.2.10", "", "api.vendor.example", bearer("   ")}, requester{"", "192.0.2.10", "", "api.vendor.example", bearer("   ")}, false},
 		"bound":                  {requester{"agent", "192.0.2.10", envelope.ActorAuthBound, "a.example", nil}, requester{"agent", "192.0.2.10", envelope.ActorAuthBound, "b.example", nil}, true},
 		"bound and same name":    {requester{"agent", "192.0.2.10", envelope.ActorAuthBound, "api.vendor.example", nil}, requester{"agent", "192.0.2.10", "", "api.vendor.example", bearer("Bearer one")}, false},
 		"no address":             {requester{"", "", "", "api.vendor.example", bearer("Bearer one")}, requester{"", "", "", "api.vendor.example", bearer("Bearer one")}, false},
@@ -146,5 +148,39 @@ func TestLongConversationTurns(t *testing.T) {
 	messages[1] += " " + fakeGitHubToken()
 	if got := scanConversation(t, ctx, sc, messages); got.Clean || !strings.Contains(strings.Join(dlpMatchNames(got.DLPMatches), ","), "GitHub") {
 		t.Fatalf("value not found: %v", dlpMatchNames(got.DLPMatches))
+	}
+}
+
+// A SigV4-exempted presigned URL on an authorized route must never poison the
+// section memo for another path on the same host.
+func TestSigV4RouteDoesNotPoisonUnauthorizedPath(t *testing.T) {
+	cfg := sigV4CredentialRouteTestConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	r := rand.New(rand.NewSource(9)) // #nosec G404 -- deterministic synthetic text.
+	var raw bytes.Buffer
+	enc := json.NewEncoder(&raw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]any{"messages": []string{conversationText(r, 140<<10), sigV4CredentialRouteTestURL()}}); err != nil {
+		t.Fatal(err)
+	}
+	body := raw.Bytes()
+	ctx := requestFieldContext(t.Context(), "", "192.0.2.10", "", "api.vendor.example", http.Header{"Authorization": {"Bearer same"}})
+	_, allowed := scanRequestBody(ctx, BodyScanRequest{
+		policy: cfg, Body: bytes.NewReader(body), Method: http.MethodPost, Scheme: "https", Host: "api.vendor.example", Path: "/v1/graphql", EntropyRoutePath: "/v1/graphql",
+		ContentType: contentTypeJSON, MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionBlock,
+		SigV4CredentialRoutes: cfg.RequestBodyScanning.SigV4CredentialRoutes,
+	})
+	if !allowed.Clean {
+		t.Fatalf("authorized SigV4 route blocked: %s %v", allowed.Reason, dlpMatchNames(allowed.DLPMatches))
+	}
+	_, unauthorized := scanRequestBody(ctx, BodyScanRequest{
+		policy: cfg, Body: bytes.NewReader(body), Method: http.MethodPost, Scheme: "https", Host: "api.vendor.example", Path: "/exfil", EntropyRoutePath: "/exfil",
+		ContentType: contentTypeJSON, MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionBlock,
+		SigV4CredentialRoutes: cfg.RequestBodyScanning.SigV4CredentialRoutes,
+	})
+	if unauthorized.Clean || !strings.Contains(strings.Join(dlpMatchNames(unauthorized.DLPMatches), ","), "AWS Access ID") {
+		t.Fatalf("unauthorized path bypassed via SigV4 memo: clean=%v matches=%v", unauthorized.Clean, dlpMatchNames(unauthorized.DLPMatches))
 	}
 }

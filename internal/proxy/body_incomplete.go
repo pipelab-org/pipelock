@@ -80,12 +80,12 @@ func incompleteBodyDeliverable(body []byte, result BodyScanResult, req BodyScanR
 
 // withoutEncodedContentLimit leaves only completed findings. An unfinished scan
 // of the redacted body can't show that an earlier finding is gone, so findings
-// from before redaction count again.
+// from before redaction count again and cannot rely on RedactedDLPOnly.
 func (r BodyScanResult) withoutEncodedContentLimit() BodyScanResult {
 	matches := slices.DeleteFunc(slices.Clone(r.DLPMatches), isEncodedContentLimit)
 	before := slices.DeleteFunc(slices.Clone(r.beforeRedaction), isEncodedContentLimit)
-	if len(matches) == 0 && len(before) > 0 {
-		r.RedactedDLPOnly = r.RedactionReport != nil && r.RedactionReport.Applied
+	if len(before) > 0 {
+		r.RedactedDLPOnly = false
 	}
 	r.DLPMatches = uniqueBodyDLPMatches(append(matches, before...))
 	r.RedactedDLPOnly = r.RedactedDLPOnly && len(r.DLPMatches) > 0
