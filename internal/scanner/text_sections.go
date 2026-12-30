@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"html"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -451,46 +452,107 @@ func parsePrefixedHexByte(text string, pos int, prefix byte) (next int, b byte, 
 	return p + 2, byte(v), true
 }
 
+// htmlNamedEntityMax is the longest HTML5 name. The decoder and this cut share it
+// so a run of letters after "&" is not scanned to the end of the text.
+const htmlNamedEntityMax = 32
+
+// encodedHTMLGapLen is the length of one HTML character reference at text[i:]
+// that decodes to a single gap rune, or 0. It follows html.UnescapeString,
+// including references that omit the semicolon and names that leave a suffix.
 func encodedHTMLGapLen(text string, i int) int {
 	rest := text[i:]
-	for _, named := range []string{"&nbsp;", "&Tab;", "&NewLine;", "&ensp;", "&emsp;", "&thinsp;", "&zwj;", "&zwnj;"} {
-		if strings.HasPrefix(rest, named) {
-			return len(named)
-		}
-	}
-	if len(rest) < 4 || rest[1] != '#' {
+	if len(rest) < 3 || rest[0] != '&' {
 		return 0
 	}
-	semi := strings.IndexByte(rest[:min(len(rest), 12)], ';')
-	if semi < 3 {
+	if rest[1] == '#' {
+		n := htmlNumericRefLen(rest)
+		if n >= 3 && htmlDecodedGap(rest[:n]) {
+			return n
+		}
 		return 0
 	}
-	body := rest[2:semi]
-	var r uint32
-	if body[0] == 'x' || body[0] == 'X' {
-		if len(body) < 2 || len(body) > 7 {
-			return 0
-		}
-		v, ok := parseHexUint(body[1:])
-		if !ok {
-			return 0
-		}
-		r = v
-	} else {
-		if len(body) > 8 {
-			return 0
-		}
-		for j := range len(body) {
-			if body[j] < '0' || body[j] > '9' {
-				return 0
-			}
-			r = r*10 + uint32(body[j]-'0')
-		}
+	return htmlNamedGapLen(rest)
+}
+
+func htmlNumericRefLen(rest string) int {
+	i := 2
+	hex := false
+	if i < len(rest) && (rest[i] == 'x' || rest[i] == 'X') {
+		hex = true
+		i++
 	}
-	if r <= utf8.MaxRune && opaqueGapRune(rune(r)) {
-		return semi + 1
+	start := i
+	for i < len(rest) {
+		c := rest[i]
+		digit := c >= '0' && c <= '9'
+		hexDigit := c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+		if digit && !hex || hex && (digit || hexDigit) {
+			i++
+			continue
+		}
+		break
 	}
-	return 0
+	if i == start {
+		return 0
+	}
+	if i < len(rest) && rest[i] == ';' {
+		i++
+	}
+	return i
+}
+
+func htmlNamedGapLen(rest string) int {
+	if !htmlNameByte(rest[1]) {
+		return 0
+	}
+	end := 1
+	limit := min(len(rest), 1+htmlNamedEntityMax)
+	for end < limit && htmlNameByte(rest[end]) {
+		end++
+	}
+	if end-1 < 2 {
+		return 0
+	}
+	withSemi := end
+	if end < len(rest) && rest[end] == ';' {
+		withSemi++
+	}
+	if withSemi != end && htmlDecodedGap(rest[:withSemi]) {
+		return withSemi
+	}
+	if htmlDecodedGap(rest[:end]) {
+		return end
+	}
+	// "&notit;" decodes as NOT plus the leftover "it;". Keep the reference only
+	// when that first rune is a gap and the leftover is still sitting in the raw text.
+	raw := rest[:withSemi]
+	got := html.UnescapeString(raw)
+	r, size := utf8.DecodeRuneInString(got)
+	if size == 0 || size == len(got) || !opaqueGapRune(r) {
+		return 0
+	}
+	tail := got[size:]
+	if !strings.HasSuffix(raw, tail) {
+		return 0
+	}
+	cut := len(raw) - len(tail)
+	if cut < 3 || !htmlDecodedGap(raw[:cut]) {
+		return 0
+	}
+	return cut
+}
+
+func htmlNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+func htmlDecodedGap(entity string) bool {
+	got := html.UnescapeString(entity)
+	if got == entity || got == "" {
+		return false
+	}
+	r, size := utf8.DecodeRuneInString(got)
+	return size == len(got) && (r != utf8.RuneError || size > 1) && opaqueGapRune(r)
 }
 
 func parseHexUint(s string) (uint32, bool) {

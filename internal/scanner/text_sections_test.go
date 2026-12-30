@@ -203,6 +203,33 @@ func TestShortenSectionGaps(t *testing.T) {
 	}
 }
 
+func TestEncodedHTMLGapFollowsTheDecoder(t *testing.T) {
+	cases := []struct {
+		in string
+		n  int
+	}{
+		{"&#32", 4},
+		{"&#32;", 5},
+		{"&#x20", 5},
+		{"&#x0a;", 6},
+		{"&#10", 4},
+		{"&#9", 0},
+		{"&#9;", 4},
+		{"&nbsp", 5},
+		{"&nbsp;", 6},
+		{"&nbspX", 5},
+		{"&amp;", 0},
+		{"&", 0},
+		{"&#65", 0},
+		{"&NewLine;", 9},
+	}
+	for _, tc := range cases {
+		if got := encodedHTMLGapLen(tc.in, 0); got != tc.n {
+			t.Errorf("%q: got %d, want %d", tc.in, got, tc.n)
+		}
+	}
+}
+
 // Non-periodic combining marks and mixed encoded whitespace must not push two
 // halves of a secret into different sections.
 func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
@@ -235,13 +262,17 @@ func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
 		"percent 1800b blocks": strings.Repeat(strings.Repeat("%20", 600)+strings.Repeat("%09", 600), 46),
 		"percent double layer": makeMixed(54, []string{"%2520", "%2509"}, 160<<10),
 		"html entities mixed":  makeMixed(55, []string{"&#32;", "&#9;", "&#x20;", "&#10;"}, 160<<10),
-		"json unicode mixed":   makeMixed(56, []string{`\u0020`, `\u0009`, `\u000a`, `\u200b`}, 160<<10),
-		"qp mixed":             makeMixed(57, []string{"=20", "=09", "=\n"}, 160<<10),
+		// A repeated block longer than sectionGapUnit is not periodic padding.
+		// These references omit the semicolon; the decoder still accepts them.
+		"html no semicolon":  strings.Repeat("&#32&#10&nbsp&#x0a", (160<<10)/len("&#32&#10&nbsp&#x0a")),
+		"json unicode mixed": makeMixed(56, []string{`\u0020`, `\u0009`, `\u000a`, `\u200b`}, 160<<10),
+		"qp mixed":           makeMixed(57, []string{"=20", "=09", "=\n"}, 160<<10),
 	} {
 		t.Run(name, func(t *testing.T) {
 			text := left + "\n" + b64GH[:18] + pad + b64GH[18:] + "\n" + right
 			if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "GitHub Token") {
-				t.Fatalf("%s: padding hid GitHub Token: %v", name, sectionNames(got))
+				whole := s.ScanTextForDLP(t.Context(), text)
+				t.Fatalf("%s: padding hid GitHub Token: joined %v whole %v", name, sectionNames(got), sectionNames(whole))
 			}
 		})
 	}
