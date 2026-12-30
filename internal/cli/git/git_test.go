@@ -1159,6 +1159,108 @@ func TestScanDiffCmd_ExcludeDoesNotAffectOtherFiles(t *testing.T) {
 	}
 }
 
+func TestScanDiffCmd_ExcludeDoesNotHideUnverifiableDiff(t *testing.T) {
+	key := fakeKey()
+	truncatedDiff := fmt.Sprintf(`diff --git a/vendor/excluded.go b/vendor/excluded.go
+--- a/vendor/excluded.go
++++ b/vendor/excluded.go
+@@ -0,0 +1 @@
++var key = "%s"
+diff --git a/source.go b/source.go
+--- a/source.go
++++ b/source.go
+@@ -0,0 +1,2 @@
++clean
+`, key)
+
+	r, w, _ := os.Pipe()
+	_, _ = w.WriteString(truncatedDiff)
+	_ = w.Close()
+
+	oldStdin := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = oldStdin }()
+
+	cmd := testRootCmd()
+	cmd.SetArgs([]string{"git", "scan-diff", "--json", "--exclude", "vendor/"})
+
+	buf := &strings.Builder{}
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	err := cmd.Execute()
+	if !errors.Is(err, ErrScanUnverified) || !errors.Is(err, gitprotect.ErrUnattributedAddedLines) {
+		t.Fatalf("expected fail-closed unverified error when excluded finding masks truncated hunk, got: %v\noutput:\n%s", err, buf.String())
+	}
+	if code := cliutil.ExitCodeOf(err); code != cliutil.ExitConfig {
+		t.Fatalf("expected exit code %d, got %d", cliutil.ExitConfig, code)
+	}
+}
+
+func TestScanDiffCmd_ConfigSuppressDoesNotHideUnverifiableDiff(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "pipelock.yaml")
+	yamlCfg := `
+version: 1
+mode: balanced
+dlp:
+  patterns:
+    - name: Custom Test Token
+      regex: 'CUSTOM_TEST_SECRET_[0-9]{8}'
+      severity: medium
+suppress:
+  - rule: Custom Test Token
+    path: vendor/fixture.go
+    reason: test fixture
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	validDiff := `diff --git a/vendor/fixture.go b/vendor/fixture.go
+--- a/vendor/fixture.go
++++ b/vendor/fixture.go
+@@ -0,0 +1 @@
++var tok = "CUSTOM_TEST_SECRET_12345678"
+`
+	runWithConfig := func(diff string) (string, error) {
+		r, w, _ := os.Pipe()
+		_, _ = w.WriteString(diff)
+		_ = w.Close()
+
+		oldStdin := os.Stdin
+		os.Stdin = r
+		defer func() { os.Stdin = oldStdin }()
+
+		cmd := testRootCmd()
+		cmd.SetArgs([]string{"git", "scan-diff", "--json", "--config", cfgPath})
+		buf := &strings.Builder{}
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		return buf.String(), cmd.Execute()
+	}
+
+	// Positive control: valid diff with suppressed finding exits 0.
+	if out, err := runWithConfig(validDiff); err != nil {
+		t.Fatalf("expected clean exit for valid diff with suppressed finding, got %v\noutput:\n%s", err, out)
+	}
+
+	// Truncated diff where the only finding is suppressed must still fail closed.
+	truncatedDiff := validDiff + `diff --git a/source.go b/source.go
+--- a/source.go
++++ b/source.go
+@@ -0,0 +1,2 @@
++clean
+`
+	out, err := runWithConfig(truncatedDiff)
+	if !errors.Is(err, ErrScanUnverified) || !errors.Is(err, gitprotect.ErrUnattributedAddedLines) {
+		t.Fatalf("expected fail-closed unverified error when suppressed finding masks truncated hunk, got: %v\noutput:\n%s", err, out)
+	}
+	if code := cliutil.ExitCodeOf(err); code != cliutil.ExitConfig {
+		t.Fatalf("expected exit code %d, got %d", cliutil.ExitConfig, code)
+	}
+}
+
 func TestScanDiffCmd_SARIF_CleanDiff(t *testing.T) {
 	diff := cleanDiff
 	r, w, _ := os.Pipe()

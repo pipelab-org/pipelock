@@ -406,8 +406,9 @@ var (
 
 // ScanDiffResult holds findings and suppressed findings from a diff scan.
 type ScanDiffResult struct {
-	Findings   []Finding
-	Suppressed []Finding // Findings suppressed by inline pipelock:ignore comments
+	Findings        []Finding
+	Suppressed      []Finding // Findings suppressed by inline pipelock:ignore comments
+	UnverifiableErr error     // Non-nil when input had unverifiable structure or orphans alongside findings
 }
 
 // ScanDiff scans diff text for DLP pattern matches in added lines.
@@ -441,6 +442,7 @@ func ScanDiff(diffText string, patterns []CompiledDLPPattern) (ScanDiffResult, e
 			orphanDiffFile: rawInputLines(diffText),
 		}, patterns)
 		if len(result.Findings) > 0 {
+			result.UnverifiableErr = ErrNoDiffHeaders
 			return result, nil
 		}
 		return ScanDiffResult{}, ErrNoDiffHeaders
@@ -467,6 +469,7 @@ func ScanDiff(diffText string, patterns []CompiledDLPPattern) (ScanDiffResult, e
 	result := scanAddedLines(scanInput, patterns)
 	if len(parsed.orphans) > 0 {
 		if len(result.Findings) > 0 {
+			result.UnverifiableErr = ErrUnattributedAddedLines
 			return result, nil
 		}
 		return result, ErrUnattributedAddedLines

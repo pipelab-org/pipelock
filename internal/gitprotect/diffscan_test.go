@@ -287,6 +287,54 @@ func TestScanDiffMalformedHunk(t *testing.T) {
 	}
 }
 
+func TestScanDiffUnverifiableErrPreservedWithFindings(t *testing.T) {
+	t.Parallel()
+	key := fakeKey("EXAMPLE")
+
+	truncatedWithFinding := "diff --git a/vendor/excluded.go b/vendor/excluded.go\n" +
+		"--- a/vendor/excluded.go\n" +
+		"+++ b/vendor/excluded.go\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+var key = \"" + key + "\"\n" +
+		"diff --git a/source.go b/source.go\n" +
+		"--- a/source.go\n" +
+		"+++ b/source.go\n" +
+		"@@ -0,0 +1,2 @@\n" +
+		"+clean\n"
+	res, err := ScanDiff(truncatedWithFinding, testPatterns())
+	if err != nil {
+		t.Fatalf("unexpected error when finding is present: %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].File != "vendor/excluded.go" {
+		t.Fatalf("want one finding in vendor/excluded.go, got %+v", res.Findings)
+	}
+	if !errors.Is(res.UnverifiableErr, ErrUnattributedAddedLines) {
+		t.Fatalf("want UnverifiableErr=%v, got %v", ErrUnattributedAddedLines, res.UnverifiableErr)
+	}
+
+	headerlessWithFinding := "var key = \"" + key + "\"\n"
+	res, err = ScanDiff(headerlessWithFinding, testPatterns())
+	if err != nil {
+		t.Fatalf("unexpected error for headerless finding: %v", err)
+	}
+	if len(res.Findings) != 1 {
+		t.Fatalf("want one headerless finding, got %+v", res.Findings)
+	}
+	if !errors.Is(res.UnverifiableErr, ErrNoDiffHeaders) {
+		t.Fatalf("want UnverifiableErr=%v, got %v", ErrNoDiffHeaders, res.UnverifiableErr)
+	}
+
+	cleanDiff := "diff --git a/vendor/excluded.go b/vendor/excluded.go\n" +
+		"--- a/vendor/excluded.go\n" +
+		"+++ b/vendor/excluded.go\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+var key = \"" + key + "\"\n"
+	res, err = ScanDiff(cleanDiff, testPatterns())
+	if err != nil || res.UnverifiableErr != nil {
+		t.Fatalf("want nil error and nil UnverifiableErr for valid diff, got err=%v unverifiable=%v", err, res.UnverifiableErr)
+	}
+}
+
 func TestParseHunkHeader(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
