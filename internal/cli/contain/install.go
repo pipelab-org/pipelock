@@ -151,7 +151,7 @@ Exit codes:
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "print the planned steps without mutating state")
 	cmd.Flags().StringVar(&opts.operatorUser, "operator-user", "", "operator user the pipelock-agent wrappers run from (default: $SUDO_USER)")
 	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "proxy port for the agent namespace and wrappers (must match fetch_proxy.listen)")
-	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "path to the pipelock binary to install (default: current process)")
+	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "file to install and pin (defaults to this binary). The installer you start controls service changes")
 	cmd.Flags().StringVar(&opts.configSource, "config", "", "source pipelock.yaml to copy to /etc/pipelock/pipelock.yaml")
 	cmd.Flags().StringArrayVar(&opts.replaceProxyUsers, "replace-proxy-user", nil, "allow replacement of this system service account (name or UID, repeat for distinct accounts)")
 	cmd.Flags().BoolVar(&opts.stopUserProxy, "stop-user-proxy", false, "stop the operator's running Pipelock user service without changing login settings")

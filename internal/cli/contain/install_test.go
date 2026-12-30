@@ -2798,8 +2798,10 @@ func TestInstallCmd_Wiring(t *testing.T) {
 	if cmd.Flag("dry-run") == nil {
 		t.Errorf("--dry-run flag missing")
 	}
-	if cmd.Flag("pipelock-binary") == nil {
+	if flag := cmd.Flag("pipelock-binary"); flag == nil {
 		t.Errorf("--pipelock-binary flag missing")
+	} else if !strings.Contains(flag.Usage, "installer") || !strings.Contains(flag.Usage, "service changes") {
+		t.Errorf("--pipelock-binary should explain which installer controls service changes: %s", flag.Usage)
 	}
 	if cmd.Flag("config") == nil {
 		t.Errorf("--config flag missing")

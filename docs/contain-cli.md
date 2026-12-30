@@ -290,7 +290,7 @@ Flags:
 | `--stop-user-proxy` | false | Stop the operator's running Pipelock user service. Leave login settings unchanged. |
 | `--take-user-proxy-address ADDRESS` | none | Let the system service use an address saved for the operator's user service at login. Use the exact address shown in the preview. |
 | `--proxy-port` | `8888` | Proxy port for the agent namespace and wrappers. It must match the port in `fetch_proxy.listen`. |
-| `--pipelock-binary` | current process | Pipelock binary to install. Hashed and pinned at install time. |
+| `--pipelock-binary` | current process | File to install and pin. The [installer you start](#reinstalling-from-a-local-file) decides which services to stop. |
 | `--config` | (required if not already in place) | Source `pipelock.yaml` copied to `/etc/pipelock/pipelock.yaml`. |
 
 ### Keeping or replacing an existing proxy
@@ -314,6 +314,18 @@ Use the address from the preview. A system service listening on all interfaces c
 For the running service, setup checks the TCP addresses held by the main process of the operator's `pipelock.service`. It can find this process even after you move the unit file. Restore a moved file before relying on rollback to restart that service.
 
 For the next login, setup reads the operator's `~/.config/systemd/user/pipelock.service`, its local drop-ins and login links. It checks direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. If setup can't determine an address, check the service before proceeding. Check system-wide user units, other unit locations, shell wrappers, dynamic settings and other users' login services separately.
+
+### Reinstalling from a local file
+
+For a routine release update, use [`contain upgrade`](#pipelock-contain-upgrade). To reinstall from a local file, run the new binary itself. If you give the v3.9.0 installer a newer file with `--pipelock-binary`, the old installer still controls service changes. It can stop the operator's user service even when the services use different ports.
+
+First verify the new binary's signature, checksum and attestation. Keep it in a location only an administrator can change. This example assumes you're the operator, the verified file is `/opt/next/pipelock` and you're keeping the existing system configuration.
+
+```bash
+sudo /opt/next/pipelock contain install --dry-run
+```
+
+For a root job, specify `--operator-user` in both steps. Review any `[REQUIRED]` and `[DEFERRED]` lines. When you're ready, run the same command without `--dry-run`. By default, setup installs the binary you ran and records its hash.
 
 ### Choosing and checking a port
 
@@ -436,7 +448,7 @@ A host installed before the private network namespace (pre-v3.6.0) carries owned
 
 ## `pipelock contain upgrade`
 
-Upgrade performs a containment-aware binary update in one fail-closed command. It bridges the gap between `pipelock update` (which replaces the binary but leaves the containment integrity pin stale) and `contain install --pipelock-binary` (which re-pins but requires the operator to have already obtained and verified the candidate).
+`contain upgrade` downloads and verifies a release, updates the installed binary and its integrity pin, then checks containment. Running `pipelock update` alone leaves the pin stale. To use a binary you've already verified, see [Reinstalling from a local file](#reinstalling-from-a-local-file).
 
 The sequence is:
 
@@ -453,7 +465,7 @@ If any step after binary replacement fails, the command restores the binary, its
 
 `contain upgrade` replaces only the binary, so namespace forwarder definitions written before bind readiness keep `Type=simple`. Final verification accepts that exact earlier definition while its listener is `active/running`, and names the listener and `contain install` in its passing detail. The same listener still fails while it is auto-restarting, stopped, or loaded with any other type, and any other `Type=simple` edit fails as drift. `contain install` and `contain reload-nft-rules` rewrite both kinds of listener definition and restart active listeners, which completes the migration.
 
-Release-signature verification is performed by the deployed binary at `/usr/local/bin/pipelock`, not by whichever copy of pipelock you invoke this command from. The command deliberately does not pre-check the invoking binary's embedded release keyring: that would decide against one artifact while the upgrade acts on another, and it would refuse a legitimate upgrade whenever an operator runs a custom or RC copy against a healthy deployed binary. A build with no embedded release keyring cannot verify a release, so its `update` step refuses; recover such a host with `contain install --pipelock-binary <path>` after independent signature, checksum, and attestation verification.
+The deployed binary at `/usr/local/bin/pipelock` verifies the release signature, even if you start `contain upgrade` from another copy. Only the deployed copy needs the embedded release keyring. If it lacks that keyring, its `update` step refuses the release. Follow the [local reinstall steps](#reinstalling-from-a-local-file) after independent verification.
 
 Must be run as root.
 
@@ -1079,7 +1091,7 @@ The test drives the probes through the exported `contain.RunContainmentConforman
 
 ## Operational notes
 
-- **Binary integrity is TOFU.** The first `install` pins the binary hash. Verify compares the installed binary against that pin on every run. To install a new pipelock binary, run `install` again with `--pipelock-binary <new path>`; install rewrites the pin atomically.
+- **Binary integrity uses trust on first use.** The first `install` pins the binary hash. Each `contain verify` compares the installed binary with that pin. [Reinstalling from a verified local file](#reinstalling-from-a-local-file) updates the pin atomically.
 - **The agent never gets `NET_ADMIN`.** Even if the agent runs as root inside a namespace, the host nftables ruleset blocks its egress. The proxy is the only egress path.
 - **Workspace ACLs are explicit.** `install` does not automatically grant the agent user access to every repo the operator can read. Grant only the workspace needed for the current agent task, prefer read-only when possible, and revoke the grant when the work ends.
 - **Dry-run is honest.** `--dry-run` prints exactly the commands install would run, with the same arguments. CI can dry-run an install change and review the diff before applying it.
