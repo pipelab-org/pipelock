@@ -382,8 +382,8 @@ func TestDiagnosticPortHintDoesNotMaskIndependentDrift(t *testing.T) {
 			}
 			return nil, os.ErrNotExist
 		}
-		const anchor = "meta skuid 987 ip daddr 127.0.0.1 tcp dport 9432 accept"
-		const accept = "ip daddr 198.51.100.10 tcp dport 443 accept # handle 1099"
+		const anchor = "meta skuid 987 udp dport 53"
+		const accept = "ip daddr 198.51.100.10 tcp dport 443 accept"
 		for _, tc := range []struct {
 			name, rule, want, remedy string
 			wantHole                 bool
@@ -392,7 +392,7 @@ func TestDiagnosticPortHintDoesNotMaskIndependentDrift(t *testing.T) {
 			{"no_uid", accept, "unexpected verdict before agent drop", "inspect the unexpected", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				listing := strings.Replace(nftListingForTest(savedRules), anchor, anchor+"\n\t\t"+tc.rule, 1)
+				listing := nftListingForTest(strings.Replace(savedRules, anchor, tc.rule+"\n\t\t"+anchor, 1))
 				probe.runCmd = func(context.Context, string, ...string) (string, int, error) {
 					return listing, 0, nil
 				}
