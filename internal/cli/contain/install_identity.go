@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
 )
@@ -19,7 +20,7 @@ type systemProxyIdentity struct {
 	runningUID string
 }
 
-func readSystemProxyIdentity(ctx context.Context, env *installEnv) (systemProxyIdentity, error) {
+func readSystemProxyIdentity(ctx context.Context, env *installEnv, reloaded bool) (systemProxyIdentity, error) {
 	var id systemProxyIdentity
 	out, code, err := env.runCmd(ctx, "systemctl", "show", "--all",
 		"--property=Id,LoadState,NeedDaemonReload,ActiveState,User,MainPID", defaultServiceName)
@@ -32,14 +33,24 @@ func readSystemProxyIdentity(ctx context.Context, env *installEnv) (systemProxyI
 	if fields["Id"] != defaultServiceName {
 		return id, errors.New("cannot identify the system pipelock.service unit")
 	}
-	if fields["NeedDaemonReload"] == "yes" {
-		return id, serviceenv.ErrStaleDefinitions
+	missing := fields["LoadState"] == "not-found"
+	switch fields["NeedDaemonReload"] {
+	case "yes":
+		// Reload before trusting an absence. As in serviceenv, a generator
+		// can touch a unit directory just after reload, even for a name
+		// with no definition. Never use a stale loaded account.
+		if !missing || !reloaded {
+			return id, serviceenv.ErrStaleDefinitions
+		}
+	case "no":
+	default:
+		return id, errors.New("cannot confirm whether systemd has loaded the current proxy unit")
 	}
 	active, stable := installUnitActive(fields["ActiveState"])
 	if !stable {
 		return id, errors.New("system pipelock.service state is unresolved. Retry when it is running or stopped")
 	}
-	if fields["LoadState"] == "not-found" && !active && (fields["MainPID"] == "" || fields["MainPID"] == "0") {
+	if missing && !active && (fields["MainPID"] == "" || fields["MainPID"] == "0") {
 		return id, nil
 	}
 	account, ok := fields["User"]
@@ -115,11 +126,11 @@ func requireProxyReplacement(env *installEnv, opts installOpts, account string) 
 }
 
 func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOpts, announce bool) error {
-	id, err := readSystemProxyIdentity(ctx, env)
-	if errors.Is(err, serviceenv.ErrStaleDefinitions) && !opts.dryRun && announce {
+	id, err := readSystemProxyIdentity(ctx, env, false)
+	if errors.Is(err, serviceenv.ErrStaleDefinitions) && !opts.dryRun {
 		err = withReloadedUnits(ctx, env, func() error {
 			var readErr error
-			id, readErr = readSystemProxyIdentity(ctx, env)
+			id, readErr = readSystemProxyIdentity(ctx, env, true)
 			return readErr
 		})
 	}
@@ -152,14 +163,19 @@ func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOp
 	if runningChange && !sameInstallAccount(env, id.runningUID, id.configured) {
 		required = errors.Join(required, requireProxyReplacement(env, opts, id.runningUID))
 	}
-	if opts.dryRun {
-		if required != nil {
-			_, _ = fmt.Fprintf(env.out, "  [REQUIRED] %v\n", required)
+	if required == nil && !opts.dryRun {
+		env.serviceIdentityChanged = true
+	}
+	return proxyChangeResult(env, opts.dryRun, required)
+}
+
+// Mark each missing permission in the preview, including combined changes.
+func proxyChangeResult(env *installEnv, dryRun bool, required error) error {
+	if dryRun && required != nil {
+		for line := range strings.SplitSeq(required.Error(), "\n") {
+			_, _ = fmt.Fprintf(env.out, "  [REQUIRED] %s\n", line)
 		}
 		return nil
-	}
-	if required == nil {
-		env.serviceIdentityChanged = true
 	}
 	return required
 }

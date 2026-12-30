@@ -324,6 +324,8 @@ Setup leaves the user and group IDs on new files unchanged during recovery. If t
 
 If rollback can't restore the previous unit, binary, configuration or companion files, it skips the automatic restart of the system service. It also skips that restart if it can't undo an ownership or permission change under the configuration or data directory. The previous service might need a file there, such as its private CA key. Setup can't tell which files it needs, so a failed repair on an unused file can also delay the restart.
 
+If the previous unit already named an account that setup had to create, its old process could be running under a different account. After a failed switch, recovery stops the replacement before removing the new account. It reports that it can't restart the unit without that account. Restore the previous working service definition and account, or fix the setup error and retry the install.
+
 The system service may be stopped or still running the new version. Check which account needs access to each reported path before changing permissions. After fixing the errors, run the commands in the warning. Check `systemctl status pipelock` and, if the service exited, `sudo journalctl -u pipelock`.
 
 If setup stopped your personal Pipelock service, recovery tries to start it again separately. It can be running even when setup reports `rollback incomplete`. Check `systemctl --user is-active pipelock` from the account that ran it.

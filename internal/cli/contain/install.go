@@ -1625,6 +1625,13 @@ func stepCreateUser(proxyUser bool) step {
 				}
 			}
 			reportRetainedOwnership(env, account)
+			// A previously loaded unit can already name the account we
+			// just created, even though its old process ran as someone
+			// else. Restarting that unit after deletion cannot restore it.
+			if env.installServiceWasActive && account.Uid != "" && env.previousServiceUID == account.Uid {
+				withholdServiceRestart(env)
+				return errors.Join(deleteErr, fmt.Errorf("the previous unit requires %s, removed during rollback. Restore the previous service definition and its account before starting it, or correct the installation error and retry", name))
+			}
 			return deleteErr
 		},
 	}
@@ -3136,7 +3143,7 @@ func stepEnableSystemUnit() step {
 			// Stop a replacement running under a different account before
 			// restoring file access and removing any user we just created.
 			// The original unit restarts after its files have been restored.
-			if !wasActive || (restarted && env.serviceUnitChanged && !keepProxyOwnership(env)) {
+			if !wasActive || (restarted && (env.serviceUnitChanged || env.serviceIdentityChanged) && !keepProxyOwnership(env)) {
 				if err := runSystemctlCleanupUnit(ctx, env, "stop", "pipelock"); err != nil {
 					return fmt.Errorf("stop pipelock during rollback: %w", err)
 				}

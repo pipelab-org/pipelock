@@ -45,6 +45,9 @@ func TestPersonalProxyPermissionScope(t *testing.T) {
 			if (tc.wantStop || tc.wantTake) != strings.Contains(out.String(), "[REQUIRED]") {
 				t.Fatalf("preview %s", out.String())
 			}
+			if tc.wantStop && tc.wantTake && strings.Count(out.String(), "[REQUIRED]") != 2 {
+				t.Fatalf("preview should identify both required permissions: %s", out.String())
+			}
 			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 			opts.dryRun = false
 			changed, err := stepStopUserService(opts).apply(t.Context(), env)

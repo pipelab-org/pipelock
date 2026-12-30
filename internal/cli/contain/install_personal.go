@@ -70,9 +70,5 @@ func checkPersonalProxyChange(ctx context.Context, env *installEnv, opts install
 	if !opts.stopUserProxy && personalProxyRunning(ctx, env) {
 		required = errors.Join(required, fmt.Errorf("the personal proxy for %s is running on %s. Choose a different managed port or pass --stop-user-proxy", env.operatorUser, address))
 	}
-	if required != nil && opts.dryRun {
-		_, _ = fmt.Fprintf(env.out, "  [REQUIRED] %v\n", required)
-		return nil
-	}
-	return required
+	return proxyChangeResult(env, opts.dryRun, required)
 }

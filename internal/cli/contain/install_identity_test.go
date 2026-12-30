@@ -4,6 +4,7 @@
 package contain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -129,6 +130,7 @@ func TestInstallSystemIdentityUnavailable(t *testing.T) {
 		{name: "command failed", reply: active, code: 1},
 		{name: "cannot load", reply: strings.Replace(active, "loaded", "error", 1)},
 		{name: "stale after reload", reply: strings.Replace(active, "Reload=no", "Reload=yes", 1)},
+		{name: "unknown reload state", reply: strings.Replace(testSystemMissing, "Reload=no", "Reload=unknown", 1)},
 		{name: "service alias", reply: strings.Replace(active, "pipelock.service", "other.service", 1)},
 		{name: "missing User", reply: strings.Replace(active, "User=previous", "", 1)},
 		{name: "starting", reply: strings.Replace(active, "=active", "=activating", 1)},
@@ -163,5 +165,74 @@ func TestSystemProxyAccountRecheckedBeforeWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(env.systemUnitPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unit changed before permission: %v", err)
+	}
+}
+
+func TestSystemProxyReloadBeforeWrite(t *testing.T) {
+	staleMissing := strings.Replace(testSystemMissing, "Reload=no", "Reload=yes", 1)
+	for _, tc := range []struct {
+		name, after string
+		code        int
+		wantError   string
+	}{
+		{"missing after reload", staleMissing, 4, ""},
+		{"loaded on reload", testSystemIdentity("previous", false), 0, "--replace-proxy-user previous"},
+		{"still stale", strings.Replace(testSystemIdentity("previous", false), "Reload=no", "Reload=yes", 1), 0, "reload"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			runner.on(testSystemIdentityQuery, staleMissing, 4, nil)
+			if err := checkSystemProxyChange(t.Context(), env, installOpts{dryRun: true}, true); err != nil ||
+				!strings.Contains(out.String(), "[DEFERRED]") || runnerSawSystemctl(runner, "daemon-reload") {
+				t.Fatalf("preview err=%v, output=%s calls=%v", err, out, runner.calls)
+			}
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == testSystemctl && len(args) == 1 && args[0] == "daemon-reload" {
+					runner.on(testSystemIdentityQuery, tc.after, tc.code, nil)
+				}
+				return runner.run(ctx, name, args...)
+			}
+			err := checkSystemProxyChange(t.Context(), env, installOpts{}, false)
+			if !runnerSawSystemctl(runner, "daemon-reload") || (err != nil) != (tc.wantError != "") ||
+				(err != nil && !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("recheck err=%v, calls=%v", err, runner.calls)
+			}
+		})
+	}
+}
+
+func TestRollbackPreloadedProxyAccount(t *testing.T) {
+	// The manager already has the new unit but the old process is still
+	// serving. Only the restart changes the account, not a unit rewrite.
+	env, runner, out := serviceAccountFixture(t, "pipelock-proxy", "982")
+	seedProspectiveServiceBinary(t, env)
+	env.previousServiceUID = "988" // Loaded unit uses the newly created account.
+	if err := checkSystemProxyChange(t.Context(), env, installOpts{replaceProxyUsers: []string{"previous"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+	enable := stepEnableSystemUnit()
+	if changed, err := enable.apply(t.Context(), env); err != nil || !changed {
+		t.Fatalf("enable=%v err=%v", changed, err)
+	}
+	// Restoring the original binary requests a restart after cleanup.
+	binary := step{name: "install-binary", undo: restartRestoredServiceIfNeeded}
+	err := rollbackApplied(t.Context(), env, out, []step{stepCreateUser(true), binary, enable})
+	var actions []string
+	for _, call := range runner.calls {
+		if call.name == testSystemctl && len(call.args) == 2 && call.args[1] == "pipelock" && (call.args[0] == "stop" || call.args[0] == "restart") {
+			actions = append(actions, call.args[0])
+		}
+		if call.name == "userdel" {
+			actions = append(actions, call.name)
+		}
+	}
+	if strings.Join(actions, " ") != "restart stop userdel" {
+		t.Fatalf("unexpected service cleanup %v", actions)
+	}
+	if err == nil || !strings.Contains(err.Error(), "previous unit requires pipelock-proxy") ||
+		!strings.Contains(out.String(), "left the previous pipelock service stopped") {
+		t.Fatalf("missing recovery instructions: %v\n%s", err, out)
 	}
 }
