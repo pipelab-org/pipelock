@@ -44,12 +44,20 @@ def when(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def eligible_pull(pull: dict, repo: str) -> bool:
+    """A person's ready pull request from a fork."""
+    user = pull["user"]
+    source = pull["head"]["repo"]
+    if pull["state"] != "open" or pull["draft"] or not user:
+        return False
+    if user.get("type") != "User" or (user.get("login") or "").lower() == "ghost":
+        return False
+    return source is not None and source["full_name"].lower() != repo.lower()
+
+
 def awaiting_signature(pull: dict, statuses: list[dict], repo: str) -> bool:
     """A person's ready pull request from a fork, with the CLA status pending on its current commit."""
-    source = pull["head"]["repo"]
-    if pull["state"] != "open" or pull["draft"] or pull["user"]["type"] != "User":
-        return False
-    if source is None or source["full_name"].lower() == repo.lower():
+    if not eligible_pull(pull, repo):
         return False
     # No status means cla-assistant hasn't answered. Say nothing on a guess.
     return [s["state"] for s in statuses if s["context"] == CONTEXT] == ["pending"]
@@ -60,12 +68,17 @@ def earlier_asks(comments: list[dict]) -> list[datetime]:
     asks = []
     for comment in comments:
         body = comment["body"] or ""
-        ours = comment["user"] and comment["user"]["login"] == BOT and MARKER in body
-        maintainer = comment["author_association"] in MAINTAINERS and re.search(
-            r"\bCLA\b|contributor license agreement", body, re.IGNORECASE
+        user = comment["user"] or {}
+        login = user.get("login") or ""
+        ours = login == BOT and MARKER in body
+        # cla-assistant's own comment is the one people miss, so bots never count as a maintainer ask.
+        maintainer = (
+            comment["author_association"] in MAINTAINERS
+            and user.get("type") != "Bot"
+            and login.lower() != "claassistant"
+            and bool(re.search(r"\bCLA\b|contributor license agreement", body, re.IGNORECASE))
         )
-        # cla-assistant's own comment is the one people miss, so it never counts as an ask.
-        if ours or (maintainer and comment["user"]["login"] != "CLAassistant"):
+        if ours or maintainer:
             asks.append(when(comment["created_at"]))
     return sorted(asks)
 
@@ -93,12 +106,33 @@ def pages(path: str) -> list:
     return [item for page in gh("--paginate", "--slurp", path) for item in page]
 
 
+def commit_statuses(repo: str, sha: str) -> list[dict]:
+    status_pages = gh("--paginate", "--slurp", f"repos/{repo}/commits/{sha}/status?per_page=100")
+    if not status_pages:
+        raise ValueError("empty combined status response")
+    statuses = [status for page in status_pages for status in page["statuses"]]
+    if len(statuses) < status_pages[0]["total_count"]:
+        raise ValueError("incomplete combined status response")
+    return statuses
+
+
+def error_detail(error: Exception) -> str:
+    if isinstance(error, subprocess.CalledProcessError):
+        match = re.search(r"\bHTTP \d{3}\b", error.stderr or "")
+        if match:
+            return f"{type(error).__name__}, {match.group(0)}"
+        return f"{type(error).__name__}, exit {error.returncode}"
+    return type(error).__name__
+
+
 def run(repo: str, post: bool, now: datetime) -> int:
     failed = 0
     for listed in pages(f"repos/{repo}/pulls?state=open&per_page=100"):
         number = listed["number"]
         try:
-            statuses = gh(f"repos/{repo}/commits/{listed['head']['sha']}/status?per_page=100")["statuses"]
+            if not eligible_pull(listed, repo):
+                continue
+            statuses = commit_statuses(repo, listed["head"]["sha"])
             if not awaiting_signature(listed, statuses, repo):
                 continue
             message = next_message(
@@ -114,7 +148,7 @@ def run(repo: str, post: bool, now: datetime) -> int:
                 print(f"#{number}: asked")
         except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError) as error:
             # One unreadable pull request must not hide the others, and never leads to a guess.
-            print(f"::warning::#{number}: not checked ({type(error).__name__})")
+            print(f"::warning::#{number}: not checked ({error_detail(error)})")
             failed += 1
     return failed
 

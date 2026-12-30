@@ -39,7 +39,7 @@ jobs:
       - name: Ask at most twice per pull request
         env:
           GH_TOKEN: ${{ github.token }}
-          POST: ${{ github.event_name == 'schedule' || inputs.post }}
+          POST: ${{ github.event_name == 'schedule' || inputs.post == true }}
         run: |
           set -euo pipefail
           if [ "$POST" = true ]; then
