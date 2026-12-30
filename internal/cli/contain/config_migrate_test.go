@@ -161,12 +161,12 @@ func TestRecorderMigrationKeepsHistoriesSeparate(t *testing.T) {
 			// Even if both recorders use the same file name, the existing
 			// managed history must survive a retry with the original config.
 			const shard = "session.receipt-v3.jsonl"
-			mustWriteFile(t, filepath.Join(source, shard), "personal\n")
+			mustWriteFile(t, filepath.Join(source, shard), "original\n")
 			mustWriteFile(t, filepath.Join(source, "older", "previous.jsonl"), "earlier\n")
 			mustWriteFile(t, filepath.Join(managed, shard), "managed\n")
 			check := func(wantFiles int) {
 				t.Helper()
-				assertFileContents(t, filepath.Join(source, shard), []byte("personal\n"))
+				assertFileContents(t, filepath.Join(source, shard), []byte("original\n"))
 				assertFileContents(t, filepath.Join(source, "older", "previous.jsonl"), []byte("earlier\n"))
 				assertFileContents(t, filepath.Join(managed, shard), []byte("managed\n"))
 				if entries, err := os.ReadDir(managed); err != nil || len(entries) != wantFiles {

@@ -190,12 +190,12 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			personal := filepath.Join(filepath.Dir(src), "recorder")
+			original := filepath.Join(filepath.Dir(src), "recorder")
 			if tc.v3 {
-				writeExampleStream(t, personal)
+				writeExampleStream(t, original)
 			}
 			const earlier = "previous.jsonl"
-			mustWriteFile(t, filepath.Join(personal, earlier), "earlier receipt\n")
+			mustWriteFile(t, filepath.Join(original, earlier), "earlier receipt\n")
 			source := src
 			if tc.relative {
 				t.Chdir(home)
@@ -219,11 +219,11 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if !bytes.Equal(before, after) {
 				t.Fatal("source config changed")
 			}
-			assertFileContents(t, filepath.Join(personal, earlier), []byte("earlier receipt\n"))
+			assertFileContents(t, filepath.Join(original, earlier), []byte("earlier receipt\n"))
 			if _, err := os.Lstat(filepath.Join(env.recorderDir(), earlier)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("personal receipt imported into managed recorder: %v", err)
+				t.Fatalf("original receipt imported into system recorder: %v", err)
 			}
-			if !strings.Contains(out.String(), fmt.Sprintf("Earlier receipts stay in %q", personal)) {
+			if !strings.Contains(out.String(), fmt.Sprintf("Earlier receipts stay in %q", original)) {
 				t.Fatalf("missing location of earlier receipts: %s", out)
 			}
 			if strings.Contains(out.String(), "System service receipt format: v3") != tc.v3 {

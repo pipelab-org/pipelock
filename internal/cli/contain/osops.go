@@ -41,8 +41,8 @@ type installEnv struct {
 	// Config validation has its own environment/identity boundary. Never
 	// replace it with runCmd, which inherits the installer's environment.
 	checkServiceConfig func(context.Context, serviceenv.CheckOptions) error
-	readPersonalProxy  func(string) (personalProxy, error)
-	personalListeners  func(pid, uid int) []string
+	readUserProxy      func(string) (userProxy, error)
+	userProxyListeners func(pid, uid int) []string
 	dialCtx            dialFunc
 	wait               waitFunc
 
@@ -312,8 +312,8 @@ func defaultInstallEnv(out io.Writer) *installEnv {
 		lstat:                         os.Lstat,
 		readFile:                      os.ReadFile,
 		readFileBounded:               readContainFileBounded,
-		readPersonalProxy:             readPersonalProxy,
-		personalListeners:             personalListeners,
+		readUserProxy:                 readUserProxy,
+		userProxyListeners:            userProxyListeners,
 		readDir:                       os.ReadDir,
 		writeFile:                     writeFileAtomic,
 		removeFile:                    os.Remove,

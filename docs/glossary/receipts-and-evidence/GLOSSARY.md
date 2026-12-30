@@ -19,7 +19,7 @@ An opt-in format available in Pipelock 3.9.0 and later. A linked stream of signe
 _Avoid_: default receipt format, unreleased format
 
 **Flight Recorder**:
-The component that records evidence for supported Pipelock activity. A **Personal Proxy** and a **System Proxy** can write separate histories even when they use the same signing key.
+The component that records evidence for supported Pipelock activity. A **User Service** and a **System Service** can write separate histories even when they use the same signing key.
 _Avoid_: proof of complete activity, independent witness
 
 **Hash Chain**:

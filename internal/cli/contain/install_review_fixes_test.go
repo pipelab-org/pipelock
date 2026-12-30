@@ -21,7 +21,7 @@ import (
 func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-	runner.on(testPersonalState, "ActiveState=active\nMainPID=42\n", 0, nil)
+	runner.on(testUserProxyState, "ActiveState=active\nMainPID=42\n", 0, nil)
 	s := stepStopUserService(installOpts{stopUserProxy: true})
 	applied, err := s.apply(context.Background(), env)
 	if err != nil {
@@ -545,10 +545,10 @@ func execRealCommand(t *testing.T, name string, args ...string) cmdResult {
 	return cmdResult{output: out, exit: code}
 }
 
-func TestInstallLeavesPersonalProxyRunningByDefault(t *testing.T) {
+func TestInstallLeavesUserProxyRunningByDefault(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-	runner.on(testPersonalState, "ActiveState=active\nMainPID=42\n", 0, nil)
+	runner.on(testUserProxyState, "ActiveState=active\nMainPID=42\n", 0, nil)
 	for _, s := range installSteps(installOpts{}) {
 		if s.name != "stop-user-pipelock" {
 			continue
@@ -562,5 +562,5 @@ func TestInstallLeavesPersonalProxyRunningByDefault(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("missing personal service step")
+	t.Fatal("missing user service step")
 }

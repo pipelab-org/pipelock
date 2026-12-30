@@ -106,7 +106,7 @@ func TestCheckSystemProxyChange(t *testing.T) {
 		{name: "both covered", configured: "previous", serving: "987", allowed: []string{"previous", "987"}, restart: true},
 		{name: "same old account", configured: "previous", serving: "982", allowed: []string{"previous"}, restart: true},
 		{name: "root", configured: "", serving: "0", allowed: []string{"root"}, restart: true},
-		{name: "personal choices give no system permission", configured: "previous", refuse: true},
+		{name: "user service choices give no system permission", configured: "previous", refuse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, _ := serviceAccountFixture(t, tc.configured, tc.serving)
@@ -147,7 +147,7 @@ func TestInstallSystemIdentityUnavailable(t *testing.T) {
 			}
 			opts.dryRun = false
 			if err := checkSystemProxyChange(t.Context(), env, opts, true); err == nil {
-				t.Fatal("accepted unknown system proxy identity")
+				t.Fatal("accepted unknown system service identity")
 			}
 		})
 	}

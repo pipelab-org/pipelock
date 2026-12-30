@@ -22,19 +22,19 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
-const personalUnitDir = ".config/systemd/user"
+const userUnitDir = ".config/systemd/user"
 
-var errPersonalAddress = errors.New("personal proxy address is unknown")
+var errUserProxyAddress = errors.New("user service address is unknown")
 
-func personalListeners(pid, uid int) []string {
-	return personalListenersAt("/proc", pid, uid)
+func userProxyListeners(pid, uid int) []string {
+	return userProxyListenersAt("/proc", pid, uid)
 }
 
 // Inspect only the user unit's main process. A port held by some other
 // process under the same account isn't a reason to stop this service.
 // Match its socket descriptors against listeners in the installer's network
 // namespace. A missing or incomplete view gives no evidence of separation.
-func personalListenersAt(proc string, pid, uid int) []string {
+func userProxyListenersAt(proc string, pid, uid int) []string {
 	if pid <= 1 || uid < 0 {
 		return nil
 	}
@@ -91,10 +91,10 @@ func personalListenersAt(proc string, pid, uid int) []string {
 
 // Inspect the standard per-user unit, without executing user code or asking
 // systemd to open a login session. WantedBy alone does not enable a unit.
-func readPersonalProxy(home string) (personalProxy, error) {
-	var proxy personalProxy
+func readUserProxy(home string) (userProxy, error) {
+	var proxy userProxy
 	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
-		return proxy, errPersonalAddress
+		return proxy, errUserProxyAddress
 	}
 	root, err := os.OpenRoot(home)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -104,9 +104,9 @@ func readPersonalProxy(home string) (personalProxy, error) {
 		return proxy, err
 	}
 	defer func() { _ = root.Close() }()
-	unit := filepath.Join(personalUnitDir, defaultServiceName)
+	unit := filepath.Join(userUnitDir, defaultServiceName)
 	for _, target := range []string{"default.target.wants", "default.target.requires", "basic.target.wants", "basic.target.requires"} {
-		link := filepath.Join(personalUnitDir, target, defaultServiceName)
+		link := filepath.Join(userUnitDir, target, defaultServiceName)
 		dest, err := root.Readlink(link)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -118,11 +118,11 @@ func readPersonalProxy(home string) (personalProxy, error) {
 			dest = filepath.Join(home, filepath.Dir(link), dest)
 		}
 		if filepath.Clean(dest) != filepath.Join(home, unit) {
-			return proxy, errPersonalAddress
+			return proxy, errUserProxyAddress
 		}
 		proxy.enabled = true
 	}
-	body, err := readPersonalFile(root, unit)
+	body, err := readUserUnitFile(root, unit)
 	if errors.Is(err, fs.ErrNotExist) && !proxy.enabled {
 		return proxy, nil
 	}
@@ -131,14 +131,14 @@ func readPersonalProxy(home string) (personalProxy, error) {
 	}
 	// Only claim a known address from a direct launch. A reset followed
 	// by a new ExecStart in a per-user drop-in replaces the original.
-	dropIns, err := personalUnitDropIns(root, unit+".d")
+	dropIns, err := userUnitDropIns(root, unit+".d")
 	if err != nil {
 		return proxy, err
 	}
 	var start, workingDir string
 	for _, file := range append([]string{unit}, dropIns...) {
 		if file != unit {
-			body, err = readPersonalFile(root, file)
+			body, err = readUserUnitFile(root, file)
 			if err != nil {
 				return proxy, err
 			}
@@ -150,19 +150,19 @@ func readPersonalProxy(home string) (personalProxy, error) {
 				workingDir = a.value
 			case "ExecStart":
 				if start != "" && a.value != "" {
-					return proxy, errPersonalAddress
+					return proxy, errUserProxyAddress
 				}
 				start = a.value
 			}
 		}
 	}
-	proxy.listen, err = personalProxyListen(root, home, workingDir, start)
+	proxy.listen, err = userProxyListen(root, home, workingDir, start)
 	return proxy, err
 }
 
 // Glob ignores directory read errors. An unreadable override directory
 // means the effective address is unknown, not the one in the main unit.
-func personalUnitDropIns(root *os.Root, dir string) ([]string, error) {
+func userUnitDropIns(root *os.Root, dir string) ([]string, error) {
 	file, err := root.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -187,7 +187,7 @@ func personalUnitDropIns(root *os.Root, dir string) ([]string, error) {
 
 // Unit text and the named config belong to the operator. Keep reads within
 // the home, never wait on a pipe, and never print their contents or errors.
-func readPersonalFile(root *os.Root, path string) ([]byte, error) {
+func readUserUnitFile(root *os.Root, path string) ([]byte, error) {
 	file, err := root.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -195,28 +195,28 @@ func readPersonalFile(root *os.Root, path string) ([]byte, error) {
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, errPersonalAddress
+		return nil, errUserProxyAddress
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxCmdOutputBytes+1))
 	if err != nil || len(data) > maxCmdOutputBytes {
-		return nil, errPersonalAddress
+		return nil, errUserProxyAddress
 	}
 	return data, nil
 }
 
-func personalProxyListen(root *os.Root, home, workingDir, start string) (string, error) {
+func userProxyListen(root *os.Root, home, workingDir, start string) (string, error) {
 	if strings.ContainsAny(start, "$\\") {
-		return "", errPersonalAddress
+		return "", errUserProxyAddress
 	}
 	if strings.Contains(start, "'") {
 		if strings.Contains(start, "\"") {
-			return "", errPersonalAddress
+			return "", errUserProxyAddress
 		}
 		start = strings.ReplaceAll(start, "'", "\"")
 	}
 	argv, err := splitSystemdShowTokens(start)
 	if err != nil || len(argv) < 2 || filepath.Base(argv[0]) != "pipelock" || argv[1] != "run" {
-		return "", errPersonalAddress
+		return "", errUserProxyAddress
 	}
 	flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -227,7 +227,7 @@ func personalProxyListen(root *os.Root, home, workingDir, start string) (string,
 	// can read the letters in -mbalanced as additional short flags.
 	flags.StringP("mode", "m", "", "")
 	if err := flags.Parse(argv[2:]); err != nil {
-		return "", errPersonalAddress
+		return "", errUserProxyAddress
 	}
 	address := *listen
 	if !flags.Changed("listen") {
@@ -242,15 +242,15 @@ func personalProxyListen(root *os.Root, home, workingDir, start string) (string,
 				}
 				base := strings.ReplaceAll(workingDir, "%h", home)
 				if !filepath.IsAbs(base) || strings.ContainsAny(base, "%$\\") {
-					return "", errPersonalAddress
+					return "", errUserProxyAddress
 				}
 				path = filepath.Join(base, path)
 			}
 			rel, err := filepath.Rel(home, path)
 			if err != nil || !filepath.IsLocal(rel) || strings.Contains(path, "%") {
-				return "", errPersonalAddress
+				return "", errUserProxyAddress
 			}
-			data, err := readPersonalFile(root, rel)
+			data, err := readUserUnitFile(root, rel)
 			if err != nil {
 				return "", err
 			}
@@ -260,7 +260,7 @@ func personalProxyListen(root *os.Root, home, workingDir, start string) (string,
 				} `yaml:"fetch_proxy"`
 			}
 			if yaml.Unmarshal(data, &cfg) != nil {
-				return "", errPersonalAddress
+				return "", errUserProxyAddress
 			}
 			if cfg.FetchProxy.Listen != "" {
 				address = cfg.FetchProxy.Listen
@@ -268,7 +268,7 @@ func personalProxyListen(root *os.Root, home, workingDir, start string) (string,
 		}
 	}
 	if proxyListenerPort(address, 0) == 0 {
-		return "", errPersonalAddress
+		return "", errUserProxyAddress
 	}
 	return address, nil
 }

@@ -8,8 +8,8 @@ package contain
 import "errors"
 
 // The host preflight rejects managed installation outside Linux.
-func readPersonalProxy(string) (personalProxy, error) {
-	return personalProxy{}, errors.New("personal systemd services require Linux")
+func readUserProxy(string) (userProxy, error) {
+	return userProxy{}, errors.New("original systemd services require Linux")
 }
 
-func personalListeners(int, int) []string { return nil }
+func userProxyListeners(int, int) []string { return nil }

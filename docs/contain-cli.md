@@ -1,6 +1,6 @@
 # `pipelock contain`, host containment lifecycle
 
-Use `pipelock contain` on Linux to launch registered tools under a separate account with a private network. The operator starts a tool as `pipelock-agent`. A local socket connects it to the system proxy running as `pipelock-proxy`. A tool that needs a direct internet connection can fail. See [filesystem confinement](#filesystem-confinement) for what the tool can read and write.
+Use `pipelock contain` on Linux to launch registered tools under a separate account with a private network. The operator starts a tool as `pipelock-agent`. A local socket connects it to the Pipelock system service running as `pipelock-proxy`. A tool that needs a direct internet connection can fail. See [filesystem confinement](#filesystem-confinement) for what the tool can read and write.
 
 Installing or starting a proxy alone leaves other programs on their existing network. [Cooperative launch](cli/exec.md) points a command at a running proxy. The [Linux sandbox](cli/sandbox.md) starts its own proxy for one command. An [MCP proxy](guides/transport-modes.md) checks messages between a client and a tool server. Check the server's network access where it runs.
 
@@ -244,6 +244,16 @@ account can alter them and is outside this check's threat model.
 
 ## `pipelock contain install`
 
+`contain install` sets up Pipelock as a **system service** on Linux. It can run without anyone signed in. You can start here even if you've never run a proxy. If you already run Pipelock, check how it starts.
+
+| How you run Pipelock | How to check | What setup can change |
+|---|---|---|
+| In a terminal with `pipelock run` | Check the command and its configuration. | Setup leaves the process alone. Use an available port for the system service. |
+| As a **user service** | Run `systemctl --user status pipelock` from that account. | Stopping it and taking its address at the next login require separate permissions. |
+| As a **system service** | Run `systemctl status pipelock`. | Changing its account requires permission, even when the service is stopped. |
+
+The two services can have the same name, `pipelock.service`, and different settings. Installing a service alone doesn't make every program use it. [Check which process makes the request](guides/transport-modes.md#which-process-makes-the-request).
+
 Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
 
 Run the preview as root so it can read the firewall rules. If that check fails, the preview exits 2 before checking which proxy changes need permission. Keep `--dry-run`, the same operator and the same settings when retrying.
@@ -264,7 +274,7 @@ sudo pipelock contain install --config ./pipelock.yaml
 
 Setup checks stream names and format headers. To check signatures, use the [receipt verification guide](guides/flight-recorder.md). For a relative recorder path, setup looks beside the configuration file. If you ran the original proxy from another directory, give setup the absolute path to the original recorder in your configuration.
 
-**Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
+**Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system service writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
 
 New receipt files may require administrator access. With the generated configuration, an administrator can check the structure of the managed files with `sudo /usr/local/bin/pipelock evidence doctor /var/lib/pipelock/recorder`. Check the file count as well as the verdict. To verify signatures or check a [v3 recorder](receipts/versioning.md#receipt-v3), follow the [receipt verification guide](guides/flight-recorder.md).
 
@@ -274,9 +284,9 @@ Flags:
 |---|---|---|
 | `--dry-run` | false | Print the planned steps without mutating state. |
 | `--operator-user` | `$SUDO_USER` | Operator account that the `plk-*` wrappers run from. |
-| `--replace-proxy-user NAME` | none | Replace a system proxy that runs or would start under this account. Accepts a name or numeric user ID. Repeat for distinct accounts. |
-| `--stop-user-proxy` | false | Stop the operator's running personal `pipelock.service`. Leave login settings unchanged. |
-| `--take-user-proxy-address ADDRESS` | none | Let the system proxy use this address when the operator's personal proxy is set to use it at login. Use the exact address shown in the preview. |
+| `--replace-proxy-user NAME` | none | Replace the system service if it runs or would start under this account. Accepts a name or numeric user ID. Repeat for distinct accounts. |
+| `--stop-user-proxy` | false | Stop the operator's running Pipelock user service. Leave login settings unchanged. |
+| `--take-user-proxy-address ADDRESS` | none | Let the system service use an address saved for the operator's user service at login. Use the exact address shown in the preview. |
 | `--proxy-port` | `8888` | Proxy port for the agent namespace and wrappers. It must match the port in `fetch_proxy.listen`. |
 | `--pipelock-binary` | current process | Pipelock binary to install. Hashed and pinned at install time. |
 | `--config` | (required if not already in place) | Source `pipelock.yaml` copied to `/etc/pipelock/pipelock.yaml`. |
@@ -293,11 +303,11 @@ For example, a fleet job replacing a system service that runs as `previous` can 
 sudo pipelock contain install --operator-user operator --config ./pipelock.yaml --replace-proxy-user previous
 ```
 
-Setup leaves the operator's personal proxy running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the personal proxy requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. At the next login the personal service may fail to bind, and clients using its address can reach the system proxy instead.
+Setup leaves the operator's user service running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the user service requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. At the next login the user service may fail to bind, and clients using its address can reach the system service instead.
 
-If you change the personal proxy's port without restarting it, setup checks the port in use and the one saved for login separately. For example, if the running proxy uses port 18881 and will use 8888 at login, taking 8888 only needs the address permission. If setup can't confirm the running address and the saved address conflicts, check the personal service before deciding whether to stop it.
+If you change the user service's port without restarting it, setup checks the port in use and the one saved for login separately. For example, if the running proxy uses port 18881 and will use 8888 at login, taking 8888 only needs the address permission. If setup can't confirm the running address and the saved address conflicts, check the user service before deciding whether to stop it.
 
-Use the address from the preview. A system proxy listening on all interfaces can also take a personal address such as `127.0.0.2:8888`. In that case, permission for `127.0.0.1:8888` won't match.
+Use the address from the preview. A system service listening on all interfaces can also take a user service address such as `127.0.0.2:8888`. In that case, permission for `127.0.0.1:8888` won't match.
 
 For the running service, setup checks the TCP addresses held by the main process of the operator's `pipelock.service`. It can find this process even after you move the unit file. Restore a moved file before relying on rollback to restart that service.
 
@@ -346,7 +356,7 @@ If the previous unit already named an account that setup had to create, its old 
 
 The system service may be stopped or still running the new version. Check which account needs access to each reported path before changing permissions. After fixing the errors, run the commands in the warning. Check `systemctl status pipelock` and, if the service exited, `sudo journalctl -u pipelock`.
 
-If setup stopped your personal Pipelock service, recovery tries to start it again separately. It can be running even when setup reports `rollback incomplete`. Check `systemctl --user is-active pipelock` from the account that ran it.
+If setup stopped your Pipelock user service, recovery tries to start it again separately. It can be running even when setup reports `rollback incomplete`. Check `systemctl --user is-active pipelock` from the account that ran it.
 
 Systemd can accept a restart before a service is ready. Try a request through the proxy to confirm it works.
 
@@ -367,7 +377,7 @@ Real installs validate after creating the service identity and before config pro
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
 2. Lay down `/etc/pipelock/` and `/var/lib/pipelock/` with strict ownership and permissions, copy `pipelock.yaml`, and set proxy ownership on the config/data roots. Agent-readable config artifacts stay traversable under `/etc/pipelock`; proxy-owned runtime state stays private under `/var/lib/pipelock`.
 3. Copy the pipelock binary into a system path the agent user cannot replace, then compute and pin its SHA-256 at `/etc/pipelock/integrity/binary-pin.sha256`. Subsequent `verify` runs re-hash the binary and compare against the pin.
-4. Recheck the proposed service changes. Stop the operator's running personal proxy only with permission. Write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA. Check systemd overrides if the installed service would start under a different account.
+4. Recheck the proposed service changes. Stop the operator's running user service only with permission. Write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA. Check systemd overrides if the installed service would start under a different account.
 5. Bootstrap the combined CA bundle at `/etc/pipelock/combined-ca.pem` from the system trust store plus the Pipelock CA.
 6. Install the private agent network namespace and its socket-activated proxy bridge, add the Pipelock CA to the contained agent's per-user NSS database so Chromium-family browsers trust it, then install the nftables containment ruleset: deny direct outbound traffic from the agent user while allowing the operator and `pipelock-proxy` to reach the internet. When `containment.agent_listener` is set, a preceding log-and-drop rule restricts its host loopback address and port to `pipelock-proxy` and root. Browser trust requires `certutil` (`libnss3-tools` on Debian/Ubuntu, `mozilla-nss-tools` on SUSE, `nss` on Arch, or `nss-tools` on Red Hat-family distributions); installation fails rather than reporting ready when it cannot be established. Raw-egress drops are classed in nft logs (`direct_dns_blocked` or `not_routing_through_pipelock`) and counted before the terminal drop.
 7. Write `/etc/pipelock/contain/tools.list`, the runtime allowlist consumed by `plk-launch`.
@@ -406,7 +416,7 @@ On success, `install` prints a **Next steps** block with:
 
 - **sudo secure_path check** -- if `/usr/local/bin` is not in sudo's `secure_path`, a warning explains how to add it. Without this, `sudo pipelock ...` reports "command not found" even though the binary is installed. Install emits guidance rather than silently editing sudoers.
 - **Agent registration** -- the exact command to register the first agent tool (`sudo pipelock contain add-tool <name> --target /path/to/<tool>`) and how to invoke it (`plk-<name> [args...]`).
-- **Managed proxy configuration** shows the configured audit log file and receipt directory. It also tells you if file logging or recording is off. The preview prints the same settings. Neither checks for new records.
+- **System service configuration** shows the configured audit log file, receipt directory and any explicit receipt format. It also tells you if file logging or recording is off. The preview prints the same settings. Neither checks for new records.
 
 ### Check a launch as the operator
 
@@ -464,7 +474,7 @@ Exit codes:
 
 ## `pipelock contain verify`
 
-During maintenance, `verify` and `doctor` leave a stopped system proxy stopped. Checking the proxy from the private network or testing the managed runtime mounts would connect to a socket that can start it. Those checks report `unknown` if they can't confirm that `pipelock.service` is running. Rerun them after maintenance. Other failures still produce exit 1. An incomplete check with no failures produces exit 2.
+During maintenance, `verify` and `doctor` leave a stopped system service stopped. Checking the proxy from the private network or testing the managed runtime mounts would connect to a socket that can start it. Those checks report `unknown` if they can't confirm that `pipelock.service` is running. Rerun them after maintenance. Other failures still produce exit 1. An incomplete check with no failures produces exit 2.
 
 `--enforcement-only` omits the separate unit, loopback and running binary checks. It still needs a running service to complete the socket checks. Setup and real tool launches can start the proxy.
 
@@ -776,7 +786,7 @@ This makes compatible tooling work; it does **not** widen egress. Direct (proxy-
 
 ## `pipelock contain doctor`
 
-If the system proxy is stopped, the runtime mount check reports [what it couldn't measure](#pipelock-contain-verify). A different service on the same port can answer the connection check and even serve the test URL. If you need to identify the proxy, check which service recorded the request.
+If the system service is stopped, the runtime mount check reports [what it couldn't measure](#pipelock-contain-verify). A different service on the same port can answer the connection check and even serve the test URL. If you need to identify the proxy, check which service recorded the request.
 
 `contain verify` checks the installation. `contain doctor` tests whether curl, Python and Node can reach a chosen URL and separately checks direct network access. Run it as root so it can run client checks as the agent.
 

@@ -380,9 +380,9 @@ func ContainmentAvailable() bool {
 }
 
 // ContainmentEnforced skips the separate service, loopback and running
-// binary checks. Socket-dependent probes still need a running system proxy.
+// binary checks. Socket-dependent probes still need a running system service.
 // An incomplete result keeps the start gate closed, including while the
-// system proxy is stopped for maintenance.
+// system service is stopped for maintenance.
 func ContainmentEnforced() bool {
 	return runContainVerify("verify", "--enforcement-only")
 }

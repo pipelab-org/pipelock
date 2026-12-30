@@ -280,7 +280,7 @@ func observe(ctx context.Context, opts CheckOptions, b backend) (snapshot, error
 	if opts.ExpectedUser != "" {
 		expected, err := b.identity(opts.ExpectedUser, "", nil)
 		if err != nil || missing {
-			return s, errors.New("cannot confirm the planned system proxy account")
+			return s, errors.New("cannot confirm the planned system service account")
 		}
 		if s.Identity.UID != expected.UID {
 			return s, fmt.Errorf("system pipelock.service would start as UID %d instead of %s. Check systemd overrides before installing", s.Identity.UID, opts.ExpectedUser)

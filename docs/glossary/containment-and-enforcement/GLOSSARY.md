@@ -16,13 +16,13 @@ _Avoid_: kernel-enforced containment, sandbox
 The person or account authorized to start registered tools under **Host Containment**. The administrator who sets it up can be someone else.
 _Avoid_: proxy service account, managed tool account
 
-**Personal Proxy**:
-A proxy service managed under a user's own account. It can have different settings and a different signing key from a **System Proxy**.
-_Avoid_: system proxy, host containment
+**User Service**:
+A service that systemd manages for one Linux user. Use `systemctl --user status pipelock` to check it from that account. Running `pipelock run` in a terminal does not install a service.
+_Avoid_: system service, foreground process
 
-**System Proxy**:
-A proxy service the host manages independently of a user's login. Starting it doesn't require other programs to use it.
-_Avoid_: whole-host coverage, personal proxy
+**System Service**:
+A service that systemd manages for the Linux host. It can run without anyone signed in. Use `systemctl status pipelock` to check it. Starting the service alone does not force programs to use the proxy.
+_Avoid_: user service, whole-host coverage
 
 **Network Namespace**:
 An operating-system boundary with its own network view and connectivity.

@@ -71,27 +71,31 @@ func installCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Set up a system proxy and a private network for registered tools",
+		Short: "Set up the Pipelock system service and a private network for registered tools",
 		Long: `Set up managed tool launches on this Linux host.
 
 Creates the pipelock-proxy and pipelock-agent system users and installs a
 system service, nftables owner-match rules, wrapper scripts, a sudoers
 entry and the combined CA bundle.
 
-If the system proxy runs or would start under a different account, name
+If the system service runs or would start under a different account, name
 that account with --replace-proxy-user. This also applies when the service
 is stopped. Use --dry-run to see which accounts would change.
 
-Setup leaves the operator's personal pipelock.service running unless you
-pass --stop-user-proxy. Setup checks the running service separately from
-the address saved for the next login. To take a known login address, specify
-it with --take-user-proxy-address. These permissions are independent. Login
-settings stay in place, so the personal service can fail at the next login.
-Choose a separate managed listen port and matching --proxy-port to keep both.
+The system service runs independently of user logins. If the operator
+also runs Pipelock as a user service (systemctl --user), setup leaves it
+running unless you pass --stop-user-proxy. To use its saved login address,
+pass --take-user-proxy-address with the address shown in the preview.
+Stopping the service and using its address need separate permissions.
+Login settings stay in place, so the user service can fail at the next
+login. To keep both services, give the system service a different listen
+port and set --proxy-port to match.
 
 If --config points the recorder into the operator's home, earlier receipts
 stay there. Check /var/lib/pipelock/recorder separately for decisions
-made by the system proxy, including during a failed setup.
+made by the system service, including during a failed setup. On first
+setup, an empty system recorder keeps v3 if the original recorder uses it
+and flight_recorder.receipt_format is unset.
 
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
@@ -144,9 +148,9 @@ Exit codes:
 	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "proxy port for the agent namespace and wrappers (must match fetch_proxy.listen)")
 	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "path to the pipelock binary to install (default: current process)")
 	cmd.Flags().StringVar(&opts.configSource, "config", "", "source pipelock.yaml to copy to /etc/pipelock/pipelock.yaml")
-	cmd.Flags().StringArrayVar(&opts.replaceProxyUsers, "replace-proxy-user", nil, "allow replacement of this system proxy account (name or UID, repeat for distinct accounts)")
-	cmd.Flags().BoolVar(&opts.stopUserProxy, "stop-user-proxy", false, "stop the operator's running personal pipelock.service without changing login settings")
-	cmd.Flags().StringVar(&opts.takeUserProxyAddress, "take-user-proxy-address", "", "allow the managed proxy to take the personal login address shown in the preview")
+	cmd.Flags().StringArrayVar(&opts.replaceProxyUsers, "replace-proxy-user", nil, "allow replacement of this system service account (name or UID, repeat for distinct accounts)")
+	cmd.Flags().BoolVar(&opts.stopUserProxy, "stop-user-proxy", false, "stop the operator's running Pipelock user service without changing login settings")
+	cmd.Flags().StringVar(&opts.takeUserProxyAddress, "take-user-proxy-address", "", "let the system service use the user service's login address shown in the preview")
 
 	return cmd
 }
@@ -269,7 +273,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 
-	if err := errors.Join(checkSystemProxyChange(ctx, env, opts, true), checkPersonalProxyChange(ctx, env, opts, true)); err != nil {
+	if err := errors.Join(checkSystemProxyChange(ctx, env, opts, true), checkUserProxyChange(ctx, env, opts, true)); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 	if opts.dryRun {
@@ -289,7 +293,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	if err != nil {
 		// The new service may have handled a request before rollback.
 		if env.recorderConfigured && env.sourceRecorderDir != "" {
-			_, _ = fmt.Fprintln(env.out, "  If the system proxy handled requests during setup, check both histories.")
+			_, _ = fmt.Fprintln(env.out, "  If the system service handled requests during setup, check both histories.")
 			printRecorderLocations(env)
 		}
 		return cliutil.ExitCodeError(cliutil.ExitGeneral, err)
@@ -454,7 +458,7 @@ func printPostInstallNextActions(env *installEnv) {
 // Report settings from the checked configuration. Setup does not run an
 // evidence check or change the directory in an existing user timer.
 func printInstallEvidence(env *installEnv) {
-	_, _ = fmt.Fprintln(env.out, "  Managed proxy configuration")
+	_, _ = fmt.Fprintln(env.out, "  System service configuration")
 	if env.serviceAuditLog == "" {
 		_, _ = fmt.Fprintln(env.out, "    logs:     no file output")
 	} else {
@@ -466,7 +470,7 @@ func printInstallEvidence(env *installEnv) {
 	}
 	printRecorderLocations(env)
 	_, _ = fmt.Fprintln(env.out, "    Any evidence timer installed by 'pipelock init' keeps its original directory.")
-	_, _ = fmt.Fprintln(env.out, "    Check the managed recorder separately if the directories differ.")
+	_, _ = fmt.Fprintln(env.out, "    Check the system recorder separately if the directories differ.")
 }
 
 func printRecorderLocations(env *installEnv) {
@@ -2846,22 +2850,22 @@ func ensureIntegrityOwnership(env *installEnv) error {
 
 func stepStopUserService(opts installOpts) step {
 	var stopped bool
-	desc := "leave the operator's personal pipelock.service running"
+	desc := "leave the operator's Pipelock user service running"
 	if opts.stopUserProxy {
-		desc = "stop the operator's personal pipelock.service if running, keeping login settings"
+		desc = "stop the operator's Pipelock user service if running, keeping login settings"
 	}
 	return step{
 		name: "stop-user-pipelock",
 		desc: desc,
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			stopped = false
-			if err := checkPersonalProxyChange(ctx, env, opts, false); err != nil {
+			if err := checkUserProxyChange(ctx, env, opts, false); err != nil {
 				return false, err
 			}
 			if !opts.stopUserProxy {
 				return false, nil
 			}
-			if _, active := personalProxyState(ctx, env); !active {
+			if _, active := userProxyState(ctx, env); !active {
 				return false, nil
 			}
 			if err := runOrErr(ctx, env, "systemctl", "--user", "-M", env.operatorUser+"@.host", "stop", "pipelock"); err != nil {
@@ -2896,7 +2900,7 @@ func operatorManagerActive(ctx context.Context, env *installEnv) bool {
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the personal proxy.\n", env.operatorUser)
+	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the user service.\n", env.operatorUser)
 	return false
 }
 

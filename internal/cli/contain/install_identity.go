@@ -25,7 +25,7 @@ func readSystemProxyIdentity(ctx context.Context, env *installEnv, reloaded bool
 	out, code, err := env.runCmd(ctx, "systemctl", "show", "--all",
 		"--property=Id,LoadState,NeedDaemonReload,ActiveState,User,MainPID", defaultServiceName)
 	if err != nil {
-		return id, fmt.Errorf("query system proxy: %w", err)
+		return id, fmt.Errorf("query system service: %w", err)
 	}
 	fields := parseSystemdShow(out)
 	// systemctl can exit nonzero for an absent unit. A failed query alone
@@ -67,15 +67,15 @@ func readSystemProxyIdentity(ctx context.Context, env *installEnv, reloaded bool
 	}
 	pid, err := systemdMainPID(fields["MainPID"])
 	if err != nil {
-		return id, fmt.Errorf("cannot identify running system proxy: %w", err)
+		return id, fmt.Errorf("cannot identify running system service: %w", err)
 	}
 	status, err := env.readFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
-		return id, fmt.Errorf("read running system proxy identity: %w", err)
+		return id, fmt.Errorf("read running system service identity: %w", err)
 	}
 	uid, err := effectiveUIDFromProcStatus(status)
 	if err != nil {
-		return id, fmt.Errorf("resolve running system proxy identity: %w", err)
+		return id, fmt.Errorf("resolve running system service identity: %w", err)
 	}
 	id.runningUID = strconv.Itoa(uid)
 	return id, nil
@@ -118,11 +118,11 @@ func requireProxyReplacement(env *installEnv, opts installOpts, account string) 
 	if !containUsernamePattern.MatchString(account) {
 		uid := installAccountUID(env, account)
 		if uid == "" {
-			return fmt.Errorf("cannot resolve system proxy account %q", account)
+			return fmt.Errorf("cannot resolve system service account %q", account)
 		}
 		account = uid
 	}
-	return fmt.Errorf("to replace system proxy account %s with %s, pass --replace-proxy-user %s", account, env.proxyUserName, account)
+	return fmt.Errorf("to replace system service account %s with %s, pass --replace-proxy-user %s", account, env.proxyUserName, account)
 }
 
 func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOpts, announce bool) error {
@@ -137,7 +137,7 @@ func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOp
 	env.newSystemService = err == nil && id.configured == ""
 	if err != nil {
 		if opts.dryRun {
-			_, _ = fmt.Fprintf(env.out, "  [DEFERRED] %v. Setup must confirm the system proxy account before making changes.\n", err)
+			_, _ = fmt.Fprintf(env.out, "  [DEFERRED] %v. Setup must confirm the system service account before making changes.\n", err)
 			return nil
 		}
 		return err
@@ -155,7 +155,7 @@ func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOp
 		if id.runningUID != "" {
 			state = "running as UID " + id.runningUID
 		}
-		_, _ = fmt.Fprintf(env.out, "  System proxy is %s. The configured account is %q. Setup will start it as %s.\n", state, id.configured, env.proxyUserName)
+		_, _ = fmt.Fprintf(env.out, "  System service is %s. The configured account is %q. Setup will start it as %s.\n", state, id.configured, env.proxyUserName)
 	}
 	var required error
 	if configuredChange {

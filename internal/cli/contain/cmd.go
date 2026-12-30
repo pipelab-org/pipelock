@@ -41,7 +41,7 @@ Subcommands:
 
 Run pipelock contain install --dry-run as root to see which changes
 need permission.
-The verify and doctor checks leave a stopped system proxy stopped.`,
+The verify and doctor checks leave a stopped system service stopped.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
