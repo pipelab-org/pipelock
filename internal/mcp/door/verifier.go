@@ -228,12 +228,13 @@ func (v *Verifier) Verify(r *http.Request) (Identity, error) {
 		(claims.Issuer != "" && claims.Issuer != v.cfg.Issuer) {
 		return Identity{}, invalidToken()
 	}
+	// Skew admits a slightly future nbf/iat, so ordering against exp is no
+	// longer implied by the clock: refuse an empty validity window outright.
 	maxIssued := now.Add(maxClockSkew)
-	if claims.NotBefore != nil && maxIssued.Before(claims.NotBefore.Time()) {
-		return Identity{}, invalidToken()
-	}
-	if claims.IssuedAt != nil && maxIssued.Before(claims.IssuedAt.Time()) {
-		return Identity{}, invalidToken()
+	for _, start := range []*jwt.NumericDate{claims.NotBefore, claims.IssuedAt} {
+		if start != nil && (maxIssued.Before(start.Time()) || !claims.Expiry.Time().After(start.Time())) {
+			return Identity{}, invalidToken()
+		}
 	}
 	if len(v.cfg.RequiredScopes) > 0 && claims.Scope == nil {
 		return Identity{}, invalidToken()

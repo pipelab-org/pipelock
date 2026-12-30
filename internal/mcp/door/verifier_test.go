@@ -727,6 +727,20 @@ func TestClockSkewBoundaries(t *testing.T) {
 			c["exp"] = fixedNow.Add(-time.Second).Unix()
 			c["iat"] = fixedNow.Add(-time.Minute).Unix()
 		}, http.StatusUnauthorized},
+		// The skew window must not admit an empty validity window: a token that
+		// only becomes valid at or after its own expiry is never valid.
+		{"nbf at exp inside skew", func(c map[string]any) {
+			c["nbf"] = fixedNow.Add(10 * time.Second).Unix()
+			c["exp"] = fixedNow.Add(10 * time.Second).Unix()
+		}, http.StatusUnauthorized},
+		{"nbf after exp inside skew", func(c map[string]any) {
+			c["nbf"] = fixedNow.Add(10 * time.Second).Unix()
+			c["exp"] = fixedNow.Add(5 * time.Second).Unix()
+		}, http.StatusUnauthorized},
+		{"iat after exp inside skew", func(c map[string]any) {
+			c["iat"] = fixedNow.Add(10 * time.Second).Unix()
+			c["exp"] = fixedNow.Add(5 * time.Second).Unix()
+		}, http.StatusUnauthorized},
 		{"jwt exp not after iat inside skew", func(c map[string]any) {
 			c["iat"] = fixedNow.Add(10 * time.Second).Unix()
 			c["exp"] = fixedNow.Add(10 * time.Second).Unix()
@@ -738,6 +752,7 @@ func TestClockSkewBoundaries(t *testing.T) {
 			assertStatus(t, jwtVerifier, testRequest(signTest(t, key, c, "at+jwt")), tc.status)
 		})
 		if tc.name == "jwt exp not after iat inside skew" {
+			// RFC 9068 lifetime ordering, checked on the JWT path only.
 			continue
 		}
 		t.Run("introspection/"+tc.name, func(t *testing.T) {

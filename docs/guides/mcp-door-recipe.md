@@ -35,7 +35,14 @@ Keycloak can emit RFC 9068 access tokens directly so Pipelock verifies tokens lo
 
 JWT mode has no online revocation check. Keep access token lifespans short (for example 5 minutes), or use [Introspection with Keycloak](#introspection-with-keycloak) when you need online revocation or can't emit `at+jwt` tokens.
 
-For long-lived MCP assistants, give each assistant its own pre-registered confidential OIDC client with PKCE (`S256`) rather than sharing one client or relying on dynamic client registration. Don't widen realm-wide online SSO session timeouts for unrelated apps. Instead, grant `offline_access` only on those dedicated assistant clients and turn on **Offline Session Max Limited** (`offlineSessionMaxLifespanEnabled`) on the realm. Then set bounded per-client **Client Offline Session Idle** and **Client Offline Session Max** limits, because Keycloak ignores per-client offline max unless the realm max toggle is enabled. To revoke one assistant without affecting others, either remove its `(subject, client_id)` pair from `mcp_door.enrollments` and restart for immediate refusal, or disable that client or revoke its offline session in Keycloak so refreshes stop immediately and existing access tokens expire within their short lifespan.
+For long-lived MCP assistants, give each assistant its own pre-registered confidential OIDC client with PKCE (`S256`) rather than sharing one client or relying on dynamic client registration. Don't widen realm-wide online SSO session timeouts for unrelated apps. Use offline sessions instead:
+
+- The assistant has to ask for one by adding `scope=offline_access` to its authorization request. Without it, the refresh token stays tied to the realm's online SSO session limits. The user also needs the realm `offline_access` role.
+- Keycloak attaches `offline_access` as an optional client scope by default. Remove it from clients that shouldn't hold offline sessions.
+- Turn on **Offline Session Max Limited** (`offlineSessionMaxLifespanEnabled`) on the realm. Without it, the offline user session has no maximum lifetime. The setting is realm-wide, so it also limits other apps' offline sessions.
+- On each assistant client, set **Client Offline Session Idle** and **Client Offline Session Max** under **Advanced**. They can shorten the realm's offline limits for that client. Keycloak documents that the client Max applies only when the realm setting is on.
+
+To revoke one assistant without affecting others, disable its client or revoke its offline session in Keycloak. Refreshes stop, and existing access tokens expire within their short lifespan. For immediate refusal, remove its `(subject, client_id)` pair from `mcp_door.enrollments` and from any `callers` or `except_callers` list, then restart. Startup refuses a tool rule that names an unenrolled pair.
 
 ## Introspection with Keycloak
 
