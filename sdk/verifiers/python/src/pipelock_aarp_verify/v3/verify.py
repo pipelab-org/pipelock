@@ -206,7 +206,8 @@ def _discover(
             raise ValueError(
                 "receipt profile in "
                 + str(nested)
-                + " is outside this directory verification; run 'pipelock verify-receipt --chain "
+                + " is outside this directory verification; "
+                + "run 'pipelock verify-receipt --chain "
                 + str(nested)
                 + "' with the trusted signer key"
             )
