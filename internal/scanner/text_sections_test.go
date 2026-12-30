@@ -506,6 +506,8 @@ func TestSectionsStopDecodingHostileText(t *testing.T) {
 	}
 	if got := s.ScanJoinedTextForInjection(ctx, text); got.Clean || got.ScanError != injectionDecodeLimitReason {
 		t.Fatalf("wording: %+v", got)
+	}
+}
 
 type cancelOnSectionContext struct {
 	context.Context
@@ -530,7 +532,7 @@ func TestScanBodyFieldForDLPKeepsIncompleteOnCancel(t *testing.T) {
 	// sectionDeepEscape() hits limitedByDecoding in ScanRequestFieldForDLP.
 	// cleanScanScopeKey is read once by ScanBodyFieldForDLP, once by
 	// ScanRequestFieldForDLP, and the third time inside scanDLPSection.
-	text := sectionDeepEscape()
+	text := sectionProse(sectionRandom(17), 2*sectionPieceBytes) + sectionDeepEscape()
 	got := s.ScanBodyFieldForDLP(ctx, text, text)
 	if ctx.Err() == nil {
 		t.Fatal("cancel trigger did not fire during section scan")
