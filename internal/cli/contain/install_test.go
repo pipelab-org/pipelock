@@ -538,11 +538,14 @@ func TestRunInstall_DryRunSucceedsWithoutMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run err: %v", err)
 	}
-	// Dry-run may validate the config, but it must not shell out for
-	// service or nft mutation.
-	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
-	if len(runner.calls) != 3 {
-		t.Errorf("dry-run calls: got %v, want nft and service observations plus config preflight", runner.calls)
+	// Read system state without waking the inactive user manager. Only
+	// these observations and the config check belong in this preview.
+	assertSawCall(t, runner, env.nftPath, "-n", "-a", "list", "chain", "inet", defaultNFTTable, defaultNFTChain)
+	assertSawCall(t, runner, testSystemctl, "show", "--all", "--property=Id,LoadState,NeedDaemonReload,ActiveState,User,MainPID", defaultServiceName)
+	assertSawCall(t, runner, testSystemctl, "show", "--property=ActiveState", "--value", "user@1000.service")
+	assertSawCall(t, runner, env.pipelockBinary, "check", "--config", src, "--require-build-compatibility")
+	if len(runner.calls) != 4 {
+		t.Errorf("unexpected extra dry-run commands: %v", runner.calls)
 	}
 	if !strings.Contains(buf.String(), "planned steps") {
 		t.Errorf("missing 'planned steps' header: %q", buf.String())
