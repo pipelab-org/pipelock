@@ -184,7 +184,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.previousServiceUID = ""
 	env.previousAuditLog = ""
 	env.previousRecorderDir = ""
+	env.newSystemService = false
 	env.sourceRecorderDir = ""
+	env.receiptFormat = ""
 	env.serviceAuditLog = ""
 	env.recorderConfigured = false
 	env.serviceReadOnlyPaths = nil
@@ -469,6 +471,9 @@ func printInstallEvidence(env *installEnv) {
 
 func printRecorderLocations(env *installEnv) {
 	_, _ = fmt.Fprintf(env.out, "    receipts: %s\n", env.recorderDir())
+	if env.receiptFormat != "" {
+		_, _ = fmt.Fprintf(env.out, "    System service receipt format: %s\n", env.receiptFormat)
+	}
 	if env.sourceRecorderDir == "" {
 		return
 	}
@@ -2469,6 +2474,7 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	env.plannedProxyListen = cfg.FetchProxy.Listen
 	env.serviceAuditLog = env.auditLogPath(cfg.Logging)
 	env.recorderConfigured = cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != ""
+	env.receiptFormat = cfg.FlightRecorder.ReceiptFormat
 	return nil
 }
 

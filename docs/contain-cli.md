@@ -258,9 +258,11 @@ sudo pipelock contain install --config ./pipelock.yaml --dry-run
 sudo pipelock contain install --config ./pipelock.yaml
 ```
 
-**Where to find a receipt.** When the configured recorder is under the operator's home, earlier receipts stay there. The system proxy writes to `/var/lib/pipelock/recorder`. Both proxies can use the same signing key and still have separate histories. For example, if you download a report during setup and a later step fails, check the system recorder for that download. Look in the original recorder for downloads the personal proxy handled before or after the attempt. Retrying with the same configuration leaves those histories separate.
+**Where to find a receipt.** If the recorder in your configuration is under the operator's home, earlier receipts stay there. The system service writes to `/var/lib/pipelock/recorder`. The two histories stay separate even when both use the same signing key. For example, if the system service handled a download before setup failed, look there for its receipt. Look in the original directory for downloads you made through the original proxy. Retrying setup leaves both histories in place.
 
-**Which format to use.** If you need [Receipt v3](guides/receipt-verification.md#enable-v3-receipts), set `flight_recorder.receipt_format: v3` in the configuration you pass to setup. With the setting omitted, the proxy reads the format from its own recorder. An empty directory starts with the default format even if the personal proxy already writes v3.
+**Which format the system service uses.** An explicit `flight_recorder.receipt_format` in your configuration takes precedence. If you leave it blank or omit it, setup keeps [v3](guides/receipt-verification.md#enable-v3-receipts) when it finds v3 streams in the original directory, the system service is new and its recorder is empty. Only the system copy of the configuration changes. A fresh installation with no earlier streams keeps the default format. An existing system recorder continues using its own history.
+
+Setup checks stream names and format headers. To check signatures, use the [receipt verification guide](guides/flight-recorder.md). For a relative recorder path, setup looks beside the configuration file. If you ran the original proxy from another directory, give setup the absolute path to the original recorder in your configuration.
 
 **Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
 

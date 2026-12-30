@@ -134,6 +134,7 @@ func checkSystemProxyChange(ctx context.Context, env *installEnv, opts installOp
 			return readErr
 		})
 	}
+	env.newSystemService = err == nil && id.configured == ""
 	if err != nil {
 		if opts.dryRun {
 			_, _ = fmt.Fprintf(env.out, "  [DEFERRED] %v. Setup must confirm the system proxy account before making changes.\n", err)

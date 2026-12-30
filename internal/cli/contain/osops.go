@@ -283,7 +283,9 @@ type installEnv struct {
 	previousServiceUID       string
 	previousAuditLog         string
 	previousRecorderDir      string
+	newSystemService         bool   // systemd confirmed there is no existing system unit
 	sourceRecorderDir        string // original setting in --config, before rewriting a home path
+	receiptFormat            string // format selected in the proposed system configuration
 	serviceAuditLog          string
 	recorderConfigured       bool
 	deferServiceRestart      bool

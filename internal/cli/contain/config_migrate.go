@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"gopkg.in/yaml.v3"
 )
@@ -1017,6 +1019,14 @@ func migrateRecorderDir(ctx *configMigrationContext, root *yaml.Node) error {
 	if !ok || src == dest {
 		return nil
 	}
+	if ctx.env.newSystemService {
+		if err := preserveRecorderFormat(mappingValue(root, "flight_recorder"), src, dest); err != nil {
+			if !ctx.preview || installEnvIsRoot(ctx.env) || !errors.Is(err, os.ErrPermission) {
+				return fmt.Errorf("check flight_recorder.dir before selecting a receipt format: %w. Check the original directory or set flight_recorder.receipt_format to v3 or legacy", err)
+			}
+			_, _ = fmt.Fprintln(ctx.env.out, "  [DEFERRED] Cannot check the receipt format. Repeat the preview as root with the same operator and settings.")
+		}
+	}
 	if !ctx.preview {
 		if _, err := prepareMigrationDir(ctx, src, dest); err != nil {
 			return fmt.Errorf("migrate flight_recorder.dir: %w", err)
@@ -1024,6 +1034,36 @@ func migrateRecorderDir(ctx *configMigrationContext, root *yaml.Node) error {
 	}
 	ctx.env.sourceRecorderDir = n.Value
 	n.Value = dest
+	return nil
+}
+
+// Only an empty destination needs help choosing a format. On repair or
+// retry the writer uses its own history, even if the original has changed.
+func preserveRecorderFormat(mapping *yaml.Node, src, dest string) error {
+	fr := config.Defaults().FlightRecorder
+	if err := mapping.Decode(&fr); err != nil {
+		return err
+	}
+	if !fr.Enabled || fr.ReceiptFormat != "" {
+		return nil
+	}
+	d, err := recorder.OpenEvidenceDirectory(dest)
+	if err == nil {
+		_, err = d.Readdirnames(1)
+		_ = d.Close()
+		if !errors.Is(err, io.EOF) {
+			return err // at least one entry, or a read error
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	useV3, err := v3.HasRecordedStream(src)
+	if err != nil {
+		return err
+	}
+	if useV3 {
+		setMappingScalar(mapping, "receipt_format", config.ReceiptFormatV3)
+	}
 	return nil
 }
 
