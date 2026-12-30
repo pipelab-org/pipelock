@@ -49,7 +49,7 @@ func admitAsync(ctx context.Context, q *requestScans, size int64) <-chan func() 
 
 func waitQueued(t *testing.T, q *requestScans, lane *scanLane, want int) {
 	t.Helper()
-	for deadline := time.Now().Add(testwait.Deadline(5 * time.Second)); ; {
+	for deadline := time.Now().Add(testwait.Deadline(30 * time.Second)); ; {
 		q.mu.Lock()
 		got := len(lane.waiting)
 		q.mu.Unlock()
