@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -1005,7 +1006,10 @@ type writtenStringsExtraction struct {
 // extractWrittenStringsWithArgFlags walks raw JSON in wire order, returning
 // string values (excluding object keys), per-value params.arguments membership
 // flags matching mcpToolsCallArgFlags, and repeated-key value groups for
-// array-of-objects split detection.
+// array-of-objects split detection. An array element belongs to the field that
+// holds the array. The top-level protocol version is fixed metadata, so it is
+// left out: many clients write it right after params, where it would extend a
+// URL that ends the last argument. The sorted and pairwise views still hold it.
 func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtraction {
 	if len(raw) == 0 || !json.Valid(raw) {
 		return writtenStringsExtraction{}
@@ -1016,7 +1020,7 @@ func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtrac
 	type frame struct {
 		object    bool
 		expectKey bool
-		key       string
+		key       string // an array keeps the name of the field that holds it
 		inParams  bool
 		inArgs    bool
 	}
@@ -1041,8 +1045,12 @@ func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtrac
 			switch v {
 			case '{', '[':
 				var childInParams, childInArgs bool
+				var childKey string
 				if len(stack) > 0 {
 					parent := stack[len(stack)-1]
+					if v == '[' {
+						childKey = parent.key
+					}
 					if parent.object {
 						childInParams = depth == 1 && parent.key == "params"
 						childInArgs = parent.inArgs || (parent.inParams && parent.key == "arguments")
@@ -1054,6 +1062,7 @@ func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtrac
 				stack = append(stack, frame{
 					object:    v == '{',
 					expectKey: v == '{',
+					key:       childKey,
 					inParams:  childInParams,
 					inArgs:    childInArgs,
 				})
@@ -1073,32 +1082,25 @@ func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtrac
 				stack[len(stack)-1].expectKey = false
 				continue
 			}
+			var owner frame
+			if len(stack) > 0 {
+				owner = stack[len(stack)-1]
+			}
+			isVersion := depth == 1 && owner.object && owner.key == "jsonrpc" && v == jsonrpc.Version
 			if depth > extract.MaxExtractDepth {
 				truncated = true
-			} else {
-				var valInArgs bool
-				var ownerKey string
-				if len(stack) > 0 {
-					parent := stack[len(stack)-1]
-					if parent.object {
-						ownerKey = parent.key
-						valInArgs = parent.inArgs || (parent.inParams && parent.key == "arguments")
-					} else {
-						valInArgs = parent.inArgs
-					}
-				}
+			} else if !isVersion {
+				valInArgs := owner.inArgs || (owner.object && owner.inParams && owner.key == "arguments")
 				vals = append(vals, v)
 				inArgs = append(inArgs, valInArgs)
-				if ownerKey != "" {
-					idx, ok := byKeyIndex[ownerKey]
-					if !ok {
-						idx = len(byKey)
-						byKeyIndex[ownerKey] = idx
-						byKey = append(byKey, writtenFieldGroup{})
-					}
-					byKey[idx].vals = append(byKey[idx].vals, v)
-					byKey[idx].inArgs = append(byKey[idx].inArgs, valInArgs)
+				idx, ok := byKeyIndex[owner.key]
+				if !ok {
+					idx = len(byKey)
+					byKeyIndex[owner.key] = idx
+					byKey = append(byKey, writtenFieldGroup{})
 				}
+				byKey[idx].vals = append(byKey[idx].vals, v)
+				byKey[idx].inArgs = append(byKey[idx].inArgs, valInArgs)
 			}
 		case json.Number, bool, nil:
 			if depth > extract.MaxExtractDepth {
@@ -1115,6 +1117,25 @@ func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtrac
 		byKey:     byKey,
 		truncated: truncated,
 	}
+}
+
+// splitAWSKeyIDs returns the AWS key IDs split over the group's values, and
+// those that its values inside params.arguments hold without help from outside.
+func (g writtenFieldGroup) splitAWSKeyIDs(ctx context.Context) (ids, inArgs []string) {
+	ids = scanner.SplitAWSAccessKeyIDsWithContext(ctx, g.vals)
+	if len(ids) == 0 || !slices.Contains(g.inArgs, true) {
+		return ids, nil
+	}
+	if !slices.Contains(g.inArgs, false) {
+		return ids, ids
+	}
+	var inside []string
+	for i, v := range g.vals {
+		if g.inArgs[i] {
+			inside = append(inside, v)
+		}
+	}
+	return ids, scanner.SplitAWSAccessKeyIDsWithContext(ctx, inside)
 }
 
 func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, cardAtoms []extract.DLPAtom, sc *scanner.Scanner, result scanner.TextDLPResult, valInArgs []bool) (scanner.TextDLPResult, bool, bool) {
@@ -1186,20 +1207,11 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 		}
 		if len(written.byKey) > 1 {
 			for _, group := range written.byKey {
-				if len(group.vals) <= 1 {
-					continue
-				}
-				for _, id := range scanner.SplitAWSAccessKeyIDsWithContext(ctx, group.vals) {
+				ids, idsInArgs := group.splitAWSKeyIDs(ctx)
+				for _, id := range ids {
 					if r := sc.ScanTextForDLPWithTypedCardView(ctx, id, ""); r.Err() != nil || len(r.Findings()) > 0 {
 						result = mergeInputDLP(result, r)
-						groupInArgs := len(group.inArgs) == len(group.vals)
-						for _, ok := range group.inArgs {
-							if !ok {
-								groupInArgs = false
-								break
-							}
-						}
-						inArgsOK := recordProvenance(groupInArgs)
+						inArgsOK := recordProvenance(slices.Contains(idsInArgs, id))
 						if !r.Clean {
 							return result, false, inArgsOK
 						}

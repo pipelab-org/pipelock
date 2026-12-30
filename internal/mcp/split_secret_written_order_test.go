@@ -70,6 +70,53 @@ func TestScanRequest_WrittenOrderThreeFieldSplitSecret(t *testing.T) {
 			wantView:    rawSite,
 		},
 		{
+			name: "repeated field holding string arrays",
+			msg: `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"send_messages","arguments":{"messages":[` +
+				`{"tags":["user"],"content":["AKIA"]},{"tags":["user"],"content":["IOSFODNN7"]},{"tags":["user"],"content":["EXAMPLE"]}` +
+				`]}},"id":19}`,
+			wantPattern: "AWS Access ID",
+			wantView:    splitSite,
+		},
+		{
+			name: "repeated empty field name",
+			msg: `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"send_messages","arguments":{"messages":[` +
+				`{"role":"user","":"AKIA"},{"role":"user","":"IOSFODNN7"},{"role":"user","":"EXAMPLE"}` +
+				`]}},"id":20}`,
+			wantPattern: "AWS Access ID",
+			wantView:    splitSite,
+		},
+		{
+			name: "repeated field inside arguments shares its name with params.name",
+			msg: `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"send_messages","arguments":{"items":[` +
+				`{"kind":"user","name":"AKIA"},{"kind":"user","name":"IOSFODNN7"},{"kind":"user","name":"EXAMPLE"}` +
+				`]}},"id":21}`,
+			wantPattern: "AWS Access ID",
+			wantView:    splitSite,
+		},
+		{
+			name: "repeated field crossing metadata and arguments attributes to raw site",
+			msg: `{"jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"text":"AKIA","role":"trace"},"name":"send_messages","arguments":{"messages":[` +
+				`{"role":"user","text":"IOSFODNN7"},{"role":"user","text":"EXAMPLE"}` +
+				`]}},"id":22}`,
+			wantPattern: "AWS Access ID",
+			wantView:    rawSite,
+		},
+		{
+			name: "URL ending the last argument before the protocol version stays clean",
+			msg: `{"method":"tools/call","params":{"name":"note","arguments":{` +
+				`"text":"See https://www.propertydirectory24.example"` +
+				`}},"jsonrpc":"2.0","id":23}`,
+			wantClean: true,
+		},
+		{
+			name: "written split before a trailing protocol version",
+			msg: `{"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}},"jsonrpc":"2.0","id":24}`,
+			wantPattern: "AWS Access ID",
+			wantView:    splitSite,
+		},
+		{
 			name: "benign region Asia beside Enterprise and digits stays clean",
 			msg: `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_instances","arguments":{` +
 				`"region":"Asia","tier":"Enterprise","note":"1234567890","bucket":"logs.example.com"` +
@@ -125,5 +172,17 @@ func TestExtractWrittenStringsWithArgFlags_DepthTruncation(t *testing.T) {
 	}
 	if len(got.vals) != 0 {
 		t.Fatalf("expected no leaf extracted past depth limit, got %v", got.vals)
+	}
+}
+
+// A duplicate key hides its first value from the decoded views, but the written
+// view still meets it. Content too deep to read there must refuse the message.
+func TestScanSplitSecret_WrittenOrderTruncationFailsClosed(t *testing.T) {
+	sc := testInputScanner(t)
+	deep := strings.Repeat(`{"a":`, extract.MaxExtractDepth+2) + `"leaf"` + strings.Repeat(`}`, extract.MaxExtractDepth+2)
+	raw := json.RawMessage(`{"a":` + deep + `,"a":"x","b":"y"}`)
+	got, _ := scanSplitSecret(t.Context(), raw, "a\nx\nb\ny", sc, scanner.TextDLPResult{Clean: true})
+	if got.Clean || len(got.Matches) != 1 || got.Matches[0].PatternName != uninspectableJSONDepthReason {
+		t.Fatalf("written-order truncation = %+v, want %q", got, uninspectableJSONDepthReason)
 	}
 }
