@@ -6,7 +6,6 @@ from pathlib import Path
 
 from pipelock_aarp_verify.receipt import verify_receipt_file
 
-
 # Fixed here, not read back from the fixture, so a re-signed fixture with
 # changed outcome fields fails.
 EXPECTED = [
