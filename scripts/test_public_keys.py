@@ -105,6 +105,9 @@ class PublicKeys(unittest.TestCase):
                 self.assertEqual(step["run"], "python3 scripts/public_keys.py match")
                 self.assertEqual(step["env"], {n: "${{ secrets." + n + " }}" for n in pk.NAMES.values()})
                 self.assertNotIn("continue-on-error", step)
+                want = None if workflow == "release.yaml" else (
+                    "${{ steps.plan.outputs.build == 'true' && steps.plan.outputs.publish == 'true' }}")
+                self.assertEqual(step.get("if"), want)
                 self.assertTrue(any("actions/checkout@" in s.get("uses", "") for s in found[0][1][:names.index(name)]))
                 if before:
                     self.assertLess(names.index(name), names.index(before))

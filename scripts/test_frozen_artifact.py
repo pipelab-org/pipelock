@@ -1008,7 +1008,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(set(build["env"]), {"PIPELOCK_SNAPSHOT_VERSION"})
         names = ("LICENSE_PUBLIC_KEY", "RULES_KEYRING_HEX", "RELEASE_KEYRING_HEX")
         show = " ".join(f'"${name}"' for name in names)
-        for prints, code in (("\n".join(f"{n}=key-{n}" for n in names), 0), ("", 1), ("LICENSE_PUBLIC_KEY=half", 1)):
+        every = "\n".join(f"{n}=key-{n}" for n in names)
+        for prints, code, works in ((every, 0, True), ("", 1, False), ("LICENSE_PUBLIC_KEY=half", 1, False), ("", 0, False)):
             with self.subTest(code=code, prints=prints), tempfile.TemporaryDirectory() as tmp:
                 stubs = (f"go() {{ echo go1.26.12; }}\npython3() {{ [ \"$*\" = \"scripts/public_keys.py env\" ] || exit 9; "
                          f"printf '%s\\n' '{prints}'; return {code}; }}\n"
@@ -1016,9 +1017,9 @@ class Workflow(unittest.TestCase):
                 env = {k: v for k, v in os.environ.items() if k not in names}
                 result = subprocess.run(["bash", "-c", stubs + build["run"]], cwd=tmp, env=env, capture_output=True)
                 built = Path(tmp) / "built"
-                self.assertEqual(result.returncode == 0, code == 0, result.stderr)
-                self.assertEqual(built.exists(), code == 0)
-                if code == 0:
+                self.assertEqual(result.returncode == 0, works, result.stderr)
+                self.assertEqual(built.exists(), works)
+                if works:
                     self.assertEqual(built.read_text().split(), [f"key-{n}" for n in names])
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux gate tools")
