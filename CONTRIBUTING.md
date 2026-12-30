@@ -139,28 +139,14 @@ The required checks are **security-scan**, **test (1.26)**, **test (1.27)**, **t
 
 #### Check a main build yourself
 
-Pipelock builds are reproducible. A successful `main` run uploads a small `accepted-<commit>` artifact. Its `manifest.json` has the SHA-256 of every file that run built and tested. To check one on Linux or macOS, use the Go version named in the manifest and the GoReleaser version pinned in the [workflow](.github/workflows/ci.yaml). Work in a clean checkout. The commands run in a subshell, so they stop at the first failure and leave your own shell alone:
+Pipelock builds are reproducible. A successful `main` run uploads a small `accepted-<commit>` artifact. Its `manifest.json` has the SHA-256 of every file that run built and tested. A local GoReleaser snapshot build of the same commit gives the same bytes if these match:
 
-```bash
-RUN=<run ID>; COMMIT=<full commit ID>
-(
-  set -euo pipefail
-  unset GOFLAGS GOAMD64 GOARM64 GOEXPERIMENT
-  gh run download "$RUN" --repo pipelab-org/pipelock --name "accepted-$COMMIT" --dir ../accepted
-  git checkout --detach "$COMMIT"
-  PIPELOCK_SNAPSHOT_VERSION="$(jq -er .version ../accepted/manifest.json)"
-  GOVERSION="$(go env GOVERSION)"
-  public_keys="$(python3 scripts/public_keys.py env)"
-  export PIPELOCK_SNAPSHOT_VERSION GOVERSION
-  while IFS= read -r line; do export "${line?}"; done <<< "$public_keys"
-  goreleaser build --snapshot --clean --id pipelock --single-target
-  python3 -c 'import hashlib, sys; print("built   " + hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' dist/pipelock_*/pipelock
-  jq -r --arg os "$(go env GOOS)" --arg arch "$(go env GOARCH)" \
-    '.files[] | select(.id == "pipelock" and .goos == $os and .goarch == $arch) | "accepted " + .sha256' ../accepted/manifest.json
-)
-```
+- **Tools:** the Go version named in the manifest, and the GoReleaser version pinned in the [workflow](.github/workflows/ci.yaml).
+- **Version:** `PIPELOCK_SNAPSHOT_VERSION` set to the manifest's `version`. Don't work it out again, because it changes once the commit has a release tag.
+- **Public keys:** the values that `scripts/public_keys.py env` prints.
+- **Settings:** `GOVERSION` set to that Go version, `GOENV=off`, and no other Go build settings or `PIPELOCK_FROZEN_DIR` in the environment.
 
-The two digests should match. Take the version from the manifest, because the commit's own version changes once it has a release tag.
+Compare your file with the manifest entry for the same `id`, `goos` and `goarch`. If they differ, check these inputs first.
 
 For changes to Go tests or fixtures, CI also publishes a report comparing selected tests against the base. It highlights skips and removed tests. A single observation can reflect a flaky test or a changed dependency. Build failures, timeouts and tests that already pass on the base don't count as evidence. The report doesn't gate merging.
 

@@ -1013,12 +1013,12 @@ class Workflow(unittest.TestCase):
             with self.subTest(code=code, prints=prints), tempfile.TemporaryDirectory() as tmp:
                 stubs = (f"go() {{ echo go1.26.12; }}\npython3() {{ [ \"$*\" = \"scripts/public_keys.py env\" ] || exit 9; "
                          f"printf '%s\\n' '{prints}'; return {code}; }}\n"
-                         f"goreleaser() {{ printf '%s\\n' {show} > built; }}\n")
+                         f"goreleaser() {{ touch reached; printf '%s\\n' {show} > built; }}\n")
                 env = {k: v for k, v in os.environ.items() if k not in names}
                 result = subprocess.run(["bash", "-c", stubs + build["run"]], cwd=tmp, env=env, capture_output=True)
                 built = Path(tmp) / "built"
                 self.assertEqual(result.returncode == 0, works, result.stderr)
-                self.assertEqual(built.exists(), works)
+                self.assertEqual((Path(tmp) / "reached").exists(), works)
                 if works:
                     self.assertEqual(built.read_text().split(), [f"key-{n}" for n in names])
 
