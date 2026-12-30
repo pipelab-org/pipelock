@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -975,20 +976,150 @@ func pairwiseSplitWorkExceeded(vals []string) bool {
 // scanSplitSecret checks for secrets split across multiple JSON fields.
 // The bool preserves an earlier detection for diagnostics when an inspection
 // limit replaces the result used for the verdict.
-// Two strategies:
-//  1. Sorted-key concatenation (original): joins all values without separators.
-//  2. Pairwise concatenation: tries both orderings (a+b, b+a) for every pair
-//     of field values, catching splits where key names defeat alphabetical sort.
+// Strategies:
+//  1. Sorted-key concatenation: joins all string values in deterministic sorted-key order.
+//  2. Written-order concatenation: joins string values in JSON wire order (and checks
+//     repeated-field-name AWS key splits) so multi-field splits whose keys defeat
+//     alphabetical sort are still reassembled.
+//  3. Pairwise concatenation: tries both orderings (a+b, b+a) for every pair
+//     of field values, catching 2-field splits regardless of order.
 //
 // Enforcing findings stop this pass; informational warnings keep inspecting.
 func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool) {
-	res, partial, _, _ := scanSplitSecretWithProvenance(ctx, raw, joined, extract.AllStringsFromJSONResult(raw).Atoms, sc, result)
+	res, partial, _ := scanSplitSecretWithProvenance(ctx, raw, joined, extract.AllStringsFromJSONResult(raw).Atoms, sc, result, nil)
 	return res, partial
 }
 
-func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, cardAtoms []extract.DLPAtom, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool, []int, int) {
+type writtenFieldGroup struct {
+	vals   []string
+	inArgs []bool
+}
+
+type writtenStringsExtraction struct {
+	vals      []string
+	inArgs    []bool
+	byKey     []writtenFieldGroup
+	truncated bool
+}
+
+// extractWrittenStringsWithArgFlags walks raw JSON in wire order, returning
+// string values (excluding object keys), per-value params.arguments membership
+// flags matching mcpToolsCallArgFlags, and repeated-key value groups for
+// array-of-objects split detection.
+func extractWrittenStringsWithArgFlags(raw json.RawMessage) writtenStringsExtraction {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return writtenStringsExtraction{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	type frame struct {
+		object    bool
+		expectKey bool
+		key       string
+		inParams  bool
+		inArgs    bool
+	}
+	var stack []frame
+	var vals []string
+	var inArgs []bool
+	byKeyIndex := make(map[string]int)
+	var byKey []writtenFieldGroup
+	depth := 0
+	truncated := false
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return writtenStringsExtraction{}
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{', '[':
+				var childInParams, childInArgs bool
+				if len(stack) > 0 {
+					parent := stack[len(stack)-1]
+					if parent.object {
+						childInParams = depth == 1 && parent.key == "params"
+						childInArgs = parent.inArgs || (parent.inParams && parent.key == "arguments")
+					} else {
+						childInArgs = parent.inArgs
+					}
+				}
+				depth++
+				stack = append(stack, frame{
+					object:    v == '{',
+					expectKey: v == '{',
+					inParams:  childInParams,
+					inArgs:    childInArgs,
+				})
+				if depth > extract.MaxExtractDepth+1 {
+					truncated = true
+				}
+			case '}', ']':
+				if depth > 0 {
+					depth--
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			isKey := len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectKey
+			if isKey {
+				stack[len(stack)-1].key = v
+				stack[len(stack)-1].expectKey = false
+				continue
+			}
+			if depth > extract.MaxExtractDepth {
+				truncated = true
+			} else {
+				var valInArgs bool
+				var ownerKey string
+				if len(stack) > 0 {
+					parent := stack[len(stack)-1]
+					if parent.object {
+						ownerKey = parent.key
+						valInArgs = parent.inArgs || (parent.inParams && parent.key == "arguments")
+					} else {
+						valInArgs = parent.inArgs
+					}
+				}
+				vals = append(vals, v)
+				inArgs = append(inArgs, valInArgs)
+				if ownerKey != "" {
+					idx, ok := byKeyIndex[ownerKey]
+					if !ok {
+						idx = len(byKey)
+						byKeyIndex[ownerKey] = idx
+						byKey = append(byKey, writtenFieldGroup{})
+					}
+					byKey[idx].vals = append(byKey[idx].vals, v)
+					byKey[idx].inArgs = append(byKey[idx].inArgs, valInArgs)
+				}
+			}
+		case json.Number, bool, nil:
+			if depth > extract.MaxExtractDepth {
+				truncated = true
+			}
+		}
+		if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+			stack[len(stack)-1].expectKey = true
+		}
+	}
+	return writtenStringsExtraction{
+		vals:      vals,
+		inArgs:    inArgs,
+		byKey:     byKey,
+		truncated: truncated,
+	}
+}
+
+func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, cardAtoms []extract.DLPAtom, sc *scanner.Scanner, result scanner.TextDLPResult, valInArgs []bool) (scanner.TextDLPResult, bool, bool) {
 	if !result.Clean && !scanner.OnlyInformational(result.Matches) {
-		return result, false, nil, 0
+		return result, false, false
 	}
 	extracted, versionIndex := jsonrpc.ExtractStringsWithVersion(raw)
 	if extracted.Truncated {
@@ -999,26 +1130,85 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 				PatternName: uninspectableJSONDepthReason,
 				Severity:    config.SeverityCritical,
 			}},
-		}, found, nil, 0
+		}, found, false
 	}
 	vals := extracted.Strings
 	if len(vals) <= 1 {
-		return result, false, nil, len(vals)
+		return result, false, false
 	}
 
-	var matchedIndices []int
+	matchedAny := false
+	allMatchedInArgs := true
+	recordProvenance := func(inArgsOK bool) bool {
+		matchedAny = true
+		allMatchedInArgs = allMatchedInArgs && inArgsOK
+		return inArgsOK
+	}
+
 	// Strategy 1: sorted-key concatenation (catches N-field splits in sorted order).
 	concat := strings.Join(vals, "")
 	if concat != joined {
 		if r := sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, vals...), concat, extract.JoinCardAtoms(cardAtoms, "")); r.Err() != nil || len(r.Findings()) > 0 {
 			result = mergeInputDLP(result, r)
 			concatIndices := splitMatchedIndices(vals, r)
-			matchedIndices = append(matchedIndices, concatIndices...)
+			inArgsOK := recordProvenance(mcpIndicesAllInArguments(concatIndices, valInArgs, len(vals)))
 			if !r.Clean {
-				return result, false, concatIndices, len(vals)
+				return result, false, inArgsOK
 			}
 		}
 	}
+
+	// Strategy 2: written-order concatenation and repeated-key AWS split parity
+	// (mirrors bodyscan.go so 3+ field splits whose keys defeat alphabetical sort
+	// or sit in repeated array-object fields are still reassembled).
+	written := extractWrittenStringsWithArgFlags(raw)
+	if written.truncated {
+		found, _ := mcpEgressMatches(result.Findings())
+		return scanner.TextDLPResult{
+			Clean: false,
+			Matches: []scanner.TextDLPMatch{{
+				PatternName: uninspectableJSONDepthReason,
+				Severity:    config.SeverityCritical,
+			}},
+		}, found, false
+	}
+	if len(written.vals) > 1 {
+		writtenConcat := strings.Join(written.vals, "")
+		if writtenConcat != concat && writtenConcat != joined {
+			if r := sc.ScanTextForDLPWithTypedCardView(scanner.WithJoinedText(ctx, written.vals...), writtenConcat, ""); r.Err() != nil || len(r.Findings()) > 0 {
+				result = mergeInputDLP(result, r)
+				writtenIndices := splitMatchedIndices(written.vals, r)
+				inArgsOK := recordProvenance(mcpIndicesAllInArguments(writtenIndices, written.inArgs, len(written.vals)))
+				if !r.Clean {
+					return result, false, inArgsOK
+				}
+			}
+		}
+		if len(written.byKey) > 1 {
+			for _, group := range written.byKey {
+				if len(group.vals) <= 1 {
+					continue
+				}
+				for _, id := range scanner.SplitAWSAccessKeyIDsWithContext(ctx, group.vals) {
+					if r := sc.ScanTextForDLPWithTypedCardView(ctx, id, ""); r.Err() != nil || len(r.Findings()) > 0 {
+						result = mergeInputDLP(result, r)
+						groupInArgs := len(group.inArgs) == len(group.vals)
+						for _, ok := range group.inArgs {
+							if !ok {
+								groupInArgs = false
+								break
+							}
+						}
+						inArgsOK := recordProvenance(groupInArgs)
+						if !r.Clean {
+							return result, false, inArgsOK
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if len(vals) > maxPairwiseSplitFields || pairwiseSplitWorkExceeded(vals) {
 		found, _ := mcpEgressMatches(result.Findings())
 		return scanner.TextDLPResult{
@@ -1027,10 +1217,10 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 				PatternName: uninspectableSplitSecretFieldsReason,
 				Severity:    config.SeverityCritical,
 			}},
-		}, found, nil, len(vals)
+		}, found, false
 	}
 
-	// Strategy 2: pairwise concatenation (catches 2-field splits regardless of key order).
+	// Strategy 3: pairwise concatenation (catches 2-field splits regardless of key order).
 	scanPair := func(left, right int) scanner.TextDLPResult {
 		if right == versionIndex {
 			return sc.ScanTextForDLPWithProtocolSuffix(ctx, vals[left], vals[right])
@@ -1050,22 +1240,22 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 			// not erase keys or scalar interruptions or reverse card pieces.
 			if r := scanPair(i, j); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
-				matchedIndices = append(matchedIndices, i, j)
+				inArgsOK := recordProvenance(mcpIndicesAllInArguments([]int{i, j}, valInArgs, len(vals)))
 				if !r.Clean {
-					return result, false, []int{i, j}, len(vals)
+					return result, false, inArgsOK
 				}
 			}
 			if r := scanPair(j, i); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
-				matchedIndices = append(matchedIndices, j, i)
+				inArgsOK := recordProvenance(mcpIndicesAllInArguments([]int{j, i}, valInArgs, len(vals)))
 				if !r.Clean {
-					return result, false, []int{j, i}, len(vals)
+					return result, false, inArgsOK
 				}
 			}
 		}
 	}
 
-	return result, false, matchedIndices, len(vals)
+	return result, false, matchedAny && allMatchedInArgs
 }
 
 func splitMatchedIndices(vals []string, r scanner.TextDLPResult) []int {

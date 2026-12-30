@@ -499,14 +499,14 @@ type inputSplitViews struct {
 // scanInputSplit preserves the producing view before the raw fallback can
 // merge more matches. The final verdict also carries inspection-limit flags.
 func scanInputSplit(ctx context.Context, sc *scanner.Scanner, initial scanner.TextDLPResult, v inputSplitViews) (scanner.TextDLPResult, bool, string, []bool) {
-	result, partial, splitIndices, valCount := scanSplitSecretWithProvenance(ctx, v.raw, v.joined, v.atoms, sc, initial)
 	var allInArgs, valInArgs []bool
 	if v.method == methodToolsCall {
 		allInArgs, valInArgs = mcpToolsCallArgFlags(v.raw)
 	}
+	result, partial, splitInArgs := scanSplitSecretWithProvenance(ctx, v.raw, v.joined, v.atoms, sc, initial, valInArgs)
 	view := rawSite
 	if len(result.Matches)+len(result.InformationalMatches) > len(initial.Matches)+len(initial.InformationalMatches) {
-		if v.method == methodToolsCall && mcpIndicesAllInArguments(splitIndices, valInArgs, valCount) {
+		if v.method == methodToolsCall && splitInArgs {
 			view = splitSite
 		}
 	} else if v.method == methodToolsCall && mcpJoinedFindingsInArguments(v.strs, v.baseCount, allInArgs, initial) {
