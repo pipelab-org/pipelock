@@ -250,7 +250,7 @@ Run the preview as root so it can read the firewall rules. If that check fails, 
 
 A preview without root can defer some later checks. For example, it may lack access to a private directory or a directory on sudo's `secure_path`. It marks these checks `[DEFERRED]` and the installer repeats them before making changes.
 
-On a first install, run `pipelock init` as the operator in a private directory under your home, outside the workspace. Pass that file to both the preview and the install. The installer resolves a relative `--config` from the current directory and migrates the generated recorder, signing key and audit log paths to managed locations. It leaves the source file in place.
+On a first install, run `pipelock init` as the operator in a private directory under your home, outside the workspace. Pass that file to both the preview and the install. The installer resolves a relative `--config` from the current directory. It leaves your configuration in place, copies the generated signing key and sets the system service's recorder and audit log paths.
 
 ```bash
 pipelock init --output ./pipelock.yaml
@@ -258,7 +258,9 @@ sudo pipelock contain install --config ./pipelock.yaml --dry-run
 sudo pipelock contain install --config ./pipelock.yaml
 ```
 
-**Check the managed receipts separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directory shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
+**Where to find a receipt.** When the configured recorder is under the operator's home, earlier receipts stay there. The system proxy writes to `/var/lib/pipelock/recorder`. Both proxies can use the same signing key and still have separate histories. For example, if you download a report during setup and a later step fails, check the system recorder for that download. Look in the original recorder for downloads the personal proxy handled before or after the attempt. Retrying with the same configuration leaves those histories separate.
+
+**Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
 
 New receipt files may require administrator access. With the generated configuration, an administrator can check the structure of the managed files with `sudo /usr/local/bin/pipelock evidence doctor /var/lib/pipelock/recorder`. Check the file count as well as the verdict. To verify signatures or check a [v3 recorder](receipts/versioning.md#receipt-v3), follow the [receipt verification guide](guides/flight-recorder.md).
 

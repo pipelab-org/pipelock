@@ -202,7 +202,7 @@ func migrateContainWritablePaths(ctx *configMigrationContext, mapping *yaml.Node
 	if err := migrateScalarDir(ctx, mapping, []string{"rules", "rules_dir"}, filepath.Join(env.dataDir, "rules")); err != nil {
 		return err
 	}
-	if err := migrateScalarDir(ctx, mapping, []string{"flight_recorder", "dir"}, filepath.Join(env.dataDir, "recorder")); err != nil {
+	if err := migrateRecorderDir(ctx, mapping); err != nil {
 		return err
 	}
 	if err := migrateScalarDir(ctx, mapping, []string{"learn", "capture_dir"}, filepath.Join(env.dataDir, "captures", "local")); err != nil {
@@ -1004,6 +1004,29 @@ func recoverExistingSigningKey(ctx *configMigrationContext, src, dest string) (b
 	return true, nil
 }
 
+// A new receipt could link to a copied file that rollback later removes.
+// Only redirect the writer. Leave both histories intact on setup and retry.
+func migrateRecorderDir(ctx *configMigrationContext, root *yaml.Node) error {
+	ctx.env.sourceRecorderDir = ""
+	n := getMappingPath(root, []string{"flight_recorder", "dir"})
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return nil
+	}
+	src, ok := ctx.resolveMigratablePath(n.Value)
+	dest := ctx.env.recorderDir()
+	if !ok || src == dest {
+		return nil
+	}
+	if !ctx.preview {
+		if _, err := prepareMigrationDir(ctx, src, dest); err != nil {
+			return fmt.Errorf("migrate flight_recorder.dir: %w", err)
+		}
+	}
+	ctx.env.sourceRecorderDir = n.Value
+	n.Value = dest
+	return nil
+}
+
 func migrateScalarDir(ctx *configMigrationContext, root *yaml.Node, path []string, dest string) error {
 	n := getMappingPath(root, path)
 	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
@@ -1238,24 +1261,31 @@ func copyConfigFile(ctx *configMigrationContext, src, dest string, mode os.FileM
 	return ctx.writeArtifact(dest, data, mode)
 }
 
-func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
+// prepareMigrationDir checks the source directory itself and prepares the
+// managed destination. The result says whether a source directory exists.
+func prepareMigrationDir(ctx *configMigrationContext, src, dest string) (bool, error) {
 	info, err := ctx.env.lstat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
+			return false, ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
 		}
-		return fmt.Errorf("stat source %s: %w", src, err)
+		return false, fmt.Errorf("stat source %s: %w", src, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("source %s is a symlink; refusing to copy as root", src)
+		return false, fmt.Errorf("source %s is a symlink; refusing to migrate as root", src)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("source %s is not a directory", src)
+		return false, fmt.Errorf("source %s is not a directory", src)
 	}
 	if err := rejectSymlinkComponents(ctx, src); err != nil {
-		return err
+		return false, err
 	}
-	if err := ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest)); err != nil {
+	return true, ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
+}
+
+func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
+	exists, err := prepareMigrationDir(ctx, src, dest)
+	if err != nil || !exists {
 		return err
 	}
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, walkErr error) error {

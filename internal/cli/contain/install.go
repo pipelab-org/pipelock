@@ -89,6 +89,10 @@ it with --take-user-proxy-address. These permissions are independent. Login
 settings stay in place, so the personal service can fail at the next login.
 Choose a separate managed listen port and matching --proxy-port to keep both.
 
+If --config points the recorder into the operator's home, earlier receipts
+stay there. Check /var/lib/pipelock/recorder separately for decisions
+made by the system proxy, including during a failed setup.
+
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
 ownership changes kept so the previous service can restart.
@@ -180,6 +184,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.previousServiceUID = ""
 	env.previousAuditLog = ""
 	env.previousRecorderDir = ""
+	env.sourceRecorderDir = ""
 	env.serviceAuditLog = ""
 	env.recorderConfigured = false
 	env.serviceReadOnlyPaths = nil
@@ -280,6 +285,11 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	_, _ = fmt.Fprintln(env.out, "pipelock contain install")
 	err = runInstallSteps(ctx, env, steps)
 	if err != nil {
+		// The new service may have handled a request before rollback.
+		if env.recorderConfigured && env.sourceRecorderDir != "" {
+			_, _ = fmt.Fprintln(env.out, "  If the system proxy handled requests during setup, check both histories.")
+			printRecorderLocations(env)
+		}
 		return cliutil.ExitCodeError(cliutil.ExitGeneral, err)
 	}
 	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` to confirm.\n", verifyCommandForPort(env.proxyPort))
@@ -452,9 +462,20 @@ func printInstallEvidence(env *installEnv) {
 		_, _ = fmt.Fprintln(env.out, "    receipts: off (flight recorder disabled or no directory configured)")
 		return
 	}
-	_, _ = fmt.Fprintf(env.out, "    receipts: %s\n", env.recorderDir())
+	printRecorderLocations(env)
 	_, _ = fmt.Fprintln(env.out, "    Any evidence timer installed by 'pipelock init' keeps its original directory.")
 	_, _ = fmt.Fprintln(env.out, "    Check the managed recorder separately if the directories differ.")
+}
+
+func printRecorderLocations(env *installEnv) {
+	_, _ = fmt.Fprintf(env.out, "    receipts: %s\n", env.recorderDir())
+	if env.sourceRecorderDir == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(env.out, "    Earlier receipts stay in %q. Setup leaves the histories separate.\n", env.sourceRecorderDir)
+	if !filepath.IsAbs(env.sourceRecorderDir) {
+		_, _ = fmt.Fprintln(env.out, "    Resolve a relative path from the original proxy's working directory.")
+	}
 }
 
 // checkSudoSecurePath runs `sudo -V` and checks whether /usr/local/bin is in

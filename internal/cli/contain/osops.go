@@ -283,6 +283,7 @@ type installEnv struct {
 	previousServiceUID       string
 	previousAuditLog         string
 	previousRecorderDir      string
+	sourceRecorderDir        string // original setting in --config, before rewriting a home path
 	serviceAuditLog          string
 	recorderConfigured       bool
 	deferServiceRestart      bool

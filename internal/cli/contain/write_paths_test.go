@@ -138,13 +138,14 @@ func TestInstallEvidenceSummary(t *testing.T) {
 
 func TestInstallWritePathsInitMigration(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		dryRun, relative bool
+		name                       string
+		dryRun, relative, failLate bool
 	}{
-		{"dry_run_true", true, false},
-		{"dry_run_false", false, false},
-		{"relative_preview", true, true},
-		{"relative_install", false, true},
+		{name: "dry_run_true", dryRun: true},
+		{name: "dry_run_false"},
+		{name: "relative_preview", dryRun: true, relative: true},
+		{name: "relative_install", relative: true},
+		{name: "rollback", failLate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newFakeEnv(t)
@@ -186,12 +187,23 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			personal := filepath.Join(filepath.Dir(src), "recorder")
+			const earlier = "personal.jsonl"
+			mustWriteFile(t, filepath.Join(personal, earlier), "earlier receipt\n")
 			source := src
 			if tc.relative {
 				t.Chdir(home)
 				source = filepath.Join(".config", "pipelock", "pipelock.yaml")
 			}
-			if err := runInstall(t.Context(), env, installOpts{dryRun: tc.dryRun, configSource: source}); err != nil {
+			if tc.failLate {
+				mustWriteFile(t, env.wrapperInvPath, "{")
+			}
+			err = runInstall(t.Context(), env, installOpts{dryRun: tc.dryRun, configSource: source})
+			if tc.failLate {
+				if err == nil || !strings.Contains(err.Error(), "write-wrapper-inventory") {
+					t.Fatalf("expected inventory failure, got %v\n%s", err, out)
+				}
+			} else if err != nil {
 				t.Fatalf("install: %v\n%s", err, out)
 			}
 			after, err := os.ReadFile(filepath.Clean(src))
@@ -200,6 +212,19 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			}
 			if !bytes.Equal(before, after) {
 				t.Fatal("source config changed")
+			}
+			assertFileContents(t, filepath.Join(personal, earlier), []byte("earlier receipt\n"))
+			if _, err := os.Lstat(filepath.Join(env.recorderDir(), earlier)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("personal receipt imported into managed recorder: %v", err)
+			}
+			if !strings.Contains(out.String(), fmt.Sprintf("Earlier receipts stay in %q", personal)) {
+				t.Fatalf("missing location of earlier receipts: %s", out)
+			}
+			if tc.failLate {
+				if !strings.Contains(out.String(), env.recorderDir()) || strings.Contains(out.String(), "install complete") {
+					t.Fatalf("expected managed receipt location after failure: %s", out)
+				}
+				return
 			}
 			if !strings.Contains(out.String(), "evidence timer") || !strings.Contains(out.String(), "original directory") || !strings.Contains(out.String(), env.recorderDir()) {
 				t.Fatalf("missing notice about the separate managed recorder: %s", out)
