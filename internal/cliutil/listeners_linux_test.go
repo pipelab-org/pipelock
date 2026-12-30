@@ -6,22 +6,27 @@
 package cliutil
 
 import (
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestWalkTCPListeners(t *testing.T) {
-	const table = "sl local_address rem_address st tx_queue tr tm retrnsmt uid inode\n" +
+	table := "sl local_address rem_address st tx_queue tr tm retrnsmt uid inode\n" +
 		"0: 0100007F:22B8 0100007F:FFFF 01 0:0 0:0 0 1000 0 77\n" + // connected
 		"1: 0100007F:22B8 00000000:0000 0A\n" + // missing socket identity
 		"2: 0100007F: 00000000:0000 0A 0:0 0:0 0 1000 0 78\n" +
 		"3: 0100007F:XXXX 00000000:0000 0A 0:0 0:0 0 1000 0 79\n" +
 		"4: 0100007F:22B8 00000000:0000 0A 0:0 0:0 0 1000 0 0\n" +
 		"5: 0100007F:49C1 00000000:0000 0A 0:0 0:0 0 1000 0 4294967297\n"
+	if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+		table = strings.ReplaceAll(table, "0100007F", "7F000001")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tcp")
 	calls := 0
@@ -45,27 +50,24 @@ func TestWalkTCPListeners(t *testing.T) {
 	}
 }
 
-func TestParseProcNetIP_IPv4(t *testing.T) {
-	// /proc/net/tcp encodes IPv4 as 8 uppercase hex digits in REVERSE
-	// host byte order: 127.0.0.1 -> 0100007F, 0.0.0.0 -> 00000000.
+func TestParseProcNetIP_HostOrder(t *testing.T) {
 	tests := []struct {
-		hex  string
-		want string // dotted-quad
+		little, big, want string
+		v6                bool
 	}{
-		{"0100007F", "127.0.0.1"},
-		{"00000000", "0.0.0.0"},
-		// 203.0.113.1 is RFC 5737 TEST-NET-3 (documentation block).
-		// Bytes CB.00.71.01 stored in /proc's little-endian form become 017100CB.
-		{"017100CB", "203.0.113.1"},
+		{"0100007F", "7F000001", "127.0.0.1", false},
+		{"00000000", "00000000", "0.0.0.0", false},
+		{"017100CB", "CB007101", "203.0.113.1", false},
+		{"B80D0120000000000000000001000000", "20010DB8000000000000000000000001", "2001:db8::1", true},
 	}
 	for _, tc := range tests {
-		t.Run(tc.hex, func(t *testing.T) {
-			got := parseProcNetIP(tc.hex, false)
-			if got == nil {
-				t.Fatalf("got nil IP for %q", tc.hex)
+		t.Run(tc.want, func(t *testing.T) {
+			encoded := tc.little
+			if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+				encoded = tc.big
 			}
-			if got.String() != tc.want {
-				t.Errorf("parseProcNetIP(%q) = %s, want %s", tc.hex, got, tc.want)
+			if got := parseProcNetIP(encoded, tc.v6); got.String() != tc.want {
+				t.Errorf("parseProcNetIP(%q) = %s, want %s", encoded, got, tc.want)
 			}
 		})
 	}

@@ -4,6 +4,7 @@
 package contain
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -67,7 +68,11 @@ func TestUserProxyListenerIdentity(t *testing.T) {
 		}
 	}
 	wantUnknown()
-	writeUserUnitText(t, filepath.Join(proc, "net/tcp"), header+rows)
+	table := header + rows
+	if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+		table = strings.ReplaceAll(table, "0100007F", "7F000001")
+	}
+	writeUserUnitText(t, filepath.Join(proc, "net/tcp"), table)
 	if got := inspect(); !slices.Equal(got, []string{"127.0.0.1:18881"}) {
 		t.Fatalf("wrong IPv4 address: %v", got)
 	}
