@@ -260,6 +260,8 @@ sudo pipelock contain install --config ./pipelock.yaml
 
 **Where to find a receipt.** When the configured recorder is under the operator's home, earlier receipts stay there. The system proxy writes to `/var/lib/pipelock/recorder`. Both proxies can use the same signing key and still have separate histories. For example, if you download a report during setup and a later step fails, check the system recorder for that download. Look in the original recorder for downloads the personal proxy handled before or after the attempt. Retrying with the same configuration leaves those histories separate.
 
+**Which format to use.** If you need [Receipt v3](guides/receipt-verification.md#enable-v3-receipts), set `flight_recorder.receipt_format: v3` in the configuration you pass to setup. With the setting omitted, the proxy reads the format from its own recorder. An empty directory starts with the default format even if the personal proxy already writes v3.
+
 **Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system proxy writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
 
 New receipt files may require administrator access. With the generated configuration, an administrator can check the structure of the managed files with `sudo /usr/local/bin/pipelock evidence doctor /var/lib/pipelock/recorder`. Check the file count as well as the verdict. To verify signatures or check a [v3 recorder](receipts/versioning.md#receipt-v3), follow the [receipt verification guide](guides/flight-recorder.md).

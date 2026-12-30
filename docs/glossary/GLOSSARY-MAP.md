@@ -19,5 +19,6 @@ Start with the [connection and launch guide](../guides/transport-modes.md#which-
 - Tool drift is an observed definition change; a rug pull is a malicious post-approval change.
 - Separate attacks from heuristics: **Prompt Injection** names the attack, while **Prompt-Injection Wording Check** names the heuristic. A **Phrase-Only Signal**, **Possible Card Number**, or **Looks-Random (Entropy) Suspicion** reports what was observed, not proven malicious intent or confirmed secrets.
 - Receipt integrity does not establish completeness, and a signature alone does not confer an AEL grade.
-- Receipt v3 is opt-in in Pipelock 3.9.0 and later; ActionReceipt v1 remains the default format.
+- [Receipt v3](../receipts/versioning.md#receipt-v3) is opt-in in Pipelock 3.9.0 and later. With no [format setting](../configuration.md#flight-recorder-v21), a new directory starts with ActionReceipt v1 and EvidenceReceipt v2 (`legacy`). A directory already using v3 keeps that format.
+- Check which proxy handled the request. After [managed setup](../contain-cli.md#pipelock-contain-install), earlier downloads can have receipts in the personal recorder even when both proxies use the same signing key.
 - Prose first mentions and headlines describing signed action receipts should qualify them as mediator-signed or agent-external (the shipped capability title "Signed action receipts" is retained as a stable label). The artifact name remains Action Receipt.
