@@ -182,6 +182,9 @@ type MCPProxyOpts struct {
 	validateToolHeaders bool
 	// Internal discovery inspects definitions without claiming client delivery.
 	toolContractDiscovery bool
+	// ApprovedDefinitions is the selected door server's immutable operator policy.
+	ApprovedDefinitions map[string]string
+	verifyDefinition    func() bool
 	// JSON listener scanning writes to a buffer. Defer inventory admission until
 	// the real downstream write succeeds; streaming transports commit directly.
 	toolInventoryDelivery func(commit, release func())

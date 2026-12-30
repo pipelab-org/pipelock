@@ -2692,6 +2692,28 @@ func (c *Config) validateMCPInputScanning() error {
 }
 
 func (c *Config) validateMCPToolScanning(warnings *[]Warning) error {
+	if pins := c.MCPToolScanning.ApprovedDefinitions; pins != nil {
+		scan, binding := c.MCPToolScanning, c.MCPSessionBinding
+		if len(pins) == 0 || !c.MCPDoor.Enabled || len(c.MCPDoor.Enrollments) == 0 || !c.EnforceEnabled() ||
+			!scan.Enabled || !scan.DetectDrift || scan.Action != ActionBlock || scan.NewToolAdmission != NewToolWithhold ||
+			!binding.Enabled || binding.NoBaselineAction != ActionBlock || binding.UnknownToolAction != ActionBlock {
+			return errors.New("mcp_tool_scanning.approved_definitions requires entries, enforced mcp_door with enrollments, blocking tool scanning with drift detection and withhold, and blocking session binding")
+		}
+		for server, entries := range pins {
+			if err := ValidateMCPServerName(server, "mcp_tool_scanning.approved_definitions"); err != nil {
+				return err
+			}
+			if len(entries) == 0 {
+				return errors.New("approved_definitions requires a named server and tools")
+			}
+			for name, digest := range entries {
+				raw, err := hex.DecodeString(digest)
+				if name == "" || strings.TrimSpace(name) != name || err != nil || len(raw) != sha256.Size || strings.ToLower(digest) != digest {
+					return errors.New("approved_definitions requires exact tool names and lowercase SHA-256 digests")
+				}
+			}
+		}
+	}
 	c.MCPToolScanning.ListenerDriftResetAuthorityPublicKey = nil
 	c.MCPToolScanning.AcknowledgmentKeyBytes = nil
 	if err := validateMCPAcknowledgedFindings(c.MCPToolScanning.AcknowledgedFindings, c.MCPIdentities, time.Now().UTC()); err != nil {

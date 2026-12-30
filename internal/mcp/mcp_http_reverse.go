@@ -2174,6 +2174,20 @@ func RunHTTPListenerProxy(
 		if listenerPrincipal.actor != "" {
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
+		if opts.ApprovedDefinitions != nil && frame.IsToolsCall() {
+			scanOpts.verifyDefinition = func() bool {
+				if !stateBound || opts.ListenerDoor == nil || clientState.transient || headerVersion == "" || frame.ToolCallName == "" {
+					return false
+				}
+				discoveryOpts := scanOpts
+				discoveryOpts.UpstreamHeaders = opts.UpstreamHeaders
+				discoveryOpts.verifyDefinition = nil
+				return (mcpContractDiscoveryRequest{
+					request: r, client: upstreamClient, upstream: upstreamURL, opts: discoveryOpts,
+					state: clientState, log: safeLogW, tool: frame.ToolCallName,
+				}).verifyApproved(opts.ApprovedDefinitions[frame.ToolCallName])
+			}
+		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
 		w.inputActions = decision.actions
 		refusalIntent := func() TrackedRequestOutcome { return decision.Outcome }
@@ -2346,6 +2360,7 @@ func RunHTTPListenerProxy(
 				refuseContractWait(lockErr)
 				return
 			}
+			clientState.inventoryVersion.Add(1)
 			releaseContract = sync.OnceFunc(clientState.contractMu.Unlock)
 			defer releaseContract()
 		}

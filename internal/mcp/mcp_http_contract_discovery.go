@@ -138,14 +138,15 @@ func (state *mcpListenerClientState) acquireToolContractWithDiscovery(ctx contex
 }
 
 type mcpContractDiscoveryRequest struct {
-	request  *http.Request
-	client   *http.Client
-	upstream string
-	opts     MCPProxyOpts
-	state    *mcpListenerClientState
-	log      io.Writer
-	tool     string
-	bridge   *transport.HTTPClient
+	request         *http.Request
+	client          *http.Client
+	upstream        string
+	opts            MCPProxyOpts
+	state           *mcpListenerClientState
+	log             io.Writer
+	tool            string
+	bridge          *transport.HTTPClient
+	requireOriginal bool
 }
 
 func discoverMCPToolContract(d mcpContractDiscoveryRequest) error {
@@ -439,6 +440,9 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 				return nil, fmt.Errorf("upstream discovery request: %w", transport.AuthRefusalError(authRefusal))
 			}
 			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
+		}
+		if d.requireOriginal && !bytes.Equal(bytes.TrimSpace(line), inspected) {
+			return nil, discoveryRefusalError("definition discovery response was rewritten")
 		}
 		return inspected, nil
 	}

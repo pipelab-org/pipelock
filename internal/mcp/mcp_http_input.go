@@ -703,6 +703,16 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	}
 
 	taintEval = eval.TaintDecision
+	if opts.verifyDefinition != nil && (eval.BindingReason == "" || eval.BindingReason == bindingReasonNoBaseline) {
+		switch {
+		case policyVerdict.Matched && policyVerdict.Action == config.ActionBlock, eval.ChainAction == config.ActionBlock:
+			// A denied call never needs discovery.
+		case opts.verifyDefinition():
+			eval.BindingAction, eval.BindingReason = "", ""
+		default:
+			eval.BindingAction, eval.BindingReason = config.ActionBlock, "session_binding:definition_unverified"
+		}
+	}
 	bindingAction := auditObservedAction(opts.auditMode(), eval.BindingAction)
 	bindingReason := eval.BindingReason
 	chainAction := eval.ChainAction
