@@ -672,6 +672,15 @@ func repeatedFindings(found []TextDLPMatch, wide TextDLPResult) []TextDLPMatch {
 	})
 }
 
+// MatchTextAsWritten matches the core and the configured rules on a text as it is,
+// without decoding any of it. It has no limit and takes a moment for megabytes.
+func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
+	cleaned := normalize.ForDLP(text)
+	var lowered dlpLoweredBytes
+	lowered.add(cleaned)
+	return deduplicateMatches(append(s.matchCoreDLPPatternsLowered(cleaned, text, "", &lowered, nil), s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPAllPatterns)...))
+}
+
 // matchWholeText matches the rules on a whole text as it is, for those that span
 // ordinary text.
 func (s *Scanner) matchWholeText(text string) []TextDLPMatch {

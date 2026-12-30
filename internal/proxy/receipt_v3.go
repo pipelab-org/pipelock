@@ -300,6 +300,9 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 		Verdict: config.ActionAllow, Transport: TransportWS, Method: "WS",
 		Target: r.targetURL, RequestID: r.requestID, Agent: r.agent,
 	}
+	if boundary == boundaryUpstreamSend && r.clientIncomplete != "" {
+		opts.Verdict, opts.Layer, opts.Pattern = config.ActionWarn, scanner.ScannerContext, r.clientIncomplete
+	}
 	token, err := r.proxy.admitEffect(ctx, r.cfg, opts, boundary)
 	if err != nil {
 		layer := blockLayerReceiptEmission

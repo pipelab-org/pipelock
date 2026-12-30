@@ -124,6 +124,11 @@ type wsRelay struct {
 	audienceAllows   map[string]struct{} // reset for each client frame to suppress body/direct duplicate telemetry
 	droppedDLPMu     sync.Mutex
 	droppedDLP       map[string]struct{} // reset for each client frame to suppress body/direct duplicate telemetry
+	// clientDataBytes is the size of the client message being checked, and zero
+	// for control frames. clientIncomplete is the reason already recorded when
+	// audit mode sends it without a finished scan. Client relay only.
+	clientDataBytes  int
+	clientIncomplete string
 
 	// lastActivity is the shared idle clock, updated by BOTH relay directions
 	// on every frame read as monotonic nanoseconds since clockStart. Idle is
@@ -2138,22 +2143,23 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 
 	var dropped []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
-		policy:          r.cfg,
-		AuditMode:       !r.cfg.EnforceEnabled(),
-		Body:            bytes.NewReader(msg),
-		Method:          http.MethodGet,
-		ContentType:     contentType,
-		MaxBytes:        maxBytes,
-		Scanner:         r.scanner,
-		AgentID:         policyAgent(ctx, r.agent),
-		Host:            r.hostname,
-		Path:            r.path,
-		Target:          r.targetURL,
-		Suppress:        r.cfg.Suppress,
-		Action:          r.cfg.RequestBodyScanning.Action,
-		DisablePatterns: r.cfg.RequestBodyScanning.DisablePatterns,
-		PatternActions:  r.cfg.RequestBodyScanning.PatternActions,
-		AudienceSurface: surface,
+		policy:           r.cfg,
+		AuditMode:        !r.cfg.EnforceEnabled(),
+		RefuseIncomplete: r.currentConfig().EnforceEnabled(),
+		Body:             bytes.NewReader(msg),
+		Method:           http.MethodGet,
+		ContentType:      contentType,
+		MaxBytes:         maxBytes,
+		Scanner:          r.scanner,
+		AgentID:          policyAgent(ctx, r.agent),
+		Host:             r.hostname,
+		Path:             r.path,
+		Target:           r.targetURL,
+		Suppress:         r.cfg.Suppress,
+		Action:           r.cfg.RequestBodyScanning.Action,
+		DisablePatterns:  r.cfg.RequestBodyScanning.DisablePatterns,
+		PatternActions:   r.cfg.RequestBodyScanning.PatternActions,
+		AudienceSurface:  surface,
 		OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
 			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 			r.recordClientFrameDroppedDLP(match, reason)
@@ -2862,6 +2868,7 @@ func wsTextBlockDetail(result BodyScanResult, pattern string) (string, string) {
 }
 
 func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding, auditWarnings ...scanner.TextDLPMatch) (blocked bool) {
+	dlpMatches = r.deliverIncompleteText(log, dlpMatches)
 	if len(dlpMatches) > 0 {
 		names := make([]string, len(dlpMatches))
 		for i, m := range dlpMatches {
@@ -3184,6 +3191,47 @@ func (r *wsRelay) currentConfig() *config.Config {
 	return r.cfg
 }
 
+// reportIncompleteMessage records a client message audit mode sends without a
+// finished scan. The same message is checked as a body, as text and joined with
+// earlier messages, so it is recorded once.
+func (r *wsRelay) reportIncompleteMessage(log *audit.Logger, result BodyScanResult) {
+	if r.clientIncomplete != "" {
+		return
+	}
+	r.clientIncomplete = result.Reason
+	recordIncompleteFileObservation(r.egressMetrics(), log, newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), config.ActionWarn, r.metricAgent, result)
+	_ = r.emitFrameReceipt(boundaryUpstreamSend, r.clientFrameAdmission, receipt.EmitOpts{
+		ActionID:        receipt.NewActionID(),
+		Verdict:         config.ActionWarn,
+		Layer:           scanner.ScannerContext,
+		Pattern:         result.Reason,
+		Transport:       TransportWS,
+		Method:          "WS",
+		Target:          r.targetURL,
+		RequestID:       r.requestID,
+		Agent:           r.agent,
+		RedactionReport: result.RedactionReport,
+	})
+}
+
+// deliverIncompleteText reports a client message whose text check reached the
+// decoding limit, and returns the completed findings. Outside audit mode, for a
+// control frame, or beside a finding that blocks, the limit stays a finding and
+// the message is refused.
+func (r *wsRelay) deliverIncompleteText(log *audit.Logger, matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
+	if r.clientDataBytes == 0 || !slices.ContainsFunc(matches, isEncodedContentLimit) ||
+		r.cfg.EnforceEnabled() || r.currentConfig().EnforceEnabled() {
+		return matches
+	}
+	result := BodyScanResult{DLPMatches: matches, BodyBytes: r.clientDataBytes}
+	completed := result.withoutEncodedContentLimit().DLPMatches
+	if shouldHardBlockCriticalDLP(completed, false) {
+		return matches
+	}
+	r.reportIncompleteMessage(log, deliverIncompleteBody(result, BodyScanRequest{AuditMode: true, Action: config.ActionWarn}, false))
+	return completed
+}
+
 func (r *wsRelay) recordBodyPromptInjectionWarning(log *audit.Logger, result BodyScanResult) {
 	if len(result.InjectionMatches) == 0 {
 		return
@@ -3370,7 +3418,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	}
 
 	originalAction := action
-	if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() {
+	if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() && !result.IsIncompleteScanOnly() {
 		action = decide.UpgradeAction(action, r.escalationLevel(), &cfg.AdaptiveEnforcement)
 	}
 	if action != originalAction {
@@ -3378,6 +3426,11 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		recordAdaptiveUpgrade(log, r.proxy.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(r.escalationLevel()), FromAction: originalAction, ToAction: action, Scanner: scannerLabel, ClientIP: r.clientIP, RequestID: r.requestID})
 	}
 
+	defer func() {
+		if !blocked && result.InspectionIncomplete != "" {
+			r.reportIncompleteMessage(log, result)
+		}
+	}()
 	switch action {
 	case config.ActionBlock:
 		if !hardBlock && !cfg.EnforceEnabled() && action == originalAction && len(result.AddressFindings) > 0 {
@@ -3400,7 +3453,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			r.recordBodyPromptInjectionWarning(log, result)
 			return false
 		}
-		if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() {
+		if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() && !result.IsIncompleteScanOnly() {
 			r.recordFinding(bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalAction, session.SignalBlock)), log, scannerLabel, receiptPattern)
 		}
 		blockReason := reason
@@ -3447,8 +3500,10 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		if r.proxy != nil {
 			observeMetrics = r.proxy.metrics
 		}
-		recordIncompleteFileObservation(observeMetrics, log, newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), action, r.metricAgent, result)
-		if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() {
+		if result.InspectionIncomplete == "" {
+			recordIncompleteFileObservation(observeMetrics, log, newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), action, r.metricAgent, result)
+		}
+		if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() && !result.IsIncompleteScanOnly() {
 			r.recordFinding(session.SignalWarning, log, scannerLabel, receiptPattern)
 		}
 		if len(result.DLPMatches) > 0 {
@@ -3741,6 +3796,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
+			r.clientDataBytes, r.clientIncomplete = 0, ""
 			r.egress = r.proxy.newWSEgressTrackerForPolicy(ctx, r.cfg, r.serverPolicyHash, r.scanner, r.egressTarget)
 			if r.egress != nil {
 				r.egress.textSite = SiteWSControl
@@ -3878,6 +3934,8 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		resetReceiptCredentialEvidence(ctx)
 		r.resetCredentialAudienceAllows()
 		r.resetDroppedDLP()
+
+		r.clientDataBytes, r.clientIncomplete = len(msg), ""
 
 		// Complete message available. Count and scan.
 		isTextMessage := frag.Opcode == ws.OpText || hdr.OpCode == ws.OpText
