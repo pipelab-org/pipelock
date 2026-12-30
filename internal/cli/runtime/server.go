@@ -782,7 +782,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			}
 		}
 
-		_, _ = fmt.Fprintf(opts.Stderr, "  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
+		printFlightRecorderStatus(opts.Stderr, !rec.IsNop(), cfg.FlightRecorder.Dir)
 		printFlightRecorderEvidenceWarning(opts.Stderr, rec.Dir(), cfg.FlightRecorder.RetentionDays)
 	} else if cfg.FlightRecorder.Enabled {
 		// Flight recorder is on by default, but no dir is configured, so no
@@ -791,9 +791,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		// evidence directory is empty. `pipelock init` generates a dir + signing
 		// key and writes them into the config; setting flight_recorder.dir (and a
 		// signing_key_path) makes receipts live.
-		_, _ = fmt.Fprintf(opts.Stderr,
-			"  Recorder: enabled but inert - no flight_recorder.dir configured; "+
-				"no receipts will be written. Run 'pipelock init' or set flight_recorder.dir + signing_key_path.\n")
+		printFlightRecorderStatus(opts.Stderr, false, "")
 	}
 	// require_receipts escalates a missing receipt to a block. With no live
 	// signed emitter (no recorder dir or no signing key) EVERY request would
