@@ -1039,9 +1039,9 @@ class Workflow(unittest.TestCase):
         key, rules, release = "ab" * 32, "cd" * 32, "ef" * 32
         good = {"LICENSE_PUBLIC_KEY": key, "RULES_KEYRING_HEX": f"{rules},{'01' * 32}", "RELEASE_KEYRING_HEX": f"{release},{'23' * 32}"}
 
-        def check(**change):
+        def check(cwd=ROOT, **change):
             return subprocess.run(["bash", "-c", guard["run"]], env={**os.environ, **good, **change},
-                                  capture_output=True).returncode
+                                  cwd=cwd, capture_output=True).returncode
         self.assertEqual(check(), 0)
         for name in self.KEYS:
             new = "45" * 32
@@ -1056,6 +1056,21 @@ class Workflow(unittest.TestCase):
                        {"RELEASE_KEYRING_HEX": rules.upper()}):
             with self.subTest(shared=change):
                 self.assertNotEqual(check(**change), 0)
+        # The rules key every binary compiles in counts as a rules key too.
+        keyring = (ROOT / "internal" / "rules" / "keyring.go").read_text()
+        builtin = re.search(r'^var DefaultKeyringHex = "([0-9a-f]{64})"$', keyring, re.M).group(1)
+        self.assertEqual(check(RULES_KEYRING_HEX=builtin), 0)
+        for name in ("LICENSE_PUBLIC_KEY", "RELEASE_KEYRING_HEX"):
+            with self.subTest(builtin_used_as=name):
+                self.assertNotEqual(check(**{name: builtin}), 0)
+                self.assertNotEqual(check(**{name: builtin.upper()}), 0)
+        for source in (None, "", keyring.replace(builtin, ""), keyring.replace("DefaultKeyringHex", "Renamed")):
+            with self.subTest(source=source and len(source)), tempfile.TemporaryDirectory() as tmp:
+                if source is not None:
+                    path = Path(tmp) / "internal" / "rules" / "keyring.go"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(source)
+                self.assertNotEqual(check(cwd=tmp), 0)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux gate tools")
     def test_the_gate_keeps_the_accepted_manifest_beside_the_record(self):

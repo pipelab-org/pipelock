@@ -126,6 +126,29 @@ class SnapshotVersion(unittest.TestCase):
         self.git("checkout", "-q", main)
         self.assertTrue(self.version().startswith("3.9.1-snapshot.1."))
 
+    def test_a_number_too_long_to_add_to_is_ignored(self):
+        self.commit("v3.9.0")
+        self.commit("v3.9.9223372036854775807", "v9999999999.0.0")
+        self.assertTrue(self.version().startswith("3.9.1-snapshot.2."))
+        self.commit("v3.9.999999999")
+        self.assertTrue(self.version().startswith("3.9.1000000000-snapshot.3."))
+
+    def test_refuses_when_git_fails_or_answers_nonsense(self):
+        self.commit("v3.9.0")
+        real = shutil.which("git")
+        fakes = self.tmp / "bin"
+        fakes.mkdir()
+        for command in ("tag", "rev-parse --verify", "rev-list", "rev-parse --is-shallow-repository"):
+            for answer in ("exit 128", "exit 0", "echo nonsense; exit 0"):
+                with self.subTest(command=command, answer=answer):
+                    fake = fakes / "git"
+                    fake.write_text(f'#!/bin/bash\ncase "$*" in "{command}"*) {answer};; esac\nexec "{real}" "$@"\n')
+                    fake.chmod(0o755)
+                    env = {**os.environ, "PATH": f"{fakes}:{os.environ['PATH']}"}
+                    result = subprocess.run(["bash", str(SCRIPT)], cwd=self.repo, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+
     def test_refuses_without_a_stable_tag(self):
         self.commit("v3.10.0-rc.1")
         result = self.run_script()

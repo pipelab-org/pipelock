@@ -28,9 +28,10 @@ if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
 fi
 
 # Exact stable tags only: no Preview, release candidate, verifier or floating v3
-# tag, and no leading zeros, which SemVer refuses.
+# tag, no leading zeros, which SemVer refuses, and no number too long for the
+# arithmetic below.
 tags="$(git tag --merged HEAD --list 'v*')"
-stable="$(printf '%s\n' "$tags" | sed -nE 's/^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$/\1/p')"
+stable="$(printf '%s\n' "$tags" | sed -nE 's/^v((0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))$/\1/p')"
 if [ -z "$stable" ]; then
 	echo "snapshot-version: no stable release tag in this history" >&2
 	exit 1
@@ -38,5 +39,11 @@ fi
 IFS=. read -r major minor patch <<<"$(printf '%s\n' "$stable" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
 
 # Not --short: its length can differ between clones, and this is one label.
-commit="$(git rev-parse HEAD)"
-printf '%s.%s.%s-snapshot.%s.g%s\n' "$major" "$minor" "$((patch + 1))" "$(git rev-list --count HEAD)" "${commit:0:12}"
+commit="$(git rev-parse --verify HEAD)"
+count="$(git rev-list --count HEAD)"
+version="$major.$minor.$((patch + 1))-snapshot.$count.g${commit:0:12}"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[1-9][0-9]*-snapshot\.[1-9][0-9]*\.g[0-9a-f]{12}$ ]]; then
+	echo "snapshot-version: git gave an unusable answer: $version" >&2
+	exit 1
+fi
+printf '%s\n' "$version"

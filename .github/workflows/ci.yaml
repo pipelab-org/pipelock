@@ -2501,7 +2501,9 @@ jobs:
   # scripts/snapshot-version.sh's version, so they are development evidence,
   # never a release candidate. A main push embeds the public verification keys,
   # so its build can check signed rule bundles, licenses and Stable updates.
-  # Pull request and merge group builds embed none. No signing key is here.
+  # Pull request and merge group builds get none of these inputs, only the
+  # official rules key that internal/rules/keyring.go always compiles in. No
+  # signing key is here.
   # build-binaries above keeps the OSS build and its checks. artifact-smoke runs
   # exactly these bytes on each platform. A green main push run's frozen
   # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch). Its
@@ -2592,8 +2594,14 @@ jobs:
               echo "::error::${name} must be comma-separated 64-hex Ed25519 public keys"; exit 1
             }
           done
-          # As in release.yaml: one key never vouches for two kinds of thing.
-          IFS=',' read -r -a rules_keys <<< "${RULES_KEYRING_HEX,,}"
+          # One key never vouches for two kinds of thing. Every binary also
+          # trusts the rules key compiled into internal/rules/keyring.go.
+          builtin="$(sed -nE 's/^var DefaultKeyringHex = "([0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*)"$/\1/p' internal/rules/keyring.go)"
+          [[ "$builtin" =~ ^[0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*$ ]] || {
+            echo "::error::can't read DefaultKeyringHex from internal/rules/keyring.go"; exit 1
+          }
+          rules_keyring="${builtin,,},${RULES_KEYRING_HEX,,}"
+          IFS=',' read -r -a rules_keys <<< "$rules_keyring"
           IFS=',' read -r -a release_keys <<< "${RELEASE_KEYRING_HEX,,}"
           for key in "${rules_keys[@]}" "${release_keys[@]}"; do
             [[ "$key" != "${LICENSE_PUBLIC_KEY,,}" ]] || {
@@ -2601,7 +2609,7 @@ jobs:
             }
           done
           for key in "${release_keys[@]}"; do
-            [[ ",${RULES_KEYRING_HEX,,}," != *",${key},"* ]] || {
+            [[ ",${rules_keyring}," != *",${key},"* ]] || {
               echo "::error::RELEASE_KEYRING_HEX must not reuse a rules signing key"; exit 1
             }
           done
