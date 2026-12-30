@@ -1617,7 +1617,8 @@ Key-free evidence capture:
 					HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
 					Session:             runSession,
 				}
-				printFlightRecorderStatus(cmd.ErrOrStderr(), rec, cfg.FlightRecorder.Dir)
+				// A whitespace-only dir makes the recorder a no-op, but a v3 stream still writes there.
+				printFlightRecorderStatus(cmd.ErrOrStderr(), useV3 || !rec.IsNop(), cfg.FlightRecorder.Dir)
 				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
 					surfaces := []string{surface}

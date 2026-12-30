@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1500,6 +1501,37 @@ func TestFlightRecorderStartupStatus(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A v3 stream writes receipts to a whitespace-only directory even though the
+// recorder itself is a no-op there, so startup must not deny them.
+func TestFlightRecorderStartupStatus_V3BlankDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not keep a directory name made only of spaces")
+	}
+	const blank = "   "
+	upstream := fakeMCPHTTPServer(t)
+	defer upstream.Close()
+	_, keyPath := writeReceiptSigningKey(t)
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	body := fmt.Sprintf("flight_recorder: {enabled: true, dir: %q, signing_key_path: %q, receipt_format: v3, redact: false}\n", blank, keyPath)
+	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	t.Chdir(work)
+
+	_, stderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--upstream", upstream.URL, "--config", configPath})
+	if err != nil {
+		t.Fatalf("mcp proxy: %v\n%s", err, stderr)
+	}
+	receipts, err := filepath.Glob(filepath.Join(work, blank, "*.receipt-v3.jsonl"))
+	if err != nil || len(receipts) == 0 {
+		t.Fatalf("v3 receipts = %v, %v; want at least one file\n%s", receipts, err, stderr)
+	}
+	if strings.Contains(stderr, "no receipts will be written") || !strings.Contains(stderr, "(flight recorder enabled)") {
+		t.Errorf("startup output denies receipts that were written:\n%s", stderr)
 	}
 }
 
