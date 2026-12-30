@@ -727,6 +727,7 @@ func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string
 		}
 		own = done() && own
 		if text == cardView {
+			incomplete := result.Incomplete || ctx.Err() != nil
 			// No section can read its numbers as one document.
 			for _, m := range s.ScanJSONCardRuns(ctx, text) {
 				if m.IsInformational() {
@@ -736,6 +737,9 @@ func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string
 				}
 			}
 			result = s.finishSections(ctx, result.Matches, result.InformationalMatches, textDLPOptions{})
+			if incomplete || ctx.Err() != nil {
+				result.Incomplete, result.Clean = true, false
+			}
 		}
 	}
 	if own && worth {
@@ -900,6 +904,7 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 		if !limitedByDecoding(confirmed) && !confirmed.Incomplete {
 			result.Matches = repeatedFindings(result.Matches, confirmed)
 			result.InformationalMatches = repeatedFindings(result.InformationalMatches, confirmed)
+			result.Clean = len(result.Matches) == 0 && !result.Incomplete
 		}
 	}
 	if reuse && own {
@@ -927,21 +932,31 @@ func (s *Scanner) rememberSection(ctx context.Context, key cleanScanKey, result 
 var noFindings = &sectionResult{}
 
 // repeatedFindings keeps the findings that a scan with more text around them also
-// made, under any encoding.
+// made, under any encoding. An enforcing finding must repeat as enforcing; an
+// informational finding elsewhere in wide cannot confirm a cut-edge false positive.
 func repeatedFindings(found []TextDLPMatch, wide TextDLPResult) []TextDLPMatch {
 	return slices.DeleteFunc(found, func(m TextDLPMatch) bool {
 		same := func(w TextDLPMatch) bool { return w.PatternName == m.PatternName }
-		return !m.IsInspectionLimit() && !slices.ContainsFunc(wide.Matches, same) && !slices.ContainsFunc(wide.InformationalMatches, same)
+		if m.IsInspectionLimit() || slices.ContainsFunc(wide.Matches, same) {
+			return false
+		}
+		return !m.IsInformational() || !slices.ContainsFunc(wide.InformationalMatches, same)
 	})
 }
 
 // MatchTextAsWritten matches the core and the configured rules on a text as it is,
-// without decoding any of it. It has no limit and takes a moment for megabytes.
+// including whitespace-compacted plaintext, without decoding any of it. It has no
+// limit and takes a moment for megabytes.
 func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
 	cleaned := normalize.ForDLP(text)
 	var lowered dlpLoweredBytes
 	lowered.add(cleaned)
-	return deduplicateMatches(append(s.matchCoreDLPPatternsLowered(cleaned, text, "", &lowered, nil), s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPAllPatterns)...))
+	matches := append(s.matchCoreDLPPatternsLowered(cleaned, text, "", &lowered, nil), s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPAllPatterns)...)
+	if compacted, offsets := compactTextDLPWhitespaceWithOffsets(cleaned); compacted != cleaned {
+		matches = append(matches, s.matchCoreDLPWhitespaceView(compacted, cleaned, offsets, nil)...)
+		matches = append(matches, s.matchDLPPatternsInWhitespaceView(compacted, cleaned, text, offsets, nil, nil)...)
+	}
+	return deduplicateMatches(matches)
 }
 
 // matchWholeText matches the rules on a whole text as it is, for those that span

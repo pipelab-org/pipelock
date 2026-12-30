@@ -506,5 +506,74 @@ func TestSectionsStopDecodingHostileText(t *testing.T) {
 	}
 	if got := s.ScanJoinedTextForInjection(ctx, text); got.Clean || got.ScanError != injectionDecodeLimitReason {
 		t.Fatalf("wording: %+v", got)
+
+type cancelOnSectionContext struct {
+	context.Context
+	cancel context.CancelFunc
+	hits   atomic.Int32
+}
+
+func (c *cancelOnSectionContext) Value(key any) any {
+	if _, ok := key.(cleanScanScopeKey); ok && c.hits.Add(1) == 3 {
+		c.cancel()
+	}
+	return c.Context.Value(key)
+}
+
+// Canceling while ScanBodyFieldForDLP reads sections must keep Incomplete=true
+// and Clean=false even when text == cardView merges JSON card runs afterward.
+func TestScanBodyFieldForDLPKeepsIncompleteOnCancel(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	base, cancel := context.WithCancel(WithCleanScanScope(t.Context(), "cancel-section"))
+	defer cancel()
+	ctx := &cancelOnSectionContext{Context: base, cancel: cancel}
+	// sectionDeepEscape() hits limitedByDecoding in ScanRequestFieldForDLP.
+	// cleanScanScopeKey is read once by ScanBodyFieldForDLP, once by
+	// ScanRequestFieldForDLP, and the third time inside scanDLPSection.
+	text := sectionDeepEscape()
+	got := s.ScanBodyFieldForDLP(ctx, text, text)
+	if ctx.Err() == nil {
+		t.Fatal("cancel trigger did not fire during section scan")
+	}
+	if !got.Incomplete || got.Clean {
+		t.Fatalf("ScanBodyFieldForDLP wiped incomplete state: clean=%v incomplete=%v matches=%v", got.Clean, got.Incomplete, sectionNames(got))
+	}
+}
+
+// An informational match in wide must not confirm an enforcing cut-edge false
+// positive, and clearing the only enforcing match restores Clean=true.
+func TestRepeatedFindingsRequiresEnforcingConfirmation(t *testing.T) {
+	enforcing := TextDLPMatch{PatternName: "Credit Card Number", Severity: config.SeverityHigh, genericCard: true}
+	info := TextDLPMatch{PatternName: "Credit Card Number", Severity: config.SeverityHigh, genericCard: true, informational: true}
+	if kept := repeatedFindings([]TextDLPMatch{enforcing}, TextDLPResult{InformationalMatches: []TextDLPMatch{info}}); len(kept) != 0 {
+		t.Fatalf("informational wide match confirmed enforcing finding: %+v", kept)
+	}
+	if kept := repeatedFindings([]TextDLPMatch{info}, TextDLPResult{InformationalMatches: []TextDLPMatch{info}}); len(kept) != 1 {
+		t.Fatalf("informational wide match dropped informational finding: %+v", kept)
+	}
+	s := cleanMemoScanner(t, nil)
+	card := "4539" + "1488" + "0343" + "6467"
+	body := strings.Repeat("~ ", 40<<10) + "id " + card + "9999 end" + strings.Repeat(" ~", 40<<10)
+	at := strings.Index(body, card)
+	opts := textDLPOptions{scanSecretLeak: true, typedCardView: true, section: true}
+	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32))
+	if !got.Clean || len(got.Matches) != 0 {
+		t.Fatalf("cleared cut-edge FP left clean=%v matches=%v", got.Clean, sectionNames(got))
+	}
+}
+
+// MatchTextAsWritten runs on audit-mode deadline expiry and must still find
+// plaintext credentials split by ordinary whitespace.
+func TestMatchTextAsWrittenFindsSpacedCoreCredential(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	spacedAWS := "AKIA " + "Q9X2 " + "M7P4 " + "K8L3 " + "V6N9"
+	got := s.MatchTextAsWritten("note: " + spacedAWS + " end")
+	if !slices.ContainsFunc(got, func(m TextDLPMatch) bool { return m.PatternName == "AWS Access ID" }) {
+		t.Fatalf("MatchTextAsWritten missed spaced AWS Access ID: %+v", got)
+	}
+	spacedGH := "ghp_" + " R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	gotGH := s.MatchTextAsWritten("note: " + spacedGH + " end")
+	if !slices.ContainsFunc(gotGH, func(m TextDLPMatch) bool { return m.PatternName == "GitHub Token" }) {
+		t.Fatalf("MatchTextAsWritten missed spaced GitHub Token: %+v", gotGH)
 	}
 }
