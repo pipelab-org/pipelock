@@ -62,14 +62,14 @@ func TestOutboundDecodeResumeKeepsByteStop(t *testing.T) {
 
 func TestResumedDecodeNeedsClosedPhases(t *testing.T) {
 	seen := newDecodeSeen("root")
-	if resumedDecodePhasesClosed([]decodedResult{{text: "&amp;", encoding: encodingBase64}}, seen) {
+	if resumedDecodePhasesClosed(t.Context(), []decodedResult{{text: "&amp;", encoding: encodingBase64}}, seen) {
 		t.Fatal("new HTML work was treated as completed")
 	}
 	seen.add("&")
-	if !resumedDecodePhasesClosed([]decodedResult{{text: "&amp;", encoding: encodingBase64}}, seen) {
+	if !resumedDecodePhasesClosed(t.Context(), []decodedResult{{text: "&amp;", encoding: encodingBase64}}, seen) {
 		t.Fatal("already inspected HTML view was not recognized")
 	}
-	if resumedDecodePhasesClosed([]decodedResult{{text: "new tag view", encoding: encodingUnicodeTags}}, seen) {
+	if resumedDecodePhasesClosed(t.Context(), []decodedResult{{text: "new tag view", encoding: encodingUnicodeTags}}, seen) {
 		t.Fatal("new tag work was treated as completed")
 	}
 }

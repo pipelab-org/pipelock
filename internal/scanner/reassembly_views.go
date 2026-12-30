@@ -572,6 +572,9 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		if m == nil || m.reassemblyPlan == nil {
 			continue
 		}
+		if m.decodeStopped {
+			result.Incomplete = true
+		}
 		if len(m.reassemblyPending) == 0 && !m.inspectionIncomplete() {
 			continue
 		}
@@ -673,12 +676,12 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		// entity pass, work or candidate limit) reports the same non-enforcing
 		// partial-inspection evidence as the reassembly allowance. Outbound
 		// refuses the same condition below; inbound delivery is unchanged.
-		if m.inbound && (m.reassemblyIncomplete || m.inspectionIncomplete()) && !slices.ContainsFunc(result.Matches, func(match TextDLPMatch) bool {
+		if m.inbound && (m.reassemblyIncomplete || m.inspectionLimitReached()) && !slices.ContainsFunc(result.Matches, func(match TextDLPMatch) bool {
 			return match.PatternName == PartialEncodedContentPattern && match.IsInformational()
 		}) {
 			result.Matches = append(result.Matches, partialEncodedContentMatch(m.compressionIssue))
 		}
-		if !m.inbound && m.inspectionIncomplete() && !HasInspectionLimit(result.Matches) {
+		if !m.inbound && m.inspectionLimitReached() && !HasInspectionLimit(result.Matches) {
 			result.Matches = append(result.Matches, uninspectableEncodedContentMatchForIssue(m.compressionIssue))
 		}
 	}

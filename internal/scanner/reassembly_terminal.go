@@ -295,6 +295,7 @@ type assembledIdentity struct {
 
 type (
 	assembledBudget struct {
+		byteLimit       int
 		memo            *decodingMemo
 		patterns        textDLPPatternSet
 		decoderOnly     bool

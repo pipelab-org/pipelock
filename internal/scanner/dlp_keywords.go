@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"context"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
@@ -58,6 +59,7 @@ type keywordSourceOccurrences struct {
 }
 
 type keywordWorkBudget struct {
+	ctx           context.Context
 	occurrences   map[keywordProjectionKey]*keywordSourceOccurrences
 	sourceVersion uint64
 	used          int
@@ -119,7 +121,7 @@ const keywordSpanBytes = 2 * (strconv.IntSize / 8)
 var keywordNodeBytes = int(reflect.TypeFor[keywordDecodeSource]().Size() + reflect.TypeFor[string]().Size() + reflect.TypeFor[*keywordDecodeSource]().Size())
 
 func (s *keywordDecodeSources) chargeNode() bool {
-	if s.budget.nodes >= maxDecodeCandidates || !s.charge(keywordNodeBytes) {
+	if s.budget.nodes >= decodeLimitsFor(s.budget.ctx).candidates || !s.charge(keywordNodeBytes) {
 		s.incomplete = true
 		s.budget.incomplete = true
 		return false
@@ -129,7 +131,7 @@ func (s *keywordDecodeSources) chargeNode() bool {
 }
 
 func (s *keywordDecodeSources) charge(n int) bool {
-	if n > maxDecodeTotalBytes-s.budget.used {
+	if n > decodeLimitsFor(s.budget.ctx).bytes-s.budget.used {
 		s.incomplete = true
 		s.budget.incomplete = true
 		return false
@@ -317,7 +319,7 @@ func (n *keywordDecodeSource) visitOneSource(start, end int, visit func(string, 
 			// decoded offsets, without the generic decoder's raw span arrays.
 			parentCost = 1
 		}
-		if len(n.text) > maxDecodeTotalBytes/keywordSpanBytes || len(n.parent.text) > maxDecodeTotalBytes/parentCost || !n.owner.charge(len(n.text)*keywordSpanBytes+len(n.parent.text)*parentCost) {
+		if len(n.text) > decodeLimitsFor(n.owner.budget.ctx).bytes/keywordSpanBytes || len(n.parent.text) > decodeLimitsFor(n.owner.budget.ctx).bytes/parentCost || !n.owner.charge(len(n.text)*keywordSpanBytes+len(n.parent.text)*parentCost) {
 			n.owner.incomplete = true
 			n.owner.budget.incomplete = true
 			return false
@@ -649,7 +651,7 @@ func (c *keywordCandidateContext) projectionSpan(source, view string, start, end
 		c.projections[key] = nil
 		if c.memo != nil {
 			budget := keywordDecodeSources{budget: c.memo.keywordBudgetForScan()}
-			if len(view) > maxDecodeTotalBytes/keywordSpanBytes || len(source) > maxDecodeTotalBytes/(2*keywordSpanBytes) || !budget.charge(len(view)*keywordSpanBytes+len(source)*(2*keywordSpanBytes)) {
+			if len(view) > decodeLimitsFor(budget.budget.ctx).bytes/keywordSpanBytes || len(source) > decodeLimitsFor(budget.budget.ctx).bytes/(2*keywordSpanBytes) || !budget.charge(len(view)*keywordSpanBytes+len(source)*(2*keywordSpanBytes)) {
 				c.memo.incomplete = true
 				budget.budget.incomplete = true
 				return 0, 0, false
@@ -1014,7 +1016,7 @@ func (m *decodingMemo) registerKeywordURLSegments(escaped string, segments []str
 		}
 		seenViews[view] = true
 		budget := keywordDecodeSources{budget: m.keywordBudgetForScan()}
-		if len(view) > maxDecodeTotalBytes/keywordSpanBytes || len(escaped) > maxDecodeTotalBytes/(2*keywordSpanBytes) || !budget.charge(len(view)*keywordSpanBytes+len(escaped)*(2*keywordSpanBytes)) {
+		if len(view) > decodeLimitsFor(budget.budget.ctx).bytes/keywordSpanBytes || len(escaped) > decodeLimitsFor(budget.budget.ctx).bytes/(2*keywordSpanBytes) || !budget.charge(len(view)*keywordSpanBytes+len(escaped)*(2*keywordSpanBytes)) {
 			m.markIncomplete()
 			return
 		}
@@ -1284,7 +1286,7 @@ func (n *keywordDecodeSource) indexSegment(from int) (int, bool) {
 // relative to from and negative when needle does not occur.
 func (s *keywordDecodeSources) chargedIndex(haystack string, from int, needle string) (rel, examined int, ok bool) {
 	suffixLen := len(haystack) - from
-	room := maxDecodeTotalBytes - s.budget.used
+	room := decodeLimitsFor(s.budget.ctx).bytes - s.budget.used
 	if keywordSpanBytes >= room || suffixLen > room-keywordSpanBytes {
 		s.incomplete = true
 		s.budget.incomplete = true

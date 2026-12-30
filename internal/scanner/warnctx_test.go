@@ -171,3 +171,29 @@ func TestBufferScanWarningsKeepsOrderAcrossKindsAndCancel(t *testing.T) {
 		t.Fatalf("replayed %v, want %v", seen, want)
 	}
 }
+
+func TestBufferScanWarningsContainsViewBuffers(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var seen []string
+	sc.SetDLPWarnHook(func(_ context.Context, name, _ string) { seen = append(seen, name) })
+	sc.SetInjectionWarnHook(func(_ context.Context, names []string) { seen = append(seen, names...) })
+	ctx, publish := BufferScanWarnings(t.Context())
+	dlp, finishDLP := BufferDLPWarnings(ctx)
+	injection, finishInjection := BufferInjectionWarnings(ctx)
+	sc.ReportInjectionWarnings(injection, []string{"wording"})
+	sc.emitDLPWarns(dlp, []WarnMatch{{PatternName: "credential"}})
+	finishDLP()
+	finishInjection()
+	if len(seen) != 0 {
+		t.Fatal("view buffer escaped its attempt")
+	}
+	publish()
+	publish()
+	if !slices.Equal(seen, []string{"credential", "wording"}) {
+		t.Fatalf("warning order: %v", seen)
+	}
+}

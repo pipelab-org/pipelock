@@ -75,13 +75,13 @@ func newRequestScans(limit, safe int64) *requestScans {
 // context and call done, which is nil for a scan that needs no turn. Only the
 // caller going away ends the wait early.
 func (q *requestScans) admit(ctx context.Context, size int64) (scanCtx context.Context, done func(), err error) {
-	if q == nil || size <= responsePrefix {
+	if q == nil || size <= responsePrefix && scanner.RequestBodyDecodeMemoryAllowance(ctx) == 0 {
 		return ctx, nil, nil
 	}
 	scanCtx, stop := context.WithCancelCause(ctx)
 	s := &requestScan{size: size, stop: stop, ready: make(chan struct{})}
 	lane := &q.ordinary
-	if s.charge = size * requestScanCost; s.charge > lane.size/2 {
+	if s.charge = size*requestScanCost + scanner.RequestBodyDecodeMemoryAllowance(ctx); s.charge > lane.size/2 {
 		lane = &q.large
 		s.charge = min(s.charge, lane.size)
 	}

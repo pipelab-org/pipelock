@@ -90,7 +90,7 @@ func (s *assembledScan) keywordMatches(pattern *compiledPattern, lane *assembled
 		}
 	}
 	matched := lane.keyword.matches(pattern.keywords, lane.view, start, end)
-	if !matched && (s.budget.memo.inspectionIncomplete() || lane.keyword.decoded != nil && (lane.keyword.decoded.owner.incomplete || lane.keyword.decoded.owner.budget.incomplete)) {
+	if !matched && (s.budget.memo.inspectionLimitReached() || lane.keyword.decoded != nil && (lane.keyword.decoded.owner.incomplete || lane.keyword.decoded.owner.budget.incomplete)) {
 		s.keywordIncomplete()
 	}
 	return matched
@@ -123,7 +123,7 @@ func (c *keywordCandidateContext) assembledNormalizedSpan(source, logical string
 		}
 		c.projections[key] = nil
 		budget := keywordDecodeSources{budget: c.memo.keywordBudgetForScan()}
-		if len(source) > maxDecodeTotalBytes/keywordSpanBytes || !budget.charge(len(source)*keywordSpanBytes) || !budget.charge(len(logical)) {
+		if len(source) > c.memo.limits().bytes/keywordSpanBytes || !budget.charge(len(source)*keywordSpanBytes) || !budget.charge(len(logical)) {
 			c.memo.markIncomplete()
 			return 0, 0, false
 		}

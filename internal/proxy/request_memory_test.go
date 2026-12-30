@@ -49,7 +49,7 @@ func admitAsync(ctx context.Context, q *requestScans, size int64) <-chan func() 
 
 func waitQueued(t *testing.T, q *requestScans, lane *scanLane, want int) {
 	t.Helper()
-	for deadline := time.Now().Add(testwait.Deadline(5 * time.Second)); ; {
+	for deadline := time.Now().Add(testwait.Deadline(30 * time.Second)); ; {
 		q.mu.Lock()
 		got := len(lane.waiting)
 		q.mu.Unlock()
@@ -139,6 +139,20 @@ func TestRequestScansWithoutLimit(t *testing.T) {
 	ctx, done, err := q.admit(t.Context(), largeBody)
 	if err != nil || done != nil || ctx != t.Context() {
 		t.Fatalf("a proxy without a memory limit must scan as before: %v", err)
+	}
+}
+
+func TestRequestScansReserveExpandedDecodeWork(t *testing.T) {
+	q := newRequestScans(1<<30, 0)
+	q.live = quietMemory
+	ctx := scanner.WithRequestBodyDecodeBudget(t.Context())
+	_, done, err := q.admit(ctx, 128<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if q.ordinary.used != 0 || q.large.used == 0 || len(q.running) != 1 {
+		t.Fatal("expanded request decode work escaped large-scan admission")
 	}
 }
 

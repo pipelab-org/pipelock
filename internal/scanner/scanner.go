@@ -4371,10 +4371,13 @@ type decodeBudgetMode struct {
 }
 
 func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decodeBudgetMode, sources *keywordDecodeSources) ([]decodedResult, bool) {
+	if requestDecodeStopped(mode.ctx) {
+		return nil, false
+	}
 	if s == "" {
 		return nil, true
 	}
-	if mode.inbound && len(s) > maxDecodeTotalBytes {
+	if mode.inbound && len(s) > decodeLimitsFor(mode.ctx).bytes {
 		// Keep the size shortcut and the outbound card-only pass policy.
 		return nil, !mode.reportWorkLimits
 	}
@@ -4428,6 +4431,9 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 	// differs. The first part already expanded those texts' other layers.
 	var roots []decodedResult
 	for i := -1; i < len(collected); i++ {
+		if requestDecodeStopped(opts.mode.ctx) {
+			return collected, false
+		}
 		text := s
 		if i >= 0 {
 			text = collected[i].text
@@ -4473,14 +4479,15 @@ func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult,
 		arenaShared = mode.arenaShared
 	}
 	if mode.inbound {
-		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{ctx: mode.ctx, includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 	}
-	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{ctx: mode.ctx, includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 }
 
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk
 // copies each view it admits, so it reuses one scratch slice for every step.
 type decodeStepOptions struct {
+	ctx         context.Context
 	includeURL  bool
 	minPrefix   int
 	withHTML    bool
@@ -4492,6 +4499,9 @@ type decodeStepOptions struct {
 }
 
 func decodeEncodingsOnceInto(out []decodedResult, s string, opts decodeStepOptions) ([]decodedResult, bool) {
+	if requestDecodeStopped(opts.ctx) {
+		return out, false
+	}
 	minPrefix, withHTML, includeURL := opts.minPrefix, opts.withHTML, opts.includeURL
 	useArena := opts.arenaWin != nil && opts.arenaWin.live() && !opts.arenaWin.arena.failed && opts.arenaWin.text == s
 	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), opts.probe, opts.arenaWin)
@@ -8306,6 +8316,7 @@ func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) 
 // decodeEncodingsInboundWalkTracked preserves response inspection accounting.
 // Admitted views are appended to out; tag-segment walks retain prior admissions.
 type inboundDecodeWalkOptions struct {
+	ctx              context.Context
 	compression      *compressionWalk
 	includeURL       bool
 	minPrefix        int
@@ -8323,19 +8334,23 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 	complete := true
 	// admit records one view and reports whether the walk may continue.
 	admit := func(d decodedResult) (added, more bool) {
+		if requestDecodeStopped(opts.ctx) {
+			complete = false
+			return false, false
+		}
 		if len(d.text) < max(minPrefix, 1) {
 			return false, true
 		}
 		if seen.has(d.text) {
 			return false, true
 		}
-		if minPrefix > 0 && len(d.text) > maxDecodeTotalBytes-consumed {
+		if minPrefix > 0 && len(d.text) > decodeLimitsFor(opts.ctx).bytes-consumed {
 			return false, false
 		}
 		seen.add(d.text)
 		out = append(out, d)
 		consumed += len(d.text)
-		return true, len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes
+		return true, len(out) < decodeLimitsFor(opts.ctx).candidates && consumed < decodeLimitsFor(opts.ctx).bytes
 	}
 	for _, d := range start {
 		added, more := admit(d)
@@ -8352,7 +8367,10 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 	var scratch [16]decodedResult
 	views := scratch[:0]
 	head := 0
-	for ; head < len(queue) && len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes; head++ {
+	for ; head < len(queue) && len(out) < decodeLimitsFor(opts.ctx).candidates && consumed < decodeLimitsFor(opts.ctx).bytes; head++ {
+		if requestDecodeStopped(opts.ctx) {
+			return out, false
+		}
 		var stepComplete bool
 		var stepArena *arenaWindowBinding
 		if head == 0 {
@@ -8363,6 +8381,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 			}
 		}
 		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], decodeStepOptions{
+			ctx:         opts.ctx,
 			includeURL:  includeURL,
 			minPrefix:   minPrefix,
 			withHTML:    withHTML,
@@ -8392,7 +8411,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 				queue = append(queue, d.text)
 			}
 		}
-		if end := len(out); opts.probe != nil && !withHTML && end <= maxDecodeCandidates {
+		if end := len(out); opts.probe != nil && !withHTML && end <= decodeLimitsFor(opts.ctx).candidates && end <= math.MaxUint16 {
 			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
 			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
 			opts.probe.recovery, opts.probe.extraHex = 0, false
