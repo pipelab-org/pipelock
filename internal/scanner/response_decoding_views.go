@@ -555,7 +555,11 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	if w.empty != nil {
 		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
 	}
-	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, options)
+	stepCtx := context.Background()
+	if requestBodyDecode(w.ctx) {
+		stepCtx = WithRequestBodyDecodeBudget(stepCtx)
+	}
+	views, outcome := expandResponseDecodeStep(stepCtx, parent.text, options)
 	w.incomplete = w.incomplete || outcome.Truncated
 	parentNest := injectionParentNesting{lines: options.lines}
 	for i, view := range views {

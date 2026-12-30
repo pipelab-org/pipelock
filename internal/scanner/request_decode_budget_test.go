@@ -93,3 +93,25 @@ func TestRequestDecodeEscapedAWSContext(t *testing.T) {
 		t.Fatal("request split-key scan lost the escaped key")
 	}
 }
+
+// One wording step can produce more than the ordinary byte allowance: here a
+// quoted-printable view and a Unicode-tag view of the same large text.
+func TestRequestDecodeBudgetReachesWordingStep(t *testing.T) {
+	flag := "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F"
+	text := "caf=C3=A9 " + flag + " " + strings.Repeat("plain words here. ", 5<<20/18)
+	for _, body := range []bool{false, true} {
+		ctx := t.Context()
+		if body {
+			ctx = WithRequestBodyDecodeBudget(ctx)
+		}
+		w, err := runInjectionWalk(ctx, text, injectionWalkOptions{}, func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool {
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.incomplete == body {
+			t.Fatalf("request=%v incomplete=%v", body, w.incomplete)
+		}
+	}
+}

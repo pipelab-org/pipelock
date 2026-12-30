@@ -956,6 +956,12 @@ func (r BodyScanRequest) audienceSurface() string {
 	return "body"
 }
 
+// websocketMessage reports a client text or binary message, which keeps the
+// ordinary decoding limits at any size.
+func (r BodyScanRequest) websocketMessage() bool {
+	return r.AudienceSurface == "websocket_frame" || r.AudienceSurface == "websocket_binary"
+}
+
 // ContentEntropyFinding describes an opaque high-entropy body/frame value.
 type ContentEntropyFinding = contententropy.Finding
 
@@ -1252,7 +1258,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 
 	// A retry releases the preceding admission before reaching this point.
 	input.decodedBytes = len(buf)
-	if !websocketFrame && (input.expanded || len(buf) > expandedRequestMinBytes) {
+	if !req.websocketMessage() && (input.expanded || len(buf) > expandedRequestMinBytes) {
 		ctx = scanner.WithRequestBodyDecodeBudget(ctx)
 	}
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))

@@ -17,7 +17,10 @@ import (
 )
 
 const (
-	expandedRequestMinBytes = 512 << 10
+	// Most bodies up to this size finish within the ordinary limits. Starting
+	// them there keeps their smaller memory charge, so they still run side by
+	// side; the few that run out retry once with the expanded limits.
+	expandedRequestMinBytes = 1 << 20
 	requestBodyScanTimeout  = 5 * time.Minute
 )
 
@@ -83,7 +86,7 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 				return
 			}
 			retry = ctx.Err() == nil && !input.expanded && input.decodedBytes <= expandedRequestMinBytes &&
-				req.audienceSurface() != "websocket_frame" && retryBodyDecode(*result, req)
+				!req.websocketMessage() && retryBodyDecode(*result, req)
 			if retry {
 				return
 			}

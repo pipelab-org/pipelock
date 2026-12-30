@@ -73,6 +73,20 @@ func TestRequestDecodeRetryKeepsBlockingFinding(t *testing.T) {
 	}
 }
 
+func TestRequestDecodeRetrySkipsWebSocketMessages(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	for surface, incomplete := range map[string]bool{"": false, "websocket_frame": true, "websocket_binary": true} {
+		req := BodyScanRequest{Body: strings.NewReader(smallDecodeRetryBody()), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionWarn, AudienceSurface: surface}
+		_, got := scanRequestBody(t.Context(), req)
+		if stopped := got.ScanError != "" || scanner.HasInspectionLimit(got.DLPMatches); stopped != incomplete {
+			t.Errorf("surface=%q stopped at the ordinary limit=%v, want %v", surface, stopped, incomplete)
+		}
+	}
+}
+
 func TestRequestDecodeRetryReleasesFirstAdmission(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
@@ -120,7 +134,7 @@ func TestRequestOrdinaryBodiesKeepAdmissionAndConcurrency(t *testing.T) {
 	arrived := make(chan struct{}, 3)
 	release := make(chan struct{})
 	results := make(chan BodyScanResult, 3)
-	sizes := []int{100 << 10, 400 << 10, 400 << 10}
+	sizes := []int{100 << 10, 900 << 10, 900 << 10}
 	for _, size := range sizes {
 		body := strings.Repeat("!", size-len("admission-marker")) + "admission-marker"
 		go func() {
@@ -146,7 +160,7 @@ func TestRequestOrdinaryBodiesKeepAdmissionAndConcurrency(t *testing.T) {
 	q.mu.Lock()
 	ordinary, large := q.ordinary.used, q.large.used
 	q.mu.Unlock()
-	want := int64((100+400+400)<<10) * requestScanCost
+	want := int64((100+900+900)<<10) * requestScanCost
 	if ordinary != want || large != 0 {
 		t.Fatalf("ordinary=%d want=%d large=%d", ordinary, want, large)
 	}
@@ -253,8 +267,9 @@ func TestRequestExpandedBodyThreshold(t *testing.T) {
 	}{
 		{size: expandedRequestMinBytes, ordinary: expandedRequestMinBytes * requestScanCost},
 		{size: expandedRequestMinBytes + 1, charge: q.large.size},
-		// A WebSocket frame keeps the ordinary decoding limits at any size.
+		// WebSocket messages keep the ordinary decoding limits at any size.
 		{size: expandedRequestMinBytes + 1, surface: "websocket_frame", ordinary: (expandedRequestMinBytes + 1) * requestScanCost},
+		{size: expandedRequestMinBytes + 1, surface: "websocket_binary", ordinary: (expandedRequestMinBytes + 1) * requestScanCost},
 	} {
 		size := tc.size
 		body := strings.Repeat("!", size-len("threshold-marker")) + "threshold-marker"
