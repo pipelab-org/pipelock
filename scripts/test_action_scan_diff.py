@@ -81,7 +81,7 @@ class ActionScanDiffOutputTest(unittest.TestCase):
     )
 
     def run_scan_step(
-        self, stdout: str, stderr: str, code: int, fail: str
+        self, stdout: str, stderr: str, code: int, fail: str, git_stderr: str = ""
     ) -> subprocess.CompletedProcess[str]:
         steps = yaml.safe_load(ACTION)["runs"]["steps"]
         step = next(item for item in steps if item["name"] == "Scan PR diff")
@@ -89,8 +89,9 @@ class ActionScanDiffOutputTest(unittest.TestCase):
             base = Path(temp)
             (base / "out").write_text(stdout, encoding="utf-8", newline="")
             (base / "err").write_text(stderr, encoding="utf-8", newline="")
+            (base / "git_err").write_text(git_stderr, encoding="utf-8", newline="")
             for name, body in {
-                "git": "exit 0",
+                "git": f'cat "{base}/git_err" >&2; exit 0',
                 "pipelock": f'cat "{base}/out"; cat "{base}/err" >&2; exit {code}',
             }.items():
                 (base / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
@@ -137,6 +138,28 @@ class ActionScanDiffOutputTest(unittest.TestCase):
                     commands = runner_commands(result.stdout + result.stderr)
                     self.assertEqual([c[0] for c in commands], ["error"], commands)
                     self.assertIn("could not scan the PR diff", commands[0][1])
+
+    def test_git_diff_stderr_cannot_issue_workflow_command(self) -> None:
+        finding = {
+            "file": "safe.go", "line": 1, "content": "",
+            "pattern": "Test Rule", "severity": "critical",
+        }
+        cases = (
+            ("clean", "[]", "", 0, "false", 0, []),
+            ("findings-warn", json.dumps([finding]), "", 1, "false", 0, ["warning"]),
+            ("findings-fail", json.dumps([finding]), "", 1, "true", 1, ["error"]),
+            ("scan-error", "", "ERROR: bad", 2, "false", 1, ["error"]),
+        )
+        for name in self.FORGED:
+            for label, out, err, code, fail, want_rc, want_cmds in cases:
+                with self.subTest(name=name, case=label):
+                    result = self.run_scan_step(
+                        out, err, code, fail, git_stderr=f"warning: diff note\n{name}\n"
+                    )
+                    self.assertEqual(result.returncode, want_rc, result.stderr)
+                    self.assertIn("warning: diff note", result.stdout)
+                    commands = runner_commands(result.stdout + result.stderr)
+                    self.assertEqual([c[0] for c in commands], want_cmds, commands)
 
 
 if __name__ == "__main__":

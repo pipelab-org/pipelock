@@ -365,9 +365,14 @@ runs:
         # state occurred.
         SCAN_OUT="$(mktemp)"
         SCAN_ERR="$(mktemp)"
-        trap 'rm -f "$SCAN_OUT" "$SCAN_ERR"' EXIT
+        GIT_ERR="$(mktemp)"
+        trap 'rm -f "$SCAN_OUT" "$SCAN_ERR" "$GIT_ERR"' EXIT
         SCAN_RC=0
-        git diff "origin/${BASE_REF}...HEAD" | pipelock git scan-diff --json "${SCAN_ARGS[@]}" > "$SCAN_OUT" 2> "$SCAN_ERR" || SCAN_RC=$?
+        git diff "origin/${BASE_REF}...HEAD" 2> "$GIT_ERR" | pipelock git scan-diff --json "${SCAN_ARGS[@]}" > "$SCAN_OUT" 2> "$SCAN_ERR" || SCAN_RC=$?
+
+        if [ -s "$GIT_ERR" ]; then
+          sed 's/^/  /' "$GIT_ERR" | print_untrusted
+        fi
 
         if [ "$SCAN_RC" -ne 0 ] && [ "$SCAN_RC" -ne 1 ]; then
           echo "::error::Pipelock could not scan the PR diff, so it is unverified (exit ${SCAN_RC}). This is a scan failure, not a secret finding."
