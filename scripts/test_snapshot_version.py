@@ -145,9 +145,10 @@ class SnapshotVersion(unittest.TestCase):
         fakes.mkdir()
         env = {**os.environ, "PATH": f"{fakes}:{os.environ['PATH']}"}
         fake = fakes / "git"
-        for command in ("tag", "rev-parse --verify", "rev-list", "rev-parse --is-shallow-repository"):
+        for command in ("for-each-ref", "rev-parse --verify", "rev-list", "rev-parse --is-shallow-repository"):
             # The last one answers in part and then fails, which must count as a failure.
-            for answer in ("exit 128", "exit 0", "echo nonsense; exit 0", "echo v3.9.0; exit 2"):
+            for answer in ("exit 128", "exit 0", "echo nonsense; exit 0", "echo refs/tags/v3.9.0; exit 2",
+                           "printf refs/tags/v3.9.0; exit 0"):
                 with self.subTest(command=command, answer=answer):
                     fake.write_text(f'#!/bin/sh\ncase "$*" in "{command}"*) {answer};; esac\nexec "{real}" "$@"\n')
                     fake.chmod(0o755)
@@ -155,6 +156,25 @@ class SnapshotVersion(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
                     self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "these names need a filesystem that keeps raw bytes")
+    def test_a_strange_tag_name_is_one_name_and_never_a_version(self):
+        self.commit("v3.9.0")
+        head = self.git("rev-parse", "HEAD")
+        names = [f"v9.9.9{mark}x" for mark in ("\u2028", "\u2029", "\u0085")] + [f"x{mark}v9.9.9" for mark in ("\u2028", "\u0085")]
+        names += ["v9.9.\u0669", "v\uff19.9.9", "sub/v9.9.9"]
+        refs = [name.encode() for name in names] + [b"v9.9.9\xff", b"\xff\xfe"]
+        update = b"".join(b"create refs/tags/%b %b\n" % (ref, head.encode()) for ref in refs)
+        subprocess.run(["git", "update-ref", "--stdin"], cwd=self.repo, input=update, check=True)
+        self.assertEqual(len(subprocess.run(["git", "for-each-ref", "refs/tags/"], cwd=self.repo, check=True,
+                                            capture_output=True).stdout.split(b"\n")), len(refs) + 2)
+        self.assertTrue(self.version().startswith("3.9.1-snapshot.1."))
+
+    def test_personal_git_settings_do_not_change_the_answer(self):
+        self.commit("v3.9.0", "v3.10.0", "v3.2.0")
+        for name, value in (("column.ui", "always"), ("tag.sort", "refname"), ("color.ui", "always")):
+            self.git("config", name, value)
+        self.assertTrue(self.version().startswith("3.10.1-snapshot.1."))
 
     def test_refuses_without_git(self):
         self.commit("v3.9.0")

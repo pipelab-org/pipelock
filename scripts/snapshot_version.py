@@ -23,32 +23,37 @@ import re
 import subprocess
 import sys
 
-NUMBER = r"(0|[1-9][0-9]*)"
+NUMBER = rb"(0|[1-9][0-9]*)"
 # A release tag as scripts/check-release-ready.sh accepts it, without a prerelease: no Preview,
 # release candidate, verifier or floating v3 tag, and no leading zeros.
-STABLE = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}", re.ASCII)
-MAX_TAG = 129  # cliutil.MaxProductReleaseVersionLength and the leading v
+STABLE = re.compile(rb"refs/tags/v%b\.%b\.%b" % (NUMBER, NUMBER, NUMBER))
+MAX_REF = len("refs/tags/v") + 128  # cliutil.MaxProductReleaseVersionLength
 
 
-def git(*args):
-    return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE, text=True).stdout.rstrip("\n")
+def lines(*args):
+    """git's answer as bytes, split only where git ends a record. A ref name may hold any other byte,
+    including ones that Python counts as a line break or can't decode."""
+    out = subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE).stdout
+    if out and not out.endswith(b"\n"):
+        raise ValueError(f"cut-off answer from git {' '.join(args)}")
+    return out.split(b"\n")[:-1]
 
 
 def one(pattern, *args):
     """git's answer, which must be exactly one line of the expected form."""
-    answer = git(*args)
-    if not re.fullmatch(pattern, answer, re.ASCII):
+    answer = lines(*args)
+    if len(answer) != 1 or not re.fullmatch(pattern, answer[0]):
         raise ValueError(f"unexpected answer from git {' '.join(args)}: {answer!r}")
-    return answer
+    return answer[0].decode("ascii")
 
 
 def snapshot_version():
-    if one("true|false", "rev-parse", "--is-shallow-repository") == "true":
+    if one(b"true|false", "rev-parse", "--is-shallow-repository") == "true":
         raise ValueError("a shallow clone has no commit count; fetch the full history")
-    commit = one("[0-9a-f]{40}|[0-9a-f]{64}", "rev-parse", "--verify", "HEAD")
-    count = one("[1-9][0-9]*", "rev-list", "--count", commit)
-    tags = git("tag", "--merged", commit, "--list", "v*").splitlines()
-    stable = [tuple(map(int, m.groups())) for t in tags if len(t) <= MAX_TAG and (m := STABLE.fullmatch(t))]
+    commit = one(b"[0-9a-f]{40}|[0-9a-f]{64}", "rev-parse", "--verify", "HEAD")
+    count = one(b"[1-9][0-9]*", "rev-list", "--count", commit)
+    refs = lines("for-each-ref", "--merged", commit, "--format=%(refname)", "refs/tags/")
+    stable = [tuple(map(int, m.groups())) for r in refs if len(r) <= MAX_REF and (m := STABLE.fullmatch(r))]
     if not stable:
         raise ValueError("no stable release tag in this history")
     major, minor, patch = max(stable)
