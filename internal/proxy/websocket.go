@@ -2138,6 +2138,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 
 	var dropped []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
+		policy:          r.cfg,
 		AuditMode:       !r.cfg.EnforceEnabled(),
 		Body:            bytes.NewReader(msg),
 		Method:          http.MethodGet,
@@ -3343,8 +3344,12 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		})
 		closePayload := blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID).CloseFramePayload()
 		_ = closeReason // free-text closeReason kept for receipt logging above
-		r.writeClientClose(ws.StatusPolicyViolation, closePayload)
-		r.writeUpstreamClose(ws.StatusPolicyViolation, closePayload)
+		status := ws.StatusPolicyViolation
+		if result.ScanError == errRequestScanTimeout.Error() {
+			status = ws.StatusInternalServerError
+		}
+		r.writeClientClose(status, closePayload)
+		r.writeUpstreamClose(status, closePayload)
 		return true
 	}
 

@@ -2587,6 +2587,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	var droppedBody []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
+		policy:          cfg,
 		AuditMode:       !cfg.EnforceEnabled(),
 		Body:            r.Body,
 		Trailer:         r.Trailer,
@@ -2833,7 +2834,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
 			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyBlockDetail(result))
 		}
-		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+		rp.metrics.RecordReverseProxyRequest(r.Method, fmt.Sprint(requestBodyRefusalStatus(result)))
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)
 		emitReverseReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
@@ -2851,7 +2852,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			reverseEgressTrackerFromContext(r.Context()).recordBlocked(r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches))
 		}
 		setBodyResultHint(w, layer, reason)
-		writeReverseProxyBlock(w, http.StatusForbidden,
+		writeReverseProxyBlock(w, requestBodyRefusalStatus(result),
 			blockInfoFor(bodyBlockReason, layer).WithRequestID(requestID),
 			reason)
 		return true, config.ActionBlock, nil, true, nil

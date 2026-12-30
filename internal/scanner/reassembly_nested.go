@@ -16,7 +16,7 @@ func assembledHexViews(text string, budget *assembledBudget) (views [2]string) {
 	charges := budget.chargesFor(text)
 	var data [2][]byte
 	var stackBuf [2][256]byte
-	capacity := min(len(text)/2, (maxDecodeTotalBytes-budget.used)/2)
+	capacity := min(len(text)/2, (budget.bytesLimit()-budget.used)/2)
 	for phase := range data {
 		if capacity <= len(stackBuf[phase]) {
 			data[phase] = stackBuf[phase][:0]
@@ -28,7 +28,7 @@ func assembledHexViews(text string, budget *assembledBudget) (views [2]string) {
 	symbols := 0
 	// Fast path when text is below one cancel stride and the remaining decode
 	// allowance comfortably fits all possible emitted bytes across both phases.
-	if len(text) < responseBodyContextCheckBytes && budget.used+len(text) <= maxDecodeTotalBytes {
+	if len(text) < responseBodyContextCheckBytes && budget.used+len(text) <= budget.bytesLimit() {
 		hexValues := &reassemblyCodecs[0].values
 		for i := range len(text) {
 			v := hexValues[text[i]]

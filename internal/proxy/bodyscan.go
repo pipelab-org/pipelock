@@ -860,10 +860,10 @@ func (r BodyScanResult) IsMemoryStopOnly() bool {
 }
 
 // bodyRefusalSignal keeps sig for a body refusal unless wording or a memory stop
-// alone caused it, in which case the refusal stands but neither scores nor
+// or a scan deadline alone caused it, in which case the refusal stands but neither scores nor
 // resets recovery.
 func bodyRefusalSignal(r BodyScanResult, sig session.SignalType) session.SignalType {
-	if r.IsWordingOnly() || r.IsMemoryStopOnly() {
+	if r.IsWordingOnly() || r.IsMemoryStopOnly() || r.ScanError == errRequestScanTimeout.Error() {
 		return session.WordingRefusalSignal()
 	}
 	return sig
@@ -974,6 +974,8 @@ type BodyEntropyWarnRouteMatch struct {
 // BodyScanRequest groups the parameters for scanRequestBody, keeping the
 // function signature under the 6-parameter guideline (ctx is passed separately).
 type BodyScanRequest struct {
+	// policy is the immutable caller snapshot used to preserve refusal policy across retries.
+	policy *config.Config
 	// AuditMode retains delivery for incomplete upload inspection.
 	AuditMode bool
 	Body      io.Reader
@@ -1074,14 +1076,14 @@ func requestFieldContext(ctx context.Context, agent, clientIP string, auth envel
 	return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
 }
 
-// scanRequestBody reads, buffers, and scans an HTTP request body for
+// scanRequestBodyAttempt reads, buffers, and scans an HTTP request body for
 // credential exfiltration and prompt injection.
 // The returned buffer is what a caller re-wraps for forwarding. For a single
 // gzip, x-gzip, or deflate coding that is the original compressed body, and
 // BodyScanResult.InspectedBody is the decoded view that was scanned.
 // Fail-closed: oversized bodies, unsupported codings, and bodies that cannot
 // be decoded completely are always blocked.
-func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, final BodyScanResult) {
+func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *requestBodyInput) (replay []byte, final BodyScanResult) {
 	var observed httpEgressObservation
 	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
@@ -1091,6 +1093,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	defer func() {
 		if endTurn != nil {
 			endTurn() // after the check below, since it ends ctx
+		}
+	}()
+	defer func() {
+		if input.finalize != nil {
+			input.finalize(&replay, &final)
 		}
 	}()
 	defer func() {
@@ -1139,7 +1146,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
 	// compressed input and, after a supported coding, the decoded bytes.
-	raw, err := io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
+	raw, err := input.read(req)
 	if err != nil {
 		result := BodyScanResult{
 			Clean:  false,
@@ -1242,6 +1249,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		return finish(scanned, BodyScanResult{Clean: true})
 	}
 
+	// A retry releases the preceding admission before reaching this point.
+	input.decodedBytes = len(buf)
+	if !websocketFrame && (input.expanded || len(buf) > expandedRequestMinBytes) {
+		ctx = scanner.WithRequestBodyDecodeBudget(ctx)
+	}
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
 	if err != nil {
 		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error(), neverScanned: true}
@@ -2483,7 +2495,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	}
 	// The joins below sort the fields, which can put other values between the
 	// halves of a split AWS key.
-	for _, id := range splitBodyAWSKeys(atoms, views.values) {
+	for _, id := range splitBodyAWSKeysWithContext(ctx, atoms, views.values) {
 		if ctx.Err() != nil {
 			break
 		}
@@ -2523,7 +2535,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	sortedText := strings.Join(sorted, bodyDLPJoinSeparator)
 	cardView := extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
 	// When the alphabetically sorted text and source-ordered typed card view
-	// differ, scan them as separate body views so each keeps its own 8 MiB
+	// differ, scan them as separate body views so each keeps its own
 	// decode allowance rather than double-charging one budget across reordered
 	// copies of the same fields.
 	splitCardView := cardView != "" && sortedText != cardView
@@ -2620,7 +2632,11 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 // body, read in the order they were written and again by field name. A message
 // list repeats a field such as the role between two halves of a key.
 func splitBodyAWSKeys(atoms []extract.DLPAtom, values []string) []string {
-	ids := scanner.SplitAWSAccessKeyIDs(values)
+	return splitBodyAWSKeysWithContext(context.Background(), atoms, values)
+}
+
+func splitBodyAWSKeysWithContext(ctx context.Context, atoms []extract.DLPAtom, values []string) []string {
+	ids := scanner.SplitAWSAccessKeyIDsWithContext(ctx, values)
 	var written []string
 	var name string // the last field name before the value
 	var names []string
@@ -2636,11 +2652,11 @@ func splitBodyAWSKeys(atoms []extract.DLPAtom, values []string) []string {
 		}
 		byName[name] = append(byName[name], atom.Text)
 	}
-	ids = append(ids, scanner.SplitAWSAccessKeyIDs(written)...)
+	ids = append(ids, scanner.SplitAWSAccessKeyIDsWithContext(ctx, written)...)
 	if len(names) > 1 {
 		for _, name := range names {
 			if values := byName[name]; len(values) > 1 {
-				ids = append(ids, scanner.SplitAWSAccessKeyIDs(values)...)
+				ids = append(ids, scanner.SplitAWSAccessKeyIDsWithContext(ctx, values)...)
 			}
 		}
 	}

@@ -2105,6 +2105,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if cfg.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 		var droppedBody []droppedBodyDLPMatch
 		bodyReq := BodyScanRequest{
+			policy:           cfg,
 			AuditMode:        !cfg.EnforceEnabled(),
 			Body:             r.Body,
 			Trailer:          r.Trailer,
@@ -2326,7 +2327,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				setBodyResultHint(w, scannerLabel, reason)
 				writeBlockedError(w,
 					requestBodyBlockInfo(scannerLabel, limitOnly).WithRequestID(requestID),
-					"blocked: "+reason, http.StatusForbidden)
+					"blocked: "+reason, requestBodyRefusalStatus(bodyResult))
 				return
 			}
 

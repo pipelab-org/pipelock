@@ -138,10 +138,14 @@ func (w *tagSegmentWalk) next() (hidden, ordinary []tagSegment) {
 
 // expand decodes one segment. It reports false when the allowance ends the walk.
 func (w *tagSegmentWalk) expand(segment tagSegment) bool {
+	if scanContextDone(w.opts.mode.ctx) {
+		w.hiddenCut = true
+		return false
+	}
 	if w.seen.has(segment.text) {
 		return true
 	}
-	if len(w.out) >= maxDecodeCandidates || len(segment.text) > maxDecodeTotalBytes-w.consumed {
+	if len(w.out) >= decodeLimitsFor(w.opts.mode.ctx).candidates || len(segment.text) > decodeLimitsFor(w.opts.mode.ctx).bytes-w.consumed {
 		return false
 	}
 	w.seen.add(segment.text)
@@ -155,7 +159,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	var walked bool
 	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, &w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
 	fits := before
-	for fits < len(w.out) && len(w.out[fits].text) <= maxDecodeTotalBytes-w.consumed {
+	for fits < len(w.out) && len(w.out[fits].text) <= decodeLimitsFor(w.opts.mode.ctx).bytes-w.consumed {
 		w.consumed += len(w.out[fits].text)
 		fits++
 	}

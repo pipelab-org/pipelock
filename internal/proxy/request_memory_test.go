@@ -142,6 +142,20 @@ func TestRequestScansWithoutLimit(t *testing.T) {
 	}
 }
 
+func TestRequestScansReserveExpandedDecodeWork(t *testing.T) {
+	q := newRequestScans(1<<30, 0)
+	q.live = quietMemory
+	ctx := scanner.WithRequestBodyDecodeBudget(t.Context())
+	_, done, err := q.admit(ctx, 128<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if q.ordinary.used != 0 || q.large.used == 0 || len(q.running) != 1 {
+		t.Fatal("expanded request decode work escaped large-scan admission")
+	}
+}
+
 func TestRequestScansStopLargest(t *testing.T) {
 	live, cycle := uint64(0), uint64(5)
 	q := newRequestScans(1<<30, 2<<30) // room for both

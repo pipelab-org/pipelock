@@ -1633,6 +1633,7 @@ func newInterceptHandler(
 			}
 			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
+				policy:           ic.Config,
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
 				Trailer:          r.Trailer,
@@ -1896,7 +1897,7 @@ func newInterceptHandler(
 					}))
 					setBodyResultHint(w, scannerLabel, reason)
 					writeBlockedError(w, requestBodyBlockInfo(scannerLabel, limitOnly).WithRequestID(ic.RequestID),
-						"blocked: "+reason, http.StatusForbidden)
+						"blocked: "+reason, requestBodyRefusalStatus(result))
 					return
 				}
 				// Escalation can upgrade to block even in audit mode, but only

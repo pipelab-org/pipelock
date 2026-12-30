@@ -73,7 +73,9 @@ func BufferDLPWarnings(ctx context.Context) (context.Context, func()) {
 		buffer.warnings = nil
 		buffer.mu.Unlock()
 		for _, warning := range warnings {
-			warning.hook(warning.ctx, warning.name, warning.severity)
+			if !bufferScanWarning(warning.ctx, func(ctx context.Context) { warning.hook(ctx, warning.name, warning.severity) }) {
+				warning.hook(warning.ctx, warning.name, warning.severity)
+			}
 		}
 	}
 }
@@ -121,12 +123,9 @@ func bufferScanWarning(ctx context.Context, call func(context.Context)) bool {
 }
 
 func bufferDLPWarning(ctx context.Context, hook func(context.Context, string, string), match WarnMatch) bool {
-	if bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, match.PatternName, match.Severity) }) {
-		return true
-	}
 	buffer, _ := ctx.Value(dlpWarnBufferKey{}).(*dlpWarnBuffer)
 	if buffer == nil {
-		return false
+		return bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, match.PatternName, match.Severity) })
 	}
 	// Nested scans from a callback retain the ordinary immediate behavior.
 	callbackCtx := context.WithValue(ctx, dlpWarnBufferKey{}, (*dlpWarnBuffer)(nil))
@@ -167,7 +166,13 @@ func BufferInjectionWarnings(ctx context.Context) (context.Context, func()) {
 			if warning.ctx.Err() != nil {
 				break
 			}
-			warning.hook(warning.ctx, warning.names)
+			if !bufferScanWarning(warning.ctx, func(ctx context.Context) {
+				if ctx.Err() == nil {
+					warning.hook(ctx, warning.names)
+				}
+			}) {
+				warning.hook(warning.ctx, warning.names)
+			}
 		}
 	}
 }
@@ -177,12 +182,9 @@ func bufferInjectionWarning(ctx context.Context, hook func(context.Context, []st
 		return false
 	}
 	copied := append([]string(nil), names...)
-	if bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, copied) }) {
-		return true
-	}
 	buffer, _ := ctx.Value(injectionWarnBufferKey{}).(*injectionWarnBuffer)
 	if buffer == nil {
-		return false
+		return bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, copied) })
 	}
 	callbackCtx := context.WithValue(ctx, injectionWarnBufferKey{}, (*injectionWarnBuffer)(nil))
 	buffer.mu.Lock()
