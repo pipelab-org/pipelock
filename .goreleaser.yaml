@@ -20,6 +20,10 @@ builds:
     flags:
       - -trimpath
       - -buildvcs=false
+    # One compiler worker. With more, whether Go writes some type records can
+    # depend on which worker runs first, so the same source gives different bytes.
+    gcflags:
+      - all=-c=1
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
@@ -85,6 +89,8 @@ builds:
     flags:
       - -trimpath
       - -buildvcs=false
+    gcflags:
+      - all=-c=1
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux

@@ -986,7 +986,7 @@ class Workflow(unittest.TestCase):
         writer = next(s for s in steps if s.get("id") == "manifest")
         self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")
 
-    def test_nothing_stamped_into_a_binary_depends_on_the_clone(self):
+    def test_the_same_source_gives_the_same_bytes_in_any_clone(self):
         # ShortCommit's length follows the clone's size and core.abbrev.
         import yaml
         config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
@@ -1001,6 +1001,8 @@ class Workflow(unittest.TestCase):
                 self.assertLessEqual({t.strip() for t in re.findall(r"\{\{(.*?)\}\}", flags)}, allowed)
                 self.assertIn("-trimpath", build["flags"])
                 self.assertIn("-buildvcs=false", build["flags"])
+                # More than one compiler worker can change the bytes from run to run.
+                self.assertEqual(build["gcflags"], ["all=-c=1"])
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_the_build_gets_the_public_keys_or_stops(self):
