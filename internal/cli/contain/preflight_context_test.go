@@ -108,20 +108,8 @@ func TestInstallNFTPreflightBeforeMutation(t *testing.T) {
 			{"missing identity on installed host", healthy, "lookup pipelock-agent", 0, true},
 		} {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
-				env, runner, _ := newFakeEnv(t)
+				env, runner, _ := newPreflightInstallEnv(t)
 				env.euid = func() int { return mode.euid }
-				binDir := installContainCommandFixtures(t)
-				env.nftPath = filepath.Join(binDir, "nft")
-				stat := env.stat
-				env.stat = func(path string) (os.FileInfo, error) {
-					if path == env.nftPath {
-						return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-					}
-					if path == "/usr/local/bin/claude" {
-						return stat(env.pipelockBinary)
-					}
-					return stat(path)
-				}
 				src := filepath.Join(t.TempDir(), "pipelock.yaml")
 				if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 					t.Fatal(err)

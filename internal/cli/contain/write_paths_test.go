@@ -151,20 +151,8 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 		{name: "v3 rollback", failLate: true, v3: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, runner, out := newFakeEnv(t)
+			env, runner, out := newPreflightInstallEnv(t)
 			writePreflightToolsList(t, env)
-			binDir := installContainCommandFixtures(t)
-			env.nftPath = filepath.Join(binDir, "nft")
-			stat := env.stat
-			env.stat = func(path string) (os.FileInfo, error) {
-				if path == "/usr/local/bin/claude" {
-					return stat(env.pipelockBinary)
-				}
-				if path == env.nftPath {
-					return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-				}
-				return stat(path)
-			}
 			mustWriteFile(t, env.caExportPath, testPEMCA(t))
 			home := t.TempDir()
 			t.Setenv("HOME", home)

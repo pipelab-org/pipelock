@@ -584,23 +584,8 @@ func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
 
 func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
 	t.Helper()
-	env, runner, buf := newFakeEnv(t)
+	env, runner, buf := newPreflightInstallEnv(t)
 	env.proxyPort = port
-	binDir := installContainCommandFixtures(t)
-	env.nftPath = filepath.Join(binDir, "nft")
-
-	// Let the default allow-list find one agent tool without depending on
-	// host-global /usr/local/bin contents.
-	origStat := env.stat
-	env.stat = func(path string) (os.FileInfo, error) {
-		if path == "/usr/local/bin/claude" {
-			return origStat(env.pipelockBinary)
-		}
-		if path == env.nftPath {
-			return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-		}
-		return origStat(path)
-	}
 	if err := os.WriteFile(env.caExportPath, []byte(testPEMCA(t)), 0o600); err != nil {
 		t.Fatalf("write ca export: %v", err)
 	}

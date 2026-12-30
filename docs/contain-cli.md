@@ -278,10 +278,10 @@ Setup checks stream names and format headers. To check signatures, use the [rece
 
 **Check each directory separately.** If `init` installed an [evidence timer](guides/flight-recorder.md#whole-corpus-auditor), it keeps checking the original directory. It can report a healthy result for an empty folder while the system service writes receipts elsewhere. Compare the directories shown by setup with the one in `systemctl --user cat pipelock-evidence-corpus-auditor.service`.
 
-New receipt files may require administrator access. Choose the check for each directory's format.
+Replace `DIR` with the directory you're checking. For the system service, use `/var/lib/pipelock/recorder`. You may need administrator access to read it.
 
-- For a [v3 recorder](guides/receipt-verification.md#receipt-v3-readers), run `pipelock verify-receipt --chain DIR --key TRUSTED_SIGNER.pub` with the directory and the trusted public key for the service that wrote it. This also applies to a directory containing both legacy and v3 records.
-- For a legacy recorder, `sudo /usr/local/bin/pipelock evidence doctor /var/lib/pipelock/recorder` checks the structure of the managed files. Check the file count as well as the verdict. Use the [receipt verifier](guides/receipt-verification.md) to check signatures.
+- For a [v3 recorder](guides/receipt-verification.md#receipt-v3-readers), run `pipelock verify-receipt --chain DIR --key TRUSTED_SIGNER.pub`. Repeat `--key` for each independently trusted signer, including earlier keys after a rotation and legacy signers in a mixed directory.
+- For a legacy recorder, `pipelock evidence doctor DIR` checks the file structure. Check the file count as well as the verdict. Use the [receipt verifier](guides/receipt-verification.md) to check signatures.
 
 Flags:
 
@@ -360,7 +360,7 @@ Setup keeps new log entries and receipts. If an existing audit log or receipt st
 
 A replacement can serve requests before a later step fails. If the services use separate recorders, keep both histories and their public verification keys. The service that made the decision signed its receipt. Restarting the previous service doesn't transfer that signature.
 
-If rollback removed the replacement settings, an administrator can still search its retained audit log with [`pipelock explain event`](cli/explain.md). For [v3 receipts](guides/receipt-verification.md#receipt-v3-readers), verify the retained directory with `pipelock verify-receipt --chain DIR --key TRUSTED_SIGNER.pub`. The single-receipt export refuses v3 directories.
+If rollback removed the replacement settings, an administrator can still search its retained audit log with [`pipelock explain event`](cli/explain.md). For [v3 receipts](guides/receipt-verification.md#receipt-v3-readers), verify the retained directory with `pipelock verify-receipt --chain DIR --key TRUSTED_SIGNER.pub`. Repeat `--key` for each independently trusted signer in the directory, including earlier keys after a rotation and any legacy signers. The single-receipt export refuses v3 directories.
 
 To export one **v1 action receipt** from a legacy file-based recorder, set `flight_recorder.dir` in a private temporary configuration to the retained recorder directory. Set `flight_recorder.signing_key_path` to a path such as `/path/to/review` and put the replacement's trusted public key at `/path/to/review.pub`. The export doesn't need a private key at that path.
 
