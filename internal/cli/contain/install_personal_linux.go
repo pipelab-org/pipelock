@@ -157,6 +157,9 @@ func personalProxyListen(root *os.Root, home, workingDir, start string) (string,
 	flags.ParseErrorsAllowlist.UnknownFlagsHandling = pflag.IgnoreUnknownFlag
 	listen := flags.StringP("listen", "l", "", "")
 	source := flags.StringP("config", "c", "", "")
+	// Consume attached mode values as one argument. Otherwise pflag
+	// can read the letters in -mbalanced as additional short flags.
+	flags.StringP("mode", "m", "", "")
 	if err := flags.Parse(argv[2:]); err != nil {
 		return "", errPersonalAddress
 	}

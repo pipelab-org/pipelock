@@ -342,6 +342,8 @@ Before replacing the service binary, writing the system unit, restarting Pipeloc
 
 When the manager and service identity are available, `--dry-run` reads your `--config` file and checks relative paths from `/etc/pipelock`. The service user does not need access to your source directory. A dry run does not copy license or key files from your home. It can fail if the file is missing or check an older copy already in place. If the service check has to wait, for example because `/etc/pipelock` does not exist yet, the plan says that validation was deferred.
 
+The plan lists any files named by `license_file`, `mediation_envelope.signing_key_path`, `mcp_binary_integrity.manifest_path` and `learn_lock.roster_path`. For each one, setup says whether it plans to copy the file from the operator's home or keep the configured path. A warning can flag a missing or empty file, a symbolic link or a directory. The preview checks file metadata for this notice. It cannot validate the contents of a future copy. The recorder signing key has separate recovery rules.
+
 Real installs validate after creating the service identity and before config promotion. If that binary can parse the config but can't enforce it, for example named `agents.<profile>` entries under a build without agent profiles, install refuses. After writing the prospective unit and reloading systemd, install repeats validation against that loaded unit before starting or restarting it. See [`pipelock check --service pipelock`](cli/check.md) for supported environment sources and refusal conditions.
 
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
@@ -756,7 +758,7 @@ This makes compatible tooling work; it does **not** widen egress. Direct (proxy-
 
 ## `pipelock contain doctor`
 
-If the service is stopped, the runtime mount check reports [what it couldn't measure](#pipelock-contain-verify). A failed client request can also reflect an unavailable service.
+If the system proxy is stopped, the runtime mount check reports [what it couldn't measure](#pipelock-contain-verify). A different service on the same port can answer the connection check and even serve the test URL. If you need to identify the proxy, check which service recorded the request.
 
 `contain verify` checks the installation. `contain doctor` tests whether curl, Python and Node can reach a chosen URL and separately checks direct network access. Run it as root so it can run client checks as the agent.
 
@@ -778,7 +780,7 @@ Checks:
 
 | # | Check | Proves |
 |---|---|---|
-| 1 | `gateway_health` | Pipelock is accepting connections on the loopback proxy port. |
+| 1 | `gateway_health` | The loopback proxy port accepts a TCP connection. This check does not identify the service. |
 | 2 | `curl_through_proxy` | `curl` reaches an allowed host through the proxy (explicit `--proxy`/`--cacert`). |
 | 3 | `python_through_proxy` | `python` reaches an allowed host via the `pipelock-python` wrapper. |
 | 4 | `node_through_proxy` | Node's `fetch()` reaches the test URL with the `pipelock-node` wrapper. A pass doesn't tell you whether Node used its own proxy support or the undici shim. |

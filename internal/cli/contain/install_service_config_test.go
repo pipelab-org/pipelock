@@ -17,6 +17,50 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
 )
 
+// A daemon reload can reveal a different account between the first
+// permission check and validation of the staged configuration.
+func TestInstallStagedServiceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		loadedUID uint32
+		consent   string
+		allow     bool
+	}{
+		{"ordinary repair", 988, "", true},
+		{"newly observed account", 982, "", false},
+		{"known name", 982, "previous", true},
+		{"known number", 982, "982", true},
+		{"changed again", 880, "previous", false},
+		{"implicit root", 0, "", false},
+		{"explicit root", 0, "root", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := serviceAccountFixture(t, "pipelock-proxy", "")
+			var opts installOpts
+			if tc.consent != "" {
+				opts.replaceProxyUsers = []string{tc.consent}
+			}
+			if err := checkSystemProxyChange(t.Context(), env, opts, false); err != nil {
+				t.Fatal(err)
+			}
+			env.checkServiceConfig = func(_ context.Context, check serviceenv.CheckOptions) error {
+				if check.OnLoadedUID == nil || check.ExpectedUser != "" {
+					t.Fatal("missing observation of the original service account")
+				}
+				check.OnLoadedUID(tc.loadedUID)
+				return nil
+			}
+			applied, err := stepPreflightPipelockConfig(opts).apply(t.Context(), env)
+			if applied != tc.allow || (err == nil) != tc.allow || (err != nil && !strings.Contains(err.Error(), "--replace-proxy-user")) {
+				t.Fatalf("got applied=%t, err=%v", applied, err)
+			}
+			if runnerSawSystemctl(runner, "restart", "pipelock") || runnerSawSystemctl(runner, "stop", "pipelock") {
+				t.Fatal("validation changed the running service")
+			}
+		})
+	}
+}
+
 func TestInstallRollbackUsesOriginalServiceAccount(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

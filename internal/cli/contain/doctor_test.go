@@ -507,8 +507,11 @@ func argsContain(args []string, needles ...string) bool {
 
 func TestCheckGatewayHealth(t *testing.T) {
 	env := newDoctorEnv(t, func([]string) (string, int, error) { return "", 0, nil })
-	if res := checkGatewayHealth(context.Background(), env); res.status != statusPass {
-		t.Fatalf("healthy dial: got %q (%s)", res.status, res.detail)
+	if res := checkGatewayHealth(context.Background(), env); res.status != statusPass || !strings.Contains(res.detail, "TCP") || !strings.Contains(res.detail, "does not identify the service") {
+		t.Fatalf("a successful dial only confirms a listener: %q (%s)", res.status, res.detail)
+	}
+	if check := allDoctorChecks()[0]; check.name != "gateway_health" || !strings.Contains(check.desc, "TCP") {
+		t.Fatalf("unexpected TCP check: %s (%s)", check.name, check.desc)
 	}
 
 	env.dialCtx = func(context.Context, string, string, time.Duration) (net.Conn, error) {

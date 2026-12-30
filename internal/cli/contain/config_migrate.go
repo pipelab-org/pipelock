@@ -108,19 +108,7 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 		return nil, nil, err
 	}
 
-	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
+	if err := migrateDirectFiles(ctx, mapping); err != nil {
 		return nil, ctx.artifacts, err
 	}
 	if err := migrateSaltSource(ctx, mapping); err != nil {
@@ -184,7 +172,7 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 
 // previewContainWritablePaths applies the same path rewrites as migration before
 // install can create users, directories, keys, or staging files.
-func previewContainWritablePaths(env *installEnv, source string, data []byte) ([]byte, error) {
+func previewContainWritablePaths(env *installEnv, source string, data []byte, reportCopies bool) ([]byte, error) {
 	root, err := parseSingleYAMLDocument(data)
 	if err != nil {
 		return nil, err
@@ -198,6 +186,11 @@ func previewContainWritablePaths(env *installEnv, source string, data []byte) ([
 		return nil, err
 	}
 	ctx := &configMigrationContext{env: env, configDir: filepath.Dir(source), operatorHome: home, preview: true}
+	if reportCopies {
+		if err := migrateDirectFiles(ctx, mapping); err != nil {
+			return nil, err
+		}
+	}
 	if err := migrateContainWritablePaths(ctx, mapping); err != nil {
 		return nil, err
 	}
@@ -756,12 +749,46 @@ func operatorHomeDir(env *installEnv) (string, error) {
 	return filepath.Clean(u.HomeDir), nil
 }
 
+// Keep the order of the file operations and the list of fields in one place.
+func migrateDirectFiles(ctx *configMigrationContext, mapping *yaml.Node) error {
+	env := ctx.env
+	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
+		return err
+	}
+	// The recorder has its own recovery rules for a missing source.
+	if !ctx.preview {
+		if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
+			return err
+		}
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
+		return err
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
+		return err
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
+		return err
+	}
+	return nil
+}
+
 func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []string, dest string, mode os.FileMode) error {
 	n := getMappingPath(root, path)
 	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
 		return nil
 	}
 	src, ok := ctx.resolveMigratablePath(n.Value)
+	if ctx.preview {
+		field := strings.Join(path, ".")
+		if !ok {
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Relative paths use the managed directory.\n", field)
+			return nil
+		}
+		status, detail := describeCopySource(ctx.operatorHome, src)
+		_, _ = fmt.Fprintf(ctx.env.out, "  [%s] %s %s\n", status, field, detail)
+		return nil
+	}
 	if !ok {
 		return nil
 	}
@@ -770,6 +797,51 @@ func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []stri
 	}
 	n.Value = dest
 	return nil
+}
+
+// Use file metadata only. Do not expose the configured path or read the file
+// as the installer. The installer still checks the staged configuration
+// under the service account.
+func describeCopySource(home, source string) (string, string) {
+	const (
+		deferred = "DEFERRED"
+		warn     = "WARN"
+		unknown  = "could not be checked in the operator's home. Check the source before installing."
+	)
+	rel, err := filepath.Rel(home, source)
+	if err != nil || home == "/" || !filepath.IsAbs(home) || !filepath.IsLocal(rel) {
+		return deferred, unknown
+	}
+	info, err := os.Lstat(home)
+	if err != nil || !info.IsDir() {
+		return deferred, unknown
+	}
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return deferred, unknown
+	}
+	defer func() { _ = root.Close() }()
+	path := ""
+	for part := range strings.SplitSeq(rel, string(os.PathSeparator)) {
+		path = filepath.Join(path, part)
+		info, err = root.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return warn, "is missing from the operator's home. Supply the file before installing."
+		}
+		if err != nil {
+			return deferred, unknown
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return warn, "uses a symbolic link. Setup needs a regular file."
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return warn, "does not point to a regular file."
+	}
+	if info.Size() == 0 {
+		return warn, "points to an empty file. Check the contents before installing."
+	}
+	return deferred, "will be copied from the operator's home. The preview cannot validate that copy."
 }
 
 func migrateFlightRecorderSigningKey(ctx *configMigrationContext, root *yaml.Node) error {

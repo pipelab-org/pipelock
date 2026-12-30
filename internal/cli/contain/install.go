@@ -246,7 +246,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		// or directories for a service that cannot start.
 		return cliutil.ExitCodeError(cliutil.ExitConfig, missingManagedPipelockConfigError(target.unitPath))
 	}
-	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts); err != nil {
+	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts, opts.dryRun); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 	if err := preflightInstallNFTRules(ctx, env, target.checkPath); err != nil {
@@ -2352,11 +2352,11 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must set up the service account and config directory access, validate the staged configuration, then validate again before service start.")
-			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false)
 		}
 		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] systemd has not loaded the current unit files, and a dry run does not reload them; configuration not validated. The install reloads them and then validates.")
-			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
 			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules. Resolve the reported error and rerun install",
@@ -2373,7 +2373,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules; rerun install with a stable --pipelock-binary path",
 			target.unitPath, env.pipelockBinary)
 	}
-	if err := requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts); err != nil {
+	if err := requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false); err != nil {
 		return err
 	}
 	if !dryRun {
@@ -2392,13 +2392,13 @@ func missingManagedPipelockConfigError(path string) error {
 
 // General config validation permits fetch-only operation. Containment needs
 // forwarding because its clients use CONNECT and absolute-URI requests.
-func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts) error {
+func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts, reportCopies bool) error {
 	data, err := env.readFile(checkPath)
 	if err != nil {
 		return fmt.Errorf("contain install config preflight failed for %s: read config: %w; refusing config promotion, binary installation, service restart, or nftables loading", displayPath, err)
 	}
 	if opts.configSource != "" {
-		data, err = previewContainWritablePaths(env, opts.configSource, data)
+		data, err = previewContainWritablePaths(env, opts.configSource, data, reportCopies)
 		if err != nil {
 			return fmt.Errorf("contain install config preflight failed for %s: parse config for migration preview: %w", displayPath, err)
 		}

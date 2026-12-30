@@ -528,7 +528,7 @@ func TestInstallUndoAfterServiceHandover(t *testing.T) {
 			staged := stagedPipelockConfigPath(env)
 			log := filepath.Join(env.dataDir, "custom.jsonl")
 			mustWriteFile(t, staged, "forward_proxy:\n  enabled: true\nlogging:\n  output: file\n  file: "+log+"\n")
-			if err := requireContainForwardProxy(env, staged, staged, installOpts{}); err != nil || env.serviceAuditLog != log {
+			if err := requireContainForwardProxy(env, staged, staged, installOpts{}, false); err != nil || env.serviceAuditLog != log {
 				t.Fatalf("staged audit log = %q, %v", env.serviceAuditLog, err)
 			}
 			promote := stepPromotePipelockConfig(installOpts{configSource: "updated.yaml"})

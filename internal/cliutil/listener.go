@@ -127,6 +127,7 @@ func LocalListenerConflict(left, right string) (address string, known bool) {
 	if a.port != b.port {
 		return "", true
 	}
+	hasLocalhost := a.host == "localhost" || b.host == "localhost"
 	for _, addr := range []*listenerAddress{&a, &b} {
 		switch addr.host {
 		case "":
@@ -139,7 +140,9 @@ func LocalListenerConflict(left, right string) (address string, known bool) {
 		}
 	}
 	if !a.overlapsAddress(b) {
-		return "", true
+		// The IPv4 comparison cannot prove separation. For example,
+		// localhost can also bind the IPv6 loopback address.
+		return "", !hasLocalhost
 	}
 	if a.host == "" {
 		a.host = b.host

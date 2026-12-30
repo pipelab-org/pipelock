@@ -604,7 +604,7 @@ type doctorCheck struct {
 
 func allDoctorChecks() []doctorCheck {
 	return []doctorCheck{
-		{1, "gateway_health", "pipelock proxy reachable on loopback", checkGatewayHealth},
+		{1, "gateway_health", "TCP connection to the loopback proxy port", checkGatewayHealth},
 		{2, "curl_through_proxy", "curl request with explicit proxy settings", checkCurlThroughProxy},
 		{3, "python_through_proxy", "request using pipelock-python", checkPythonThroughProxy},
 		{4, "node_through_proxy", "request using pipelock-node", checkNodeThroughProxy},
@@ -932,11 +932,11 @@ func checkGatewayHealth(ctx context.Context, env *doctorEnv) doctorResult {
 	conn, err := env.dialCtx(ctx, "tcp", addr, probeDialTimeout)
 	if err != nil {
 		return fail(classInfra,
-			fmt.Sprintf("could not connect to the proxy at %s: %v", addr, err),
+			fmt.Sprintf("could not connect to the proxy port at %s: %v", addr, err),
 			env.portRemedy("inspect `systemctl status pipelock`, then run `"+verifyCommandForPort(env.port)+"` after restoring the service"))
 	}
 	_ = conn.Close()
-	return pass(fmt.Sprintf("proxy accepting connections on %s", addr))
+	return pass(fmt.Sprintf("TCP connection to %s succeeded. This check does not identify the service.", addr))
 }
 
 // ---------------------------------------------------------------------------
