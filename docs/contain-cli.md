@@ -327,6 +327,10 @@ sudo /opt/next/pipelock contain install --dry-run
 
 For a root job, specify `--operator-user` in both steps. Review any `[REQUIRED]` and `[DEFERRED]` lines. When you're ready, run the same command without `--dry-run`. By default, setup installs the binary you ran and records its hash.
 
+Check the running service as root. For the default port, run `sudo /opt/next/pipelock contain verify`. For a different port, add `--port` with the installed port number. Look for a pass on `binary_integrity_pin`. An unprivileged check can skip it, and `--enforcement-only` skips the running binary comparison.
+
+If the new file was already in place before setup, the service can still be running the previous binary. A successful download won't reveal that difference. Investigate any unexpected change. For a planned replacement, verify the installed file before scheduling a restart of `pipelock.service`. A restart can interrupt requests. Repeat the full check afterward and [test a launch as the operator](#check-a-launch-as-the-operator).
+
 ### Choosing and checking a port
 
 For a different port, set `fetch_proxy.listen` in the source configuration to a matching address such as `127.0.0.1:9432`. Use `--proxy-port 9432` for both the preview and installation. The flag sets the port in the agent's network namespace. It doesn't rewrite the proxy's listener. Preview and setup report a port mismatch before changing the host. If you installed for your own account, run `sudo pipelock contain verify --port 9432` and `sudo pipelock contain doctor --port 9432`, then try a registered tool as the operator.
@@ -513,7 +517,7 @@ When you invoke `verify` through sudo, it uses `SUDO_USER` for the operator chec
 | 7 | `no_proxy_env_correct` | `plk-launch` sets `NO_PROXY` to the loopback set documented in policy. |
 | 8 | `cc_agent_egress_denied` | A DNS-free direct outbound canary from `pipelock-agent` reports that its TCP dial did not complete and coincides with an increment in the exact managed catch-all nftables DROP counter. |
 | 9 | `operator_egress_reachable` | A separate HTTPS request to `example.com` from the invoking operator (or the current user without `SUDO_USER`) returns a 2xx or 3xx status. |
-| 10 | `binary_integrity_pin` | The installed pipelock binary hash matches `/etc/pipelock/integrity/binary-pin.sha256`. |
+| 10 | `binary_integrity_pin` | The installed file matches the hash in `/etc/pipelock/integrity/binary-pin.sha256`. Full verification also checks that the system service runs that file and its hash matches the pin. |
 | 11 | `cc_launch_allow_list_enforced` | The verifier runs `plk-launch` directly as the agent and checks that it rejects an unregistered tool. |
 | 12 | `listed_tool_targets_resolvable` | The verifier finds each registered target and checks execute permission as the agent. It doesn't launch the tools. |
 | 13 | `managed_config_metrics` | The managed config keeps metrics on a dedicated numeric loopback port or verifies a current, source-scoped remote metrics exception. It skips only when the config file is missing or permission is denied, and reports unknown for any other read failure. |
@@ -1091,7 +1095,7 @@ The test drives the probes through the exported `contain.RunContainmentConforman
 
 ## Operational notes
 
-- **Binary integrity uses trust on first use.** The first `install` pins the binary hash. Each `contain verify` compares the installed binary with that pin. [Reinstalling from a verified local file](#reinstalling-from-a-local-file) updates the pin atomically.
+- **Binary integrity uses trust on first use.** The first `install` pins the binary hash. [Reinstalling from a verified local file](#reinstalling-from-a-local-file) updates the pin atomically. Run the full `contain verify` as root to check both the installed file and the running service.
 - **The agent never gets `NET_ADMIN`.** Even if the agent runs as root inside a namespace, the host nftables ruleset blocks its egress. The proxy is the only egress path.
 - **Workspace ACLs are explicit.** `install` does not automatically grant the agent user access to every repo the operator can read. Grant only the workspace needed for the current agent task, prefer read-only when possible, and revoke the grant when the work ends.
 - **Dry-run is honest.** `--dry-run` prints exactly the commands install would run, with the same arguments. CI can dry-run an install change and review the diff before applying it.

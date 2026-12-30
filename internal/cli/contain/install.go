@@ -106,9 +106,9 @@ Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
 ownership changes kept so the previous service can restart.
 
-The installed binary is pinned at install time (SHA-256 stored in
-/etc/pipelock/integrity/binary-pin.sha256); subsequent verify runs
-re-hash and compare so a swapped binary is caught on the next probe.
+Setup saves the installed binary's SHA-256 hash in
+/etc/pipelock/integrity/binary-pin.sha256. Run pipelock contain verify as root
+to check both the installed file and the running service against that hash.
 
 Run the preview as root so it can read the firewall rules. With --dry-run,
 exit 0 means the plan was printed. Check [REQUIRED] for permissions still
@@ -303,7 +303,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		}
 		return cliutil.ExitCodeError(cliutil.ExitGeneral, err)
 	}
-	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` to confirm.\n", verifyCommandForPort(env.proxyPort))
+	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` as root to check the installation and running service.\n", verifyCommandForPort(env.proxyPort))
 	printPostInstallNextActions(env)
 	return nil
 }

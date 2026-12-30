@@ -632,7 +632,7 @@ func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
 			t.Fatalf("expected install artifact %s: %v", path, err)
 		}
 	}
-	if !strings.Contains(buf.String(), "install complete — run `"+verify+"` to confirm.") {
+	if !strings.Contains(buf.String(), "install complete — run `"+verify+"` as root") {
 		t.Fatalf("missing verification command %q:\n%s", verify, buf.String())
 	}
 	if _, err := os.Stat(pendingServiceInstallPath(env)); !errors.Is(err, os.ErrNotExist) {
@@ -2792,6 +2792,9 @@ func TestInstallSteps_Count(t *testing.T) {
 
 func TestInstallCmd_Wiring(t *testing.T) {
 	cmd := installCmd()
+	if !strings.Contains(cmd.Long, "contain verify as root") || !strings.Contains(cmd.Long, "running service") {
+		t.Error("install help must explain how to check the running service after setup")
+	}
 	if cmd.Use != "install" {
 		t.Errorf("cmd.Use: %q", cmd.Use)
 	}

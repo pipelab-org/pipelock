@@ -1341,7 +1341,9 @@ func probeBinaryIntegrity(ctx context.Context, env *probeEnv) (string, string) {
 		return statusFail, fmt.Sprintf("stat running service image %s: %v", procExe, err)
 	}
 	if !os.SameFile(targetInfo, runningInfo) {
-		return statusFail, fmt.Sprintf("running service image %s differs from deployed binary %s", oneLine(runningPath), oneLine(target))
+		return statusFail, fmt.Sprintf("running service image %s differs from deployed binary %s. "+
+			"Investigate unexpected changes. For a planned change, verify the replacement before restarting pipelock.service. "+
+			"Then rerun `%s` as root.", oneLine(runningPath), oneLine(target), verifyCommandForPort(env.port))
 	}
 
 	runningHash, err := env.hashFile(procExe)
@@ -1482,9 +1484,10 @@ binary checks. It still checks the installed binary against its pin.
 In either mode, checks that could start a stopped proxy through its socket
 report unknown unless pipelock.service is running. Rerun them after maintenance.
 
-Run as root for checks that need access to the system rules and temporary
-files. Verification removes its temporary files before returning. Test a
-registered tool separately as the operator who will use it.
+Run as root to read the saved binary hash, inspect the system rules and
+check temporary file isolation. Verification removes its temporary files
+before returning. Test a registered tool separately as the operator who
+will use it.
 
 Exit codes:
   0  All applicable checks passed. A disabled filesystem policy reports off.
