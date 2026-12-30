@@ -34,7 +34,7 @@ func TestRequestLongConversationDecodeBudget(t *testing.T) {
 		`key := "a%20b%2Fc"`, `esc := "caf\u00e9 \ud83d\ude00 end"`, `<b>bold</b> &lt;tag&gt; text`, `utf := "Hi +AGEAYgBj- there"`,
 		"mask |= flags=3D7", "codes := []int{72, 101, 108, 108, 111, 32, 116, 104, 101, 114, 101}", "λ := \"y=C3=A9s\"", "😀=41 start",
 	}
-	for i := range 512 {
+	for i := range 4 {
 		var text strings.Builder
 		fmt.Fprintf(&text, "Report %d:\n", i)
 		for text.Len() < 4096 {
@@ -46,35 +46,44 @@ func TestRequestLongConversationDecodeBudget(t *testing.T) {
 		}
 		messages = append(messages, map[string]string{"role": "tool", "content": text.String()})
 	}
-	for _, form := range []string{"clean", "plain", "encoded"} {
+	// One long tool output with nested escapes exhausts the ordinary limits. A
+	// longer conversation does too, but takes minutes under the race detector.
+	messages = append(messages, map[string]string{"role": "tool", "content": strings.Repeat("!", 256<<10) + `\u005cu0021!%2521!&amp;#33;!=3D21!+ACs-ACE-!`})
+	scan := func(t *testing.T, input map[string]any, expanded bool) BodyScanResult {
+		t.Helper()
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, result := scanRequestBodyAttempt(t.Context(), BodyScanRequest{
+			Body: bytes.NewReader(body), ContentType: "application/json", MaxBytes: 5 << 20,
+			Scanner: sc, Action: config.ActionBlock,
+		}, &requestBodyInput{expanded: expanded})
+		return result
+	}
+	stopped := func(r BodyScanResult) bool {
+		return scanner.HasInspectionLimit(r.DLPMatches) || r.ScanError != ""
+	}
+	t.Run("clean", func(t *testing.T) {
+		input := map[string]any{"messages": messages}
+		if r := scan(t, input, false); r.Clean || !stopped(r) {
+			t.Fatalf("fixture must exhaust the ordinary limits: clean=%v", r.Clean)
+		}
+		if r := scan(t, input, true); !r.Clean {
+			t.Fatalf("ordinary conversation refused: reason=%q scan_error=%q patterns=%v", r.Reason, r.ScanError, dlpMatchNames(r.DLPMatches))
+		}
+	})
+	for _, form := range []string{"plain", "encoded"} {
 		t.Run(form, func(t *testing.T) {
-			input := map[string]any{"messages": messages}
-			if form != "clean" {
-				value := fakeGitHubToken()
-				if form == "encoded" {
-					value = base64.StdEncoding.EncodeToString([]byte(value))
-				}
-				split := len(value) / 2
-				// Keep the encoded pieces adjacent, as in the raw JSON reassembly contract.
-				input["attachment"] = []string{value[:split], value[split:]}
+			value := fakeGitHubToken()
+			if form == "encoded" {
+				value = base64.StdEncoding.EncodeToString([]byte(value))
 			}
-			body, err := json.Marshal(input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(body) > 5<<20 {
-				t.Fatal("fixture exceeds the default request limit")
-			}
-			_, result := scanRequestBody(t.Context(), BodyScanRequest{
-				Body: bytes.NewReader(body), ContentType: "application/json", MaxBytes: 5 << 20,
-				Scanner: sc, Action: config.ActionBlock,
-			})
-			if form == "clean" {
-				if !result.Clean {
-					t.Fatalf("ordinary long conversation refused: reason=%q scan_error=%q patterns=%v", result.Reason, result.ScanError, dlpMatchNames(result.DLPMatches))
-				}
-			} else if result.Clean || !strings.Contains(strings.Join(dlpMatchNames(result.DLPMatches), ","), "GitHub") || scanner.HasInspectionLimit(result.DLPMatches) || result.ScanError != "" {
-				t.Fatalf("split credential not fully inspected: clean=%v scan_error=%q patterns=%v", result.Clean, result.ScanError, dlpMatchNames(result.DLPMatches))
+			split := len(value) / 2
+			// Keep the encoded pieces adjacent, as in the raw JSON reassembly contract.
+			r := scan(t, map[string]any{"messages": messages, "attachment": []string{value[:split], value[split:]}}, true)
+			if r.Clean || !strings.Contains(strings.Join(dlpMatchNames(r.DLPMatches), ","), "GitHub") || stopped(r) {
+				t.Fatalf("split credential not fully inspected: clean=%v scan_error=%q patterns=%v", r.Clean, r.ScanError, dlpMatchNames(r.DLPMatches))
 			}
 		})
 	}

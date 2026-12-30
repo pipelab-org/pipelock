@@ -185,7 +185,7 @@ func TestRequestScanDeadlineAllModes(t *testing.T) {
 		for _, action := range []string{config.ActionBlock, config.ActionWarn, config.ActionAsk, config.ActionStrip} {
 			t.Run(fmt.Sprintf("audit_%v/%s", auditMode, action), func(t *testing.T) {
 				callbacks := 0
-				body, r := scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: strings.NewReader(strings.Repeat("!", 600<<10)), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: action, AuditMode: auditMode, OnCredentialAudienceAllows: func([]scanner.CredentialAudienceAllow) error { callbacks++; return nil }}, 10*time.Millisecond)
+				body, r := scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: strings.NewReader(strings.Repeat("!", expandedRequestMinBytes+1)), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: action, AuditMode: auditMode, OnCredentialAudienceAllows: func([]scanner.CredentialAudienceAllow) error { callbacks++; return nil }}, 10*time.Millisecond)
 				if body != nil || r.Clean || r.Reason != errRequestScanTimeout.Error() || r.ScanError != r.Reason || bodyResultHasFinding(r) || !r.observed.incomplete || callbacks != 0 {
 					t.Fatalf("deadline result: clean=%v reason=%q error=%q", r.Clean, r.Reason, r.ScanError)
 				}
