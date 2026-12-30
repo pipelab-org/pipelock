@@ -1617,7 +1617,7 @@ Key-free evidence capture:
 					HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
 					Session:             runSession,
 				}
-				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
+				printFlightRecorderStatus(cmd.ErrOrStderr(), rec, cfg.FlightRecorder.Dir)
 				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
 					surfaces := []string{surface}
