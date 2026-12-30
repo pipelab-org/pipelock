@@ -83,6 +83,15 @@ class Decide(unittest.TestCase):
         self.assertEqual([a.day for a in asks], [2, 3, 9, 11, 12])
 
 
+    def test_a_mention_survives_markdown_but_not_other_words(self):
+        for body in ("_CLA_", "**CLA**", "__cla__.", "[CLA](https://example.com)", "_Contributor_ _License_ _Agreement_",
+                     "contributor-license-agreement"):
+            with self.subTest(body=body):
+                self.assertTrue(cla.MENTION.search(f"Please sign the {body}"))
+        for body in ("class", "CLAs1", "xCLA", "CLA2", "declarative", "contributor license agreements2"):
+            with self.subTest(body=body):
+                self.assertIsNone(cla.MENTION.search(f"About {body} here"))
+
     def test_an_edited_comment_counts_from_the_edit(self):
         edited = {**comment("2026-01-01T00:00:00Z", "The CLA is still open", "m", "OWNER", "User"), "updated_at": "2026-01-10T00:00:00Z"}
         asks = cla.earlier_asks([edited])

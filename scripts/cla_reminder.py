@@ -28,7 +28,10 @@ MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FIRST_ASK = timedelta(hours=24)
 SECOND_ASK = timedelta(days=7)
 MAX_ASKS = 2
-MENTION = re.compile(r"\bCLA\b|contributor\W+license\W+agreement", re.IGNORECASE)
+# Letters and digits end a word here. Markdown's underscores don't, so _CLA_ still counts.
+MENTION = re.compile(
+    r"(?<![^\W_])(?:CLA|contributor[\W_]+license[\W_]+agreement)(?![^\W_])", re.IGNORECASE
+)
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 
 FIRST = (
