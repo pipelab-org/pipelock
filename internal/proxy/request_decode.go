@@ -77,9 +77,14 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 		}
 		retry := false
 		input.finalize = func(body *[]byte, result *BodyScanResult) {
+			// Audit mode delivers a body that was read in full when only its
+			// inspection is unfinished. The caller must still be there.
+			delivers := func() bool {
+				return parent.Err() == nil && incompleteBodyDeliverable(*body, *result, req, requestScanExpired(ctx))
+			}
 			// A completed finding that already blocks outlives the deadline.
 			timedOut := func() bool {
-				return errors.Is(context.Cause(ctx), errRequestScanTimeout) && !completedFindingBlocks(*result, req)
+				return requestScanExpired(ctx) && !completedFindingBlocks(*result, req) && !delivers()
 			}
 			if timedOut() {
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
@@ -99,10 +104,19 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 				return
 			}
+			if delivers() {
+				*result = deliverIncompleteBody(*result, req, requestScanExpired(ctx))
+				return
+			}
 			// Publishing can end the request. A result the scan already settled
 			// for an ended request keeps its own reason.
 			if ctx.Err() != nil && !input.ended {
 				*body, *result = stopIncompleteBodyScan(*result, ctx.Err().Error())
+				return
+			}
+			// The scan went on only to finish its other checks.
+			if result.continuedPastLimit {
+				*body, *result = stopIncompleteBodyScan(*result, result.ScanError)
 				return
 			}
 			if result.Clean && len(allows) != 0 {

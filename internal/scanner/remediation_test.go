@@ -1293,3 +1293,20 @@ func TestCapacityRefusalsNameTheirOwnSetting(t *testing.T) {
 		}
 	}
 }
+
+// A body audit mode sent without a finished check matched nothing, so its hint
+// must not describe a credential match or a refusal.
+func TestIncompleteBodyGuidance(t *testing.T) {
+	reason := IncompleteBodyPrefix + injectionDecodeLimitReason + "; 42 bytes not fully checked"
+	for _, label := range []string{ScannerBodyDLP, ScannerContext} {
+		if hint := OperatorHintForResult(label, reason); !strings.Contains(hint, "was not checked") {
+			t.Errorf("%s: hint %q", label, hint)
+		}
+	}
+	if hint := OperatorHintForPatterns(ScannerBodyDLP, []string{reason}); !strings.Contains(hint, "was not checked") {
+		t.Errorf("pattern hint %q", hint)
+	}
+	if hint := OperatorHintForResult(ScannerBodyDLP, "request body contains secret: Example"); strings.Contains(hint, "was not checked") {
+		t.Errorf("a finding got the incomplete hint %q", hint)
+	}
+}
