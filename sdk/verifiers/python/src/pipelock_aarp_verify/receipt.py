@@ -474,16 +474,16 @@ def verify_receipt_file(
             report["signer_key"] = key_hex
             report["policy_hash"] = receipt.get("policy_hash")
             report["chain_seq"] = receipt.get("chain_seq")
-            if receipt.get("payload_kind") == "proxy_decision_with_spans" and isinstance(
-                payload, dict
-            ):
+            if receipt.get(
+                "payload_kind"
+            ) == "proxy_decision_with_spans" and isinstance(payload, dict):
                 spans = payload.get("source_spans")
                 if isinstance(spans, list):
                     report["source_span_count"] = len(spans)
             if key_hex:
                 verify_evidence_receipt(receipt, key_hex)
             else:
-                normalize_evidence_receipt(receipt)
+                _verify_declared_v2_signer(receipt)
                 report["unpinned"] = True
                 report["error"] = UNPINNED_RECEIPT_BANNER
                 report["valid"] = allow_unpinned
@@ -647,7 +647,7 @@ def _verify_v2_chain(
             if key_hex:
                 verify_evidence_receipt(receipt, key_hex)
             else:
-                normalize_evidence_receipt(receipt)
+                _verify_declared_v2_signer(receipt)
         except ReceiptError as exc:
             return _broken_chain(seq, f"seq {seq}: signature: {exc}")
         if _signature_signer_key_id(receipt) != signer_id:
@@ -1220,6 +1220,21 @@ def verify_evidence_receipt(
         raise ReceiptError("signature verification failed") from exc
     if signer_key_id != key_hex:
         raise ReceiptError("signature.signer_key_id does not match pinned public key")
+
+
+def _verify_declared_v2_signer(receipt: dict[str, Any]) -> None:
+    """Check integrity against the declared signer without establishing trust."""
+    normalize_evidence_receipt(receipt)
+    declared = _signature_signer_key_id(receipt).strip().lower()
+    try:
+        raw = binascii.unhexlify(declared)
+    except (binascii.Error, ValueError) as exc:
+        raise ReceiptError(
+            "declared signer_key_id is not an Ed25519 public key"
+        ) from exc
+    if len(raw) != 32:
+        raise ReceiptError("declared signer_key_id is not an Ed25519 public key")
+    verify_evidence_receipt(receipt, declared)
 
 
 def verify_action_receipt(receipt: dict[str, Any], expected_key_hex: str = "") -> None:

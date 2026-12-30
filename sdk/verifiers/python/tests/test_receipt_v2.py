@@ -7,16 +7,19 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pipelock_aarp_verify.cli import main
 from pipelock_aarp_verify.receipt import (
+    UNPINNED_RECEIPT_BANNER,
     ReceiptError,
     _canonicalize_action_record,
     compute_session_open_genesis,
     load_evidence_chain,
     receipt_hash,
     verify_evidence_chain,
+    verify_evidence_chain_file,
     verify_receipt_file,
 )
 
@@ -308,6 +311,66 @@ def test_receipt_cli_allow_unpinned_exits_zero(capsys) -> None:  # type: ignore[
     body = json.loads(captured.out)
     assert body["valid"] is True
     assert body["unpinned"] is True
+
+
+@pytest.mark.parametrize("chain", [False, True], ids=["receipt", "chain"])
+@pytest.mark.parametrize("tampered", [False, True], ids=["valid", "tampered"])
+def test_v2_signer_verification(
+    tmp_path: Path, capsys, chain: bool, tampered: bool
+) -> None:
+    receipts = _build_v2_chain(2 if chain else 1)
+    if tampered:
+        receipts[-1]["policy_hash"] = "sha256:" + "a" * 64
+    path = tmp_path / ("chain.jsonl" if chain else "receipt.json")
+    path.write_text(
+        "".join(
+            json.dumps({"type": "evidence_receipt", "detail": r} if chain else r) + "\n"
+            for r in receipts
+        )
+    )
+    args = ["receipt", str(path), "--json"]
+    if chain:
+        args.extend(["--chain", "--allow-prefix"])
+
+    for key, allow, expected in [
+        ("", True, not tampered),
+        ("", False, False),
+        (V2_GOLDEN_PUBLIC_KEY, False, not tampered),
+        (TESTDATA_KEY, False, False),
+    ]:
+        flags = ["--key", key] if key else ["--allow-unpinned"] if allow else []
+        code = main(args + flags)
+        reports = [json.loads(capsys.readouterr().out)]
+        if chain:
+            reports.append(verify_evidence_chain(receipts, key, allow))
+            reports.append(verify_evidence_chain_file(path, key, allow))
+        else:
+            reports.append(verify_receipt_file(path, key, allow))
+        for report in reports:
+            assert report["valid"] is expected, report
+            if not key and not tampered:
+                assert report["unpinned"] is True
+                if not chain:
+                    assert report["error"] == UNPINNED_RECEIPT_BANNER
+            if tampered and allow:
+                assert "signature verification failed" in report["error"]
+        assert code == (0 if expected else 1)
+
+
+@pytest.mark.parametrize("declared", ["z" * 64, "ab" * 31, "ab" * 33])
+def test_v2_invalid_declared_signer(tmp_path: Path, declared: str) -> None:
+    receipts = _build_v2_chain(1)
+    signature = receipts[0]["signature"]
+    assert isinstance(signature, dict)
+    signature["signer_key_id"] = declared
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipts[0]))
+    for report in [
+        verify_receipt_file(path, allow_unpinned=True),
+        verify_evidence_chain(receipts, allow_unpinned=True),
+    ]:
+        assert report["valid"] is False
+        assert "signer_key_id" in report["error"]
 
 
 def test_v2_multi_receipt_chain_verifies() -> None:

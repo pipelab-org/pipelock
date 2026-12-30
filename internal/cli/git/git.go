@@ -177,6 +177,13 @@ Examples:
 				findings = filtered
 			}
 
+			// Preserve fail-closed behavior when suppression or path exclusion
+			// removes every finding from an otherwise unverifiable diff.
+			if len(findings) == 0 && result.UnverifiableErr != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "ERROR: %v\n", result.UnverifiableErr)
+				return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("%w: %w", ErrScanUnverified, result.UnverifiableErr))
+			}
+
 			switch effectiveFormat {
 			case formatJSON:
 				data, jsonErr := gitprotect.FindingsJSON(findings)

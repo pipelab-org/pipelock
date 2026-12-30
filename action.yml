@@ -333,6 +333,18 @@ runs:
         CONFIG_PATH: ${{ steps.audit.outputs.config_path }}
       run: |
         set -euo pipefail
+
+        # The runner reads "::command::" after leading spaces and "##[command]"
+        # anywhere in a line, on stdout and stderr. File names in the diff come
+        # from the pull request, so print them with workflow commands stopped.
+        print_untrusted() {
+          local stop_token
+          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::${stop_token}"
+          cat
+          printf '\n::%s::\n' "$stop_token"
+        }
+
         SCAN_ARGS=()
         if [ -n "$CONFIG_PATH" ] && [ -f "$CONFIG_PATH" ]; then
           SCAN_ARGS+=(--config "$CONFIG_PATH")
@@ -353,13 +365,18 @@ runs:
         # state occurred.
         SCAN_OUT="$(mktemp)"
         SCAN_ERR="$(mktemp)"
-        trap 'rm -f "$SCAN_OUT" "$SCAN_ERR"' EXIT
+        GIT_ERR="$(mktemp)"
+        trap 'rm -f "$SCAN_OUT" "$SCAN_ERR" "$GIT_ERR"' EXIT
         SCAN_RC=0
-        git diff "origin/${BASE_REF}...HEAD" | pipelock git scan-diff --json "${SCAN_ARGS[@]}" > "$SCAN_OUT" 2> "$SCAN_ERR" || SCAN_RC=$?
+        git diff "origin/${BASE_REF}...HEAD" 2> "$GIT_ERR" | pipelock git scan-diff --json "${SCAN_ARGS[@]}" > "$SCAN_OUT" 2> "$SCAN_ERR" || SCAN_RC=$?
+
+        if [ -s "$GIT_ERR" ]; then
+          sed 's/^/  /' "$GIT_ERR" | print_untrusted
+        fi
 
         if [ "$SCAN_RC" -ne 0 ] && [ "$SCAN_RC" -ne 1 ]; then
           echo "::error::Pipelock could not scan the PR diff, so it is unverified (exit ${SCAN_RC}). This is a scan failure, not a secret finding."
-          sed 's/^/  /' "$SCAN_ERR"
+          sed 's/^/  /' "$SCAN_ERR" | print_untrusted
           exit 1
         fi
 
@@ -369,7 +386,7 @@ runs:
           # was never examined, and treating an unscanned diff as clean is the
           # one outcome this step exists to prevent.
           echo "::error::Pipelock could not scan the PR diff, so it is unverified. This is a scan failure, not a secret finding."
-          sed 's/^/  /' "$SCAN_ERR"
+          sed 's/^/  /' "$SCAN_ERR" | print_untrusted
           exit 1
         fi
 
@@ -379,7 +396,7 @@ runs:
         fi
 
         if [ "$FINDINGS" -gt 0 ]; then
-          jq -r '.[] | "  \(.file):\(.line)  \(.pattern) (\(.severity))"' < "$SCAN_OUT"
+          jq -r '.[] | "  \(.file):\(.line)  \(.pattern) (\(.severity))" | gsub("[\r\n]"; " ")' < "$SCAN_OUT" | print_untrusted
           if [ "$PIPELOCK_FAIL_ON_FINDINGS" = "true" ]; then
             echo "::error::Secrets detected in PR diff (${FINDINGS}). Failing because fail-on-findings is enabled."
             exit 1
