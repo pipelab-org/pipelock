@@ -110,8 +110,8 @@ func TestRequestDeadlineWebSocketConsumer(t *testing.T) {
 		t.Fatal("frame timeout became clean or a finding")
 	}
 	client, peer := net.Pipe()
-	defer client.Close()
-	defer peer.Close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = peer.Close() }()
 	relay.clientConn = client
 	logger, logs := newCancelAuditLogger(t)
 	done := make(chan bool, 1)

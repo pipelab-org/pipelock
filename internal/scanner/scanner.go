@@ -8411,7 +8411,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 				queue = append(queue, d.text)
 			}
 		}
-		if end := len(out); opts.probe != nil && !withHTML && end <= decodeLimitsFor(opts.ctx).candidates {
+		if end := len(out); opts.probe != nil && !withHTML && end <= decodeLimitsFor(opts.ctx).candidates && end <= math.MaxUint16 {
 			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
 			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
 			opts.probe.recovery, opts.probe.extraHex = 0, false

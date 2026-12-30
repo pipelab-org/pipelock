@@ -138,8 +138,11 @@ func retryBodyDecode(result BodyScanResult, req BodyScanRequest) bool {
 		enforce && requestBodyDLPAction(matches, req.Action, req.PatternActions) == config.ActionBlock {
 		return false
 	}
-	return !shouldHardBlockBodyPromptInjection(result, req.Host, cfg) && !(enforce && (result.EntropyFinding != nil && result.EntropyAction == config.ActionBlock ||
-		addressprotect.StrictestAction(result.AddressFindings) == config.ActionBlock))
+	if enforce && (result.EntropyFinding != nil && result.EntropyAction == config.ActionBlock ||
+		addressprotect.StrictestAction(result.AddressFindings) == config.ActionBlock) {
+		return false
+	}
+	return !shouldHardBlockBodyPromptInjection(result, req.Host, cfg)
 }
 
 // A deadline is a temporary inspection failure, not a content-policy decision.

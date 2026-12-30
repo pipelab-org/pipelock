@@ -45,7 +45,7 @@ func decodeLimitsFor(ctx context.Context) decodeLimits {
 
 func (m *decodingMemo) limits() decodeLimits {
 	if m == nil {
-		return decodeLimitsFor(nil)
+		return decodeLimitsFor(context.Background())
 	}
 	return decodeLimitsFor(m.scanCtx)
 }

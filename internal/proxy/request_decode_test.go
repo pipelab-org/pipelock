@@ -16,6 +16,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -138,7 +139,7 @@ func TestRequestOrdinaryBodiesKeepAdmissionAndConcurrency(t *testing.T) {
 	for range sizes {
 		select {
 		case <-arrived:
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("ordinary requests did not run concurrently")
 		}
 	}
