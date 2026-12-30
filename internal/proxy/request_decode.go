@@ -36,7 +36,7 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 	timed, cancel := context.WithTimeoutCause(parent, timeout, errRequestScanTimeout)
 	defer cancel()
 	ctx = requestScanContext{Context: timed, caller: parent}
-	attemptCtx, publishWarnings := scanner.BufferScanWarnings(ctx)
+	attemptCtx, publishWarnings := scanner.BufferScanWarnings(scanner.WithSectionStops(ctx))
 	attemptCtx, publishInjection := scanner.BufferInjectionWarnings(attemptCtx)
 	attemptReq := req
 	var drops []droppedBodyDLPMatch

@@ -254,6 +254,7 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 		"joinedRequestsKey":                        {"scansJoinedRequests"},
 		"joinedTextKey":                            {"cleanScanContext", "joinedTextFrom"},
 		"scanWarnBufferKey":                        {"bufferScanWarning"},
+		"sectionStopsKey":                          {"sectionStopsFrom"}, // decides what stays unfinished, and such a result is not stored
 		"dlpWarnCtxKey":                            {"DLPWarnContextFromCtx"},
 		"inboundScanCtxKey":                        {"inboundDirection"},
 		"issuerHostAllowanceContextKey":            {"checkSubdomainEntropyWithContext", "cleanScanContext"},

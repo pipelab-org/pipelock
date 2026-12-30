@@ -314,8 +314,8 @@ func TestSectionResultsAreRemembered(t *testing.T) {
 	}
 }
 
-// The digest of a short number would give it away, and an unfinished section or one
-// with a real file is read again.
+// The digest of a short number would give it away, and a scan that was ended says
+// nothing.
 func TestSectionResultsNotRemembered(t *testing.T) {
 	s := cleanMemoScanner(t, nil)
 	prose := sectionProse(sectionRandom(9), 300<<10)
@@ -330,8 +330,6 @@ func TestSectionResultsNotRemembered(t *testing.T) {
 	}
 	ctx := WithCleanScanScope(t.Context(), "one")
 	scan(ctx, "a card", prose[:9000]+" card 4539"+"1488"+"0343"+"6467 "+prose[:9000])
-	deep := sectionDeepEscape()
-	scan(ctx, "an unfinished section", prose[:9000]+" "+deep+" ")
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	scan(ended, "an ended scan", prose[:9000])
@@ -431,5 +429,38 @@ func TestSectionPhrasesAreRemembered(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Text that reaches the limit is unfinished every time, and costs its scan once.
+func TestSectionsUnfinishedEveryTime(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := WithCleanScanScope(t.Context(), "one")
+	text := sectionProse(sectionRandom(14), 20<<10) + sectionDeepEscape() + sectionProse(sectionRandom(15), 20<<10)
+	for turn := range 2 {
+		stops := WithSectionStops(ctx)
+		if got := s.scanDLPSections(stops, text, "", textDLPOptions{scanSecretLeak: true, typedCardView: true}, TextDLPResult{}); got.Clean || !limitedByDecoding(got) {
+			t.Fatalf("turn %d, DLP: %v", turn, sectionNames(got))
+		}
+		if got := s.scanInjectionSections(stops, text); got.Clean || got.ScanError != injectionDecodeLimitReason {
+			t.Fatalf("turn %d, wording: %+v", turn, got)
+		}
+		if counted := sectionStopsFrom(stops).Load(); (counted > 0) != (turn == 0) {
+			t.Fatalf("turn %d scanned %d unfinished sections", turn, counted)
+		}
+	}
+}
+
+// After enough of them the rest is not decoded, but still matched as written.
+func TestSectionsStopDecodingHostileText(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := WithSectionStops(t.Context())
+	sectionStopsFrom(ctx).Store(sectionStops)
+	text := sectionProse(sectionRandom(16), 300<<10) + " gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV "
+	if got := s.ScanJoinedTextForDLP(ctx, text, ""); !limitedByDecoding(got) || !slices.Contains(sectionNames(got), "GitHub Token") {
+		t.Fatalf("DLP: %v", sectionNames(got))
+	}
+	if got := s.ScanJoinedTextForInjection(ctx, text); got.Clean || got.ScanError != injectionDecodeLimitReason {
+		t.Fatalf("wording: %+v", got)
 	}
 }
