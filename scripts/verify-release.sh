@@ -115,7 +115,15 @@ end' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
-sig="$(tr -d '[:space:]' < "$dir/release.json.sig")"
+# Ignore only surrounding whitespace, as strings.TrimSpace does. Deleting
+# whitespace inside the hex would verify a file encoding/hex refuses.
+sig="$(awk '
+	{ rec = rec $0 "\n" }
+	END {
+		sub(/^[[:space:]]+/, "", rec)
+		sub(/[[:space:]]+$/, "", rec)
+		printf "%s", rec
+	}' "$dir/release.json.sig")"
 [[ "$sig" =~ ^ed25519:[0-9a-fA-F]{128}$ ]] || fail "release.json.sig is malformed"
 unhex "${sig#ed25519:}" > "$work/sig"
 { printf 'Pipelock release manifest signature v1\n'; cat "$manifest"; } > "$work/message"

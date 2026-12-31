@@ -143,6 +143,18 @@ class VerifyRelease(unittest.TestCase):
         self.publish()
         (self.dir / "release.json.sig").write_text("x")
         self.refused("malformed")
+        # Surrounding whitespace matches the updater. Whitespace inside the hex
+        # does not: deleting it would verify a file encoding/hex refuses.
+        self.publish()
+        original = (self.dir / "release.json.sig").read_text()
+        core = original.strip()
+        (self.dir / "release.json.sig").write_text(" \t" + core + " \r\n")
+        self.ok("--file", self.dir / ARCHIVE)
+        mid = len("ed25519:") + 8
+        (self.dir / "release.json.sig").write_text(core[:mid] + " " + core[mid:] + "\n")
+        self.refused("malformed")
+        (self.dir / "release.json.sig").write_text(core[:mid] + "\n" + core[mid:])
+        self.refused("malformed")
         (self.dir / "release.json.sig").unlink()
         self.refused("missing")
         self.refused("Stable release tag", tag="v9.9.9-preview.1")
