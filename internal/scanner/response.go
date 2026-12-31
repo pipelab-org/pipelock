@@ -96,6 +96,9 @@ type ResponseMatch struct {
 	hasDecodedSource   bool
 	// Literal bytes in a quoted-printable view are not evidence of decoding.
 	decodedSourceTransformed bool
+	// fromToken reports that this match came from a view derived from a
+	// decoded token or file (such as base64, hex, compressed, or unicode tags).
+	fromToken bool
 }
 
 type responseMatchSet struct {

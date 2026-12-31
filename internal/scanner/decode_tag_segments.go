@@ -146,7 +146,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	}
 	w.seen.add(segment.text)
 	before, opened := len(w.out), w.opts.mode.compression.attempts()
-	root := decodedResult{text: segment.text, encoding: encodingUnicodeTags}
+	root := decodedResult{text: segment.text, encoding: encodingUnicodeTags, fromToken: true}
 	if sources := w.opts.sources; sources != nil {
 		sources.add(segment.tagged, segment.view, "projection")
 		root.source = sources.add(segment.view, segment.text, keywordSegment)
@@ -154,6 +154,9 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	w.out = append(w.out, root)
 	var walked bool
 	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, &w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
+	for i := before; i < len(w.out); i++ {
+		w.out[i].fromToken = true
+	}
 	fits := before
 	for fits < len(w.out) && len(w.out[fits].text) <= maxDecodeTotalBytes-w.consumed {
 		w.consumed += len(w.out[fits].text)

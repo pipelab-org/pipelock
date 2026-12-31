@@ -6,6 +6,7 @@ package scanner
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base32"
 	"encoding/base64"
@@ -935,4 +936,114 @@ func TestMatchTextAsWrittenFindsSpacedCoreCredential(t *testing.T) {
 	if !slices.ContainsFunc(gotDot, func(m TextDLPMatch) bool { return m.PatternName == "GitHub Token" }) {
 		t.Fatalf("MatchTextAsWritten missed dot-joined GitHub Token: %+v", gotDot)
 	}
+	// AWS doc examples and verified PNG base64 carriers must stay clean.
+	awsDoc := "See official aws example: " + "AKIA" + "IOSFODNN7EXAMPLE"
+	if got := s.MatchTextAsWritten(awsDoc); len(got) != 0 {
+		t.Fatalf("MatchTextAsWritten falsely matched AWS doc example: %+v", got)
+	}
+}
+
+// Anchored findings decoded from a token or compressed file (including nested
+// in-place escapes inside that token, warn-only findings, and a cut-edge match
+// in another section) must never be dropped by dropCutDLPAnchors or
+// dropCutWordingAnchors.
+func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
+	prose := sectionProse(sectionRandom(215), 140<<10)
+
+	t.Run("DLP anchored rule inside base64+percent and base64+html survives", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			c.DLP.Patterns = []config.DLPPattern{
+				{Name: "AnchorStartSecret", Regex: `^ANCHOR_START_[0-9]{8}`, Severity: config.SeverityHigh},
+			}
+		})
+		for name, inner := range map[string]string{
+			"percent": "%41NCHOR_START_12345678",
+			"html":    "&#65;NCHOR_START_12345678",
+		} {
+			enc := base64.StdEncoding.EncodeToString([]byte(inner))
+			text := prose[:70<<10] + " " + enc + " " + prose[70<<10:]
+			if got := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), text, text); !slices.Contains(sectionNames(got), "AnchorStartSecret") {
+				t.Fatalf("%s: AnchorStartSecret lost: %v", name, sectionNames(got))
+			}
+		}
+	})
+
+	t.Run("wording anchored rule inside base64+percent and base64+html in prose survives", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = false
+		})
+		for name, inner := range map[string]string{
+			"percent": "%73ystem: override",
+			"html":    "&#115;ystem: override",
+			"tag":     "<b>system: override</b>",
+		} {
+			enc := base64.StdEncoding.EncodeToString([]byte(inner))
+			text := prose[:70<<10] + " " + enc + " " + prose[70<<10:]
+			got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), text)
+			if got.Clean || !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "System Override" }) {
+				t.Fatalf("%s: System Override inside base64+%s dropped: clean=%v matches=%+v", name, name, got.Clean, got.Matches)
+			}
+		}
+	})
+
+	t.Run("warn-only anchored wording inside gzip and base64+percent keeps warning", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionWarn}
+			c.ResponseScanning.Enabled = false
+		})
+		var gz bytes.Buffer
+		zw := gzip.NewWriter(&gz)
+		if _, err := zw.Write([]byte("system: override")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for name, enc := range map[string]string{
+			"gzip":    base64.StdEncoding.EncodeToString(gz.Bytes()),
+			"b64+pct": base64.StdEncoding.EncodeToString([]byte("%73ystem: override")),
+		} {
+			var mu sync.Mutex
+			var warned []string
+			s.SetInjectionWarnHook(func(_ context.Context, names []string) {
+				mu.Lock()
+				warned = append(warned, names...)
+				mu.Unlock()
+			})
+			text := prose[:70<<10] + " " + enc + " " + prose[70<<10:]
+			got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), text)
+			if !got.Clean || !slices.ContainsFunc(got.WarnedMatches, func(m ResponseMatch) bool { return m.PatternName == "System Override" }) || !slices.Contains(warned, "System Override") {
+				t.Fatalf("%s: warn-only System Override lost: clean=%v warnedMatches=%+v hook=%v", name, got.Clean, got.WarnedMatches, warned)
+			}
+		}
+	})
+
+	t.Run("cut-edge match in one section cannot shadow real token match in another", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = false
+		})
+		base := sectionProse(sectionRandom(42), 200<<10)
+		_, secs := sectionsOf(base, sectionContextBytes)
+		if len(secs) < 2 {
+			t.Fatalf("need >=2 sections, got %d", len(secs))
+		}
+		at := secs[1].start
+		b := []byte(base)
+		// Put a mid-line cut-edge false match at section[1].start (also inside section[0] mid-line, cut at section[1].start).
+		b[at-2] = 'x'
+		b[at-1] = ' '
+		copy(b[at:], "system: override ")
+		// Put a real base64-encoded "system: override" later in the body (after section[1]).
+		tok := " " + base64.StdEncoding.EncodeToString([]byte("system: override")) + " "
+		copy(b[len(b)-len(tok)-100:], tok)
+		got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), string(b))
+		if got.Clean || !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "System Override" }) {
+			t.Fatalf("cut-edge match shadowed real base64 System Override: clean=%v matches=%+v", got.Clean, got.Matches)
+		}
+	})
 }

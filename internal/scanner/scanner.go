@@ -3077,9 +3077,10 @@ func orderedQueryJoin(rawQuery, separator string) string {
 
 // decodedResult pairs decoded text with the encoding that produced it.
 type decodedResult struct {
-	text     string
-	encoding string
-	source   *keywordDecodeSource
+	text      string
+	encoding  string
+	source    *keywordDecodeSource
+	fromToken bool
 }
 
 // Encoding labels for decoded results.
@@ -4435,8 +4436,10 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 	var roots []decodedResult
 	for i := -1; i < len(collected); i++ {
 		text := s
+		fromToken := false
 		if i >= 0 {
 			text = collected[i].text
+			fromToken = collected[i].fromToken
 		}
 		if strings.IndexByte(text, '&') < 0 {
 			continue
@@ -4444,7 +4447,7 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 		decoded, converged := decodeHTMLEntitiesChecked(text)
 		phasesComplete = phasesComplete && converged
 		if decoded != text && decoded != "" {
-			root := decodedResult{text: decoded, encoding: encodingHTML}
+			root := decodedResult{text: decoded, encoding: encodingHTML, fromToken: fromToken}
 			if opts.sources != nil {
 				root.source = opts.sources.add(text, decoded, encodingHTML)
 			}
@@ -8326,6 +8329,8 @@ type inboundDecodeWalkOptions struct {
 func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, start []decodedResult, seen *decodeSeen, opts inboundDecodeWalkOptions) ([]decodedResult, bool) {
 	includeURL, minPrefix, withHTML, sources := opts.includeURL, opts.minPrefix, opts.withHTML, opts.sources
 	consumed := 0
+	freeRoots := len(queue)
+	outBase := len(out)
 	complete := true
 	// admit records one view and reports whether the walk may continue.
 	admit := func(d decodedResult) (added, more bool) {
@@ -8338,6 +8343,7 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 		if minPrefix > 0 && len(d.text) > maxDecodeTotalBytes-consumed {
 			return false, false
 		}
+		d.fromToken = d.fromToken || isTokenEncoding(d.encoding)
 		seen.add(d.text)
 		out = append(out, d)
 		consumed += len(d.text)
@@ -8379,8 +8385,10 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 			usedSlots:   len(out),
 		})
 		complete = complete && stepComplete
+		parentFromToken := head >= freeRoots && out[outBase+head-freeRoots].fromToken
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for _, d := range views {
+			d.fromToken = d.fromToken || parentFromToken || isTokenEncoding(d.encoding)
 			if shortParent && len(d.text) >= opts.probe.minimum {
 				opts.probe.unsupported = true
 			}

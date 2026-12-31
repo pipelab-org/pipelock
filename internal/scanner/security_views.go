@@ -259,8 +259,8 @@ func (s *Scanner) noteKnownPrefixPattern(decodes *decodingMemo, view decodedResu
 		patterns = decodes.reassemblyPatterns
 	}
 	var run normalizationRun
-	found := decodes.matchDecodedKeyWithNormalization(decodedMatchKey{scanner: s, text: view.text, encoding: view.encoding, core: true}, &run)
-	found = append(found, decodes.matchDecodedForWithNormalization(s, view.text, view.encoding, patterns, &run)...)
+	found := markFromToken(decodes.matchDecodedKeyWithNormalization(decodedMatchKey{scanner: s, text: view.text, encoding: view.encoding, core: true}, &run), view.fromToken)
+	found = append(found, markFromToken(decodes.matchDecodedForWithNormalization(s, view.text, view.encoding, patterns, &run), view.fromToken)...)
 	if len(found) == 0 {
 		return
 	}

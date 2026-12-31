@@ -75,12 +75,14 @@ type injectionDecodeView struct {
 	spans       []injectionDecodeSpan
 	hasSpans    bool
 	charged     bool // counts against the limits of the walk
+	fromToken   bool // derived from a token or file decoder
 	proof       responseDeltaProof
 }
 
 // childOf places a view the expansion of parent produced within its lineage.
 func (v injectionDecodeView) childOf(parent injectionDecodeView) injectionDecodeView {
 	v.depth = parent.depth + 1
+	v.fromToken = v.fromToken || parent.fromToken
 	if v.label == "" {
 		// A legacy payload is new text. Transforms run again; the
 		// inherited label is provenance for the coordinates only.
@@ -294,6 +296,12 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		for i := range checked.Matches {
 			checked.Matches[i].span.ViewLabel = spanViewLabel(checked.Matches[i].span.ViewLabel, view.label)
 			checked.Matches[i].hasDecodedSource = false
+			checked.Matches[i].fromToken = checked.Matches[i].fromToken || view.fromToken
+		}
+		for i := range checked.WarnedMatches {
+			checked.WarnedMatches[i].span.ViewLabel = spanViewLabel(checked.WarnedMatches[i].span.ViewLabel, view.label)
+			checked.WarnedMatches[i].hasDecodedSource = false
+			checked.WarnedMatches[i].fromToken = checked.WarnedMatches[i].fromToken || view.fromToken
 		}
 		checked.SuppressedMatches = append(result.SuppressedMatches, checked.SuppressedMatches...)
 		checked.ObservedCoreMatches = append(result.ObservedCoreMatches, checked.ObservedCoreMatches...)

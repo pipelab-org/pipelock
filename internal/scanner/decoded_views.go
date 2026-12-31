@@ -260,6 +260,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 			views = append(views, injectionDecodeView{
 				text: decoded, label: encodingCompressed, stepKind: injectionStepExtract,
 				sourceStart: carrier.source.start, sourceEnd: carrier.source.end,
+				fromToken: true,
 			})
 			room--
 		}
@@ -292,6 +293,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 			stepKind:    injectionStepExtract,
 			sourceStart: carrier.source.start,
 			sourceEnd:   carrier.source.end,
+			fromToken:   true,
 		})
 		return true
 	}
@@ -330,21 +332,24 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 			stepKind:    stepKind,
 			sourceStart: view.sourceRange.start,
 			sourceEnd:   view.sourceRange.end,
+			fromToken:   view.encoding != encodingQuotedPrintable,
 		})
 	}
 	if options.withSpans {
 		if decoded, spans := decodeTagsWithSpans(text); decoded != text {
 			add(injectionDecodeView{
-				text:     decoded,
-				stepKind: injectionStepUnicodeTags,
-				spans:    spans,
-				hasSpans: true,
+				text:      decoded,
+				stepKind:  injectionStepUnicodeTags,
+				spans:     spans,
+				hasSpans:  true,
+				fromToken: true,
 			})
 		}
 	} else if decoded, ok := responseDecodeTagView(text); ok {
 		add(injectionDecodeView{
-			text:     decoded,
-			stepKind: injectionStepUnicodeTags,
+			text:      decoded,
+			stepKind:  injectionStepUnicodeTags,
+			fromToken: true,
 		})
 	}
 	if options.includeMatchingUnicode {

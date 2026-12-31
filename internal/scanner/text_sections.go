@@ -874,9 +874,18 @@ var tokenViews = []string{
 	encodingBase64, encodingBase32, encodingHex, encodingCompressed, encodingUnicodeTags, encodingDecimal, encodingOctal, encodingBinary,
 }
 
+// isTokenEncoding reports whether an encoding came from decoding a token or a file.
+func isTokenEncoding(encoding string) bool {
+	return slices.Contains(tokenViews, encoding)
+}
+
+func hasTokenView(viewLabel string) bool {
+	return slices.ContainsFunc(tokenViews, func(view string) bool { return strings.Contains(viewLabel, view) })
+}
+
 // cutAnchor reports whether a match may only be one because the text was cut there.
-func (s *Scanner) cutAnchor(rule string, span MatchSpan) bool {
-	return s.anchoredRules[rule] && !slices.ContainsFunc(tokenViews, func(view string) bool { return strings.Contains(span.ViewLabel, view) })
+func (s *Scanner) cutAnchor(rule string, span MatchSpan, fromToken bool) bool {
+	return s.anchoredRules[rule] && !fromToken && !hasTokenView(span.ViewLabel)
 }
 
 // wholeTexts yields the texts that sections were cut from, and then their decoded
@@ -943,7 +952,7 @@ func holdAnchors(ctx context.Context, cut map[string]bool, texts iter.Seq[string
 func (s *Scanner) dropCutDLPAnchors(ctx context.Context, matches []TextDLPMatch, texts iter.Seq[string]) []TextDLPMatch {
 	cut := make(map[string]bool)
 	for _, m := range matches {
-		if s.cutAnchor(m.PatternName, m.span) {
+		if s.cutAnchor(m.PatternName, m.span, m.fromToken) {
 			cut[m.PatternName] = true
 		}
 	}
@@ -957,14 +966,14 @@ func (s *Scanner) dropCutDLPAnchors(ctx context.Context, matches []TextDLPMatch,
 		return rules
 	})
 	return slices.DeleteFunc(matches, func(m TextDLPMatch) bool {
-		return s.cutAnchor(m.PatternName, m.span) && !held[m.PatternName]
+		return s.cutAnchor(m.PatternName, m.span, m.fromToken) && !held[m.PatternName]
 	})
 }
 
 func (s *Scanner) dropCutWordingAnchors(ctx context.Context, result ResponseScanResult, texts iter.Seq[string]) ResponseScanResult {
 	cut := make(map[string]bool)
 	for _, m := range slices.Concat(result.Matches, result.WarnedMatches) {
-		if s.cutAnchor(m.PatternName, m.span) {
+		if s.cutAnchor(m.PatternName, m.span, m.fromToken) {
 			cut[m.PatternName] = true
 		}
 	}
@@ -978,7 +987,9 @@ func (s *Scanner) dropCutWordingAnchors(ctx context.Context, result ResponseScan
 		}
 		return rules
 	})
-	drop := func(m ResponseMatch) bool { return s.cutAnchor(m.PatternName, m.span) && !held[m.PatternName] }
+	drop := func(m ResponseMatch) bool {
+		return s.cutAnchor(m.PatternName, m.span, m.fromToken) && !held[m.PatternName]
+	}
 	found := len(result.Matches)
 	result.Matches = slices.DeleteFunc(slices.Clone(result.Matches), drop)
 	result.WarnedMatches = slices.DeleteFunc(slices.Clone(result.WarnedMatches), drop)
@@ -1055,10 +1066,19 @@ func repeatedFindings(found []TextDLPMatch, wide TextDLPResult) []TextDLPMatch {
 	})
 }
 
+// prepareWrittenDLPText applies the same verified-image and official AWS doc
+// example preprocessing that scanTextForDLPDetectorsInner runs before pattern
+// matching, so whole-text passes neither false-block benign inputs nor miss
+// credentials split around a verified image data URL.
+func prepareWrittenDLPText(text string) string {
+	return redactOfficialAWSExampleCredentialsForDocs(exciseImagesRetainingDecodedForDLP(text))
+}
+
 // MatchTextAsWritten matches the core and the configured rules on a text as it is,
 // including whitespace-compacted plaintext, without decoding any of it. It has no
 // limit and takes a moment for megabytes.
 func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
+	text = prepareWrittenDLPText(text)
 	cleaned := normalize.ForDLP(text)
 	var lowered dlpLoweredBytes
 	lowered.add(cleaned)
@@ -1068,7 +1088,7 @@ func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
 			var dotLowered dlpLoweredBytes
 			dotLowered.add(dotless)
 			matches = append(matches, s.matchCoreDLPPatternsLowered(dotless, text, "subdomain", &dotLowered, nil)...)
-			matches = append(matches, s.matchDLPPatternsLowered(dotless, "subdomain", text, &dotLowered, textDLPNonCardPatterns)...)
+			matches = append(matches, s.matchDLPPatternsLowered(dotless, "subdomain", cleaned, &dotLowered, textDLPNonCardPatterns)...)
 		}
 	}
 	if compacted, offsets := compactTextDLPWhitespaceWithOffsets(cleaned); compacted != cleaned {
@@ -1078,13 +1098,31 @@ func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
 	return deduplicateMatches(matches)
 }
 
-// matchWholeText matches the rules on a whole text as it is. A match can be longer
-// than a section, and this takes a tenth of a second for 3 MB.
+// matchWholeText matches the non-card core and configured rules on a whole text
+// as it is written, including dot-collapsed and whitespace-compacted views. A
+// match can be longer than a section, or cross a JSON join dot or verified image.
 func (s *Scanner) matchWholeText(text string) []TextDLPMatch {
+	text = prepareWrittenDLPText(text)
 	cleaned := normalize.ForDLP(text)
 	var lowered dlpLoweredBytes
 	lowered.add(cleaned)
-	return s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPNonCardPatterns)
+	matches := append(
+		s.matchCoreDLPPatternsLowered(cleaned, text, "", &lowered, nil),
+		s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPNonCardPatterns)...,
+	)
+	if strings.Contains(cleaned, ".") {
+		if dotless := removeHostnameDots(cleaned); dotless != cleaned {
+			var dotLowered dlpLoweredBytes
+			dotLowered.add(dotless)
+			matches = append(matches, s.matchCoreDLPPatternsLowered(dotless, text, "subdomain", &dotLowered, nil)...)
+			matches = append(matches, s.matchDLPPatternsLowered(dotless, "subdomain", cleaned, &dotLowered, textDLPNonCardPatterns)...)
+		}
+	}
+	if compacted, offsets := compactTextDLPWhitespaceWithOffsets(cleaned); compacted != cleaned {
+		matches = append(matches, s.matchCoreDLPWhitespaceView(compacted, cleaned, offsets, nil)...)
+		matches = append(matches, s.matchDLPPatternsInWhitespaceView(compacted, cleaned, text, offsets, nil, nil)...)
+	}
+	return matches
 }
 
 // ScanJoinedTextForInjection is the wording counterpart of ScanJoinedTextForDLP.
@@ -1414,6 +1452,15 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 			if here[p]++; here[p] > counts[kind][p] {
 				counts[kind][p] = here[p]
 				all = append(all, m)
+			} else if m.fromToken || hasTokenView(m.span.ViewLabel) {
+				// Do not let an earlier cut-edge match shadow a token-decoded
+				// match of the same phrase before dropCutWordingAnchors runs.
+				for j := range all {
+					if all[j].PatternName == m.PatternName && all[j].MatchText == m.MatchText && !all[j].fromToken && !hasTokenView(all[j].span.ViewLabel) {
+						all[j] = m
+						break
+					}
+				}
 			}
 		}
 		return all

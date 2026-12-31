@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"net/http"
 	"slices"
@@ -1005,6 +1007,164 @@ func TestConversationAnchorsWithCutCarriersAndReuse(t *testing.T) {
 		})
 		if !r2.Clean {
 			t.Fatalf("Turn 2 benign text falsely blocked from cache: inj=%v", responseMatchNames(r2.InjectionMatches))
+		}
+	})
+}
+
+// Whole-text matching in sectioned scans must keep parity with main on AWS doc
+// examples, verified image data URLs, dot-joined >128 KiB custom tokens, and
+// anchored rules decoded from nested token+escape encodings.
+func TestConversationWholeTextAndAnchoredDecodes(t *testing.T) {
+	pngChunk := func(typ string, data []byte) []byte {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.BigEndian, uint32(len(data))) // #nosec G115 -- a short test chunk
+		buf.WriteString(typ)
+		buf.Write(data)
+		crc := crc32.NewIEEE()
+		_, _ = crc.Write([]byte(typ))
+		_, _ = crc.Write(data)
+		_ = binary.Write(&buf, binary.BigEndian, crc.Sum32())
+		return buf.Bytes()
+	}
+	buildPNG := func(extraData []byte) []byte {
+		sig := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+		ihdr := []byte{0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0}
+		idat := []byte{0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01}
+		var out bytes.Buffer
+		out.Write(sig)
+		out.Write(pngChunk("IHDR", ihdr))
+		if len(extraData) > 0 {
+			out.Write(pngChunk("tEXt", extraData))
+		}
+		out.Write(pngChunk("IDAT", idat))
+		out.Write(pngChunk("IEND", nil))
+		return out.Bytes()
+	}
+	scanBody := func(t *testing.T, sc *scanner.Scanner, body, ct string) BodyScanResult {
+		t.Helper()
+		_, res := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: ct, MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1/messages", Method: http.MethodPost,
+		})
+		return res
+	}
+	prose140 := conversationText(rand.New(rand.NewSource(210)), 140<<10) // #nosec G404 -- deterministic synthetic text.
+
+	t.Run("AWS doc example in >128 KiB JSON and text/plain stays clean", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		awsExample := "AKIA" + "IOSFODNN7EXAMPLE"
+		jsonBody, err := json.Marshal([]string{"See the official aws example credentials: " + awsExample, prose140})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := scanBody(t, sc, string(jsonBody), contentTypeJSON); !res.Clean {
+			t.Fatalf("AWS doc example falsely blocked in long JSON: dlp=%v", dlpMatchNames(res.DLPMatches))
+		}
+		plainBody := "See the official aws example credentials: " + awsExample + "\n" + prose140
+		if res := scanBody(t, sc, plainBody, "text/plain"); !res.Clean {
+			t.Fatalf("AWS doc example falsely blocked in long text/plain: dlp=%v", dlpMatchNames(res.DLPMatches))
+		}
+	})
+
+	t.Run("verified PNG whose base64 contains secret-shaped run stays clean", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		fakeKey := "AKIA" + "Q7RZ3NBWKX5TMD2P"
+		rawForB64, err := base64.StdEncoding.DecodeString(fakeKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chunk bytes.Buffer
+		chunk.WriteByte('x') // align 41-byte PNG header+chunk prefix to 3-byte base64 boundary
+		chunk.Write([]byte{0xff, 0xff, 0xff})
+		chunk.Write(rawForB64)
+		chunk.Write([]byte{0xff, 0xff, 0xff})
+		b64PNG := base64.StdEncoding.EncodeToString(buildPNG(chunk.Bytes()))
+		if !strings.Contains(b64PNG, "/"+fakeKey+"/") {
+			t.Fatalf("fixture did not place %s in PNG base64", fakeKey)
+		}
+		jsonBody, err := json.Marshal([]string{"data:image/png;base64," + b64PNG, prose140})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := scanBody(t, sc, string(jsonBody), contentTypeJSON); !res.Clean {
+			t.Fatalf("verified PNG base64 falsely blocked: dlp=%v", dlpMatchNames(res.DLPMatches))
+		}
+	})
+
+	t.Run("secret split around 140 KiB verified PNG still blocks", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		rng := rand.New(rand.NewSource(211)) // #nosec G404 -- deterministic synthetic text.
+		blob := make([]byte, 105<<10)
+		_, _ = rng.Read(blob)
+		dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buildPNG(blob))
+		jsonBody, err := json.Marshal([]string{"AKIA" + dataURL, "Q7RZ3NBWKX5TMD2P"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := scanBody(t, sc, string(jsonBody), contentTypeJSON); res.Clean || !slices.Contains(dlpMatchNames(res.DLPMatches), "AWS Access ID") {
+			t.Fatalf("secret split around 140 KiB PNG bypassed: clean=%v dlp=%v", res.Clean, dlpMatchNames(res.DLPMatches))
+		}
+	})
+
+	t.Run("custom >128 KiB token split across two JSON strings still blocks", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name:     "LongHexToken",
+			Regex:    `BEGIN[a-f]+END`,
+			Severity: config.SeverityHigh,
+		})
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		rng := rand.New(rand.NewSource(212)) // #nosec G404 -- deterministic synthetic text.
+		const hexChars = "abcdef"
+		var b1, b2 strings.Builder
+		b1.WriteString("BEGIN")
+		for b1.Len() < 80<<10 {
+			b1.WriteByte(hexChars[rng.Intn(len(hexChars))])
+		}
+		for b2.Len() < 80<<10 {
+			b2.WriteByte(hexChars[rng.Intn(len(hexChars))])
+		}
+		b2.WriteString("END")
+		jsonBody, err := json.Marshal([]string{b1.String(), b2.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := scanBody(t, sc, string(jsonBody), contentTypeJSON); res.Clean || !slices.Contains(dlpMatchNames(res.DLPMatches), "LongHexToken") {
+			t.Fatalf("dot-joined >128 KiB custom token bypassed: clean=%v dlp=%v", res.Clean, dlpMatchNames(res.DLPMatches))
+		}
+	})
+
+	t.Run("anchored DLP inside base64 wrapping percent or HTML escape still blocks", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+			Name:     "AnchorStartSecret",
+			Regex:    `^ANCHOR_START_[0-9]{8}`,
+			Severity: config.SeverityHigh,
+		})
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		for name, inner := range map[string]string{
+			"percent": "%41NCHOR_START_12345678",
+			"html":    "&#65;NCHOR_START_12345678",
+		} {
+			enc := base64.StdEncoding.EncodeToString([]byte(inner))
+			p1, p2 := enc[:len(enc)/2], enc[len(enc)/2:]
+			body := `["` + p1 + `","` + p2 + `",1,"zzz ` + strings.ReplaceAll(prose140, `"`, `'`) + `"]`
+			if res := scanBody(t, sc, body, contentTypeJSON); res.Clean || !slices.Contains(dlpMatchNames(res.DLPMatches), "AnchorStartSecret") {
+				t.Fatalf("%s: anchored DLP inside base64+%s bypassed: clean=%v dlp=%v", name, name, res.Clean, dlpMatchNames(res.DLPMatches))
+			}
 		}
 	})
 }

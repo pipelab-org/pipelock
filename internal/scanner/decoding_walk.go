@@ -81,20 +81,20 @@ type outboundDecodeOptions struct {
 }
 
 type outboundDecodeState struct {
-	out                        []decodedResult
-	queue                      []string
-	seen                       *decodeSeen
-	opts                       outboundDecodeOptions
-	consumed, limit, freeRoots int
-	complete                   bool
-	scratch                    [16]decodedResult
-	views                      []decodedResult
-	head, next                 int
-	loaded, charged            bool
+	out                                 []decodedResult
+	queue                               []string
+	seen                                *decodeSeen
+	opts                                outboundDecodeOptions
+	consumed, limit, freeRoots, outBase int
+	complete                            bool
+	scratch                             [16]decodedResult
+	views                               []decodedResult
+	head, next                          int
+	loaded, charged                     bool
 }
 
 func newOutboundDecodeState(out []decodedResult, queue []string, seen *decodeSeen, opts outboundDecodeOptions) outboundDecodeState {
-	return outboundDecodeState{out: out, queue: queue, seen: seen, opts: opts, limit: maxDecodeCandidates, freeRoots: len(queue), complete: true}
+	return outboundDecodeState{out: out, queue: queue, seen: seen, opts: opts, limit: maxDecodeCandidates, freeRoots: len(queue), outBase: len(out), complete: true}
 }
 
 func (s *outboundDecodeState) admit(d decodedResult) bool {
@@ -104,6 +104,7 @@ func (s *outboundDecodeState) admit(d decodedResult) bool {
 	if len(s.out) >= s.limit {
 		return false
 	}
+	d.fromToken = d.fromToken || isTokenEncoding(d.encoding)
 	s.seen.add(d.text)
 	s.out = append(s.out, d)
 	s.queue = append(s.queue, d.text)
@@ -130,8 +131,13 @@ func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 			s.complete = s.complete && stepComplete
 			s.charged, s.loaded, s.next = s.head < s.freeRoots, true, 0
 		}
+		parentFromToken := false
+		if idx := s.outBase + s.head - s.freeRoots; s.head >= s.freeRoots && idx >= 0 && idx < len(s.out) {
+			parentFromToken = s.out[idx].fromToken
+		}
 		for s.next < len(s.views) {
 			d := s.views[s.next]
+			d.fromToken = d.fromToken || parentFromToken || isTokenEncoding(d.encoding)
 			if s.opts.sources != nil {
 				d.source = s.opts.sources.add(s.queue[s.head], d.text, d.encoding)
 			}
@@ -168,6 +174,7 @@ func (s *outboundDecodeState) resume(prefix []decodedResult, credit int) ([]deco
 func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResult, seen *decodeSeen, opts outboundDecodeOptions) ([]decodedResult, bool) {
 	consumed := 0
 	freeRoots := len(queue)
+	outBase := len(out)
 	complete := true
 	limit := opts.candidates
 	if limit == 0 {
@@ -183,6 +190,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 		if len(out) >= limit {
 			return false
 		}
+		d.fromToken = d.fromToken || isTokenEncoding(d.encoding)
 		seen.add(d.text)
 		out = append(out, d)
 		queue = append(queue, d.text)
@@ -216,9 +224,11 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 			usedSlots:   len(out),
 		})
 		complete = complete && stepComplete
+		parentFromToken := head >= freeRoots && out[outBase+head-freeRoots].fromToken
 		charged := head < freeRoots
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for next, d := range views {
+			d.fromToken = d.fromToken || parentFromToken || isTokenEncoding(d.encoding)
 			if shortParent && len(d.text) >= opts.probe.minimum {
 				// Removing the short parent could move the child's first
 				// admission to a different path and alter recursive charges.
@@ -248,7 +258,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 					opts.pause.state = &outboundDecodeState{
 						out: slices.Clone(out), queue: slices.Clone(queue), seen: &seenCopy,
 						opts:     outboundDecodeOptions{includeURL: opts.includeURL, minPrefix: opts.minPrefix, withHTML: opts.withHTML, sources: opts.sources, compression: opts.compression},
-						consumed: consumed, limit: maxDecodeCandidates, freeRoots: freeRoots, complete: complete,
+						consumed: consumed, limit: maxDecodeCandidates, freeRoots: freeRoots, outBase: outBase, complete: complete,
 						views: slices.Clone(views), head: head, next: next, loaded: true, charged: charged,
 					}
 				}
