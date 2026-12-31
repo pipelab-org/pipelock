@@ -11,6 +11,7 @@ import (
 )
 
 type chainCLIReport struct {
+	PostureSignaturesChecked string `json:"posture_signatures_checked,omitempty"`
 	endproof.Report
 	Path               string `json:"path"`
 	Valid              bool   `json:"valid"`
@@ -52,7 +53,7 @@ func preferChainError(first, second error) error {
 	return first
 }
 
-func aggregateChainReports(reports []chainCLIReport, err error, directory, whole bool) any {
+func aggregateChainReports(reports []chainCLIReport, err error, directory, whole bool, postureChecked string) any {
 	valid := err == nil || isPrefixError(err)
 	proven := len(reports) > 0
 	for _, r := range reports {
@@ -89,10 +90,11 @@ func aggregateChainReports(reports []chainCLIReport, err error, directory, whole
 	}
 	return struct {
 		endproof.Report
-		Valid  bool             `json:"valid"`
-		Chains []chainCLIReport `json:"chains"`
-		Error  string           `json:"error,omitempty"`
-	}{report, valid, reports, chainErrorText(err)}
+		Valid                    bool             `json:"valid"`
+		Chains                   []chainCLIReport `json:"chains"`
+		Error                    string           `json:"error,omitempty"`
+		PostureSignaturesChecked string           `json:"posture_signatures_checked,omitempty"`
+	}{report, valid, reports, chainErrorText(err), postureChecked}
 }
 
 func chainErrorText(err error) string {

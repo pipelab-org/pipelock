@@ -19,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -212,6 +215,25 @@ func TestRunCoverageCertGenerate_RoundTrip(t *testing.T) {
 	}
 	if len(cert.Body.Sessions) == 0 {
 		t.Error("cert should summarize at least one session")
+	}
+	keyFilePQ, pin, _ := testsignedexport.Key(t, signedexport.CoverageCert)
+	opts.mldsaKeyFile = filepath.Join(t.TempDir(), "missing.key")
+	if err := runCoverageCertGenerate(cmd, opts); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing ML-DSA key: %v", err)
+	}
+	opts.mldsaKeyFile = keyFilePQ
+	if err := runCoverageCertGenerate(cmd, opts); err != nil {
+		t.Fatal(err)
+	}
+	paired, err := os.ReadFile(filepath.Clean(certFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(paired, data) {
+		t.Fatal("companion changed the classical artifact bytes")
+	}
+	if _, err := signedexport.CoverageCert.Verify(certFile, paired, pin); err != nil {
+		t.Fatal(err)
 	}
 }
 

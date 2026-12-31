@@ -297,6 +297,7 @@ func runAssessFinalize(runDir string, opts assessFinalizeOpts) error {
 			return
 		}
 		_ = os.Remove(filepath.Clean(manifestPath + signing.SigExtension))
+		_ = os.Remove(filepath.Clean(manifestPath + signing.SigExtension + signing.PartnerSigExtension))
 		if shouldEmitAttestation {
 			purgeAttestationArtifacts(cleanDir, artifacts)
 		}
@@ -380,16 +381,17 @@ func runAssessFinalize(runDir string, opts assessFinalizeOpts) error {
 			}
 
 			// Sign AFTER attestation includes all metadata (signer, badge hash).
-			sig, err := signing.SignFile(filepath.Join(cleanDir, "attestation.json"), signID.PrivKey)
-			if err != nil {
+			if _, err := signID.Key.SignFile(filepath.Join(cleanDir, "attestation.json"), ""); err != nil {
 				return cliutil.ExitCodeError(1, fmt.Errorf("signing attestation: %w", err))
 			}
-			sigPath := filepath.Join(cleanDir, "attestation.json"+signing.SigExtension)
-			if err := signing.SaveSignature(sig, sigPath); err != nil {
-				return cliutil.ExitCodeError(1, fmt.Errorf("saving attestation signature: %w", err))
+			signatures := []string{"attestation.json" + signing.SigExtension}
+			if signID.Key.Partner != nil {
+				signatures = append(signatures, signatures[0]+signing.PartnerSigExtension)
 			}
-			if err := recordArtifactHash(cleanDir, "attestation.json"+signing.SigExtension, artifacts); err != nil {
-				return cliutil.ExitCodeError(2, err)
+			for _, name := range signatures {
+				if err := recordArtifactHash(cleanDir, name, artifacts); err != nil {
+					return cliutil.ExitCodeError(2, err)
+				}
 			}
 		}
 	} else {
@@ -433,21 +435,18 @@ func runAssessFinalize(runDir string, opts assessFinalizeOpts) error {
 			return err
 		}
 
-		sig, err := signing.SignFile(manifestPath, signID.PrivKey)
-		if err != nil {
+		if _, err := signID.Key.SignFile(manifestPath, ""); err != nil {
 			return cliutil.ExitCodeError(1, fmt.Errorf("signing manifest: %w", err))
-		}
-		sigPath := manifestPath + signing.SigExtension
-		if err := signing.SaveSignature(sig, sigPath); err != nil {
-			return cliutil.ExitCodeError(1, fmt.Errorf("saving signature: %w", err))
 		}
 		manifestSigned = true
 	} else {
 		// --unsigned is an explicit opt-out. Remove any stale detached
 		// signature before publishing the new unsigned manifest so file
 		// presence cannot misrepresent the operator's choice.
-		if err := removeStaleSignature(manifestPath + signing.SigExtension); err != nil {
-			return cliutil.ExitCodeError(1, err)
+		for _, stale := range []string{manifestPath + signing.SigExtension, manifestPath + signing.SigExtension + signing.PartnerSigExtension} {
+			if err := removeStaleSignature(stale); err != nil {
+				return cliutil.ExitCodeError(1, err)
+			}
 		}
 		if err := writeManifest(manifestPath, &manifest); err != nil {
 			return err
@@ -573,7 +572,12 @@ func rewriteFinalizedArtifacts(cleanDir string, a *Assessment, hasAssess bool, a
 }
 
 func purgeAttestationArtifacts(cleanDir string, artifacts map[string]string) {
-	for _, name := range []string{"attestation.json", "attestation.json" + signing.SigExtension, "badge.svg"} {
+	for _, name := range []string{
+		"attestation.json",
+		"attestation.json" + signing.SigExtension,
+		"attestation.json" + signing.SigExtension + signing.PartnerSigExtension,
+		"badge.svg",
+	} {
 		_ = os.Remove(filepath.Clean(filepath.Join(cleanDir, name)))
 		delete(artifacts, name)
 	}
@@ -887,7 +891,7 @@ func recordArtifactHash(cleanDir, name string, artifacts map[string]string) erro
 // attestation and a signed manifest are being produced.
 type signingIdentity struct {
 	AgentName string
-	PrivKey   ed25519.PrivateKey
+	Key       signing.SigningKey
 	PubKey    ed25519.PublicKey
 }
 
@@ -933,7 +937,14 @@ func loadSigningIdentity(opts assessFinalizeOpts) (*signingIdentity, error) {
 	if !ok || !bytes.Equal(derivedPub, pubKey) {
 		return nil, fmt.Errorf("loading key pair for agent %q: private and public keys do not match", agentName)
 	}
-	return &signingIdentity{AgentName: agentName, PrivKey: privKey, PubKey: pubKey}, nil
+	key, err := ks.LoadSigningKey(agentName)
+	if err != nil {
+		return nil, err
+	}
+	if !key.Ed25519.Equal(privKey) {
+		return nil, fmt.Errorf("the key pair for agent %q changed while it was read", agentName)
+	}
+	return &signingIdentity{AgentName: agentName, Key: key, PubKey: pubKey}, nil
 }
 
 // resolveAssessSigningAgent picks the signing identity. An explicit --agent

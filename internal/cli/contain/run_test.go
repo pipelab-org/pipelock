@@ -18,6 +18,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -593,6 +596,26 @@ func TestEmitContainRunPosture_WritesSignedProof(t *testing.T) {
 	}
 	if launch.ArgvSHA256 == "" || launch.EnvSHA256 == "" {
 		t.Fatalf("launch evidence missing privacy-preserving hashes: %+v", launch)
+	}
+	cfgLoaded.Containment.PostureMLDSAKeyFile = filepath.Join(dir, "missing.key")
+	if _, err := emitContainRunPosture(cfgLoaded, nil, outDir, env, []string{"claude"}); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing ML-DSA key: %v", err)
+	}
+	cfgLoaded.Containment.PostureMLDSAKeyFile = filepath.Join(dir, "posture.key")
+	pin, err := pqsig.GenerateKeyFile(cfgLoaded.Containment.PostureMLDSAKeyFile, string(signedexport.Posture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emission, err = emitContainRunPosture(cfgLoaded, nil, outDir, env, []string{"claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(filepath.Clean(emission.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signedexport.Posture.Verify(emission.path, data, pin); err != nil {
+		t.Fatal(err)
 	}
 }
 

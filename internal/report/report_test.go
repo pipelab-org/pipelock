@@ -734,7 +734,7 @@ func TestWriteBundle_WithSign(t *testing.T) {
 		t.Fatalf("key generation error: %v", err)
 	}
 
-	if err := WriteBundle(dir, r, priv); err != nil {
+	if err := WriteBundle(dir, r, &signing.SigningKey{Ed25519: priv}); err != nil {
 		t.Fatalf("WriteBundle error: %v", err)
 	}
 
@@ -1078,7 +1078,7 @@ func TestWriteBundle_VerifyKeyTypes(t *testing.T) {
 		t.Fatalf("key generation: %v", err)
 	}
 
-	if err := WriteBundle(dir, r, priv); err != nil {
+	if err := WriteBundle(dir, r, &signing.SigningKey{Ed25519: priv}); err != nil {
 		t.Fatalf("WriteBundle with ed25519 key: %v", err)
 	}
 }
@@ -1480,7 +1480,7 @@ func TestWriteBundle_CleansStaleSig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("key gen: %v", err)
 	}
-	if err := WriteBundle(dir, r, priv); err != nil {
+	if err := WriteBundle(dir, r, &signing.SigningKey{Ed25519: priv}); err != nil {
 		t.Fatalf("WriteBundle (signed): %v", err)
 	}
 	sigPath := filepath.Join(dir, fileManifest+signing.SigExtension)

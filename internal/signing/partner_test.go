@@ -1,0 +1,381 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package signing
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+)
+
+const testSigner = "signer"
+
+func partnerStore(t *testing.T) *Keystore {
+	t.Helper()
+	ks := NewKeystore(t.TempDir())
+	if _, err := ks.GenerateAgent(testSigner); err != nil {
+		t.Fatal(err)
+	}
+	return ks
+}
+
+func addPartner(t *testing.T, ks *Keystore) {
+	t.Helper()
+	if created, err := ks.AddPartner(testSigner); err != nil || !created {
+		t.Fatalf("AddPartner = %v, %v", created, err)
+	}
+}
+
+func signedFile(t *testing.T, ks *Keystore) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, path, ""); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func check(t *testing.T, ks *Keystore, path string) error {
+	t.Helper()
+	key, err := ks.ResolveVerifyKey(testSigner)
+	if err != nil {
+		return err
+	}
+	_, err = key.LoadAndVerifyFile(path, "")
+	return err
+}
+
+func TestPartnerRequiresBothSignatures(t *testing.T) {
+	ks := partnerStore(t)
+	path := signedFile(t, ks)
+	if err := check(t, ks, path); err != nil {
+		t.Fatalf("Ed25519 only: %v", err)
+	}
+	if _, err := os.Lstat(path + SigExtension + PartnerSigExtension); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an agent without an ML-DSA key wrote a second signature: %v", err)
+	}
+
+	before, err := ks.LoadPublicKey(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addPartner(t, ks)
+	if created, err := ks.AddPartner(testSigner); err != nil || created {
+		t.Fatalf("second AddPartner = %v, %v", created, err)
+	}
+	if after, err := ks.LoadPublicKey(testSigner); err != nil || !after.Equal(before) {
+		t.Fatalf("adding a partner changed the Ed25519 key: %v", err)
+	}
+	if err := check(t, ks, path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a file signed before the partner existed: %v", err)
+	}
+	algorithms, err := ks.SignFile(testSigner, path, "")
+	if err != nil || algorithms != "ed25519 and ml-dsa-87" {
+		t.Fatalf("SignFile = %q, %v", algorithms, err)
+	}
+	if err := check(t, ks, path); err != nil {
+		t.Fatal(err)
+	}
+
+	second := path + SigExtension + PartnerSigExtension
+	good, err := os.ReadFile(second) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := partnerStore(t)
+	addPartner(t, other)
+	foreign, err := os.ReadFile(signedFile(t, other) + SigExtension + PartnerSigExtension) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"empty": nil, "another signer": foreign, "damaged": []byte(strings.Replace(string(good), string(good[80:84]), "AAAA", 1))} {
+		if err := os.WriteFile(second, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := check(t, ks, path); !errors.Is(err, pqsig.ErrSignature) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if err := os.WriteFile(second, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+SigExtension, []byte("AAAA\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t, ks, path); err == nil {
+		t.Fatal("the ML-DSA signature replaced the Ed25519 one")
+	}
+}
+
+func TestPartnerSurvivesARegeneratedKey(t *testing.T) {
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	old, err := ks.ResolveVerifyKey(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ks.ResolveVerifyKey(testSigner)
+	if err != nil || key.Partner == nil || key.Partner.Equal(old.Partner) {
+		t.Fatalf("regenerating dropped or reused the ML-DSA key: %v", err)
+	}
+	if err := check(t, ks, signedFile(t, ks)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Creating or force-regenerating an agent with a partner publishes both keys
+// together; a concurrent reader must never observe an Ed25519-only state.
+func TestGenerateWithPartnerIsNeverObservedEd25519Only(t *testing.T) {
+	ks := NewKeystore(t.TempDir())
+	const agent = "atomic-partner"
+	done := make(chan error, 1)
+	go func() {
+		if _, err := ks.GenerateAgentWithPartner(agent); err != nil {
+			done <- err
+			return
+		}
+		for range 15 {
+			if _, err := ks.ForceGenerateAgentWithPartner(agent); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("generate with partner: %v", err)
+			}
+			key, err := ks.ResolveVerifyKey(agent)
+			if err != nil || key.Partner == nil {
+				t.Fatalf("final ResolveVerifyKey = %+v, %v", key, err)
+			}
+			return
+		default:
+		}
+		if key, err := ks.ResolveVerifyKey(agent); err == nil && key.Partner == nil {
+			t.Fatal("observed Ed25519-only verify key during Generate/ForceGenerateAgentWithPartner")
+		}
+		if key, err := ks.LoadSigningKey(agent); err == nil && key.Partner == nil {
+			t.Fatal("observed Ed25519-only signing key during Generate/ForceGenerateAgentWithPartner")
+		}
+	}
+}
+
+func TestTrustedPartner(t *testing.T) {
+	owner, verifier := partnerStore(t), NewKeystore(t.TempDir())
+	addPartner(t, owner)
+	path := signedFile(t, owner)
+	if err := verifier.TrustKey(testSigner, owner.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	second := path + SigExtension + PartnerSigExtension
+	if err := os.Rename(second, second+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t, verifier, path); err != nil {
+		t.Fatalf("a verifier that pins only Ed25519: %v", err)
+	}
+	if err := verifier.TrustKeys(testSigner, owner.PublicKeyPath(testSigner), owner.PartnerPublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t, verifier, path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pinned partner, missing signature: %v", err)
+	}
+	if err := os.Rename(second+".aside", second); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t, verifier, path); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := verifier.ListTrusted(); err != nil || len(names) != 1 {
+		t.Fatalf("trusted agents = %q, %v", names, err)
+	}
+}
+
+// A failed command must not leave the agent trusted on one key.
+func TestTrustKeysWritesNothingOnBadInput(t *testing.T) {
+	owner := partnerStore(t)
+	addPartner(t, owner)
+	ed, pq := owner.PublicKeyPath(testSigner), owner.PartnerPublicKeyPath(testSigner)
+	missing := filepath.Join(t.TempDir(), "missing")
+	for name, args := range map[string][3]string{
+		"bad name": {"..", ed, pq}, "no Ed25519 file": {testSigner, missing, pq}, "no ML-DSA file": {testSigner, ed, missing},
+		"empty ML-DSA path": {testSigner, ed, ""}, "swapped": {testSigner, pq, ed}, "Ed25519 twice": {testSigner, ed, ed},
+	} {
+		verifier := NewKeystore(t.TempDir())
+		if err := verifier.TrustKeys(args[0], args[1], args[2]); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+		if names, err := verifier.ListTrusted(); err != nil || len(names) != 0 {
+			t.Fatalf("%s left %q trusted, %v", name, names, err)
+		}
+	}
+}
+
+// Regenerating swaps the agent's directory. A reader must see one key or the
+// other, never an Ed25519 key that seems to have no partner.
+func TestReadingDuringRegenerationNeverDropsThePartner(t *testing.T) {
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	done := make(chan error, 1)
+	go func() {
+		for range 25 {
+			if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	reads := 0
+	for {
+		select {
+		case err := <-done:
+			if err != nil || reads == 0 {
+				t.Fatalf("%d reads, regeneration: %v", reads, err)
+			}
+			return
+		default:
+		}
+		if key, err := ks.ResolveVerifyKey(testSigner); err == nil {
+			reads++
+			if key.Partner == nil {
+				t.Fatal("the ML-DSA requirement disappeared during a swap")
+			}
+		}
+		if key, err := ks.LoadSigningKey(testSigner); err == nil && key.Partner == nil {
+			t.Fatal("signed with one key during a swap")
+		}
+	}
+}
+
+func TestSigningWithoutAPartnerRemovesAnOldSecondSignature(t *testing.T) {
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	path := signedFile(t, ks)
+	plain := partnerStore(t)
+	if _, err := plain.SignFile(testSigner, path, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path + SigExtension + PartnerSigExtension); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old signature: %v", err)
+	}
+}
+
+func TestDamagedPartnerIsNeverNoPartner(t *testing.T) {
+	ks := partnerStore(t)
+	path := signedFile(t, ks)
+	addPartner(t, ks)
+	public := ks.PartnerPublicKeyPath(testSigner)
+	private := filepath.Join(filepath.Dir(public), partnerPrivateFile)
+	for _, data := range []string{"", "zz"} {
+		if err := os.WriteFile(public, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := check(t, ks, path); !errors.Is(err, pqsig.ErrKey) {
+			t.Fatalf("damaged public key: %v", err)
+		}
+		if _, err := ks.SignFile(testSigner, path, ""); err == nil {
+			t.Fatal("signed with a damaged public key")
+		}
+		if _, err := ks.AddPartner(testSigner); err == nil {
+			t.Fatal("replaced a damaged public key")
+		}
+	}
+	other := partnerStore(t)
+	addPartner(t, other)
+	foreign, err := os.ReadFile(other.PartnerPublicKeyPath(testSigner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(public, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, path, ""); err == nil {
+		t.Fatal("signed with halves that don't match")
+	}
+	// An interrupted AddPartner leaves only the private half. The agent still
+	// works, and trying again completes the same key.
+	if err := os.Remove(public); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(t, ks, signedFile(t, ks)); err != nil {
+		t.Fatal(err)
+	}
+	addPartner(t, ks)
+	if err := check(t, ks, signedFile(t, ks)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, path, ""); err == nil || !strings.Contains(err.Error(), "incomplete key") {
+		t.Fatalf("missing private half: %v", err)
+	}
+}
+
+func TestPartnerErrors(t *testing.T) {
+	ks := partnerStore(t)
+	if _, err := ks.AddPartner("nobody"); err == nil {
+		t.Fatal("added a partner to no agent")
+	}
+	if _, err := ks.ResolveVerifyKey("nobody"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := ks.SignFile("nobody", "x", ""); err == nil {
+		t.Fatal("signed as no agent")
+	}
+	if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "missing"), ""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := (VerifyKey{}).VerifyBytes(nil, signedFile(t, ks)+SigExtension); err == nil {
+		t.Fatal("an empty key verified something")
+	}
+	// An empty SigningKey must return an error without touching an existing .sig.mldsa.
+	addPartner(t, ks)
+	signed := signedFile(t, ks)
+	second := signed + SigExtension + PartnerSigExtension
+	if _, err := (SigningKey{}).SignFile(signed, ""); err == nil {
+		t.Fatal("empty SigningKey succeeded")
+	}
+	if _, err := os.Lstat(second); err != nil {
+		t.Fatalf("failed SignFile removed existing ML-DSA signature: %v", err)
+	}
+	// A damaged own agent (missing id_ed25519.pub while id_mldsa87.pub exists) must
+	// never fall through to an Ed25519-only trusted key of the same name.
+	fallback := partnerStore(t)
+	addPartner(t, fallback)
+	other := partnerStore(t)
+	if err := fallback.TrustKey(testSigner, other.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(fallback.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := fallback.ResolveVerifyKey(testSigner); err == nil {
+		t.Fatalf("damaged own agent with partner fell through to trusted key: %+v", key)
+	}
+	// The public half is written last. A leftover private half, with both
+	// public files gone, is the same incomplete agent and must not verify
+	// as the trusted Ed25519-only key.
+	if err := os.Remove(fallback.PartnerPublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := fallback.ResolveVerifyKey(testSigner); err == nil {
+		t.Fatalf("leftover ML-DSA private key fell through to trusted key: %+v", key)
+	}
+}

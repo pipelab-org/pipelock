@@ -22,6 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	conductorcore "github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
@@ -265,7 +268,7 @@ func TestRunFleetReportWritesVerifiedEnvelope(t *testing.T) {
 	cmd.SetContext(context.Background())
 	var stdout bytes.Buffer
 	cmd.SetOut(&stdout)
-	err = runFleetReport(cmd, fleetReportOptions{
+	opts := fleetReportOptions{
 		storageDir:       dir,
 		orgID:            "org-main",
 		fleetID:          "prod",
@@ -279,8 +282,8 @@ func TestRunFleetReportWritesVerifiedEnvelope(t *testing.T) {
 		conductorVersion: "v2.8.0-test",
 		licenseCRLFile:   "",
 		signingKeyID:     "override-report-key",
-	})
-	if err != nil {
+	}
+	if err := runFleetReport(cmd, opts); err != nil {
 		t.Fatalf("runFleetReport() error = %v", err)
 	}
 	if !strings.Contains(stdout.String(), "fleet receipt report written") || !strings.Contains(stdout.String(), "total_actions: 1") {
@@ -307,6 +310,35 @@ func TestRunFleetReportWritesVerifiedEnvelope(t *testing.T) {
 	}
 	if verified.Statement.Predicate.ReportID == "" || verified.Statement.Predicate.Summary.TotalActions != 1 {
 		t.Fatalf("verified predicate = %+v", verified.Statement.Predicate)
+	}
+	keyFilePQ, pin, _ := testsignedexport.Key(t, signedexport.FleetReport)
+	opts.mldsaKeyFile = filepath.Join(t.TempDir(), "missing.key")
+	if err := runFleetReport(cmd, opts); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing ML-DSA key: %v", err)
+	}
+	opts.mldsaKeyFile = keyFilePQ
+	if err := runFleetReport(cmd, opts); err != nil {
+		t.Fatal(err)
+	}
+	paired, err := os.ReadFile(filepath.Clean(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Report generation stamps the current time. Compare serialization of
+	// the same envelope, since independently generated report bytes differ.
+	if err := json.Unmarshal(paired, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	baseline := filepath.Join(dir, "classical.json")
+	if err := writeFleetReportEnvelope(baseline, envelope, nil); err != nil {
+		t.Fatal(err)
+	}
+	classical, err := os.ReadFile(filepath.Clean(baseline))
+	if err != nil || !bytes.Equal(paired, classical) {
+		t.Fatalf("companion changed the classical artifact bytes: %v", err)
+	}
+	if _, err := signedexport.FleetReport.Verify(outPath, paired, pin); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -449,7 +481,7 @@ func TestRunFleetReportPropagatesWriteFailure(t *testing.T) {
 }
 
 func TestWriteFleetReportEnvelopeRejectsUnmarshalableEnvelope(t *testing.T) {
-	err := writeFleetReportEnvelope(filepath.Join(t.TempDir(), "out.json"), map[string]any{"bad": make(chan int)})
+	err := writeFleetReportEnvelope(filepath.Join(t.TempDir(), "out.json"), map[string]any{"bad": make(chan int)}, nil)
 	if err == nil || !strings.Contains(err.Error(), "marshal fleet report envelope") {
 		t.Fatalf("writeFleetReportEnvelope(unmarshalable) error = %v, want marshal error", err)
 	}

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -86,6 +89,29 @@ func TestPostureEmitCmdSuccess(t *testing.T) {
 	}
 	if !strings.Contains(string(mdData), "# Pipelock Posture Proof") {
 		t.Fatalf("proof.md missing header, got: %s", mdData)
+	}
+	keyFilePQ, pin, _ := testsignedexport.Key(t, signedexport.Posture)
+	for _, keyPath := range []string{filepath.Join(t.TempDir(), "missing.key"), keyFilePQ} {
+		cmd := postureEmitCmd()
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetArgs([]string{"--config", cfgPath, "--output", outDir, "--" + signedexport.KeyFlag, keyPath})
+		err := cmd.Execute()
+		if keyPath != keyFilePQ {
+			if err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+				t.Fatalf("missing ML-DSA key: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(proofPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := signedexport.Posture.Verify(proofPath, data, pin); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

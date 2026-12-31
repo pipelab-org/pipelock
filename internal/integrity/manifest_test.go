@@ -25,19 +25,19 @@ func TestLoadVerifiedSignatureBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "manifest.json")
-	if _, err := LoadVerified(path, pub); err == nil || !strings.Contains(err.Error(), "reading manifest") {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil || !strings.Contains(err.Error(), "reading manifest") {
 		t.Fatalf("missing manifest: %v", err)
 	}
 	if err := os.WriteFile(path, []byte(`{"version":1,"files":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadVerified(path, pub); err == nil {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil {
 		t.Fatal("missing signature accepted")
 	}
 	if err := signing.SaveSignature(ed25519.Sign(priv, []byte("other")), path+signing.SigExtension); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadVerified(path, pub); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("wrong signature: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
@@ -47,7 +47,7 @@ func TestLoadVerifiedSignatureBoundaries(t *testing.T) {
 	if err := signing.SaveSignature(ed25519.Sign(priv, data), path+signing.SigExtension); err != nil {
 		t.Fatal(err)
 	}
-	if manifest, err := LoadVerified(path, pub); err != nil || manifest.Version != ManifestVersion {
+	if manifest, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err != nil || manifest.Version != ManifestVersion {
 		t.Fatalf("valid signature: %+v, %v", manifest, err)
 	}
 }

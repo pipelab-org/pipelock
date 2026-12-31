@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 func TestResetAuthorityCommandsMintInspectAndCancel(t *testing.T) {
@@ -406,5 +408,59 @@ func TestResetInspectAndRevokeRejectUntrustedFilesystemState(t *testing.T) {
 				t.Fatalf("revoke accepted %s path", test.name)
 			}
 		})
+	}
+}
+
+func TestResetMintAndInspectWithTwoSignatures(t *testing.T) {
+	dir := t.TempDir()
+	run := func(cmd *cobra.Command, args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	key := newResetAuthorityKey(t, dir)
+	public := filepath.Join(dir, "authority.pub")
+	if _, err := run(keyExportPublicCmd(), "--key", key, "--out", public); err != nil {
+		t.Fatal(err)
+	}
+	mldsaKey, mldsaPublic := filepath.Join(dir, "mldsa.json"), filepath.Join(dir, "mldsa.pub")
+	pin, err := run(keyGenerateMLDSACmd(), "--purpose", "mcp-reset-authority", "--out", mldsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mldsaPublic, []byte(pin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mint := func(name string, extra ...string) (string, error) {
+		path := filepath.Join(dir, name)
+		_, err := run(resetMintCmd(), append([]string{"--key", key, "--kind", "drift", "--target", "mcp://fixture", "--instance", strings.Repeat("a", 32), "--out", path}, extra...)...)
+		return path, err
+	}
+	both, err := mint("both", "--mldsa-key", mldsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := mint("one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(resetInspectCmd(), "--file", both, "--public-key-file", public, "--mldsa-public-key-file", mldsaPublic); err != nil || !strings.Contains(out, "Ed25519 and ML-DSA-87") {
+		t.Fatalf("inspect both: %q, %v", out, err)
+	}
+	if out, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public); err != nil || strings.Contains(out, "ML-DSA") {
+		t.Fatalf("inspect one: %q, %v", out, err)
+	}
+	if _, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public, "--mldsa-public-key-file", mldsaPublic); err == nil {
+		t.Fatal("inspect accepted a delegation without the required ML-DSA signature")
+	}
+	wrong := filepath.Join(dir, "wrong.json")
+	if _, err := run(keyGenerateMLDSACmd(), "--purpose", "receipt-signing", "--out", wrong); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mint("wrong-purpose", "--mldsa-key", wrong); err == nil {
+		t.Fatal("minted with a key made for another purpose")
 	}
 }

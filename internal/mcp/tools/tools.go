@@ -30,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -199,6 +200,8 @@ type ToolScanConfig struct {
 	// ListenerDriftResetAuthorityPublicKey is the configured public half of an
 	// mcp-reset-authority key. The private half stays outside the proxy.
 	ListenerDriftResetAuthorityPublicKey ed25519.PublicKey
+	// ListenerDriftResetAuthorityMLDSAKey, when set, must also have signed.
+	ListenerDriftResetAuthorityMLDSAKey *pqsig.PublicKey
 	// ListenerDriftResetTarget is the stable identity a delegation must bind.
 	ListenerDriftResetTarget string
 	Action                   string // warn, block

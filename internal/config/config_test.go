@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/datalabel"
 	"github.com/luckyPipewrench/pipelock/internal/emitformat"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"gopkg.in/yaml.v3"
 )
@@ -5791,6 +5793,32 @@ func TestValidate_MCPToolScanningListenerDriftResetAuthority(t *testing.T) {
 	}
 	if !bytes.Equal(valid.MCPToolScanning.ListenerDriftResetAuthorityPublicKey, publicKey) {
 		t.Fatal("validated listener reset authority did not pin the parsed public key")
+	}
+	mldsaPath := filepath.Join(t.TempDir(), "reset-authority.mldsa.pub")
+	mldsaPublic, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "key.json"), "mcp-reset-authority")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mldsaPath, []byte(mldsaPublic+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dual := valid.Clone()
+	dual.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = mldsaPath
+	if err := dual.Validate(); err != nil || dual.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey == nil {
+		t.Fatalf("ML-DSA reset key not pinned: %v", err)
+	}
+	reloaded := ValidateReload(dual, valid)
+	if !slices.ContainsFunc(reloaded, func(w ReloadWarning) bool {
+		return w.Field == "mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file"
+	}) {
+		t.Fatalf("removing the ML-DSA reset key gave no reload warning: %+v", reloaded)
+	}
+	for _, bad := range []string{malformedKeyPath, filepath.Join(t.TempDir(), "missing")} {
+		broken := valid.Clone()
+		broken.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = bad
+		if err := broken.Validate(); err == nil {
+			t.Fatalf("accepted an unusable ML-DSA reset key %q", bad)
+		}
 	}
 	cloned := valid.Clone()
 	cloned.MCPToolScanning.ListenerDriftResetAuthorityPublicKey[0] ^= 0xff
@@ -17397,5 +17425,32 @@ func TestRemovedVolumeSpikeRatioField(t *testing.T) {
 				t.Fatalf("Load error = %q, want substring %q", err.Error(), tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestToolProvenanceMLDSAKeys(t *testing.T) {
+	public, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "key.json"), "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(keys ...string) *Config {
+		cfg := Defaults()
+		cfg.MCPToolProvenance.Enabled = true
+		cfg.MCPToolProvenance.Action = ActionBlock
+		cfg.MCPToolProvenance.TrustedMLDSAKeys = keys
+		return cfg
+	}
+	if err := with(public).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, keys := range [][]string{{"not-hex"}, {""}, {public, public}} {
+		if err := with(keys...).Validate(); err == nil {
+			t.Errorf("accepted %.20q", keys)
+		}
+	}
+	if warnings := ValidateReload(with(public), with()); !slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
+		return w.Field == "mcp_tool_provenance.trusted_mldsa_keys"
+	}) {
+		t.Errorf("removing the keys gave no reload warning: %+v", warnings)
 	}
 }

@@ -88,6 +88,26 @@ mcp_binary_integrity:
   trusted_signer: release
 ```
 
+A signer can also have an ML-DSA-87 key, which protects the signature if Ed25519
+is broken by a quantum computer. Add one, then sign the manifest again:
+
+```sh
+pipelock keygen release --mldsa
+pipelock mcp integrity manifest sign \
+  --manifest /etc/pipelock/binary-manifest.json --signer release
+```
+
+The second signature goes in `<signature_path>.mldsa`. A keystore that has the
+signer's ML-DSA key requires both signatures, and needs no change to the config.
+On another machine, pin both keys:
+
+```sh
+pipelock trust release /path/to/id_ed25519.pub --mldsa-key /path/to/id_mldsa87.pub
+```
+
+`pipelock sign`, `pipelock verify` and `pipelock integrity` use the same keys and
+follow the same rule.
+
 `signature_path` defaults to `<manifest_path>.sig`. Set `keystore` only when
 the runtime should use a non-default Pipelock keystore.
 

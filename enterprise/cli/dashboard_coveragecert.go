@@ -17,11 +17,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 
 	"github.com/spf13/cobra"
 
-	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/coveragecert"
 	"github.com/luckyPipewrench/pipelock/internal/coveragecertverify"
@@ -45,6 +46,7 @@ func coverageCertCmd() *cobra.Command {
 }
 
 type coverageCertGenerateOptions struct {
+	mldsaKeyFile          string
 	agent                 string
 	receiptDir            string
 	signingKeyFile        string
@@ -79,6 +81,7 @@ the Ed25519 private key specified by --signing-key.`,
 			return runCoverageCertGenerate(cmd, opts)
 		},
 	}
+	cmd.Flags().StringVar(&opts.mldsaKeyFile, signedexport.KeyFlag, "", "ML-DSA-87 private key file (requires --out)")
 	cmd.Flags().StringVar(&opts.agent, "agent", "", "agent identifier for the certificate")
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "",
 		"flight-recorder evidence directory holding action receipts")
@@ -104,6 +107,16 @@ the Ed25519 private key specified by --signing-key.`,
 }
 
 func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOptions) error {
+	if cmd.Flags().Changed(signedexport.KeyFlag) && opts.mldsaKeyFile == "" {
+		return fmt.Errorf("--%s requires a key file", signedexport.KeyFlag)
+	}
+	if opts.mldsaKeyFile != "" && (opts.outFile == "" || opts.outFile == "-") {
+		return fmt.Errorf("--%s requires a file path for --out", signedexport.KeyFlag)
+	}
+	companionKey, err := signedexport.CoverageCert.LoadSigner(opts.mldsaKeyFile)
+	if err != nil {
+		return err
+	}
 	windowStart, err := time.Parse(time.RFC3339, opts.windowStart)
 	if err != nil {
 		return fmt.Errorf("--window-start: %w", err)
@@ -128,10 +141,11 @@ func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOption
 	}
 	protected := map[string]string{
 		"the signing key":    opts.signingKeyFile,
+		signedexport.KeyFlag: opts.mldsaKeyFile,
 		"--license-crl-file": effectiveCoverageLicenseCRLFile(opts.licenseCRLFile),
 	}
 	maps.Copy(protected, cliutil.ExistingRegularFiles("receipt input", cleanDir))
-	if err := cliutil.RefuseOutputAliases(protected, map[string]string{"--out": opts.outFile}); err != nil {
+	if err := cliutil.RefuseOutputAliases(protected, signedexport.OutputPaths(opts.outFile, companionKey != nil)); err != nil {
 		return err
 	}
 
@@ -256,7 +270,7 @@ func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOption
 
 	if opts.outFile != "" {
 		cleanOut := filepath.Clean(opts.outFile)
-		if writeErr := atomicfile.Write(cleanOut, data, 0o600); writeErr != nil {
+		if writeErr := signedexport.CoverageCert.Write(cleanOut, data, companionKey); writeErr != nil {
 			return fmt.Errorf("--out: %w", writeErr)
 		}
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "coverage certificate written to %s\n", cleanOut)
@@ -399,6 +413,7 @@ func onlyControlRecordsDiffer(receipts []receipt.Receipt, agent string) bool {
 }
 
 type coverageCertVerifyOptions struct {
+	mldsaPin       string
 	certFile       string
 	trustedSigners []string
 	allowUnpinned  bool
@@ -422,6 +437,7 @@ for an explicit structural-only check whose signer is not trusted.`,
 			return runCoverageCertVerify(cmd, opts)
 		},
 	}
+	cmd.Flags().StringVar(&opts.mldsaPin, signedexport.PinFlag, "", signedexport.PinHelp)
 	cmd.Flags().StringVar(&opts.certFile, "cert", "", "coverage certificate JSON file")
 	cmd.Flags().StringArrayVar(&opts.trustedSigners, "trusted-signer", nil,
 		"trusted signing key as comma-separated kv pairs: "+
@@ -433,8 +449,12 @@ for an explicit structural-only check whose signer is not trusted.`,
 }
 
 func runCoverageCertVerify(cmd *cobra.Command, opts coverageCertVerifyOptions) error {
+	if cmd.Flags().Changed(signedexport.PinFlag) && opts.mldsaPin == "" {
+		return fmt.Errorf("--%s requires a nonempty pin", signedexport.PinFlag)
+	}
 	return coveragecertverify.Run(coveragecertverify.Options{
 		CertFile:       opts.certFile,
+		MLDSAPin:       opts.mldsaPin,
 		TrustedSigners: opts.trustedSigners,
 		AllowUnpinned:  opts.allowUnpinned,
 		Out:            cmd.OutOrStdout(),

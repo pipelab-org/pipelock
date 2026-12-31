@@ -1453,6 +1453,7 @@ func matchesLegacySecretSubstring(value string) bool {
 		strings.Contains(lower, "/.aws/") ||
 		strings.Contains(lower, "/id_rsa") ||
 		strings.Contains(lower, "/id_ed25519") ||
+		strings.Contains(lower, "/id_mldsa87") ||
 		strings.Contains(lower, "/kubeconfig") ||
 		strings.Contains(lower, "/etc/shadow") ||
 		strings.Contains(lower, "/etc/passwd") ||
@@ -1520,7 +1521,8 @@ func matchesSecretSegments(candidate string, hasPathSyntax, targetKey bool) bool
 				strings.HasPrefix(seg, ".env-") ||
 				strings.HasPrefix(seg, ".env_") ||
 				strings.HasPrefix(seg, "id_rsa") ||
-				strings.HasPrefix(seg, "id_ed25519")) {
+				strings.HasPrefix(seg, "id_ed25519") ||
+				strings.HasPrefix(seg, "id_mldsa87")) {
 			return true
 		}
 		if i+1 < len(segments) {

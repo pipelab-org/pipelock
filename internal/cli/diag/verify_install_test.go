@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	mcpintegrity "github.com/luckyPipewrench/pipelock/internal/mcp/integrity"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -1106,7 +1109,7 @@ func TestVerifyInstallCmd_BadSignKey(t *testing.T) {
 
 func TestWriteVerifyReportFile_BadPath(t *testing.T) {
 	report := VerifyReport{Version: "test"}
-	err := writeVerifyReportFile(report, "/nonexistent/dir/report.json")
+	err := writeVerifyReportFile(report, "/nonexistent/dir/report.json", nil)
 	if err == nil {
 		t.Fatal("expected error for bad path")
 	}
@@ -1353,5 +1356,81 @@ func TestCheckScanningPolicyExplainsActionOnly(t *testing.T) {
 		if got.Status != verifyStatusFail || strings.Contains(got.Detail, "disabled in config") == actionOnly {
 			t.Fatalf("action only %v: %+v", actionOnly, got)
 		}
+	}
+}
+
+func TestMLDSASavedInstallReport(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "report.key")
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	report := VerifyReport{Version: "test"}
+	if err := signVerifyReport(&report, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "report.json")
+	if err := writeVerifyReportFile(report, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	classical, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pin, key := testsignedexport.Key(t, signedexport.Install)
+	paired := filepath.Join(dir, "paired-report.json")
+	if err := writeVerifyReportFile(report, paired, key); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := os.ReadFile(filepath.Clean(paired))
+	if err != nil || !bytes.Equal(classical, signed) {
+		t.Fatalf("installation report bytes changed: %v", err)
+	}
+	if _, err := signedexport.Install.Verify(paired, signed, pin); err != nil {
+		t.Fatal(err)
+	}
+	testsignedexport.Check(t, signedexport.Install, path, func(pin string) (string, error) {
+		cmd := VerifyInstallCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		args := []string{"report", path, "--key", fmt.Sprintf("%x", pub), "--json"}
+		if pin != "" {
+			args = append(args, "--"+signedexport.PinFlag, pin)
+		}
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	})
+}
+
+func TestMLDSAInstallUnreadableKey(t *testing.T) {
+	cmd := VerifyInstallCmd()
+	missing := filepath.Join(t.TempDir(), "missing.key")
+	cmd.SetArgs([]string{"--sign", missing, "--output", filepath.Join(t.TempDir(), "report.json"), "--" + signedexport.KeyFlag, missing})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing key: %v", err)
+	}
+}
+
+// Without an ML-DSA key the report is written in place, so a path that can't be
+// renamed over, such as /dev/stdout, still works.
+func TestVerifyReportWithoutMLDSAKeyIsWrittenInPlace(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := writeVerifyReportFile(VerifyReport{}, link, nil); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Clean(target)); err != nil || len(data) == 0 {
+		t.Fatalf("the report didn't reach the linked file: %d bytes, %v", len(data), err)
 	}
 }

@@ -9,7 +9,6 @@
 package integrity
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -108,17 +107,13 @@ func Load(path string) (*Manifest, error) {
 }
 
 // LoadVerified parses the exact manifest bytes authenticated by its detached signature.
-func LoadVerified(path string, pubKey ed25519.PublicKey) (*Manifest, error) {
+func LoadVerified(path string, key signing.VerifyKey) (*Manifest, error) {
 	data, err := securefile.Read(path, securefile.Options{MaxBytes: maxManifestBytes, DisallowedPerms: securefile.DisallowGroupOrWorldWrite})
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest: %w", err)
 	}
-	sig, err := signing.LoadSignature(path + signing.SigExtension)
-	if err != nil {
+	if err := key.VerifyBytes(data, path+signing.SigExtension); err != nil {
 		return nil, err
-	}
-	if !ed25519.Verify(pubKey, data, sig) {
-		return nil, fmt.Errorf("signature verification failed")
 	}
 	return parseManifest(data)
 }

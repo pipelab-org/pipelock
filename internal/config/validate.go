@@ -41,6 +41,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/media"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -2693,6 +2694,7 @@ func (c *Config) validateMCPInputScanning() error {
 
 func (c *Config) validateMCPToolScanning(warnings *[]Warning) error {
 	c.MCPToolScanning.ListenerDriftResetAuthorityPublicKey = nil
+	c.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey = nil
 	c.MCPToolScanning.AcknowledgmentKeyBytes = nil
 	if err := validateMCPAcknowledgedFindings(c.MCPToolScanning.AcknowledgedFindings, c.MCPIdentities, time.Now().UTC()); err != nil {
 		return err
@@ -2755,7 +2757,8 @@ func (c *Config) validateMCPToolScanning(warnings *[]Warning) error {
 	resetFile := c.MCPToolScanning.ListenerDriftResetFile
 	resetKey := c.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile
 	resetTarget := c.MCPToolScanning.ListenerDriftResetTarget
-	if resetFile == "" && (resetKey != "" || resetTarget != "") {
+	resetMLDSAKey := c.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile
+	if resetFile == "" && (resetKey != "" || resetTarget != "" || resetMLDSAKey != "") {
 		return errors.New("mcp_tool_scanning listener drift reset authority requires listener_drift_reset_file")
 	}
 	if resetFile != "" {
@@ -2770,6 +2773,12 @@ func (c *Config) validateMCPToolScanning(warnings *[]Warning) error {
 			return errors.New("invalid mcp_tool_scanning listener_drift_reset_target")
 		}
 		c.MCPToolScanning.ListenerDriftResetAuthorityPublicKey = append([]byte(nil), publicKey...)
+		if resetMLDSAKey != "" {
+			c.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey, err = pqsig.LoadPublicKeyFile(resetMLDSAKey)
+			if err != nil {
+				return fmt.Errorf("load mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file: %w", err)
+			}
+		}
 	}
 	return nil
 }
@@ -5883,6 +5892,9 @@ func (c *Config) validateMCPToolProvenance() error {
 		// valid
 	default:
 		return fmt.Errorf("invalid mcp_tool_provenance.mode %q: must be pipelock, sigstore, or any", c.MCPToolProvenance.Mode)
+	}
+	if _, err := pqsig.ParseKeys(c.MCPToolProvenance.TrustedMLDSAKeys); err != nil {
+		return fmt.Errorf("mcp_tool_provenance.trusted_mldsa_keys: %w", err)
 	}
 	return nil
 }

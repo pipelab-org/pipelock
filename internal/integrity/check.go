@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 // ViolationType describes what integrity violation was found.
@@ -39,7 +41,7 @@ type Violation struct {
 }
 
 // alwaysExcluded are basenames that are always skipped during directory walks.
-var alwaysExcluded = []string{".git", DefaultManifestFile, DefaultManifestFile + ".sig"}
+var alwaysExcluded = []string{".git", DefaultManifestFile, DefaultManifestFile + ".sig", DefaultManifestFile + ".sig" + signing.PartnerSigExtension}
 
 // unrepresentableActual is the Actual value of a violation for an entry the
 // manifest cannot store.

@@ -203,7 +203,7 @@ func TestWorkspaceStatementBindingRejectsUnreadableAndMalformedFiles(t *testing.
 					t.Fatal(err)
 				}
 			}
-			if _, err := verifyWorkspaceStatementBinding(path, []byte("capsule"), pub); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if _, _, err := verifyWorkspaceStatementBinding(path, []byte("capsule"), pub, ""); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("binding error = %v, want %q", err, tt.want)
 			}
 		})

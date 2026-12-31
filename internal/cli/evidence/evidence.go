@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 
@@ -623,6 +625,7 @@ func resolveServeSessionResolved(location recorder.EvidenceLocation, explicit st
 // verify-cert subcommand: free offline verification of coverage certificates.
 
 type verifyCertOptions struct {
+	mldsaPin       string
 	certFile       string
 	trustedSigners []string
 	allowUnpinned  bool
@@ -650,6 +653,7 @@ signer is not trusted. The signer status is always reported.`,
 			return runVerifyCert(cmd, opts)
 		},
 	}
+	cmd.Flags().StringVar(&opts.mldsaPin, signedexport.PinFlag, "", signedexport.PinHelp)
 	cmd.Flags().StringVar(&opts.certFile, "cert", "", "coverage certificate JSON file")
 	cmd.Flags().StringArrayVar(&opts.trustedSigners, "trusted-signer", nil,
 		"trusted signing key as comma-separated kv pairs: "+
@@ -661,8 +665,12 @@ signer is not trusted. The signer status is always reported.`,
 }
 
 func runVerifyCert(cmd *cobra.Command, opts verifyCertOptions) error {
+	if cmd.Flags().Changed(signedexport.PinFlag) && opts.mldsaPin == "" {
+		return fmt.Errorf("--%s requires a nonempty pin", signedexport.PinFlag)
+	}
 	return coveragecertverify.Run(coveragecertverify.Options{
 		CertFile:       opts.certFile,
+		MLDSAPin:       opts.mldsaPin,
 		TrustedSigners: opts.trustedSigners,
 		AllowUnpinned:  opts.allowUnpinned,
 		Out:            cmd.OutOrStdout(),

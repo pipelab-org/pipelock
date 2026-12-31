@@ -5,7 +5,6 @@ package report
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,8 +33,8 @@ const (
 )
 
 // WriteBundle writes report.html, report.json, and manifest.json to dir.
-// If privKey is non-nil, also writes manifest.json.sig.
-func WriteBundle(dir string, r *Report, privKey ed25519.PrivateKey) error {
+// If key is non-nil, also signs the manifest.
+func WriteBundle(dir string, r *Report, key *signing.SigningKey) error {
 	if err := os.MkdirAll(filepath.Clean(dir), dirPermissions); err != nil {
 		return fmt.Errorf("creating bundle directory: %w", err)
 	}
@@ -88,16 +87,14 @@ func WriteBundle(dir string, r *Report, privKey ed25519.PrivateKey) error {
 	// Sign manifest if key provided; otherwise clean up stale signatures
 	// from a previous signed run in the same directory.
 	sigPath := manifestPath + signing.SigExtension
-	if privKey != nil {
-		sig, err := signing.SignFile(manifestPath, privKey)
-		if err != nil {
+	if key != nil {
+		if _, err := key.SignFile(manifestPath, sigPath); err != nil {
 			return fmt.Errorf("signing manifest: %w", err)
 		}
-		if err := signing.SaveSignature(sig, sigPath); err != nil {
-			return fmt.Errorf("saving signature: %w", err)
-		}
 	} else {
-		_ = os.Remove(sigPath) // best-effort cleanup of stale signature
+		// best-effort cleanup of stale signatures
+		_ = os.Remove(sigPath)
+		_ = os.Remove(sigPath + signing.PartnerSigExtension)
 	}
 
 	return nil

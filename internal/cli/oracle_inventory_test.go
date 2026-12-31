@@ -298,6 +298,7 @@ var oraclePathExclusions = map[string]string{
 	"test":                                    "evaluates scanner behavior using the supplied config",
 	"trust":                                   "imports a public key file",
 	"verify":                                  "verifies a detached signature over arbitrary file bytes",
+	"verify-install report":                   "verifies only the signatures on one saved installation report",
 	"verify-install":                          "checks deployment prerequisites and emits a posture report",
 	"vscode install":                          "passes the config path into the generated VS Code integration",
 	"zed install":                             "passes the config path into the generated Zed integration",

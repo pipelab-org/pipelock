@@ -86,15 +86,27 @@ func ValidateAgentName(name string) error {
 // GenerateAgent creates a new Ed25519 key pair for an agent.
 // Returns an error if keys already exist unless force is true.
 func (k *Keystore) GenerateAgent(name string) (ed25519.PublicKey, error) {
-	return k.generateAgent(name, false)
+	return k.generateAgent(name, false, false)
+}
+
+// GenerateAgentWithPartner creates a new Ed25519 key pair and its ML-DSA-87
+// partner together in one atomic directory publication.
+func (k *Keystore) GenerateAgentWithPartner(name string) (ed25519.PublicKey, error) {
+	return k.generateAgent(name, false, true)
 }
 
 // ForceGenerateAgent creates a new key pair, overwriting any existing keys.
 func (k *Keystore) ForceGenerateAgent(name string) (ed25519.PublicKey, error) {
-	return k.generateAgent(name, true)
+	return k.generateAgent(name, true, false)
 }
 
-func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, error) {
+// ForceGenerateAgentWithPartner overwrites any existing keys with a new Ed25519
+// key pair and ML-DSA-87 partner in one atomic directory publication.
+func (k *Keystore) ForceGenerateAgentWithPartner(name string) (ed25519.PublicKey, error) {
+	return k.generateAgent(name, true, true)
+}
+
+func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.PublicKey, error) {
 	if err := ValidateAgentName(name); err != nil {
 		return nil, err
 	}
@@ -161,6 +173,14 @@ func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, er
 		}
 		if err := writePair(stageDir, generatedPub, priv); err != nil {
 			return err
+		}
+		// Publishing replaces the whole directory. An agent that had an ML-DSA
+		// key (or requested one) gets both keys in the staged directory before
+		// publication, so readers never observe an Ed25519-only state.
+		if withPartner || partnerExistsIn(dir) {
+			if err := writePartner(stageDir); err != nil {
+				return err
+			}
 		}
 		if err := publishAgentDirectory(dir, stageDir, k.agentBackupDir(name)); err != nil {
 			return fmt.Errorf("publishing agent key pair: %w", err)
@@ -316,8 +336,12 @@ func (k *Keystore) LoadPrivateKey(name string) (ed25519.PrivateKey, error) {
 		}
 		return priv, err
 	}
-	return nil, fmt.Errorf("private key unavailable during concurrent key publication: %w", os.ErrNotExist)
+	return nil, fmt.Errorf("private key unavailable during %w: %w", errConcurrentPublication, os.ErrNotExist)
 }
+
+// errConcurrentPublication marks a key that is missing only because another
+// process is replacing it.
+var errConcurrentPublication = errors.New("concurrent key publication")
 
 // LoadPublicKey loads an agent's own public key from the keystore.
 func (k *Keystore) LoadPublicKey(name string) (ed25519.PublicKey, error) {
@@ -341,7 +365,7 @@ func (k *Keystore) LoadPublicKey(name string) (ed25519.PublicKey, error) {
 		}
 		return pub, err
 	}
-	return nil, fmt.Errorf("public key unavailable during concurrent key publication: %w", os.ErrNotExist)
+	return nil, fmt.Errorf("public key unavailable during %w: %w", errConcurrentPublication, os.ErrNotExist)
 }
 
 func (k *Keystore) agentBackupPending(name string) bool {

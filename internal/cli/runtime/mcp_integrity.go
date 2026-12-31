@@ -280,14 +280,6 @@ func signMCPIntegrityManifest(manifestPath, sigPath, signer, keystoreDir string)
 		return mcpIntegrityReport{}, err
 	}
 	ks := domsigning.NewKeystore(dir)
-	privKey, err := ks.LoadPrivateKey(signerName)
-	if err != nil {
-		return mcpIntegrityReport{}, fmt.Errorf("loading key for signer %q: %w", signerName, err)
-	}
-	sig, err := domsigning.SignFile(manifestPath, privKey)
-	if err != nil {
-		return mcpIntegrityReport{}, err
-	}
 	if sigPath == "" {
 		sigPath = manifestPath + domsigning.SigExtension
 	}
@@ -295,17 +287,24 @@ func signMCPIntegrityManifest(manifestPath, sigPath, signer, keystoreDir string)
 	if err != nil {
 		return mcpIntegrityReport{}, err
 	}
+	protected := map[string]string{
+		"the signer private key": keyPath,
+		"--manifest":             manifestPath,
+	}
+	if partnerPath := ks.PartnerPrivateKeyPath(signerName); fileExists(partnerPath) {
+		protected["the signer ML-DSA private key"] = partnerPath
+	}
 	if err := cliutil.RefuseOutputAliases(
+		protected,
 		map[string]string{
-			"the signer private key": keyPath,
-			"--manifest":             manifestPath,
+			"--sig":                                  sigPath,
+			"--sig" + domsigning.PartnerSigExtension: filepath.Clean(sigPath) + domsigning.PartnerSigExtension,
 		},
-		map[string]string{"--sig": sigPath},
 	); err != nil {
 		return mcpIntegrityReport{}, err
 	}
-	if err := domsigning.SaveSignature(sig, sigPath); err != nil {
-		return mcpIntegrityReport{}, err
+	if _, err := ks.SignFile(signerName, manifestPath, sigPath); err != nil {
+		return mcpIntegrityReport{}, fmt.Errorf("signing as %q: %w", signerName, err)
 	}
 	return mcpIntegrityReport{
 		OK:        true,
@@ -338,17 +337,22 @@ func verifyMCPIntegrityManifestSignature(manifestPath, sigPath, signer, keystore
 		return report, err
 	}
 	ks := domsigning.NewKeystore(dir)
-	pubKey, err := ks.ResolvePublicKey(signerName)
+	key, err := ks.ResolveVerifyKey(signerName)
 	if err != nil {
 		report.Reasons = append(report.Reasons, err.Error())
 		return report, err
 	}
-	if err := domsigning.VerifyFile(manifestPath, sigPath, pubKey); err != nil {
+	if _, err := key.LoadAndVerifyFile(manifestPath, sigPath); err != nil {
 		report.Reasons = append(report.Reasons, err.Error())
 		return report, cliutil.ExitCodeError(1, errMCPIntegrityViolation)
 	}
 	report.OK = true
 	return report, nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 func resolveMCPIntegritySigner(explicit string) (string, error) {

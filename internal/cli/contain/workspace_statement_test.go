@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	posturepkg "github.com/luckyPipewrench/pipelock/internal/posture"
 
@@ -431,6 +434,11 @@ func TestRunContainRun_KeyRotationBetweenLoadAndEmitUsesPreLaunchKey(t *testing.
 	postureDir := t.TempDir()
 	configDir := t.TempDir()
 	configPath, preLaunchPub := writeContainConfigWithSigningKey(t, configDir)
+	workspaceKey := filepath.Join(configDir, "workspace.key")
+	pin, err := pqsig.GenerateKeyFile(workspaceKey, string(signedexport.Workspace))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// A second key replaces the configured key file between preload and emit.
 	_, rotatedPriv, err := ed25519.GenerateKey(nil)
@@ -440,9 +448,15 @@ func TestRunContainRun_KeyRotationBetweenLoadAndEmitUsesPreLaunchKey(t *testing.
 	keyPath := filepath.Join(configDir, "signing.key")
 
 	runEnv := containRunEnv{
-		probe:      env,
-		loadConfig: func(f string) (*config.Config, error) { return config.Load(f) },
-		launch:     func(context.Context, *probeEnv, []string, io.Reader, io.Writer, io.Writer) error { return nil },
+		probe: env,
+		loadConfig: func(f string) (*config.Config, error) {
+			cfg, err := config.Load(f)
+			if err == nil {
+				cfg.Containment.WorkspaceMLDSAKeyFile = workspaceKey
+			}
+			return cfg, err
+		},
+		launch: func(context.Context, *probeEnv, []string, io.Reader, io.Writer, io.Writer) error { return nil },
 		emitPosture: func(cfg *config.Config, privKey ed25519.PrivateKey, outputDir string, probe *probeEnv, args []string) (postureEmission, error) {
 			if err := signing.SavePrivateKey(rotatedPriv, keyPath); err != nil {
 				return postureEmission{}, err
@@ -451,13 +465,23 @@ func TestRunContainRun_KeyRotationBetweenLoadAndEmitUsesPreLaunchKey(t *testing.
 		},
 	}
 	opts := containRunOptions{configFile: configPath, postureOutput: postureDir, workspaceDiffCapBytes: 1 << 20}
+	goodKey := workspaceKey
+	workspaceKey = filepath.Join(configDir, "missing.key")
+	if err := runContainRun(t.Context(), strings.NewReader(""), io.Discard, io.Discard, runEnv, opts, []string{"claude"}); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing workspace ML-DSA key: %v", err)
+	}
+	workspaceKey = goodKey
 	if err := runContainRun(context.Background(), strings.NewReader(""), io.Discard, io.Discard, runEnv, opts, []string{"claude"}); err != nil {
 		t.Fatalf("runContainRun: %v", err)
 	}
 
-	data, err := os.ReadFile(filepath.Clean(filepath.Join(postureDir, "workspace-change-statement.json")))
+	statementPath := filepath.Join(postureDir, workspacediff.Filename)
+	data, err := os.ReadFile(filepath.Clean(statementPath))
 	if err != nil {
 		t.Fatalf("read statement: %v", err)
+	}
+	if _, err := signedexport.Workspace.Verify(statementPath, data, pin); err != nil {
+		t.Fatal(err)
 	}
 	var signed workspacediff.SignedStatement
 	if err := json.Unmarshal(data, &signed); err != nil {

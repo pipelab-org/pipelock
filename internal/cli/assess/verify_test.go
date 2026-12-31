@@ -323,3 +323,28 @@ func TestAssessVerify_CmdRegistered(t *testing.T) {
 		t.Error("assess verify-attestation command not registered")
 	}
 }
+
+func TestAssessVerify_RequiresTheMLDSASignatureOfASignerThatHasOne(t *testing.T) {
+	runDir := setupCompletedRun(t)
+	keystoreDir, agentName := generateTestKeys(t)
+	ks := signing.NewKeystore(keystoreDir)
+	if _, err := ks.AddPartner(agentName); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAssessFinalize(runDir, assessFinalizeOpts{HasAssess: true, Attestation: true, Agent: agentName, KeystoreDir: keystoreDir}); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runAssessVerifyAttestation(runDir, agentName, keystoreDir); code != 0 || err != nil {
+		t.Fatalf("exit %d, %v", code, err)
+	}
+	second := filepath.Join(runDir, "manifest.json"+signing.SigExtension+signing.PartnerSigExtension)
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runAssessVerify(runDir, agentName, keystoreDir); code != verifyExitBadSignature || err == nil {
+		t.Fatalf("exit %d, %v; want a bad signature", code, err)
+	}
+	if code, err := runAssessVerifyAttestation(runDir, agentName, keystoreDir); code == 0 || err == nil {
+		t.Fatalf("exit %d, %v; want a failure", code, err)
+	}
+}

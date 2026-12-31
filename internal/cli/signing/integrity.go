@@ -395,7 +395,7 @@ func manifestFiles(manifestPath, dir string) []string {
 		return nil
 	}
 	rel = filepath.ToSlash(rel)
-	return []string{rel, rel + ".sig"}
+	return []string{rel, rel + ".sig", rel + ".sig" + domsigning.PartnerSigExtension}
 }
 
 func pluralFile(n int) string {
@@ -418,19 +418,8 @@ func signManifestFile(mPath, agentName, keystoreDir string, out io.Writer) error
 	}
 	ks := domsigning.NewKeystore(dir)
 
-	privKey, err := ks.LoadPrivateKey(agent)
-	if err != nil {
-		return fmt.Errorf("loading key for agent %q: %w", agent, err)
-	}
-
-	sig, err := domsigning.SignFile(mPath, privKey)
-	if err != nil {
-		return fmt.Errorf("signing manifest: %w", err)
-	}
-
-	sigPath := mPath + domsigning.SigExtension
-	if err := domsigning.SaveSignature(sig, sigPath); err != nil {
-		return fmt.Errorf("saving manifest signature: %w", err)
+	if _, err := ks.SignFile(agent, mPath, ""); err != nil {
+		return fmt.Errorf("signing manifest as agent %q: %w", agent, err)
 	}
 
 	_, _ = fmt.Fprintf(out, "Manifest signed by agent %q\n", agent)
@@ -450,12 +439,12 @@ func verifyManifestFile(mPath, agentName, keystoreDir string, out io.Writer) (*i
 	}
 	ks := domsigning.NewKeystore(dir)
 
-	pubKey, err := ks.ResolvePublicKey(agent)
+	key, err := ks.ResolveVerifyKey(agent)
 	if err != nil {
 		return nil, fmt.Errorf("loading key for agent %q: %w", agent, err)
 	}
 
-	m, err := integrity.LoadVerified(mPath, pubKey)
+	m, err := integrity.LoadVerified(mPath, key)
 	if err != nil {
 		return nil, fmt.Errorf("manifest signature verification failed: %w", err)
 	}

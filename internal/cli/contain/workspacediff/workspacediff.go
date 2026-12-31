@@ -29,6 +29,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 )
 
@@ -806,6 +809,9 @@ func signablePayload(signed SignedStatement) ([]byte, error) {
 	return jsonscan.NormalizeReplacementEscapes(b), nil
 }
 
+// Filename names the JSON workspace change statement.
+const Filename = "workspace-change-statement.json"
+
 // WriteJSON atomically writes signed as indented JSON at 0o600 inside
 // outputDir (0o750), named workspace-change-statement.json, returning the
 // written path. Atomic write-then-rename, mirroring
@@ -813,6 +819,11 @@ func signablePayload(signed SignedStatement) ([]byte, error) {
 // got its permissions) never survives with stale content or a stale mode: a
 // fresh 0o600 file always replaces it.
 func WriteJSON(outputDir string, signed SignedStatement) (string, error) {
+	return WriteJSONWithCompanion(outputDir, signed, nil)
+}
+
+// WriteJSONWithCompanion writes the statement and, when keyed, its detached signature.
+func WriteJSONWithCompanion(outputDir string, signed SignedStatement, key *pqsig.PrivateKey) (string, error) {
 	cleanDir := filepath.Clean(outputDir)
 	if err := os.MkdirAll(cleanDir, 0o750); err != nil {
 		return "", fmt.Errorf("workspacediff: create output dir: %w", err)
@@ -822,26 +833,9 @@ func WriteJSON(outputDir string, signed SignedStatement) (string, error) {
 		return "", fmt.Errorf("workspacediff: marshal signed statement: %w", err)
 	}
 	data = append(data, '\n')
-	path := filepath.Join(cleanDir, "workspace-change-statement.json")
-	tmp, err := os.CreateTemp(cleanDir, ".workspace-change-statement-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("workspacediff: create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }() // no-op once renamed
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("workspacediff: chmod temp file: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("workspacediff: write temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("workspacediff: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return "", fmt.Errorf("workspacediff: rename into place %s: %w", path, err)
+	path := filepath.Join(cleanDir, Filename)
+	if err := signedexport.Workspace.Write(path, data, key); err != nil {
+		return "", fmt.Errorf("workspacediff: write statement: %w", err)
 	}
 	return path, nil
 }

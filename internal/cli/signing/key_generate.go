@@ -87,9 +87,10 @@ func keyGenerateGroupCmd() *cobra.Command {
 		Long: `Generate deployment-level Ed25519 keys with explicit purpose
 binding. Subcommands:
   generate      Generate one keypair bound to a recognised wire purpose
-  export-public Export the public half of a generated key`,
+  export-public Export the public half of a generated key
+  generate-mldsa Generate the ML-DSA-87 partner of a signing key`,
 	}
-	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd())
+	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), keyGenerateMLDSACmd())
 	return cmd
 }
 

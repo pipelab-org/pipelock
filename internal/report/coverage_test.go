@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
@@ -184,7 +186,7 @@ func TestWriteBundle_WithSignature(t *testing.T) {
 		Evidence:     []Event{},
 	}
 
-	if err := WriteBundle(dir, rpt, privKey); err != nil {
+	if err := WriteBundle(dir, rpt, &signing.SigningKey{Ed25519: privKey}); err != nil {
 		t.Fatalf("WriteBundle() error: %v", err)
 	}
 
