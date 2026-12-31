@@ -610,7 +610,8 @@ func TestDamagedKeyNamesARepairThatWorks(t *testing.T) {
 							// compared the Ed25519 halves.
 							verify := what == "verify" && !strings.HasSuffix(first, ".pub") && !strings.HasSuffix(second, ".pub")
 							rewrite := what == "keygen --mldsa" && how == "missing" && first == partnerPublicFile && second == ""
-							swapped := how == "another key's" && (what == "sign" || what == "verify")
+							edHalf := func(f string) bool { return f == "" || f == privateKeyFile || f == publicKeyFile }
+							swapped := how == "another key's" && (what == "verify" || (what == "sign" && edHalf(first) && edHalf(second)))
 							// Nothing on disk shows that both halves changed together.
 							pair := second == first+".pub" && (how == "another key's" || (how == "missing" && first == partnerPrivateFile))
 							if !verify && !rewrite && !swapped && !pair {
@@ -662,5 +663,410 @@ func mustDo(t *testing.T, errs ...error) {
 	t.Helper()
 	if err := errors.Join(errs...); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Mixed damage (missing ML-DSA public key plus another broken half), permission
+// denials, directory/backup symlink escapes, and plain Ed25519-only repairs.
+func TestDamagedKeyEdgeStatesAndRepairs(t *testing.T) {
+	wrongPurposePath := filepath.Join(t.TempDir(), "other-purpose.key")
+	if _, err := pqsig.GenerateKeyFile(wrongPurposePath, "posture-capsule-signing"); err != nil {
+		t.Fatal(err)
+	}
+	wrongPurposeBytes, err := os.ReadFile(filepath.Clean(wrongPurposePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("missing ML-DSA public half with second defect", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			needChmod  bool
+			needLink   bool
+			wantOwner  bool
+			breakOther func(t *testing.T, k, spare *Keystore)
+		}{
+			{
+				name: "corrupt lone ML-DSA private",
+				breakOther: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.WriteFile(k.PartnerPrivateKeyPath(testSigner), []byte("{bad"), 0o600))
+				},
+			},
+			{
+				name: "wrong purpose lone ML-DSA private",
+				breakOther: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.WriteFile(k.PartnerPrivateKeyPath(testSigner), wrongPurposeBytes, 0o600))
+				},
+			},
+			{
+				name:      "group readable lone ML-DSA private",
+				needChmod: true,
+				breakOther: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.Chmod(k.PartnerPrivateKeyPath(testSigner), groupReadableKeyMode))
+				},
+			},
+			{
+				name:      "unreadable 0000 lone ML-DSA private",
+				needChmod: true,
+				wantOwner: true,
+				breakOther: func(t *testing.T, k, _ *Keystore) {
+					p := k.PartnerPrivateKeyPath(testSigner)
+					mustDo(t, os.Chmod(p, 0o000))
+					t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+				},
+			},
+			{
+				name:     "dangling link lone ML-DSA private",
+				needLink: true,
+				breakOther: func(t *testing.T, k, _ *Keystore) {
+					p := k.PartnerPrivateKeyPath(testSigner)
+					mustDo(t, os.Remove(p), os.Symlink(filepath.Join(t.TempDir(), "gone"), p))
+				},
+			},
+			{
+				name: "mismatched Ed25519 public half",
+				breakOther: func(t *testing.T, k, spare *Keystore) {
+					raw, err := os.ReadFile(filepath.Clean(spare.PublicKeyPath(testSigner)))
+					mustDo(t, err, os.WriteFile(k.PublicKeyPath(testSigner), raw, 0o600))
+				},
+			},
+			{
+				name:     "escaped Ed25519 public symlink",
+				needLink: true,
+				breakOther: func(t *testing.T, k, spare *Keystore) {
+					p := k.PublicKeyPath(testSigner)
+					mustDo(t, os.Remove(p), os.Symlink(spare.PublicKeyPath(testSigner), p))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.needChmod {
+					skipIfChmodCannotDeny(t)
+				}
+				if tc.needLink && runtime.GOOS == "windows" {
+					t.Skip("links need extra rights on Windows")
+				}
+				spare, k := NewKeystore(t.TempDir()), NewKeystore(t.TempDir())
+				_, err := spare.GenerateAgentWithPartner(testSigner)
+				mustDo(t, err)
+				_, err = k.GenerateAgentWithPartner(testSigner)
+				mustDo(t, err)
+				mustDo(t, k.TrustKey(testSigner, spare.PublicKeyPath(testSigner)))
+				mustDo(t, os.Remove(k.PartnerPublicKeyPath(testSigner)))
+				tc.breakOther(t, k, spare)
+
+				doc := filepath.Join(t.TempDir(), "doc")
+				mustDo(t, os.WriteFile(doc, []byte("doc"), 0o600))
+				for _, call := range []struct {
+					name string
+					fn   func() error
+				}{
+					{"sign", func() error { _, err := k.SignFile(testSigner, doc, ""); return err }},
+					{"verify", func() error { _, err := k.ResolveVerifyKey(testSigner); return err }},
+					{"keygen", func() error { _, err := k.GenerateAgent(testSigner); return err }},
+					{"keygen --mldsa", func() error { _, err := k.AddPartner(testSigner); return err }},
+				} {
+					err := call.fn()
+					if err == nil {
+						t.Fatalf("%s unexpectedly succeeded", call.name)
+					}
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNoAgentKeyPair) {
+						t.Fatalf("%s looks like an unknown agent: %v", call.name, err)
+					}
+					if strings.Contains(err.Error(), "--mldsa") {
+						t.Fatalf("%s offered broken --mldsa repair: %v", call.name, err)
+					}
+					if tc.wantOwner {
+						if !strings.Contains(err.Error(), "owns the agent's key files") {
+							t.Fatalf("%s = %v, want owner permission guidance", call.name, err)
+						}
+					} else if !strings.Contains(err.Error(), "--force to replace") {
+						t.Fatalf("%s = %v, want --force guidance", call.name, err)
+					}
+				}
+				if !tc.wantOwner {
+					if _, err := k.ForceGenerateAgent(testSigner); err != nil {
+						t.Fatalf("ForceGenerateAgent: %v", err)
+					}
+					if algs, err := k.SignFile(testSigner, doc, ""); err != nil || !strings.Contains(algs, "ml-dsa") {
+						t.Fatalf("after --force repair: %q, %v", algs, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("directory and backup boundary failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			needChmod bool
+			needLink  bool
+			wantOwner bool
+			checkGen  bool
+			setup     func(t *testing.T, k, spare *Keystore)
+		}{
+			{
+				name:     "dangling agent dir symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
+					mustDo(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), k.agentDir(testSigner)))
+				},
+			},
+			{
+				name:     "outside empty agent dir symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
+					mustDo(t, os.Symlink(t.TempDir(), k.agentDir(testSigner)))
+				},
+			},
+			{
+				name:     "outside agents dir symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.Symlink(t.TempDir(), filepath.Join(k.baseDir, agentsSubdir)))
+				},
+			},
+			{
+				name:     "dangling agents dir symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(k.baseDir, agentsSubdir)))
+				},
+			},
+			{
+				name: "regular file at agent dir",
+				setup: func(t *testing.T, k, _ *Keystore) {
+					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
+					mustDo(t, os.WriteFile(k.agentDir(testSigner), []byte("not a dir"), 0o600))
+				},
+			},
+			{
+				name:      "unsearchable 0000 agent dir",
+				needChmod: true,
+				wantOwner: true,
+				checkGen:  true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					_, err := k.GenerateAgentWithPartner(testSigner)
+					mustDo(t, err)
+					dir := k.agentDir(testSigner)
+					mustDo(t, os.Chmod(dir, 0o000))
+					t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				},
+			},
+			{
+				name:     "healthy active with outside backup symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					_, err := k.GenerateAgentWithPartner(testSigner)
+					mustDo(t, err)
+					mustDo(t, os.Symlink(t.TempDir(), k.agentBackupDir(testSigner)))
+				},
+			},
+			{
+				name:     "missing ML-DSA pub with outside backup symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					_, err := k.GenerateAgentWithPartner(testSigner)
+					mustDo(t, err)
+					mustDo(t, os.Remove(k.PartnerPublicKeyPath(testSigner)))
+					mustDo(t, os.Symlink(t.TempDir(), k.agentBackupDir(testSigner)))
+				},
+			},
+			{
+				name:     "missing Ed25519 pub with coherent outside backup symlink",
+				needLink: true,
+				setup: func(t *testing.T, k, spare *Keystore) {
+					_, err := k.GenerateAgentWithPartner(testSigner)
+					mustDo(t, err)
+					mustDo(t, os.Remove(k.PublicKeyPath(testSigner)))
+					mustDo(t, os.Symlink(spare.agentDir(testSigner), k.agentBackupDir(testSigner)))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.needChmod {
+					skipIfChmodCannotDeny(t)
+				}
+				if tc.needLink && runtime.GOOS == "windows" {
+					t.Skip("links need extra rights on Windows")
+				}
+				spare, k := NewKeystore(t.TempDir()), NewKeystore(t.TempDir())
+				_, err := spare.GenerateAgentWithPartner(testSigner)
+				mustDo(t, err)
+				mustDo(t, k.TrustKey(testSigner, spare.PublicKeyPath(testSigner)))
+				tc.setup(t, k, spare)
+
+				doc := filepath.Join(t.TempDir(), "doc")
+				mustDo(t, os.WriteFile(doc, []byte("doc"), 0o600))
+				calls := []struct {
+					name string
+					fn   func() error
+				}{
+					{"verify", func() error { _, err := k.ResolveVerifyKey(testSigner); return err }},
+					{"sign", func() error { _, err := k.SignFile(testSigner, doc, ""); return err }},
+					{"keygen --mldsa", func() error { _, err := k.AddPartner(testSigner); return err }},
+				}
+				if tc.checkGen {
+					calls = append(calls, struct {
+						name string
+						fn   func() error
+					}{"keygen", func() error { _, err := k.GenerateAgent(testSigner); return err }})
+				}
+				for _, call := range calls {
+					err := call.fn()
+					if err == nil {
+						t.Fatalf("%s unexpectedly succeeded (possible trusted-key fallthrough)", call.name)
+					}
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNoAgentKeyPair) {
+						t.Fatalf("%s looks like an unknown agent: %v", call.name, err)
+					}
+					if call.name == "keygen --mldsa" && strings.Contains(tc.name, "backup") {
+						// AddPartner returns recoverAgentTransaction's containment error directly.
+						continue
+					}
+					if tc.wantOwner {
+						if !strings.Contains(err.Error(), "owns the agent's key files") {
+							t.Fatalf("%s = %v, want owner permission guidance", call.name, err)
+						}
+					} else if !strings.Contains(err.Error(), "--force can't replace it") {
+						t.Fatalf("%s = %v, want '--force can't replace it'", call.name, err)
+					}
+				}
+				if _, err := k.ForceGenerateAgent(testSigner); err == nil {
+					t.Fatal("ForceGenerateAgent unexpectedly succeeded on unreplaceable boundary")
+				}
+			})
+		}
+	})
+
+	t.Run("plain Ed25519 agent force repair does not add ML-DSA", func(t *testing.T) {
+		k := partnerStore(t)
+		pubPath := k.PublicKeyPath(testSigner)
+		before, err := os.ReadFile(filepath.Clean(pubPath))
+		mustDo(t, err)
+		privPath, err := k.PrivateKeyPath(testSigner)
+		mustDo(t, err, os.Remove(privPath))
+		if _, err := k.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), "--force to replace") {
+			t.Fatalf("GenerateAgent = %v", err)
+		}
+		if _, err := k.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), "--force to replace") {
+			t.Fatalf("AddPartner = %v", err)
+		}
+		after, err := os.ReadFile(filepath.Clean(pubPath))
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("refused keygen altered surviving Ed25519 pub: %v", err)
+		}
+		if _, err := k.ForceGenerateAgent(testSigner); err != nil {
+			t.Fatalf("ForceGenerateAgent: %v", err)
+		}
+		if key, err := k.LoadSigningKey(testSigner); err != nil || key.Partner != nil {
+			t.Fatalf("ForceGenerateAgent on plain agent = %+v, %v", key, err)
+		}
+	})
+}
+
+func TestConcurrentFirstKeygenNeverLooksDamaged(t *testing.T) {
+	ks := NewKeystore(t.TempDir())
+	for i := range 40 {
+		name := "fresh-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+		done := make(chan error, 1)
+		go func() {
+			_, err := ks.GenerateAgentWithPartner(name)
+			done <- err
+		}()
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("GenerateAgentWithPartner(%s): %v", name, err)
+				}
+				goto next
+			default:
+			}
+			if key, err := ks.ResolveVerifyKey(name); err == nil {
+				if key.Partner == nil {
+					t.Fatalf("%s: observed Ed25519-only verify key during first keygen", name)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "kept changing") {
+				t.Fatalf("%s: ResolveVerifyKey returned damaged error during first keygen: %v", name, err)
+			}
+		}
+	next:
+	}
+}
+
+func TestPortableSwapNeverLooksDamagedOrUnknown(t *testing.T) {
+	ks, spare := NewKeystore(t.TempDir()), NewKeystore(t.TempDir())
+	_, err := spare.GenerateAgentWithPartner(testSigner)
+	mustDo(t, err)
+	_, err = ks.GenerateAgentWithPartner(testSigner)
+	mustDo(t, err)
+	mustDo(t, ks.TrustKey(testSigner, spare.PublicKeyPath(testSigner)))
+	trustedPub, err := spare.LoadPublicKey(testSigner)
+	mustDo(t, err)
+
+	dir := ks.agentDir(testSigner)
+	parent := filepath.Dir(dir)
+	stageDir := ks.agentStageDir(testSigner)
+	backupDir := ks.agentBackupDir(testSigner)
+	lockPath := filepath.Join(parent, agentLockPrefix+testSigner)
+
+	done := make(chan error, 1)
+	go func() {
+		for range 20 {
+			err := withAgentLock(lockPath, func() error {
+				if err := os.RemoveAll(stageDir); err != nil {
+					return err
+				}
+				if err := os.Mkdir(stageDir, dirPermission); err != nil {
+					return err
+				}
+				pub, priv, err := GenerateKeyPair()
+				if err != nil {
+					return err
+				}
+				if err := writeAgentKeyPair(stageDir, pub, priv); err != nil {
+					return err
+				}
+				if err := writePartner(stageDir); err != nil {
+					return err
+				}
+				return publishAgentDirectoryPortable(dir, stageDir, backupDir)
+			})
+			if err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("portable swap: %v", err)
+			}
+			return
+		default:
+		}
+		if key, err := ks.ResolveVerifyKey(testSigner); err == nil {
+			if key.Partner == nil || key.Ed25519.Equal(trustedPub) {
+				t.Fatalf("ResolveVerifyKey dropped partner or used trusted key during portable swap: %+v", key)
+			}
+		} else if !strings.Contains(err.Error(), "kept changing") {
+			t.Fatalf("ResolveVerifyKey returned unexpected error during portable swap: %v", err)
+		}
+		if key, err := ks.LoadSigningKey(testSigner); err == nil {
+			if key.Partner == nil {
+				t.Fatal("LoadSigningKey dropped partner during portable swap")
+			}
+		} else if !strings.Contains(err.Error(), "kept changing") {
+			t.Fatalf("LoadSigningKey returned unexpected error during portable swap: %v", err)
+		}
+		if _, err := ks.AddPartner(testSigner); err != nil {
+			t.Fatalf("AddPartner returned unexpected error during portable swap: %v", err)
+		}
 	}
 }

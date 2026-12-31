@@ -141,15 +141,21 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
 		}
-		if !force && anyKeyFileIn(dir) {
-			lone, err := k.checkAgentFiles(name)
-			if lone {
-				err = errors.New("the ML-DSA public key is missing")
-			}
+		if !force {
+			hasKey, err := anyKeyFileIn(dir)
 			if err != nil {
 				return k.damagedKey(name, err)
 			}
-			return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
+			if hasKey {
+				lone, err := k.checkAgentFiles(name)
+				if lone {
+					err = errors.New("the ML-DSA public key is missing")
+				}
+				if err != nil {
+					return k.damagedKey(name, err)
+				}
+				return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
+			}
 		}
 		if err := rejectAgentKeyPathCollisions(dir); err != nil {
 			return err

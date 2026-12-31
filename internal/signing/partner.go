@@ -160,14 +160,28 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 		before, err := k.LoadPublicKey(name)
 		if err != nil {
 			missing := errors.Is(err, os.ErrNotExist)
-			switch {
-			case missing && (k.agentBackupPending(name) || errors.Is(err, errConcurrentPublication)):
+			if missing && (k.agentBackupPending(name) || errors.Is(err, errConcurrentPublication)) {
 				continue
-			case missing && !anyKeyFileIn(k.agentDir(name)):
-				return err // no such agent here, so the trusted keys may have it
-			default:
-				return k.damagedKey(name, missingHalf(err, "Ed25519 public"))
 			}
+			if missing {
+				if dirErr := k.checkAgentDirs(name); dirErr != nil {
+					return k.damagedKey(name, dirErr)
+				}
+				hasKey, keyErr := anyKeyFileIn(k.agentDir(name))
+				if keyErr != nil {
+					return k.damagedKey(name, keyErr)
+				}
+				if !hasKey {
+					return err // no such agent here, so the trusted keys may have it
+				}
+				if k.agentBackupPending(name) {
+					continue
+				}
+				if _, statErr := os.Stat(k.PublicKeyPath(name)); statErr == nil {
+					continue
+				}
+			}
+			return k.damagedKey(name, missingHalf(err, "Ed25519 public"))
 		}
 		readErr := read(before)
 		after, err := k.LoadPublicKey(name)
@@ -198,24 +212,52 @@ func (k *Keystore) damagedKey(name string, cause error) error {
 	if errors.Is(cause, os.ErrPermission) {
 		repair = "run this as the user who owns the agent's key files"
 	} else if err := k.canReplaceAgent(name); err != nil {
-		repair = fmt.Sprintf("restore it from a backup. keygen --force can't replace it: %s", err)
+		if errors.Is(err, os.ErrPermission) {
+			repair = "run this as the user who owns the agent's key files"
+		} else {
+			repair = fmt.Sprintf("restore it from a backup. keygen --force can't replace it: %s", err)
+		}
 	} else if lone, err := k.checkAgentFiles(name); err == nil && lone {
 		repair = fmt.Sprintf("run pipelock keygen %s --mldsa to write it again without replacing keys", name)
+	} else if errors.Is(err, os.ErrPermission) {
+		repair = "run this as the user who owns the agent's key files"
 	}
 	return fmt.Errorf("incomplete or damaged key for agent %q: %s; %s", name, cause.Error(), repair)
+}
+
+// checkAgentDirs verifies that existing agents/ and agents/<name> paths stay
+// inside the keystore (catching both outside symlinks and dangling symlinks).
+func (k *Keystore) checkAgentDirs(name string) error {
+	dir := k.agentDir(name)
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if _, err := os.Lstat(path); err == nil {
+			if err := k.validateContainment(path); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // canReplaceAgent makes the checks that keygen --force makes before it replaces
 // an agent's keys.
 func (k *Keystore) canReplaceAgent(name string) error {
+	if err := k.checkAgentDirs(name); err != nil {
+		return err
+	}
 	dir := k.agentDir(name)
-	for _, path := range []string{filepath.Dir(dir), dir} {
-		if err := k.validateContainment(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	backupDir := k.agentBackupDir(name)
+	if _, err := os.Stat(backupDir); err == nil {
+		if err := k.validateContainment(backupDir); err != nil {
 			return err
 		}
-	}
-	if k.agentBackupPending(name) && !keyPairCoherentIn(dir) && !keyPairCoherentIn(k.agentBackupDir(name)) {
-		return fmt.Errorf("the backup in %s is damaged too", k.agentBackupDir(name))
+		if !keyPairCoherentIn(dir) && !keyPairCoherentIn(backupDir) {
+			return fmt.Errorf("the backup in %s is damaged too", backupDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return rejectAgentKeyPathCollisions(dir)
 }
@@ -315,6 +357,9 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	if err := ValidateAgentName(name); err != nil {
 		return false, err
 	}
+	if err := k.checkAgentDirs(name); err != nil {
+		return false, k.damagedKey(name, err)
+	}
 	dir := k.agentDir(name)
 	// Nothing to recover or refuse. Deciding this before the lock avoids
 	// creating an agent directory for a name that was never keyed. A name
@@ -322,31 +367,33 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	// recovery, so a crash leftover is not reported as a missing half.
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		if _, backupErr := os.Lstat(k.agentBackupDir(name)); errors.Is(backupErr, os.ErrNotExist) {
-			return false, noAgentKeyPair(name)
+			if _, recheckErr := os.Lstat(dir); errors.Is(recheckErr, os.ErrNotExist) {
+				return false, noAgentKeyPair(name)
+			}
 		}
 	}
 	parent := filepath.Dir(dir)
 	if err := k.validateContainment(parent); err != nil {
-		return false, fmt.Errorf("agents directory containment check: %w", err)
+		return false, k.damagedKey(name, err)
 	}
 	err = withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
-		if _, statErr := os.Lstat(dir); statErr == nil {
-			if err := k.validateContainment(dir); err != nil {
-				return fmt.Errorf("agent directory containment check: %w", err)
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("checking agent directory: %w", statErr)
+		if err := k.checkAgentDirs(name); err != nil {
+			return k.damagedKey(name, err)
 		}
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
 		}
-		if err := k.validateContainment(dir); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return noAgentKeyPair(name)
-			}
-			return fmt.Errorf("agent directory containment check: %w", err)
+		if err := k.checkAgentDirs(name); err != nil {
+			return k.damagedKey(name, err)
 		}
-		if !anyKeyFileIn(dir) {
+		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+			return noAgentKeyPair(name)
+		}
+		hasKey, err := anyKeyFileIn(dir)
+		if err != nil {
+			return k.damagedKey(name, err)
+		}
+		if !hasKey {
 			return noAgentKeyPair(name)
 		}
 		if _, err := k.checkAgentFiles(name); err != nil {
@@ -388,9 +435,20 @@ func writePartner(dir string) error {
 	return nil
 }
 
-// anyKeyFileIn reports whether dir holds any part of an agent's key.
-func anyKeyFileIn(dir string) bool {
-	return keyPathPresent(filepath.Join(dir, privateKeyFile)) || keyPathPresent(filepath.Join(dir, publicKeyFile)) || partnerExistsIn(dir)
+// anyKeyFileIn reports whether dir holds any part of an agent's key. Non-ENOENT
+// errors (such as permission denied or not-a-directory) are returned so callers
+// fail closed instead of treating an inaccessible agent directory as unknown.
+func anyKeyFileIn(dir string) (bool, error) {
+	for _, name := range []string{privateKeyFile, publicKeyFile, partnerPrivateFile, partnerPublicFile} {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // partnerExistsIn reports whether dir holds either half of an ML-DSA key.
