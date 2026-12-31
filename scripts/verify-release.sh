@@ -14,11 +14,13 @@
 # from that release. --file checks a release file; add checksums.txt to DIR for
 # files other than the pipelock archives. --binary checks the executable however it
 # was installed: Homebrew, an image or the GitHub Action. --oci checks an image or
-# the Helm chart by digest. Releases before those were listed say so.
+# the Helm chart by digest. A release whose release.json doesn't list executables
+# or registry artifacts can't be checked that way, and the script says so.
 #
 # Exit 0: verified, and the last line of output names the signatures checked.
 # Exit 1: something doesn't match. Don't use the file.
-# Exit 3: this machine can't make a check that is needed. If the last line of output
+# Exit 3: a check that is needed can't be made, because of this machine or because
+#         the release doesn't list that kind of file. If the last line of output
 #         says "partly verified", everything but the ML-DSA-87 signature passed.
 #         Otherwise nothing is proven.
 
@@ -141,7 +143,8 @@ if [ -n "$listed" ]; then
 			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
 		esac
 		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
-		[[ "$key" =~ ^[0-9a-f]{5184}$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
+		# macOS allows at most 255 repeats in a regular expression.
+		[[ "${#key}" -eq 5184 && "$key" =~ ^[0-9a-f]+$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
 		! grep -Fxq -- "$key" <<<"$seen_keys" || fail "internal/release/mldsa_keys.txt lists a repeated key"
 		seen_keys+="$key"$'\n'
 		[ "$chan" != "stable" ] || stable+="$key"$'\n'
@@ -220,12 +223,12 @@ if [ -n "$file" ]; then
 fi
 if [ -n "$binary" ]; then
 	jq -e '[.assets[] | select(.binary_sha256)] | length > 0' "$manifest" >/dev/null ||
-		fail "$tag was published before release.json listed executables; check its archive with --file"
+		cannot "$tag doesn't list executables in release.json; check its archive with --file"
 	got="$(sha256 "$binary")"
 	jq -e --arg h "$got" 'any(.assets[]; .binary_sha256 == $h)' "$manifest" >/dev/null || fail "$binary isn't an executable from $tag"
 fi
 if [ -n "$oci" ]; then
-	jq -e '.oci | length > 0' "$manifest" >/dev/null 2>&1 || fail "$tag was published before release.json listed registry artifacts"
+	jq -e '.oci | length > 0' "$manifest" >/dev/null 2>&1 || cannot "$tag doesn't list registry artifacts in release.json, so an image or chart can't be checked against it"
 	jq -e --arg n "${oci%@*}" --arg d "${oci##*@}" 'any(.oci[]; .name == $n and .digest == $d)' "$manifest" >/dev/null ||
 		fail "$oci isn't an artifact of $tag"
 fi

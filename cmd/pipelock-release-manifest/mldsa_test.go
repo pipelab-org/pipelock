@@ -135,6 +135,11 @@ func TestExternalSigner(t *testing.T) {
 		"bad ML-DSA":     {edSig, bytes.Repeat([]byte{1}, len(pqSig))},
 		"swapped inputs": {pqSig, edSig},
 	} {
+		for _, file := range []string{"ed25519-signature.bin", "mldsa-signature.bin"} {
+			if err := os.Remove(filepath.Join(dir, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
 		if sigs[0] != nil {
 			write("ed25519-signature.bin", sigs[0])
 			write("mldsa-signature.bin", sigs[1])

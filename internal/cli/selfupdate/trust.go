@@ -128,8 +128,7 @@ func (o *Options) loadTrust() (state trustState, found bool, err error) {
 
 // learnTrust merges newly verified facts into the saved state and writes it
 // durably. It only ever raises the version and adds revocations. The caller
-// holds no lock: on Unix a concurrent update could overwrite this one's entry,
-// and the next release repeats the full revocation list.
+// holds the replacement lock, so a concurrent update can't lose an entry.
 func (o *Options) learnTrust(version string, revoked []string) error {
 	if !o.requiresMLDSA() {
 		return nil

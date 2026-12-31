@@ -152,8 +152,9 @@ and then needs both signatures on every release. If either one is missing or
 wrong, the update stops and the installed binary stays as it was.
 
 `pipelock version` prints `post-quantum release signature: required (ML-DSA-87)`
-on a build that does this. A build that doesn't print that line checks only the
-Ed25519 signature. `--json` reports the check as `mldsa_signature_verified`.
+on a build that does this. If it prints `unavailable` there, the build's ML-DSA
+keys are damaged and updates are refused. A build that prints no such line checks
+only the Ed25519 signature. `--json` reports the check as `mldsa_signature_verified`.
 
 - The installed binary decides. A downloaded release can't turn the check off.
 - The second signature is its own file, `release.json.mldsa`. Older versions

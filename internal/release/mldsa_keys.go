@@ -59,6 +59,11 @@ func parseMLDSAKeyFile(text string) (stable []string, preview string, err error)
 		if len(fields) != 2 {
 			return nil, "", errors.New("expected a channel and a key on each line")
 		}
+		// The combined keyring is split on commas, so a second key here would
+		// slip past the one-Preview-key rule.
+		if strings.Contains(fields[1], ",") {
+			return nil, "", errors.New("list one key on each line")
+		}
 		switch {
 		case fields[0] == "stable":
 			stable = append(stable, fields[1])

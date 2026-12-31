@@ -233,6 +233,11 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if verification.Manifest.Tag != rel.TagName {
 		return st, fmt.Errorf("%w: release metadata tag %q does not match manifest tag %q", ErrSignatureVerify, rel.TagName, verification.Manifest.Tag)
 	}
+	// Save withdrawals as soon as the release proves them. They hold even if a
+	// later step fails, and a rollback can't lose what was never written.
+	if err := o.saveRevocations(verification.Manifest); err != nil {
+		return st, err
+	}
 	assetMeta, err := releasetrust.FindAsset(verification.Manifest, asset, o.GOOS, o.GOARCH, archiveBinaryName(o.GOOS))
 	if err != nil {
 		return st, fmt.Errorf("%w: %w", ErrSignatureVerify, err)
@@ -280,9 +285,8 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// The replacement helper owns restoration if installation fails.
 
 	// --- 6. back up current + platform replacement ---
-	// Hold the replacement lock across the revocation write, binary swap, and
-	// floor write so a busy lock or retained Windows recovery directory stops
-	// before mutating trust state and concurrent updates don't race here.
+	// Hold the replacement lock across the last trust check, the binary swap and
+	// the floor write, so another update can't change the trust in between.
 	unlock, err := acquireReplacementLock(o.TargetPath)
 	if err != nil {
 		_ = removeQuiet(tmpPath)
@@ -290,10 +294,20 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	defer unlock()
 
-	// Save revocations before the binary changes. They hold even if installing
-	// fails, and a rollback can't lose what was never written.
 	backup, err := installBinaryLocked(o.TargetPath, tmpPath, func() error {
-		return o.learnTrust("", revocationsFrom(verification.Manifest))
+		// Another update may have finished during the download. Its newer version
+		// or withdrawn keys apply to this one too.
+		current, _, err := o.loadTrust()
+		if err != nil {
+			return err
+		}
+		if err := o.checkFloor(current, rel.TagName); err != nil {
+			return err
+		}
+		if _, err := o.trustFor(rel.TagName, current).Verify(manifestData, manifestSig, manifestMLDSASig); err != nil {
+			return fmt.Errorf("%w: native release manifest: %w", ErrSignatureVerify, err)
+		}
+		return nil
 	})
 	if err != nil {
 		_ = removeQuiet(tmpPath)
@@ -322,6 +336,20 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 
 	return st, nil
+}
+
+// saveRevocations records the keys a verified release withdraws.
+func (o *Options) saveRevocations(m releasetrust.Manifest) error {
+	revoked := revocationsFrom(m)
+	if len(revoked) == 0 || !o.requiresMLDSA() {
+		return nil
+	}
+	unlock, err := acquireReplacementLock(o.TargetPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return o.learnTrust("", revoked)
 }
 
 // shellQuote single-quotes a path so the printed manual-recovery command is

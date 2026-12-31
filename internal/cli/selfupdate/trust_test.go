@@ -65,11 +65,28 @@ func dualSign(t *testing.T, assets map[string][]byte, revoked []string, keys ...
 // enrolled is an install built to require both signatures, offered one release.
 func enrolled(t *testing.T, target, tag, keyring string, revoked []string, keys ...*mldsa.PrivateKey) *Options {
 	t.Helper()
+	opts, _ := enrolledWithServer(t, target, tag, keyring, revoked, keys...)
+	return opts
+}
+
+func enrolledWithServer(t *testing.T, target, tag, keyring string, revoked []string, keys ...*mldsa.PrivateKey) (*Options, *releaseServer) {
+	t.Helper()
+	finishReplacement(t, target)
 	assets, _ := standardAssets(t, tag, testGOOS)
 	dualSign(t, assets, revoked, keys...)
-	opts := baseOptions(newReleaseServer(t, tag, assets), target)
+	server := newReleaseServer(t, tag, assets)
+	opts := baseOptions(server, target)
 	opts.ReleaseMLDSAKeyringHex = keyring
-	return opts
+	return opts, server
+}
+
+// finishReplacement is the cleanup the next start of the new binary does. On
+// Windows no other install can run before it.
+func finishReplacement(t *testing.T, target string) {
+	t.Helper()
+	if err := cleanupReplacement(target, replacementOps{}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func readTrust(t *testing.T, target string) trustState {
@@ -142,6 +159,109 @@ func TestRun_DualSignatureFailuresChangeNothing(t *testing.T) {
 	}
 }
 
+// A verified withdrawal counts even when the update that brought it fails.
+func TestRun_WithdrawalOutlivesAFailedDownload(t *testing.T) {
+	key, public, _ := newMLDSAKey(t)
+	withdrawn := "ed25519:" + strings.Repeat("c", 64)
+	target := writeTargetBinary(t, "OLD")
+	opts, server := enrolledWithServer(t, target, testLatest, public, []string{withdrawn}, key)
+	server.assets[checksumsFile] = []byte("damaged")
+	if _, err := opts.Run(context.Background()); err == nil {
+		t.Fatal("installed a release with damaged checksums")
+	}
+	if got := readTrust(t, target); !slices.Equal(got.RevokedKeys, []string{withdrawn}) || got.HighestVersion != "" {
+		t.Fatalf("saved trust = %+v", got)
+	}
+	if string(readT(target)) != "OLD" {
+		t.Fatal("a failed update changed the binary")
+	}
+	assertNoTempLeftovers(t, filepath.Dir(target))
+}
+
+func TestRun_FullRevocationRecordStopsTheUpdate(t *testing.T) {
+	key, public, _ := newMLDSAKey(t)
+	target := writeTargetBinary(t, "OLD")
+	opts := enrolled(t, target, testLatest, public, []string{"ed25519:" + strings.Repeat("c", 64)}, key)
+	full := trustState{Schema: trustSchema}
+	for i := range maxSavedRevokedKeys {
+		full.RevokedKeys = append(full.RevokedKeys, "x:"+strings.Repeat("0", 60)+hex.EncodeToString([]byte{byte(i >> 8), byte(i)}))
+	}
+	body, err := json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTrust(t, target, string(body))
+	if _, err := opts.Run(context.Background()); !errors.Is(err, ErrTrustState) {
+		t.Fatalf("err = %v, want %v", err, ErrTrustState)
+	}
+	if string(readT(target)) != "OLD" || !bytes.Equal(readT(target+trustSuffix), body) {
+		t.Fatal("a refused update changed the install")
+	}
+	if _, err := os.Lstat(target + backupSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused update left a backup: %v", err)
+	}
+	assertNoTempLeftovers(t, filepath.Dir(target))
+}
+
+// Another update can finish while this one is downloading.
+func TestRun_ChecksTheSavedTrustAgainBeforeReplacing(t *testing.T) {
+	key, public, id := newMLDSAKey(t)
+	for name, tc := range map[string]struct {
+		saved, pinned string
+		want          error
+	}{
+		"key withdrawn":                {`"revoked_keys":["` + id + `"]`, "", releasetrust.ErrKeyRevoked},
+		"key withdrawn, named version": {`"revoked_keys":["` + id + `"]`, testLatest, releasetrust.ErrKeyRevoked},
+		"newer version accepted":       {`"highest_version":"v99.0.0"`, "", ErrOlderThanAccepted},
+		"newer, but this one is named": {`"highest_version":"v99.0.0"`, testLatest, nil},
+		"record damaged":               {`x`, "", ErrTrustState},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := writeTargetBinary(t, "OLD")
+			opts, server := enrolledWithServer(t, target, testLatest, public, nil, key)
+			opts.TargetVersion = tc.pinned
+			server.onDownload = func(asset string) {
+				if asset == checksumsFile {
+					_ = os.WriteFile(target+trustSuffix, []byte(`{"schema":"`+trustSchema+`",`+tc.saved+`}`), 0o600)
+				}
+			}
+			st, err := opts.Run(context.Background())
+			if !errors.Is(err, tc.want) || st.Applied != (tc.want == nil) {
+				t.Fatalf("got %+v, %v, want %v", st, err, tc.want)
+			}
+			if tc.want != nil {
+				if string(readT(target)) != "OLD" {
+					t.Fatal("a refused update changed the binary")
+				}
+				if _, err := os.Lstat(target + backupSuffix); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("a refused update left a backup: %v", err)
+				}
+				assertNoTempLeftovers(t, filepath.Dir(target))
+			}
+		})
+	}
+}
+
+func TestReplacementLockAdmitsOneUpdate(t *testing.T) {
+	key, public, _ := newMLDSAKey(t)
+	target := writeTargetBinary(t, "OLD")
+	opts := enrolled(t, target, testLatest, public, nil, key)
+	unlock, err := acquireReplacementLock(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opts.Run(context.Background()); !errors.Is(err, errReplacementBusy) {
+		t.Fatalf("second update: err = %v", err)
+	}
+	if string(readT(target)) != "OLD" {
+		t.Fatal("a refused update changed the binary")
+	}
+	unlock()
+	if st, err := opts.Run(context.Background()); err != nil || !st.Applied {
+		t.Fatalf("after the lock is free: %+v, %v", st, err)
+	}
+}
+
 func writeTrust(t *testing.T, target, body string) {
 	t.Helper()
 	if err := os.WriteFile(target+trustSuffix, []byte(body), 0o600); err != nil {
@@ -158,6 +278,7 @@ func TestRun_WithoutAnMLDSAKeyringNothingChanges(t *testing.T) {
 	if err != nil || !st.Applied || st.MLDSAVerified {
 		t.Fatalf("got %+v, %v", st, err)
 	}
+	finishReplacement(t, target)
 	if _, err := opts.Rollback(context.Background()); err != nil {
 		t.Fatal(err)
 	}

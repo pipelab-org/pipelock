@@ -97,6 +97,13 @@ class VerifyRelease(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (code, ""), done.stderr)
         self.assertIn(why, done.stderr)
 
+    def test_regular_expressions_work_on_macos(self):
+        # macOS refuses a repeat count above 255, so the match always fails there.
+        text = (ROOT / "scripts" / "verify-release.sh").read_text()
+        counts = [int(n) for n in re.findall(r"\{(?:\d+,)?(\d+)\}", text)]
+        self.assertTrue(counts)
+        self.assertLessEqual(max(counts), 255)
+
     def test_every_kind_of_artifact(self):
         self.ok("--file", self.dir / ARCHIVE)
         self.ok("--file", self.dir / "other.txt")
@@ -106,6 +113,10 @@ class VerifyRelease(unittest.TestCase):
         self.refused("isn't an executable from", "--binary", self.binary)
         self.refused("isn't an artifact of", "--oci", f"{IMAGE}@sha256:{'b' * 64}")
         self.refused("isn't an artifact of", "--oci", f"{IMAGE}-init@{DIGEST}")
+        self.run_tool("-dist", self.dir, "-tag", TAG, "-commit", "c", "-signer-key-id", self.ed["public_hex"])
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
+        self.refused("doesn't list registry artifacts", "--oci", f"{IMAGE}@{DIGEST}", code=3)
+        self.publish()
         (self.dir / "other.txt").write_bytes(b"changed")
         self.refused("isn't the file that was released", "--file", self.dir / "other.txt")
         self.refused("isn't part of", "--file", self.binary)

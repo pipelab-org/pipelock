@@ -168,7 +168,7 @@ func TestAppend(t *testing.T) {
 		}
 	}
 	// Leading/trailing blank lines are accepted by Verify, so Append must accept them too.
-	padded := append([]byte("\n"), append(file[:len(file)-len(line(t, keys[3], data))-1], '\n', '\n')...)
+	padded := []byte("\n" + string(file[:len(file)-len(line(t, keys[3], data))-1]) + "\n\n")
 	if _, err := Append(padded, line(t, keys[3], data)); err != nil {
 		t.Fatalf("Append with outer blank lines: %v", err)
 	}

@@ -175,8 +175,9 @@ type Asset struct {
 	BinarySHA256 string `json:"binary_sha256,omitempty"`
 }
 
-// ociNamePattern is a registry repository without a tag or digest.
-var ociNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$`)
+// ociNamePattern is a registry repository without a tag or digest. The registry
+// host may carry a port.
+var ociNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$`)
 
 type Verification struct {
 	Manifest       Manifest
