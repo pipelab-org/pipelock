@@ -27,8 +27,9 @@ type uploadRead struct {
 }
 
 // replaces reports whether r got further than a reading that ran out of entries.
+// One that read fewer bytes did not: it ran into a smaller limit.
 func (r uploadRead) replaces(known uploadRead) bool {
-	return known.EntryLimited && (!r.EntryLimited || r.entries > known.entries)
+	return known.EntryLimited && r.ReadBytes >= known.ReadBytes && (!r.EntryLimited || r.entries > known.entries)
 }
 
 type uploadCompression struct {
@@ -94,8 +95,10 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 		}
 	}
 	spent := 0
-	if ok && read.EntryLimited && entries > read.entries {
-		// Read it again with the room there is now. The file is paid for once.
+	if ok && read.EntryLimited && entries > read.entries && limits.MaxBytes >= read.ReadBytes {
+		// Read it again with the room there is now. The file is paid for once. A
+		// smaller byte limit would only give a shorter reading, and hand back
+		// bytes that were spent.
 		ok, spent = false, read.ReadBytes
 	}
 	if ok {
@@ -128,7 +131,7 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 	if read.EntryLimited {
 		read.entries = entries
 	}
-	u.remaining += spent - read.ReadBytes
+	u.remaining -= max(0, read.ReadBytes-spent)
 	if ctx.Err() != nil {
 		return read.Result, false
 	}
