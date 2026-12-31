@@ -141,30 +141,18 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
 		}
+		if !force && anyKeyFileIn(dir) {
+			lone, err := k.checkAgentFiles(name)
+			if lone {
+				err = errors.New("the ML-DSA public key is missing")
+			}
+			if err != nil {
+				return k.damagedKey(name, err)
+			}
+			return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
+		}
 		if err := rejectAgentKeyPathCollisions(dir); err != nil {
 			return err
-		}
-		if !force {
-			hasEdPriv := k.AgentExists(name)
-			hasEdPub := keyPathPresent(filepath.Join(dir, publicKeyFile))
-			hasPartnerPriv := keyPathPresent(filepath.Join(dir, partnerPrivateFile))
-			hasPartnerPub := keyPathPresent(filepath.Join(dir, partnerPublicFile))
-			switch {
-			case hasEdPriv && hasEdPub:
-				if hasPartnerPub && !hasPartnerPriv {
-					return missingKeyHalf(name, "ML-DSA", "private")
-				}
-				if hasPartnerPriv && !hasPartnerPub {
-					if err := k.checkLonePartnerPrivate(name); err != nil {
-						return err
-					}
-				}
-				return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
-			case hasEdPriv:
-				return missingKeyHalf(name, "Ed25519", "public")
-			case hasEdPub || hasPartnerPriv || hasPartnerPub:
-				return missingKeyHalf(name, "Ed25519", "private")
-			}
 		}
 
 		generatedPub, priv, err := GenerateKeyPair()
