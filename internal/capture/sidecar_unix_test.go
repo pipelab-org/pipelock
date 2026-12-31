@@ -54,7 +54,7 @@ func TestWriteNewSidecarFailureRemovesOnlyTheCreatedFile(t *testing.T) {
 	if err == nil {
 		t.Fatal("write succeeded with a zero file size limit")
 	}
-	data, readErr := os.ReadFile(precious)
+	data, readErr := os.ReadFile(filepath.Clean(precious))
 	if readErr != nil || string(data) != "keep" {
 		t.Fatalf("kernel spelling = %q, %v; a failed write must not delete it", data, readErr)
 	}
