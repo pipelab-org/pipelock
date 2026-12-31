@@ -981,9 +981,21 @@ func RunHTTPListenerProxy(
 		// intent is read only on refusal so a held best-effort receipt becomes an
 		// intent only for a call that is actually refused.
 		// It returns the reason the contract refused the request, or "".
+		var (
+			upstreamGateEvaluated bool
+			cachedUpstreamGate    mcpContractGateOutput
+			cachedUpstreamGateErr error
+		)
+		evalUpstreamGate := func(gateOpts MCPProxyOpts) (mcpContractGateOutput, error) {
+			if !upstreamGateEvaluated {
+				gateOpts.egress = evidence
+				cachedUpstreamGate, cachedUpstreamGateErr = evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts)
+				upstreamGateEvaluated = true
+			}
+			return cachedUpstreamGate, cachedUpstreamGateErr
+		}
 		upstreamContractRefusal := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) string {
-			gateOpts.egress = evidence
-			if gate, gateErr := evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts); gateErr != nil {
+			if gate, gateErr := evalUpstreamGate(gateOpts); gateErr != nil {
 				denialAudit = mcpListenerContractEvalDenialAudit()
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
 				emitListenerBlockDecision(mcpListenerBlockDecision{
@@ -2175,9 +2187,12 @@ func RunHTTPListenerProxy(
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
 		if opts.ApprovedDefinitions != nil && frame.IsToolsCall() {
-			scanOpts.verifyDefinition = func() bool {
+			scanOpts.verifyDefinition = func() definitionVerifyOutcome {
 				if !stateBound || opts.ListenerDoor == nil || clientState.transient || headerVersion == "" || frame.ToolCallName == "" {
-					return false
+					return definitionVerifyMismatch
+				}
+				if gate, gateErr := evalUpstreamGate(scanOpts); gateErr != nil || gate.Verdict == config.ActionBlock {
+					return definitionVerifyUpstreamDenied
 				}
 				discoveryOpts := scanOpts
 				discoveryOpts.UpstreamHeaders = opts.UpstreamHeaders
@@ -2214,6 +2229,13 @@ func RunHTTPListenerProxy(
 				})
 			}
 			return
+		}
+
+		if decision.upstreamGateDenied {
+			if reason := upstreamContractRefusal(frame.ID, scanOpts, refusalIntent); reason != "" {
+				warnTransportAdmission(safeLogW, scanOpts, decision.admission, reason)
+				return
+			}
 		}
 
 		if blocked := decision.Blocked; blocked != nil {

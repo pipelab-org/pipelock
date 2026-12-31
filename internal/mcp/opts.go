@@ -184,7 +184,7 @@ type MCPProxyOpts struct {
 	toolContractDiscovery bool
 	// ApprovedDefinitions is the selected door server's immutable operator policy.
 	ApprovedDefinitions map[string]string
-	verifyDefinition    func() bool
+	verifyDefinition    func() definitionVerifyOutcome
 	// JSON listener scanning writes to a buffer. Defer inventory admission until
 	// the real downstream write succeeds; streaming transports commit directly.
 	toolInventoryDelivery func(commit, release func())

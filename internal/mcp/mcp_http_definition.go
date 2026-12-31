@@ -6,9 +6,19 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+)
+
+type definitionVerifyOutcome uint8
+
+const (
+	definitionVerifyMismatch definitionVerifyOutcome = iota
+	definitionVerifyMatched
+	definitionVerifyUnavailable
+	definitionVerifyUpstreamDenied
 )
 
 // A flight belongs to one authenticated listener state. Never cache a positive
@@ -17,15 +27,15 @@ type definitionFlight struct {
 	session, protocol, tool, digest string
 	version                         uint64
 	done                            chan struct{}
-	matched                         bool
+	outcome                         definitionVerifyOutcome
 	// leaderEnded marks a failure caused by the initiating request ending. It
 	// says nothing about the upstream definition, so followers retry it.
 	leaderEnded bool
 }
 
-func (d mcpContractDiscoveryRequest) verifyApproved(digest string) bool {
+func (d mcpContractDiscoveryRequest) verifyApproved(digest string) definitionVerifyOutcome {
 	if digest == "" || d.state.revoked.Load() {
-		return false
+		return definitionVerifyMismatch
 	}
 	ctx, cancel := context.WithTimeout(d.request.Context(), upstreamIdleReadTimeout)
 	defer cancel()
@@ -42,37 +52,54 @@ func (d mcpContractDiscoveryRequest) verifyApproved(digest string) bool {
 		}
 		state.discoveryMu.Unlock()
 		if leader {
-			f.matched = d.matchInventory(ctx, f)
+			f.outcome = d.matchInventory(ctx, f)
 			f.leaderEnded = ctx.Err() != nil
 			state.discoveryMu.Lock()
 			state.verification = nil
 			close(f.done)
 			state.discoveryMu.Unlock()
 		} else {
+			if d.onFollowerWait != nil {
+				d.onFollowerWait()
+			}
 			select {
 			case <-ctx.Done():
-				return false
+				return definitionVerifyUnavailable
 			case <-f.done:
 			}
 			if f.session != session || f.protocol != protocol || f.tool != d.tool || f.digest != digest {
 				continue
 			}
-			if !f.matched && f.leaderEnded {
+			if f.outcome != definitionVerifyMatched && f.leaderEnded {
 				continue
 			}
 		}
-		if !f.matched || state.contractMu.RLock(ctx) != nil {
-			return false
+		if f.outcome != definitionVerifyMatched {
+			return f.outcome
+		}
+		if state.contractMu.RLock(ctx) != nil {
+			return definitionVerifyUnavailable
 		}
 		defer state.contractMu.RUnlock()
+		if ctx.Err() != nil {
+			return definitionVerifyUnavailable
+		}
+		if state.revoked.Load() {
+			return definitionVerifyMismatch
+		}
+		if state.inventoryVersion.Load() != f.version {
+			return definitionVerifyUnavailable
+		}
 		cfg := d.opts.toolCfg()
-		return ctx.Err() == nil && !state.revoked.Load() && state.inventoryVersion.Load() == f.version &&
-			cfg != nil && cfg.RefusalForCall(d.tool) == "" && (!state.baseline.HasBaseline() || state.baseline.IsKnownTool(d.tool))
+		if cfg == nil || cfg.RefusalForCall(d.tool) != "" || (state.baseline.HasBaseline() && !state.baseline.IsKnownTool(d.tool)) {
+			return definitionVerifyMismatch
+		}
+		return definitionVerifyMatched
 	}
-	return false
+	return definitionVerifyUnavailable
 }
 
-func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *definitionFlight) bool {
+func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *definitionFlight) definitionVerifyOutcome {
 	d.requireOriginal = true
 	var matched tools.ToolDef
 	remaining := transport.MaxLineSize
@@ -82,7 +109,10 @@ func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *defi
 	for {
 		line, err := d.page(ctx, cursor, &remaining)
 		if err != nil {
-			return false
+			if errors.Is(err, errDiscoveryInventoryMismatch) {
+				return definitionVerifyMismatch
+			}
+			return definitionVerifyUnavailable
 		}
 		var response struct {
 			Result struct {
@@ -91,36 +121,39 @@ func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *defi
 			} `json:"result"`
 		}
 		if json.Unmarshal(line, &response) != nil || response.Result.Tools == nil {
-			return false
+			return definitionVerifyMismatch
 		}
 		for _, def := range response.Result.Tools {
 			if seen[def.Name] || def.Name == "" {
-				return false
+				return definitionVerifyMismatch
 			}
 			seen[def.Name] = true
 			if def.Name == d.tool {
 				if !def.MatchesDefinition(f.digest) {
-					return false
+					return definitionVerifyMismatch
 				}
 				matched = def
 			}
 		}
 		cursor = response.Result.Next
 		if cursor == nil {
-			if !seen[d.tool] || ctx.Err() != nil {
-				return false
+			if !seen[d.tool] {
+				return definitionVerifyMismatch
+			}
+			if ctx.Err() != nil {
+				return definitionVerifyUnavailable
 			}
 			if !d.opts.validateToolHeaders {
-				return true
+				return definitionVerifyMatched
 			}
 			// Use this same inspected definition for the header contract. Never
 			// replace a known restriction or seed the caller's name inventory.
 			if d.state.contractMu.Lock(ctx) != nil {
-				return false
+				return definitionVerifyUnavailable
 			}
 			defer d.state.contractMu.Unlock()
 			if d.state.inventoryVersion.Load() != f.version {
-				return false
+				return definitionVerifyUnavailable
 			}
 			var err error
 			active := d.state.commitIfActive(func() {
@@ -128,10 +161,13 @@ func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *defi
 					err = d.state.baseline.SetToolHeaderBindings([]tools.ToolDef{matched})
 				}
 			})
-			return active && err == nil
+			if !active || err != nil {
+				return definitionVerifyUnavailable
+			}
+			return definitionVerifyMatched
 		}
 		if cursors[*cursor] {
-			return false
+			return definitionVerifyMismatch
 		}
 		cursors[*cursor] = true
 	}

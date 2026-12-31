@@ -1211,6 +1211,9 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if err := cfg.ValidateApprovedDefinitions(); err != nil {
+				return err
+			}
 			if !childProxy {
 				// Only the child proxy uses the edition's scanners and budgets. Holding
 				// them would keep a second set of scanner tables for the whole run.

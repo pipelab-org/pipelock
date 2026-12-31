@@ -213,17 +213,17 @@ func TestDoorDefinitionKeepsCallerRestrictions(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		prepare func(*mcpListenerClientState)
-		want    bool
+		want    definitionVerifyOutcome
 	}{
-		{"no baseline", func(*mcpListenerClientState) {}, true},
+		{"no baseline", func(*mcpListenerClientState) {}, definitionVerifyMatched},
 		{"baseline excludes tool", func(s *mcpListenerClientState) {
 			r, err := s.baseline.ReserveToolInventory([]string{"other"}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			r.Commit(true)
-		}, false},
-		{"revoked", func(s *mcpListenerClientState) { s.revoke() }, false},
+		}, definitionVerifyMismatch},
+		{"revoked", func(s *mcpListenerClientState) { s.revoke() }, definitionVerifyMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := newMCPListenerClientState("", "one")
@@ -240,7 +240,7 @@ func TestDoorDefinitionKeepsCallerRestrictions(t *testing.T) {
 				request: r, client: up.Client(), upstream: up.URL, opts: opts, state: state, log: io.Discard, tool: "echo",
 			}.verifyApproved(opts.ApprovedDefinitions["echo"])
 			if got != tc.want || state.baseline.HasBaseline() != had || state.baseline.IsKnownTool("echo") {
-				t.Fatalf("verified=%t want %t baseline=%t", got, tc.want, state.baseline.HasBaseline())
+				t.Fatalf("outcome=%v want %v baseline=%t", got, tc.want, state.baseline.HasBaseline())
 			}
 		})
 	}

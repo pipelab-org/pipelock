@@ -28,7 +28,9 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -728,5 +730,67 @@ mcp_tool_scanning:
 				t.Fatalf("unexpected response %s", body)
 			}
 		})
+	}
+}
+
+type resolvedConfigTestEdition struct {
+	edition.Edition
+	cfg *config.Config
+	sc  *scanner.Scanner
+}
+
+func (e resolvedConfigTestEdition) LookupProfile(string) (*edition.ResolvedAgent, bool) {
+	return &edition.ResolvedAgent{
+		Name:    edition.ProfileDefault,
+		Config:  e.cfg,
+		Scanner: e.sc,
+		Budget:  edition.NoopBudget,
+	}, true
+}
+
+func TestMCPProxyApprovedDefinitionsProfileEnforceFalse(t *testing.T) {
+	raw, _ := runtimeDoorConfig(t)
+	const def = `{"inputSchema":{"type":"object"},"name":"echo"}`
+	cfgYAML := "enforce: true\n" + raw + fmt.Sprintf(`agents:
+  _default:
+    enforce: false
+mcp_session_binding:
+  enabled: true
+  unknown_tool_action: block
+  no_baseline_action: block
+mcp_tool_scanning:
+  enabled: true
+  action: block
+  detect_drift: true
+  new_tool_admission: withhold
+  approved_definitions:
+    demo:
+      echo: "%x"
+`, sha256.Sum256([]byte(def)))
+
+	prevEdition := edition.NewEditionFunc
+	edition.NewEditionFunc = func(c *config.Config, sc *scanner.Scanner) (edition.Edition, error) {
+		base, err := prevEdition(c, sc)
+		if err != nil {
+			return nil, err
+		}
+		if defProfile, ok := c.Agents[edition.ProfileDefault]; ok && defProfile.Enforce != nil {
+			merged := *c
+			enforce := *defProfile.Enforce
+			merged.Enforce = &enforce
+			return resolvedConfigTestEdition{Edition: base, cfg: &merged, sc: sc}, nil
+		}
+		return base, nil
+	}
+	t.Cleanup(func() { edition.NewEditionFunc = prevEdition })
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	_, err := startDoorCommand(t, writeDoorConfig(t, cfgYAML), up.URL, "--server-name", "demo")
+	if err == nil || !strings.Contains(err.Error(), "approved_definitions") {
+		t.Fatalf("expected approved_definitions startup refusal when resolved profile sets enforce: false, got: %v", err)
 	}
 }

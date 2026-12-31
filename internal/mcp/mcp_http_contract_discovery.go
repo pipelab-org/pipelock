@@ -30,6 +30,8 @@ func (e discoveryRefusalError) Error() string { return string(e) }
 
 const errDiscoveryToolAbsent = discoveryRefusalError("tool absent from complete discovery inventory")
 
+var errDiscoveryInventoryMismatch = errors.New("discovery inventory mismatch")
+
 // discoveryClientReason returns the part of a discovery failure that is safe to
 // show the listener's client, or "" when no part of it is Pipelock's own text.
 func discoveryClientReason(err error) string {
@@ -147,6 +149,7 @@ type mcpContractDiscoveryRequest struct {
 	tool            string
 	bridge          *transport.HTTPClient
 	requireOriginal bool
+	onFollowerWait  func()
 }
 
 func discoverMCPToolContract(d mcpContractDiscoveryRequest) error {
@@ -439,10 +442,10 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			if authRefusal != "" {
 				return nil, fmt.Errorf("upstream discovery request: %w", transport.AuthRefusalError(authRefusal))
 			}
-			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
+			return nil, fmt.Errorf("%w: %w", errDiscoveryInventoryMismatch, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result"))
 		}
 		if d.requireOriginal && !bytes.Equal(bytes.TrimSpace(line), inspected) {
-			return nil, discoveryRefusalError("definition discovery response was rewritten")
+			return nil, fmt.Errorf("%w: %w", errDiscoveryInventoryMismatch, discoveryRefusalError("definition discovery response was rewritten"))
 		}
 		return inspected, nil
 	}
