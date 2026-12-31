@@ -59,6 +59,11 @@ func TestRunAddTool_DryRunNonMutating(t *testing.T) {
 	}
 }
 
+func agentLookupArgs(name string) string {
+	return argvFor(testSudoCmd, "-n", "-u", testAgentUser, "--",
+		"env", "-i", "PATH="+agentExecPath(testAgentUser), "/bin/sh", "-c", `command -v -- "$1" || exit 3`, "sh", name)
+}
+
 func TestRunAddTool_UsesCommandVToResolveTarget(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	if err := os.WriteFile(filepath.Join(env.wrapperDir, "plk-launch"), []byte("#!/bin/bash\n"), 0o755); err != nil { //nolint:gosec // tmpdir
@@ -68,7 +73,7 @@ func TestRunAddTool_UsesCommandVToResolveTarget(t *testing.T) {
 	if err := os.WriteFile(resolvedTarget, []byte("x"), 0o755); err != nil { //nolint:gosec // tmpdir
 		t.Fatalf("plant: %v", err)
 	}
-	runner.on(argvFor(testSudoCmd, "-n", "-u", "pipelock-agent", "--", "env", "PATH="+agentExecPath("pipelock-agent"), "sh", "-c", "command -v -- \"$1\"", "sh", "discovered"), resolvedTarget+"\n", 0, nil)
+	runner.on(agentLookupArgs("discovered"), resolvedTarget+"\n", 0, nil)
 	err := runAddTool(context.Background(), env, "discovered", addToolOpts{})
 	if err != nil {
 		t.Fatalf("addTool: %v", err)
@@ -80,7 +85,7 @@ func TestRunAddTool_UsesCommandVToResolveTarget(t *testing.T) {
 
 func TestRunAddTool_FailsWhenCommandVFindsNoTarget(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	runner.on(argvFor(testSudoCmd, "-n", "-u", "pipelock-agent", "--", "env", "PATH="+agentExecPath("pipelock-agent"), "sh", "-c", "command -v -- \"$1\"", "sh", "nopath"), "", 1, nil)
+	runner.on(agentLookupArgs("nopath"), "", agentPathDenied, nil)
 	err := runAddTool(context.Background(), env, "nopath", addToolOpts{})
 	if err == nil {
 		t.Fatal("expected error")
@@ -93,9 +98,39 @@ func TestRunAddTool_FailsWhenCommandVFindsNoTarget(t *testing.T) {
 	}
 }
 
+func TestRunAddTool_LookupUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    int
+		output  string
+		refused bool
+	}{
+		{"unavailable", 1, "", false},
+		{"sudo", 1, "sudo: a password is required", true},
+		{"sudo-rs", 1, "sudo-rs: I'm sorry operator. I'm afraid I can't do that", true},
+		{"shell", 127, "lookup unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+				return tc.output, tc.code, nil
+			}
+			err := runAddTool(t.Context(), env, "report", addToolOpts{dryRun: true})
+			if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitConfig {
+				t.Fatalf("expected a failed preview, got %v", err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "resolve tool") || !strings.Contains(msg, fmt.Sprintf("exit %d", tc.code)) ||
+				strings.Contains(msg, sudoCheckRefused) != tc.refused || strings.Contains(msg, "not found") || strings.Contains(msg, "--target") {
+				t.Errorf("misleading lookup error: %s", msg)
+			}
+		})
+	}
+}
+
 func TestRunAddTool_FailsWhenCommandVCannotStart(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	runner.on(argvFor(testSudoCmd, "-n", "-u", "pipelock-agent", "--", "env", "PATH="+agentExecPath("pipelock-agent"), "sh", "-c", "command -v -- \"$1\"", "sh", "broken"), "", -1, errors.New("fork/exec sudo: permission denied"))
+	runner.on(agentLookupArgs("broken"), "", -1, errors.New("fork/exec sudo: permission denied"))
 	err := runAddTool(context.Background(), env, "broken", addToolOpts{})
 	if err == nil {
 		t.Fatal("expected error")

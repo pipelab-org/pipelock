@@ -33,6 +33,9 @@ func runAgentPathTest(ctx context.Context, run runCommand, user, mode, path stri
 
 func agentPathFailure(code int, out string) string {
 	detail := fmt.Sprintf("access check failed (exit %d)", code)
+	if code == 1 && (isSudoRefusal(out) || isSudoRSRefusal(out, code)) {
+		return detail + ": " + sudoCheckRefused
+	}
 	if reason := oneLine(out); reason != "" {
 		detail += ": " + reason
 	}
