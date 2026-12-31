@@ -105,31 +105,54 @@ func TestInstallWritePathsAccept(t *testing.T) {
 	}
 }
 
-func TestInstallWritePathsInitMigration(t *testing.T) {
+func TestInstallEvidenceSummary(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		dryRun, relative bool
+		name, settings string
+		fileLog        bool
 	}{
-		{"dry_run_true", true, false},
-		{"dry_run_false", false, false},
-		{"relative_preview", true, true},
-		{"relative_install", false, true},
+		{"disabled", "flight_recorder: {enabled: false, dir: DATA/recorder}\nlogging: {output: stdout, file: DATA/unused}", false},
+		{"no_directory", "logging: {output: file, file: DATA/logs/shift.log}", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, runner, out := newFakeEnv(t)
-			writePreflightToolsList(t, env)
-			binDir := installContainCommandFixtures(t)
-			env.nftPath = filepath.Join(binDir, "nft")
-			stat := env.stat
-			env.stat = func(path string) (os.FileInfo, error) {
-				if path == "/usr/local/bin/claude" {
-					return stat(env.pipelockBinary)
-				}
-				if path == env.nftPath {
-					return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-				}
-				return stat(path)
+			env, _, out := newFakeEnv(t)
+			path := managedPipelockConfigPath(env)
+			mustWriteFile(t, path, "forward_proxy: {enabled: true}\n"+strings.ReplaceAll(tc.settings, "DATA", env.dataDir)+"\n")
+			if err := requireContainForwardProxy(env, path, path, installOpts{}, false); err != nil {
+				t.Fatal(err)
 			}
+			printPostInstallNextActions(env)
+			summary := out.String()
+			if !strings.Contains(summary, "receipts: off") || strings.Contains(summary, env.recorderDir()) || strings.Contains(summary, "evidence timer") {
+				t.Errorf("inert recorder: %s", summary)
+			}
+			if tc.fileLog {
+				if !strings.Contains(summary, filepath.Join(env.logsDir(), "shift.log")) {
+					t.Errorf("missing configured log: %s", summary)
+				}
+			} else if !strings.Contains(summary, "logs:     no file") || strings.Contains(summary, "unused") {
+				t.Errorf("stdout only: %s", summary)
+			}
+		})
+	}
+}
+
+func TestInstallWritePathsInitMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		dryRun, relative, failLate, v3 bool
+	}{
+		{name: "dry_run_true", dryRun: true},
+		{name: "dry_run_false"},
+		{name: "relative_preview", dryRun: true, relative: true},
+		{name: "relative_install", relative: true},
+		{name: "rollback", failLate: true},
+		{name: "v3 preview", dryRun: true, v3: true},
+		{name: "v3 install", v3: true},
+		{name: "v3 rollback", failLate: true, v3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newPreflightInstallEnv(t)
+			writePreflightToolsList(t, env)
 			mustWriteFile(t, env.caExportPath, testPEMCA(t))
 			home := t.TempDir()
 			t.Setenv("HOME", home)
@@ -155,12 +178,26 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			original := filepath.Join(filepath.Dir(src), "recorder")
+			if tc.v3 {
+				writeExampleStream(t, original)
+			}
+			const earlier = "previous.jsonl"
+			mustWriteFile(t, filepath.Join(original, earlier), "earlier receipt\n")
 			source := src
 			if tc.relative {
 				t.Chdir(home)
 				source = filepath.Join(".config", "pipelock", "pipelock.yaml")
 			}
-			if err := runInstall(t.Context(), env, installOpts{dryRun: tc.dryRun, configSource: source}); err != nil {
+			if tc.failLate {
+				mustWriteFile(t, env.wrapperInvPath, "{")
+			}
+			err = runInstall(t.Context(), env, installOpts{dryRun: tc.dryRun, configSource: source})
+			if tc.failLate {
+				if err == nil || !strings.Contains(err.Error(), "write-wrapper-inventory") {
+					t.Fatalf("expected inventory failure, got %v\n%s", err, out)
+				}
+			} else if err != nil {
 				t.Fatalf("install: %v\n%s", err, out)
 			}
 			after, err := os.ReadFile(filepath.Clean(src))
@@ -169,6 +206,28 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			}
 			if !bytes.Equal(before, after) {
 				t.Fatal("source config changed")
+			}
+			assertFileContents(t, filepath.Join(original, earlier), []byte("earlier receipt\n"))
+			if _, err := os.Lstat(filepath.Join(env.recorderDir(), earlier)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("original receipt imported into system recorder: %v", err)
+			}
+			if !strings.Contains(out.String(), fmt.Sprintf("Earlier receipts stay in %q", original)) {
+				t.Fatalf("missing location of earlier receipts: %s", out)
+			}
+			if strings.Contains(out.String(), "System service receipt format: v3") != tc.v3 {
+				t.Fatalf("wrong format in summary: %s", out)
+			}
+			if _, err := os.Lstat(filepath.Join(env.recorderDir(), exampleStream)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("setup imported an earlier v3 stream: %v", err)
+			}
+			if tc.failLate {
+				if !strings.Contains(out.String(), env.recorderDir()) || strings.Contains(out.String(), "install complete") {
+					t.Fatalf("expected managed receipt location after failure: %s", out)
+				}
+				return
+			}
+			if !strings.Contains(out.String(), "evidence timer") || !strings.Contains(out.String(), "original directory") || !strings.Contains(out.String(), env.recorderDir()) {
+				t.Fatalf("missing notice about the separate managed recorder: %s", out)
 			}
 			if tc.dryRun {
 				assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
@@ -187,10 +246,13 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 				if cfg.FlightRecorder.Dir != env.recorderDir() {
 					t.Fatalf("recorder = %q", cfg.FlightRecorder.Dir)
 				}
+				if (cfg.FlightRecorder.ReceiptFormat == config.ReceiptFormatV3) != tc.v3 {
+					t.Fatalf("installed format = %q", cfg.FlightRecorder.ReceiptFormat)
+				}
 				if want := filepath.Join(env.logsDir(), "audit.log"); cfg.Logging.File != want {
 					t.Fatalf("audit log = %q, want %q", cfg.Logging.File, want)
 				}
-				if !strings.Contains(out.String(), "receipts: "+env.recorderDir()) {
+				if !strings.Contains(out.String(), "receipts: "+env.recorderDir()) || !strings.Contains(out.String(), cfg.Logging.File) {
 					t.Fatalf("summary: %s", out)
 				}
 			}

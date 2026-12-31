@@ -460,7 +460,7 @@ func TestContainmentEnforcedUsesEnforcementOnlyVerify(t *testing.T) {
 	dir := t.TempDir()
 	argsLog := filepath.Join(dir, "args.log")
 	pipelockPath := filepath.Join(dir, "pipelock")
-	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$PIPELOCK_ARGS_LOG\"\n"
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$PIPELOCK_ARGS_LOG\"\nexit \"$PIPELOCK_VERIFY_EXIT\"\n"
 	if err := os.WriteFile(pipelockPath, []byte(body), 0o600); err != nil {
 		t.Fatalf("write fake pipelock: %v", err)
 	}
@@ -469,9 +469,16 @@ func TestContainmentEnforcedUsesEnforcementOnlyVerify(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 	t.Setenv("PIPELOCK_ARGS_LOG", argsLog)
+	t.Setenv("PIPELOCK_VERIFY_EXIT", "0")
 
 	if !ContainmentEnforced() {
 		t.Fatal("fake pipelock should make containment enforcement available")
+	}
+	for _, code := range []string{"1", "2"} {
+		t.Setenv("PIPELOCK_VERIFY_EXIT", code)
+		if ContainmentEnforced() {
+			t.Fatalf("accepted failed or incomplete verification (exit %s)", code)
+		}
 	}
 	got, err := fs.ReadFile(os.DirFS(dir), "args.log")
 	if err != nil {

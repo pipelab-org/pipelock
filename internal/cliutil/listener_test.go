@@ -10,6 +10,40 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+func TestLocalListenerConflict(t *testing.T) {
+	t.Parallel()
+	const selected = "127.0.0.1:9100"
+	for _, tc := range []struct {
+		left, right, want string
+		known             bool
+	}{
+		{selected, selected, selected, true},
+		{selected, "[::ffff:127.0.0.1]:09100", selected, true},
+		{selected, "[::]:+9100", selected, true},
+		{selected, ":9100", selected, true},
+		{selected, "127.0.0.2:9100", "", true},
+		{selected, "LOCALHOST:9100", selected, true},
+		{"localhost:9100", "[::1]:9100", "", false},
+		{"LOCALHOST:9100", "127.0.0.2:9100", "", false},
+		{"[::1]:9101", "localhost:9100", "", true},
+		{selected, "127.0.0.1:9101", "", true},
+		{selected, "no-port", "", false},
+		{selected, "[::]:0", "", false},
+		{selected, "other.example:9100", "", false},
+		{selected, "other.example:9999", "", true},
+		{"[::1]:9100", "127.0.0.1:9100", "", true},
+		{":9100", "[::1]:9100", "[::1]:9100", true},
+		{"0.0.0.0:9100", "127.0.0.2:9100", "127.0.0.2:9100", true},
+		{"0.0.0.0:9100", "[::]:9100", ":9100", true},
+	} {
+		a, ok := LocalListenerConflict(tc.left, tc.right)
+		b, reverseOK := LocalListenerConflict(tc.right, tc.left)
+		if a != tc.want || b != tc.want || ok != tc.known || reverseOK != tc.known {
+			t.Errorf("conflict between %q and %q: got (%q, %t) and (%q, %t), want (%q, %t)", tc.left, tc.right, a, ok, b, reverseOK, tc.want, tc.known)
+		}
+	}
+}
+
 func TestProfileListenerConflict(t *testing.T) {
 	const selected = "127.0.0.1:9100"
 	cfg := config.Defaults()

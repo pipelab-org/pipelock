@@ -58,6 +58,9 @@ type CheckOptions struct {
 	// ConfigFile still identifies the source read before and after validation.
 	PlannedConfigDir     string
 	ExpectedFragmentPath string
+	// ExpectedUser binds the prospective unit to the managed account before
+	// running the validator. The earlier check still observes the original UID.
+	ExpectedUser string
 	// ExpectedExecStart binds installer validation to the loaded managed command.
 	// Unset for standalone checks, which may validate a different candidate.
 	ExpectedExecStart []string
@@ -272,6 +275,15 @@ func observe(ctx context.Context, opts CheckOptions, b backend) (snapshot, error
 		var fragment string
 		if missing || decodeProperty([]byte(s.Properties["FragmentPath"]), "s", &fragment) != nil || fragment != opts.ExpectedFragmentPath {
 			return s, errors.New("loaded pipelock.service does not match the prospective unit path")
+		}
+	}
+	if opts.ExpectedUser != "" {
+		expected, err := b.identity(opts.ExpectedUser, "", nil)
+		if err != nil || missing {
+			return s, errors.New("cannot confirm the planned system service account")
+		}
+		if s.Identity.UID != expected.UID {
+			return s, fmt.Errorf("system pipelock.service would start as UID %d instead of %s. Check systemd overrides before installing", s.Identity.UID, opts.ExpectedUser)
 		}
 	}
 	if _, overridden := values["CREDENTIALS_DIRECTORY"]; overridden && s.Credential != nil {
