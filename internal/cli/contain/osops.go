@@ -835,9 +835,8 @@ func restoreBackup(env *installEnv, path string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("backup %s is a symlink; refusing restore", bak)
 		}
-		// Best-effort cleanup of any non-bak file first; rename below
-		// then atomically promotes the backup.
-		_ = env.removeFile(clean)
+		// Rename replaces the live file atomically. Removing it first would
+		// leave neither file in place if the rename failed.
 		if err := env.rename(bak, clean); err != nil {
 			return fmt.Errorf("restore %s from %s: %w", clean, bak, err)
 		}

@@ -130,15 +130,11 @@ type logACLChange struct {
 	before string
 }
 
-func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, operator string) error {
+func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, uid string) error {
 	if _, err := env.lstat(env.logsDir()); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("inspect log directory: %w", err)
-	}
-	u, err := env.lookupUser(operator)
-	if err != nil {
-		return fmt.Errorf("look up prior log reader: %w", err)
 	}
 	return filepath.WalkDir(env.logsDir(), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -147,7 +143,7 @@ func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, opera
 		if !entry.IsDir() && !entry.Type().IsRegular() {
 			return nil
 		}
-		return changes.change(ctx, env, path, u.Uid, false)
+		return changes.change(ctx, env, path, uid, false)
 	})
 }
 
