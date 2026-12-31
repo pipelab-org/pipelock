@@ -487,6 +487,17 @@ func TestWriteFleetReportEnvelopeRejectsUnmarshalableEnvelope(t *testing.T) {
 	}
 }
 
+func TestFleetReportTrustedAuditKeyHelpMatchesParser(t *testing.T) {
+	cmd := fleetReportCmd()
+	flag := cmd.Flags().Lookup("trusted-audit-key")
+	if flag == nil {
+		t.Fatal("missing --trusted-audit-key flag")
+	}
+	if strings.Contains(flag.Usage, "mldsa=") {
+		t.Fatalf("--trusted-audit-key help advertises unsupported mldsa= field: %s", flag.Usage)
+	}
+}
+
 func TestRunFleetReport_RefusesOutputAliasingSigningKey(t *testing.T) {
 	dir := t.TempDir()
 	store, err := controlplane.OpenSQLiteAuditStore(context.Background(), filepath.Join(dir, "audit.db"))
