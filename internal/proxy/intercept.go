@@ -799,7 +799,7 @@ func newInterceptHandler(
 		w = timing
 		var upstreamWait time.Duration
 		var requestBodyElapsed *time.Duration
-		var requestBodyScanTimedOut bool
+		var requestBodyCanceledRead bool
 		// Set only when the transport reports the request fully written, so a
 		// DNS, dial, TLS or dial-guard failure records no upstream wait.
 		var reachedUpstream atomic.Bool
@@ -807,7 +807,7 @@ func newInterceptHandler(
 			// Destination only. A blocked request's path or query can carry
 			// the very secret its block event redacts, so this line never
 			// records either.
-			canceled := r.Context().Err() != nil && !requestBodyScanTimedOut
+			canceled := r.Context().Err() != nil && !requestBodyCanceledRead
 			timingCtx := newHTTPAuditContext(r.Context(), ic.Logger, httpAuditEvent{Method: r.Method, TargetURL: "https://" + target, ClientIP: ic.ClientIP, RequestID: ic.RequestID, Agent: ic.Agent})
 			ic.Logger.LogInterceptHTTP(timingCtx, audit.InterceptTiming{
 				StatusCode:      timing.finalStatus(canceled),
@@ -1687,8 +1687,8 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
-			if result.ScanError == errRequestScanTimeout.Error() {
-				requestBodyScanTimedOut = true
+			if result.ScanError == errRequestScanTimeout.Error() || result.bodyCleanupCanceled {
+				requestBodyCanceledRead = true
 			}
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)

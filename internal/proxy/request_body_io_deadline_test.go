@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -495,6 +496,51 @@ func TestInterceptBodyDeadlineUnreadCleanup(t *testing.T) {
 }
 
 func TestRequestDeadlinePreservesServerTimeout(t *testing.T) {
+	t.Run("unread refusal retains native deadline", func(t *testing.T) {
+		for _, encoding := range []string{"", "br"} {
+			t.Run("encoding="+encoding, func(t *testing.T) {
+				observed := make(chan struct{}, 1)
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn := r.Context().Value(bodyDeadlineConnKey{}).(*bodyDeadlineRecordingConn)
+					before := conn.readDeadline()
+					conn.watching.Store(true)
+					body, got := scanRequestBodyWithin(r.Context(), BodyScanRequest{Body: r.Body, ContentEncoding: r.Header.Get("Content-Encoding"), MaxBytes: 1024, responseWriter: w, http1Body: true}, time.Second)
+					if before.IsZero() || conn.extended.Load() {
+						t.Errorf("native deadline extended: before=%v after=%v", before, conn.readDeadline())
+					}
+					observed <- struct{}{}
+					if body != nil || got.Clean {
+						t.Error("unread refusal returned replay or clean result")
+					}
+					w.WriteHeader(requestBodyRefusalStatus(got))
+				}))
+				server.Config.ReadTimeout = 50 * time.Millisecond
+				server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+					return context.WithValue(ctx, bodyDeadlineConnKey{}, conn)
+				}
+				server.Listener = bodyDeadlineRecordingListener{server.Listener}
+				server.Start()
+				defer server.Close()
+				conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conn.Close() }()
+				if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Length: 65536\r\nContent-Encoding: %s\r\n\r\n%s", encoding, strings.Repeat("a", 2048)); err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBodyDeadlineResponse(t, resp, http.StatusForbidden)
+				<-observed
+			})
+		}
+	})
 	t.Run("native read deadline is earlier", func(t *testing.T) {
 		result := make(chan BodyScanResult, 1)
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -528,6 +574,42 @@ func TestRequestDeadlinePreservesServerTimeout(t *testing.T) {
 			t.Fatalf("native deadline extended: elapsed=%s result=%+v", elapsed, got)
 		}
 	})
+}
+
+type bodyDeadlineConnKey struct{}
+
+type bodyDeadlineRecordingListener struct{ net.Listener }
+
+func (l bodyDeadlineRecordingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &bodyDeadlineRecordingConn{Conn: conn}, nil
+}
+
+type bodyDeadlineRecordingConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+	extended atomic.Bool
+	watching atomic.Bool
+}
+
+func (c *bodyDeadlineRecordingConn) SetReadDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.watching.Load() && !c.deadline.IsZero() && deadline.After(c.deadline) && deadline.After(time.Now()) {
+		c.extended.Store(true)
+	}
+	c.deadline = deadline
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func (c *bodyDeadlineRecordingConn) readDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
 }
 
 type bodyDeadlineJoinConn struct {
@@ -694,47 +776,58 @@ func TestRequestDeadlineNamesSubmitTimeout(t *testing.T) {
 }
 
 func TestInterceptHTTP1BodyTimeoutLogsNotCanceled(t *testing.T) {
-	client, calls, done, logs := bodyDeadlineTunnel(t, "http/1.1", nil, nil)
-	if _, err := io.WriteString(client, "POST /stalled HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nabc"); err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkBodyDeadlineResponse(t, resp, http.StatusServiceUnavailable)
-	_ = client.Close()
-	select {
-	case <-done:
-	case <-time.After(testwait.Deadline(2 * time.Second)):
-		t.Fatal("intercept tunnel did not finish after timeout refusal")
-	}
-	if calls.Load() != 0 {
-		t.Fatalf("upstream calls=%d, want 0", calls.Load())
-	}
-
-	foundTiming := false
-	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry struct {
-			Event           string `json:"event"`
-			StatusCode      int    `json:"status_code"`
-			RequestCanceled bool   `json:"request_canceled"`
-		}
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
-		if entry.Event == string(audit.EventInterceptHTTP) {
-			foundTiming = true
-			if entry.StatusCode != http.StatusServiceUnavailable || entry.RequestCanceled {
-				t.Fatalf("intercept_http entry=%+v, want status_code=503 request_canceled=false", entry)
+	for _, tc := range []struct {
+		name, headers, body string
+		status              int
+	}{
+		{"inspection timeout", "Content-Length: 1024\r\n", "abc", http.StatusServiceUnavailable},
+		{"oversize cleanup timeout", "Content-Length: 65536\r\n", strings.Repeat("a", 2048), http.StatusForbidden},
+		{"encoding cleanup timeout", "Content-Length: 65536\r\nContent-Encoding: br\r\n", "abc", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, calls, done, logs := bodyDeadlineTunnel(t, "http/1.1", nil, nil)
+			if _, err := io.WriteString(client, "POST /stalled HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\n"+tc.headers+"\r\n"+tc.body); err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
-	if !foundTiming {
-		t.Fatalf("missing intercept_http audit event in logs:\n%s", logs.String())
+			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkBodyDeadlineResponse(t, resp, tc.status)
+			_ = client.Close()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(2 * time.Second)):
+				t.Fatal("intercept tunnel did not finish after timeout refusal")
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d, want 0", calls.Load())
+			}
+
+			foundTiming := false
+			for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				var entry struct {
+					Event           string `json:"event"`
+					StatusCode      int    `json:"status_code"`
+					RequestCanceled bool   `json:"request_canceled"`
+				}
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					continue
+				}
+				if entry.Event == string(audit.EventInterceptHTTP) {
+					foundTiming = true
+					if entry.StatusCode != tc.status || entry.RequestCanceled {
+						t.Fatalf("intercept_http entry=%+v, want status_code=%d request_canceled=false", entry, tc.status)
+					}
+				}
+			}
+			if !foundTiming {
+				t.Fatalf("missing intercept_http audit event in logs:\n%s", logs.String())
+			}
+		})
 	}
 }
 
@@ -755,6 +848,9 @@ func TestRequestDeadlineOversizeRemainderDeliversRefusal(t *testing.T) {
 					responseWriter:  w,
 					http1Body:       true,
 				}, 10*time.Second)
+				if r.Context().Err() != nil {
+					t.Error("buffered unread-body refusal canceled a connected client")
+				}
 				w.WriteHeader(requestBodyRefusalStatus(got))
 				_, _ = io.WriteString(w, "refused: "+got.Reason)
 			}))

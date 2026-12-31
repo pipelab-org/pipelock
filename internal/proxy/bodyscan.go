@@ -878,6 +878,8 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
 	observed httpEgressObservation
+	// Cleanup after a settled refusal can cancel the transport's request context.
+	bodyCleanupCanceled bool
 	// Preserve audit attribution without changing the memory refusal or its signed pattern.
 	memoryStopHadEntropy bool
 	// neverScanned marks, for audit only, a request that ended before its turn to be scanned.

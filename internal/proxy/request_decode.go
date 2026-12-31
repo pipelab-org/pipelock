@@ -59,7 +59,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) ([]byte, BodyScan
 
 // One deadline covers both attempts and their admission waits. The duration is
 // internal so tests can exercise expiry without waiting five minutes.
-func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout time.Duration) ([]byte, BodyScanResult) {
+func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout time.Duration) (replay []byte, final BodyScanResult) {
 	parent := ctx
 	timed, cancel := context.WithTimeoutCause(parent, timeout, errRequestScanTimeout)
 	defer cancel()
@@ -73,19 +73,36 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 		// request context as if the client had left.
 		if req.responseWriter != nil && req.http1Body && !input.reachedEOF {
 			req.responseWriter.Header().Set("Connection", "close")
-			// finishRequest also closes (and may drain) the body after sending the
-			// response, even when the connection will close. Expire immediately
-			// when the read already timed out or ended on context cancellation;
-			// otherwise allow a short bounded drain window so buffered remainders
-			// finish without triggering a connection reset on the refusal reply.
-			deadline := time.Now()
-			if input.err == nil && ctx.Err() == nil {
-				deadline = deadline.Add(unreadBodyDrainWindow)
-				if dl, ok := parent.Deadline(); ok && dl.Before(deadline) {
-					deadline = dl
-				}
+			setDeadline := http.NewResponseController(req.responseWriter).SetReadDeadline
+			if input.err != nil || ctx.Err() != nil {
+				_ = setDeadline(time.Now())
+				return
 			}
-			_ = http.NewResponseController(req.responseWriter).SetReadDeadline(deadline)
+			closer, ok := req.Body.(io.Closer)
+			if !ok {
+				_ = setDeadline(time.Now())
+				return
+			}
+			// Close performs net/http's bounded unread-body drain. Preserve its
+			// existing ReadTimeout: setting a future deadline here could extend
+			// an earlier one. Interrupt only when our window or the caller ends,
+			// and join the callback before returning the writer to net/http.
+			drainCtx, cancelDrain := context.WithTimeout(parent, unreadBodyDrainWindow)
+			defer cancelDrain()
+			interrupted := make(chan struct{})
+			stop := context.AfterFunc(drainCtx, func() {
+				_ = setDeadline(time.Now())
+				close(interrupted)
+			})
+			defer func() {
+				if !stop() {
+					<-interrupted
+				}
+				// A drain read can cancel net/http's context. The refusal was
+				// settled before cleanup, so that is not an early client departure.
+				final.bodyCleanupCanceled = parent.Err() != nil
+			}()
+			_ = closer.Close() // already refused; a drain failure cannot allow it
 		}
 	}()
 	for {
@@ -271,5 +288,5 @@ func (r *bodyEOFReader) Read(p []byte) (int, error) {
 // A socket deadline can cancel net/http's request context too. Preserve the
 // inspection refusal while still recognizing a client that disconnected early.
 func requestBodyClientCanceled(ctx context.Context, result BodyScanResult) bool {
-	return result.ScanError != errRequestScanTimeout.Error() && clientCanceledIncompleteBody(ctx, result)
+	return !result.bodyCleanupCanceled && result.ScanError != errRequestScanTimeout.Error() && clientCanceledIncompleteBody(ctx, result)
 }
