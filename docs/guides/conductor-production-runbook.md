@@ -172,6 +172,8 @@ fleet CA signs two kinds of certificate:
   identity** — Conductor derives org/fleet/instance/environment from that URI,
   never from a request field, so a follower cannot impersonate another.
 
+For Pipelock peers built with Go 1.27 or later, see [ML-DSA certificates for private TLS](conductor.md#ml-dsa-certificates-for-private-tls).
+
 The proven recipe uses cert-manager with a CA `ClusterIssuer`. Generate the CA
 keypair once with your PKI tooling, store it in a Secret in the cert-manager
 namespace, and reference it:

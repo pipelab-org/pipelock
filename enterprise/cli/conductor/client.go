@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -218,8 +217,8 @@ func newConductorClient(opts clientOptions) (*conductorClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read --ca-file: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
+	pool, err := tlsfile.PeerCAPool(caPEM)
+	if err != nil {
 		return nil, errors.New("--ca-file contains no PEM certificates")
 	}
 	cert, err := tlsfile.LoadX509KeyPair(opts.clientCertFile, opts.clientKeyFile)

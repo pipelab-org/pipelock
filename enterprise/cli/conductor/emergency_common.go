@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -265,8 +264,8 @@ func buildEmergencyClient(opts emergencyClientOptions) (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read server CA bundle: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
+	pool, err := tlsfile.PeerCAPool(caPEM)
+	if err != nil {
 		return nil, errors.New("server CA bundle contains no PEM certificates")
 	}
 	if override := strings.TrimSpace(opts.serverName); override != "" {

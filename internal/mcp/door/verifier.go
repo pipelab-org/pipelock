@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
+	"github.com/luckyPipewrench/pipelock/internal/loginjwt"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 )
@@ -65,9 +67,10 @@ func malformed() error {
 // Verifier owns an immutable operator profile. Key/credential files are re-read
 // per request so removing them fails closed and replacement supports rotation.
 type Verifier struct {
-	cfg    config.MCPDoor
-	client *http.Client
-	now    func() time.Time
+	algorithms []jose.SignatureAlgorithm
+	cfg        config.MCPDoor
+	client     *http.Client
+	now        func() time.Time
 }
 
 // New refuses incomplete profiles and unusable verifier material at startup.
@@ -103,6 +106,10 @@ func New(opts Options) (*Verifier, error) {
 	}
 	var err error
 	if v.cfg.Mode == config.MCPDoorJWT {
+		v.algorithms, err = loginjwt.Algorithms(v.cfg.SigningAlgorithms)
+		if err != nil {
+			return nil, err
+		}
 		_, err = v.keys()
 	} else {
 		_, err = v.secret()
@@ -383,27 +390,82 @@ func (v *Verifier) introspect(ctx context.Context, token string) (tokenClaims, e
 	return claims, nil
 }
 
-func (v *Verifier) keys() (*jose.JSONWebKeySet, error) {
+type pinnedKey struct {
+	algorithm jose.SignatureAlgorithm
+	public    any
+}
+
+type pinnedJWK struct {
+	KeyType   string                  `json:"kty"`
+	KeyID     string                  `json:"kid"`
+	Use       string                  `json:"use"`
+	Algorithm jose.SignatureAlgorithm `json:"alg"`
+	KeyOps    []string                `json:"key_ops"`
+	Public    string                  `json:"pub"`
+	Private   json.RawMessage         `json:"priv"`
+}
+
+func parsePinnedKey(raw json.RawMessage, jwk pinnedJWK) (pinnedKey, error) {
+	if jwk.Use != "" && jwk.Use != "sig" {
+		return pinnedKey{}, unavailable()
+	}
+	if jwk.KeyType == "AKP" {
+		if len(jwk.KeyOps) > 0 && !slices.Contains(jwk.KeyOps, "verify") {
+			return pinnedKey{}, unavailable()
+		}
+		public, err := loginjwt.ParseMLDSAKey(jwk.Algorithm, jwk.Public, jwk.Private)
+		if err != nil {
+			return pinnedKey{}, unavailable()
+		}
+		return pinnedKey{algorithm: jwk.Algorithm, public: public}, nil
+	}
+
+	var key jose.JSONWebKey
+	if json.Unmarshal(raw, &key) != nil {
+		return pinnedKey{}, unavailable()
+	}
+	public, ok := key.Key.(*rsa.PublicKey)
+	// RFC 7518 section 3.3 requires at least 2048 bits for RS256.
+	if !ok || !key.Valid() || public.N.BitLen() < 2048 ||
+		(key.Algorithm != "" && key.Algorithm != string(jose.RS256)) {
+		return pinnedKey{}, unavailable()
+	}
+	return pinnedKey{algorithm: jose.RS256, public: public}, nil
+}
+
+func (v *Verifier) keys() (map[string]pinnedKey, error) {
 	b, err := securefile.Read(v.cfg.JWKSFile, securefile.Options{MaxBytes: int64(transport.MaxLineSize), DisallowedPerms: 0o022})
 	if err != nil || jsonscan.RejectDuplicateKeys(b) != nil {
 		return nil, unavailable()
 	}
-	var keys jose.JSONWebKeySet
-	if json.Unmarshal(b, &keys) != nil || len(keys.Keys) == 0 {
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if json.Unmarshal(b, &set) != nil {
 		return nil, unavailable()
 	}
-	seen := make(map[string]bool)
-	for _, key := range keys.Keys {
-		public, ok := key.Key.(*rsa.PublicKey)
-		// RFC 7518 section 3.3: RS256 keys are at least 2048 bits.
-		if !ok || !key.Valid() || !key.IsPublic() || public.N.BitLen() < 2048 ||
-			(key.Use != "" && key.Use != "sig") || (key.Algorithm != "" && key.Algorithm != string(jose.RS256)) ||
-			seen[key.KeyID] {
+	keys := make(map[string]pinnedKey)
+	rsaOnly := len(v.algorithms) == 1 && v.algorithms[0] == jose.RS256
+	usable := false
+	for _, raw := range set.Keys {
+		var jwk pinnedJWK
+		if json.Unmarshal(raw, &jwk) != nil || (rsaOnly && jwk.KeyType != "RSA") {
 			return nil, unavailable()
 		}
-		seen[key.KeyID] = true
+		if _, seen := keys[jwk.KeyID]; seen {
+			return nil, unavailable()
+		}
+		key, err := parsePinnedKey(raw, jwk)
+		if err != nil {
+			return nil, err
+		}
+		usable = usable || slices.Contains(v.algorithms, key.algorithm)
+		keys[jwk.KeyID] = key
 	}
-	return &keys, nil
+	if !usable {
+		return nil, unavailable()
+	}
+	return keys, nil
 }
 
 func (v *Verifier) jwtClaims(raw string) (tokenClaims, error) {
@@ -417,7 +479,7 @@ func (v *Verifier) jwtClaims(raw string) (tokenClaims, error) {
 			return tokenClaims{}, invalidToken()
 		}
 	}
-	tok, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
+	tok, err := jwt.ParseSigned(raw, v.algorithms)
 	if err != nil || len(tok.Headers) != 1 {
 		return tokenClaims{}, invalidToken()
 	}
@@ -430,12 +492,12 @@ func (v *Verifier) jwtClaims(raw string) (tokenClaims, error) {
 	if err != nil {
 		return tokenClaims{}, err
 	}
-	matched := keys.Key(header.KeyID)
-	if len(matched) == 0 {
+	matched, ok := keys[header.KeyID]
+	if !ok {
 		return tokenClaims{}, unavailable()
 	}
 	var claims tokenClaims
-	if tok.Claims(matched[0].Key, &claims) != nil {
+	if matched.algorithm != jose.SignatureAlgorithm(header.Algorithm) || tok.Claims(matched.public, &claims) != nil {
 		return tokenClaims{}, invalidToken()
 	}
 	// RFC 9068 section 2.2 requires iss, exp, aud, sub, client_id, iat and jti.

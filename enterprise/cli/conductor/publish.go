@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -772,8 +771,8 @@ func publishHTTPClient(opts publishOptions) (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read --server-ca: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
+	pool, err := tlsfile.PeerCAPool(caPEM)
+	if err != nil {
 		return nil, errors.New("--server-ca did not contain any PEM-encoded certificates")
 	}
 	return &http.Client{

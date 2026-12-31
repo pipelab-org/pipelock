@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/mldsa"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -647,4 +648,92 @@ func TestVerifierCanonicalClaims(t *testing.T) {
 			assertStatus(t, introspectionVerifier, testRequest("opaque"), http.StatusServiceUnavailable)
 		})
 	}
+}
+
+func TestJWTSigningAlgorithms(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	rsaKey := testKey(t)
+	rsaJWK, err := json.Marshal(jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "pinned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.JWKSFile = filepath.Join(t.TempDir(), "keys.json")
+	const alg = "ML-DSA-65"
+	encode := base64.RawURLEncoding.EncodeToString
+	makeJWT := func(headerAlg, kid string, signer *mldsa.PrivateKey) string {
+		t.Helper()
+		header, err := json.Marshal(map[string]string{"alg": headerAlg, "kid": kid, "typ": "at+jwt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(testClaims())
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := encode(header) + "." + encode(payload)
+		sig, err := signer.Sign(nil, []byte(input), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input + "." + encode(sig)
+	}
+	writeKeys := func(keyAlg, use, kid string, signer *mldsa.PrivateKey) {
+		t.Helper()
+		mlJWK := fmt.Sprintf(`{"kty":"AKP","alg":%q,"use":%q,"kid":%q,"pub":%q}`, keyAlg, use, kid, encode(signer.PublicKey().Bytes()))
+		writeTestFile(t, cfg.JWKSFile, fmt.Appendf(nil, `{"keys":[%s,%s]}`, rsaJWK, mlJWK))
+	}
+	writeKeys(alg, "sig", "pq", key)
+	if v, err := New(Options{Config: cfg}); err == nil {
+		v.Close()
+		t.Fatal("default RS256 profile accepted a non-RSA JWK in its pinned file")
+	}
+	cfg.SigningAlgorithms = []string{alg, "RS256", "ML-DSA-87"}
+	v, err := New(Options{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	rsaToken := signTest(t, rsaKey, testClaims(), "at+jwt")
+	assertStatus(t, v, testRequest(rsaToken), http.StatusOK)
+	for _, tt := range []struct {
+		name, header, kid string
+		want              int
+	}{
+		{"matching", alg, "pq", http.StatusOK},
+		{"RSA header ML key", "RS256", "pq", http.StatusUnauthorized},
+		{"ML header RSA key", alg, "pinned", http.StatusUnauthorized},
+		{"wrong ML parameter set", "ML-DSA-87", "pq", http.StatusUnauthorized},
+		{"unapproved ML parameter set", "ML-DSA-44", "pq", http.StatusUnauthorized},
+		{"symmetric", "HS256", "pq", http.StatusUnauthorized},
+		{"unsigned", "none", "pq", http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertStatus(t, v, testRequest(makeJWT(tt.header, tt.kid, key)), tt.want)
+		})
+	}
+	cfg.SigningAlgorithms = []string{alg}
+	only, err := New(Options{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(only.Close)
+	assertStatus(t, only, testRequest(rsaToken), http.StatusUnauthorized)
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusOK)
+	rotated, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeKeys(alg, "sig", "pq-next", rotated)
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq-next", rotated)), http.StatusOK)
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
+	writeKeys(alg, "enc", "pq", key)
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
+	writeKeys("ML-DSA-87", "sig", "pq", key)
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
+	writeTestFile(t, cfg.JWKSFile, make([]byte, transport.MaxLineSize+1))
+	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
 }

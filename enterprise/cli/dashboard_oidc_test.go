@@ -26,6 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/mldsa"
+	jose "github.com/go-jose/go-jose/v4"
+
 	"github.com/luckyPipewrench/pipelock/enterprise/dashboard"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -871,7 +874,7 @@ func TestDashboardOIDC_UnknownKeyRefreshCanFindRotatedKey(t *testing.T) {
 	auth := newOIDCTestAuthenticator(t, p, now)
 
 	auth.keys.mu.Lock()
-	auth.keys.keys = map[string]*rsa.PublicKey{}
+	auth.keys.keys = map[string]crypto.PublicKey{}
 	auth.keys.expiresAt = now.Add(time.Hour)
 	auth.keys.mu.Unlock()
 
@@ -936,7 +939,7 @@ func TestDashboardOIDC_ExpiredJWKSRefreshIgnoresPriorUnknownKeyThrottle(t *testi
 	auth := newOIDCTestAuthenticator(t, p, now)
 
 	auth.keys.mu.Lock()
-	auth.keys.keys = map[string]*rsa.PublicKey{}
+	auth.keys.keys = map[string]crypto.PublicKey{}
 	auth.keys.expiresAt = now.Add(-time.Second)
 	auth.keys.lastMiss = now.Add(-2 * time.Second)
 	auth.keys.mu.Unlock()
@@ -953,10 +956,11 @@ func TestDashboardOIDC_JWKSCacheMissingKeyAfterInitialRefreshFailsClosed(t *test
 	now := time.Unix(2_000_000_000, 0)
 	p := newOIDCTestProvider(t)
 	cache := &dashboardJWKSCache{
-		uri:    p.server.URL + "/jwks",
-		client: p.server.Client(),
-		now:    func() time.Time { return now },
-		ttl:    time.Hour,
+		algorithms: []jose.SignatureAlgorithm{jose.RS256},
+		uri:        p.server.URL + "/jwks",
+		client:     p.server.Client(),
+		now:        func() time.Time { return now },
+		ttl:        time.Hour,
 	}
 	if key, err := cache.key(context.Background(), "missing-key"); err == nil || key != nil {
 		t.Fatalf("cache.key missing key = (%v, %v), want fail-closed miss", key, err)
@@ -1148,7 +1152,7 @@ func TestDashboardOIDC_JWKSJoinedCallerRejectsKeysExpiredBeforeResume(t *testing
 	cache.mu.Unlock()
 
 	type result struct {
-		key *rsa.PublicKey
+		key crypto.PublicKey
 		err error
 	}
 	joined := make(chan result, 1)
@@ -1168,7 +1172,7 @@ func TestDashboardOIDC_JWKSJoinedCallerRejectsKeysExpiredBeforeResume(t *testing
 	// resumes two hours later.
 	public := p.signingKey().PublicKey
 	cache.mu.Lock()
-	cache.keys = map[string]*rsa.PublicKey{oidcTestKeyID: &public}
+	cache.keys = map[string]crypto.PublicKey{oidcTestKeyID: &public}
 	cache.expiresAt = now.Add(time.Hour)
 	cache.generation++
 	clock = now.Add(2 * time.Hour)
@@ -1672,4 +1676,105 @@ func errTextContainsAny(err error, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestDashboardOIDCMLDSA(t *testing.T) {
+	p := newOIDCTestProvider(t)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const algorithm = "ML-DSA-87"
+	encode := base64.RawURLEncoding.EncodeToString
+	var keys atomic.Value
+	setKeys := func(kid string, signingKey *mldsa.PrivateKey) {
+		t.Helper()
+		rsaID, rsaPublic := p.jwksKey()
+		n := encode(rsaPublic.N.Bytes())
+		e := encode(big.NewInt(int64(rsaPublic.E)).Bytes())
+		keys.Store(fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q},{"kty":"AKP","kid":%q,"alg":%q,"use":"sig","pub":%q}]}`,
+			rsaID, n, e, kid, algorithm, encode(signingKey.PublicKey().Bytes())))
+	}
+	setKeys("pq", key)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			issuer := "http://" + r.Host
+			_, _ = fmt.Fprintf(w, `{"issuer":%q,"jwks_uri":%q}`, issuer, issuer+"/keys")
+			return
+		}
+		_, _ = w.Write([]byte(keys.Load().(string)))
+	}))
+	t.Cleanup(server.Close)
+	issuer := server.URL
+	now := time.Now()
+	claims := p.validClaims(now)
+	claims["iss"] = issuer
+	token := func(headerAlg, kid string, signingKey *mldsa.PrivateKey) string {
+		t.Helper()
+		header, err := json.Marshal(map[string]string{"alg": headerAlg, "kid": kid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := encode(header) + "." + encode(payload)
+		sig, err := signingKey.Sign(nil, []byte(input), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input + "." + encode(sig)
+	}
+	opts := dashboardOIDCOptions{
+		Issuer: issuer, Audience: oidcTestAudience, RoleClaim: "groups",
+		RoleMapJSON: oidcTestRoleMap(), SigningAlgorithms: []string{algorithm, "RS256", "ML-DSA-65"},
+	}
+	mixed, err := newDashboardOIDCAuthenticator(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaToken := p.token(t, claims)
+	if _, err := mixed.authenticate(requestWithBearer(t, rsaToken)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, header, kid string
+		want              bool
+	}{
+		{"matching", algorithm, "pq", true},
+		{"RSA header ML key", "RS256", "pq", false},
+		{"ML header RSA key", algorithm, oidcTestKeyID, false},
+		{"wrong parameter set", "ML-DSA-65", "pq", false},
+		{"unapproved parameter set", "ML-DSA-44", "pq", false},
+		{"symmetric", "HS256", "pq", false},
+		{"unsigned", "none", "pq", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := mixed.authenticate(requestWithBearer(t, token(tt.header, tt.kid, key)))
+			if (err == nil) != tt.want {
+				t.Fatalf("authenticate error = %v, want success %v", err, tt.want)
+			}
+		})
+	}
+	opts.SigningAlgorithms = []string{algorithm}
+	only, err := newDashboardOIDCAuthenticator(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := only.authenticate(requestWithBearer(t, rsaToken)); err == nil {
+		t.Fatal("ML-DSA-only policy accepted RS256")
+	}
+	rotated, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	setKeys("pq-next", rotated)
+	if _, err := only.authenticate(requestWithBearer(t, token(algorithm, "pq-next", rotated))); err != nil {
+		t.Fatalf("rotated key: %v", err)
+	}
+	keys.Store(strings.Repeat(" ", dashboardOIDCMaxDocumentSize+1))
+	if err := only.keys.refresh(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized JWKS error = %v", err)
+	}
 }

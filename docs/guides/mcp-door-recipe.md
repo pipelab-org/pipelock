@@ -6,7 +6,9 @@ In this example, the public MCP URL is `https://mcp.vendor.example/mcp` and the 
 
 ## JWT verification
 
-Use this option with an issuer that emits RFC 9068 access tokens. Give the caller an RS256-signed access token with a JOSE header type of `at+jwt` or `application/at+jwt`. The token must carry `iss`, `aud`, `sub`, `client_id`, `iat`, `exp`, and `jti`.
+Use this option with an issuer that emits RFC 9068 access tokens. For the default setup, give the caller an RS256-signed access token with a JOSE header type of `at+jwt` or `application/at+jwt`. The token must carry `iss`, `aud`, `sub`, `client_id`, `iat`, `exp`, and `jti`.
+
+If your issuer supports [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html), publish its ML-DSA public signing keys in the pinned JWKS. Set `signing_algorithms: [ML-DSA-65, ML-DSA-87]` to require ML-DSA. Include `RS256` in the list only while you intend to accept RSA tokens. Restart the listener after changing the list. The issuer still has to issue tokens with an allowed algorithm.
 
 If an enrolled caller gets a 401, check the access token profile at the issuer before changing enrollment. A generic `JWT` header type fails verification. An `azp` claim alone doesn't supply the required `client_id`. Keep tokens out of logs and support requests.
 

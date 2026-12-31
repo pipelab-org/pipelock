@@ -5,10 +5,16 @@ package signing
 
 import (
 	"bytes"
+	"errors"
+	"go/build"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
+	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
 
 func TestTLSInitCmd(t *testing.T) {
@@ -367,5 +373,59 @@ func TestTLSShowCACmd_VerifiesPEMContent(t *testing.T) {
 	}
 	if output != string(fileData) {
 		t.Error("show-ca output does not match cert file content")
+	}
+}
+
+func TestTLSPrivateMLDSAIssuance(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	cmd := TlsCmd()
+	cmd.SetArgs([]string{"init", "--key-type", "ml-dsa-87", "--out", dir})
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+	err := cmd.Execute()
+	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
+		if !errors.Is(err, certgen.ErrMLDSATLSUnsupported) {
+			t.Fatalf("expected unsupported ML-DSA TLS error, got %v", err)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unsupported ML-DSA changed the output directory: %v", statErr)
+		}
+		if !strings.Contains(err.Error(), "Go 1.27 or later") {
+			t.Fatalf("unsupported toolchain error = %v", err)
+		}
+		issue := TlsCmd()
+		issue.SetOut(new(bytes.Buffer))
+		issue.SetErr(new(bytes.Buffer))
+		issue.SetArgs([]string{
+			"issue", "--key-type", "ml-dsa-87", "--ca", filepath.Join(dir, "ca.pem"),
+			"--ca-key", filepath.Join(dir, "ca-key.pem"), "--out", dir, "--dns", "control.vendor.example", "--validity", "24h",
+		})
+		if err := issue.Execute(); !errors.Is(err, certgen.ErrMLDSATLSUnsupported) {
+			t.Fatalf("expected unsupported ML-DSA TLS error before opening CA files, got %v", err)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unsupported ML-DSA leaf issuance changed the output directory: %v", statErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, caKey := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	if _, err := tlsfile.LoadX509KeyPair(ca, caKey); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--dns", "control.vendor.example"}, {"--client-uri", "spiffe://vendor.example/follower"}} {
+		out := t.TempDir()
+		cmd := TlsCmd()
+		cmd.SetArgs(append([]string{"issue", "--key-type", "ml-dsa-87", "--ca", ca, "--ca-key", caKey, "--out", out, "--validity", "24h"}, args...))
+		cmd.SetOut(new(bytes.Buffer))
+		cmd.SetErr(new(bytes.Buffer))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tlsfile.LoadX509KeyPair(filepath.Join(out, "cert.pem"), filepath.Join(out, "key.pem")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
