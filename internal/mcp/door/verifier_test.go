@@ -712,16 +712,20 @@ func TestClockSkewBoundaries(t *testing.T) {
 		}
 	}
 
+	if maxClockSkew != 15*time.Second {
+		t.Fatalf("maxClockSkew = %v, want 15s", maxClockSkew)
+	}
+
 	for _, tc := range []struct {
 		name   string
 		mutate func(map[string]any)
 		status int
 	}{
 		{"iat within skew +1s", func(c map[string]any) { c["iat"] = fixedNow.Add(time.Second).Unix() }, http.StatusOK},
-		{"iat at skew boundary +15s", func(c map[string]any) { c["iat"] = fixedNow.Add(maxClockSkew).Unix() }, http.StatusOK},
-		{"iat past skew +16s", func(c map[string]any) { c["iat"] = fixedNow.Add(maxClockSkew + time.Second).Unix() }, http.StatusUnauthorized},
-		{"nbf at skew boundary +15s", func(c map[string]any) { c["nbf"] = fixedNow.Add(maxClockSkew).Unix() }, http.StatusOK},
-		{"nbf past skew +16s", func(c map[string]any) { c["nbf"] = fixedNow.Add(maxClockSkew + time.Second).Unix() }, http.StatusUnauthorized},
+		{"iat at skew boundary +15s", func(c map[string]any) { c["iat"] = fixedNow.Add(15 * time.Second).Unix() }, http.StatusOK},
+		{"iat past skew +16s", func(c map[string]any) { c["iat"] = fixedNow.Add(16 * time.Second).Unix() }, http.StatusUnauthorized},
+		{"nbf at skew boundary +15s", func(c map[string]any) { c["nbf"] = fixedNow.Add(15 * time.Second).Unix() }, http.StatusOK},
+		{"nbf past skew +16s", func(c map[string]any) { c["nbf"] = fixedNow.Add(16 * time.Second).Unix() }, http.StatusUnauthorized},
 		{"exp strict at now", func(c map[string]any) { c["exp"] = fixedNow.Unix(); c["iat"] = fixedNow.Add(-time.Minute).Unix() }, http.StatusUnauthorized},
 		{"exp strict -1s", func(c map[string]any) {
 			c["exp"] = fixedNow.Add(-time.Second).Unix()

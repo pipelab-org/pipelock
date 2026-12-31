@@ -278,6 +278,8 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 		"Client Offline Session Max",
 		"`scope=offline_access`",
 		"from any `callers` or `except_callers` list",
+		"empty `callers` or `except_callers` list",
+		"remove the `except_callers` key",
 	} {
 		if !strings.Contains(jwtSection, phrase) {
 			t.Fatalf("Keycloak JWT section missing %q", phrase)
