@@ -1000,7 +1000,9 @@ func pairwiseSplitWorkExceeded(vals []string) bool {
 //  3. Pairwise concatenation: tries both orderings (a+b, b+a) for every pair
 //     of field values, catching 2-field splits regardless of order.
 //
-// Enforcing findings stop this pass; informational warnings keep inspecting.
+// The pass stops only when another view cannot change enforcement. An ordinary
+// enforcing finding does not stop it, because a warn or audit-mode request
+// would then forward a core credential split across its other fields.
 func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool) {
 	res, partial, _, _ := scanSplitSecretWithProvenance(ctx, raw, joined, extract.AllStringsFromJSONResult(raw).Atoms, sc, result, nil)
 	return res, partial
@@ -1153,20 +1155,41 @@ func (g writtenFieldGroup) splitAWSKeyIDs(ctx context.Context) (ids, inArgs []st
 	return ids, scanner.SplitAWSAccessKeyIDsWithContext(ctx, inside)
 }
 
+// splitScanSettled reports whether result already refuses the request whatever
+// the configured action is, apart from a core credential that redaction removes
+// before the post-redaction rescan runs this pass again.
+func splitScanSettled(result scanner.TextDLPResult) bool {
+	return result.Incomplete ||
+		scanner.ContainsCoreCriticalMatch(result.Matches) ||
+		scanner.HasInspectionLimit(result.Matches)
+}
+
+// splitLimitResult refuses a payload the split pass cannot inspect. Earlier
+// enforcing findings stay on the verdict; an informational-only history is
+// reported through the returned flag instead.
+func splitLimitResult(prior scanner.TextDLPResult, reason string) (scanner.TextDLPResult, bool) {
+	found, _ := mcpEgressMatches(prior.Findings())
+	var matches []scanner.TextDLPMatch
+	if scanner.HasEnforcingMatch(prior.Matches) {
+		matches = slices.Clone(prior.Matches)
+	}
+	return scanner.TextDLPResult{
+		Clean: false,
+		Matches: append(matches, scanner.TextDLPMatch{
+			PatternName: reason,
+			Severity:    config.SeverityCritical,
+		}),
+	}, found
+}
+
 func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, cardAtoms []extract.DLPAtom, sc *scanner.Scanner, result scanner.TextDLPResult, valInArgs []bool) (scanner.TextDLPResult, bool, bool, bool) {
-	if !result.Clean && !scanner.OnlyInformational(result.Matches) {
+	if splitScanSettled(result) {
 		return result, false, false, false
 	}
 	extracted, versionIndex := jsonrpc.ExtractStringsWithVersion(raw)
 	if extracted.Truncated {
-		found, _ := mcpEgressMatches(result.Findings())
-		return scanner.TextDLPResult{
-			Clean: false,
-			Matches: []scanner.TextDLPMatch{{
-				PatternName: uninspectableJSONDepthReason,
-				Severity:    config.SeverityCritical,
-			}},
-		}, found, false, false
+		limited, found := splitLimitResult(result, uninspectableJSONDepthReason)
+		return limited, found, false, false
 	}
 	vals := extracted.Strings
 	if len(vals) <= 1 {
@@ -1192,7 +1215,7 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 			result = mergeInputDLP(result, r)
 			concatIndices := splitMatchedIndices(vals, r)
 			inArgsOK := recordMatch(r, mcpIndicesAllInArguments(concatIndices, valInArgs, len(vals)))
-			if !r.Clean {
+			if splitScanSettled(result) {
 				return result, false, inArgsOK, splitCoreDLP
 			}
 		}
@@ -1203,14 +1226,8 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 	// or sit in repeated array-object fields are still reassembled).
 	written := extractWrittenStringsWithArgFlags(raw)
 	if written.truncated {
-		found, _ := mcpEgressMatches(result.Findings())
-		return scanner.TextDLPResult{
-			Clean: false,
-			Matches: []scanner.TextDLPMatch{{
-				PatternName: uninspectableJSONDepthReason,
-				Severity:    config.SeverityCritical,
-			}},
-		}, found, false, false
+		limited, found := splitLimitResult(result, uninspectableJSONDepthReason)
+		return limited, found, false, false
 	}
 	if len(written.vals) > 1 {
 		writtenConcat := strings.Join(written.vals, "")
@@ -1219,7 +1236,7 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 				result = mergeInputDLP(result, r)
 				writtenIndices := splitMatchedIndices(written.vals, r)
 				inArgsOK := recordMatch(r, mcpIndicesAllInArguments(writtenIndices, written.inArgs, len(written.vals)))
-				if !r.Clean {
+				if splitScanSettled(result) {
 					return result, false, inArgsOK, splitCoreDLP
 				}
 			}
@@ -1231,7 +1248,7 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 					if r := sc.ScanTextForDLPWithTypedCardView(ctx, id, ""); r.Err() != nil || len(r.Findings()) > 0 {
 						result = mergeInputDLP(result, r)
 						inArgsOK := recordMatch(r, slices.Contains(idsInArgs, id))
-						if !r.Clean {
+						if splitScanSettled(result) {
 							return result, false, inArgsOK, splitCoreDLP
 						}
 					}
@@ -1241,14 +1258,9 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 	}
 
 	if len(vals) > maxPairwiseSplitFields || pairwiseSplitWorkExceeded(vals) {
-		found, _ := mcpEgressMatches(result.Findings())
-		return scanner.TextDLPResult{
-			Clean: false,
-			Matches: []scanner.TextDLPMatch{{
-				PatternName: uninspectableSplitSecretFieldsReason,
-				Severity:    config.SeverityCritical,
-			}},
-		}, found, false, false
+		limited, found := splitLimitResult(result, uninspectableSplitSecretFieldsReason)
+		// A core match found above keeps its split origin past this limit.
+		return limited, found, false, splitCoreDLP
 	}
 
 	// Strategy 3: pairwise concatenation (catches 2-field splits regardless of key order).
@@ -1272,14 +1284,14 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 			if r := scanPair(i, j); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
 				inArgsOK := recordMatch(r, mcpIndicesAllInArguments([]int{i, j}, valInArgs, len(vals)))
-				if !r.Clean {
+				if splitScanSettled(result) {
 					return result, false, inArgsOK, splitCoreDLP
 				}
 			}
 			if r := scanPair(j, i); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
 				inArgsOK := recordMatch(r, mcpIndicesAllInArguments([]int{j, i}, valInArgs, len(vals)))
-				if !r.Clean {
+				if splitScanSettled(result) {
 					return result, false, inArgsOK, splitCoreDLP
 				}
 			}

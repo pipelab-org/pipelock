@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -400,5 +401,88 @@ func TestScanInputSplit_OutsideWarningPlusInsideEnforcingRetainsRawSite(t *testi
 	}
 	if view != rawSite {
 		t.Fatalf("scanInputSplit view = %q, want %q when an earlier outside warning also matched", view, rawSite)
+	}
+}
+
+// An ordinary enforcing finding must not end the split pass: under warn it would
+// forward a core credential split across the other fields.
+func TestSplitCoreBlocksBehindNonCoreFinding(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "custom-three-part-token",
+		Regex:    `PIPE3PART_[A-Z0-9]{12}`,
+		Severity: config.SeverityCritical,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	const written = `"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"`
+	cases := map[string]string{
+		"whole non-core value, written-order key": `"note":"PIPE3PART_ABCD12EFGH34",` + written,
+		"sorted-order non-core hit":               `"b1":"PIPE3PART_","b2":"ABCD12EFGH34",` + written,
+		"whole non-core value, pairwise key":      `"note":"PIPE3PART_ABCD12EFGH34","z2":"AKIA","a1":"IOSFODNN7EXAMPLE"`,
+	}
+	for name, args := range cases {
+		msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"store","arguments":{` + args + `}}}`
+		for _, redacting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/redaction=%t", name, redacting), func(t *testing.T) {
+				var logBuf bytes.Buffer
+				opts := MCPProxyOpts{
+					Scanner:   sc,
+					InputCfg:  &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+					Transport: transportMCPHTTP,
+				}
+				if redacting {
+					opts.RedactMatcher = testHTTPRedactionMatcher()
+					opts.RedactLimits = redact.DefaultLimits().ToLimits()
+					opts.RedactProfile = "code"
+				}
+				decision := scanHTTPInputDecision([]byte(msg), &logBuf, "", "", opts)
+				if decision.Blocked == nil {
+					t.Fatalf("HTTP forwarded split core credential: log=%q", logBuf.String())
+				}
+
+				var serverBuf, stdioLog bytes.Buffer
+				blockedCh := make(chan BlockedRequest, 1)
+				stdioOpts := buildTestOpts(sc)
+				if redacting {
+					stdioOpts = buildTestOpts(sc, withRedaction(testRedactionMatcher()))
+				}
+				stdioOpts.Transport = transportMCPStdio
+				ForwardScannedInput(
+					transport.NewStdioReader(strings.NewReader(msg+"\n")),
+					transport.NewStdioWriter(&serverBuf),
+					&stdioLog, config.ActionWarn, config.ActionBlock, blockedCh, nil, nil, stdioOpts,
+				)
+				if _, ok := <-blockedCh; !ok || serverBuf.Len() != 0 {
+					t.Fatalf("stdio forwarded split core credential: %q log=%q", serverBuf.String(), stdioLog.String())
+				}
+			})
+		}
+		// Audit mode lifts an ordinary block to warn, never a core finding.
+		t.Run(name+"/audit", func(t *testing.T) {
+			verdict := ScanRequest(t.Context(), []byte(msg), sc, config.ActionBlock, config.ActionBlock)
+			if got := auditContentAction(true, verdict, config.ActionBlock); got != config.ActionBlock {
+				t.Fatalf("audit action = %q, want block: matches=%+v", got, verdict.Matches)
+			}
+		})
+	}
+}
+
+// Running past an ordinary finding can reach the field cap. The refusal must
+// keep the finding that was already made.
+func TestSplitFieldLimitKeepsEarlierEnforcingFinding(t *testing.T) {
+	sc := testInputScanner(t)
+	msg := splitSecretToolCall(maxPairwiseSplitFields+1, 8, "", "")
+	prior := scanner.TextDLPResult{Matches: []scanner.TextDLPMatch{{
+		PatternName: "earlier-finding",
+		Severity:    config.SeverityHigh,
+	}}}
+	result, partial := scanSplitSecret(t.Context(), msg, "", sc, prior)
+	if !partial || len(result.Matches) != 2 || result.Matches[0].PatternName != "earlier-finding" ||
+		result.Matches[1].PatternName != uninspectableSplitSecretFieldsReason {
+		t.Fatalf("partial=%t matches=%+v, want the earlier finding then the field limit", partial, result.Matches)
 	}
 }
