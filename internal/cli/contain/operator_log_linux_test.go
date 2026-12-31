@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -408,59 +409,95 @@ func TestOperatorLogRetryAfterIncompleteUndo(t *testing.T) {
 	}
 }
 
-// An interrupted operator change restores the first operator but keeps the
-// replacement's cleanup record. A retry must not lose track of the log entries.
+// An interrupted change of operator restores the first operator but keeps the
+// replacement's cleanup record. Whoever setup is repeated for, only that
+// account can end up with access, and removal must account for the first one.
 func TestOperatorLogRetryAfterInterruptedOperatorChange(t *testing.T) {
-	env := logAccessFixture(t)
-	env.runCmd = realRunCommand
-	lookup := env.lookupUser
-	env.lookupUser = func(name string) (*user.User, error) {
-		if name == testLogReader || name == "60121" {
-			return &user.User{Username: name, Uid: name, Gid: name}, nil
-		}
-		return lookup(name)
-	}
-	dir, log := env.logsDir(), env.serviceAuditLog
-	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+testLogReader+":--x")
-	logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x")
-	logFixtureACL(t, log, "setfacl", "-m", "u:"+testLogReader+":r--")
-	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: testLogReader, Dirs: env.evidenceACLDirs()}); err != nil {
-		t.Fatal(err)
-	}
-
-	env.operatorUser, env.grantOperatorLogRead = "60121", true
-	change := stepGrantEvidenceACLs()
-	if applied, err := change.apply(t.Context(), env); err != nil || !applied {
-		t.Fatalf("change operator: applied=%t: %v", applied, err)
-	}
-	unavailable, sets := errors.New("log permissions unavailable"), 0
-	env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
-		if name == "setfacl" {
-			if sets++; sets > 1 {
-				return "", 1, unavailable
+	const first, replacement, third = testLogReader, "60121", "60122"
+	for _, tc := range []struct {
+		name, next string
+		undo       bool
+	}{
+		{"first operator", first, false},
+		{"replacement operator", replacement, false},
+		{"third operator", third, false},
+		{"replacement fails again", replacement, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			env.runCmd = realRunCommand
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if slices.Contains([]string{first, replacement, third}, name) {
+					return &user.User{Username: name, Uid: name, Gid: name}, nil
+				}
+				return lookup(name)
 			}
-		}
-		return runViewerACLCommand(ctx, f, name, args...)
-	}
-	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, unavailable) || !env.logRestoreFailed {
-		t.Fatalf("expected an incomplete grant rollback: %v", err)
-	}
-	env.runViewerACL = runViewerACLCommand
-	if err := change.undo(t.Context(), env); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(currentLogACL(t, log), "user:"+testLogReader+":r--") {
-		t.Fatal("undo did not restore the first operator")
-	}
+			dir, log := env.logsDir(), env.serviceAuditLog
+			has := func(uid string) (parent, logs bool) {
+				entry := "user:" + uid + ":"
+				return strings.Contains(currentLogACL(t, env.dataDir), entry), strings.Contains(currentLogACL(t, dir)+currentLogACL(t, log), entry)
+			}
+			logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+			logFixtureACL(t, dir, "setfacl", "-m", "u:"+first+":r-x")
+			logFixtureACL(t, log, "setfacl", "-m", "u:"+first+":r--")
+			if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
+				t.Fatal(err)
+			}
 
-	env.operatorUser, env.grantOperatorLogRead = testLogReader, false
-	if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
-		t.Fatalf("retry: applied=%t: %v", applied, err)
-	}
-	if err := revokeEvidenceACLs(t.Context(), env, true); err != nil {
-		t.Fatal(err)
-	}
-	if got := currentLogACL(t, dir) + currentLogACL(t, log); strings.Contains(got, "user:"+testLogReader+":") {
-		t.Fatalf("removal left the first operator's log access behind: %s", got)
+			env.operatorUser, env.grantOperatorLogRead = replacement, true
+			change := stepGrantEvidenceACLs()
+			if applied, err := change.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("change operator: applied=%t: %v", applied, err)
+			}
+			unavailable, sets := errors.New("log permissions unavailable"), 0
+			env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+				if name == "setfacl" {
+					if sets++; sets > 1 {
+						return "", 1, unavailable
+					}
+				}
+				return runViewerACLCommand(ctx, f, name, args...)
+			}
+			if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, unavailable) || !env.logRestoreFailed {
+				t.Fatalf("expected an incomplete grant rollback: %v", err)
+			}
+			env.runViewerACL = runViewerACLCommand
+			if err := change.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if parent, logs := has(first); !parent || !logs {
+				t.Fatal("undo did not restore the first operator")
+			}
+
+			env.operatorUser, env.grantOperatorLogRead = tc.next, false
+			retry := stepGrantEvidenceACLs()
+			if applied, err := retry.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("retry: applied=%t: %v", applied, err)
+			}
+			if tc.undo {
+				if err := retry.undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				if !evidenceACLInventoryCovers(env, first, env.evidenceACLDirs()) {
+					t.Error("second undo lost the first operator's removal record")
+				}
+			}
+			for _, uid := range []string{first, replacement, third} {
+				kept := uid == first && (tc.next == first || tc.undo)
+				parent, logs := has(uid)
+				if want := kept || (uid == tc.next && !tc.undo); parent != want || logs != kept {
+					t.Errorf("%s after retry: parent=%t logs=%t", uid, parent, logs)
+				}
+			}
+			if err := revokeEvidenceACLs(t.Context(), env, true); err != nil {
+				t.Fatal(err)
+			}
+			for _, uid := range []string{first, replacement, third} {
+				if parent, logs := has(uid); parent || logs {
+					t.Errorf("%s after removal: parent=%t logs=%t", uid, parent, logs)
+				}
+			}
+		})
 	}
 }

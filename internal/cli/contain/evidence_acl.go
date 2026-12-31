@@ -180,6 +180,15 @@ func stepGrantEvidenceACLs() step {
 						return false, fmt.Errorf("finish prior log permission cleanup: %w", err)
 					}
 				}
+				if !priorTraversal {
+					restored, err := finishOperatorChangeUndo(ctx, env, priorInventory, acl)
+					if err != nil {
+						return false, err
+					}
+					if restored.Operator != "" {
+						priorInventory, priorTraversal = restored, true
+					}
+				}
 			}
 
 			dirs := []string{env.recorderDir()}
@@ -229,10 +238,7 @@ func stepGrantEvidenceACLs() step {
 			if priorTraversal && priorInventory.Operator == operator {
 				inventory.Dirs = append(slices.Clone(priorInventory.Dirs), dirs...)
 			}
-			// An interrupted change of operator can restore this operator's log
-			// entries while the inventory still names the other account.
-			changedLogReader := priorInventory.Operator != operator && slices.Contains(priorInventory.Dirs, env.logsDir())
-			if env.grantOperatorLogRead || changedLogReader {
+			if env.grantOperatorLogRead {
 				inventory.Dirs = append(slices.Clone(inventory.Dirs), env.logsDir())
 			}
 			inventory.Dirs = slices.Compact(slices.Sorted(slices.Values(inventory.Dirs)))
@@ -292,6 +298,31 @@ func stepGrantEvidenceACLs() step {
 			return nil
 		},
 	}
+}
+
+// finishOperatorChangeUndo completes the undo of an interrupted change of
+// operator. That undo gives the earlier operator access again but keeps the
+// inventory of the account it was replaced with. The earlier operator is then
+// recorded only in the backup, where the next grant would overlook it and
+// leave its access in place. Restore that record and treat it as the prior one.
+// The result is empty when the backup names nobody who still has access.
+func finishOperatorChangeUndo(ctx context.Context, env *installEnv, abandoned evidenceACLInventory, acl string) (evidenceACLInventory, error) {
+	earlier, err := loadEvidenceACLInventoryPath(env, env.evidenceACLInvPath+".bak")
+	if err != nil {
+		return evidenceACLInventory{}, fmt.Errorf("read earlier evidence ACL inventory: %w", err)
+	}
+	if earlier.Operator == "" || earlier.Operator == abandoned.Operator || !aclHasNamedUser(acl, earlier.Operator) {
+		return evidenceACLInventory{}, nil
+	}
+	// The caller has already cleared log entries under the shared mask.
+	abandoned.Dirs = slices.DeleteFunc(slices.Clone(abandoned.Dirs), func(dir string) bool { return dir == env.logsDir() })
+	if err := revokeEvidenceACLDirs(ctx, env, abandoned); err != nil {
+		return evidenceACLInventory{}, fmt.Errorf("finish interrupted change of operator: %w", err)
+	}
+	if err := restoreBackup(env, env.evidenceACLInvPath); err != nil {
+		return evidenceACLInventory{}, fmt.Errorf("restore earlier evidence ACL inventory: %w", err)
+	}
+	return earlier, nil
 }
 
 // evidenceACLInventoryCovers reports whether the recorded inventory already
