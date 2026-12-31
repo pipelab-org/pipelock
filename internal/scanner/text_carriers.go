@@ -75,12 +75,16 @@ func (t *sectionText) mayHaveCutCarrier(partStart, partEnd int) bool {
 	return t.carriers.wholePrefix
 }
 
-// findCompressionCarriers returns the byte spans of prefix-recognized compressed
-// carriers in text, matching expandDLP's whole-text and run-span rules.
+// findCompressionCarriers returns the byte spans of compressed carriers in text,
+// matching expandDLP's whole-text and run-span rules. The whole trimmed text is
+// one carrier only when that whole text decodes to an archive. A prefix match is
+// not enough: the sample is a few kilobytes, and treating the rest of the body as
+// part of the file makes a valid archive followed by ordinary text unreadable.
+// Nested encodings are recognized on each encoded run, whose span stops at the run.
 func findCompressionCarriers(text string) []*textCarrier {
 	var runs []*textCarrier
 	trimmed := strings.TrimSpace(text)
-	if trimmed != "" && hasCompressionCarrierPrefix(trimmed) {
+	if trimmed != "" && decodeCompressionCarrierAny(trimmed) != nil {
 		start := strings.Index(text, trimmed)
 		return []*textCarrier{{start: start, end: start + len(trimmed)}}
 	}

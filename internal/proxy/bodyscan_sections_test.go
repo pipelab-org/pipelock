@@ -686,3 +686,106 @@ func TestConversationCutCompressedCarrierKeepsFullDecodeAllowance(t *testing.T) 
 		t.Fatalf("clean cut compressed attachment falsely refused: dlp=%v inj=%v err=%q", dlpMatchNames(got.DLPMatches), got.InjectionMatches, got.ScanError)
 	}
 }
+
+// A compressed file whose encoded prefix is long enough to recognize, followed by
+// ordinary text, is one file plus that text. The file must not swallow the rest
+// of the body and come back unreadable. Main reads these bodies as clean.
+func TestConversationCarrierPrefixDoesNotSwallowTrailingText(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	on := true
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	words := strings.Repeat("alpha bravo charlie delta echo foxtrot golf hotel india ", (150<<10)/52+1)[:150<<10]
+	zipB64 := base64.StdEncoding.EncodeToString(func() []byte {
+		var b bytes.Buffer
+		zw := zip.NewWriter(&b)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "a.bin", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(bytes.Repeat([]byte{0}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}())
+	if len(zipB64) < 4096 {
+		t.Fatalf("zip encoding too short: %d", len(zipB64))
+	}
+	gzRaw := make([]byte, 9000)
+	state := uint32(1)
+	for i := range gzRaw {
+		state = state*1664525 + 1013904223
+		gzRaw[i] = byte(state >> 24)
+	}
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(gzRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gzB64 := base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+	if len(gzB64) < 4096 {
+		t.Fatalf("gzip encoding too short: %d", len(gzB64))
+	}
+
+	scan := func(kind string, body []byte) BodyScanResult {
+		t.Helper()
+		_, got := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: bytes.NewReader(body), ContentType: kind, MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		return got
+	}
+	jsonBody := func(parts ...string) []byte {
+		t.Helper()
+		msgs := make([]map[string]string, len(parts))
+		for i, p := range parts {
+			msgs[i] = map[string]string{"role": "user", "content": p}
+		}
+		body, err := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	clean := func(name string, got BodyScanResult) {
+		t.Helper()
+		if !got.Clean || got.FileInspectionIncomplete != "" || got.ScanError != "" {
+			t.Fatalf("%s: clean=%v dlp=%v inj=%v file=%q err=%q", name, got.Clean, dlpMatchNames(got.DLPMatches), got.InjectionMatches, got.FileInspectionIncomplete, got.ScanError)
+		}
+	}
+	clean("plain zip", scan("text/plain", []byte(zipB64+"\n"+words)))
+	clean("plain gzip", scan("text/plain", []byte(gzB64+"\n"+words)))
+	clean("json zip sorts first", scan(contentTypeJSON, jsonBody("\n"+zipB64, "zzz "+words)))
+
+	token := "ghp" + "_R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	got := scan("text/plain", []byte(zipB64+"\n"+token+"\n"+words))
+	if !slices.Contains(dlpMatchNames(got.DLPMatches), "GitHub Token") || got.FileInspectionIncomplete != "" {
+		t.Fatalf("token after a valid zip: dlp=%v file=%q err=%q", dlpMatchNames(got.DLPMatches), got.FileInspectionIncomplete, got.ScanError)
+	}
+
+	// A real encrypted archive is still refused. The copy's damaged files are
+	// what must not be booked; the text's own file is.
+	locked := zipB64
+	raw, err := base64.StdEncoding.DecodeString(zipB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[6] |= 1
+	if i := bytes.Index(raw, []byte{'P', 'K', 1, 2}); i >= 0 {
+		raw[i+8] |= 1
+	}
+	locked = base64.StdEncoding.EncodeToString(raw)
+	got = scan("text/plain", []byte(locked+"\n"+words))
+	if got.Clean || got.FileInspectionIncomplete == "" {
+		t.Fatalf("encrypted zip was not refused: clean=%v file=%q dlp=%v", got.Clean, got.FileInspectionIncomplete, dlpMatchNames(got.DLPMatches))
+	}
+}

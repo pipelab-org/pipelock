@@ -389,6 +389,18 @@ func sectionScanContext(ctx context.Context) (scan context.Context, done func() 
 	return context.WithValue(ctx, uploadCompressionKey{}, own), func() bool { return parent.include(own) }
 }
 
+// forgetUnread drops an incomplete-file mark on this budget. A decoded copy can
+// damage an archive and then ignore that report; the mark must not refuse the
+// request, because the text itself answers for its files.
+func (u *uploadCompression) forgetUnread() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.unread = compressionIssue{}
+	u.mu.Unlock()
+}
+
 // include books a section's reads of compressed files. It reports whether there
 // were none.
 func (u *uploadCompression) include(section *uploadCompression) bool {
@@ -719,10 +731,17 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			cards = part
 		}
 		r := s.scanTextDLPViews(scanCtx, text, cards, opts)
+		if whole.syntheticDecoded {
+			// A decoded copy can damage an archive and record it as unreadable
+			// without a finding. The text itself answers for its files, so that
+			// mark must not reach the request.
+			httpUploadCompressionFrom(scanCtx).forgetUnread()
+		}
 		own := done()
 		if whole.syntheticDecoded && slices.ContainsFunc(r.Matches, isUnreadableFile) {
-			r.Matches, own = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile), false
+			r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile)
 			r.Clean = len(r.Matches) == 0 && !r.Incomplete
+			own = false
 		}
 		return r, own
 	}
@@ -1117,6 +1136,9 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 		}
 		scanCtx, done := sectionScanContext(ctx)
 		r := s.ScanResponseOutbound(scanCtx, part)
+		if whole.syntheticDecoded {
+			httpUploadCompressionFrom(scanCtx).forgetUnread()
+		}
 		own := done()
 		if whole.syntheticDecoded && isUnreadableFileError(r) {
 			r, own = foundBeforeLimit(r), false
