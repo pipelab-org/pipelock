@@ -604,23 +604,13 @@ func resolveEscapesWithContext(ctx context.Context, text string) string {
 		}
 		// One pass per round: the bounded HTML decoder here would multiply
 		// its own pass limit by maxDecodeRounds on deeply nested input.
-		decoded := resolveReferences(prepareEscapes(text))
-		if decoded == text {
+		decoded := html.UnescapeString(normalize.DecodeJSONUnicodeEscapes(joinCutEscapes(text)))
+		if decoded = normalize.PercentUnescapePartial(decoded); decoded == text {
 			break
 		}
 		text = decoded
 	}
 	return text
-}
-
-// prepareEscapes is the first half of a round: what is left to resolve are the
-// character references and percent escapes.
-func prepareEscapes(text string) string {
-	return normalize.DecodeJSONUnicodeEscapes(joinCutEscapes(text))
-}
-
-func resolveReferences(prepared string) string {
-	return normalize.PercentUnescapePartial(html.UnescapeString(prepared))
 }
 
 // joinCutEscapes moves spaces and the characters ForDLP would remove from inside

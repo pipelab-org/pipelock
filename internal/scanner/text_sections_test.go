@@ -9,14 +9,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"html"
 	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -205,173 +203,50 @@ func TestShortenSectionGaps(t *testing.T) {
 	}
 }
 
-// Whatever the decoders turn into spaces or drop is padding, in any mix, and
-// nothing else is.
-func TestShortenEncodedGapsFollowsTheDecoders(t *testing.T) {
-	gaps := []string{
-		"%20", "%09", "%2520", "%25252509", "%E2%80%8B", "%c2%a0", "&#32;", "&#32", "&#x20;", "&#0000032;", "&#x0a", "&nbsp;", "&nbsp", "&Tab;",
-		"&NewLine;", "&ThickSpace;", "&ZeroWidthSpace;", "&amp;nbsp;", `\u0020`, `\u200b`, `\u0301`, `\n`, `\t`, "=20", "=09", "=C2=A0", "=\n", " ", "\t", "\u200b", "\u0301",
-	}
-	r := sectionRandom(91)
-	mix := func(units []string, size int) string {
-		var b strings.Builder
-		for b.Len() < size {
-			b.WriteString(units[r.Intn(len(units))])
-		}
-		return b.String()
-	}
-	for _, unit := range gaps {
-		// Beside another one, so that it isn't a repeated unit.
-		if got := shortenSectionGaps("left" + mix([]string{unit, "%20", "&#9;"}, 60<<10) + "right"); len(got) > 6*sectionGapKeep || !strings.HasPrefix(got, "left") || !strings.HasSuffix(got, "right") {
-			t.Errorf("%q: %d bytes left", unit, len(got))
-		}
-	}
-	for range 20 {
-		if got := shortenSectionGaps("left" + mix(gaps, 60<<10) + "right"); len(got) > 6*sectionGapKeep {
-			t.Errorf("a mix of all: %d bytes left", len(got))
-		}
-	}
-	for _, unit := range []string{"%41", "&#65;", "&amp;", "&lt;", `\u0041`, "=41", "x", "&notin;", "&#0;"} {
-		text := mix([]string{unit, "%20", "&#9;"}, 60<<10)
-		if got := shortenSectionGaps(text); got != text {
-			t.Errorf("%q: %d of %d bytes left", unit, len(got), len(text))
-		}
-	}
-}
-
-// Go's HTML decoder keeps a numeric character reference in a 32-bit accumulator.
-// A value that does not fit in Unicode can wrap to a space or a control, and the
-// digits themselves can be a secret. Shortening must leave that reference in place.
-func TestShortenEncodedGapsKeepsOverflowingNumericSecrets(t *testing.T) {
-	card := "4000001827012618"
-	entity := "&#" + card + ";"
-	decoded := html.UnescapeString(entity)
-	r, size := utf8.DecodeRuneInString(decoded)
-	if size != len(decoded) || !opaqueGapRune(r) {
-		t.Fatalf("reference %q decodes to %q, which is not one ignored character", entity, decoded)
-	}
-	hexRef := "&#x100000020;"
-	if html.UnescapeString(hexRef) != " " {
-		t.Fatalf("hex reference decodes to %q", html.UnescapeString(hexRef))
-	}
-	units := []string{"%20", "%09", "&#32;", "=20", "&nbsp;", "&#x0a;"}
-	var parts []string
-	for n := 0; n < 80<<10; {
-		u := units[len(parts)%len(units)]
-		parts = append(parts, u)
-		n += len(u)
-	}
-	assemble := func(middle string) string {
-		var b strings.Builder
-		b.WriteString("left ")
-		for _, u := range parts[:len(parts)/2] {
-			b.WriteString(u)
-		}
-		b.WriteString(middle)
-		for _, u := range parts[len(parts)/2:] {
-			b.WriteString(u)
-		}
-		b.WriteString(" right")
-		return b.String()
-	}
-	s := cleanMemoScanner(t, nil)
-	check := func(name, middle string, wantCard bool) {
-		t.Helper()
-		text := assemble(middle)
-		got := shortenSectionGaps(text)
-		if !strings.Contains(got, middle) {
-			t.Fatalf("%s: shortened text dropped the reference (%d bytes to %d)", name, len(text), len(got))
-		}
-		if !wantCard {
-			return
-		}
-		if names := sectionNames(s.ScanTextForDLP(t.Context(), got)); !slices.Contains(names, "Credit Card Number") {
-			t.Fatalf("%s: scan after shortening found %v", name, names)
-		}
-	}
-	check("decimal", entity, true)
-	var enc strings.Builder
-	for i := 0; i < len(entity); i++ {
-		enc.WriteByte('%')
-		enc.WriteString(strings.ToUpper(hex.EncodeToString([]byte{entity[i]})))
-	}
-	check("percent", enc.String(), true)
-	check("hex", hexRef, false)
-}
-
-// An escape that is too long for one character is text, whatever it decodes to.
-func TestShortenEncodedGapsKeepsLongEscapes(t *testing.T) {
-	s := cleanMemoScanner(t, nil)
-	token := "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
-	pad := strings.Repeat("%20%09%0a=20&#9;", 200)
-	text := sectionProse(sectionRandom(92), 140<<10) + "\n" + pad + "&#x" + hex.EncodeToString([]byte(token)) + "00000020;" + pad + "\nend"
-	if got := s.ScanRequestDocumentForDLP(t.Context(), text); !slices.Contains(sectionNames(got), "GitHub Token") {
-		t.Fatalf("found %v", sectionNames(got))
-	}
-}
-
-func BenchmarkShortenSectionGaps(b *testing.B) {
-	for name, text := range map[string]string{
-		"prose":   sectionProse(sectionRandom(93), 1<<20),
-		"escapes": strings.Repeat("%20%09&#32;=09&nbsp", 1<<20/19),
-		"zeros":   strings.Repeat("&#"+strings.Repeat("0", 2060)+"32; =\n", 1<<20/2070),
-		"near":    strings.Repeat("%20%09&#32;=09&nbsp%41", 1<<20/22),
-	} {
-		b.Run(name, func(b *testing.B) {
-			b.SetBytes(int64(len(text)))
-			for b.Loop() {
-				shortenSectionGaps(text)
-			}
-		})
-	}
-}
-
-// Non-periodic combining marks and mixed encoded whitespace must not push two
-// halves of a secret into different sections.
+// Characters that matching ignores are padding in any order.
 func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
 	s := cleanMemoScanner(t, nil)
 	r := sectionRandom(51)
 	left, right := sectionProse(r, 50<<10), sectionProse(r, 50<<10)
-	awsKey := "AK" + "IA" + "Q9X2" + "M7P4" + "K8L3" + "V6N9"
-	ghTok := "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
-	b64GH := base64.StdEncoding.EncodeToString([]byte(ghTok))
-
-	makeMixed := func(seed int64, units []string, targetBytes int) string {
-		rng := sectionRandom(seed)
-		var b strings.Builder
-		for b.Len() < targetBytes {
-			b.WriteString(units[rng.Intn(len(units))])
-		}
-		return b.String()
+	key := "AK" + "IA" + "Q9X2" + "M7P4" + "K8L3" + "V6N9"
+	marks := []string{"\u0300", "\u0301", "\u0302", "\u0303", "\u0304", "\u0305", "\u0306", "\u0307", "\u200b", "\u200d"}
+	var pad strings.Builder
+	for pad.Len() < 160<<10 {
+		pad.WriteString(marks[r.Intn(len(marks))])
 	}
+	text := left + " " + key[:10] + pad.String() + key[10:] + " " + right
+	if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "AWS Access ID") {
+		t.Fatalf("padding hid the key: %v", sectionNames(got))
+	}
+}
 
-	t.Run("combining marks", func(t *testing.T) {
-		marks := []string{"\u0300", "\u0301", "\u0302", "\u0303", "\u0304", "\u0305", "\u0306", "\u0307"}
-		text := left + " " + awsKey[:10] + makeMixed(52, marks, 160<<10) + awsKey[10:] + " " + right
-		if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "AWS Access ID") {
-			t.Fatalf("combining-mark padding hid AWS Access ID: %v", sectionNames(got))
+// Shortening never decodes, so it never drops a value that is written as escapes
+// among other escapes.
+func TestShortenSectionGapsKeepsEscapes(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	card := "4000" + "0018" + "2701" + "2618"
+	token := sectionSecrets()["GitHub Token"]
+	var wide strings.Builder
+	for _, c := range token {
+		if c > ' ' && c != '_' {
+			c += 0xfee0
 		}
-	})
-
-	for name, pad := range map[string]string{
-		"percent mixed":        makeMixed(53, []string{"%20", "%09", "%0a", "%0d"}, 160<<10),
-		"percent 1800b blocks": strings.Repeat(strings.Repeat("%20", 600)+strings.Repeat("%09", 600), 46),
-		"percent double layer": makeMixed(54, []string{"%2520", "%2509"}, 160<<10),
-		"html entities mixed":  makeMixed(55, []string{"&#32;", "&#9;", "&#x20;", "&#10;"}, 160<<10),
-		// A repeated block longer than sectionGapUnit is not periodic padding.
-		// These references omit the semicolon; the decoder still accepts them.
-		"html no semicolon":  strings.Repeat("&#32&#10&nbsp&#x0a", (160<<10)/len("&#32&#10&nbsp&#x0a")),
-		"html thick space":   makeMixed(58, []string{"&ThickSpace;", "&nbsp;"}, 160<<10),
-		"json unicode mixed": makeMixed(56, []string{`\u0020`, `\u0009`, `\u000a`, `\u200b`}, 160<<10),
-		"qp mixed":           makeMixed(57, []string{"=20", "=09", "=\n"}, 160<<10),
+		wide.WriteString(sectionEncodings["percent"](string(c)))
+	}
+	pad := strings.Repeat("%20%09&#32;=20&nbsp;&#x0a;", 400)
+	for _, c := range []struct{ rule, value string }{
+		{"Credit Card Number", "&#" + card + ";"}, // overflows to a line break
+		{"Credit Card Number", sectionEncodings["percent"]("&#" + card + ";")},
+		{"GitHub Token", "&#x" + hex.EncodeToString([]byte(token)) + "00000020;"},
+		{"GitHub Token", " " + wide.String() + " "},
 	} {
-		t.Run(name, func(t *testing.T) {
-			text := left + "\n" + b64GH[:18] + pad + b64GH[18:] + "\n" + right
-			if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "GitHub Token") {
-				whole := s.ScanTextForDLP(t.Context(), text)
-				t.Fatalf("%s: padding hid GitHub Token: joined %v whole %v", name, sectionNames(got), sectionNames(whole))
-			}
-		})
+		text := sectionProse(sectionRandom(92), 140<<10) + "\n" + pad + c.value + pad + "\nend"
+		if !strings.Contains(shortenSectionGaps(text), c.value) {
+			t.Errorf("%.20s: dropped", c.value)
+		}
+		if got := s.ScanJoinedTextForDLP(t.Context(), text, text); !slices.Contains(sectionNames(got), c.rule) {
+			t.Errorf("%.20s: found %v", c.value, sectionNames(got))
+		}
 	}
 }
 

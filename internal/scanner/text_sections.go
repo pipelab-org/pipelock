@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"context"
-	"regexp"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -29,10 +28,11 @@ import (
 // and of this Scanner, so the result is remembered for the requester. The next call
 // reads only the sections that changed.
 //
-// What this gives up: a value whose pieces are further apart than that and also
-// encoded, in a text longer than sectionWholeBytes. Without encoding, no rule
-// reaches that far, apart from one that spans ordinary text, such as
-// "start[\s\S]*end". For those the whole text is matched as well (spansText).
+// What this gives up: a value whose pieces are further apart than that, when they or
+// what lies between them are encoded, in a text longer than sectionWholeBytes.
+// Without encoding, no rule reaches that far, apart from one that spans ordinary
+// text, such as "start[\s\S]*end". For those the whole text is matched as well
+// (spansText).
 
 const (
 	// sectionWholeBytes is the longest text read in one piece.
@@ -257,10 +257,11 @@ const (
 )
 
 // shortenSectionGaps cuts the middle out of long runs of spaces, invisible
-// characters, combining marks, repeated short units, and mixed encoded
-// whitespace or invisible escapes. Text that decoding drops could otherwise push
-// the parts of a value into different sections. The strings themselves are
-// scanned with all of it.
+// characters, combining marks and repeated short units, such as %20. They could
+// otherwise push the parts of a value into different sections. It removes nothing
+// that needs decoding to be recognized: a guess about that can delete a value, and
+// whoever would mix escapes to fill a gap can as well fill it with words. The
+// strings themselves are scanned with all of it.
 func shortenSectionGaps(text string) string {
 	text = shortenOpaqueGaps(text)
 	var out strings.Builder
@@ -283,129 +284,11 @@ func shortenSectionGaps(text string) string {
 		}
 		i = end
 	}
-	if kept > 0 {
-		out.WriteString(text[kept:])
-		text = out.String()
-	}
-	return shortenEncodedGaps(text)
-}
-
-const (
-	// sectionGapBlock is the length of text that is decoded to see whether it is
-	// padding.
-	sectionGapBlock = 256
-	// sectionGapToken is the longest escape of one character, without the zeros a
-	// number may start with. No value worth finding is that short.
-	sectionGapToken = 16
-)
-
-// shortenEncodedGaps cuts the middle out of long runs of escaped spaces and
-// invisible characters, in any mix. The scanner's own decoders say what a block of
-// escapes stands for, so there is no second list of them to keep in step.
-func shortenEncodedGaps(text string) string {
-	if !strings.ContainsAny(text, `%&=\`) {
-		return text
-	}
-	var (
-		out   strings.Builder
-		kept  int
-		ends  []int // of the blocks of the run, after its start
-		block = -1  // start of the block being read
-		bare  int   // characters since the last escape began
-		plain bool  // the last one was a space itself
-	)
-	flush := func() {
-		if len(ends) > 1 && ends[len(ends)-1]-ends[0] > 3*sectionGapKeep {
-			from, _ := slices.BinarySearch(ends, ends[0]+sectionGapKeep)
-			to, _ := slices.BinarySearch(ends, ends[len(ends)-1]-sectionGapKeep)
-			if to > from {
-				out.WriteString(text[kept:ends[from]])
-				out.WriteString(opaqueKeptBreak(text[ends[from]:ends[to]]))
-				kept = ends[to]
-			}
-		}
-		ends = ends[:0]
-	}
-	for i := range len(text) {
-		c := text[i]
-		escape := c == '%' || c == '&' || c == '=' || c == '\\'
-		space := !escape && (c >= utf8.RuneSelf || opaqueGapRune(rune(c)))
-		if !escape && !space {
-			if c != '0' {
-				bare++
-			}
-			if block >= 0 && (plain || bare > sectionGapToken) {
-				flush()
-				block = -1
-			}
-			continue
-		}
-		bare, plain = 0, space
-		switch {
-		case !utf8.RuneStart(c):
-		case i > 0 && (text[i-1] == '=' || text[i-1] == '\r'):
-			// A soft line break isn't divided.
-		case block < 0:
-			block = i
-		case i-block >= sectionGapBlock:
-			if gapBlock(text[block:i]) {
-				if len(ends) == 0 {
-					ends = append(ends, block)
-				}
-				ends = append(ends, i)
-			} else {
-				flush()
-			}
-			block = i
-		}
-	}
-	flush()
 	if kept == 0 {
 		return text
 	}
 	out.WriteString(text[kept:])
 	return out.String()
-}
-
-var gapBlockBreaks = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t")
-
-// longReference is a character reference with more digits than any character has.
-// The decoder lets the number overflow, so it can come out as a space, while the
-// digits are a card number or a key.
-var longReference = regexp.MustCompile(`&#(?:0*[1-9][0-9]{7}|[xX]0*[1-9a-fA-F][0-9a-fA-F]{6})`)
-
-// gapBlock reports whether a block of escapes stands for nothing but spaces and
-// characters that matching ignores.
-func gapBlock(block string) bool {
-	for range responseDecodeMaxDepth * maxDecodeRounds {
-		prepared := prepareEscapes(gapBlockBreaks.Replace(block))
-		if longReference.MatchString(prepared) {
-			return false
-		}
-		decoded := resolveReferences(prepared)
-		if hasQuotedPrintable(decoded) {
-			decoded, _ = decodeQuotedPrintable(decoded, false)
-		}
-		if decoded == block {
-			break
-		}
-		block = decoded
-	}
-	// A character of several bytes can be divided between two blocks.
-	for n := 0; n < utf8.UTFMax-1 && block != "" && !utf8.RuneStart(block[0]); n++ {
-		block = block[1:]
-	}
-	for block != "" {
-		r, size := utf8.DecodeRuneInString(block)
-		if r == utf8.RuneError && size == 1 {
-			return !utf8.FullRuneInString(block)
-		}
-		if !opaqueGapRune(r) {
-			return false
-		}
-		block = block[size:]
-	}
-	return true
 }
 
 // repeatedUnit returns the length of a unit that repeats from at for longer than

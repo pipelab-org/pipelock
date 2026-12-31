@@ -2124,8 +2124,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			// Legacy best-effort mode emits no receipt for an ordinary send, so an
 			// unfinished scan records its warning here once every policy check passes.
 			_ = rp.emitReceipt(withReceiptConfig(reverseAllowReceipt, cfg))
+		} else {
+			ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
 		}
-		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
 	}
 	if outcomeTracker != nil {
 		ctx = context.WithValue(ctx, ctxKeyReverseOutcome, outcomeTracker)

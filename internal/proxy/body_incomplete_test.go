@@ -880,3 +880,41 @@ func TestIncompleteBodyReverseLaterBlockSkipsSendWarnReceipt(t *testing.T) {
 		}
 	}
 }
+
+// A client that leaves while an unfinished body is on its way upstream doesn't get
+// the same receipt recorded twice.
+func TestIncompleteBodyReverseCancelRecordsOneReceipt(t *testing.T) {
+	cfg := incompleteConfig(false, config.ActionWarn)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	logger := audit.NewNop()
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	legacy := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	p.receiptEmitterPtr.Store(legacy.emitter)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://"+incompleteHost+"/notes", strings.NewReader(compressedLimitBody()))
+	req.RemoteAddr = "192.0.2.1:12345"
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set(AgentHeader, incompleteAgent)
+	upstream := *req.URL
+	upstream.Path = ""
+	rev := NewReverseProxy(&upstream, p.ConfigPtr(), p.ScannerPtr(), logger, p.metrics, nil, nil, nil)
+	rev.SetOwnerProxy(p)
+	rev.SetReceiptEmitter(&p.receiptEmitterPtr)
+	rev.proxy.Transport = forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, r.Context().Err()
+	})
+	w := httptest.NewRecorder()
+	rev.ServeHTTP(w, req)
+	receipts := legacy.findReceipts(t)
+	if len(receipts) != 1 || !strings.Contains(receipts[0].ActionRecord.Pattern, incompleteNote) {
+		t.Fatalf("status %d, %d receipts: %+v", w.Code, len(receipts), receipts)
+	}
+}
