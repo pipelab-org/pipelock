@@ -112,7 +112,7 @@ func (env *installEnv) evidenceACLRevokeCommands(operator string, dirs []string)
 	}
 	commands = append(commands, workspaceCommand{
 		name: "setfacl",
-		args: []string{"-x", "u:" + operator, env.dataDir},
+		args: []string{"-n", "-x", "u:" + operator, env.dataDir},
 	})
 	return commands
 }
@@ -170,6 +170,16 @@ func stepGrantEvidenceACLs() step {
 					return false, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
 				}
 				priorTraversal = aclHasNamedUser(acl, priorInventory.Operator)
+				// An incomplete undo can leave log entries behind after it
+				// removes parent traversal. Finish that cleanup before a new
+				// grant can make them effective or replace the inventory.
+				// A later undo must not put abandoned entries back.
+				if !priorTraversal && slices.Contains(priorInventory.Dirs, env.logsDir()) {
+					var abandoned logACLChanges
+					if err := abandoned.remove(ctx, env, priorInventory.Operator); err != nil {
+						return false, fmt.Errorf("finish prior log permission cleanup: %w", err)
+					}
+				}
 			}
 
 			dirs := []string{env.recorderDir()}

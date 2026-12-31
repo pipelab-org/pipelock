@@ -10,6 +10,8 @@ import (
 	"os"
 )
 
+func singleLogFile(_ os.FileInfo) bool { return false }
+
 func openLogACLTarget(_ string) (*os.File, error) {
 	return nil, errors.New("managed log permissions require Linux")
 }

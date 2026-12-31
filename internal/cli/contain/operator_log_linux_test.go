@@ -155,7 +155,7 @@ func TestOperatorLogRotationUndoPreservesMask(t *testing.T) {
 	if strings.Contains(currentLogACL(t, log)+currentLogACL(t, dir), "user:"+testLogReader+":") {
 		t.Fatal("previous operator retained a log grant")
 	}
-	if !rollbackRunnerCalled(runner, testSetfaclCmd, "-x u:"+prior.Operator+" "+env.dataDir) {
+	if !rollbackRunnerCalled(runner, testSetfaclCmd, "-n -x u:"+prior.Operator+" "+env.dataDir) {
 		t.Error("previous operator retained parent traversal")
 	}
 	if err := grant.undo(t.Context(), env); err != nil {
@@ -215,6 +215,34 @@ func TestOperatorLogGrantChecksBothPaths(t *testing.T) {
 	}
 }
 
+func TestOperatorLogRetryLeavesUnrelatedBackupsAlone(t *testing.T) {
+	env := logAccessFixture(t)
+	backup := filepath.Join(env.logsDir(), "archived.log")
+	other := filepath.Join(env.logsDir(), "previous.log")
+	if err := os.WriteFile(backup, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(backup, other); err != nil {
+		t.Fatal(err)
+	}
+	before := currentLogACL(t, backup)
+	var changes logACLChanges
+	if err := changes.remove(t.Context(), env, env.operatorUser); err != nil {
+		t.Fatalf("unrelated backup blocked cleanup: %v", err)
+	}
+	if got := currentLogACL(t, backup); got != before || len(changes) != 0 {
+		t.Errorf("unrelated backup changed: %s", got)
+	}
+	logFixtureACL(t, backup, "setfacl", "-m", "u:"+testLogReader+":r--")
+	before = currentLogACL(t, backup)
+	if err := changes.remove(t.Context(), env, env.operatorUser); err == nil {
+		t.Fatal("attempted to change permissions on a linked file")
+	}
+	if got := currentLogACL(t, backup); got != before {
+		t.Errorf("linked file changed: %s", got)
+	}
+}
+
 func TestOperatorLogGrantRejectsAmbiguousPaths(t *testing.T) {
 	for _, tc := range []string{"missing", "symlink", "hard link", "directory"} {
 		t.Run(tc, func(t *testing.T) {
@@ -235,6 +263,11 @@ func TestOperatorLogGrantRejectsAmbiguousPaths(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc != "missing" {
+				if err = checkOperatorLogPath(env, true); err == nil {
+					t.Errorf("preview accepted %s", tc)
+				}
+			}
 			if err = finishOperatorLogGrant(t.Context(), env); err == nil {
 				t.Fatalf("accepted %s as a single current log file", tc)
 			}
@@ -249,7 +282,7 @@ func TestOperatorLogRevokeDoesNotUnmaskAnotherReader(t *testing.T) {
 	env := logAccessFixture(t)
 	env.runCmd = realRunCommand
 	dir, log := env.logsDir(), env.serviceAuditLog
-	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+testLogReader+":--x")
+	logFixtureACL(t, env.dataDir, "setfacl", "-n", "-m", "u:"+testLogReader+":--x,u:60121:r--,m::--x")
 	logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x,d:u:"+testLogReader+":r-x")
 	logFixtureACL(t, log, "setfacl", "-n", "-m", "u:"+testLogReader+":r--,u:60121:r--,m::---")
 	inv := evidenceACLInventory{Operator: testLogReader, Dirs: []string{dir}}
@@ -259,6 +292,9 @@ func TestOperatorLogRevokeDoesNotUnmaskAnotherReader(t *testing.T) {
 	got := currentLogACL(t, log)
 	if !strings.Contains(got, "mask::---") || !strings.Contains(got, "user:60121:r--") {
 		t.Fatalf("removing one reader changed another reader's access: %s", got)
+	}
+	if parent := currentLogACL(t, env.dataDir); !strings.Contains(parent, "mask::--x") || !strings.Contains(parent, "user:60121:r--") {
+		t.Errorf("removal changed another reader's parent permissions: %s", parent)
 	}
 	if strings.Contains(got+currentLogACL(t, dir)+currentLogACL(t, env.dataDir), "user:"+testLogReader+":") {
 		t.Error("log reader remains after removal")
@@ -295,5 +331,79 @@ func TestOperatorLogIncompleteUndoRetainsCleanupRecord(t *testing.T) {
 	}
 	if !evidenceACLInventoryCovers(env, env.operatorUser, []string{env.logsDir()}) {
 		t.Fatal("remaining log permission lost its removal record")
+	}
+}
+
+// A failed grant can leave log entries behind even when undo successfully
+// removed access to the parent. Regranting traversal must not revive them.
+func TestOperatorLogRetryAfterIncompleteUndo(t *testing.T) {
+	for _, tc := range []struct {
+		name, next string
+		blocked    bool
+	}{
+		{"same operator", testLogReader, false},
+		{"replacement operator", "60121", false},
+		{"cleanup still unavailable", testLogReader, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == testLogReader || name == "60121" {
+					return &user.User{Username: name, Uid: name, Gid: name}, nil
+				}
+				return lookup(name)
+			}
+			dir, log := env.logsDir(), env.serviceAuditLog
+			prior := evidenceACLInventory{Operator: testLogReader, Dirs: env.evidenceACLDirs()}
+			if err := writeEvidenceACLInventory(env, prior); err != nil {
+				t.Fatal(err)
+			}
+			logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x,d:u:"+testLogReader+":r-x")
+			logFixtureACL(t, log, "setfacl", "-m", "u:"+testLogReader+":r--")
+			env.operatorUser = tc.next
+			entry := "user:" + testLogReader + ":"
+			stale := func() bool {
+				return strings.Contains(currentLogACL(t, dir)+currentLogACL(t, log), entry)
+			}
+			if !stale() || strings.Contains(currentLogACL(t, env.dataDir), entry) {
+				t.Fatal("expected residual log entries without parent access")
+			}
+			readErr := errors.New("log permissions unavailable")
+			if tc.blocked {
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if f.Name() == log && name == "getfacl" {
+						return "", 1, readErr
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
+			}
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == "setfacl" && args[len(args)-1] == env.dataDir && strings.Contains(strings.Join(args, " "), "-m ") && stale() {
+					t.Error("restored parent access before clearing the failed log grant")
+				}
+				return realRunCommand(ctx, name, args...)
+			}
+			grant := stepGrantEvidenceACLs()
+			applied, err := grant.apply(t.Context(), env)
+			if tc.blocked {
+				if !errors.Is(err, readErr) || applied || strings.Contains(currentLogACL(t, env.dataDir), entry) || !evidenceACLInventoryCovers(env, prior.Operator, prior.Dirs) {
+					t.Fatalf("incomplete cleanup changed the grant or inventory: applied=%t err=%v", applied, err)
+				}
+				return
+			}
+			if err != nil || !applied {
+				t.Fatalf("retry applied=%t: %v", applied, err)
+			}
+			if stale() || !strings.Contains(currentLogACL(t, env.dataDir), "user:"+tc.next+":--x") {
+				t.Fatalf("retry did not clear old permissions before restoring access: %s %s", currentLogACL(t, dir), currentLogACL(t, log))
+			}
+			if err := grant.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if stale() {
+				t.Error("undo of the retry restored an abandoned grant")
+			}
+		})
 	}
 }

@@ -9,12 +9,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
+func singleLogFile(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode().IsRegular() && stat.Nlink == 1
+}
+
 // The proxy owns these paths. Hold the object across getfacl and setfacl,
-// rejecting links in every component and files with a second name.
+// refusing symlinks in every component. Cleanup may inspect a linked backup
+// to see if it needs a change. Only a single-link file can be changed.
 func openLogACLTarget(path string) (*os.File, error) {
 	parent, err := openNoFollowDir(filepath.Dir(path))
 	if err != nil {
@@ -31,9 +38,9 @@ func openLogACLTarget(path string) (*os.File, error) {
 		return nil, err
 	}
 	kind := st.Mode & unix.S_IFMT
-	if kind != unix.S_IFDIR && (kind != unix.S_IFREG || st.Nlink != 1) {
+	if kind != unix.S_IFDIR && kind != unix.S_IFREG {
 		_ = unix.Close(fd)
-		return nil, errors.New("expected a directory or a single-link regular file")
+		return nil, errors.New("expected a directory or a regular file")
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }

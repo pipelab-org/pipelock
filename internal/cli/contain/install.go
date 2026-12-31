@@ -1619,7 +1619,8 @@ func hostPreflightChecks(ctx context.Context, env *installEnv, opts installOpts)
 		},
 	}
 	required := []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"}
-	if opts.grantOperatorLogRead {
+	// A repair reads the previous permissions even without a new log grant.
+	if _, err := env.lstat(env.evidenceACLInvPath); err == nil || opts.grantOperatorLogRead {
 		required = append(required, "getfacl")
 	}
 	for _, b := range required {

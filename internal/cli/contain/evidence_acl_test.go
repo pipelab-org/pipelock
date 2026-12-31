@@ -231,7 +231,7 @@ func TestStepGrantEvidenceACLs_RetainedInventory(t *testing.T) {
 			if err := step.undo(t.Context(), env); err != nil {
 				t.Fatal(err)
 			}
-			if !rollbackRunnerCalled(runner, testSetfaclCmd, "-x u:"+env.operatorUser+" "+env.dataDir) {
+			if !rollbackRunnerCalled(runner, testSetfaclCmd, "-n -x u:"+env.operatorUser+" "+env.dataDir) {
 				t.Error("did not revoke traversal from this attempt")
 			}
 			for _, call := range runner.calls {
@@ -757,7 +757,7 @@ func TestStepGrantEvidenceACLs_PropagatesSetfaclFailure(t *testing.T) {
 	if err := step.undo(context.Background(), env); err != nil {
 		t.Fatalf("undo: %v", err)
 	}
-	revoke := "-x u:" + containInstallOperatorUser + " " + env.dataDir
+	revoke := "-n -x u:" + containInstallOperatorUser + " " + env.dataDir
 	if !rollbackRunnerCalled(runner, "setfacl", revoke) {
 		t.Fatalf("undo did not revoke the operator grant with no inventory on disk: %+v", runner.calls)
 	}

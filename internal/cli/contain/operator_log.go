@@ -40,8 +40,8 @@ func checkOperatorLogPath(env *installEnv, dryRun bool) error {
 		if err != nil {
 			return fmt.Errorf("check activity log path %s: %w", p, err)
 		}
-		if (p == path && !info.Mode().IsRegular()) || (p != path && !info.IsDir()) {
-			return fmt.Errorf("--grant-operator-log-read requires a regular file in the managed logs directory, without symlinks: %s", p)
+		if (p == path && !singleLogFile(info)) || (p != path && !info.IsDir()) {
+			return fmt.Errorf("--grant-operator-log-read requires a regular file in the managed logs directory, without symlinks or hard links: %s", p)
 		}
 	}
 	return nil
@@ -130,6 +130,11 @@ type logACLChange struct {
 }
 
 func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, operator string) error {
+	if _, err := env.lstat(env.logsDir()); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect log directory: %w", err)
+	}
 	u, err := env.lookupUser(operator)
 	if err != nil {
 		return fmt.Errorf("look up prior log reader: %w", err)
@@ -173,6 +178,12 @@ func (changes *logACLChanges) change(ctx context.Context, env *installEnv, path,
 	if err != nil {
 		return fmt.Errorf("activity log ACL on %s: %w", path, err)
 	}
+	if !grant && after == before {
+		return nil
+	}
+	if !info.IsDir() && !singleLogFile(info) {
+		return fmt.Errorf("cannot change permissions on a linked activity log: %s", path)
+	}
 	if after == before {
 		return nil
 	}
@@ -188,8 +199,8 @@ func (changes logACLChanges) restore(ctx context.Context, env *installEnv) error
 		if err == nil {
 			var info os.FileInfo
 			info, err = file.Stat()
-			if err == nil && !os.SameFile(info, change.info) {
-				err = errors.New("path was replaced")
+			if err == nil && (!os.SameFile(info, change.info) || (!info.IsDir() && !singleLogFile(info))) {
+				err = errors.New("path was replaced or linked")
 			}
 			if err == nil {
 				_, err = logACLCommand(ctx, env, file, "setfacl", "-n", "--set="+change.before)

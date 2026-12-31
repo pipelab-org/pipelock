@@ -321,7 +321,7 @@ For the next login, setup reads the operator's `~/.config/systemd/user/pipelock.
 
 ### Who can read the activity log?
 
-A tool operator can run a report without seeing what everyone else downloaded. By default, installing or repairing the system service gives the operator no new access to the activity log. Repair keeps existing grants for the same operator.
+Permission to run a registered tool is separate from permission to read the system proxy's activity log. By default, setup gives the operator no new access to that log. Repair keeps existing grants for the same operator.
 
 To give the operator access to every user's requests in the current file, add `--grant-operator-log-read` to both the preview and the installation. For example, review the preview for the account named `operator` before running the second command.
 
@@ -332,7 +332,9 @@ sudo pipelock contain install --operator-user operator --config ./pipelock.yaml 
 
 Use `logging.output: file` or `both`. The preview must show a log file directly under `/var/lib/pipelock/logs`. For other locations, omit the flag and manage access separately.
 
-After the service starts, the operator can list filenames in that directory and read the current log with `pipelock explain event`. The flag grants no write access or access to the contents of sibling files. If log rotation creates a new file, repeat setup with the flag to grant access to it. Signed receipts and the system journal have separate permissions.
+After the service starts, the operator can list filenames in that directory and read the current log with `pipelock explain event`. The flag grants no write access or access to the contents of sibling files. If log rotation creates a new file, repeat setup with the flag to grant access to it.
+
+Signed receipts and the system journal have separate permissions. For example, someone who can read legacy receipts may see other users' requests in `pipelock evidence view` without access to the log. For v3 recordings, use [a v3 verifier](guides/receipt-verification.md#receipt-v3-readers).
 
 ### Reinstalling from a local file
 

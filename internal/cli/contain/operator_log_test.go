@@ -148,6 +148,32 @@ func TestOperatorLogAccessCheckAtPreviewAndInstall(t *testing.T) {
 	}
 }
 
+func TestOperatorLogPreflightRequiresACLReaderForRepairs(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		grant, retained bool
+	}{
+		{"explicit grant", true, false},
+		{"repair without log access", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			installContainCommandFixtures(t) // includes setfacl but omits getfacl
+			if tc.retained {
+				if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: env.operatorUser, Dirs: env.evidenceACLDirs()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, check := range hostPreflightChecks(t.Context(), env, installOpts{grantOperatorLogRead: tc.grant}) {
+				if err := check(); err != nil && strings.Contains(err.Error(), "getfacl missing") {
+					return
+				}
+			}
+			t.Fatal("preflight did not request the ACL reader")
+		})
+	}
+}
+
 func TestOperatorLogMissingOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	env.operatorUser = ""
