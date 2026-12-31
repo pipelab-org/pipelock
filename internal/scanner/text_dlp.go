@@ -328,7 +328,6 @@ type TextDLPMatch struct {
 	cardPrefixRetry       bool
 	numberOnlyCardRun     bool
 	nonSecretEvidence     bool
-	fromToken             bool // matched in text derived from a decoded token or file
 	inspectionCompression compressionIssue
 	informational         bool
 	CardConfidence        string `json:"card_confidence,omitempty"`
@@ -1821,17 +1820,6 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	}
 }
 
-func markFromToken(matches []TextDLPMatch, fromToken bool) []TextDLPMatch {
-	if !fromToken || len(matches) == 0 {
-		return matches
-	}
-	marked := slices.Clone(matches)
-	for i := range marked {
-		marked[i].fromToken = true
-	}
-	return marked
-}
-
 // decodeAndMatchWithDecodes runs DLP patterns over every bounded fixpoint
 // decode candidate, reusing views within the calling scan.
 func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet, run decodedRun) []TextDLPMatch {
@@ -1843,7 +1831,7 @@ func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, 
 		if decodes.stopRequested() {
 			return matches
 		}
-		matches = append(matches, markFromToken(decodes.matchDecodedFor(s, d.text, d.encoding, patterns), d.fromToken)...)
+		matches = append(matches, decodes.matchDecodedFor(s, d.text, d.encoding, patterns)...)
 	}
 	return matches
 }
@@ -2642,7 +2630,6 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 			}
 			// A whole match in any view wins over a partial match.
 			result[i].partialPattern = result[i].partialPattern && m.partialPattern
-			result[i].fromToken = result[i].fromToken || m.fromToken
 			if !slices.Equal(result[i].credentialAudienceHosts, m.credentialAudienceHosts) ||
 				result[i].credentialAudienceAuthorizationOnly != m.credentialAudienceAuthorizationOnly ||
 				result[i].credentialAudienceCarrierMask != m.credentialAudienceCarrierMask ||
@@ -2856,7 +2843,7 @@ func (s *Scanner) decodePositionedTextSegmentsSkip(text string, decodes *decodin
 			if decodes.stopRequested() {
 				return false
 			}
-			if m := markFromToken(decodes.matchDecodedFor(s, d.text, d.encoding, patterns), d.fromToken); len(m) > 0 {
+			if m := decodes.matchDecodedFor(s, d.text, d.encoding, patterns); len(m) > 0 {
 				matched = true
 				matches = append(matches, gate.keep(m)...)
 				if gate.done() {

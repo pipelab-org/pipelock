@@ -757,7 +757,7 @@ func (s *Scanner) decodeAndMatchCoreRun(text string, decodes *decodingMemo) ([]T
 		if decodes.stopRequested() {
 			return matches, run
 		}
-		matches = append(matches, markFromToken(decodes.matchDecodedCore(s, d.text, d.encoding), d.fromToken)...)
+		matches = append(matches, decodes.matchDecodedCore(s, d.text, d.encoding)...)
 	}
 	return matches, run
 }
@@ -797,7 +797,7 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 			return true
 		}
 		for _, d := range decodes.decode(seg, true) {
-			if m := markFromToken(decodes.matchDecodedCore(s, d.text, d.encoding), d.fromToken); len(m) > 0 {
+			if m := decodes.matchDecodedCore(s, d.text, d.encoding); len(m) > 0 {
 				matches = m
 				return false
 			}
