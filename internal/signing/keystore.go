@@ -112,11 +112,10 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 	}
 
 	dir := k.agentDir(name)
-	if err := k.checkAgentDirs(name); err != nil {
-		if !force {
+	if !force {
+		if err := k.checkAgentDirs(name); err != nil {
 			return nil, k.damagedKey(name, err)
 		}
-		return nil, err
 	}
 
 	// Validate containment of the agents/ parent BEFORE MkdirAll.
@@ -130,11 +129,17 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 	if err := k.validateContainment(parent); err != nil {
 		return nil, fmt.Errorf("agents directory containment check: %w", err)
 	}
+	if info, err := os.Lstat(parent); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("agents directory containment check: %q is a symlink", parent)
+	}
 	if err := os.MkdirAll(dir, dirPermission); err != nil {
 		return nil, fmt.Errorf("creating agent directory: %w", err)
 	}
 	if err := k.validateContainment(dir); err != nil {
 		return nil, fmt.Errorf("agent directory containment check: %w", err)
+	}
+	if err := k.checkAgentDirs(name); err != nil {
+		return nil, err
 	}
 
 	var pub ed25519.PublicKey

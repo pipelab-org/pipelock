@@ -253,14 +253,14 @@ func (k *Keystore) checkAgentDirs(name string) error {
 	for _, path := range []string{filepath.Dir(dir), dir} {
 		info, err := os.Lstat(path)
 		if err == nil {
+			if err := k.validateContainment(path); err != nil {
+				return err
+			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("agent path %q is a symlink", path)
+				return fmt.Errorf("agent directory containment check: %q is a symlink", path)
 			}
 			if !info.IsDir() {
 				return fmt.Errorf("agent path %q is not a directory", path)
-			}
-			if err := k.validateContainment(path); err != nil {
-				return err
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
