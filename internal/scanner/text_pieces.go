@@ -143,7 +143,6 @@ func readInPieces(ctx context.Context, section string, counts *sectionCounts, re
 				if isDense {
 					pieceCtx = dense
 					if counts.dense.Add(1) > densePieces {
-						all = false
 						return false
 					}
 				}

@@ -110,6 +110,23 @@ func TestDenseTextBesideACompressedFile(t *testing.T) {
 	}
 }
 
+// A file that is too large to read says so, also in a string that is read in pieces.
+func TestLargeFileKeepsItsReason(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	var packed bytes.Buffer
+	w := gzip.NewWriter(&packed)
+	_, _ = w.Write(bytes.Repeat([]byte(" "), 9<<20))
+	_ = w.Close()
+	text := "a file " + base64.StdEncoding.EncodeToString(packed.Bytes())
+	got := s.ScanBodyFieldForDLP(t.Context(), text, text)
+	if got.Clean || limitedByDecoding(got) || !slices.ContainsFunc(got.Matches, func(m TextDLPMatch) bool { return m.InspectionDetail() == compressionLimitReason }) {
+		t.Errorf("DLP: %+v", got.Matches)
+	}
+	if wording := s.ScanBodyFieldForInjection(t.Context(), text); !strings.Contains(wording.ScanError, compressionLimitReason) {
+		t.Errorf("wording: %q", wording.ScanError)
+	}
+}
+
 // A short text is read under more layers than a long one.
 func TestDenseTextFindsDeepLayers(t *testing.T) {
 	s := cleanMemoScanner(t, func(c *config.Config) {

@@ -23,7 +23,7 @@ func TestInjectionDecodeLimitsProxy(t *testing.T) {
 	for range 6 {
 		text = base64.StdEncoding.EncodeToString([]byte(text))
 	}
-	encoded, err := json.Marshal(map[string]string{"text": decodeLimitBody()})
+	encoded, err := json.Marshal(map[string]string{"text": deepChainBody()})
 	if err != nil {
 		t.Fatal(err)
 	}

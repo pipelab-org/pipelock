@@ -264,7 +264,7 @@ func TestDeadlineAndLiveIncompleteScanStillBlocked(t *testing.T) {
 
 	t.Run("live client incomplete injection", func(t *testing.T) {
 		beforeBlocks := countAuditEvent(logs.String(), "blocked")
-		encoded, err := json.Marshal(map[string]string{"text": decodeLimitBody()})
+		encoded, err := json.Marshal(map[string]string{"text": deepChainBody()})
 		if err != nil {
 			t.Fatal(err)
 		}

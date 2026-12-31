@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -144,6 +145,45 @@ func TestFillerSpansOfOrdinaryText(t *testing.T) {
 		body.places()
 		if spans := body.fillerSpans(t.Context(), sectionContextBytes, true); len(spans) != 0 {
 			t.Errorf("%s: %v", name, spans)
+		}
+	}
+}
+
+// Reading a text takes about four times as long when it is four times as long,
+// whatever it is made of.
+func TestSectionCostIsLinear(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures time")
+	}
+	r := sectionRandom(106)
+	repeats := func(size int) string {
+		var b strings.Builder
+		for b.Len() < size {
+			b.WriteString(strings.Repeat("A", sectionGapKeep+100) + "bcdefghij"[r.Intn(9):][:1])
+		}
+		return b.String()
+	}
+	for name, build := range map[string]func(int) string{
+		"repeats in one run": repeats,
+		"unclosed end tags":  func(size int) string { return "<script " + strings.Repeat("</script ", size/9) },
+		"unclosed tags":      func(size int) string { return strings.Repeat("<style </styl ", size/14) },
+		"plus signs":         func(size int) string { return strings.Repeat("+ACA +", size/6) },
+	} {
+		cost := func(size int) time.Duration {
+			text := build(size)
+			best := time.Hour
+			for range 3 {
+				start := time.Now()
+				body := sectionText{text: shortenSectionGaps(text)}
+				body.places()
+				body.fillerSpans(t.Context(), sectionContextBytes, true)
+				best = min(best, time.Since(start))
+			}
+			return best
+		}
+		small, large := cost(512<<10), cost(2<<20)
+		if large > 12*small+20*time.Millisecond {
+			t.Errorf("%s: %v, and %v for four times as much", name, small, large)
 		}
 	}
 }

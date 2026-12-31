@@ -55,6 +55,12 @@ func decodeLimitBody() string {
 	return incompleteMarker + ` \` + strings.Repeat("u005c", 200) + "u0021!=" + strings.Repeat("3D", 200) + "21!"
 }
 
+// deepChainBody is short text under more layers than the scan of a body takes off,
+// for both checks. It reaches the limit in a moment.
+func deepChainBody() string {
+	return incompleteMarker + " %26#" + strings.Repeat("37;26#", 60) + "37;41 &" + strings.Repeat("#38;", 60) + "lt; "
+}
+
 // compressedLimitBody carries a field that expands past the same checks'
 // decompression limit, which takes a fraction of a second.
 var compressedLimitBody = sync.OnceValue(func() string {

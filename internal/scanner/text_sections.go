@@ -258,6 +258,7 @@ const (
 func shortenSectionGaps(text string) string {
 	text = shortenOpaqueGaps(text)
 	var out strings.Builder
+	files := carrierRunCheck{text: text}
 	kept := 0
 	for i := 0; i+2*sectionGapKeep < len(text); {
 		unit, end := repeatedUnit(text, i)
@@ -269,7 +270,7 @@ func shortenSectionGaps(text string) string {
 		for start > kept && text[start-1] == text[start-1+unit] {
 			start--
 		}
-		if isInsideCompressionCarrier(text, start) {
+		if files.holds(start) {
 			i = end
 			continue
 		}
@@ -454,6 +455,7 @@ func (s *Scanner) scanJoinedDLP(ctx context.Context, text, cardView string, opts
 		} else {
 			whole = s.scanTextDLPViews(ctx, text, cardView, quiet)
 		}
+		whole = fileLimitAsDecodingLimit(ctx, text, whole)
 		if !limitedByDecoding(whole) || ctx.Err() != nil {
 			if opts.emitWarns {
 				s.EmitTextDLPWarnMatches(ctx, slices.Concat(whole.InformationalMatches, whole.Matches))
@@ -489,7 +491,7 @@ func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string
 		return s.finishSections(ctx, append(found, uninspectableEncodedContentMatch()), nil, opts)
 	}
 	fieldCtx, warn := BufferDLPWarnings(scanCtx)
-	result := s.ScanRequestFieldForDLP(fieldCtx, text, cardView)
+	result := fileLimitAsDecodingLimit(ctx, text, s.ScanRequestFieldForDLP(fieldCtx, text, cardView))
 	own := done()
 	worth := touched != nil && touched.Load() || len(result.Matches)+len(result.InformationalMatches) > 0
 	if !limitedByDecoding(result) || ctx.Err() != nil {
@@ -528,7 +530,7 @@ func (s *Scanner) ScanBodyFieldForDLP(ctx context.Context, text, cardView string
 func limitedByDecoding(r TextDLPResult) bool { return slices.ContainsFunc(r.Matches, isDecodingLimit) }
 
 func isDecodingLimit(m TextDLPMatch) bool {
-	return m.PatternName == UninspectableEncodedContentPattern && (m.inspectionCompression.kind == "" || m.inspectionCompression.limited)
+	return m.PatternName == UninspectableEncodedContentPattern && m.inspectionCompression.kind == ""
 }
 
 // withoutDecodingLimit drops the limit from the findings of a text that is read
@@ -669,7 +671,7 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 		if asCards {
 			cards = part
 		}
-		r := s.scanTextDLPViews(scanCtx, text, cards, opts)
+		r := fileLimitAsDecodingLimit(ctx, part, s.scanTextDLPViews(scanCtx, text, cards, opts))
 		own := done()
 		if slices.ContainsFunc(r.Matches, isUnreadableFile) {
 			if whole.syntheticDecoded {
@@ -870,6 +872,7 @@ func (s *Scanner) matchWholeText(text string) []TextDLPMatch {
 func (s *Scanner) ScanJoinedTextForInjection(ctx context.Context, text string) ResponseScanResult {
 	if len(text) <= sectionWholeBytes {
 		whole := s.ScanResponseOutbound(ctx, text)
+		whole.ScanError = fileErrorAsDecodingLimit(ctx, text, whole.ScanError)
 		if whole.ScanError != injectionDecodeLimitReason || ctx.Err() != nil {
 			return whole
 		}
@@ -904,6 +907,7 @@ func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) Re
 		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
 	}
 	result := s.ScanRequestFieldForInjection(scanCtx, text)
+	result.ScanError = fileErrorAsDecodingLimit(ctx, text, result.ScanError)
 	own := done()
 	worth := touched != nil && touched.Load()
 	if result.ScanError == injectionDecodeLimitReason && ctx.Err() == nil {
@@ -1093,6 +1097,7 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 	scan = func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool) {
 		scanCtx, done := sectionScanContext(ctx)
 		r := s.ScanResponseOutbound(scanCtx, part)
+		r.ScanError = fileErrorAsDecodingLimit(ctx, part, r.ScanError)
 		own := done()
 		if isUnreadableFileError(r.ScanError) {
 			if whole.syntheticDecoded {

@@ -202,9 +202,10 @@ func findClosingHTMLTag(text string, from int, tag string) int {
 		at := i + rel
 		if at+2+n < len(text) && strings.EqualFold(text[at+2:at+2+n], tag) {
 			gt := strings.IndexByte(text[at+2+n:], '>')
-			if gt >= 0 {
-				return at + 2 + n + gt + 1
+			if gt < 0 {
+				return -1
 			}
+			return at + 2 + n + gt + 1
 		}
 		i = at + 2
 	}

@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"slices"
 	"strings"
 	"sync"
 
@@ -91,21 +92,30 @@ func hasCompressionCarrierPrefix(run string) bool {
 	return decodeCompressionCarrierAny(run) != nil
 }
 
-// isInsideCompressionCarrier reports whether offset at lies inside a contiguous
-// base64/hex/base32 run whose prefix is a compressed-archive signature.
-func isInsideCompressionCarrier(text string, at int) bool {
-	if at < 0 || at >= len(text) || (!isBase64DataByte(text[at]) && text[at] != '=') {
+// carrierRunCheck answers whether places in a text, asked for in order, lie in a
+// compressed file. It reads each run once, however many places are in it.
+type carrierRunCheck struct {
+	text       string
+	start, end int
+	carrier    bool
+}
+
+func (c *carrierRunCheck) holds(at int) bool {
+	data := func(i int) bool { return isBase64DataByte(c.text[i]) || c.text[i] == '=' }
+	if at < 0 || at >= len(c.text) || !data(at) {
 		return false
 	}
-	start := at
-	for start > 0 && isBase64DataByte(text[start-1]) {
-		start--
+	if at >= c.end {
+		c.start, c.end = at, at
+		for c.start > 0 && isBase64DataByte(c.text[c.start-1]) {
+			c.start--
+		}
+		for c.end < len(c.text) && data(c.end) {
+			c.end++
+		}
+		c.carrier = hasCompressionCarrierPrefix(c.text[c.start:c.end])
 	}
-	end := at
-	for end < len(text) && (isBase64DataByte(text[end]) || text[end] == '=') {
-		end++
-	}
-	return hasCompressionCarrierPrefix(text[start:end])
+	return c.carrier && at >= c.start
 }
 
 // cutCarriersIn returns the part with any genuinely cut compressed carriers removed
@@ -188,4 +198,33 @@ func isUnreadableFile(m TextDLPMatch) bool {
 
 func isUnreadableFileError(reason string) bool {
 	return strings.HasPrefix(reason, injectionInspectionPrefix) && reason != injectionDecodeLimitReason
+}
+
+// carriersReadable reports whether every compressed file in a text can be read to its
+// end, if nothing else uses up the limits.
+func carriersReadable(ctx context.Context, text string) bool {
+	own, _ := sectionScanContext(ctx)
+	walk := compressionWalk{ctx: own}
+	walk.expandDLP(nil, text, 0, 0)
+	return walk.issue.kind == "" && ctx.Err() == nil
+}
+
+// The files in a text share their limit with the decoders. Beside text that uses it
+// up, a file that is well within it can't be read either. That is the decoding limit,
+// and the text is read in pieces. A file that is too large on its own stays one.
+func fileLimitAsDecodingLimit(ctx context.Context, text string, r TextDLPResult) TextDLPResult {
+	i := slices.IndexFunc(r.Matches, func(m TextDLPMatch) bool { return isUnreadableFile(m) && m.inspectionCompression.limited })
+	if i < 0 || !carriersReadable(ctx, text) {
+		return r
+	}
+	r.Matches = slices.Clone(r.Matches)
+	r.Matches[i] = uninspectableEncodedContentMatch()
+	return r
+}
+
+func fileErrorAsDecodingLimit(ctx context.Context, text, reason string) string {
+	if reason == injectionInspectionPrefix+compressionLimitReason && carriersReadable(ctx, text) {
+		return injectionDecodeLimitReason
+	}
+	return reason
 }
