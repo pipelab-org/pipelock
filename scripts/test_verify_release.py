@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -207,6 +208,7 @@ class VerifyRelease(unittest.TestCase):
             False,
             [ed_id + " "],
             [ed_id.upper()],
+            [ed_id + "\n"],
             ["not-a-key"],
             [other, other],
             ["ed25519:" + f"{i:064x}" for i in range(257)],
@@ -214,6 +216,15 @@ class VerifyRelease(unittest.TestCase):
         ):
             publish(bad)
             self.refused("malformed revoked_keys")
+
+    def test_key_rules_match_the_go_code(self):
+        script = (ROOT / "scripts" / "verify-release.sh").read_text()
+        limit = re.search(r"maxRevokedKeys = (\d+)", (ROOT / "internal" / "release" / "mldsa.go").read_text()).group(1)
+        rule = re.search(r"keyIDPattern = regexp\.MustCompile\(`\^(.+)\$`\)", (ROOT / "internal" / "pqsig" / "pqsig.go").read_text()).group(1)
+        self.assertIn(f"-le {limit} ]", script)
+        self.assertIn(f"length) <= {limit} and", script)
+        self.assertIn(f"=~ ^{rule}$ ]]", script)
+        self.assertIn(f'test("\\\\A{rule}\\\\z")', script)
 
     def test_an_openssl_that_cannot_check_proves_nothing(self):
         stub = self.home / "openssl"

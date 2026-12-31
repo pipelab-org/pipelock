@@ -100,10 +100,11 @@ jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
 # Missing and JSON null mean there is nothing to apply. Do not use // here:
 # jq treats false as empty, so a damaged list would verify as "not withdrawn".
 # The ID rule is pqsig.ValidKeyID; 256 is internal/release maxRevokedKeys.
+# \z, because jq lets $ match before a trailing newline.
 jq -e 'if .revoked_keys == null then true else
 	(.revoked_keys | type) == "array" and
 	(.revoked_keys | length) <= 256 and
-	(.revoked_keys | all(.[]; type == "string" and test("^[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}$"))) and
+	(.revoked_keys | all(.[]; type == "string" and test("\\A[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}\\z"))) and
 	(.revoked_keys | length) == (.revoked_keys | unique | length)
 end' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed revoked_keys list"
