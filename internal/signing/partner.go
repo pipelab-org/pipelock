@@ -197,7 +197,7 @@ func lonePartnerPrivate(privatePath string) error {
 	if err != nil {
 		return fmt.Errorf("checking ML-DSA private key: %w", err)
 	}
-	return errors.New("incomplete key: ML-DSA private key has no public half")
+	return errors.New("incomplete key: ML-DSA private key has no public half; run pipelock keygen NAME --mldsa to write it again")
 }
 
 // loadPartnerPublic returns nil only when no file exists. A file that can't be
