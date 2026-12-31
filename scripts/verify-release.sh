@@ -55,8 +55,23 @@ command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 
 manifest="$dir/release.json"
 [ -s "$manifest" ] && [ -s "$dir/release.json.sig" ] || fail "release.json or release.json.sig is missing for $tag"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Bash and some awks drop zero bytes, so they would hide a damaged signature file.
+plain_text() {
+	local bad
+	bad="$(LC_ALL=C tr -d '\011-\015\040-\176' < "$1" | wc -c)" || return 1
+	[ "$bad" -eq 0 ]
+}
+# listed_lines FILE prints a key list without comments and blank lines.
+listed_lines() {
+	sed 's/#.*//' "$1" > "$work/listed" || return 1
+	plain_text "$work/listed" || return 1
+	awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }' "$work/listed"
+}
 revoked_ids=""
-revoked_lines="$(sed 's/#.*//' "$revoked" | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
+revoked_lines="$(listed_lines "$revoked")" || fail "cmd/pipelock-release-manifest/revoked_keys.txt is damaged"
 if [ -n "$revoked_lines" ]; then
 	# Same ceiling as internal/release maxRevokedKeys. A longer list is damage,
 	# not a list this checkout can apply.
@@ -69,8 +84,6 @@ if [ -n "$revoked_lines" ]; then
 		revoked_ids+="$rid"$'\n'
 	done <<<"$revoked_lines"
 fi
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 
 sha256() { "$openssl" dgst -sha256 -r "$1" | cut -d' ' -f1; }
 unhex() { # portable hex to bytes, without xxd
@@ -80,12 +93,6 @@ unhex() { # portable hex to bytes, without xxd
 		hex="${hex:2}"
 	done
 	printf '%b' "$out"
-}
-# Bash and some awks drop zero bytes, so they would hide a damaged signature file.
-plain_text() {
-	local bad
-	bad="$(LC_ALL=C tr -d '\011-\015\040-\176' < "$1" | wc -c)" || return 1
-	[ "$bad" -eq 0 ]
 }
 is_revoked() {
 	[ -n "$revoked_ids" ] && grep -Fxq -- "$1" <<<"$revoked_ids" && return 0
@@ -141,25 +148,28 @@ pem 302a300506032b6570032100 "$signer" "$work/ed25519.pem"
 	fail "the Ed25519 release signature is wrong"
 }
 # jq hides a repeated field or a byte order mark, and the updater refuses both.
-# Printing the file again shows whether jq read all of it.
+# Printing the file again shows whether jq read all of it. The updater also
+# refuses a known field in other capitals, so every name must be plain lowercase.
 tr -d '[:space:]' < "$manifest" > "$work/read"
 jq . "$manifest" | tr -d '[:space:]' > "$work/reprinted"
-cmp -s "$work/read" "$work/reprinted" || fail "release.json isn't written the way the release tool writes it"
+cmp -s "$work/read" "$work/reprinted" &&
+	jq -e '[.. | objects | keys[]] | all(test("\\A[a-z0-9_]+\\z"))' "$manifest" >/dev/null ||
+	fail "release.json isn't written the way the release tool writes it"
 proof="ed25519"
 unchecked=false
 
 # --- ML-DSA-87, required once this checkout lists keys ---
-# Trim surrounding whitespace (including CR on a CRLF checkout) without
-# deleting CR inside a key, matching the Go key parser.
-listed="$(sed 's/#.*//' "$mldsa_keys" | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
+listed="$(listed_lines "$mldsa_keys")" || fail "internal/release/mldsa_keys.txt is damaged"
 if [ -n "$listed" ]; then
 	stable=""
+	previews=0
 	seen_keys=""
 	while IFS= read -r entry; do
 		read -r chan key extra <<<"$entry"
 		[ -n "$key" ] && [ -z "$extra" ] || fail "internal/release/mldsa_keys.txt has a malformed line"
 		case "$chan" in
-			stable|preview) ;;
+			stable) ;;
+			preview) previews=$((previews + 1)) ;;
 			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
 		esac
 		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
@@ -171,6 +181,7 @@ if [ -n "$listed" ]; then
 	done <<<"$listed"
 	stable="${stable%$'\n'}"
 	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
+	[ "$previews" -eq 1 ] || fail "internal/release/mldsa_keys.txt must list exactly one Preview key"
 	[ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
 	plain_text "$dir/release.json.mldsa" || fail "release.json.mldsa is malformed"
 	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"

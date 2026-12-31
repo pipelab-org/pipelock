@@ -4,6 +4,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -395,30 +396,37 @@ func (o *Options) Rollback(_ context.Context) (*Status, error) {
 		return st, err
 	}
 	defer unlock()
-	// Inspect saved state before restoring so we know whether a prior
-	// dual-signed install recorded a version, but only write after rollback
-	// succeeds so a failed rollback (e.g. ErrNoBackup) mutates nothing and
-	// never suppresses the downgrade-past-bridge warning on retry.
-	priorState, recorded, loadErr := o.loadTrust()
 	backup, err := rollbackLocked(o.TargetPath)
 	if err != nil {
 		return st, err
 	}
 	st.BackupPath = backup
 	st.Applied = true
-	// The restored binary may be older than this one's record. Rollback is the
-	// recovery path, so trouble with the record never blocks it.
-	if loadErr == nil {
-		loadErr = o.learnTrust(o.CurrentVersion, nil)
+	// Rollback is the recovery path, so trouble with the record never blocks it.
+	if err := o.learnTrust(o.CurrentVersion, nil); err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", err)
 	}
-	if loadErr != nil {
-		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", loadErr)
-	}
-	if o.requiresMLDSA() && (!recorded || priorState.HighestVersion == "") {
+	if o.requiresMLDSA() && !o.targetHoldsMLDSAKey() {
 		_, _ = fmt.Fprintln(o.Stderr, "warning: the restored binary may be from before both release signatures were required. "+
 			"If so, its next update checks only the Ed25519 signature.")
 	}
 	return st, nil
+}
+
+// targetHoldsMLDSAKey reports whether the installed file contains one of this
+// build's ML-DSA keys. A build that requires both signatures carries its keys as
+// plain text, and the saved record can't tell which build a backup holds.
+func (o *Options) targetHoldsMLDSAKey() bool {
+	data, err := os.ReadFile(o.TargetPath)
+	if err != nil {
+		return false
+	}
+	for key := range strings.SplitSeq(o.ReleaseMLDSAKeyringHex, ",") {
+		if key = strings.TrimSpace(key); key != "" && bytes.Contains(data, []byte(key)) {
+			return true
+		}
+	}
+	return false
 }
 
 // stageAndVerifySignature writes checksums.txt (+ .sig + .pem if present) into

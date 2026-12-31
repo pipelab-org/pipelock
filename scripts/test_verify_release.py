@@ -29,6 +29,9 @@ def has(algorithm):
     return algorithm.lower() in listed.lower()
 
 
+PREVIEW_KEY = "ab" * 2592
+
+
 @unittest.skipUnless(shutil.which("go") and shutil.which("jq") and has("ed25519"), "requires go, jq and OpenSSL 3")
 class VerifyRelease(unittest.TestCase):
     @classmethod
@@ -69,7 +72,10 @@ class VerifyRelease(unittest.TestCase):
         self.publish()
 
     def trust(self, *keys):
+        # The Go parser wants one Preview key beside the Stable ones.
         text = "".join(f"stable {k['public_hex']}  # note\n" for k in keys)
+        if keys:
+            text += f"preview {PREVIEW_KEY}\n"
         (self.checkout / "internal" / "release" / "mldsa_keys.txt").write_text("# keys\n" + text)
 
     def revoke(self, *ids):
@@ -165,7 +171,7 @@ class VerifyRelease(unittest.TestCase):
         bad_tr = bad_bin / "tr"
         bad_tr.write_text("#!/bin/sh\nexit 1\n")
         bad_tr.chmod(0o755)
-        self.refused("malformed", PATH=f"{bad_bin}:{os.environ['PATH']}")
+        self.refused("is damaged", PATH=f"{bad_bin}:{os.environ['PATH']}")
         (self.dir / "release.json.sig").unlink()
         self.refused("missing")
         self.refused("Stable release tag", tag="v9.9.9-preview.1")
@@ -319,6 +325,9 @@ class VerifyRelease(unittest.TestCase):
             text[:-1].rstrip() + f', "revoked_keys": {withdrawn}, "revoked_keys": []}}\n',
             "\ufeff" + text + "\n",
             text.replace('"tag"', '"t\\u0061g"', 1) + "\n",
+            text[:-1].rstrip() + f',\n  "Revoked_Keys": {withdrawn}\n}}\n',
+            text[:-1].rstrip() + f',\n  "revo\u212aed_keys": {withdrawn}\n}}\n',
+            text.replace('"sha256"', '"SHA256"', 1) + "\n",
         ):
             self.sign_raw(odd.encode(), self.ed)
             self.refused("isn't written the way")
@@ -406,6 +415,9 @@ class VerifyRelease(unittest.TestCase):
             (f"stable {self.pq['public_hex']}\njunk line", "unknown channel"),
             (f"stable {self.pq['public_hex']}\nstable {self.pq['public_hex']}", "repeated key"),
             (f"stable {self.pq['public_hex']}\nother {self.recovery['public_hex']}", "unknown channel"),
+            (f"stable {self.pq['public_hex']}", "exactly one Preview key"),
+            (f"stable {self.pq['public_hex']}\npreview {PREVIEW_KEY}\npreview {self.recovery['public_hex']}", "exactly one Preview key"),
+            ("\0", "is damaged"),
         ):
             path.write_text(text + "\n")
             self.refused(why)
@@ -421,7 +433,7 @@ class VerifyRelease(unittest.TestCase):
         # No trailing comment: a '#' would swallow the carriage return, and the
         # Go parser's CRLF case is an uncommented key line.
         path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
-        path.write_bytes(f"stable {self.pq['public_hex']}\r\n".encode())
+        path.write_bytes(f"preview {PREVIEW_KEY}\r\nstable {self.pq['public_hex']}\r\n".encode())
         self.ok("--file", self.dir / ARCHIVE, signatures="ed25519 and ml-dsa-87")
         path.write_bytes(f"stable {self.pq['public_hex'][:10]}\r{self.pq['public_hex'][10:]}\n".encode())
         self.refused("malformed key")
