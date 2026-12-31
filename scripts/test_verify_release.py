@@ -217,9 +217,24 @@ class VerifyRelease(unittest.TestCase):
 
     def test_wrong_json_types_are_refused(self):
         base = json.loads((self.dir / "release.json").read_text())
-        for bad in ({"assets": None}, {"assets": {"x": base["assets"][0]}}, {"assets": ["x"]}, {"oci": {"k": {}}}):
+        for bad in (
+            {"assets": None},
+            {"assets": {"x": base["assets"][0]}},
+            {"assets": ["x"]},
+            {"oci": {"k": {}}},
+            # jq's // treats false as empty, so a boolean must not pass as "no oci list".
+            {"oci": False},
+            {"oci": True},
+            {"oci": 0},
+            {"oci": "x"},
+        ):
             self.sign_raw(json.dumps({**base, **bad}).encode(), self.ed)
             self.refused("malformed assets or oci")
+        kept = {k: v for k, v in base.items() if k != "oci"}
+        self.sign_raw(json.dumps(kept).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        self.sign_raw(json.dumps({**base, "oci": None}).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
         # jq's index() also finds text inside a string.
         self.publish()
         (self.checkout / "scripts" / "public-keys.json").write_text(json.dumps({"release": "x" + self.ed["public_hex"] + "x"}))

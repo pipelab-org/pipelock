@@ -199,7 +199,9 @@ if [ -n "$listed" ]; then
 fi
 
 # --- What the signatures cover ---
-jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci // []) | type) == "array"' "$manifest" >/dev/null 2>&1 ||
+# Missing and JSON null mean there is no oci list. Do not use // here:
+# jq treats false as empty, so oci:false would verify as "no registry artifacts".
+jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci == null) or ((.oci | type) == "array"))' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed assets or oci list"
 [ "$(jq -r .tag "$manifest")" = "$tag" ] || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
 if [ -n "$file" ]; then
