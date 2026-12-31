@@ -102,7 +102,7 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
-	state, _, err := o.loadTrust()
+	state, err := o.loadTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
-	state, _, err := o.loadTrust()
+	state, err := o.loadTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 // confirms the release still clears both the version floor and any newly
 // withdrawn keys before trust or the binary changes.
 func (o *Options) reverifyUnderLock(tag string, manifestData, manifestSig, manifestMLDSASig []byte) error {
-	current, _, err := o.loadTrust()
+	current, err := o.loadTrust()
 	if err != nil {
 		return err
 	}

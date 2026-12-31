@@ -70,18 +70,18 @@ func (o *Options) requiresMLDSA() bool { return o.ReleaseMLDSAKeyringHex != "" }
 
 // loadTrust reads the saved state. A binary without an ML-DSA keyring neither
 // reads nor writes it, so its behavior is unchanged.
-func (o *Options) loadTrust() (state trustState, found bool, err error) {
+func (o *Options) loadTrust() (state trustState, err error) {
 	if !o.requiresMLDSA() {
-		return trustState{}, false, nil
+		return trustState{}, nil
 	}
 	path := o.trustPath()
-	fail := func(err error) (trustState, bool, error) {
-		return trustState{}, false, fmt.Errorf("%w: %s: %w; nothing was changed. "+
+	fail := func(err error) (trustState, error) {
+		return trustState{}, fmt.Errorf("%w: %s: %w; nothing was changed. "+
 			"Restore the file, or delete it to trust only the keys built into this binary", ErrTrustState, path, err)
 	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return trustState{Schema: trustSchema}, false, nil
+		return trustState{Schema: trustSchema}, nil
 	}
 	if err != nil {
 		return fail(err)
@@ -123,7 +123,7 @@ func (o *Options) loadTrust() (state trustState, found bool, err error) {
 	if err := releasetrust.ValidateRevokedKeysLimit(state.RevokedKeys, maxSavedRevokedKeys); err != nil {
 		return fail(err)
 	}
-	return state, true, nil
+	return state, nil
 }
 
 // learnTrust merges newly verified facts into the saved state and writes it
@@ -133,7 +133,7 @@ func (o *Options) learnTrust(version string, revoked []string) error {
 	if !o.requiresMLDSA() {
 		return nil
 	}
-	state, _, err := o.loadTrust()
+	state, err := o.loadTrust()
 	if err != nil {
 		return err
 	}

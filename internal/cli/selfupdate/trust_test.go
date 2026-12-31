@@ -441,7 +441,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 		target := writeTargetBinary(t, "OLD")
 		writeTrust(t, target, body)
 		opts := &Options{TargetPath: target, ReleaseMLDSAKeyringHex: public}
-		if _, _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) || !strings.Contains(err.Error(), target+trustSuffix) {
+		if _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) || !strings.Contains(err.Error(), target+trustSuffix) {
 			t.Fatalf("%s: err = %v", name, err)
 		}
 	}
@@ -450,7 +450,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := &Options{TargetPath: target, ReleaseMLDSAKeyringHex: public}
-	if _, _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) {
+	if _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) {
 		t.Fatalf("directory: err = %v", err)
 	}
 	if err := opts.learnTrust(testLatest, nil); !errors.Is(err, ErrTrustState) {
@@ -466,7 +466,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 			t.Fatal(err)
 		}
 		symOpts := &Options{TargetPath: symTarget, ReleaseMLDSAKeyringHex: public}
-		if _, _, err := symOpts.loadTrust(); !errors.Is(err, ErrTrustState) {
+		if _, err := symOpts.loadTrust(); !errors.Is(err, ErrTrustState) {
 			t.Fatalf("symlink: err = %v", err)
 		}
 	}
