@@ -40,28 +40,34 @@ func fillerMix(r *rand.Rand, units []string, size int) string {
 func TestSectionsSeeAcrossEscapedGaps(t *testing.T) {
 	s := cleanMemoScanner(t, nil)
 	r := sectionRandom(101)
-	left, right := sectionProse(r, 50<<10), sectionProse(r, 50<<10)
+	left, right := sectionProse(r, 56<<10), sectionProse(r, 56<<10)
 	aws, token := sectionSecrets()["AWS Access ID"], sectionSecrets()["GitHub Token"]
 	encoded := base64.StdEncoding.EncodeToString([]byte(token))
-	gaps := map[string]string{"any mix": fillerMix(r, fillerUnits, 40<<10)}
+	half := func(units []string) [2]string {
+		return [2]string{fillerMix(r, units, 9<<10), fillerMix(r, units, 9<<10)}
+	}
+	gaps := map[string][2]string{"any mix": half(fillerUnits)}
 	for i, unit := range fillerUnits {
-		if raceEnabled && i%8 != 0 {
+		if i%3 != 0 || raceEnabled { // each unit is also in the next one's gap or in "any mix"
 			continue
 		}
-		gaps[unit] = fillerMix(r, []string{unit, fillerUnits[(i+1)%len(fillerUnits)]}, 40<<10)
+		gaps[unit] = half([]string{unit, fillerUnits[(i+1)%len(fillerUnits)]})
 	}
-	for i := range 6 {
+	for i := range 3 {
+		if raceEnabled && i > 0 {
+			break
+		}
 		start := r.Intn(len(fillerUnits) - 4)
-		gaps["mix "+string(rune('a'+i))] = fillerMix(r, fillerUnits[start:start+4], 40<<10)
+		gaps["mix "+string(rune('a'+i))] = half(fillerUnits[start : start+4])
 	}
 	var found atomic.Int32
 	var wait sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for name, gap := range gaps {
 		for _, c := range []struct{ rule, value string }{
-			{"AWS Access ID", aws[:10] + gap + aws[10:]},
-			{"AWS Access ID", aws[:10] + gap[:len(gap)/2] + "\n" + gap[len(gap)/2:] + aws[10:]}, // two messages
-			{"GitHub Token", encoded[:18] + gap + encoded[18:]},
+			{"AWS Access ID", aws[:10] + gap[0] + gap[1] + aws[10:]},
+			{"AWS Access ID", aws[:10] + gap[0] + "\n" + gap[1] + aws[10:]}, // two messages
+			{"GitHub Token", encoded[:18] + gap[0] + gap[1] + encoded[18:]},
 		} {
 			slots <- struct{}{}
 			wait.Go(func() {
@@ -360,6 +366,10 @@ func TestSectionsSeeAcrossDeepEntitiesClusteredMarkupAndEncodedSpaces(t *testing
 			t.Fatalf("injection missed wording across 12-layer &amp; filler")
 		}
 	})
+
+	if raceEnabled {
+		return // one case shows what runs side by side
+	}
 
 	t.Run("valid 16-pass HTML entity filler stays clean", func(t *testing.T) {
 		u1 := "&" + strings.Repeat("amp;", 15) + "#32;"

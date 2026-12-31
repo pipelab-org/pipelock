@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -13,7 +14,6 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -97,6 +97,8 @@ type sectionText struct {
 	syntheticDecoded bool
 	// copied is how many copies of copies led to this one.
 	copied int
+	// cutLeft and cutRight mark a copy of a part that was cut from more text there.
+	cutLeft, cutRight bool
 }
 
 // sectionCut is a place where a text may be divided.
@@ -442,12 +444,12 @@ func (u *uploadCompression) include(section *uploadCompression) bool {
 			continue
 		}
 		none = false
-		if _, known := u.reads[key]; !known {
+		if known, ok := u.reads[key]; !ok || read.widens(known) {
 			if u.reads == nil {
-				u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+				u.reads = make(map[uploadCompressionRead]uploadRead)
 			}
 			u.reads[key] = read
-			u.remaining = max(0, u.remaining-read.ReadBytes)
+			u.remaining = max(0, u.remaining+known.ReadBytes-read.ReadBytes)
 		}
 	}
 	return none
@@ -770,6 +772,28 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 		}
 		return r, own
 	}
+	asWhole := scan
+	scan = func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool) {
+		r, own := asWhole(ctx, part, partStart, partEnd)
+		edged := s.withCutEdges(&whole, part, partStart, partEnd, func(needsAnchor func(string) bool) bool {
+			return slices.ContainsFunc(slices.Concat(r.Matches, r.InformationalMatches), func(m TextDLPMatch) bool { return needsAnchor(m.PatternName) })
+		})
+		if edged == part {
+			return r, own
+		}
+		again, againOwn := asWhole(ctx, edged, -1, -1)
+		// A part that reached the limit both times is divided further, and matched as
+		// it is written before that.
+		if again.Incomplete || limitedByDecoding(again) && !limitedByDecoding(r) {
+			return r, own && againOwn
+		}
+		stays := func(m TextDLPMatch) bool {
+			return !s.anchoredRules[m.PatternName] || len(repeatedFindings([]TextDLPMatch{m}, again)) > 0
+		}
+		r.Matches, r.InformationalMatches = keepMatches(r.Matches, stays), keepMatches(r.InformationalMatches, stays)
+		r.Clean = len(r.Matches) == 0 && !r.Incomplete
+		return r, own && againOwn
+	}
 	var result TextDLPResult
 	own := true
 	if limited != nil {
@@ -820,6 +844,7 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			}
 			copies, settled := whole.copiesOf(ctx, sectionForDecode, false)
 			for _, body := range copies {
+				body.cutLeft, body.cutRight = whole.cutLeft || at.start > 0, whole.cutRight || at.end < len(whole.text)
 				r, copyOwn := s.scanDLPSectionOwn(ctx, body, textSection{0, len(body.text)}, asText, asCards, opts, stops, nil)
 				own = own && copyOwn
 				result.Incomplete = result.Incomplete || r.Incomplete
@@ -860,6 +885,86 @@ func (s *Scanner) rememberSection(ctx context.Context, key cleanScanKey, result 
 	if found.retainable() {
 		s.sectionResults.remember(key, found)
 	}
+}
+
+// cutEdge stands for the text beside a part. A rule that needs the start or the end
+// of a text or of a line does not match next to it. No view drops it, as one does
+// with dots.
+const cutEdge = "~"
+
+// withCutEdges returns part with its cut ends marked, for a second look at a rule
+// that needs an anchor and matched. Blanks beside a cut are kept, so the start of a
+// line is still one if only blanks lie between it and the cut. Without a cut, or
+// without such a match, it returns part. A place of -1 is taken as a cut.
+func (s *Scanner) withCutEdges(whole *sectionText, part string, start, end int, matched func(needsAnchor func(string) bool) bool) string {
+	if len(s.anchoredRules) == 0 || start == 0 && end == len(whole.text) && !whole.cutLeft && !whole.cutRight || !matched(func(name string) bool { return s.anchoredRules[name] }) {
+		return part
+	}
+	if start < 0 {
+		return cutEdge + part + cutEdge
+	}
+	if whole.cutLeft && start == 0 {
+		part = cutEdge + part
+	}
+	if whole.cutRight && end == len(whole.text) {
+		part += cutEdge
+	}
+	if start > 0 {
+		from := start
+		for from > max(0, start-sectionMargin) && isASCIIBlank(whole.text[from-1]) {
+			from--
+		}
+		part = cutEdge[:min(from, len(cutEdge))] + whole.text[from:start] + part
+	}
+	if end < len(whole.text) {
+		to := end
+		for to < min(len(whole.text), end+sectionMargin) && isASCIIBlank(whole.text[to]) {
+			to++
+		}
+		part += whole.text[end:to] + cutEdge[:min(len(whole.text)-to, len(cutEdge))]
+	}
+	return part
+}
+
+func isASCIIBlank(c byte) bool { return c == ' ' || c >= '\t' && c <= '\r' }
+
+func keepMatches[M any](matches []M, stays func(M) bool) []M {
+	return slices.DeleteFunc(slices.Clone(matches), func(m M) bool { return !stays(m) })
+}
+
+// needsAnchor reports whether every match of the expression touches the start or the
+// end of the text or of a line.
+func needsAnchor(expression string) bool {
+	re, err := syntax.Parse(expression, syntax.Perl)
+	return err == nil && expressionNeedsAnchor(re)
+}
+
+func expressionNeedsAnchor(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginText, syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine:
+		return true
+	case syntax.OpStar, syntax.OpQuest:
+		return false
+	case syntax.OpRepeat:
+		return re.Min > 0 && expressionNeedsAnchor(re.Sub[0])
+	case syntax.OpAlternate:
+		return !slices.ContainsFunc(re.Sub, func(sub *syntax.Regexp) bool { return !expressionNeedsAnchor(sub) })
+	}
+	return slices.ContainsFunc(re.Sub, expressionNeedsAnchor)
+}
+
+// anchoredRuleNames lists the rules that need an anchor.
+func anchoredRuleNames(sets ...[]*compiledPattern) map[string]bool {
+	var names map[string]bool
+	for _, p := range slices.Concat(sets...) {
+		if p.re != nil && needsAnchor(p.re.String()) {
+			if names == nil {
+				names = make(map[string]bool)
+			}
+			names[p.name] = true
+		}
+	}
+	return names
 }
 
 // noFindings is shared by all results without one.
@@ -1129,16 +1234,20 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 	section := whole.text[at.start:at.end]
 	scope, reuse := cleanScanContext(ctx)
 	reuse = reuse && scope.body == nil && whole.copied == 0
+	edges := "" // the ends of the text, where an anchor holds
+	if len(s.anchoredRules) > 0 {
+		edges = fmt.Sprint(at.start == 0 && !whole.cutLeft, at.end == len(whole.text) && !whole.cutRight)
+	}
 	var key cleanScanKey
 	if reuse {
-		key = s.cleanFieldInjection.key(cleanScanSection, scope.requester, section)
+		key = s.cleanFieldInjection.key(cleanScanSection, scope.requester, section, edges)
 		if known, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
 			return known.result(), true
 		}
 	}
 	phraseKey := cleanScanKey{}
 	if reuse {
-		phraseKey = s.sectionPhrases.key(cleanScanSection, scope.requester, section)
+		phraseKey = s.sectionPhrases.key(cleanScanSection, scope.requester, section, edges)
 		if known, ok := s.recallPhrases(ctx, phraseKey, section); ok {
 			return known, true
 		}
@@ -1172,6 +1281,27 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			r, own = foundBeforeLimit(r), false
 		}
 		return r, own
+	}
+	asWhole := scan
+	scan = func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool) {
+		r, own := asWhole(ctx, part, partStart, partEnd)
+		edged := s.withCutEdges(&whole, part, partStart, partEnd, func(needsAnchor func(string) bool) bool {
+			return slices.ContainsFunc(slices.Concat(r.Matches, r.WarnedMatches), func(m ResponseMatch) bool { return needsAnchor(m.PatternName) })
+		})
+		if edged == part {
+			return r, own
+		}
+		again, againOwn := asWhole(ctx, edged, -1, -1)
+		if again.Failed() && (!isInjectionDecodingLimit(again) || !isInjectionDecodingLimit(r)) {
+			return r, own && againOwn
+		}
+		stays := func(m ResponseMatch) bool {
+			return !s.anchoredRules[m.PatternName] || slices.ContainsFunc(slices.Concat(again.Matches, again.WarnedMatches), func(w ResponseMatch) bool { return w.PatternName == m.PatternName })
+		}
+		found := len(r.Matches)
+		r.Matches, r.WarnedMatches = keepMatches(r.Matches, stays), keepMatches(r.WarnedMatches, stays)
+		r.Clean = r.Clean || found > 0 && len(r.Matches) == 0 && !r.Failed()
+		return r, own && againOwn
 	}
 	result, own := ResponseScanResult{Clean: true, InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, true
 	if !limited {
@@ -1210,6 +1340,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			copies, settled := whole.copiesOf(ctx, sectionForDecode, true)
 			decodedLimited := false
 			for _, body := range copies {
+				body.cutLeft, body.cutRight = whole.cutLeft || at.start > 0, whole.cutRight || at.end < len(whole.text)
 				r, copyOwn := s.scanInjectionSectionOwn(ctx, body, textSection{0, len(body.text)}, stops, false)
 				own = own && copyOwn
 				decodedLimited = decodedLimited || isInjectionDecodingLimit(r)
@@ -1331,7 +1462,7 @@ func expressionTakes(re *syntax.Regexp) (letters, spaces bool) {
 			large += max(0, int(min(hi, 'Z')-max(lo, 'A'))+1)
 			spaces = spaces || lo <= ' ' && hi >= ' ' || lo <= '\n' && hi >= '\n'
 		}
-		return max(small, large) > 13, spaces
+		return small > 0 || large > 0, spaces
 	}
 	for _, sub := range re.Sub {
 		l, s := expressionTakes(sub)

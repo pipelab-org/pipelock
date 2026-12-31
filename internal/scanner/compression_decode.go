@@ -75,6 +75,7 @@ type compressionWalk struct {
 	parents      map[[32]byte]compressionParent
 	shortParents map[string]compressionParent // of at most compressionShortView bytes
 	attempted    map[[32]byte]int             // compressed texts opened, numbered in order
+	confirmed    int                          // bytes read to tell a file over the limit from one that came too late
 }
 
 // compressionShortView bounds what one key of shortParents can pin.
@@ -204,12 +205,17 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 		byteStarved := spent > 0 && limits.MaxBytes < uploadBudget
 		slotStarved := result.EntryLimited && slots < maxDecodeCandidates
 		if issue.limited && !uploadZIPLimit && (byteStarved || slotStarved) && (!w.issue.limited || w.issue.starved) {
+			// These readings share an allowance of their own. A file that it doesn't
+			// cover counts as over the limit, so the scan stays unfinished.
 			soloLimits := fileinspect.Limits{
-				MaxBytes: uploadBudget,
+				MaxBytes: min(uploadBudget, maxDecodeTotalBytes-w.confirmed),
 				MaxDepth: responseDecodeMaxDepth - depth,
 			}
-			solo := fileinspect.InspectPrefix(w.ctx, raw, soloLimits, maxDecodeCandidates, extract.MaxExtractDepth)
-			issue.starved = solo.Recognized && solo.Complete
+			if soloLimits.MaxBytes > 0 {
+				solo := fileinspect.InspectPrefix(w.ctx, raw, soloLimits, maxDecodeCandidates, extract.MaxExtractDepth)
+				w.confirmed += solo.ReadBytes
+				issue.starved = solo.Recognized && solo.Complete
+			}
 		}
 		w.issue.record(issue)
 	}

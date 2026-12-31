@@ -366,6 +366,7 @@ type Scanner struct {
 	sectionPhrases            cleanScanMemo[*phraseResult]
 	dlpSpansText              bool // a configured rule can match across ordinary text of any length
 	wordingSpansText          bool
+	anchoredRules             map[string]bool
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
@@ -1119,6 +1120,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	)
 
 	s.wordingSpansText = patternsSpanText(s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns)
+	s.anchoredRules = anchoredRuleNames(s.dlpPatterns, s.core.dlpPatterns, s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
 		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns)
 	s.responseMatchingLiterals = responseMatchingProgram(
 		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,

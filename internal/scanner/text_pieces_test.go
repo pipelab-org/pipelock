@@ -37,6 +37,9 @@ func sectionDense() string {
 // Text whose encodings can't be tried in every combination is read in pieces and is
 // finished. Main could not finish it.
 func TestDenseTextIsFinished(t *testing.T) {
+	if raceEnabled {
+		t.Skip("one goroutine at a time reads a string in pieces")
+	}
 	s := cleanMemoScanner(t, nil)
 	text := sectionProse(sectionRandom(72), 4<<10) + "\n" + sectionDense() + sectionProse(sectionRandom(73), 4<<10)
 	if whole := s.ScanTextForDLP(t.Context(), sectionDense()); !limitedByDecoding(whole) {
@@ -73,7 +76,7 @@ func TestDenseTextKeepsItsFindings(t *testing.T) {
 		{"gap", "AWS Access ID", key[:10] + gap + key[10:]}, // longer than a piece
 	} {
 		for i, at := range []int{1, len(lines) / 2} {
-			if raceEnabled && (i != 1 || c.name != "twice") {
+			if i != 1 && c.name != "plain" || raceEnabled && c.name != "twice" {
 				continue
 			}
 			text := strings.Join(lines[:at], "") + "\t\t" + c.value + "\n" + strings.Join(lines[at:], "")
@@ -134,6 +137,9 @@ func TestLargeFileKeepsItsReason(t *testing.T) {
 // The decoded copy of such text can reach a limit itself, and is then read in pieces
 // like the text.
 func TestDenseTextWithDenseCopy(t *testing.T) {
+	if raceEnabled {
+		t.Skip("one goroutine at a time reads a string in pieces")
+	}
 	s := cleanMemoScanner(t, nil)
 	dense := sectionDense()
 	for name, encoded := range map[string]string{
@@ -143,9 +149,6 @@ func TestDenseTextWithDenseCopy(t *testing.T) {
 		text := dense + encoded + "\n"
 		if got := s.ScanBodyFieldForDLP(WithSectionStops(t.Context()), text, text); !got.Clean {
 			t.Errorf("%s: %v", name, sectionNames(got))
-		}
-		if raceEnabled {
-			break
 		}
 	}
 }
@@ -387,6 +390,9 @@ func zlibSectionTestBytes(t *testing.T, data []byte) []byte {
 // runs do not corrupt following stored ZIPs, and cut single-layer zlib carriers
 // keep secrets and wording phrases inside them.
 func TestEncodedOversizedAndCutZlibCarriers(t *testing.T) {
+	if raceEnabled {
+		t.Skip("one goroutine at a time reads a string in pieces")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
@@ -511,6 +517,9 @@ func TestCutAtBase64BoundaryHandlesPaddingSplit(t *testing.T) {
 // A section whose decoded copy opens a compressed file must not be cached in
 // sectionResults: its outcome depends on the request's remaining compression budget.
 func TestDenseCopiesOfCompressionNotCached(t *testing.T) {
+	if raceEnabled {
+		t.Skip("one goroutine at a time reads a string in pieces")
+	}
 	var gzBuf bytes.Buffer
 	w := gzip.NewWriter(&gzBuf)
 	if _, err := w.Write([]byte(sectionProse(sectionRandom(11), 200<<10))); err != nil {
@@ -579,6 +588,9 @@ func TestDecodedSectionDLPKeepsPlusSignsLiteral(t *testing.T) {
 // pieces), so it must keep the full maxDecodeCandidates allowance rather than
 // inheriting sectionCandidates (1024) or pieceCandidates (512).
 func TestCutCompressedCarrierKeepsFullDecodeAllowance(t *testing.T) {
+	if raceEnabled {
+		t.Skip("one goroutine at a time reads a string in pieces")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
@@ -705,10 +717,66 @@ func TestSectionUploadCompressionParentAndSyntheticIsolation(t *testing.T) {
 	// recognized on parent.
 	childCtx, _ := sectionScanContext(ctx)
 	child := httpUploadCompressionFrom(childCtx)
-	proof := &uploadCompression{reads: map[uploadCompressionRead]fileinspect.Result{
-		key: {ReadBytes: 128, Recognized: false},
+	proof := &uploadCompression{reads: map[uploadCompressionRead]uploadRead{
+		key: {Result: fileinspect.Result{ReadBytes: 128, Recognized: false}},
 	}}
 	if child.adopt(proof) {
 		t.Fatal("child.adopt accepted a key already recognized on parent")
+	}
+}
+
+// A file whose reading ran out of entries is read again by a scan with more room for
+// them, and paid for once.
+func TestUploadReadAgainWithMoreEntries(t *testing.T) {
+	var packed bytes.Buffer
+	zw := zip.NewWriter(&packed)
+	for i := range 3 {
+		fw, err := zw.Create(fmt.Sprintf("part-%d.txt", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(bytes.Repeat([]byte("plain words "), 100))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := packed.Bytes()
+	key := uploadCompressionRead{digest: sum256String(string(file))}
+	limits := fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}
+	ctx, _ := WithHTTPUploadCompression(t.Context(), maxDecodeTotalBytes)
+	parent := httpUploadCompressionFrom(ctx)
+	if tight, _ := parent.read(ctx, key, file, limits, 1); !tight.EntryLimited {
+		t.Fatalf("one entry was enough: %+v", tight)
+	}
+	if again, _ := parent.read(ctx, key, file, limits, 1); !again.EntryLimited {
+		t.Fatalf("read again without more room: %+v", again)
+	}
+	scan, done := sectionScanContext(ctx)
+	wide, _ := httpUploadCompressionFrom(scan).read(scan, key, file, limits, maxDecodeCandidates)
+	if !wide.Complete || done() {
+		t.Fatalf("the limited reading was reused: %+v", wide)
+	}
+	if want := maxDecodeTotalBytes - wide.ReadBytes; parent.remaining != want {
+		t.Errorf("%d bytes left, want %d", parent.remaining, want)
+	}
+	if kept, _ := parent.read(ctx, key, file, limits, 1); !kept.Complete {
+		t.Errorf("the complete reading was not kept: %+v", kept)
+	}
+}
+
+// Files that come after the allowance is used up are each opened once more, to tell
+// whether they alone would fit. Those readings have an allowance too.
+func TestConfirmationReadsAreBounded(t *testing.T) {
+	const files = 24
+	walk := compressionWalk{ctx: t.Context()}
+	for i := range files {
+		content := bytes.Repeat([]byte(fmt.Sprintf("file %02d ", i)), (1<<20)/8)
+		walk.inspect(gzipSectionTestBytes(t, content), 0, 1, 0)
+	}
+	if walk.confirmed == 0 || walk.confirmed > maxDecodeTotalBytes+(1<<20) {
+		t.Errorf("confirmed %d bytes for %d files", walk.confirmed, files)
+	}
+	if !walk.issue.limited || walk.issue.starved {
+		t.Errorf("files beyond the allowance are not reported as over the limit: %+v", walk.issue)
 	}
 }

@@ -19,10 +19,23 @@ type uploadCompressionRead struct {
 	depth  int
 }
 
+// uploadRead is the reading of one file, with the number of its entries that could
+// be read then.
+type uploadRead struct {
+	fileinspect.Result
+	entries int
+}
+
+// widens reports whether r had room for more entries than a reading that ran out of
+// them.
+func (r uploadRead) widens(known uploadRead) bool {
+	return known.EntryLimited && r.entries > known.entries
+}
+
 type uploadCompression struct {
 	mu        sync.Mutex
 	parent    *uploadCompression
-	reads     map[uploadCompressionRead]fileinspect.Result
+	reads     map[uploadCompressionRead]uploadRead
 	remaining int
 	unread    compressionIssue
 }
@@ -51,7 +64,7 @@ func isUploadZIPLimit(r fileinspect.Result) bool {
 	return r.Recognized && !r.Complete && r.Limited && !r.EntryLimited && strings.HasSuffix(r.Type, "ZIP")
 }
 
-func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (fileinspect.Result, bool) {
+func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (uploadRead, bool) {
 	if read, ok := u.reads[key]; ok {
 		return read, true
 	}
@@ -63,7 +76,7 @@ func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (fileinspect
 			return read, true
 		}
 	}
-	return fileinspect.Result{}, false
+	return uploadRead{}, false
 }
 
 func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
@@ -75,11 +88,16 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 			read, ok = inherited, true
 			if len(u.reads) < maxDecodeCandidates {
 				if u.reads == nil {
-					u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+					u.reads = make(map[uploadCompressionRead]uploadRead)
 				}
 				u.reads[key] = read
 			}
 		}
+	}
+	spent := 0
+	if ok && (uploadRead{entries: entries}).widens(read) {
+		// Read it again with the room there is now. The file is paid for once.
+		ok, spent = false, read.ReadBytes
 	}
 	if ok {
 		if read.ReadBytes > limits.MaxBytes {
@@ -100,29 +118,29 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 			}
 			return limited, zipLimit
 		}
-		return read, isUploadZIPLimit(read)
+		return read.Result, isUploadZIPLimit(read.Result)
 	}
 	kind := fileinspect.PrefixKind(raw)
-	if len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
+	if _, known := u.reads[key]; !known && len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
 		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}, false
 	}
-	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining))
-	read = fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)
-	u.remaining -= read.ReadBytes
+	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining+spent))
+	read = uploadRead{fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth), entries}
+	u.remaining += spent - read.ReadBytes
 	if ctx.Err() != nil {
-		return read, false
+		return read.Result, false
 	}
-	zipLimit := isUploadZIPLimit(read)
+	zipLimit := isUploadZIPLimit(read.Result)
 	if read.Recognized && !read.Complete && (!read.Limited || zipLimit) {
-		u.unread.record(compressionIssueFor(read))
+		u.unread.record(compressionIssueFor(read.Result))
 	}
-	if len(u.reads) < maxDecodeCandidates {
+	if _, known := u.reads[key]; known || len(u.reads) < maxDecodeCandidates {
 		if u.reads == nil {
-			u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+			u.reads = make(map[uploadCompressionRead]uploadRead)
 		}
 		u.reads[key] = read
 	}
-	return read, zipLimit
+	return read.Result, zipLimit
 }
 
 // adopt books the reads of a finished proof, as if the scan had made them: a later
@@ -157,7 +175,7 @@ func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 	}
 	u.remaining -= spent
 	if u.reads == nil {
-		u.reads = make(map[uploadCompressionRead]fileinspect.Result, added)
+		u.reads = make(map[uploadCompressionRead]uploadRead, added)
 	}
 	for key, read := range proof.reads {
 		if _, known := u.reads[key]; !known {

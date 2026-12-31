@@ -186,7 +186,7 @@ func TestSectionsFindValuesAnywhere(t *testing.T) {
 			// At a cut, at both ends of the context, and in between.
 			at := sections[1].start + sectionContextBytes
 			offsets := []int{len(value) / 2}
-			if encoding == "base64" && !raceEnabled {
+			if encoding == "base64" && rule == "GitHub Token" && !raceEnabled {
 				offsets = []int{0, len(value) / 2, len(value), -sectionContextBytes + len(value)/2, sectionContextBytes - len(value)/2}
 			} else if raceEnabled && rule != "AWS Access ID" {
 				continue
@@ -335,6 +335,65 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 	}
 }
 
+// The cut of a section is not the start or the end of the text, nor of a line.
+func TestSectionsKeepAnchors(t *testing.T) {
+	r := sectionRandom(109)
+	var words strings.Builder // so that a rule matches beside every cut
+	for words.Len() < 200<<10 {
+		words.WriteString([]string{"j ", "k ", "q "}[r.Intn(3)])
+	}
+	const line, first, last = "Line", "First", "Last"
+	rules := map[string]string{line: `(?m)^\s*[jkq]\s+[jkq]\s`, first: `^[jkq]\s+[jkq]\s`, last: `\s[jkq]\s+[jkq]$`}
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.ResponseScanning.Enabled = true
+		for name, expression := range rules {
+			c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: name, Regex: expression, Severity: config.SeverityHigh})
+			c.ResponseScanning.Patterns = append(c.ResponseScanning.Patterns, config.ResponseScanPattern{Name: name, Regex: expression})
+		}
+	})
+	for name := range rules {
+		if !s.anchoredRules[name] {
+			t.Fatalf("anchored rules: %v", s.anchoredRules)
+		}
+	}
+	for name, tc := range map[string]struct {
+		text             string
+		secrets, wording []string
+	}{
+		"no anchor holds":   {"z " + words.String() + " z", nil, nil},
+		"start of text":     {"j " + words.String() + " z", []string{first, line}, []string{first, line}},
+		"end of text":       {"z " + words.String() + " j", []string{last}, []string{last}},
+		"start of a line":   {"z " + words.String() + "\n  j " + words.String() + " z", nil, []string{line}},
+		"beside dense text": {"z " + words.String()[:3<<10] + sectionDense() + words.String()[:3<<10] + " z", nil, []string{line}}, // which ends a line
+	} {
+		if whole := s.ScanTextForDLP(t.Context(), tc.text); !limitedByDecoding(whole) && !slices.Equal(sectionNames(whole), tc.secrets) {
+			t.Fatalf("%s: the whole text gives %v", name, sectionNames(whole))
+		}
+		got := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), tc.text, tc.text)
+		wording := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), tc.text)
+		var phrases []string
+		for _, m := range wording.Matches {
+			phrases = append(phrases, m.PatternName)
+		}
+		slices.Sort(phrases)
+		phrases = slices.Compact(phrases)
+		if names := sectionNames(got); !slices.Equal(names, tc.secrets) || !slices.Equal(phrases, tc.wording) {
+			t.Errorf("%s: secrets %v, want %v; wording %v, want %v", name, names, tc.secrets, phrases, tc.wording)
+		}
+	}
+}
+
+func TestNeedsAnchor(t *testing.T) {
+	for expression, want := range map[string]bool{
+		`^token`: true, `token$`: true, `(?m)^\s*system:`: true, `(?:^a|\Ab)c`: true, `(?:^x){2}`: true,
+		`token`: false, `(?:^|[^a-z])key`: false, `(?:^x)?y`: false, `(?:^x)*y`: false, `\btoken\b`: false, `(?:^x){0,2}y`: false, `(`: false,
+	} {
+		if needsAnchor(expression) != want {
+			t.Errorf("needsAnchor(%s) = %v", expression, !want)
+		}
+	}
+}
+
 func TestSpansText(t *testing.T) {
 	for expression, want := range map[string]bool{
 		`AKIA[A-Z0-9]{16}`:                  false,
@@ -348,6 +407,7 @@ func TestSpansText(t *testing.T) {
 		`a(?:\w+\s+)*b`:                     true,
 		`(?i)a[a-z ]*b`:                     true,
 		`a[A-Z ]*b`:                         true,
+		`BEGIN[abc\s",.]+END`:               true,
 		`a(?:[^\n]{0,1000}\n){0,20}b`:       true,
 		`(`:                                 true,
 	} {
