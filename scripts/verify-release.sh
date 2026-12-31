@@ -53,6 +53,15 @@ command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 
 manifest="$dir/release.json"
 [ -s "$manifest" ] && [ -s "$dir/release.json.sig" ] || fail "release.json or release.json.sig is missing for $tag"
+revoked_ids=""
+revoked_lines="$(tr -d '\r' < "$revoked" | sed 's/#.*//' | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
+if [ -n "$revoked_lines" ]; then
+	while IFS= read -r rid; do
+		[[ "$rid" =~ ^[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}$ ]] || fail "cmd/pipelock-release-manifest/revoked_keys.txt has a malformed key ID"
+		! grep -Fxq -- "$rid" <<<"$revoked_ids" || fail "cmd/pipelock-release-manifest/revoked_keys.txt lists a repeated key ID"
+		revoked_ids+="$rid"$'\n'
+	done <<<"$revoked_lines"
+fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -66,7 +75,7 @@ unhex() { # portable hex to bytes, without xxd
 	printf '%b' "$out"
 }
 is_revoked() {
-	sed "s/#.*//; s/[[:space:]]//g" "$revoked" | grep -Fxq -- "$1" && return 0
+	[ -n "$revoked_ids" ] && grep -Fxq -- "$1" <<<"$revoked_ids" && return 0
 	jq -e --arg id "$1" '(.revoked_keys // []) | index($id) != null' "$manifest" >/dev/null 2>&1
 }
 # pem PREFIX_HEX KEY_HEX OUT
@@ -83,6 +92,8 @@ signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "releas
 [[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
 jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
 	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
+jq -e '(.revoked_keys // []) | type == "array" and all(.[]; type == "string")' "$manifest" >/dev/null 2>&1 ||
+	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
 sig="$(tr -d '[:space:]' < "$dir/release.json.sig")"

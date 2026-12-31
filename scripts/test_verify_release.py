@@ -137,6 +137,19 @@ class VerifyRelease(unittest.TestCase):
         revoked_path = self.checkout / "cmd" / "pipelock-release-manifest" / "revoked_keys.txt"
         revoked_path.unlink()
         self.refused("revoked_keys.txt is missing or unreadable")
+        # A malformed or duplicate revocation list must fail closed, never silently
+        # skip an intended revocation.
+        for bad, why in (
+            (f"{ed_id} stray_note\n", "malformed key ID"),
+            (f"{ed_id.upper()}\n", "malformed key ID"),
+            ("<<<<<<< HEAD\n", "malformed key ID"),
+            (f"{ed_id}\n{ed_id}\n", "repeated key ID"),
+        ):
+            revoked_path.write_text(bad)
+            self.refused(why)
+        # CRLF in revoked_keys.txt matches the Go parser and still revokes the key.
+        revoked_path.write_bytes(f"{ed_id}\r\n".encode())
+        self.refused("withdrawn")
 
     def test_manifest_self_revocation_is_refused(self):
         # Publish a manifest whose revoked_keys includes the Ed25519 signer, signed
