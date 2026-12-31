@@ -23,6 +23,18 @@ import (
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 )
 
+// Tests start with no ML-DSA keys, whatever mldsa_keys.txt lists. One that needs
+// keys sets MLDSAKeyringHex, which still goes through the real lookup.
+func init() {
+	lookup := compiledMLDSAKeys
+	compiledMLDSAKeys = func(version string) string {
+		if releasetrust.MLDSAKeyringHex == "" {
+			return ""
+		}
+		return lookup(version)
+	}
+}
+
 func newMLDSAKey(t *testing.T) (key *mldsa.PrivateKey, public, id string) {
 	t.Helper()
 	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
@@ -590,6 +602,28 @@ func TestRun_PinnedDowngradeFromFreshInstallPreservesCurrentFloor(t *testing.T) 
 	}
 	if got := readTrust(t, target).HighestVersion; got != "v2.8.0" {
 		t.Fatalf("floor after pinned downgrade = %q, want v2.8.0", got)
+	}
+}
+
+// The older binary must not start without the floor, even if the process stops
+// right after the swap. So the floor is on disk before anything is replaced.
+func TestRun_SavesTheRunningVersionBeforeReplacing(t *testing.T) {
+	key, public, _ := newMLDSAKey(t)
+	target := writeTargetBinary(t, "NEW")
+	if err := os.MkdirAll(filepath.Join(target+backupSuffix, "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts := enrolled(t, target, "v2.7.0", public, nil, key)
+	opts.CurrentVersion = "2.8.0"
+	opts.TargetVersion = "v2.7.0"
+	if st, err := opts.Run(context.Background()); err == nil || st.Applied {
+		t.Fatalf("replaced the binary without a backup: %+v, %v", st, err)
+	}
+	if got := readTrust(t, target).HighestVersion; got != "v2.8.0" {
+		t.Fatalf("floor = %q, want v2.8.0", got)
+	}
+	if string(readT(target)) != "NEW" {
+		t.Fatal("a failed update changed the binary")
 	}
 }
 

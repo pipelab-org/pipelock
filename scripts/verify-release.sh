@@ -176,6 +176,8 @@ if [ -n "$listed" ]; then
 		! grep -Fxq -- "$sig_id" <<<"$seen_ids" || fail "release.json.mldsa has two signatures from $sig_id"
 		seen_ids+="$sig_id"$'\n'
 		printf '%s' "$sig_b64" | "$openssl" base64 -d -A > "$work/sig" 2>/dev/null || fail "release.json.mldsa has malformed base64 for $sig_id"
+		# OpenSSL ignores leftover bits in the last character. The updater doesn't.
+		[ "$("$openssl" base64 -A -in "$work/sig")" = "$sig_b64" ] || fail "release.json.mldsa has malformed base64 for $sig_id"
 		sig_len="$(wc -c < "$work/sig" | tr -d '[:space:]')"
 		[ "$sig_len" -gt 0 ] || fail "release.json.mldsa has an empty signature for $sig_id"
 		case "$sig_id" in

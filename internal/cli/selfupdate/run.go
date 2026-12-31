@@ -300,7 +300,12 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	backup, err := installBinaryLocked(o.TargetPath, tmpPath, func() error {
 		// Another update may have finished during the download. Its newer version
 		// or withdrawn keys apply to this one too.
-		return o.reverifyUnderLock(rel.TagName, manifestData, manifestSig, manifestMLDSASig)
+		if err := o.reverifyUnderLock(rel.TagName, manifestData, manifestSig, manifestMLDSASig); err != nil {
+			return err
+		}
+		// Save the running version first. An interrupted --version downgrade must
+		// not leave an older binary that has forgotten it.
+		return o.learnTrust(newerTag("", o.CurrentVersion), nil)
 	})
 	if err != nil {
 		_ = removeQuiet(tmpPath)
@@ -311,12 +316,9 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	st.BackupPath = backup
 	st.Applied = true
-	// Record the higher of the current and installed release tags so an
-	// explicit --version downgrade from a fresh install still keeps the higher
-	// accepted version as the floor. A failure here is worth a warning, not a
-	// report that the update failed.
-	floor := newerTag(newerTag("", o.CurrentVersion), rel.TagName)
-	if err := o.learnTrust(floor, revocationsFrom(verification.Manifest)); err != nil {
+	// Only an installed release raises the floor. A failure here is worth a
+	// warning, not a report that the update failed.
+	if err := o.learnTrust(newerTag("", rel.TagName), revocationsFrom(verification.Manifest)); err != nil {
 		_, _ = fmt.Fprintf(o.Stderr, "warning: %s is installed, but its version wasn't saved for use after a rollback: %v\n", rel.TagName, err)
 	}
 

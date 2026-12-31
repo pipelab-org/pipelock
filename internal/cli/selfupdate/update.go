@@ -197,6 +197,9 @@ type Options struct {
 	Stdout, Stderr io.Writer
 }
 
+// compiledMLDSAKeys is a variable so tests don't depend on which keys are listed.
+var compiledMLDSAKeys = releasetrust.MLDSAKeyringFor
+
 // fillDefaults populates unset fields with real-world defaults. Returns an
 // error if the target binary cannot be resolved.
 func (o *Options) fillDefaults() error {
@@ -226,7 +229,7 @@ func (o *Options) fillDefaults() error {
 		o.ReleaseKeyringHex = releasetrust.PublicKeyringHex
 	}
 	if o.ReleaseMLDSAKeyringHex == "" {
-		o.ReleaseMLDSAKeyringHex = releasetrust.MLDSAKeyringFor(o.CurrentVersion)
+		o.ReleaseMLDSAKeyringHex = compiledMLDSAKeys(o.CurrentVersion)
 	}
 	// NOTE: the keyring preflight deliberately does NOT run here.
 	//
