@@ -336,11 +336,29 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		return err == nil && aclHasNamedUser(acl, uid)
 	}
 	prior.traversal = reaches(prior.inventory)
+	addReplacing := func(source *evidenceACLInventory) error {
+		if source == nil || source.Replacing == "" || source.Replacing == source.Operator {
+			return nil
+		}
+		replaced, err := evidenceAccountUID(env, source.Replacing)
+		if err != nil {
+			return err
+		}
+		prior.inventory.Cleanup = append(slices.Clone(prior.inventory.Cleanup), replaced)
+		return nil
+	}
 	// Modern records carry a UID and track interrupted changes in Cleanup
 	// without writing a backup. Legacy records (no UID or a Replacing marker)
 	// and records without live traversal still consult a backup from earlier
 	// versions.
-	if live == nil || (prior.traversal && live.UID != "" && live.Replacing == "") {
+	if live == nil {
+		if err := addReplacing(backup); err != nil {
+			return prior, err
+		}
+		prior.inventory.Replacing = ""
+		return prior, nil
+	}
+	if prior.traversal && live.UID != "" && live.Replacing == "" {
 		prior.inventory.Replacing = ""
 		return prior, nil
 	}
@@ -358,23 +376,27 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		}
 		if backupUID != abandoned {
 			prior.inventory = *backup
-			prior.inventory.Replacing = ""
 			prior.inventory.Cleanup = append(slices.Clone(live.Cleanup), abandoned)
 			prior.traversal = true
+			if err := addReplacing(backup); err != nil {
+				return prior, err
+			}
+			if live.Replacing != "" && live.Replacing != backup.Operator {
+				if err := addReplacing(live); err != nil {
+					return prior, err
+				}
+			}
+			prior.inventory.Replacing = ""
 			return prior, nil
 		}
 	}
-	if live.Replacing != "" && live.Replacing != live.Operator {
-		replaced, err := evidenceAccountUID(env, live.Replacing)
-		if err != nil {
-			return prior, err
-		}
-		prior.inventory.Cleanup = append(slices.Clone(prior.inventory.Cleanup), replaced)
-		if backup != nil && backup.Operator == live.Replacing {
-			for _, dir := range backup.recorderDirs(env) {
-				if !slices.Contains(prior.inventory.Dirs, dir) {
-					prior.inventory.Dirs = append(prior.inventory.Dirs, dir)
-				}
+	if err := addReplacing(live); err != nil {
+		return prior, err
+	}
+	if live.Replacing != "" && live.Replacing != live.Operator && backup != nil && backup.Operator == live.Replacing {
+		for _, dir := range backup.recorderDirs(env) {
+			if !slices.Contains(prior.inventory.Dirs, dir) {
+				prior.inventory.Dirs = append(prior.inventory.Dirs, dir)
 			}
 		}
 	}
@@ -697,7 +719,7 @@ func confirmEvidenceACLInventory(ctx context.Context, env *installEnv) {
 	}
 	if err == nil {
 		if inv.UID == selected {
-			retireEvidenceBackup(ctx, env, selected)
+			retireEvidenceBackup(ctx, env, inv)
 		}
 		return
 	}
@@ -710,22 +732,96 @@ func confirmEvidenceACLInventory(ctx context.Context, env *installEnv) {
 }
 
 // retireEvidenceBackup removes the backup an earlier version left once nobody
-// but the selected account can reach the evidence directories. The backup can
-// name an account that no longer resolves, so check for the access itself.
+// but the selected account holds recorded access on the data or evidence
+// directories. The backup can name an account that no longer resolves, so check
+// for the access itself across both the parent and every managed evidence tree.
 // Until it is gone, the backup makes removal report incomplete cleanup.
-func retireEvidenceBackup(ctx context.Context, env *installEnv, selected string) {
+func retireEvidenceBackup(ctx context.Context, env *installEnv, inv evidenceACLInventory) {
 	bak := env.evidenceACLInvPath + ".bak"
 	// Removal refuses a symlink or other unexpected file by name. Leave it.
 	if info, err := env.lstat(bak); err != nil || !info.Mode().IsRegular() {
 		return
 	}
-	acl, err := readAccessACL(ctx, env.runCmd, env.dataDir, "-n")
+	bakInv, err := readEvidenceACLInventory(env, bak)
 	if err != nil {
-		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because access to %s could not be checked: %v\n", bak, env.dataDir, err)
+		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because it could not be read: %v\n", bak, err)
 		return
 	}
-	if aclHasOtherUser(acl, selected) {
-		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but another account may still have access to %s. Old permission record %s was kept. Review the access with getfacl -n %s.\n", env.dataDir, bak, env.dataDir)
+	if bakInv == nil {
+		return
+	}
+	type aclCheck struct {
+		path      string
+		allowed   string
+		recursive bool
+	}
+	dataDir := filepath.Clean(env.dataDir)
+	checks := []aclCheck{{path: dataDir, allowed: inv.UID}}
+	seen := map[string]bool{dataDir: true}
+	addDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		allowed := ""
+		if slices.ContainsFunc(inv.Dirs, func(d string) bool { return filepath.Clean(d) == clean }) {
+			allowed = inv.UID
+		}
+		checks = append(checks, aclCheck{path: clean, allowed: allowed, recursive: true})
+	}
+	for _, dir := range env.evidenceACLDirs() {
+		addDir(dir)
+	}
+	for _, dir := range inv.Dirs {
+		addDir(dir)
+	}
+	for _, dir := range bakInv.Dirs {
+		addDir(dir)
+	}
+	kept := false
+	for _, check := range checks {
+		opts := []string{"-n"}
+		if check.recursive {
+			info, lerr := env.lstat(check.path)
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			if lerr != nil {
+				_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because access to %s could not be checked: %v\n", bak, check.path, lerr)
+				kept = true
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because %s is a symlink\n", bak, check.path)
+				kept = true
+				continue
+			}
+			opts = []string{"-n", "-P", "-R"}
+		}
+		acl, err := readAccessACL(ctx, env.runCmd, check.path, opts...)
+		if err != nil {
+			_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because access to %s could not be checked: %v\n", bak, check.path, err)
+			kept = true
+			continue
+		}
+		if aclHasOtherUser(acl, check.allowed) {
+			review := "getfacl -n " + check.path
+			if check.recursive {
+				review = "getfacl -R -n " + check.path
+			}
+			if check.allowed == "" {
+				_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but unrecorded access may still remain on %s. Old permission record %s was kept. Review the access with %s.\n", check.path, bak, review)
+			} else {
+				_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but another account may still have access to %s. Old permission record %s was kept. Review the access with %s.\n", check.path, bak, review)
+			}
+			kept = true
+		}
+	}
+	if kept {
 		return
 	}
 	if err := env.removeFile(bak); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -733,11 +829,14 @@ func retireEvidenceBackup(ctx context.Context, env *installEnv, selected string)
 	}
 }
 
-// aclHasOtherUser reports whether a numeric access ACL names any user but uid.
+// aclHasOtherUser reports whether a numeric ACL names any user other than uid
+// (or any named user at all when uid is empty), including default entries.
 func aclHasOtherUser(acl, uid string) bool {
 	for line := range strings.Lines(acl) {
-		name, ok := strings.CutPrefix(strings.TrimSpace(line), "user:")
-		if ok && !strings.HasPrefix(name, ":") && !strings.HasPrefix(name, uid+":") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "default:")
+		name, ok := strings.CutPrefix(line, "user:")
+		if ok && !strings.HasPrefix(name, ":") && (uid == "" || !strings.HasPrefix(name, uid+":")) {
 			return true
 		}
 	}
