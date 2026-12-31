@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -690,4 +691,136 @@ func TestRequestDeadlineNamesSubmitTimeout(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatalf("upstream calls=%d", calls.Load())
 	}
+}
+
+func TestInterceptHTTP1BodyTimeoutLogsNotCanceled(t *testing.T) {
+	client, calls, done, logs := bodyDeadlineTunnel(t, "http/1.1", nil, nil)
+	if _, err := io.WriteString(client, "POST /stalled HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nabc"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBodyDeadlineResponse(t, resp, http.StatusServiceUnavailable)
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(2 * time.Second)):
+		t.Fatal("intercept tunnel did not finish after timeout refusal")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls=%d, want 0", calls.Load())
+	}
+
+	foundTiming := false
+	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			Event           string `json:"event"`
+			StatusCode      int    `json:"status_code"`
+			RequestCanceled bool   `json:"request_canceled"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		if entry.Event == string(audit.EventInterceptHTTP) {
+			foundTiming = true
+			if entry.StatusCode != http.StatusServiceUnavailable || entry.RequestCanceled {
+				t.Fatalf("intercept_http entry=%+v, want status_code=503 request_canceled=false", entry)
+			}
+		}
+	}
+	if !foundTiming {
+		t.Fatalf("missing intercept_http audit event in logs:\n%s", logs.String())
+	}
+}
+
+func TestRequestDeadlineOversizeRemainderDeliversRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		contentEncoding string
+	}{
+		{name: "oversize_100KiB"},
+		{name: "unsupported_encoding_100KiB", contentEncoding: "br"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, got := scanRequestBodyWithin(r.Context(), BodyScanRequest{
+					Body:            r.Body,
+					ContentEncoding: r.Header.Get("Content-Encoding"),
+					MaxBytes:        1024,
+					responseWriter:  w,
+					http1Body:       true,
+				}, 10*time.Second)
+				w.WriteHeader(requestBodyRefusalStatus(got))
+				_, _ = io.WriteString(w, "refused: "+got.Reason)
+			}))
+			defer server.Close()
+
+			payload := strings.Repeat("a", 100*1024)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/upload", strings.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: false}}
+			defer client.CloseIdleConnections()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("client.Do failed (possible TCP RST): %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusForbidden || !strings.HasPrefix(string(body), "refused: ") {
+				t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+			}
+		})
+	}
+
+	t.Run("stalled_oversize_remainder_bounded", func(t *testing.T) {
+		finished := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(finished)
+			_, got := scanRequestBodyWithin(r.Context(), BodyScanRequest{
+				Body:           r.Body,
+				MaxBytes:       1024,
+				responseWriter: w,
+				http1Body:      true,
+			}, 10*time.Second)
+			w.WriteHeader(requestBodyRefusalStatus(got))
+			_, _ = io.WriteString(w, "refused")
+		}))
+		defer server.Close()
+
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(conn, "POST /upload HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Length: 65536\r\n\r\n%s", strings.Repeat("a", 2048)); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusForbidden || string(body) != "refused" {
+			t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+		}
+		select {
+		case <-finished:
+		case <-time.After(testwait.Deadline(time.Second)):
+			t.Fatal("handler did not finish within bounded drain window")
+		}
+	})
 }

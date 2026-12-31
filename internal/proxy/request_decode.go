@@ -22,6 +22,9 @@ const (
 	// side; the few that run out retry once with the expanded limits.
 	expandedRequestMinBytes = 1 << 20
 	requestBodyScanTimeout  = 5 * time.Minute
+	// Bound net/http's HTTP/1.1 unread-body drain on non-timeout refusals so
+	// buffered remainders finish without a TCP RST while stalled peers close.
+	unreadBodyDrainWindow = 250 * time.Millisecond
 )
 
 var errRequestScanTimeout = errors.New("request body scan ran out of time")
@@ -71,8 +74,18 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 		if req.responseWriter != nil && req.http1Body && !input.reachedEOF {
 			req.responseWriter.Header().Set("Connection", "close")
 			// finishRequest also closes (and may drain) the body after sending the
-			// response, even when the connection will close. Interrupt that read.
-			_ = http.NewResponseController(req.responseWriter).SetReadDeadline(time.Now())
+			// response, even when the connection will close. Expire immediately
+			// when the read already timed out or ended on context cancellation;
+			// otherwise allow a short bounded drain window so buffered remainders
+			// finish without triggering a connection reset on the refusal reply.
+			deadline := time.Now()
+			if input.err == nil && ctx.Err() == nil {
+				deadline = deadline.Add(unreadBodyDrainWindow)
+				if dl, ok := parent.Deadline(); ok && dl.Before(deadline) {
+					deadline = dl
+				}
+			}
+			_ = http.NewResponseController(req.responseWriter).SetReadDeadline(deadline)
 		}
 	}()
 	for {
