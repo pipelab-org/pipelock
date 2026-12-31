@@ -25,6 +25,11 @@ COMMAND = ["go", "test", "-bench=.", "-benchmem", "-count=6", "-benchtime=100ms"
 
 
 SAMPLE_COMMAND = [arg if not arg.startswith("-count=") else "-count=1" for arg in COMMAND]
+PACKAGE_PREFIX = "github.com/luckyPipewrench/pipelock/internal/"
+
+
+def narrowed_command(package, pattern="^BenchmarkExample$"):
+    return ["go", "test", f"-bench={pattern}", *SAMPLE_COMMAND[3:-2], PACKAGE_PREFIX + package]
 
 
 def inputs(source="baseline-source", command=None):
@@ -103,10 +108,10 @@ class OutputTest(unittest.TestCase):
         self.directory = Path(self.scratch.name)
         self.base, self.cur = self.directory / "base.txt", self.directory / "cur.txt"
 
-    def compare(self, base, cur):
+    def compare(self, base, cur, **kwargs):
         self.base.write_text(base)
         self.cur.write_text(cur)
-        RUN.validate_outputs(self.base, self.cur, inputs())
+        RUN.validate_outputs(self.base, self.cur, inputs(), **kwargs)
 
     def test_repeated_package_headers_and_one_cpu_without_suffix(self):
         text = samples() + samples(package="mcp")
@@ -164,9 +169,14 @@ class OutputTest(unittest.TestCase):
             with self.subTest(cur=cur), self.assertRaisesRegex(RUN.RunError, "GOMAXPROCS"):
                 self.compare(samples(), cur)
 
-    def test_missing_names_and_no_overlap_remain_comparator_decisions(self):
-        self.compare(samples() + samples("BenchmarkRemoved-16"), samples())
-        self.compare(samples(), samples("BenchmarkOther-8"))
+    def test_required_sample_count_is_checked_on_both_sides_per_cpu(self):
+        text = (samples("BenchmarkExample-2") + samples("BenchmarkExample-4")) * 3
+        self.compare(text, text, count=3)
+        for wrong in (text.replace(samples("BenchmarkExample-2"), "", 1),
+                      text + samples("BenchmarkExample-4")):
+            for base, cur in ((wrong, text), (text, wrong)):
+                with self.subTest(base=base, cur=cur), self.assertRaisesRegex(RUN.RunError, "sample count"):
+                    self.compare(base, cur, count=3)
 
     def test_missing_package_or_samples_is_refused(self):
         for text in (samples().replace("pkg: github.com/luckyPipewrench/pipelock/internal/scanner\n", ""), "", "BenchmarkProgress-4\n"):
@@ -197,7 +207,8 @@ class PairTest(unittest.TestCase):
         self.source_patch = patch.object(RUN, "checkout_state", side_effect=lambda path: self.sources[path])
         self.input_patch = patch.object(RUN, "run_inputs", side_effect=lambda path, source, command: inputs(source, command))
         self.process_patch = patch.object(RUN.subprocess, "run", side_effect=self.measurement)
-        for mock in (self.source_patch, self.input_patch, self.process_patch):
+        full_rounds = patch.dict(os.environ, {"BENCH_FULL_CANDIDATE_ROUNDS": "0"})
+        for mock in (self.source_patch, self.input_patch, self.process_patch, full_rounds):
             mock.start()
             self.addCleanup(mock.stop)
 
@@ -250,13 +261,15 @@ class PairTest(unittest.TestCase):
         self.capture()
         expected = [side for number in range(1, 7) for side in
                     ((self.base, self.cur) if number % 2 else (self.cur, self.base))]
-        self.assertEqual(self.calls, [(side, SAMPLE_COMMAND) for side in expected])
+        commands = [SAMPLE_COMMAND if index < 2 or side == self.base else narrowed_command("scanner")
+                    for index, side in enumerate(expected)]
+        self.assertEqual(self.calls, list(zip(expected, commands)))
         execution = [json.loads(line) for line in (self.out / "execution.jsonl").read_text().splitlines()]
         self.assertEqual([entry["side"] for entry in execution],
                          ["baseline" if side == self.base else "candidate" for side in expected])
         self.assertEqual([entry["round"] for entry in execution], [number for number in range(1, 7) for _ in range(2)])
-        for entry in execution:
-            self.assertEqual(entry["command"], SAMPLE_COMMAND)
+        for entry, command in zip(execution, commands):
+            self.assertEqual(entry["command"], command)
             for key in ("stdout", "stderr"):
                 self.assertEqual((self.out / entry[key]).stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.out / "baseline.txt").read_text().count("100 ns/op"), 6)
@@ -279,8 +292,91 @@ class PairTest(unittest.TestCase):
                 self.capture(command)
                 expected = [side for number in range(1, count + 1) for side in
                             ((self.base, self.cur) if number % 2 else (self.cur, self.base))]
-                self.assertEqual(self.calls, [(side, SAMPLE_COMMAND) for side in expected])
+                commands = [SAMPLE_COMMAND if index < 2 or side == self.base else narrowed_command("scanner")
+                            for index, side in enumerate(expected)]
+                self.assertEqual(self.calls, list(zip(expected, commands)))
                 self.assertEqual((self.out / "current.txt").read_text().count("100 ns/op"), count)
+
+    def test_broad_candidate_is_narrowed_by_package_after_first_round(self):
+        scanner = samples("BenchmarkExample/A[1]/a.b-4") + samples("BenchmarkExample/B+/x|y-4")
+        mcp = samples("BenchmarkExample-4", package="mcp")
+        added = samples("BenchmarkExample/A[1]/x|y-4")
+        scanner_cmd = narrowed_command("scanner", r"^BenchmarkExample$/^A\[1\]$/^a\.b$|^BenchmarkExample$/^B\+$/^x\|y$")
+        mcp_cmd = narrowed_command("mcp")
+
+        def measurement(command, *, cwd, stdout, **kwargs):
+            self.calls.append((cwd, command))
+            if command == SAMPLE_COMMAND:
+                stdout.write(scanner + mcp + (added if cwd == self.cur else ""))
+            else:
+                self.assertEqual(cwd, self.cur)
+                self.assertIn(command, (mcp_cmd, scanner_cmd))
+                stdout.write(mcp if command == mcp_cmd else scanner)
+
+        with patch.object(RUN.subprocess, "run", side_effect=measurement):
+            self.capture()
+        for number in range(1, 7):
+            content = (self.out / f"candidate-{number}.txt").read_text()
+            self.assertIn(scanner, content)
+            self.assertIn(mcp, content)
+            self.assertEqual(added in content, number == 1)
+        self.assertEqual(self.calls[:2], [(self.base, SAMPLE_COMMAND), (self.cur, SAMPLE_COMMAND)])
+        for offset, number in enumerate(range(2, 7)):
+            base = [(self.base, SAMPLE_COMMAND)]
+            candidate = [(self.cur, scanner_cmd), (self.cur, mcp_cmd)]
+            expected = base + candidate if number % 2 else candidate + base
+            self.assertEqual(self.calls[2 + 3 * offset:5 + 3 * offset], expected)
+        journal = [json.loads(line) for line in (self.out / "execution.jsonl").read_text().splitlines()]
+        self.assertEqual([entry["command"] for entry in journal], [cmd for _, cmd in self.calls])
+        for entry in journal:
+            self.assertIn("# Command:", (self.out / entry["stdout"]).read_text())
+
+    def test_opt_out_and_targeted_commands_keep_full_candidate_rounds(self):
+        targeted = [arg.replace("-bench=.", "-bench=BenchmarkExample") for arg in COMMAND]
+        for command, opt_out in ((COMMAND, "1"), (targeted, "0")):
+            with self.subTest(command=command), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                self.out, self.calls = Path(directory), []
+                with patch.dict(os.environ, {"BENCH_FULL_CANDIDATE_ROUNDS": opt_out}):
+                    self.capture(command)
+                _, sample_command = RUN.single_sample_command(command)
+                self.assertEqual(len(self.calls), 12)
+                self.assertTrue(all(actual == sample_command for _, actual in self.calls))
+
+    def test_missing_baseline_benchmark_stops_in_the_round_it_is_missing(self):
+        for round_number in (1, 2):
+            with self.subTest(round_number=round_number), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                self.out, self.calls = Path(directory), []
+
+                def measurement(command, *, cwd, stdout, **kwargs):
+                    self.calls.append((cwd, command))
+                    side_round = sum(path == cwd for path, _ in self.calls)
+                    stdout.write(samples())
+                    if cwd == self.base or side_round != round_number:
+                        stdout.write(samples("BenchmarkRequired-4"))
+
+                with patch.object(RUN.subprocess, "run", side_effect=measurement):
+                    with self.assertRaisesRegex(RUN.RunError, "missing baseline benchmark.*BenchmarkRequired"):
+                        self.capture()
+                self.assertEqual(len(self.calls), 2 * round_number)
+                self.assertFalse((self.out / "baseline.txt").exists())
+
+    def test_baseline_benchmark_cannot_disappear_from_both_sides(self):
+        def measurement(command, *, cwd, stdout, **kwargs):
+            self.calls.append((cwd, command))
+            stdout.write(samples())
+            if len(self.calls) <= 2:
+                stdout.write(samples("BenchmarkFirstRoundOnly-4"))
+
+        with patch.object(RUN.subprocess, "run", side_effect=measurement):
+            with self.assertRaisesRegex(RUN.RunError, "baseline benchmark set or GOMAXPROCS changed in round 2"):
+                self.capture()
+        self.assertEqual(len(self.calls), 4)
+
+    def test_narrowed_candidate_rejects_extra_samples(self):
+        self.raw_candidate += samples("BenchmarkCandidateOnly-4")
+        with self.assertRaisesRegex(RUN.RunError, "unexpected benchmark.*BenchmarkCandidateOnly"):
+            self.capture()
+        self.assertEqual(len(self.calls), 4)
 
     def test_invalid_count_is_refused_before_measurement(self):
         for value in ("0", "-1", "1.5", "invalid", " 2", str(2**100)):
