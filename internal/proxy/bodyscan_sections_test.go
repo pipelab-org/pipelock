@@ -248,7 +248,7 @@ func TestConversationPlusRunIsASpaceInWording(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	// Same draw as the request comparison: seed 103, then the smaller gaps, then 100 KiB.
-	r := rand.New(rand.NewSource(103))
+	r := rand.New(rand.NewSource(103)) // #nosec G404 -- deterministic synthetic text.
 	mix := func(n int) string {
 		var b strings.Builder
 		for b.Len() < n {
