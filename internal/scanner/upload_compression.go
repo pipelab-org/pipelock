@@ -19,17 +19,16 @@ type uploadCompressionRead struct {
 	depth  int
 }
 
-// uploadRead is the reading of one file, with the number of its entries that could
-// be read then.
+// uploadRead is the reading of one file. entries is set if it ran out of them, to
+// how many it could have.
 type uploadRead struct {
 	fileinspect.Result
 	entries int
 }
 
-// widens reports whether r had room for more entries than a reading that ran out of
-// them.
-func (r uploadRead) widens(known uploadRead) bool {
-	return known.EntryLimited && r.entries > known.entries
+// replaces reports whether r got further than a reading that ran out of entries.
+func (r uploadRead) replaces(known uploadRead) bool {
+	return known.EntryLimited && (!r.EntryLimited || r.entries > known.entries)
 }
 
 type uploadCompression struct {
@@ -95,7 +94,7 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 		}
 	}
 	spent := 0
-	if ok && (uploadRead{entries: entries}).widens(read) {
+	if ok && read.EntryLimited && entries > read.entries {
 		// Read it again with the room there is now. The file is paid for once.
 		ok, spent = false, read.ReadBytes
 	}
@@ -125,7 +124,10 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}, false
 	}
 	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining+spent))
-	read = uploadRead{fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth), entries}
+	read = uploadRead{Result: fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)}
+	if read.EntryLimited {
+		read.entries = entries
+	}
 	u.remaining += spent - read.ReadBytes
 	if ctx.Err() != nil {
 		return read.Result, false

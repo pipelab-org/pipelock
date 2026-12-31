@@ -444,7 +444,7 @@ func (u *uploadCompression) include(section *uploadCompression) bool {
 			continue
 		}
 		none = false
-		if known, ok := u.reads[key]; !ok || read.widens(known) {
+		if known, ok := u.reads[key]; !ok || read.replaces(known) {
 			if u.reads == nil {
 				u.reads = make(map[uploadCompressionRead]uploadRead)
 			}
