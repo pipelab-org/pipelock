@@ -485,7 +485,7 @@ const (
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
 	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
-	goldenHashDefaults = "374e2b516fc842297839427dddd289e58366ce7f2fc9928b307ed2da7f5b68ec"
+	goldenHashDefaults = "9a1313a806b087b2f1ca3836bfce7f7512fabecf6720cb3f9e2757e749febcc1"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,

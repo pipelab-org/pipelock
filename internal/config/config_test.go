@@ -9758,32 +9758,63 @@ func TestValidate_RequestBodyScanning_InvalidAction(t *testing.T) {
 	}
 }
 
-// A reverse-proxy budget below the default body limit was valid before that limit
-// rose. The file still loads, and the budget bounds the body.
-func TestLoad_InflightBudgetBoundsDefaultBody(t *testing.T) {
-	for _, tc := range []struct {
+// A file that states a reverse-proxy budget chosen when the default body limit was
+// lower, and no body limit, keeps the earlier one. Each request reserves the whole
+// limit, or three times as much if it is compressed, so a higher one would refuse
+// uploads that the budget admitted.
+func TestLoad_StatedInflightBudgetKeepsBodyLimit(t *testing.T) {
+	const on, off = "reverse_proxy:\n  enabled: true\n  listen: 127.0.0.1:0\n  upstream: https://api.vendor.example\n", "reverse_proxy:\n  enabled: false\n"
+	body := func(limit int) string {
+		return fmt.Sprintf("request_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: %d\n", limit)
+	}
+	budget := func(size int) string { return fmt.Sprintf("  max_inflight_scan_bytes: %d\n", size) }
+	const mib = 1 << 20
+	for name, tc := range map[string]struct {
 		yaml   string
 		want   int
 		reject bool
 	}{
-		{"", DefaultRequestBodyBytes, false},
-		{"  max_inflight_scan_bytes: 6291456\n", 6291456, false},
-		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 5242880\n", 5242880, false},
-		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 8388608\n", 0, true},
-		// A stated body limit is kept. A smaller in-flight budget does not rewrite it.
-		{"  max_inflight_scan_bytes: 6291456\nrequest_body_scanning:\n  enabled: true\n  action: block\n  max_body_bytes: 16777216\n", 0, true},
+		"nothing stated":                   {on, DefaultRequestBodyBytes, false},
+		"earlier default budget":           {on + budget(64*mib), 5 * mib, false},
+		"smaller budget":                   {on + budget(32*mib), 5 * mib, false},
+		"budget just over the limit":       {on + budget(6*mib), 5 * mib, false},
+		"budget below the earlier limit":   {on + budget(4*mib), 0, true},
+		"budget at the default":            {on + budget(DefaultReverseProxyMaxInflightScanBytes), DefaultRequestBodyBytes, false},
+		"both stated":                      {on + budget(64*mib) + body(16*mib), 16 * mib, false},
+		"stated limit over the budget":     {on + budget(6*mib) + body(8*mib), 0, true},
+		"reverse proxy off":                {off + budget(mib), DefaultRequestBodyBytes, false},
+		"reverse proxy off, limit stated":  {off + budget(mib) + body(8*mib), 8 * mib, false},
+		"reverse proxy on, blank settings": {on + "  max_inflight_scan_bytes:\nrequest_body_scanning:\n  max_body_bytes:\n", DefaultRequestBodyBytes, false},
 	} {
-		path := filepath.Join(t.TempDir(), "pipelock.yaml")
-		if err := os.WriteFile(path, []byte("reverse_proxy:\n  enabled: true\n  listen: 127.0.0.1:0\n  upstream: https://api.vendor.example\n"+tc.yaml), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := Load(path)
-		if (err != nil) != tc.reject {
-			t.Fatalf("%q: %v", tc.yaml, err)
-		}
-		if err == nil && cfg.RequestBodyScanning.MaxBodyBytes != tc.want {
-			t.Errorf("%q: max_body_bytes=%d, want %d", tc.yaml, cfg.RequestBodyScanning.MaxBodyBytes, tc.want)
-		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if (err != nil) != tc.reject {
+				t.Fatalf("Load() = %v, want an error: %v", err, tc.reject)
+			}
+			if err != nil {
+				return
+			}
+			if got := cfg.RequestBodyScanning.MaxBodyBytes; got != tc.want {
+				t.Errorf("max_body_bytes = %d, want %d", got, tc.want)
+			}
+			// Defaults are applied again when a configuration is copied or reloaded.
+			cfg.ApplyDefaults()
+			if got := cfg.RequestBodyScanning.MaxBodyBytes; got != tc.want {
+				t.Errorf("max_body_bytes = %d after a second pass, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// With redaction on, a body within the default limit must not be refused by a lower
+// default of the redactor.
+func TestDefaults_RedactionTakesADefaultBody(t *testing.T) {
+	if redact.DefaultMaxBodyBytes < DefaultRequestBodyBytes {
+		t.Errorf("redaction default %d is below the body default %d", redact.DefaultMaxBodyBytes, DefaultRequestBodyBytes)
 	}
 }
 

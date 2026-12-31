@@ -2499,6 +2499,10 @@ const (
 // JSON before any image, and the agent sends all of it with every call.
 const DefaultRequestBodyBytes = 16 * 1024 * 1024
 
+// smallBudgetRequestBodyBytes is the limit for a file that states none, next to a
+// reverse-proxy budget below the default.
+const smallBudgetRequestBodyBytes = 5 * 1024 * 1024
+
 // DefaultMaxImageBytes is the default cap on inbound image response size.
 // Images larger than this are rejected before any parsing so decompression
 // bombs cannot allocate unbounded memory. Matches the BrowserShield

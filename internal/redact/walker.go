@@ -49,7 +49,7 @@ type Limits struct {
 
 // Default limits tuned to typical LLM request sizes.
 const (
-	DefaultMaxBodyBytes  = 10 * 1024 * 1024 // 10 MB
+	DefaultMaxBodyBytes  = 16 * 1024 * 1024 // no less than config.DefaultRequestBodyBytes
 	DefaultMaxRedactions = 10_000
 	DefaultMaxDepth      = 64
 	absoluteBodyCapBytes = 64 * 1024 * 1024 // hard ceiling, never exceeded

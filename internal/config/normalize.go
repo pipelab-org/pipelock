@@ -771,19 +771,16 @@ func (c *Config) ApplyDefaults() {
 		}
 	}
 
-	// Request body scanning defaults. A budget chosen when the default body
-	// limit was lower still loads, and bounds a body whose file does not
-	// state its own limit. A stated limit is left as written.
-	bodyLimitOmitted := c.RequestBodyScanning.MaxBodyBytes == 0
-	if bodyLimitOmitted {
-		c.RequestBodyScanning.MaxBodyBytes = DefaultRequestBodyBytes
-	}
+	// Request body scanning defaults. The reverse proxy reserves the whole body
+	// limit for each request, so a file that states a budget from before the limit
+	// rose keeps the limit that the budget was chosen for.
 	if c.ReverseProxy.MaxInflightScanBytes == 0 {
 		c.ReverseProxy.MaxInflightScanBytes = DefaultReverseProxyMaxInflightScanBytes
 	}
-	if bodyLimitOmitted {
-		if budget := c.ReverseProxy.MaxInflightScanBytes; budget > 0 && budget < c.RequestBodyScanning.MaxBodyBytes {
-			c.RequestBodyScanning.MaxBodyBytes = budget
+	if c.RequestBodyScanning.MaxBodyBytes == 0 {
+		c.RequestBodyScanning.MaxBodyBytes = DefaultRequestBodyBytes
+		if c.ReverseProxy.Enabled && c.ReverseProxy.MaxInflightScanBytes < DefaultReverseProxyMaxInflightScanBytes {
+			c.RequestBodyScanning.MaxBodyBytes = smallBudgetRequestBodyBytes
 		}
 	}
 	if c.RequestBodyScanning.Enabled || c.RequestBodyScanning.ContentEntropyEnabled {
