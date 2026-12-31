@@ -6,6 +6,7 @@ package contain
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -169,5 +170,72 @@ func TestOperatorLogACLInput(t *testing.T) {
 		if result, err := operatorLogACL(tc.input, tc.uid, false, true); err == nil || result != "" {
 			t.Errorf("accepted ACL %q for %q as %q", tc.input, tc.uid, result)
 		}
+	}
+}
+
+func TestOperatorLogStagedPreflightChecksGrantPath(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	staged := stagedPipelockConfigPath(env)
+	if err := os.MkdirAll(filepath.Dir(staged), modeDirTraversable); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("forward_proxy:\n  enabled: true\nlogging:\n  output: stdout\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: "/tmp/source.yaml", grantOperatorLogRead: true}, false)
+	if err == nil || !strings.Contains(err.Error(), "logging.output") {
+		t.Fatalf("staged preflight accepted stdout-only config with log grant: %v", err)
+	}
+	audit := filepath.Join(env.logsDir(), "audit.log")
+	if err := os.WriteFile(staged, []byte("forward_proxy:\n  enabled: true\nlogging:\n  output: file\n  file: "+audit+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: "/tmp/source.yaml", grantOperatorLogRead: true}, false); err != nil {
+		t.Fatalf("staged preflight rejected valid managed log path: %v", err)
+	}
+}
+
+func TestOperatorLogRejectsServiceAccountAtPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		operator string
+		aliasOf  string
+	}{
+		{name: "agent name", operator: defaultAgentUser},
+		{name: "proxy name", operator: defaultProxyUser},
+		{name: "agent uid alias", operator: "agent-alias", aliasOf: defaultAgentUser},
+		{name: "proxy uid alias", operator: "proxy-alias", aliasOf: defaultProxyUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, dry := range []bool{true, false} {
+				env, runner, out := newFakeEnv(t)
+				if tc.aliasOf != "" {
+					target, err := env.lookupUser(tc.aliasOf)
+					if err != nil {
+						t.Fatal(err)
+					}
+					lookup := env.lookupUser
+					env.lookupUser = func(name string) (*user.User, error) {
+						if name == tc.operator {
+							return &user.User{Username: name, Uid: target.Uid, Gid: target.Gid, HomeDir: "/home/" + name}, nil
+						}
+						return lookup(name)
+					}
+				}
+				src := writePreflightConfig(t, "pipelock.yaml", "forward_proxy:\n  enabled: true\nlogging:\n  output: file\n  file: "+filepath.Join(env.logsDir(), "audit.log")+"\n")
+				err := runInstall(t.Context(), env, installOpts{
+					configSource:         src,
+					operatorUser:         tc.operator,
+					grantOperatorLogRead: true,
+					dryRun:               dry,
+				})
+				if err == nil || !strings.Contains(err.Error(), "separate --operator-user") || cliutil.ExitCodeOf(err) != cliutil.ExitConfig || len(runner.calls) != 0 {
+					t.Fatalf("dry=%t: err=%v exit=%d calls=%v", dry, err, cliutil.ExitCodeOf(err), runner.calls)
+				}
+				if strings.Contains(out.String(), "After startup, grant") {
+					t.Fatalf("dry=%t: preview promised a grant to a refused account:\n%s", dry, out.String())
+				}
+			}
+		})
 	}
 }

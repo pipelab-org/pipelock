@@ -18,6 +18,9 @@ import (
 // Only logs/ is reserved for logging. Outside it a perfectly valid custom
 // output path may share a directory with private service state.
 func checkOperatorLogPath(env *installEnv, dryRun bool) error {
+	if err := checkOperatorLogReader(env); err != nil {
+		return err
+	}
 	path := env.serviceAuditLog
 	if path == "" {
 		return errors.New("--grant-operator-log-read requires logging.output file or both and a logging.file path")
@@ -39,6 +42,27 @@ func checkOperatorLogPath(env *installEnv, dryRun bool) error {
 		}
 		if (p == path && !info.Mode().IsRegular()) || (p != path && !info.IsDir()) {
 			return fmt.Errorf("--grant-operator-log-read requires a regular file in the managed logs directory, without symlinks: %s", p)
+		}
+	}
+	return nil
+}
+
+// Reject the service accounts during preview and preflight too, rather than
+// mutating the host and failing after startup.
+func checkOperatorLogReader(env *installEnv) error {
+	if env.operatorUser != "" && (env.operatorUser == env.agentUserName || env.operatorUser == env.proxyUserName) {
+		return errors.New("choose a separate --operator-user for --grant-operator-log-read")
+	}
+	uid, err := operatorUIDFromEnv(env)
+	if err != nil {
+		return nil
+	}
+	for _, name := range []string{env.proxyUserName, env.agentUserName} {
+		if name == "" {
+			continue
+		}
+		if serviceUID, _, err := uidGidFor(env, name); err == nil && uid == serviceUID {
+			return errors.New("choose a separate --operator-user for --grant-operator-log-read")
 		}
 	}
 	return nil

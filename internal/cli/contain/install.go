@@ -2420,7 +2420,10 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if target.missingManaged {
 		return missingManagedPipelockConfigError(target.unitPath)
 	}
-	pathCheckOpts := installOpts{dryRun: dryRun}
+	pathCheckOpts := installOpts{
+		dryRun:               dryRun,
+		grantOperatorLogRead: opts.grantOperatorLogRead && !dryRun,
+	}
 	if target.drySource {
 		pathCheckOpts.configSource = opts.configSource
 		_, _ = fmt.Fprintf(env.out,
