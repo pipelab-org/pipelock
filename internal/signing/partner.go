@@ -93,8 +93,9 @@ func (v VerifyKey) LoadAndVerifyFile(path, sigPath string) ([]byte, error) {
 	return data, nil
 }
 
-// ResolveVerifyKey looks up a name like [Keystore.ResolvePublicKey] and takes the
-// partner from the same place as the Ed25519 key.
+// ResolveVerifyKey looks up a name in the agent's own keys and then, only when
+// this keystore has none for it, in the trusted keys. The partner comes from the
+// same place as the Ed25519 key.
 func (k *Keystore) ResolveVerifyKey(name string) (VerifyKey, error) {
 	var key VerifyKey
 	err := k.readAgentKey(name, func(pub ed25519.PublicKey) (err error) {
@@ -208,19 +209,18 @@ func noAgentKeyPair(name string) error {
 // os.ErrNotExist would look like an unknown agent, and a lookup would move on to
 // a trusted key with the same name.
 func (k *Keystore) damagedKey(name string, cause error) error {
-	repair := fmt.Sprintf("restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name)
-	if errors.Is(cause, os.ErrPermission) {
+	replaceErr := k.canReplaceAgent(name)
+	lone, filesErr := k.checkAgentFiles(name)
+	var repair string
+	switch {
+	case errors.Is(errors.Join(cause, replaceErr, filesErr), os.ErrPermission):
 		repair = "run this as the user who owns the agent's key files"
-	} else if err := k.canReplaceAgent(name); err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			repair = "run this as the user who owns the agent's key files"
-		} else {
-			repair = fmt.Sprintf("restore it from a backup. keygen --force can't replace it: %s", err)
-		}
-	} else if lone, err := k.checkAgentFiles(name); err == nil && lone {
+	case replaceErr != nil:
+		repair = fmt.Sprintf("restore it from a backup. keygen --force can't replace it: %s", replaceErr.Error())
+	case lone && filesErr == nil:
 		repair = fmt.Sprintf("run pipelock keygen %s --mldsa to write it again without replacing keys", name)
-	} else if errors.Is(err, os.ErrPermission) {
-		repair = "run this as the user who owns the agent's key files"
+	default:
+		repair = fmt.Sprintf("restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name)
 	}
 	return fmt.Errorf("incomplete or damaged key for agent %q: %s; %s", name, cause.Error(), repair)
 }

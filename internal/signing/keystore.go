@@ -427,23 +427,6 @@ func (k *Keystore) LoadTrustedKey(name string) (ed25519.PublicKey, error) {
 	return LoadPublicKeyFile(path)
 }
 
-// ResolvePublicKey looks up a public key by agent name, checking the agent's
-// own keys first, then trusted keys. Only falls through to trusted keys when
-// the agent's own key file is not found.
-func (k *Keystore) ResolvePublicKey(name string) (ed25519.PublicKey, error) {
-	if err := ValidateAgentName(name); err != nil {
-		return nil, err
-	}
-	pub, err := k.LoadPublicKey(name)
-	if err == nil {
-		return pub, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("loading public key for agent %q: %w", name, err)
-	}
-	return k.LoadTrustedKey(name)
-}
-
 // AgentExists returns whether a private key exists for the given agent.
 func (k *Keystore) AgentExists(name string) bool {
 	if ValidateAgentName(name) != nil {

@@ -1840,7 +1840,8 @@ func TestAssessFinalize_RecordsSignerIdentity(t *testing.T) {
 	if manifest.SignerAgent != assessDefaultSigningAgent {
 		t.Errorf("SignerAgent = %q, want %q", manifest.SignerAgent, assessDefaultSigningAgent)
 	}
-	pub, err := signing.NewKeystore(keystoreDir).ResolvePublicKey(assessDefaultSigningAgent)
+	key, err := signing.NewKeystore(keystoreDir).ResolveVerifyKey(assessDefaultSigningAgent)
+	pub := key.Ed25519
 	if err != nil {
 		t.Fatalf("resolving generated public key: %v", err)
 	}
