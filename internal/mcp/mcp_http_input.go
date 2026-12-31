@@ -37,6 +37,7 @@ type httpInputDecision struct {
 	taskTaint          taintDecision
 	actions            mcpInputActions
 	upstreamGateDenied bool
+	killSwitchDenied   bool
 }
 
 const redirectResultRedirected = "redirected"
@@ -133,7 +134,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	frame := ParseMCPFrame(msg)
 	baselineIdentity := mcpFrameBaselineIdentity(frame)
 	defer func() {
-		if result.upstreamGateDenied {
+		if result.upstreamGateDenied || result.killSwitchDenied {
 			return
 		}
 		if result.Blocked != nil && result.Blocked.SyntheticResponse != nil {
@@ -156,7 +157,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 	}()
 	defer func() {
-		if result.upstreamGateDenied {
+		if result.upstreamGateDenied || result.killSwitchDenied {
 			return
 		}
 		if result.Blocked == nil && result.Deferred == nil && receiptVerdict != config.ActionRedirect {
@@ -317,6 +318,20 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			result.Deferred.authorityFrame = frame
 			result.Deferred.authorityRef = authorityRef
 			result.Deferred.authorityCarrierErr = authorityCarrierErr
+			return
+		}
+		if opts.verifyDefinition != nil && opts.KillSwitch != nil && opts.KillSwitch.IsActiveMCP(msg).Active {
+			result.killSwitchDenied = true
+			result.Deferred = nil
+			result.Outcome = TrackedRequestOutcome{}
+			result.Blocked = &BlockedRequest{
+				ID:             frame.ID,
+				IsNotification: isRPCNotification(frame.ID),
+				LogMessage:     "blocked (kill switch active)",
+				ErrorCode:      -32004,
+				ErrorMessage:   "pipelock: " + mcpKillSwitchReason,
+				ErrorData:      mcpBlockReasonData(blockreason.KillSwitchActive),
+			}
 			return
 		}
 		if err := authorizeMCP(opts.warnContext(), authorityRef, authorityCarrierErr, frame, opts); err != nil {
@@ -765,6 +780,18 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 		return result
 	}
+	failKillSwitch := func() httpInputDecision {
+		result.killSwitchDenied = true
+		result.Blocked = &BlockedRequest{
+			ID:             verdict.ID,
+			IsNotification: isRPCNotification(verdict.ID),
+			LogMessage:     "blocked (kill switch active)",
+			ErrorCode:      -32004,
+			ErrorMessage:   "pipelock: " + mcpKillSwitchReason,
+			ErrorData:      mcpBlockReasonData(blockreason.KillSwitchActive),
+		}
+		return result
+	}
 	if bindingReason != "" {
 		recordBindingViolation(bindingReason, bindingAction)
 	}
@@ -956,6 +983,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			case definitionVerifyMatched:
 			case definitionVerifyUpstreamDenied:
 				return failUpstreamGate()
+			case definitionVerifyKillSwitch:
+				return failKillSwitch()
 			case definitionVerifyUnavailable:
 				return blockCleanUnverified(true)
 			default:
@@ -1157,6 +1186,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			case definitionVerifyMatched:
 			case definitionVerifyUpstreamDenied:
 				return failUpstreamGate()
+			case definitionVerifyKillSwitch:
+				return failKillSwitch()
 			case definitionVerifyUnavailable:
 				definitionUnavailable = true
 				preVerifyReasons = append([]string(nil), reasons...)

@@ -11,18 +11,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	v3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -67,6 +73,7 @@ func TestDoorDefinitionInventoryShape(t *testing.T) {
 		{name: "second page on a fresh listener", first: other, second: recoveryDef, want: true},
 		{name: "duplicate on one page", first: recoveryDef + "," + recoveryDef},
 		{name: "duplicate across pages", first: recoveryDef, second: recoveryDef},
+		{name: "lookalike across pages", first: recoveryDef, second: `{"inputSchema":{"type":"object"},"name":"\u0435cho"}`},
 		{name: "empty name", first: recoveryDef + `,{"inputSchema":{"type":"object"},"name":""}`},
 		{name: "rewritten response", first: recoveryDef + rewritten, strip: true},
 	} {
@@ -393,6 +400,7 @@ func TestDoorDefinitionDecisionByPath(t *testing.T) {
 			{name: "mismatch", outcome: definitionVerifyMismatch, code: -32000, verified: 1, signals: []session.SignalType{block}},
 			{name: "unavailable", outcome: definitionVerifyUnavailable, code: -32000, verified: 1, signals: path.base},
 			{name: "upstream denied", outcome: definitionVerifyUpstreamDenied, code: -32000, verified: 1},
+			{name: "kill switch", outcome: definitionVerifyKillSwitch, code: -32004, verified: 1},
 			{name: "cross-request block", outcome: definitionVerifyMatched, code: mcpCEEBlockErrorCode, signals: path.base, prepare: func(t *testing.T, o *MCPProxyOpts) {
 				o.CEE = testMCPCEEEntropyBlock(t)
 			}},
@@ -427,7 +435,358 @@ func TestDoorDefinitionDecisionByPath(t *testing.T) {
 				if got.upstreamGateDenied != (tc.outcome == definitionVerifyUpstreamDenied) {
 					t.Fatalf("upstreamGateDenied=%t", got.upstreamGateDenied)
 				}
+				if got.killSwitchDenied != (tc.outcome == definitionVerifyKillSwitch) {
+					t.Fatalf("killSwitchDenied=%t", got.killSwitchDenied)
+				}
 			})
 		}
 	}
+}
+
+func TestDoorDefinitionKillSwitchDuringDiscovery(t *testing.T) {
+	for _, withContract := range []bool{false, true} {
+		for _, useV3 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("contract=%t/v3=%t", withContract, useV3), func(t *testing.T) {
+				door := newDoorFixture(t, config.MCPDoorJWT)
+				ksCfg := config.Defaults()
+				ksCfg.Internal = nil
+				ksCfg.KillSwitch.Message = "emergency shutdown"
+				ks := killswitch.New(ksCfg)
+
+				rec := &mockRecorder{}
+				opts := recoveryOpts(t, door)
+				opts.Transport = deferred.SurfaceMCPHTTPListener
+				opts.PolicyHash = strings.Repeat("a", 64)
+				opts.KillSwitch = ks
+				opts.Store = &mockStore{rec: rec}
+				opts.AdaptiveCfg = adaptiveCfgEnabled()
+
+				var loaderPtr atomic.Pointer[contractruntime.Loader]
+				if withContract {
+					opts.ContractLoaderPtr = &loaderPtr
+					opts.ContractAgent = mcpLiveLockAgent
+					opts.ContractServer = mcpLiveLockServer
+				}
+
+				gotReceipts := &allReceipts{}
+				var writer *v3.StreamWriter
+				var writerOpts v3.StreamWriterOptions
+				if useV3 {
+					writer, writerOpts = openMCPV3RegressionWriter(t, deferred.SurfaceMCPHTTPListener)
+					opts = opts.WithV3ReceiptWriter(writer)
+				} else {
+					emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, gotReceipts.observe)
+					opts.ReceiptEmitter = emitter
+				}
+
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+
+				f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, r *http.Request, frame MCPFrame, _ int) {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					discoveryList(w, frame, "["+recoveryDef+"]", "")
+				})
+				if withContract {
+					// Contracts refuse a test server's ephemeral port in ModeLive;
+					// ModeShadow keeps hasLoader == true through discovery.
+					loaderPtr.Store(mcpLiveLockLoader(t, contractruntime.ModeShadow,
+						mcpCallableRule("r-echo", "echo", nil),
+					))
+				}
+
+				type callResult struct {
+					status int
+					reason string
+					body   string
+				}
+				resCh := make(chan callResult, 1)
+				go func() {
+					resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), principalControlToolCall(2, "echo", ""), nil)
+					defer func() { _ = resp.Body.Close() }()
+					b, _ := io.ReadAll(resp.Body)
+					resCh <- callResult{
+						status: resp.StatusCode,
+						reason: resp.Header.Get(blockreason.HeaderReason),
+						body:   string(b),
+					}
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("discovery did not start")
+				}
+				ks.SetAPI(true)
+				unblock()
+
+				var res callResult
+				select {
+				case res = <-resCh:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("call did not finish")
+				}
+
+				if f.lists.Load() != 1 || f.calls.Load() != 0 {
+					t.Fatalf("lists=%d calls=%d, want 1 and 0: %s", f.lists.Load(), f.calls.Load(), res.body)
+				}
+				if res.reason != string(blockreason.KillSwitchActive) {
+					t.Fatalf("X-Pipelock-Block-Reason = %q, want %q (body=%s)", res.reason, blockreason.KillSwitchActive, res.body)
+				}
+				if !strings.Contains(res.body, `"code":-32004`) || !strings.Contains(res.body, "emergency shutdown") {
+					t.Fatalf("unexpected kill-switch refusal body (status=%d): %s", res.status, res.body)
+				}
+				if len(rec.signals) != 0 || rec.cleans != 0 {
+					t.Fatalf("kill switch mutated adaptive state: signals=%v cleans=%d", rec.signals, rec.cleans)
+				}
+				if useV3 {
+					actions := verifiedMCPV3RegressionActions(t, writer, writerOpts)
+					foundBlock := false
+					for _, a := range actions {
+						if a.Phase == "decision" && a.Method == methodToolsCall && a.Verdict == config.ActionAllow {
+							t.Fatalf("unexpected v3 allow receipt on killed call: %+v", a)
+						}
+						if a.Phase == "decision" && a.Verdict == config.ActionBlock && a.Layer == mcpReceiptLayerKillSwitch {
+							foundBlock = true
+						}
+					}
+					if !foundBlock {
+						t.Fatalf("missing v3 kill-switch refusal receipt in %+v", actions)
+					}
+				} else {
+					requireKillSwitchDenialReceipts(t, gotReceipts, "echo")
+				}
+			})
+		}
+	}
+
+	t.Run("activates_after_verify_matched_before_receipt", func(t *testing.T) {
+		door := newDoorFixture(t, config.MCPDoorJWT)
+		ksCfg := config.Defaults()
+		ksCfg.Internal = nil
+		ksCfg.KillSwitch.Message = "post-match shutdown"
+		ks := killswitch.New(ksCfg)
+
+		var verified atomic.Bool
+		gotReceipts := &allReceipts{}
+		emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, gotReceipts.observe)
+		opts := recoveryOpts(t, door)
+		opts.Transport = deferred.SurfaceMCPHTTPListener
+		opts.PolicyHash = strings.Repeat("a", 64)
+		opts.KillSwitch = ks
+		opts.ReceiptEmitter = emitter
+		opts.ContractLoaderFn = func() *contractruntime.Loader {
+			if verified.Load() {
+				// Discovery already returned definitionVerifyMatched; activate
+				// the kill switch before scanHTTPInputDecision emits any receipt.
+				ks.SetAPI(true)
+			}
+			return nil
+		}
+
+		f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, _ *http.Request, frame MCPFrame, _ int) {
+			verified.Store(true)
+			discoveryList(w, frame, "["+recoveryDef+"]", "")
+		})
+		resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), principalControlToolCall(2, "echo", ""), nil)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.lists.Load() != 1 || f.calls.Load() != 0 {
+			t.Fatalf("lists=%d calls=%d, want 1 and 0: %s", f.lists.Load(), f.calls.Load(), body)
+		}
+		if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.KillSwitchActive) {
+			t.Fatalf("X-Pipelock-Block-Reason = %q, want %q", got, blockreason.KillSwitchActive)
+		}
+		if !strings.Contains(string(body), `"code":-32004`) {
+			t.Fatalf("expected -32004 kill-switch refusal, got: %s", body)
+		}
+		requireKillSwitchDenialReceipts(t, gotReceipts, "echo")
+	})
+
+	t.Run("activates_during_receipt_finalization_without_contract", func(t *testing.T) {
+		door := newDoorFixture(t, config.MCPDoorJWT)
+		ksCfg := config.Defaults()
+		ksCfg.Internal = nil
+		ksCfg.KillSwitch.Message = "late emergency shutdown"
+		ks := killswitch.New(ksCfg)
+
+		gotReceipts := &allReceipts{}
+		emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, func(rec *receipt.Receipt) {
+			gotReceipts.observe(rec)
+			if snap := gotReceipts.snapshot(); len(snap) > 0 && snap[len(snap)-1].DecisionPhase == receipt.DecisionPhaseIntent {
+				ks.SetAPI(true)
+			}
+		})
+		opts := recoveryOpts(t, door)
+		opts.Transport = deferred.SurfaceMCPHTTPListener
+		opts.PolicyHash = strings.Repeat("a", 64)
+		opts.KillSwitch = ks
+		opts.ReceiptEmitter = emitter
+
+		f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, _ *http.Request, frame MCPFrame, _ int) {
+			discoveryList(w, frame, "["+recoveryDef+"]", "")
+		})
+		resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), principalControlToolCall(2, "echo", ""), nil)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.lists.Load() != 1 || f.calls.Load() != 0 {
+			t.Fatalf("lists=%d calls=%d, want 1 and 0: %s", f.lists.Load(), f.calls.Load(), body)
+		}
+		if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.KillSwitchActive) {
+			t.Fatalf("X-Pipelock-Block-Reason = %q, want %q", got, blockreason.KillSwitchActive)
+		}
+		if !strings.Contains(string(body), `"code":-32004`) {
+			t.Fatalf("expected -32004 kill-switch refusal, got: %s", body)
+		}
+		recs := gotReceipts.snapshot()
+		if len(recs) != 2 ||
+			recs[0].DecisionPhase != receipt.DecisionPhaseIntent ||
+			recs[1].DecisionPhase != receipt.DecisionPhaseOutcome ||
+			recs[1].Verdict != config.ActionBlock ||
+			recs[1].Layer != mcpReceiptLayerKillSwitch ||
+			recs[1].ActionID != recs[0].ActionID {
+			t.Fatalf("expected intent closed by kill-switch block outcome, got %+v", recs)
+		}
+	})
+}
+
+func TestDoorDefinitionUpstreamGateReevaluatedAfterVerify(t *testing.T) {
+	for _, useV3 := range []bool{false, true} {
+		t.Run("promoted_after_verify/v3="+strconv.FormatBool(useV3), func(t *testing.T) {
+			door := newDoorFixture(t, config.MCPDoorJWT)
+			deny := mcpLiveLockLoader(t, contractruntime.ModeLive,
+				mcpCallableRule("r-echo", "echo", nil),
+				contractruntimetest.HTTPEnforceRule("r-other-upstream", "api.vendor.example", "/", http.MethodPost),
+			)
+
+			var verified atomic.Bool
+			var postVerifyReads atomic.Int32
+			opts := recoveryOpts(t, door)
+			opts.Transport = deferred.SurfaceMCPHTTPListener
+			opts.PolicyHash = strings.Repeat("a", 64)
+			opts.ContractAgent = mcpLiveLockAgent
+			opts.ContractServer = mcpLiveLockServer
+			opts.ContractLoaderFn = func() *contractruntime.Loader {
+				if !verified.Load() {
+					return nil
+				}
+				// Read 1 after discovery is verifyDefinition's contractAtScan
+				// comparison; promote the denying upstream contract right after
+				// verifyDefinition returns definitionVerifyMatched.
+				if postVerifyReads.Add(1) == 1 {
+					return nil
+				}
+				return deny
+			}
+
+			gotReceipts := &allReceipts{}
+			var writer *v3.StreamWriter
+			var writerOpts v3.StreamWriterOptions
+			if useV3 {
+				writer, writerOpts = openMCPV3RegressionWriter(t, deferred.SurfaceMCPHTTPListener)
+				opts = opts.WithV3ReceiptWriter(writer)
+			} else {
+				emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, gotReceipts.observe)
+				opts.ReceiptEmitter = emitter
+			}
+
+			f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, _ *http.Request, frame MCPFrame, _ int) {
+				verified.Store(true)
+				discoveryList(w, frame, "["+recoveryDef+"]", "")
+			})
+			resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), principalControlToolCall(2, "echo", ""), nil)
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.lists.Load() != 1 || f.calls.Load() != 0 {
+				t.Fatalf("lists=%d calls=%d, want 1 and 0: %s", f.lists.Load(), f.calls.Load(), body)
+			}
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, http.StatusForbidden, body)
+			}
+			if !strings.Contains(string(body), "upstream URL blocked by live-lock contract") || strings.Contains(string(body), "definition_unverified") {
+				t.Fatalf("unexpected refusal body: %s", body)
+			}
+			data := decodeRPCError(t, string(body))
+			if got := data[mcpBlockReasonKey]; got != string(blockreason.ContractDefaultDeny) {
+				t.Fatalf("block_reason = %v, want %s", got, blockreason.ContractDefaultDeny)
+			}
+			if useV3 {
+				actions := verifiedMCPV3RegressionActions(t, writer, writerOpts)
+				foundRefusal := false
+				for _, a := range actions {
+					if a.Phase == "decision" && a.Method == methodToolsCall && a.Verdict == config.ActionAllow {
+						t.Fatalf("unexpected v3 allow receipt on contract-denied call: %+v", a)
+					}
+					if a.Phase == "decision" && a.Verdict == config.ActionBlock &&
+						a.Contract != nil && a.Contract.LiveVerdict == config.ActionBlock {
+						foundRefusal = true
+					}
+				}
+				if !foundRefusal {
+					t.Fatalf("missing v3 contract refusal receipt in %+v", actions)
+				}
+			} else {
+				recs := gotReceipts.snapshot()
+				if len(recs) != 2 ||
+					recs[0].DecisionPhase != receipt.DecisionPhaseIntent ||
+					recs[1].DecisionPhase != receipt.DecisionPhaseOutcome ||
+					recs[1].Verdict != config.ActionBlock ||
+					recs[1].Layer != mcpContractReceiptLayer {
+					t.Fatalf("expected intent closed by contract block outcome, got %+v", recs)
+				}
+			}
+		})
+	}
+
+	t.Run("single_rate_limit_slot_under_livelock", func(t *testing.T) {
+		door := newDoorFixture(t, config.MCPDoorJWT)
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+		sc, err := scanner.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sc.Close)
+
+		opts := recoveryOpts(t, door)
+		opts.Scanner = sc
+		var loaderPtr atomic.Pointer[contractruntime.Loader]
+		opts.ContractLoaderPtr = &loaderPtr
+		opts.ContractAgent = mcpLiveLockAgent
+		opts.ContractServer = mcpLiveLockServer
+
+		f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, _ *http.Request, frame MCPFrame, _ int) {
+			discoveryList(w, frame, "["+recoveryDef+"]", "")
+		})
+		// ModeShadow keeps hasLoader == true (running sc.ScanConnect and
+		// sc.ScanWithReservation) without refusing the test server's ephemeral port.
+		loaderPtr.Store(mcpLiveLockLoader(t, contractruntime.ModeShadow,
+			mcpCallableRule("r-echo", "echo", nil),
+		))
+
+		first := recoveryRPC(t, f, door, "a", principalControlToolCall(2, "echo", ""), nil)
+		if f.lists.Load() != 1 || f.calls.Load() != 1 || !strings.Contains(first, `"result"`) {
+			t.Fatalf("first recovered call failed under 1/min limit (double-charged?): lists=%d calls=%d body=%s", f.lists.Load(), f.calls.Load(), first)
+		}
+		second := recoveryRPC(t, f, door, "a", principalControlToolCall(3, "echo", ""), nil)
+		if f.calls.Load() != 1 || !strings.Contains(second, "upstream URL blocked by live-lock contract") {
+			t.Fatalf("second call did not enforce 1/min rate limit: calls=%d body=%s", f.calls.Load(), second)
+		}
+	})
 }

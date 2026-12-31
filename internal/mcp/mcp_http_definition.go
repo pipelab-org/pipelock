@@ -10,6 +10,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 type definitionVerifyOutcome uint8
@@ -19,6 +20,7 @@ const (
 	definitionVerifyMatched
 	definitionVerifyUnavailable
 	definitionVerifyUpstreamDenied
+	definitionVerifyKillSwitch
 )
 
 // A flight belongs to one authenticated listener state. Never cache a positive
@@ -102,6 +104,7 @@ func (d mcpContractDiscoveryRequest) verifyApproved(digest string) definitionVer
 func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *definitionFlight) definitionVerifyOutcome {
 	d.requireOriginal = true
 	var matched tools.ToolDef
+	found := false
 	remaining := transport.MaxLineSize
 	seen := make(map[string]bool)
 	cursors := make(map[string]bool)
@@ -124,20 +127,22 @@ func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *defi
 			return definitionVerifyMismatch
 		}
 		for _, def := range response.Result.Tools {
-			if seen[def.Name] || def.Name == "" {
+			normalized := normalize.ForMatching(def.Name)
+			if def.Name == "" || normalized == "" || seen[normalized] {
 				return definitionVerifyMismatch
 			}
-			seen[def.Name] = true
+			seen[normalized] = true
 			if def.Name == d.tool {
 				if !def.MatchesDefinition(f.digest) {
 					return definitionVerifyMismatch
 				}
 				matched = def
+				found = true
 			}
 		}
 		cursor = response.Result.Next
 		if cursor == nil {
-			if !seen[d.tool] {
+			if !found {
 				return definitionVerifyMismatch
 			}
 			if ctx.Err() != nil {
