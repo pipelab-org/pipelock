@@ -9,12 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -235,6 +237,66 @@ func TestShortenEncodedGapsFollowsTheDecoders(t *testing.T) {
 			t.Errorf("%q: %d of %d bytes left", unit, len(got), len(text))
 		}
 	}
+}
+
+// Go's HTML decoder keeps a numeric character reference in a 32-bit accumulator.
+// A value that does not fit in Unicode can wrap to a space or a control, and the
+// digits themselves can be a secret. Shortening must leave that reference in place.
+func TestShortenEncodedGapsKeepsOverflowingNumericSecrets(t *testing.T) {
+	card := "4000001827012618"
+	entity := "&#" + card + ";"
+	decoded := html.UnescapeString(entity)
+	r, size := utf8.DecodeRuneInString(decoded)
+	if size != len(decoded) || !opaqueGapRune(r) {
+		t.Fatalf("reference %q decodes to %q, which is not one ignored character", entity, decoded)
+	}
+	hexRef := "&#x100000020;"
+	if html.UnescapeString(hexRef) != " " {
+		t.Fatalf("hex reference decodes to %q", html.UnescapeString(hexRef))
+	}
+	units := []string{"%20", "%09", "&#32;", "=20", "&nbsp;", "&#x0a;"}
+	var parts []string
+	for n := 0; n < 80<<10; {
+		u := units[len(parts)%len(units)]
+		parts = append(parts, u)
+		n += len(u)
+	}
+	assemble := func(middle string) string {
+		var b strings.Builder
+		b.WriteString("left ")
+		for _, u := range parts[:len(parts)/2] {
+			b.WriteString(u)
+		}
+		b.WriteString(middle)
+		for _, u := range parts[len(parts)/2:] {
+			b.WriteString(u)
+		}
+		b.WriteString(" right")
+		return b.String()
+	}
+	s := cleanMemoScanner(t, nil)
+	check := func(name, middle string, wantCard bool) {
+		t.Helper()
+		text := assemble(middle)
+		got := shortenSectionGaps(text)
+		if !strings.Contains(got, middle) {
+			t.Fatalf("%s: shortened text dropped the reference (%d bytes to %d)", name, len(text), len(got))
+		}
+		if !wantCard {
+			return
+		}
+		if names := sectionNames(s.ScanTextForDLP(t.Context(), got)); !slices.Contains(names, "Credit Card Number") {
+			t.Fatalf("%s: scan after shortening found %v", name, names)
+		}
+	}
+	check("decimal", entity, true)
+	var enc strings.Builder
+	for i := 0; i < len(entity); i++ {
+		enc.WriteByte('%')
+		enc.WriteString(strings.ToUpper(hex.EncodeToString([]byte{entity[i]})))
+	}
+	check("percent", enc.String(), true)
+	check("hex", hexRef, false)
 }
 
 // An escape that is too long for one character is text, whatever it decodes to.

@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"regexp"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -368,11 +369,20 @@ func shortenEncodedGaps(text string) string {
 
 var gapBlockBreaks = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t")
 
+// longReference is a character reference with more digits than any character has.
+// The decoder lets the number overflow, so it can come out as a space, while the
+// digits are a card number or a key.
+var longReference = regexp.MustCompile(`&#(?:0*[1-9][0-9]{7}|[xX]0*[1-9a-fA-F][0-9a-fA-F]{6})`)
+
 // gapBlock reports whether a block of escapes stands for nothing but spaces and
 // characters that matching ignores.
 func gapBlock(block string) bool {
-	for range responseDecodeMaxDepth {
-		decoded := resolveEscapes(gapBlockBreaks.Replace(block))
+	for range responseDecodeMaxDepth * maxDecodeRounds {
+		prepared := prepareEscapes(gapBlockBreaks.Replace(block))
+		if longReference.MatchString(prepared) {
+			return false
+		}
+		decoded := resolveReferences(prepared)
 		if hasQuotedPrintable(decoded) {
 			decoded, _ = decodeQuotedPrintable(decoded, false)
 		}
