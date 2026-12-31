@@ -2019,7 +2019,7 @@ type FlightRecorder struct {
 	MaxEntriesPerFile           int                          `yaml:"max_entries_per_file"`                     // rotate files (default 10000)
 	FileMode                    os.FileMode                  `yaml:"file_mode" json:"-"`                       // evidence file permissions: 0600, 0640, or 0660 (default 0600)
 	RawEscrow                   bool                         `yaml:"raw_escrow"`                               // encrypted raw detail sidecar (default false)
-	EscrowPublicKey             string                       `yaml:"escrow_public_key"`                        // X25519 public key for raw escrow encryption
+	EscrowPublicKey             string                       `yaml:"escrow_public_key"`                        // Legacy X25519 hex or prefixed hybrid public key for raw escrow
 	SigningKeyPath              string                       `yaml:"signing_key_path"`                         // Ed25519 private key for checkpoint signing and action receipts
 	ReceiptGroupPriorSignerKeys []string                     `yaml:"receipt_group_prior_signer_keys" json:"-"` // explicitly trusted prior group signers for key rotation
 	RequireReceipts             bool                         `yaml:"require_receipts"`                         // fail closed when a required receipt cannot be emitted (default false)

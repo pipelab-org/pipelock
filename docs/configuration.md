@@ -4364,7 +4364,7 @@ dashboard_snapshot:
 | `receipt_group_prior_signer_keys` | `[]` | Lowercase hex Ed25519 public keys of explicitly trusted predecessor receipt groups after signing-key rotation. Set the retiring group's public key before starting a successor with a new signing key. An untrusted opening is rejected at startup. Applies to multi-chain receipt groups. |
 | `max_entries_per_file` | `10000` | Rotate to a new file after this many entries |
 | `raw_escrow` | `false` | Encrypt raw (pre-redaction) detail to sidecar files |
-| `escrow_public_key` | (required if raw_escrow) | X25519 public key (hex) for escrow encryption |
+| `escrow_public_key` | (required if raw_escrow) | 64-hex X25519 public key or `mlkem1024p384:HEX` hybrid public key. Key changes require a restart. See [raw escrow](guides/flight-recorder.md#raw-escrow). |
 | `completeness.heartbeat_interval` | `60s` | Restart-only interval for signed session heartbeat records. Must parse as a positive duration and be no more than 24h. |
 | `evidence_health.enabled` | `true` | Enable process-local evidence health monitoring and `/stats` evidence-health output. This does not grade an AEL artifact or gate traffic. |
 | `evidence_health.self_audit_interval` | `30s` | Evidence self-audit interval. Must be between 5s and 10m. |

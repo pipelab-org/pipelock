@@ -2586,7 +2586,7 @@ Key-free evidence capture:
 	cmd.Flags().StringVar(&adaptiveResetMLDSAPublicKeyFile, "adaptive-reset-authority-mldsa-public-key-file", "", "ML-DSA-87 public key file; when set, --adaptive-reset-file delegations need both signatures")
 	cmd.Flags().StringVar(&adaptiveResetTarget, "adaptive-reset-target", "", "stable target identity for --adaptive-reset-file delegations")
 	cmd.Flags().StringVar(&captureOutput, "capture-output", "", "directory for key-free evidence capture (evidence-*.jsonl); mirrors 'pipelock run --capture-output'")
-	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "X25519 public key (64 hex chars) to encrypt captured payload sidecars; requires --capture-output")
+	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "escrow public key (64-hex X25519 or mlkem1024p384:HEX) to encrypt captured payload sidecars; requires --capture-output")
 	cmd.Flags().BoolVar(&sandboxEnabled, "sandbox", false, "run child in sandbox (Landlock + network namespace on Linux, plus seccomp on linux/amd64)")
 	cmd.Flags().BoolVar(&childProxy, "child-proxy", false, "give a local unsandboxed child an authenticated Pipelock HTTP(S) proxy")
 	cmd.Flags().BoolVar(&sandboxStrict, "sandbox-strict", false, "strict sandbox: error on missing layers, private /dev/shm, block clone3 (implies --sandbox)")
