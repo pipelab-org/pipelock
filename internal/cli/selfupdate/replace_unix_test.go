@@ -78,13 +78,16 @@ func TestReplacementLockRefusesWhatIsNotItsFile(t *testing.T) {
 	}
 }
 
+// worldReadable is the wrong mode for a lock file.
+var worldReadable = os.FileMode(0o644)
+
 func TestReplacementLockRefusesHardLinkWithoutChmod(t *testing.T) {
 	target := writeTargetBinary(t, "OLD")
 	victim := filepath.Join(filepath.Dir(target), "victim")
 	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(victim, 0o644); err != nil {
+	if err := os.Chmod(victim, worldReadable); err != nil {
 		t.Fatal(err)
 	}
 	path := target + replacementSuffix + ".lock"
@@ -98,7 +101,7 @@ func TestReplacementLockRefusesHardLinkWithoutChmod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o644 {
+	if got := info.Mode().Perm(); got != worldReadable {
 		t.Fatalf("hard-linked victim perm = %#o, want 0644 (must not chmod)", got)
 	}
 }
@@ -110,7 +113,7 @@ func TestReplacementLockRefusesOtherOwnerAndSwappedFile(t *testing.T) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(path, 0o644); err != nil {
+		if err := os.Chmod(path, worldReadable); err != nil {
 			t.Fatal(err)
 		}
 		// Simulate a different effective UID (such as root opening a user's lock file).
@@ -126,7 +129,7 @@ func TestReplacementLockRefusesOtherOwnerAndSwappedFile(t *testing.T) {
 		if statErr != nil {
 			t.Fatal(statErr)
 		}
-		if got := info.Mode().Perm(); got != 0o644 {
+		if got := info.Mode().Perm(); got != worldReadable {
 			t.Fatalf("other user's file perm = %#o, want 0644 (must not chmod)", got)
 		}
 	})
@@ -183,7 +186,7 @@ func TestReplacementLockRefusesOtherOwnerAndSwappedFile(t *testing.T) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(path, 0o644); err != nil {
+		if err := os.Chmod(path, worldReadable); err != nil {
 			t.Fatal(err)
 		}
 		unlock, err := acquireReplacementLock(target)
