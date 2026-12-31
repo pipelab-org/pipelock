@@ -215,6 +215,70 @@ func TestRevokedKeysStopSigningGeneratingAndVerifying(t *testing.T) {
 	}
 }
 
+// Even if release.json omits a key from revoked_keys (for example a stale draft
+// manifest or one signed by a stolen key), the compiled-in revoked_keys.txt must
+// still refuse verification, keyring inclusion, and signing.
+func TestEmbeddedRevokedKeysApplyWhenManifestOmitsThem(t *testing.T) {
+	original := revokedKeysText
+	t.Cleanup(func() { revokedKeysText = original })
+
+	withdrawn, kept := genMLDSA(t), genMLDSA(t)
+	// Generate and sign BEFORE adding the key to revoked_keys.txt so the
+	// manifest's own revoked_keys list does not contain it.
+	revokedKeysText = "# none\n"
+	dist, ed := buildDist(t, true)
+	if err := signMLDSA(dist, withdrawn.private); err != nil {
+		t.Fatal(err)
+	}
+	if err := signMLDSA(dist, kept.private); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now withdraw the ML-DSA key in embedded revoked_keys.txt.
+	revokedKeysText = original + withdrawn.id + "\n"
+	if _, err := verifyBoth(dist, ed, withdrawn.public); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("verify accepted embedded-revoked ML-DSA signer: %v", err)
+	}
+	if _, err := verifyBoth(dist, ed, kept.public+","+withdrawn.public); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("verify accepted keyring containing embedded-revoked ML-DSA key: %v", err)
+	}
+	if err := signMLDSA(dist, withdrawn.private); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("sign-mldsa accepted embedded-revoked key: %v", err)
+	}
+	if err := run([]string{"-prepare-signing", t.TempDir(), "-dist", dist, "-mldsa-public-hex", withdrawn.public}, ioDiscard{}, ioDiscard{}); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("prepare-signing accepted embedded-revoked ML-DSA key: %v", err)
+	}
+	// A manifest signed only by kept key and verified with only kept key still succeeds.
+	if _, err := verifyBoth(dist, ed, kept.public); err != nil {
+		t.Fatalf("verify rejected valid non-revoked key: %v", err)
+	}
+
+	// Same for a withdrawn Ed25519 key omitted from release.json.
+	edID, err := releasetrust.PublicKeyID(ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedKeysText = original + edID + "\n"
+	if _, err := verifyBoth(dist, ed, kept.public); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("verify accepted embedded-revoked Ed25519 signer: %v", err)
+	}
+	if err := run([]string{"-sign-only", "-dist", dist, "-private-key-hex", strings.Repeat("5c", 32)}, ioDiscard{}, ioDiscard{}); !errors.Is(err, releasetrust.ErrKeyRevoked) {
+		t.Fatalf("sign-only accepted embedded-revoked Ed25519 key: %v", err)
+	}
+
+	// A damaged embedded revoked_keys.txt must fail closed on verify and sign.
+	revokedKeysText = "not-a-valid-key-id\n"
+	if _, err := verifyBoth(dist, ed, kept.public); err == nil {
+		t.Fatal("verify ignored malformed embedded revoked_keys.txt")
+	}
+	if err := signMLDSA(dist, kept.private); err == nil {
+		t.Fatal("sign-mldsa ignored malformed embedded revoked_keys.txt")
+	}
+	if err := run([]string{"-sign-only", "-dist", dist, "-private-key-hex", strings.Repeat("5c", 32)}, ioDiscard{}, ioDiscard{}); err == nil {
+		t.Fatal("sign-only ignored malformed embedded revoked_keys.txt")
+	}
+}
+
 func TestCommittedRevokedKeysAreValid(t *testing.T) {
 	if err := releasetrust.ValidateRevokedKeys(parseRevokedKeys(revokedKeysText)); err != nil {
 		t.Fatal(err)
