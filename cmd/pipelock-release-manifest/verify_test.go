@@ -22,7 +22,7 @@ func buildDist(t *testing.T, sign bool) (string, string) {
 	t.Helper()
 	dist := t.TempDir()
 	archiveName := "pipelock_3.9.9_linux_amd64.tar.gz"
-	archive := []byte("fake archive bytes")
+	archive := releaseArchive(t, archiveName, "fake executable")
 	if err := os.WriteFile(filepath.Join(dist, archiveName), archive, 0o600); err != nil {
 		t.Fatalf("write archive: %v", err)
 	}

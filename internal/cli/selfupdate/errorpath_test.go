@@ -209,9 +209,12 @@ func TestInstallBinary_BackupFails(t *testing.T) {
 	dir := t.TempDir()
 	// target's source file is missing so the backup copy (copyFile target->bak) fails.
 	target := filepath.Join(dir, "pipelock") // does not exist
-	_, err := installBinary(target, filepath.Join(dir, "tmp"))
+	backupPath, err := installBinary(target, filepath.Join(dir, "tmp"))
 	if err == nil {
 		t.Fatal("expected backup failure")
+	}
+	if backupPath != "" {
+		t.Fatalf("expected empty backup path on backup failure, got %q", backupPath)
 	}
 	if !strings.Contains(err.Error(), "backing up") {
 		t.Fatalf("expected backup error, got %v", err)
@@ -229,9 +232,12 @@ func TestInstallBinary_RestoreOnRenameFailure(t *testing.T) {
 	if err := os.Mkdir(tmpDir, 0o755); err != nil { // #nosec G301 -- test fixture directory
 		t.Fatalf("mkdir: %v", err)
 	}
-	_, err := installBinary(target, tmpDir)
+	backupPath, err := installBinary(target, tmpDir)
 	if err == nil {
 		t.Fatal("expected rename failure")
+	}
+	if backupPath != target+backupSuffix {
+		t.Fatalf("backupPath = %q, want %q", backupPath, target+backupSuffix)
 	}
 	// After failed rename, target restored to ORIGINAL from backup.
 	if string(readT(target)) != "ORIGINAL" {

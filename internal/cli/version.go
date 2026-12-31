@@ -10,6 +10,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/release"
 )
 
+// compiledMLDSAKeys is a variable so tests don't depend on which keys are listed.
+var compiledMLDSAKeys = release.MLDSAKeyringFor
+
 func versionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
@@ -37,6 +40,12 @@ When building with plain "go build", default values are shown.`,
 				cmd.Println("  release verification: unavailable (no embedded keys)")
 			default:
 				cmd.Println("  release verification: available (embedded keyring)")
+			}
+			switch count, err := release.CheckMLDSAKeyring(compiledMLDSAKeys(cliutil.Version)); {
+			case err != nil:
+				cmd.Println("  post-quantum release signature: unavailable (invalid embedded keyring), so updates are refused")
+			case count > 0:
+				cmd.Println("  post-quantum release signature: required (ML-DSA-87)")
 			}
 		},
 	}

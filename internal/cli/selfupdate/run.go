@@ -4,13 +4,17 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"filippo.io/mldsa"
 
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
@@ -101,6 +105,10 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
+	state, err := o.loadTrust()
+	if err != nil {
+		return nil, err
+	}
 	rel, err := o.fetchRelease(ctx)
 	if err != nil {
 		return nil, err
@@ -110,6 +118,12 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 		LatestVersion:   rel.TagName,
 		TargetPath:      o.TargetPath,
 		UpdateAvailable: isNewer(o.CurrentVersion, rel.TagName),
+	}
+	if st.UpdateAvailable {
+		if err := o.checkFloor(state, rel.TagName); err != nil {
+			st.UpdateAvailable = false
+			return st, err
+		}
 	}
 	return st, nil
 }
@@ -124,6 +138,10 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 // calling Run; Run itself always proceeds (it is the "yes" path).
 func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
+		return nil, err
+	}
+	state, err := o.loadTrust()
+	if err != nil {
 		return nil, err
 	}
 	rel, err := o.fetchRelease(ctx)
@@ -141,6 +159,10 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// Nothing to do unless pinned to a specific version or genuinely newer.
 	if !st.UpdateAvailable && o.TargetVersion == "" {
 		return st, ErrUpToDate
+	}
+	if err := o.checkFloor(state, rel.TagName); err != nil {
+		st.UpdateAvailable = false
+		return st, err
 	}
 
 	if o.confirmedVersion != "" && rel.TagName != o.confirmedVersion {
@@ -175,11 +197,20 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 		return st, fmt.Errorf("%w: resolving release manifest signature: %w", ErrSignatureVerify, err)
 	}
 
+	var manifestMLDSAURL string
+	if o.requiresMLDSA() {
+		if manifestMLDSAURL, err = assetURL(rel, releasetrust.ManifestMLDSASigFile); err != nil {
+			return st, fmt.Errorf("%w: %s doesn't carry the ML-DSA signature this build requires. "+
+				"To go back to a release from before both signatures were required, use --rollback or install it manually: %w",
+				ErrSignatureVerify, rel.TagName, err)
+		}
+	}
+
 	// Stage checksums + signature material in the target directory's tempdir so
 	// cosign can read them by path and the extracted binary lands on the same FS.
 	dir := filepath.Dir(o.TargetPath)
 
-	// --- 1. release.json native Ed25519 authenticity (mandatory fail-closed) ---
+	// --- 1. release.json native authenticity (mandatory fail-closed) ---
 	manifestData, err := o.httpGet(ctx, manifestURL)
 	if err != nil {
 		return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestFile, err)
@@ -188,9 +219,15 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err != nil {
 		return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestSigFile, err)
 	}
-	verification, err := releasetrust.VerifyManifest(manifestData, manifestSig, o.keyringFor(rel.TagName))
+	var manifestMLDSASig []byte
+	if o.requiresMLDSA() {
+		if manifestMLDSASig, err = o.httpGet(ctx, manifestMLDSAURL); err != nil {
+			return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestMLDSASigFile, err)
+		}
+	}
+	verification, err := o.trustFor(rel.TagName, state).Verify(manifestData, manifestSig, manifestMLDSASig)
 	if err != nil {
-		if errors.Is(err, releasetrust.ErrNoReleaseKey) {
+		if errors.Is(err, releasetrust.ErrNoReleaseKey) && strings.TrimSpace(o.ReleaseKeyringHex) == "" {
 			err = fmt.Errorf("%w: this binary has no embedded release verification keys; "+
 				"install an official release, or update manually after verifying the release archive "+
 				"(https://github.com/pipelab-org/pipelock#quick-start)", err)
@@ -199,6 +236,14 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	if verification.Manifest.Tag != rel.TagName {
 		return st, fmt.Errorf("%w: release metadata tag %q does not match manifest tag %q", ErrSignatureVerify, rel.TagName, verification.Manifest.Tag)
+	}
+	// Save withdrawals as soon as the release proves them. They hold even if a
+	// later step fails, and a rollback can't lose what was never written.
+	if err := o.saveRevocations(verification.Manifest, manifestData, manifestSig, manifestMLDSASig); err != nil {
+		if errors.Is(err, ErrOlderThanAccepted) {
+			st.UpdateAvailable = false
+		}
+		return st, err
 	}
 	assetMeta, err := releasetrust.FindAsset(verification.Manifest, asset, o.GOOS, o.GOARCH, archiveBinaryName(o.GOOS))
 	if err != nil {
@@ -220,6 +265,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	st.SignatureSkipped = false
 	st.SignatureVerified = true
+	st.MLDSAVerified = verification.MLDSAKeyID != ""
 
 	// --- 4. download archive + exact checksum match ---
 	archive, err := o.httpGet(ctx, archiveURL)
@@ -246,13 +292,39 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// The replacement helper owns restoration if installation fails.
 
 	// --- 6. back up current + platform replacement ---
-	backup, err := installBinary(o.TargetPath, tmpPath)
+	// Hold the replacement lock across the last trust check, the binary swap and
+	// the floor write, so another update can't change the trust in between.
+	unlock, err := acquireReplacementLock(o.TargetPath)
 	if err != nil {
 		_ = removeQuiet(tmpPath)
 		return st, err
 	}
+	defer unlock()
+
+	backup, err := installBinaryLocked(o.TargetPath, tmpPath, func() error {
+		// Another update may have finished during the download. Its newer version
+		// or withdrawn keys apply to this one too.
+		if err := o.reverifyUnderLock(rel.TagName, manifestData, manifestSig, manifestMLDSASig); err != nil {
+			return err
+		}
+		// Save the running version first. An interrupted --version downgrade must
+		// not leave an older binary that has forgotten it.
+		return o.learnTrust(newerTag("", o.CurrentVersion), nil)
+	})
+	if err != nil {
+		_ = removeQuiet(tmpPath)
+		if errors.Is(err, ErrOlderThanAccepted) {
+			st.UpdateAvailable = false
+		}
+		return st, err
+	}
 	st.BackupPath = backup
 	st.Applied = true
+	// Only an installed release raises the floor. A failure here is worth a
+	// warning, not a report that the update failed.
+	if err := o.learnTrust(newerTag("", rel.TagName), revocationsFrom(verification.Manifest)); err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: %s is installed, but its version wasn't saved for use after a rollback: %v\n", rel.TagName, err)
+	}
 
 	// Warn when the installed version predates the "update" command. The
 	// downgraded binary has no "pipelock update --rollback" so the operator
@@ -266,6 +338,40 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 
 	return st, nil
+}
+
+// reverifyUnderLock reloads the saved trust under the replacement lock and
+// confirms the release still clears both the version floor and any newly
+// withdrawn keys before trust or the binary changes.
+func (o *Options) reverifyUnderLock(tag string, manifestData, manifestSig, manifestMLDSASig []byte) error {
+	current, err := o.loadTrust()
+	if err != nil {
+		return err
+	}
+	if err := o.checkFloor(current, tag); err != nil {
+		return err
+	}
+	if _, err := o.trustFor(tag, current).Verify(manifestData, manifestSig, manifestMLDSASig); err != nil {
+		return fmt.Errorf("%w: native release manifest: %w", ErrSignatureVerify, err)
+	}
+	return nil
+}
+
+// saveRevocations records the keys a verified release withdraws.
+func (o *Options) saveRevocations(m releasetrust.Manifest, manifestData, manifestSig, manifestMLDSASig []byte) error {
+	revoked := revocationsFrom(m)
+	if len(revoked) == 0 || !o.requiresMLDSA() {
+		return nil
+	}
+	unlock, err := acquireReplacementLock(o.TargetPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := o.reverifyUnderLock(m.Tag, manifestData, manifestSig, manifestMLDSASig); err != nil {
+		return err
+	}
+	return o.learnTrust("", revoked)
 }
 
 // shellQuote single-quotes a path so the printed manual-recovery command is
@@ -288,13 +394,56 @@ func (o *Options) Rollback(_ context.Context) (*Status, error) {
 	if err := checkWritable(o.TargetPath); err != nil {
 		return st, err
 	}
-	backup, err := rollback(o.TargetPath)
+	unlock, err := acquireReplacementLock(o.TargetPath)
+	if err != nil {
+		return st, err
+	}
+	defer unlock()
+	backup, err := rollbackLocked(o.TargetPath)
 	if err != nil {
 		return st, err
 	}
 	st.BackupPath = backup
 	st.Applied = true
+	// Rollback is the recovery path, so trouble with the record never blocks it.
+	if err := o.learnTrust(o.CurrentVersion, nil); err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", err)
+	}
+	if o.requiresMLDSA() && !o.targetHoldsMLDSAKey() {
+		_, _ = fmt.Fprintln(o.Stderr, "warning: the restored binary may be from before both release signatures were required. "+
+			"If so, its next update checks only the Ed25519 signature.")
+	}
 	return st, nil
+}
+
+// targetHoldsMLDSAKey reports whether the installed file contains one of this
+// build's ML-DSA keys. A build that requires both signatures carries its keys as
+// plain text, and the saved record can't tell which build a backup holds.
+// Only a full public key counts. The damaged-key sentinel is the word "invalid",
+// and that word also appears in an ordinary binary that has no ML-DSA key.
+func (o *Options) targetHoldsMLDSAKey() bool {
+	data, err := os.ReadFile(o.TargetPath)
+	if err != nil {
+		return false
+	}
+	for key := range strings.SplitSeq(o.ReleaseMLDSAKeyringHex, ",") {
+		key = strings.TrimSpace(key)
+		if !mldsaPublicKeyText(key) {
+			continue
+		}
+		if bytes.Contains(data, []byte(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+func mldsaPublicKeyText(key string) bool {
+	if len(key) != hex.EncodedLen(mldsa.MLDSA87PublicKeySize) {
+		return false
+	}
+	_, err := hex.DecodeString(key)
+	return err == nil
 }
 
 // stageAndVerifySignature writes checksums.txt (+ .sig + .pem if present) into
