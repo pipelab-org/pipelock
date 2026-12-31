@@ -1086,10 +1086,13 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 		live, backup *inventory
 		traversal    []string
 		inject       func(*installEnv)
+		wantApplied  bool
+		wantErr      string
 	}{
 		{
 			name: "restore missing inventory", backup: &inventory{Operator: first},
 			traversal: []string{first}, inject: renameLive,
+			wantErr: "restore earlier evidence ACL inventory",
 		},
 		{
 			name: "inspect backup of missing inventory", backup: &inventory{Operator: first},
@@ -1102,6 +1105,7 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 					return lstat(path)
 				}
 			},
+			wantErr: "stat evidence ACL inventory backup",
 		},
 		{
 			name: "read inventory", live: &inventory{Operator: first},
@@ -1110,6 +1114,7 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 		{
 			name: "read earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
 			traversal: []string{first, replacement}, inject: failRead(".bak", fault),
+			wantErr: "read earlier evidence ACL inventory",
 		},
 		{
 			name: "revoke abandoned operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
@@ -1121,14 +1126,17 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 					return realRunCommand(ctx, name, args...)
 				}
 			},
+			wantErr: "finish interrupted change of operator",
 		},
 		{
 			name: "restore earlier inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
 			traversal: []string{first, replacement}, inject: renameLive,
+			wantErr: "restore earlier evidence ACL inventory",
 		},
 		{
 			name: "clear stale entries of earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
 			traversal: []string{replacement}, inject: logACL(always),
+			wantErr: "finish earlier operator log permission cleanup",
 		},
 		{
 			name: "clear unconfirmed grant in restored inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first, PendingLogGrant: true},
@@ -1136,10 +1144,12 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 				inv, err := loadEvidenceACLInventory(env)
 				return err == nil && inv.Operator == first
 			}),
+			wantErr: "finish prior log permission cleanup",
 		},
 		{
 			name: "remove replaced operator", live: &inventory{Operator: first},
 			traversal: []string{first}, inject: logACL(always),
+			wantApplied: true, wantErr: "remove prior operator log access",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1174,8 +1184,9 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 			tc.inject(env)
 			setup := stepGrantEvidenceACLs()
 			applied, err := setup.apply(t.Context(), env)
-			if !errors.Is(err, fault) {
-				t.Fatalf("setup = (%t, %v), want the injected failure", applied, err)
+			matchesErr := errors.Is(err, fault) && ((tc.wantErr == "" && err.Error() == fault.Error()) || (tc.wantErr != "" && strings.Contains(err.Error(), tc.wantErr)))
+			if applied != tc.wantApplied || !matchesErr {
+				t.Fatalf("setup = (%t, %v), want (applied=%t, wantErr=%q, fault=%v)", applied, err, tc.wantApplied, tc.wantErr, fault)
 			}
 			env.runCmd, env.runViewerACL, env.lstat, env.readFile, env.rename = healthy.runCmd, healthy.runViewerACL, healthy.lstat, healthy.readFile, healthy.rename
 			if applied {
@@ -1268,14 +1279,16 @@ func TestOperatorLogRestoreRefusesReplacedFile(t *testing.T) {
 }
 
 func TestOpenLogACLTargetRefusesSpecialFiles(t *testing.T) {
-	pipe := filepath.Join(logAccessFixture(t).logsDir(), "pipe")
+	pipe := filepath.Join(writableSymlinkFreeDir(t), "pipe")
 	if err := unix.Mkfifo(pipe, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f, err := openLogACLTarget(pipe)
-	if err == nil {
+	if f != nil {
 		_ = f.Close()
-		t.Fatal("opened a named pipe as a log")
+	}
+	if err == nil || !strings.Contains(err.Error(), "expected a directory or a regular file") {
+		t.Fatalf("openLogACLTarget(%q) = %v, want regular-file or directory refusal", pipe, err)
 	}
 }
 
