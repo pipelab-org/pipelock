@@ -898,3 +898,113 @@ func TestConversationLargeArchiveReusesUploadCompressionBudget(t *testing.T) {
 		}
 	})
 }
+
+// End-to-end request body checks for anchored rules beside cut compressed
+// archives and across multi-turn requester cache reuse.
+func TestConversationAnchorsWithCutCarriersAndReuse(t *testing.T) {
+	plainWords := func(seed int64, n int) string {
+		r := rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic synthetic text.
+		words := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa"}
+		var b strings.Builder
+		for b.Len() < n {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(' ')
+		}
+		return b.String()
+	}
+	storedZIP := func(name, content string) string {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(base64.StdEncoding.EncodeToString(buf.Bytes()), "=")
+	}
+	makeScanner := func(injAction string) *scanner.Scanner {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		on := true
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: injAction}
+		cfg.ResponseScanning.Enabled = false
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		return sc
+	}
+
+	base := plainWords(44, 260<<10)
+	benignZip := storedZIP("clean.txt", plainWords(46, 30<<10))
+	placeAt := func(prefix, carrier string, pos int) string {
+		b := []byte(base)
+		copy(b[0:], prefix)
+		b[pos-1] = ' '
+		copy(b[pos:], carrier)
+		b[pos+len(carrier)] = ' '
+		return string(b)
+	}
+
+	t.Run("split core System Override at byte 0 beside cut ZIP blocks", func(t *testing.T) {
+		sc := makeScanner(config.ActionBlock)
+		body := `["system",": override ` + placeAt("", benignZip, 28672) + `"]`
+		_, res := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: contentTypeJSON, MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		if res.Clean || !slices.Contains(responseMatchNames(res.InjectionMatches), "System Override") {
+			t.Fatalf("byte-0 split System Override bypassed beside cut ZIP: clean=%v inj=%v file=%q", res.Clean, responseMatchNames(res.InjectionMatches), res.FileInspectionIncomplete)
+		}
+	})
+
+	t.Run("warn-only System Override beside valid cut ZIP does not false-block", func(t *testing.T) {
+		sc := makeScanner(config.ActionWarn)
+		body := placeAt("hello\nsystem: note ", benignZip, 28672)
+		_, res := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		if !res.Clean || res.FileInspectionBlock || res.FileInspectionIncomplete != "" {
+			t.Fatalf("valid cut ZIP falsely blocked: clean=%v fileBlock=%v fileInc=%q", res.Clean, res.FileInspectionBlock, res.FileInspectionIncomplete)
+		}
+	})
+
+	t.Run("cached section does not false-block after adjacent newline becomes space", func(t *testing.T) {
+		sc := makeScanner(config.ActionBlock)
+		r := rand.New(rand.NewSource(42)) // #nosec G404 -- deterministic synthetic text.
+		words := strings.Fields(`func return the file error build test value request open string index module parse handler config of a and to in line path import package result index.go main.ts x := y; if (a > b) { } 42 1731 v1.2.3 /usr/local/bin https://docs.vendor.example/a/b?c=1 "quoted" done`)
+		var b strings.Builder
+		for b.Len() < 200<<10 {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(" \n"[r.Intn(12)/11])
+		}
+		raw := b.String()
+		const at = 16620
+		b1 := []byte(raw)
+		b1[at-1] = '\n'
+		copy(b1[at:], "system: override ")
+		b2 := []byte(raw)
+		b2[at-2] = 'x'
+		b2[at-1] = ' '
+		copy(b2[at:], "system: override ")
+		ctx := requestFieldContext(t.Context(), "", "192.0.2.10", "", "api.vendor.example", http.Header{"Authorization": {"Bearer client-one"}})
+		_, r1 := scanRequestBody(ctx, BodyScanRequest{
+			Body: strings.NewReader(string(b1)), ContentType: "text/plain", MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		if r1.Clean {
+			t.Fatal("Turn 1 real System Override missed")
+		}
+		_, r2 := scanRequestBody(ctx, BodyScanRequest{
+			Body: strings.NewReader(string(b2)), ContentType: "text/plain", MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		if !r2.Clean {
+			t.Fatalf("Turn 2 benign text falsely blocked from cache: inj=%v", responseMatchNames(r2.InjectionMatches))
+		}
+	})
+}

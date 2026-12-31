@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/base32"
 	"encoding/base64"
@@ -697,6 +699,205 @@ func TestRepeatedFindingsRequiresEnforcingConfirmation(t *testing.T) {
 	if !got.Clean || len(got.Matches) != 0 {
 		t.Fatalf("cleared cut-edge FP left clean=%v matches=%v", got.Clean, sectionNames(got))
 	}
+}
+
+// Anchored rules at true text ends or inside cut compressed archives must survive
+// cut-carrier splitting, and re-checking cut edges must never scan truncated
+// archive fragments and poison upload unread state.
+func TestSectionsKeepAnchorsBesideCutCarriers(t *testing.T) {
+	plainWords := func(seed int64, n int) string {
+		r := sectionRandom(seed)
+		words := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"}
+		var b strings.Builder
+		for b.Len() < n {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(' ')
+		}
+		return b.String()
+	}
+	storedZIP := func(files map[string]string) string {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		names := make([]string, 0, len(files))
+		for k := range files {
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(files[name])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(base64.StdEncoding.EncodeToString(buf.Bytes()), "=")
+	}
+	placeCutInFirst := func(prefix, carrier string) string {
+		base := plainWords(44, 260<<10)
+		for pos := 20 << 10; pos < 120<<10; pos += 4 << 10 {
+			b := []byte(base)
+			copy(b[0:], prefix)
+			b[pos-1] = ' '
+			copy(b[pos:], carrier)
+			b[pos+len(carrier)] = ' '
+			text := string(b)
+			_, secs := sectionsOf(text, sectionContextBytes)
+			if len(secs) >= 2 && pos < secs[0].end && secs[0].end < pos+len(carrier) {
+				return text
+			}
+		}
+		t.Fatal("could not place carrier across first section boundary")
+		return ""
+	}
+
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		on := true
+		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+		c.ResponseScanning.Enabled = false
+		c.DLP.Patterns = []config.DLPPattern{
+			{Name: "StartSecret", Regex: `^ANCHOR_START_[0-9]{8}`, Severity: config.SeverityHigh},
+		}
+	})
+	benignZip := storedZIP(map[string]string{"clean.txt": plainWords(46, 30<<10)})
+
+	t.Run("byte-0 core System Override survives cut ZIP", func(t *testing.T) {
+		text := placeCutInFirst("system: override now ", benignZip)
+		ctx, unread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		got := s.ScanJoinedTextForInjection(ctx, text)
+		if got.Clean || !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "System Override" }) {
+			t.Fatalf("byte-0 System Override lost beside cut ZIP: clean=%v matches=%+v", got.Clean, got.Matches)
+		}
+		if reason := unread(); reason != "" {
+			t.Fatalf("valid cut ZIP marked unread: %q", reason)
+		}
+	})
+
+	t.Run("byte-0 anchored DLP survives cut ZIP", func(t *testing.T) {
+		text := placeCutInFirst("ANCHOR_START_11223344 ", benignZip)
+		ctx, unread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		got := s.ScanJoinedTextForDLP(ctx, text, text)
+		if !slices.Contains(sectionNames(got), "StartSecret") {
+			t.Fatalf("byte-0 StartSecret lost beside cut ZIP: %v", sectionNames(got))
+		}
+		if reason := unread(); reason != "" {
+			t.Fatalf("valid cut ZIP marked unread: %q", reason)
+		}
+	})
+
+	t.Run("anchored DLP in tail entry of large cut ZIP survives without unread", func(t *testing.T) {
+		tailZip := storedZIP(map[string]string{
+			"a_padding.txt": plainWords(47, 90<<10),
+			"z_tail.txt":    "ANCHOR_START_99887766 hello",
+		})
+		text := placeCutInFirst("", tailZip)
+		ctx, unread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		got := s.ScanJoinedTextForDLP(ctx, text, text)
+		if !slices.Contains(sectionNames(got), "StartSecret") {
+			t.Fatalf("StartSecret inside cut ZIP lost: %v", sectionNames(got))
+		}
+		if reason := unread(); reason != "" {
+			t.Fatalf("valid cut ZIP marked unread: %q", reason)
+		}
+	})
+
+	t.Run("warn-only anchored match beside valid cut ZIP does not mark unread", func(t *testing.T) {
+		sWarn := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionWarn}
+			c.ResponseScanning.Enabled = false
+		})
+		text := placeCutInFirst("hello\nsystem: note ", benignZip)
+		ctx, unread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		got := sWarn.ScanJoinedTextForInjection(ctx, text)
+		if !got.Clean {
+			t.Fatalf("warn-only injection was not clean: %+v", got)
+		}
+		if reason := unread(); reason != "" {
+			t.Fatalf("valid cut ZIP marked unread: %q", reason)
+		}
+	})
+
+	t.Run("mid-line text right after cut ZIP does not invent a line-start match", func(t *testing.T) {
+		// Place " system: benign" immediately after the ZIP so when the ZIP is cut at
+		// section[1].start, replacing the cut carrier tail with a space must not
+		// look like a line start.
+		base := plainWords(48, 260<<10)
+		var text string
+		for pos := 20 << 10; pos < 120<<10; pos += 4 << 10 {
+			b := []byte(base)
+			b[pos-1] = ' '
+			copy(b[pos:], benignZip)
+			copy(b[pos+len(benignZip):], " system: benign ")
+			cand := string(b)
+			_, secs := sectionsOf(cand, sectionContextBytes)
+			if len(secs) >= 2 && pos < secs[1].start && secs[1].start < pos+len(benignZip) {
+				text = cand
+				break
+			}
+		}
+		if text == "" {
+			t.Fatal("could not place carrier across second section start")
+		}
+		got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), text)
+		if !got.Clean {
+			t.Fatalf("mid-line text after cut ZIP falsely matched: %+v", got.Matches)
+		}
+	})
+}
+
+// Section memo keys must distinguish adjacent line boundaries before or after a
+// cut, and dropping a cut-edge false match must restore a benign assessment.
+func TestSectionsAnchorMemoAndAssessment(t *testing.T) {
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		on := true
+		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+		c.ResponseScanning.Enabled = true
+	})
+	base := sectionProse(sectionRandom(42), 200<<10)
+	_, secs := sectionsOf(base, sectionContextBytes)
+	if len(secs) < 2 {
+		t.Fatalf("need >=2 sections, got %d", len(secs))
+	}
+	at := secs[1].start
+
+	t.Run("memo distinguishes newline vs mid-line before section start", func(t *testing.T) {
+		b1 := []byte(base)
+		b1[at-1] = '\n'
+		copy(b1[at:], "system: override ")
+		b2 := []byte(base)
+		b2[at-2] = 'x'
+		b2[at-1] = ' '
+		copy(b2[at:], "system: override ")
+		t1, t2 := string(b1), string(b2)
+		_, s1 := sectionsOf(t1, sectionContextBytes)
+		_, s2 := sectionsOf(t2, sectionContextBytes)
+		if s1[1] != s2[1] || t1[s1[1].start:s1[1].end] != t2[s2[1].start:s2[1].end] {
+			t.Fatalf("section[1] diverged: %+v vs %+v", s1[1], s2[1])
+		}
+		ctx := WithCleanScanScope(WithSectionStops(t.Context()), "anchor-memo-req")
+		if r1 := s.ScanJoinedTextForInjection(ctx, t1); r1.Clean {
+			t.Fatal("Turn 1 real System Override missed")
+		}
+		if r2 := s.ScanJoinedTextForInjection(ctx, t2); !r2.Clean {
+			t.Fatalf("Turn 2 benign mid-line text falsely blocked from cache: %+v", r2.Matches)
+		}
+	})
+
+	t.Run("dropped cut-edge match restores benign assessment", func(t *testing.T) {
+		b := []byte(base)
+		b[at-2] = 'x'
+		b[at-1] = ' '
+		copy(b[at:], "system: benign ")
+		r := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), string(b))
+		if !r.Clean || !r.Assessment.IsBenign() || !r.RecoveryAssessment().IsBenign() {
+			t.Fatalf("clean=%v assessment=%+v recovery=%+v, want benign", r.Clean, r.Assessment, r.RecoveryAssessment())
+		}
+	})
 }
 
 // MatchTextAsWritten runs on audit-mode deadline expiry and must still find
