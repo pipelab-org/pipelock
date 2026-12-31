@@ -52,9 +52,10 @@ const (
 	// sectionStopBytes is the shortest string left out after that many. A shorter one
 	// is quick to read whatever it holds.
 	sectionStopBytes = 256
-	// sectionPhase is a multiple of the group length of every codec: 8 characters
-	// of base32, 4 of base64, 3 of a percent escape and 2 of hex.
-	sectionPhase = 24
+	// sectionPhase is a multiple of the group length of every codec through nested
+	// layers: 4^3 for three layers of base64, 8^2 for two layers of base32, 2^4 for
+	// four layers of hex, and 3 for percent escapes (LCM = 192).
+	sectionPhase = 192
 	// sectionRunBytes is the length from which an encoded run may be cut.
 	sectionRunBytes = 4 << 10
 	// sectionSecretFactor covers what encoding adds to a known secret.
@@ -181,6 +182,7 @@ func (t *sectionText) places() []sectionCut {
 		places []sectionCut
 		hash   uint64
 		run    int
+		inUTF8 bool
 	)
 	text := t.text
 	for i := range len(text) {
@@ -192,11 +194,22 @@ func (t *sectionText) places() []sectionCut {
 				t.runs = append(t.runs, textSection{run, i})
 			}
 			run = i + 1
+			inUTF8 = false
 			if rank&15 == 0 {
 				places = append(places, sectionCut{run, rank | 1<<63}) // better than inside one
 			}
-		} else if rank&15 == 0 && i-run >= sectionRunBytes && (i-run)%sectionPhase == 0 && utf8.RuneStart(text[i]) {
-			places = append(places, sectionCut{i, rank})
+		} else {
+			isUTF8 := c >= utf8.RuneSelf
+			if i > run && isUTF8 != inUTF8 {
+				if i-run >= sectionRunBytes {
+					t.runs = append(t.runs, textSection{run, i})
+				}
+				run = i
+			}
+			inUTF8 = isUTF8
+			if i-run >= sectionRunBytes && (i-run)%sectionPhase == 0 && utf8.RuneStart(text[i]) {
+				places = append(places, sectionCut{i, rank})
+			}
 		}
 	}
 	if len(text)-run >= sectionRunBytes {
@@ -646,6 +659,11 @@ const sectionMargin = 4 << 10
 // limited is what a scan of the section found that has just reached the limit, if
 // there was one.
 func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at textSection, asText, asCards bool, opts textDLPOptions, stops *sectionCounts, limited *TextDLPResult) TextDLPResult {
+	res, _ := s.scanDLPSectionOwn(ctx, whole, at, asText, asCards, opts, stops, limited)
+	return res
+}
+
+func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at textSection, asText, asCards bool, opts textDLPOptions, stops *sectionCounts, limited *TextDLPResult) (TextDLPResult, bool) {
 	body := whole.text
 	section := body[at.start:at.end]
 	left, right := whole.before(at.start, sectionMargin), whole.after(at.end, sectionMargin)
@@ -660,14 +678,18 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if asCards {
 		variant |= sectionVariantCards
 	}
-	key, reuse := s.sectionKey(ctx, variant, body[left:at.start], section, body[at.end:right])
-	if reuse {
-		if known, ok := s.sectionResults.lookup(key); ok && ctx.Err() == nil {
-			return TextDLPResult{Matches: known.matches, InformationalMatches: known.informational}
+	var key cleanScanKey
+	reuse := false
+	if whole.copied == 0 {
+		key, reuse = s.sectionKey(ctx, variant, body[left:at.start], section, body[at.end:right])
+		if reuse {
+			if known, ok := s.sectionResults.lookup(key); ok && ctx.Err() == nil {
+				return TextDLPResult{Matches: known.matches, InformationalMatches: known.informational}, true
+			}
 		}
 	}
 	if stops.Load() >= sectionStops {
-		return TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
+		return TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}, false
 	}
 	var scan func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool)
 	scan = func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool) {
@@ -754,7 +776,8 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 			}
 			copies, settled := whole.copiesOf(ctx, sectionForDecode, false)
 			for _, body := range copies {
-				r := s.scanDLPSection(ctx, body, textSection{0, len(body.text)}, asText, asCards, opts, stops, nil)
+				r, copyOwn := s.scanDLPSectionOwn(ctx, body, textSection{0, len(body.text)}, asText, asCards, opts, stops, nil)
+				own = own && copyOwn
 				result.Incomplete = result.Incomplete || r.Incomplete
 				result.Matches = append(result.Matches, r.Matches...)
 				result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
@@ -777,7 +800,7 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if reuse && own {
 		s.rememberSection(ctx, key, result)
 	}
-	return result
+	return result, own
 }
 
 // rememberSection keeps the result of a scan that ran to its end. One that reached
@@ -1054,25 +1077,30 @@ func (s *Scanner) recallPhrases(ctx context.Context, key cleanScanKey, text stri
 }
 
 func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, at textSection, stops *sectionCounts, limited bool) ResponseScanResult {
+	res, _ := s.scanInjectionSectionOwn(ctx, whole, at, stops, limited)
+	return res
+}
+
+func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText, at textSection, stops *sectionCounts, limited bool) (ResponseScanResult, bool) {
 	section := whole.text[at.start:at.end]
 	scope, reuse := cleanScanContext(ctx)
-	reuse = reuse && scope.body == nil
+	reuse = reuse && scope.body == nil && whole.copied == 0
 	var key cleanScanKey
 	if reuse {
 		key = s.cleanFieldInjection.key(cleanScanSection, scope.requester, section)
 		if known, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
-			return known.result()
+			return known.result(), true
 		}
 	}
 	phraseKey := cleanScanKey{}
 	if reuse {
 		phraseKey = s.sectionPhrases.key(cleanScanSection, scope.requester, section)
 		if known, ok := s.recallPhrases(ctx, phraseKey, section); ok {
-			return known
+			return known, true
 		}
 	}
 	if stops.Load() >= sectionStops {
-		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
+		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, false
 	}
 	var scan func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool)
 	scan = func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool) {
@@ -1132,7 +1160,8 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 			copies, settled := whole.copiesOf(ctx, sectionForDecode, true)
 			decodedLimited := false
 			for _, body := range copies {
-				r := s.scanInjectionSection(ctx, body, textSection{0, len(body.text)}, stops, false)
+				r, copyOwn := s.scanInjectionSectionOwn(ctx, body, textSection{0, len(body.text)}, stops, false)
+				own = own && copyOwn
 				decodedLimited = decodedLimited || isInjectionDecodingLimit(r)
 				pieces = append(pieces, r)
 			}
@@ -1153,7 +1182,7 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 			s.rememberPhrases(phraseKey, section, result)
 		}
 	}
-	return result
+	return result, own
 }
 
 // mergeInjectionSections joins the results of sections that overlap. A phrase in

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -93,11 +94,6 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 			}
 		}
 		if wording {
-			// Text with percent escapes is also read as a form, in which a plus sign is
-			// a space. Shifted text begins with one too, so gaps of them go first.
-			if pctRounds > 0 && strings.Contains(cur, "+") {
-				cur = shortenMixedGaps(cur, '+')
-			}
 			if utf7 := injectionUTF7View(cur); utf7 != cur {
 				synthetic = true
 				cur = utf7
@@ -136,7 +132,7 @@ func decodedSection(ctx context.Context, text string, wording bool) (copies []de
 	if synthetic && !wording && hasQuotedPrintable(text) && strings.ContainsAny(text, `%&\`) {
 		add(false, false)
 	}
-	if strings.Contains(text, "+") && (textHasPct || strings.Contains(decoded, "%")) {
+	if wording && (strings.Contains(text, "+") || strings.Contains(decoded, "+")) && (textHasPct || strings.Contains(decoded, "%")) {
 		add(true, true)
 	}
 	return copies, settled
@@ -159,13 +155,9 @@ func (t *sectionText) copiesOf(ctx context.Context, section string, wording bool
 }
 
 // shortenMixedGaps shortens runs of characters that matching ignores with mark among
-// them: the dot that joins the strings of a body, or a plus sign that is a space. For
-// secrets a plus sign is a character of its own.
+// them, such as the dot that joins the strings of a body.
 func shortenMixedGaps(text string, mark rune) string {
 	left := string(mark)
-	if mark == '+' {
-		left = " "
-	}
 	var out strings.Builder
 	kept, start, runes, marked := 0, -1, 0, false
 	flush := func(end int) {
@@ -206,21 +198,66 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 	if len(sections) == 1 {
 		return bodies, sections, true // it holds every gap whole
 	}
+	var known map[string]struct{}
+	addCopy := func(copied decodedCopy) {
+		if copied.text == text {
+			return
+		}
+		if known == nil {
+			known = make(map[string]struct{}, len(sections))
+			for _, at := range sections {
+				known[text[at.start:at.end]] = struct{}{}
+			}
+		}
+		body, parts := sectionsOf(copied.text, around)
+		body.syntheticDecoded = copied.synthetic
+		for _, at := range parts {
+			sec := copied.text[at.start:at.end]
+			if _, ok := known[sec]; !ok {
+				known[sec] = struct{}{}
+				bodies, sections = append(bodies, body), append(sections, at)
+			}
+		}
+	}
 	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
-	copied := newDecodedCopy(decoded, synthetic, wording)
-	if copied.text == text {
-		return bodies, sections, settled
-	}
-	known := make(map[string]struct{}, len(sections))
-	for _, at := range sections {
-		known[text[at.start:at.end]] = struct{}{}
-	}
-	body, parts := sectionsOf(copied.text, around)
-	body.syntheticDecoded = copied.synthetic
-	for _, at := range parts {
-		if _, ok := known[copied.text[at.start:at.end]]; !ok {
-			bodies, sections = append(bodies, body), append(sections, at)
+	addCopy(newDecodedCopy(decoded, synthetic, wording))
+	if wording {
+		if (strings.Contains(text, "%") || strings.Contains(decoded, "%")) && (strings.Contains(text, "+") || strings.Contains(decoded, "+")) {
+			formDecoded, formSettled, _ := decodeText(ctx, text, true, true, true)
+			settled = settled && formSettled
+			addCopy(newDecodedCopy(formDecoded, true, true))
+		}
+		for _, candidate := range []string{text, decoded} {
+			if wholeResponseCarrierPossible(candidate) && strings.ContainsAny(candidate, " \t\r\n") {
+				for _, peeled := range peelWholeWordingCarrier(candidate) {
+					addCopy(decodedCopy{text: peeled, synthetic: synthetic && candidate != text})
+				}
+				break
+			}
 		}
 	}
 	return bodies, sections, settled
+}
+
+// peelWholeWordingCarrier decodes one whole-text base64 or hex layer from a
+// whitespace-wrapped wording carrier (matching visitBase64HexCarriers) when the
+// decoded bytes are not a raw compressed archive, so a short prefix line such as
+// a JSON key cannot shift nested base64 phase across section cuts.
+func peelWholeWordingCarrier(candidate string) []string {
+	stripped := stripResponseDecodeWhitespace(candidate)
+	var out []string
+	var dec responseCarrierDecoder
+	dec.visitCarrierCodecs(encodedRunSpan{text: candidate, end: len(candidate)}, stripped, responseCarrierTextGate{}, func(c responseDecodedCarrier) bool {
+		if fileinspect.PrefixKind([]byte(c.text)) != "" {
+			return true
+		}
+		if !slices.Contains(out, c.text) {
+			out = append(out, c.text)
+		}
+		return true
+	})
+	if len(out) == 0 {
+		return []string{stripped}
+	}
+	return out
 }

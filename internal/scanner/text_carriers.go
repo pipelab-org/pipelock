@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"sync"
 	"unicode"
@@ -79,7 +80,7 @@ func (t *sectionText) mayHaveCutCarrier(partStart, partEnd int) bool {
 func findCompressionCarriers(text string) []*textCarrier {
 	var runs []*textCarrier
 	trimmed := strings.TrimSpace(text)
-	if trimmed != "" && decodeCompressionCarrierAny(trimmed) != nil {
+	if trimmed != "" && hasCompressionCarrierPrefix(trimmed) {
 		start := strings.Index(text, trimmed)
 		return []*textCarrier{{start: start, end: start + len(trimmed)}}
 	}
@@ -89,7 +90,7 @@ func findCompressionCarriers(text string) []*textCarrier {
 		for end < min(len(text), run.end+maxBase32Padding) && text[end] == '=' {
 			end++
 		}
-		if decodeCompressionCarrierAny(text[run.start:end]) != nil {
+		if hasCompressionCarrierPrefix(text[run.start:end]) {
 			runs = append(runs, &textCarrier{start: run.start, end: end})
 		}
 		return true
@@ -108,18 +109,110 @@ func decodeCompressionCarrierAny(carrier string) []byte {
 	return raw
 }
 
-// hasCompressionCarrierPrefix reports whether the start of run decodes to a
-// recognized compressed-archive signature (base64, hex, or base32).
+// hasCompressionCarrierPrefix reports whether the start of run decodes (directly
+// or through nested base64, hex, or base32 layers) to a recognized compressed-archive
+// signature.
 func hasCompressionCarrierPrefix(run string) bool {
 	if len(run) < base64.RawStdEncoding.EncodedLen(2) {
 		return false
 	}
-	const sampleLen = 2 * compressionHeaderBytes // covers 512-byte tar records in base64, base32, and hex
+	const sampleLen = 4 << 10 // covers 512-byte tar records and nested archive headers
 	if len(run) > sampleLen {
 		// Keep a whole number of base64 (4), hex (2), and base32 (8) symbols.
 		run = run[:sampleLen/8*8]
 	}
-	return decodeCompressionCarrierAny(run) != nil
+	type item struct {
+		text  string
+		depth int
+	}
+	queue := []item{{text: run, depth: 0}}
+	seen := map[string]struct{}{run: {}}
+	const maxStates = 32
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if decodeCompressionCarrierAny(cur.text) != nil {
+			return true
+		}
+		if cur.depth >= responseDecodeMaxDepth-1 || len(queue) >= maxStates {
+			continue
+		}
+		for _, next := range decodeCarrierPrefixLayers(cur.text) {
+			if len(next) < base64.RawStdEncoding.EncodedLen(2) {
+				continue
+			}
+			if _, ok := seen[next]; ok {
+				continue
+			}
+			seen[next] = struct{}{}
+			queue = append(queue, item{text: next, depth: cur.depth + 1})
+			if len(queue) >= maxStates {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// decodeCarrierPrefixLayers peels one hex, base64, or base32 layer from a bounded
+// carrier prefix when the decoded bytes could themselves be an encoded archive prefix.
+func decodeCarrierPrefixLayers(run string) []string {
+	var out []string
+	admit := func(raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		if fileinspect.PrefixKind(raw) == "" {
+			for _, b := range raw {
+				if !isBase64DataByte(b) && b != '=' && b != '\r' && b != '\n' {
+					return
+				}
+			}
+		}
+		s := string(raw)
+		if !strings.HasSuffix(s, "=") && len(s) >= 16 {
+			s = s[:len(s)/8*8]
+		}
+		out = append(out, s)
+	}
+	if n := len(run) &^ 1; n >= 4 {
+		if raw, err := hex.DecodeString(run[:n]); err == nil {
+			admit(raw)
+		}
+	}
+	trimmed := strings.TrimRight(run, "=")
+	for _, pair := range [...]struct{ padded, raw *base64.Encoding }{
+		{base64.StdEncoding, base64.RawStdEncoding},
+		{base64.URLEncoding, base64.RawURLEncoding},
+	} {
+		if strings.HasSuffix(run, "=") {
+			if raw, err := pair.padded.DecodeString(run); err == nil {
+				admit(raw)
+			}
+		} else if n := len(trimmed) &^ 3; n >= 4 {
+			if raw, err := pair.raw.DecodeString(trimmed[:n]); err == nil {
+				admit(raw)
+			}
+		}
+	}
+	upper := strings.ToUpper(run)
+	upperTrim := strings.TrimRight(upper, "=")
+	for _, pair := range [...]struct {
+		padded, raw interface{ DecodeString(string) ([]byte, error) }
+	}{
+		{base32Alphabets[0].padded, rawBase32Standard},
+		{base32Alphabets[1].padded, rawBase32Hex},
+	} {
+		if strings.HasSuffix(upper, "=") {
+			if raw, err := pair.padded.DecodeString(upper); err == nil {
+				admit(raw)
+			}
+		} else if n := len(upperTrim) &^ 7; n >= 8 {
+			if raw, err := pair.raw.DecodeString(upperTrim[:n]); err == nil {
+				admit(raw)
+			}
+		}
+	}
+	return out
 }
 
 // carrierRunCheck answers whether places in a text, asked for in order, lie in a
@@ -203,7 +296,10 @@ func (c *textCarrier) scanDLP(ctx context.Context, s *Scanner, full string, asTe
 		idx |= 4
 	}
 	c.dlpOnce[idx].Do(func() {
-		scanCtx, done := sectionScanContext(ctx)
+		// A cut compressed carrier is scanned as a whole (never in pieces), so it
+		// must keep the full whole-string decode allowance even when first reached
+		// from a section (sectionCandidates) or 1 KiB piece (pieceCandidates).
+		scanCtx, done := sectionScanContext(context.WithValue(ctx, decodeCandidatesKey{}, maxDecodeCandidates))
 		text, cards := "", ""
 		if asText {
 			text = full
@@ -219,7 +315,7 @@ func (c *textCarrier) scanDLP(ctx context.Context, s *Scanner, full string, asTe
 
 func (c *textCarrier) scanInjection(ctx context.Context, s *Scanner, full string) ResponseScanResult {
 	c.injOnce.Do(func() {
-		scanCtx, done := sectionScanContext(ctx)
+		scanCtx, done := sectionScanContext(context.WithValue(ctx, decodeCandidatesKey{}, maxDecodeCandidates))
 		c.injRes = s.ScanResponseOutbound(scanCtx, full)
 		done()
 	})
