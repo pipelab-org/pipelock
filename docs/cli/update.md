@@ -94,7 +94,9 @@ installed binary unchanged**:
    Update, rollback, and cleanup share an exclusive lock; an update that
    encounters a busy lock stops before changing the binary or its backup. The
    `<binary>.pipelock-update.lock` file remains between runs and must not be
-   deleted while a command is running.
+   deleted while a command is running. On Linux and macOS, a filesystem
+   that doesn't support locks doesn't stop an update, so run only one at a time
+   there.
 
    Windows cannot delete a running executable but can rename it. There the
    updater moves the running image into a recovery directory named
