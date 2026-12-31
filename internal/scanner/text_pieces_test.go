@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -456,4 +457,32 @@ func TestEncodedOversizedAndCutZlibCarriers(t *testing.T) {
 			t.Fatalf("injection missed wording inside cut zlib")
 		}
 	})
+}
+
+func TestSectionBeforePreservesUTF8Validity(t *testing.T) {
+	r := sectionRandom(801)
+	var b strings.Builder
+	b.WriteByte('a')
+	for range 48000 {
+		b.WriteRune(rune(0x4e00 + r.Intn(4000)))
+	}
+	text := b.String()
+	body, sections := sectionsOf(text, sectionContextBytes)
+	if len(sections) < 2 {
+		t.Fatalf("expected multiple sections, got %d", len(sections))
+	}
+	for i, sec := range sections {
+		part := body.text[sec.start:sec.end]
+		if !utf8.ValidString(part) {
+			t.Fatalf("section %d [%d:%d] cut mid-UTF-8 rune", i, sec.start, sec.end)
+		}
+	}
+}
+
+func TestCutAtBase64BoundaryHandlesPaddingSplit(t *testing.T) {
+	text := "prefix MFRGGZDF======"
+	padPos := strings.Index(text, "==") + 1
+	if !cutAtBase64Boundary(text, padPos) {
+		t.Fatalf("cutAtBase64Boundary(%q, %d) = false, want true", text, padPos)
+	}
 }

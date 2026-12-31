@@ -193,7 +193,7 @@ func (t *sectionText) places() []sectionCut {
 			if rank&15 == 0 {
 				places = append(places, sectionCut{run, rank | 1<<63}) // better than inside one
 			}
-		} else if rank&15 == 0 && i-run >= sectionRunBytes && (i-run)%sectionPhase == 0 {
+		} else if rank&15 == 0 && i-run >= sectionRunBytes && (i-run)%sectionPhase == 0 && utf8.RuneStart(text[i]) {
 			places = append(places, sectionCut{i, rank})
 		}
 	}
@@ -213,7 +213,11 @@ func (t *sectionText) before(at, around int) int {
 	}
 	i, _ := slices.BinarySearchFunc(t.runs, start, func(r textSection, at int) int { return r.end - at })
 	if i < len(t.runs) && t.runs[i].start <= start && start < t.runs[i].end {
-		return t.runs[i].start + (start-t.runs[i].start)/sectionPhase*sectionPhase
+		p := t.runs[i].start + (start-t.runs[i].start)/sectionPhase*sectionPhase
+		for p > 0 && !utf8.RuneStart(t.text[p]) {
+			p--
+		}
+		return p
 	}
 	for start > 0 && sectionRunByte[t.text[start-1]] {
 		start--
@@ -735,14 +739,16 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 			own = own && !stops.spent()
 		} else {
 			sectionForDecode := section
-			if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
-				sectionForDecode = rest
-				own = false
-				for _, c := range cut {
-					cr := c.scanDLP(ctx, s, whole.text[c.start:c.end], asText, asCards, opts)
-					result.Incomplete = result.Incomplete || cr.Incomplete
-					result.Matches = append(result.Matches, cr.Matches...)
-					result.InformationalMatches = append(result.InformationalMatches, cr.InformationalMatches...)
+			if !whole.syntheticDecoded {
+				if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
+					sectionForDecode = rest
+					own = false
+					for _, c := range cut {
+						cr := c.scanDLP(ctx, s, whole.text[c.start:c.end], asText, asCards, opts)
+						result.Incomplete = result.Incomplete || cr.Incomplete
+						result.Matches = append(result.Matches, cr.Matches...)
+						result.InformationalMatches = append(result.InformationalMatches, cr.InformationalMatches...)
+					}
 				}
 			}
 			decodedViews, settled := decodedSection(ctx, sectionForDecode, false)
@@ -1116,11 +1122,13 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 			own = own && !stops.spent()
 		} else {
 			sectionForDecode := section
-			if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
-				sectionForDecode = rest
-				own = false
-				for _, c := range cut {
-					pieces = append(pieces, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+			if !whole.syntheticDecoded {
+				if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
+					sectionForDecode = rest
+					own = false
+					for _, c := range cut {
+						pieces = append(pieces, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+					}
 				}
 			}
 			decodedViews, settled := decodedSection(ctx, sectionForDecode, true)

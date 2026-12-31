@@ -47,10 +47,14 @@ func (t *sectionText) carrierRuns() []*textCarrier {
 	return t.carriers.runs
 }
 
-// cutAtBase64Boundary reports whether pos cuts inside a base64/hex/base32 data run
-// or between its data bytes and trailing '=' padding.
+// cutAtBase64Boundary reports whether pos cuts inside a base64/hex/base32 data run,
+// between its data bytes and trailing '=' padding, or between two '=' padding bytes.
 func cutAtBase64Boundary(text string, pos int) bool {
-	return pos > 0 && pos < len(text) && isBase64DataByte(text[pos-1]) && (isBase64DataByte(text[pos]) || text[pos] == '=')
+	if pos <= 0 || pos >= len(text) {
+		return false
+	}
+	prev, next := text[pos-1], text[pos]
+	return isBase64DataByte(prev) && (isBase64DataByte(next) || next == '=') || prev == '=' && next == '='
 }
 
 // mayHaveCutCarrier reports in O(1) whether [partStart, partEnd] could slice a

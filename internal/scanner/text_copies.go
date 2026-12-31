@@ -21,7 +21,9 @@ import (
 
 // copyRounds is how often a text is decoded. One round takes off a layer of each kind
 // of escape, and all layers of percent and entity escapes that lie on each other.
-const copyRounds = 16
+// 64 matches the maximum number of sequential whole-body views (8 MiB / 128 KiB) that
+// a single walk can fit inside maxDecodeTotalBytes for any text over sectionWholeBytes.
+const copyRounds = 64
 
 // decodedCopy is a text without its escapes. synthetic says that decoding can have
 // damaged a compressed file in it. The text itself answers for those.
@@ -30,12 +32,8 @@ type decodedCopy struct {
 	synthetic bool
 }
 
-func newDecodedCopy(text string, synthetic, wording bool) decodedCopy {
-	// Half of a character in two parts comes out as a replacement character.
-	if strings.ContainsRune(text, utf8.RuneError) {
-		text, synthetic = strings.ReplaceAll(text, string(utf8.RuneError), ""), true
-	}
-	return decodedCopy{shortenMixedGaps(shortenSectionGaps(text), wording), synthetic}
+func newDecodedCopy(text string, synthetic, wording, allowPlus bool) decodedCopy {
+	return decodedCopy{shortenMixedGaps(shortenSectionGaps(text), wording, allowPlus), synthetic}
 }
 
 // decodeText takes every layer of escapes off a text. settled is false when some are
@@ -47,6 +45,7 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 		percent = normalize.QueryUnescapePartial
 	}
 	pctRounds := 0
+	htmlRan := false
 	for range copyRounds {
 		if ctx.Err() != nil {
 			return text, false, synthetic
@@ -93,9 +92,13 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 				synthetic = true
 				cur = utf7
 			}
-			if strings.Contains(cur, "<") {
-				cur = injectionHTMLText(cur)
-			}
+		}
+		if cur != text {
+			htmlRan = false
+		}
+		if wording && !htmlRan && strings.Contains(cur, "<") {
+			cur = injectionHTMLText(cur)
+			htmlRan = true
 		}
 		if cur == text {
 			return text, true, synthetic
@@ -110,53 +113,58 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 func decodedSection(ctx context.Context, section string, wording bool) (copies []decodedCopy, settled bool) {
 	text := shortenEscapeChains(section)
 	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
+	textHasPct := strings.Contains(text, "%")
 	add := func(form, quoted bool) {
 		other, ok, synthetic := decodeText(ctx, text, form, quoted, wording)
 		settled = settled && ok
 		if other != decoded && other != section {
-			copies = append(copies, newDecodedCopy(other, synthetic, wording))
+			allowPlus := form || textHasPct || strings.Contains(other, "%")
+			copies = append(copies, newDecodedCopy(other, synthetic, wording, allowPlus))
 		}
 	}
 	if decoded != section {
-		copies = append(copies, newDecodedCopy(decoded, synthetic, wording))
+		allowPlus := textHasPct || strings.Contains(decoded, "%")
+		copies = append(copies, newDecodedCopy(decoded, synthetic, wording, allowPlus))
 	}
 	if synthetic && !wording && hasQuotedPrintable(text) && strings.ContainsAny(text, `%&\`) {
 		add(false, false)
 	}
-	if strings.Contains(text, "+") && (strings.Contains(text, "%") || strings.Contains(decoded, "%")) {
+	if strings.Contains(text, "+") && (textHasPct || strings.Contains(decoded, "%")) {
 		add(true, true)
 	}
 	return copies, settled
 }
 
 // shortenMixedGaps shortens runs of characters that matching ignores with plus signs
-// among them, which can stand for spaces, or with the dots that join the strings of a
-// body.
-func shortenMixedGaps(text string, wording bool) string {
-	left := "."
-	if wording {
-		left = " "
-	}
+// among them (only when percent-encoding is present so '+' can stand for a space), or
+// with the dots that join the strings of a body.
+func shortenMixedGaps(text string, wording, allowPlus bool) string {
 	var out strings.Builder
-	kept, start, runes, marks := 0, -1, 0, 0
+	kept, start, runes := 0, -1, 0
+	hasDot, hasPlus := false, false
 	flush := func(end int) {
-		if start >= 0 && marks > 0 && runes > 2*opaqueFieldGap {
+		if start >= 0 && (hasDot || hasPlus) && runes > 2*opaqueFieldGap {
+			left := " "
+			if !wording && hasDot {
+				left = "."
+			}
 			out.WriteString(text[kept:start])
 			out.WriteString(strings.Repeat(left, opaqueFieldGap))
 			kept = end
 		}
-		start, runes, marks = -1, 0, 0
+		start, runes = -1, 0
+		hasDot, hasPlus = false, false
 	}
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		mark := r == '+' || r == '.' && !wording
-		if mark || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
+		isPlus := allowPlus && r == '+'
+		isDot := !wording && r == '.'
+		if isPlus || isDot || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
 			if start < 0 {
 				start = i
 			}
-			if mark {
-				marks++
-			}
+			hasPlus = hasPlus || isPlus
+			hasDot = hasDot || isDot
 			runes++
 		} else {
 			flush(i)
@@ -180,8 +188,10 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 	if len(sections) == 1 {
 		return bodies, sections, true // it holds every gap whole
 	}
-	decoded, settled, synthetic := decodeText(ctx, shortenEscapeChains(text), false, true, wording)
-	copied := newDecodedCopy(decoded, synthetic, wording)
+	shortened := shortenEscapeChains(text)
+	decoded, settled, synthetic := decodeText(ctx, shortened, false, true, wording)
+	allowPlus := strings.Contains(shortened, "%") || strings.Contains(decoded, "%")
+	copied := newDecodedCopy(decoded, synthetic, wording, allowPlus)
 	if copied.text == text {
 		return bodies, sections, settled
 	}
