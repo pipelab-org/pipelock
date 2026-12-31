@@ -2151,6 +2151,23 @@ func TestMLDSAPostureAndWorkspace(t *testing.T) {
 				cmd.SetOut(&out)
 				cmd.SetArgs(args)
 				err := cmd.Execute()
+				if pin == "" {
+					if strings.Contains(out.String(), "signatures_checked") {
+						t.Errorf("unpinned JSON output included signatures_checked:\n%s", out.String())
+					}
+					textCmd := postureVerifyCmd()
+					var textOut bytes.Buffer
+					textCmd.SetOut(&textOut)
+					textArgs := append([]string{"--proof", fix.ProofPath, "--key", fix.PubKeyPath, "--policy", testVerifyPolicyNone}, tc.args...)
+					textCmd.SetArgs(textArgs)
+					if textErr := textCmd.Execute(); textErr != nil {
+						t.Errorf("unpinned text verify failed: %v", textErr)
+					}
+					if strings.Contains(textOut.String(), "signatures checked") {
+						t.Errorf("unpinned text output included signatures checked:\n%s", textOut.String())
+					}
+					return out.String() + "Ed25519 only", err
+				}
 				return out.String(), err
 			})
 		})

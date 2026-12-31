@@ -2480,7 +2480,11 @@ func readReceiptPosture(opts receiptPostureOptions, mldsaPin string) (*receiptPo
 	if err != nil {
 		return nil, err
 	}
-	return &receiptPostureArtifact{capsule: &capsule, key: key, checked: signedexport.Checked(mldsaID)}, nil
+	var checked string
+	if mldsaID != "" {
+		checked = signedexport.Checked(mldsaID)
+	}
+	return &receiptPostureArtifact{capsule: &capsule, key: key, checked: checked}, nil
 }
 
 func containmentAssessmentForSummary(summary receiptPostureSummary, opts receiptPostureOptions) (evidence.ContainmentAssessment, error) {

@@ -153,7 +153,9 @@ Exit codes:
 				return exitVerifyIntegrityError(cmd, jsonOutput, policy, capsule, workspaceStmt != "", fmt.Errorf("verification failed: %w", err))
 			}
 
-			result.SignaturesChecked = signedexport.Checked(mldsaID)
+			if mldsaID != "" {
+				result.SignaturesChecked = signedexport.Checked(mldsaID)
+			}
 
 			// A valid posture capsule and a valid workspace change statement
 			// are each individually authentic on their own signature, but
@@ -177,7 +179,9 @@ Exit codes:
 				workspaceStmtSummary = &summary
 				if !jsonOutput {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace change statement: signature valid and bound to this capsule (boundary check: %s)\n", summary.BoundaryCheck)
-					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace signatures checked: %s\n", checked)
+					if checked != "" {
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace signatures checked: %s\n", checked)
+					}
 					if !summary.Complete {
 						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace change statement: incomplete: %s\n", summary.IncompleteReason)
 					}
@@ -215,7 +219,9 @@ Exit codes:
 				return nil
 			}
 
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Capsule signatures checked: %s\n", result.SignaturesChecked)
+			if result.SignaturesChecked != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Capsule signatures checked: %s\n", result.SignaturesChecked)
+			}
 			printVerifyResult(cmd, result, capsule, maxAgeDays)
 
 			if !result.Passed {
@@ -284,7 +290,11 @@ func verifyWorkspaceStatementBinding(stmtPath string, capsuleBytes []byte, pubKe
 	if err != nil {
 		return workspacediff.SignedStatement{}, "", err
 	}
-	return signed, signedexport.Checked(mldsaID), nil
+	var checked string
+	if mldsaID != "" {
+		checked = signedexport.Checked(mldsaID)
+	}
+	return signed, checked, nil
 }
 
 type controlSurfaceSummary struct {
