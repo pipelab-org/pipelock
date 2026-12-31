@@ -111,6 +111,9 @@ function snapshotDOM(dom){
     dimensions:measurements(dom.dimensions,['innerWidth','innerHeight','outerWidth','outerHeight','screenWidth','screenHeight','devicePixelRatio'])
   };
 }
+// The first tab waits for Chrome itself to start, which can take over 20 seconds
+// on a machine that just finished a build. Later commands keep the shorter limit.
+const browserStartTimeoutMs=60000;
 async function until(fn, timeout=15000) {
   const deadline=performance.now()+timeout;
   while(performance.now()<deadline){
@@ -252,7 +255,7 @@ class Browser {
     if(framed!==true)throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
   }
   async init(){
-    const target=await this.call('Target.createTarget',{url:'about:blank'},null);
+    const target=await this.call('Target.createTarget',{url:'about:blank'},null,browserStartTimeoutMs);
     this.targetId=target.targetId;
     this.session=(await this.call('Target.attachToTarget',{targetId:target.targetId,flatten:true},null)).sessionId;
     await this.call('Page.enable');await this.call('Network.enable');await this.call('Runtime.enable');
