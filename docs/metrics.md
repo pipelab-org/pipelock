@@ -174,7 +174,7 @@ investigation.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_kill_switch_denials_total` | counter | `transport`, `endpoint` | Requests denied by the kill switch. |
+| `pipelock_kill_switch_denials_total` | counter | `transport`, `endpoint` | Requests denied by the kill switch. `endpoint` is a registered local route, `unmatched` for other local requests, or `egress` for traffic bound for another destination. |
 | `pipelock_chain_detections_total` | counter | `pattern`, `severity`, `action` | Tool call chain pattern detections. |
 
 ## Evidence Health Metrics
@@ -303,7 +303,7 @@ active exfiltration attempts.
 |--------|------|--------|-------------|
 | `pipelock_airlock_sessions` | gauge | `tier` | Current sessions in each airlock tier. |
 | `pipelock_airlock_transitions_total` | counter | `from`, `to`, `trigger` | Airlock tier transitions. |
-| `pipelock_airlock_denials_total` | counter | `tier`, `transport`, `action_class` | Requests denied by airlock enforcement. `action_class` is the transport-provided action label such as `read`, `GET`, `POST`, or `CONNECT`. |
+| `pipelock_airlock_denials_total` | counter | `tier`, `transport`, `action_class` | Requests denied by airlock enforcement. `action_class` is the transport-provided action label such as `read`, `GET`, `POST`, or `CONNECT`; other request methods are `OTHER`. |
 | `pipelock_airlock_drain_completed_total` | counter | (none) | Sessions that completed drain cleanly. |
 | `pipelock_airlock_drain_timeout_total` | counter | (none) | Sessions whose drain timed out before in-flight work completed. |
 

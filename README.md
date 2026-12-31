@@ -34,7 +34,7 @@
   <img src="assets/demo.gif" alt="Pipelock blocking a live secret-exfiltration attempt from an AI agent" width="900">
 </div>
 
-Pipelock sits between AI agents and the network. It checks agent traffic routed through it for secret leaks, blocked destinations, and tool rules you set. It limits what an agent that was tricked can leak or reach. It doesn't detect prompt injection in general. Pipelock checks readable outgoing traffic for secret leaks and applies destination checks when it opens connections. It also checks MCP tool results and supported event streams for secrets. Ordinary web response bodies aren't checked for secrets. The MCP proxy and MCP listener check for changed tools and lookalike names and apply built-in tool policy by default. Chain detection follows your MCP settings. Without TLS interception, CONNECT checks cover the destination and handshake, and the encrypted contents stay opaque. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked. Opt-in phrase rules are described in [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
+Pipelock sits between AI agents and the network. Pipelock checks agent traffic routed through it for secret leaks, blocked destinations and tool rules you set. Linux containment adds host restrictions when configured. Pipelock limits what an agent that was tricked can leak or reach. It doesn't detect prompt injection in general. Pipelock checks readable outgoing traffic for secret leaks and applies destination checks when it opens connections. It also checks MCP tool results and supported event streams for secrets. Ordinary web response bodies aren't checked for secrets. The MCP proxy and MCP listener check for changed tools and lookalike names and apply built-in tool policy by default. Chain detection follows your MCP settings. Without TLS interception, CONNECT checks cover the destination and handshake, and the encrypted contents stay opaque. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked. Opt-in phrase rules are described in [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
 
 Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/action-receipt-spec/) over content-aware boundary decisions, so a reviewer can verify what Pipelock decided outside the agent runtime. The public [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench) corpus exercises the detections. The [Gauntlet](https://github.com/pipelab-org/pipelock/actions/workflows/continuous-gauntlet.yaml) workflow is the product's scheduled candidate exam against a pinned corpus commit; it does not auto-publish a public score. Learn more: [Open-source AI firewall](https://pipelab.org/learn/open-source-ai-firewall/).
 
@@ -124,7 +124,7 @@ The full argument for why proof beats promises is in [demonstration over attesta
 
 ## Quick Start
 
-These examples target v3.9.0. For an existing deployment, read the [3.9 upgrade guide](docs/guides/upgrading-to-3.9.md) before changing the binary or configuration.
+These examples target v3.10.0. For an existing deployment, read the [3.10 upgrade notes](CHANGELOG.md#breaking-changes--upgrade-notes-for-310) before changing the binary or configuration.
 
 **Prebuilt releases:** Download the archive for your OS and architecture from [GitHub Releases](https://github.com/pipelab-org/pipelock/releases) and [verify release integrity](#verify-release-integrity) before installing. Release binaries include the public keyring needed by [`pipelock update`](docs/cli/update.md) to verify signed release manifests.
 
@@ -134,7 +134,7 @@ These examples target v3.9.0. For an existing deployment, read the [3.9 upgrade 
 
 ```bash
 # Build the current release from source (Community edition, Go 1.26+)
-git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.10.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # Discover local agent integrations and save a config
@@ -154,7 +154,7 @@ pipelock exec --config ./pipelock.yaml -- YOUR-AGENT
 pipelock explain event REQUEST-ID --config ./pipelock.yaml
 ```
 
-By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. To check content too, run `pipelock tls init`, then change `enabled: false` to `enabled: true` under `tls_interception:` in `pipelock.yaml`, and restart Pipelock. `pipelock exec` offers the new certificate authority to the program it starts. A program that ignores that setting may fail to open HTTPS sites. None of this changes your system trust store. See the [v3.9.0 TLS interception guide](https://github.com/pipelab-org/pipelock/blob/v3.9.0/docs/guides/tls-interception.md).
+By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. To check content too, run `pipelock tls init`, then change `enabled: false` to `enabled: true` under `tls_interception:` in `pipelock.yaml`, and restart Pipelock. `pipelock exec` offers the new certificate authority to the program it starts. A program that ignores that setting may fail to open HTTPS sites. None of this changes your system trust store. See the [v3.10.0 TLS interception guide](https://github.com/pipelab-org/pipelock/blob/v3.10.0/docs/guides/tls-interception.md).
 
 <details>
 <summary>Other install methods</summary>
@@ -164,7 +164,7 @@ By default Pipelock checks only the site name on HTTPS connections, not what is 
 # See https://github.com/pipelab-org/pipelock/releases
 
 # Docker
-docker pull ghcr.io/pipelab-org/pipelock:3.9.0
+docker pull ghcr.io/pipelab-org/pipelock:3.10.0
 
 # Homebrew on macOS
 brew install luckyPipewrench/tap/pipelock
@@ -177,10 +177,10 @@ brew install luckyPipewrench/tap/pipelock
 Use GitHub CLI v2.102.0 or later for attestation verification; this release fixes a [workflow signer-matching vulnerability](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g).
 
 ```bash
-gh attestation verify pipelock_3.9.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
-gh attestation verify oci://ghcr.io/pipelab-org/pipelock:3.9.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify pipelock_3.10.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify oci://ghcr.io/pipelab-org/pipelock:3.10.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
 # Helm chart, attested from 3.6.0 on:
-gh attestation verify oci://ghcr.io/pipelab-org/charts/pipelock:3.9.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify oci://ghcr.io/pipelab-org/charts/pipelock:3.10.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
 ```
 
 Release workflows publish SLSA provenance, CycloneDX SBOMs, checksums, and signed container images, and (from 3.6.0) an attested Helm chart. Source builds made with `make build` or `make install` produce a Community-only binary; pre-built release artifacts include paid-tier code that activates with a valid license key.
@@ -615,9 +615,9 @@ For false positive tuning: **[docs/false-positive-tuning.md](docs/false-positive
 
 ```bash
 # Docker
-docker pull ghcr.io/pipelab-org/pipelock:3.9.0
+docker pull ghcr.io/pipelab-org/pipelock:3.10.0
 docker run -p 8888:8888 -v "$(pwd)/pipelock.yaml":/config/pipelock.yaml:ro \
-  ghcr.io/pipelab-org/pipelock:3.9.0 \
+  ghcr.io/pipelab-org/pipelock:3.10.0 \
   run --config /config/pipelock.yaml --listen 0.0.0.0:8888
 
 # Network-isolated agent with Docker Compose
@@ -625,7 +625,7 @@ pipelock generate docker-compose --agent claude-code -o docker-compose.yaml
 docker compose up
 
 # Kubernetes with Helm (Helm 3.8+)
-helm install pipelock oci://ghcr.io/pipelab-org/charts/pipelock --version 3.9.0
+helm install pipelock oci://ghcr.io/pipelab-org/charts/pipelock --version 3.10.0
 ```
 
 Production recipes for Docker Compose, Kubernetes sidecar + NetworkPolicy, iptables/nftables, and macOS PF: **[docs/guides/deployment-recipes.md](docs/guides/deployment-recipes.md)**
@@ -634,13 +634,13 @@ Production recipes for Docker Compose, Kubernetes sidecar + NetworkPolicy, iptab
 
 ## CI Integration
 
-The commit below pins an existing action source snapshot; the comment names the examples' release target, not a release tag. The action's `version` input defaults to `latest`, so the explicit `version` keeps the binary on 3.9.0.
+The commit below pins an existing action source snapshot; the comment names the examples' release target, not a release tag. The action's `version` input defaults to `latest`, so the explicit `version` keeps the binary on 3.10.0.
 
 ```yaml
 # .github/workflows/pipelock.yaml
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@276cda27aa06efcb7aa9c75afa6a4824ce5df349 # v3.10.0 examples; source snapshot, not release tag
   with:
-    version: '3.9.0'
+    version: '3.10.0'
     scan-diff: 'true'
     fail-on-findings: 'true'
 ```
