@@ -569,6 +569,17 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 	old, oldKey := saveCA("expired", x509.Certificate{NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)}, nil, nil)
 	early, earlyKey := saveCA("early", x509.Certificate{NotBefore: now.Add(time.Hour), NotAfter: now.Add(2 * time.Hour)}, nil, nil)
 
+	window := func(left time.Duration) x509.Certificate {
+		return x509.Certificate{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(left)}
+	}
+	short, shortKey := saveCA("short", window(time.Hour), nil, nil)
+	named := window(48 * time.Hour)
+	named.PermittedDNSDomains, named.PermittedDNSDomainsCritical = []string{"vendor.example"}, true
+	domain, domainKey := saveCA("domain", named, nil, nil)
+	limited := window(48 * time.Hour)
+	limited.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	clients, clientsKey := saveCA("clients", limited, nil, nil)
+
 	const uri = "spiffe://vendor.example/node-a"
 	for _, tc := range []struct {
 		name, ca, key, want string
@@ -585,6 +596,9 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 		{"intermediate CA", mid, midKey, "self-signed root", []string{"--dns", "a.example"}},
 		{"expired CA", old, oldKey, "--ca is valid only", []string{"--dns", "a.example"}},
 		{"CA not valid yet", early, earlyKey, "--ca is valid only", []string{"--dns", "a.example"}},
+		{"certificate outlives the CA", short, shortKey, "--validity runs past the CA", []string{"--dns", "a.example"}},
+		{"name the CA may not issue", domain, domainKey, "--ca can't issue", []string{"--dns", "a.example"}},
+		{"server from a CA for clients", clients, clientsKey, "--ca can't issue", []string{"--dns", "a.example"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "leaf")
@@ -596,6 +610,16 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 				t.Fatalf("a refused request left output: %v", err)
 			}
 		})
+	}
+	// The same CAs still issue what they're for.
+	for _, args := range [][]string{
+		{"--ca", domain, "--ca-key", domainKey, "--dns", "a.vendor.example", "--validity", "24h"},
+		{"--ca", clients, "--ca-key", clientsKey, "--client-uri", uri, "--validity", "24h"},
+		{"--ca", short, "--ca-key", shortKey, "--dns", "a.example", "--validity", "30m"},
+	} {
+		if err := run(append([]string{"issue", "--out", t.TempDir()}, args...)...); err != nil {
+			t.Errorf("%q: %v", args, err)
+		}
 	}
 }
 
@@ -677,7 +701,7 @@ func TestTLSIssueFromAClassicalCA(t *testing.T) {
 	}
 
 	for name, args := range map[string][]string{
-		"no CA":            {"issue", "--out", dir, "--validity", "24h", "--dns", "a.example"},
+		"no CA":            {"issue", "--out", filepath.Join(dir, "x"), "--validity", "24h", "--dns", "a.example"},
 		"missing CA files": {"issue", "--ca", filepath.Join(dir, "none.pem"), "--ca-key", caKey, "--out", filepath.Join(dir, "x"), "--validity", "24h", "--dns", "a.example"},
 		"leaf as the CA":   {"issue", "--ca", filepath.Join(server, "cert.pem"), "--ca-key", filepath.Join(server, "key.pem"), "--out", filepath.Join(dir, "x"), "--validity", "24h", "--dns", "a.example"},
 		"no name":          {"issue", "--ca", ca, "--ca-key", caKey, "--out", filepath.Join(dir, "x"), "--validity", "24h"},

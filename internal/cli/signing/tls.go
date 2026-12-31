@@ -94,6 +94,25 @@ func TlsInitCmd() *cobra.Command {
 	return cmd
 }
 
+// checkIssued refuses a certificate that peers trusting only this CA would reject,
+// now or before it expires. A CA can limit names and uses, and signing doesn't
+// check either.
+func checkIssued(der []byte, ca *x509.Certificate) error {
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return fmt.Errorf("parse issued certificate: %w", err)
+	}
+	if leaf.NotAfter.After(ca.NotAfter) {
+		return fmt.Errorf("--validity runs past the CA, which expires at %s", ca.NotAfter.Format(time.RFC3339))
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: leaf.ExtKeyUsage}); err != nil {
+		return fmt.Errorf("--ca can't issue this certificate: %w", err)
+	}
+	return nil
+}
+
 func tlsIssueCmd() *cobra.Command {
 	var caPath, caKeyPath, outDir, keyType, validity, clientURI string
 	var dnsNames, ipAddresses []string
@@ -156,6 +175,9 @@ func tlsIssueCmd() *cobra.Command {
 			}
 			leaf, err := certgen.GenerateLeafCert(caCert, ca.PrivateKey, opts)
 			if err != nil {
+				return err
+			}
+			if err := checkIssued(leaf.Certificate[0], caCert); err != nil {
 				return err
 			}
 			certPath, keyPath := filepath.Join(outDir, "cert.pem"), filepath.Join(outDir, "key.pem")
