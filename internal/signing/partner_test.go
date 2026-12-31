@@ -426,3 +426,40 @@ func TestGenerateRefusesToOverwriteExistingMLDSAKeyWithoutForce(t *testing.T) {
 		t.Fatalf("ForceGenerateAgentWithPartner: %v", err)
 	}
 }
+
+func TestLostEd25519HalfNamesForce(t *testing.T) {
+	const repair = "run pipelock keygen " + testSigner + " --force"
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	pub := ks.PublicKeyPath(testSigner)
+	if err := os.Remove(pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), repair) {
+		t.Fatalf("AddPartner = %v", err)
+	}
+	if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); err == nil || !strings.Contains(err.Error(), repair) {
+		t.Fatalf("sign with no Ed25519 public key: %v", err)
+	}
+	if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), repair) {
+		t.Fatalf("verify with no Ed25519 public key: %v", err)
+	}
+	ks = partnerStore(t)
+	addPartner(t, ks)
+	edPriv, err := ks.PrivateKeyPath(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(edPriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); err == nil || !strings.Contains(err.Error(), repair) {
+		t.Fatalf("sign with no Ed25519 private key: %v", err)
+	}
+	if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+		t.Fatalf("ForceGenerateAgent: %v", err)
+	}
+	if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+		t.Fatalf("keygen --force left no ML-DSA partner: %v", err)
+	}
+}

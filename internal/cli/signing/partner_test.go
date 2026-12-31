@@ -75,6 +75,14 @@ func TestPartnerKeyCommands(t *testing.T) {
 	}
 	// Regenerating keeps the agent on both signatures.
 	must("--mldsa-key", KeygenCmd(), agent, "--force", "--keystore", owner)
+	// A lost Ed25519 public half must not look like a finished ML-DSA key.
+	if err := os.Remove(ed); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(KeygenCmd(), agent, "--mldsa", "--keystore", owner); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("keygen --mldsa with no Ed25519 public key: %v\n%s", err, out)
+	}
+	must("--mldsa-key", KeygenCmd(), agent, "--force", "--keystore", owner)
 	// Creating a brand-new agent with --mldsa and force-upgrading a plain agent with --force --mldsa.
 	must("--mldsa-key", KeygenCmd(), "fresh-pq", "--mldsa", "--keystore", owner)
 	must("Key pair generated", KeygenCmd(), "upgrade-pq", "--keystore", owner)

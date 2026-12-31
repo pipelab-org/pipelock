@@ -129,6 +129,9 @@ func (k *Keystore) LoadSigningKey(name string) (SigningKey, error) {
 	err := k.readAgentKey(name, func(ed25519.PublicKey) error {
 		var err error
 		if key.Ed25519, err = k.LoadPrivateKey(name); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return missingEd25519Half(name, "private")
+			}
 			return err
 		}
 		key.Partner = nil
@@ -168,7 +171,7 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 					continue
 				}
 				if partnerExistsIn(k.agentDir(name)) {
-					return fmt.Errorf("incomplete key: %s", err.Error())
+					return missingEd25519Half(name, "public")
 				}
 			}
 			return err
@@ -185,6 +188,13 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 		}
 	}
 	return errors.New("the key kept changing while it was read; try again")
+}
+
+// missingEd25519Half names the keygen flag that replaces an agent key.
+// --force is the flag generateAgent consults; --mldsa alone does not
+// rewrite a missing Ed25519 half.
+func missingEd25519Half(name, half string) error {
+	return fmt.Errorf("incomplete key: Ed25519 %s key for agent %q is missing; run pipelock keygen %s --force to write it again", half, name, name)
 }
 
 // lonePartnerPrivate reports a private ML-DSA key whose public half is gone.
@@ -221,6 +231,12 @@ func (k *Keystore) loadPartnerPublic(path string) (*pqsig.PublicKey, error) {
 func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	if !k.AgentExists(name) {
 		return false, fmt.Errorf("no key pair exists for agent %q", name)
+	}
+	if _, loadErr := k.LoadPublicKey(name); loadErr != nil {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			return false, missingEd25519Half(name, "public")
+		}
+		return false, loadErr
 	}
 	dir := k.agentDir(name)
 	err = withAgentLock(filepath.Join(filepath.Dir(dir), agentLockPrefix+name), func() error {
