@@ -657,7 +657,7 @@ func TestMismatchedEd25519DoesNotOfferBrokenMLDSARepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(ks.PublicKeyPath(testSigner), foreignPub, 0o644); err != nil {
+	if err := os.WriteFile(ks.PublicKeyPath(testSigner), foreignPub, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
@@ -755,7 +755,7 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(ks.PublicKeyPath(testSigner), partial, 0o644); err != nil {
+		if err := os.WriteFile(ks.PublicKeyPath(testSigner), partial, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return pubBefore

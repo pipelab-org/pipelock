@@ -30,7 +30,7 @@ func TestKeygenMLDSARecoversInterruptedAgent(t *testing.T) {
 	}
 	agentDir := filepath.Join(owner, "agents", agent)
 	pubPath := filepath.Join(agentDir, "id_ed25519.pub")
-	before, err := os.ReadFile(pubPath)
+	before, err := os.ReadFile(filepath.Clean(pubPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestKeygenMLDSARecoversInterruptedAgent(t *testing.T) {
 	if err != nil || !strings.Contains(out, "ML-DSA key added") {
 		t.Fatalf("keygen --mldsa after an interrupted replacement: %v\n%s", err, out)
 	}
-	after, err := os.ReadFile(pubPath)
+	after, err := os.ReadFile(filepath.Clean(pubPath))
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("recovered keygen replaced the Ed25519 public key: %v", err)
 	}
