@@ -27,7 +27,9 @@ import (
 	posturepkg "github.com/luckyPipewrench/pipelock/internal/posture"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	sigutil "github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
 )
 
 func TestVerifyReceiptCmd_ValidReceipt(t *testing.T) {
@@ -307,6 +309,37 @@ func TestVerifyReceiptCmd_PostureRequiresSignedSessionBinding(t *testing.T) {
 		!strings.Contains(output, "receipt actor/principal binding has no contained uid") {
 		t.Fatalf("missing fail-closed containment reason:\n%s", output)
 	}
+}
+
+func TestVerifyReceiptCmd_PostureMLDSA(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "posture.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := hex.EncodeToString(pub)
+	testsignedexport.Check(t, signedexport.Posture, path, func(pin string) (string, error) {
+		args := []string{"--chain", dir, "--key", key, "--posture", path, "--posture-key", key}
+		if pin == "" {
+			// Without a pin the command says nothing about the companion.
+			out, err := runVerifyReceipt(t, args...)
+			return out + "Ed25519 only", err
+		}
+		return runVerifyReceipt(t, append(args, "--mldsa-public-key", pin)...)
+	})
 }
 
 func TestVerifyReceiptCmd_AllowUnpinnedValidReceipt(t *testing.T) {
