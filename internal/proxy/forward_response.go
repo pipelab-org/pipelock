@@ -236,11 +236,26 @@ func (d *forwardResponseDelivery) deliverSSE() {
 	flusher, _ := w.(http.Flusher)
 	// Count only writes released by the scanner. Keep the original flusher
 	// so delivery errors still reach the stream and outcome handlers.
-	delivery := &responseDeliveryWriter{ResponseWriter: w}
-	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: delivery}, flusher, sc, sseOpts); err != nil {
+	delivery := &sseTransferWriter{writer: w, flusher: flusher, remaining: d.budgetRemaining}
+	defer func() {
+		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(delivery.written))
+		_ = d.budget.RecordBytes(delivery.written)
+	}()
+	streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, sc, sseOpts)
+	if err := delivery.finish(r.Context(), streamErr); err != nil {
 		d.recordProgress(-1)
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
+		if errors.Is(err, errSSETransferBudget) {
+			duration := time.Since(start)
+			d.activity.finish(config.ActionAllow)
+			p.metrics.RecordAllowed(duration, agentLabel)
+			p.logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
+			d.recordDelivery(delivery.written, duration, scanner.AuditBudgetTruncated)
+			emitForwardAllowReceipt()
+			abortSSEStream(r.Context(), flusher, err)
+			return
+		}
 		if errors.Is(err, mcp.ErrReceiptRequired) {
 			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
@@ -318,7 +333,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		*sseDelivered = true
-		d.recordDelivery(delivery.bytes, duration, "complete")
+		d.recordDelivery(delivery.written, duration, "complete")
 		if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !structuralExemption && !redirectExempt.Load() && !policyObserved.Load() {
 			forwardScope := adaptiveScopeForHost(fwdRespHost)
 			recordCleanForAdaptiveScope(forwardRec, forwardScope, &cfg.AdaptiveEnforcement, !fwdRespExempt && !fwdAuthenticatedArtifact, adaptiveRecoveryContext{
