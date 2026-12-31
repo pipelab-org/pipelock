@@ -377,6 +377,14 @@ func TestTLSShowCACmd_VerifiesPEMContent(t *testing.T) {
 }
 
 func TestTLSPrivateMLDSAIssuance(t *testing.T) {
+	noOut := TlsCmd()
+	noOut.SetArgs([]string{"init", "--key-type", "ml-dsa-87"})
+	noOut.SetOut(new(bytes.Buffer))
+	noOut.SetErr(new(bytes.Buffer))
+	if err := noOut.Execute(); err == nil || !strings.Contains(err.Error(), "--out is required") {
+		t.Fatalf("ml-dsa-87 init without --out error = %v, want --out required", err)
+	}
+
 	dir := filepath.Join(t.TempDir(), "private")
 	cmd := TlsCmd()
 	cmd.SetArgs([]string{"init", "--key-type", "ml-dsa-87", "--out", dir})
@@ -415,8 +423,37 @@ func TestTLSPrivateMLDSAIssuance(t *testing.T) {
 	if _, err := tlsfile.LoadX509KeyPair(ca, caKey); err != nil {
 		t.Fatal(err)
 	}
+	// TLS interception stays ECDSA-only and refuses an ML-DSA CA.
+	if _, _, err := certgen.LoadCA(ca, caKey); err == nil {
+		t.Fatal("LoadCA accepted an ML-DSA-87 CA for TLS interception")
+	}
+	// Re-running init without --force refuses to overwrite the existing CA.
+	rerun := TlsCmd()
+	rerun.SetArgs([]string{"init", "--key-type", "ml-dsa-87", "--out", dir})
+	rerun.SetOut(new(bytes.Buffer))
+	rerun.SetErr(new(bytes.Buffer))
+	if err := rerun.Execute(); err == nil {
+		t.Fatal("rerun init without --force overwrote existing ML-DSA CA")
+	}
+	// Issuing a classical leaf under an ML-DSA CA is refused before writing files.
+	classicalOut := filepath.Join(t.TempDir(), "classical-leaf")
+	classicalCmd := TlsCmd()
+	classicalCmd.SetArgs([]string{"issue", "--ca", ca, "--ca-key", caKey, "--out", classicalOut, "--dns", "control.vendor.example", "--validity", "24h"})
+	classicalCmd.SetOut(new(bytes.Buffer))
+	classicalCmd.SetErr(new(bytes.Buffer))
+	if err := classicalCmd.Execute(); err == nil || !strings.Contains(err.Error(), "--key-type ml-dsa-87") {
+		t.Fatalf("classical leaf under ML-DSA CA error = %v, want --key-type ml-dsa-87 guidance", err)
+	}
+	if _, statErr := os.Stat(classicalOut); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("refused classical leaf created output directory: %v", statErr)
+	}
+
+	var firstLeafDir string
 	for _, args := range [][]string{{"--dns", "control.vendor.example"}, {"--client-uri", "spiffe://vendor.example/follower"}} {
 		out := t.TempDir()
+		if firstLeafDir == "" {
+			firstLeafDir = out
+		}
 		cmd := TlsCmd()
 		cmd.SetArgs(append([]string{"issue", "--key-type", "ml-dsa-87", "--ca", ca, "--ca-key", caKey, "--out", out, "--validity", "24h"}, args...))
 		cmd.SetOut(new(bytes.Buffer))
@@ -426,6 +463,46 @@ func TestTLSPrivateMLDSAIssuance(t *testing.T) {
 		}
 		if _, err := tlsfile.LoadX509KeyPair(filepath.Join(out, "cert.pem"), filepath.Join(out, "key.pem")); err != nil {
 			t.Fatal(err)
+		}
+	}
+	// Re-issuing into an existing output directory refuses to overwrite cert.pem/key.pem.
+	overwrite := TlsCmd()
+	overwrite.SetArgs([]string{"issue", "--key-type", "ml-dsa-87", "--ca", ca, "--ca-key", caKey, "--out", firstLeafDir, "--dns", "control.vendor.example", "--validity", "24h"})
+	overwrite.SetOut(new(bytes.Buffer))
+	overwrite.SetErr(new(bytes.Buffer))
+	if err := overwrite.Execute(); err == nil {
+		t.Fatal("tls issue overwrote existing leaf files")
+	}
+	// Passing a leaf certificate as --ca is refused.
+	nonCA := TlsCmd()
+	nonCA.SetArgs([]string{"issue", "--key-type", "ml-dsa-87", "--ca", filepath.Join(firstLeafDir, "cert.pem"), "--ca-key", filepath.Join(firstLeafDir, "key.pem"), "--out", t.TempDir(), "--dns", "other.vendor.example", "--validity", "24h"})
+	nonCA.SetOut(new(bytes.Buffer))
+	nonCA.SetErr(new(bytes.Buffer))
+	if err := nonCA.Execute(); err == nil || !strings.Contains(err.Error(), "certificate-signing CA") {
+		t.Fatalf("non-CA --ca error = %v, want certificate-signing CA error", err)
+	}
+}
+
+func TestTLSIssueRejectsInvalidDNS(t *testing.T) {
+	caDir := t.TempDir()
+	initCmd := TlsCmd()
+	initCmd.SetArgs([]string{"init", "--out", caDir})
+	initCmd.SetOut(new(bytes.Buffer))
+	initCmd.SetErr(new(bytes.Buffer))
+	if err := initCmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{" ", " control.vendor.example", "a.example,"} {
+		out := filepath.Join(t.TempDir(), "leaf")
+		cmd := TlsCmd()
+		cmd.SetArgs([]string{"issue", "--ca", filepath.Join(caDir, "ca.pem"), "--ca-key", filepath.Join(caDir, "ca-key.pem"), "--out", out, "--dns", bad, "--validity", "24h"})
+		cmd.SetOut(new(bytes.Buffer))
+		cmd.SetErr(new(bytes.Buffer))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "invalid --dns") {
+			t.Fatalf("issue --dns %q error = %v, want invalid --dns", bad, err)
+		}
+		if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("invalid --dns %q created output dir: %v", bad, statErr)
 		}
 	}
 }

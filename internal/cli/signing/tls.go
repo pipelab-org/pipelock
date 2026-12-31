@@ -10,8 +10,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"filippo.io/mldsa"
 	"github.com/spf13/cobra"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
@@ -107,6 +109,11 @@ func tlsIssueCmd() *cobra.Command {
 			if err != nil || ttl <= 0 {
 				return errors.New("--validity must be a positive duration such as 24h")
 			}
+			for _, name := range dnsNames {
+				if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, "\r\n\x00") {
+					return fmt.Errorf("invalid --dns name %q", name)
+				}
+			}
 			opts := certgen.LeafOptions{KeyType: certgen.KeyType(keyType), TTL: ttl, DNSNames: dnsNames}
 			for _, address := range ipAddresses {
 				ip := net.ParseIP(address)
@@ -136,6 +143,9 @@ func tlsIssueCmd() *cobra.Command {
 			}
 			if !caCert.IsCA || caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
 				return errors.New("--ca must be a certificate-signing CA")
+			}
+			if _, ok := caCert.PublicKey.(*mldsa.PublicKey); ok && opts.KeyType != certgen.MLDSA87 {
+				return errors.New("signing with an ML-DSA CA requires --key-type ml-dsa-87")
 			}
 			leaf, err := certgen.GenerateLeafCert(caCert, ca.PrivateKey, opts)
 			if err != nil {
