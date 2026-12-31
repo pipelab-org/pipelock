@@ -132,6 +132,12 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 			*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
 			return
 		}
+		if result.Clean && len(allows) != 0 && delivers() {
+			// The scan had finished. Its allows are confirmed before the body goes.
+			if result.CredentialAudienceReceiptErr = req.OnCredentialAudienceAllows(uniqueCredentialAudienceAllows(allows)); result.CredentialAudienceReceiptErr != nil {
+				return
+			}
+		}
 		if delivers() {
 			*result = deliverIncompleteBody(*result, req, requestScanExpired(ctx))
 			return

@@ -37,14 +37,22 @@ func TestRequestSectionsPublishFindingsOnce(t *testing.T) {
 		t.Fatal("fixture must reach the limit in one piece")
 	}
 	for _, surface := range []string{"", "websocket_frame", "websocket_binary"} {
+		if raceEnabled && surface != "" {
+			break
+		}
 		var warnings, drops int
 		sc.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
+		scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader("plain words section-warning"), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: surface, Action: config.ActionBlock,
+		})
+		single := warnings
+		warnings = 0
 		body, got := scanRequestBody(t.Context(), BodyScanRequest{
 			Body: strings.NewReader(denseDecodeBody()), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: surface,
 			Action: config.ActionBlock, DisablePatterns: []string{"Section drop"}, OnDroppedDLP: func(scanner.TextDLPMatch, string) { drops++ },
 		})
-		if isFailClosedBodyResult(got, body) || got.ScanError != "" || drops != 1 || warnings == 0 || scanner.HasInspectionLimit(got.DLPMatches) {
-			t.Errorf("surface=%q error=%q patterns=%v drops=%d warnings=%d", surface, got.ScanError, dlpMatchNames(got.DLPMatches), drops, warnings)
+		if isFailClosedBodyResult(got, body) || got.ScanError != "" || drops != 1 || single == 0 || warnings != single || scanner.HasInspectionLimit(got.DLPMatches) {
+			t.Errorf("surface=%q error=%q patterns=%v drops=%d warnings=%d, want %d", surface, got.ScanError, dlpMatchNames(got.DLPMatches), drops, warnings, single)
 		}
 	}
 }

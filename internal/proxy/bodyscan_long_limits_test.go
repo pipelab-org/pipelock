@@ -93,6 +93,9 @@ func TestRequestLongConversationSplitCredential(t *testing.T) {
 }
 
 func TestRequestDecodeExhaustionRefuses(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestLongConversationTurns shows what runs side by side")
+	}
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)

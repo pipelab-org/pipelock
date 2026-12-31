@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -294,6 +296,9 @@ func TestIncompleteBodyInspectionLimit(t *testing.T) {
 			{name: "audit warn", action: config.ActionWarn},
 			{name: "audit core finding", action: config.ActionWarn, extra: " " + fakeGitHubToken(), refused: true},
 		} {
+			if raceEnabled && tc.name != "audit warn" {
+				continue // each scan inflates 6 MB in one goroutine
+			}
 			t.Run(surface+"/"+tc.name, func(t *testing.T) {
 				h := newIncompleteHarness(t, surface, incompleteConfig(tc.enforce, tc.action))
 				body := compressedLimitBody() + tc.extra
@@ -422,6 +427,9 @@ func TestIncompleteBodyKeepsContentCoding(t *testing.T) {
 // live setting.
 func TestIncompleteBodyReloadToEnforce(t *testing.T) {
 	for _, surface := range incompleteSurfaces {
+		if raceEnabled && surface != "websocket" {
+			continue
+		}
 		t.Run(surface, func(t *testing.T) {
 			h := newIncompleteHarness(t, surface, incompleteConfig(false, config.ActionWarn))
 			if refused, _ := h.send(t, compressedLimitBody(), "text/plain", ""); refused {
@@ -493,6 +501,9 @@ func TestIncompleteBodyFinishesOtherChecks(t *testing.T) {
 			{name: "core credential", part1: fakeGitHubToken(), blockedBy: "GitHub Token"},
 			{name: "split core credential", part1: fakeAPIKey()[:10], part2: fakeAPIKey()[10:], blockedBy: "AWS Access ID"},
 		} {
+			if raceEnabled && (size == 0 || !strings.HasPrefix(tc.name, "split")) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/%d", tc.name, size), func(t *testing.T) {
 				cfg := incompleteConfig(false, config.ActionWarn)
 				cfg.ResponseScanning.Enabled = true
@@ -615,6 +626,9 @@ func incompleteRedaction() redact.Config {
 
 func TestIncompleteBodySendsRedactedBytes(t *testing.T) {
 	for _, surface := range incompleteSurfaces {
+		if raceEnabled && surface != "reverse" {
+			continue
+		}
 		t.Run(surface, func(t *testing.T) {
 			cfg := incompleteConfig(false, config.ActionWarn)
 			cfg.Redaction = incompleteRedaction()
@@ -704,9 +718,13 @@ func TestIncompleteBodyAdaptiveNeutral(t *testing.T) {
 // Delivered audit-mode incomplete scans must log action="warn" even when
 // request_body_scanning.action is "block" and a non-core finding is present.
 func TestIncompleteBodyAuditBlockLogsWarnAction(t *testing.T) {
-	for _, surface := range []string{"intercept", "reverse"} {
+	for _, surface := range incompleteSurfaces {
 		t.Run(surface, func(t *testing.T) {
-			cfg := incompleteConfig(false, config.ActionBlock)
+			action := config.ActionBlock
+			if surface == "forward" || surface == "websocket" {
+				action = config.ActionWarn // these refuse any finding under block
+			}
+			cfg := incompleteConfig(false, action)
 			cfg.DLP.Patterns = append(slices.Clone(cfg.DLP.Patterns), config.DLPPattern{
 				Name: "Audit NonCore Marker", Regex: `audit-noncore-[0-9]{8}`, Severity: config.SeverityHigh,
 			})
@@ -735,6 +753,18 @@ func TestIncompleteBodyAuditBlockLogsWarnAction(t *testing.T) {
 			}
 			if !found {
 				t.Fatalf("%s: no incomplete body event logged\n%s", surface, h.logs.String())
+			}
+			rec := httptest.NewRecorder()
+			h.proxy.metrics.PrometheusHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			counted := 0
+			for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+				if strings.HasPrefix(line, "pipelock_body_dlp_hits_total{") && strings.Contains(line, `action="warn"`) {
+					counted, _ = strconv.Atoi(line[strings.LastIndexByte(line, ' ')+1:])
+				}
+			}
+			// The forward proxy also counts the finding itself.
+			if want := map[bool]int{false: 1, true: 2}[surface == "forward"]; counted != want {
+				t.Errorf("%s: counted %d warnings, want %d", surface, counted, want)
 			}
 		})
 	}
@@ -963,4 +993,34 @@ func TestIncompleteBodyClientCancelAfterDeadline(t *testing.T) {
 			t.Error("the client's cancellation is not recognized")
 		}
 	})
+}
+
+// Writing the log can pass the deadline after a clean scan. What the scan let
+// through is still confirmed before audit mode sends the body, and a confirmation
+// that fails keeps the body back.
+func TestIncompleteBodyConfirmsAudienceAllows(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("no receipt")} {
+		synctest.Test(t, func(t *testing.T) {
+			log := &stallingLog{stall: true}
+			content := fmt.Sprintf(`{"grant_type":"refresh_token","refresh_token":%q,"note":%q}`, "sk-"+"ant-ort01-"+strings.Repeat("a", 32), stallText)
+			req := incompleteRequest(t, incompleteConfig(false, config.ActionWarn), content, contentTypeJSON)
+			req.Method, req.Target, req.DisablePatterns = http.MethodPost, "https://platform.claude.com/v1/oauth/token", []string{stallPattern}
+			req.OnDroppedDLP = func(scanner.TextDLPMatch, string) { _, _ = log.Write([]byte(stallPattern)) }
+			var confirmed []scanner.CredentialAudienceAllow
+			req.OnCredentialAudienceAllows = func(allows []scanner.CredentialAudienceAllow) error {
+				confirmed = append(confirmed, allows...)
+				return failure
+			}
+			body, r := scanRequestBody(t.Context(), req)
+			if log.stall {
+				t.Fatal("the deadline never expired")
+			}
+			if len(confirmed) != 1 {
+				t.Fatalf("%d allows confirmed, want one: clean=%v reason=%q matches=%v", len(confirmed), r.Clean, r.Reason, dlpMatchNames(r.DLPMatches))
+			}
+			if !errors.Is(r.CredentialAudienceReceiptErr, failure) || failure == nil && (string(body) != content || r.InspectionIncomplete == "") {
+				t.Fatalf("receipt error %v, unfinished %q", r.CredentialAudienceReceiptErr, r.InspectionIncomplete)
+			}
+		})
+	}
 }

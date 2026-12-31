@@ -795,7 +795,8 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 	if result.InspectionIncomplete != "" {
 		// Delivered audit-mode incomplete bodies are always observed as warnings,
 		// even when request_body_scanning.action is "block" alongside another finding.
-		if m != nil && len(result.DLPMatches) == 0 {
+		// A finding in the same body is an observation of its own.
+		if m != nil {
 			m.RecordIncompleteBodyInspection(config.ActionWarn, agent)
 		}
 		if logger != nil {
