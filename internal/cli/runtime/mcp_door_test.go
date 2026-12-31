@@ -280,6 +280,8 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 		"from any `callers` or `except_callers` list",
 		"empty `callers` or `except_callers` list",
 		"`mcp_tool_policy.enabled: false`",
+		"set `mcp_tool_policy.enabled: false` while keeping a nonempty `action`",
+		"omitting `action` with no rules restores built-in rules",
 		"remove the `except_callers` key",
 	} {
 		if !strings.Contains(jwtSection, phrase) {
