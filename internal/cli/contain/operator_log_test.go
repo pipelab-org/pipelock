@@ -158,7 +158,9 @@ func TestOperatorLogPreflightRequiresACLReaderForRepairs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, _ := newFakeEnv(t)
-			installContainCommandFixtures(t) // includes setfacl but omits getfacl
+			if err := os.Remove(filepath.Join(installContainCommandFixtures(t), "getfacl")); err != nil {
+				t.Fatal(err)
+			}
 			if tc.retained {
 				if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: env.operatorUser, Dirs: env.evidenceACLDirs()}); err != nil {
 					t.Fatal(err)

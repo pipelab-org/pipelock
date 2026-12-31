@@ -407,3 +407,60 @@ func TestOperatorLogRetryAfterIncompleteUndo(t *testing.T) {
 		})
 	}
 }
+
+// An interrupted operator change restores the first operator but keeps the
+// replacement's cleanup record. A retry must not lose track of the log entries.
+func TestOperatorLogRetryAfterInterruptedOperatorChange(t *testing.T) {
+	env := logAccessFixture(t)
+	env.runCmd = realRunCommand
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == testLogReader || name == "60121" {
+			return &user.User{Username: name, Uid: name, Gid: name}, nil
+		}
+		return lookup(name)
+	}
+	dir, log := env.logsDir(), env.serviceAuditLog
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+testLogReader+":--x")
+	logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x")
+	logFixtureACL(t, log, "setfacl", "-m", "u:"+testLogReader+":r--")
+	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: testLogReader, Dirs: env.evidenceACLDirs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	env.operatorUser, env.grantOperatorLogRead = "60121", true
+	change := stepGrantEvidenceACLs()
+	if applied, err := change.apply(t.Context(), env); err != nil || !applied {
+		t.Fatalf("change operator: applied=%t: %v", applied, err)
+	}
+	unavailable, sets := errors.New("log permissions unavailable"), 0
+	env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+		if name == "setfacl" {
+			if sets++; sets > 1 {
+				return "", 1, unavailable
+			}
+		}
+		return runViewerACLCommand(ctx, f, name, args...)
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, unavailable) || !env.logRestoreFailed {
+		t.Fatalf("expected an incomplete grant rollback: %v", err)
+	}
+	env.runViewerACL = runViewerACLCommand
+	if err := change.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(currentLogACL(t, log), "user:"+testLogReader+":r--") {
+		t.Fatal("undo did not restore the first operator")
+	}
+
+	env.operatorUser, env.grantOperatorLogRead = testLogReader, false
+	if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
+		t.Fatalf("retry: applied=%t: %v", applied, err)
+	}
+	if err := revokeEvidenceACLs(t.Context(), env, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := currentLogACL(t, dir) + currentLogACL(t, log); strings.Contains(got, "user:"+testLogReader+":") {
+		t.Fatalf("removal left the first operator's log access behind: %s", got)
+	}
+}

@@ -229,7 +229,10 @@ func stepGrantEvidenceACLs() step {
 			if priorTraversal && priorInventory.Operator == operator {
 				inventory.Dirs = append(slices.Clone(priorInventory.Dirs), dirs...)
 			}
-			if env.grantOperatorLogRead {
+			// An interrupted change of operator can restore this operator's log
+			// entries while the inventory still names the other account.
+			changedLogReader := priorInventory.Operator != operator && slices.Contains(priorInventory.Dirs, env.logsDir())
+			if env.grantOperatorLogRead || changedLogReader {
 				inventory.Dirs = append(slices.Clone(inventory.Dirs), env.logsDir())
 			}
 			inventory.Dirs = slices.Compact(slices.Sorted(slices.Values(inventory.Dirs)))
