@@ -12,55 +12,174 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
 
-// A section can hold the first part of a compressed file. Alone that is a file which
-// can't be read, and such a file refuses the request. Whether it can be read is a
-// question for the whole text.
+// A section or piece can hold only part of a compressed file. Alone that part looks
+// unreadable and would refuse the request, while skipping the carrier altogether
+// would lose secrets or nested unreadable archives inside it. When a carrier is cut
+// by a section or piece boundary, we strip only that cut slice from the part and
+// scan the full carrier once from the whole text, merging its real findings.
 
-// textCarriers is the answer for one text, once it was needed.
+// textCarriers indexes the compressed-file carriers in one text, once needed, and
+// caches each cut carrier's full scan so it runs at most once per mode.
 type textCarriers struct {
-	once       sync.Once
-	unreadable bool
+	once sync.Once
+	runs []*textCarrier
 }
 
-// withoutCutCarriers returns part, a part of the text, without its compressed files,
-// if all of those in the whole text can be read. The caller then scans the rest, so
-// one that is written in another way, or under more layers, is still found.
-func (t *sectionText) withoutCutCarriers(ctx context.Context, part string) (rest string, ok bool) {
-	if t.carriers == nil || part == t.text {
-		return "", false
-	}
-	if rest = withoutCarriers(part); rest == part {
-		return "", false
+type textCarrier struct {
+	start, end int
+	dlpOnce    [8]sync.Once
+	dlpRes     [8]TextDLPResult
+	injOnce    sync.Once
+	injRes     ResponseScanResult
+}
+
+func (t *sectionText) carrierRuns() []*textCarrier {
+	if t.carriers == nil {
+		return nil
 	}
 	t.carriers.once.Do(func() {
-		own, _ := sectionScanContext(ctx)
-		walk := compressionWalk{ctx: own}
-		walk.expandDLP(nil, t.text, 0, 0)
-		t.carriers.unreadable = walk.issue.kind != "" || ctx.Err() != nil
+		t.carriers.runs = findCompressionCarriers(t.text)
 	})
-	return rest, !t.carriers.unreadable
+	return t.carriers.runs
 }
 
-func withoutCarriers(text string) string {
-	var out strings.Builder
-	kept := 0
+// findCompressionCarriers returns the byte spans of prefix-recognized compressed
+// carriers in text, matching expandDLP's whole-text and run-span rules.
+func findCompressionCarriers(text string) []*textCarrier {
+	var runs []*textCarrier
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" && decodeCompressionCarrierAny(trimmed) != nil {
+		start := strings.Index(text, trimmed)
+		return []*textCarrier{{start: start, end: start + len(trimmed)}}
+	}
+	maxBase32Padding := base32Alphabets[0].padded.EncodedLen(1) - rawBase32Standard.EncodedLen(1)
 	visitEncodedRunSpans(text, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
-		raw := decodeCompressionCarrier(run.text)
-		if raw == nil {
-			raw = decodeCompressionBase32(run.text)
+		end := run.end
+		for end < min(len(text), run.end+maxBase32Padding) && text[end] == '=' {
+			end++
 		}
-		if raw != nil && fileinspect.PrefixKind(raw) != "" && run.start >= kept {
-			out.WriteString(text[kept:run.start])
-			out.WriteByte(' ')
-			kept = run.end
+		if decodeCompressionCarrierAny(text[run.start:end]) != nil {
+			runs = append(runs, &textCarrier{start: run.start, end: end})
 		}
 		return true
 	})
-	if kept == 0 {
-		return text
+	return runs
+}
+
+func decodeCompressionCarrierAny(carrier string) []byte {
+	raw := decodeCompressionCarrier(carrier)
+	if raw == nil {
+		raw = decodeCompressionBase32(carrier)
 	}
-	out.WriteString(text[kept:])
-	return out.String()
+	if raw == nil || fileinspect.PrefixKind(raw) == "" {
+		return nil
+	}
+	return raw
+}
+
+// hasCompressionCarrierPrefix reports whether the start of run decodes to a
+// recognized compressed-archive signature (base64, hex, or base32).
+func hasCompressionCarrierPrefix(run string) bool {
+	if len(run) < base64.RawStdEncoding.EncodedLen(2) {
+		return false
+	}
+	const sampleLen = 2 * compressionHeaderBytes // covers 512-byte tar records in base64, base32, and hex
+	if len(run) > sampleLen {
+		// Keep a whole number of base64 (4), hex (2), and base32 (8) symbols.
+		run = run[:sampleLen/8*8]
+	}
+	return decodeCompressionCarrierAny(run) != nil
+}
+
+// isInsideCompressionCarrier reports whether offset at lies inside a contiguous
+// base64/hex/base32 run whose prefix is a compressed-archive signature.
+func isInsideCompressionCarrier(text string, at int) bool {
+	if at < 0 || at >= len(text) || (!isBase64DataByte(text[at]) && text[at] != '=') {
+		return false
+	}
+	start := at
+	for start > 0 && isBase64DataByte(text[start-1]) {
+		start--
+	}
+	end := at
+	for end < len(text) && (isBase64DataByte(text[end]) || text[end] == '=') {
+		end++
+	}
+	return hasCompressionCarrierPrefix(text[start:end])
+}
+
+// cutCarriersIn returns the part with any genuinely cut compressed carriers removed
+// (replaced by spaces) and the list of those cut carriers from t.text so the caller
+// can scan each full carrier once and merge its findings. An intact carrier that
+// lies completely inside [partStart, partEnd] is never stripped.
+func (t *sectionText) cutCarriersIn(partStart, partEnd int) (rest string, cut []*textCarrier) {
+	if t.carriers == nil || partStart < 0 || partEnd > len(t.text) || partStart >= partEnd || (partStart == 0 && partEnd == len(t.text)) {
+		return "", nil
+	}
+	runs := t.carrierRuns()
+	if len(runs) == 0 {
+		return "", nil
+	}
+	part := t.text[partStart:partEnd]
+	var out strings.Builder
+	kept := 0
+	for _, c := range runs {
+		if c.end <= partStart || c.start >= partEnd {
+			continue
+		}
+		// Only a carrier that extends outside [partStart, partEnd] was cut.
+		if c.start >= partStart && c.end <= partEnd {
+			continue
+		}
+		s := max(partStart, c.start) - partStart
+		e := min(partEnd, c.end) - partStart
+		if s >= kept {
+			out.WriteString(part[kept:s])
+			out.WriteByte(' ')
+			kept = e
+		}
+		cut = append(cut, c)
+	}
+	if len(cut) == 0 {
+		return "", nil
+	}
+	out.WriteString(part[kept:])
+	return out.String(), cut
+}
+
+func (c *textCarrier) scanDLP(ctx context.Context, s *Scanner, full string, asText, asCards bool, opts textDLPOptions) TextDLPResult {
+	idx := 0
+	if asText {
+		idx |= 1
+	}
+	if asCards {
+		idx |= 2
+	}
+	if opts.typedCardView {
+		idx |= 4
+	}
+	c.dlpOnce[idx].Do(func() {
+		scanCtx, done := sectionScanContext(ctx)
+		text, cards := "", ""
+		if asText {
+			text = full
+		}
+		if asCards {
+			cards = full
+		}
+		c.dlpRes[idx] = s.scanTextDLPViews(scanCtx, text, cards, opts)
+		done()
+	})
+	return c.dlpRes[idx]
+}
+
+func (c *textCarrier) scanInjection(ctx context.Context, s *Scanner, full string) ResponseScanResult {
+	c.injOnce.Do(func() {
+		scanCtx, done := sectionScanContext(ctx)
+		c.injRes = s.ScanResponseOutbound(scanCtx, full)
+		done()
+	})
+	return c.injRes
 }
 
 func isUnreadableFile(m TextDLPMatch) bool {

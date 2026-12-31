@@ -91,9 +91,9 @@ type sectionText struct {
 	runs []textSection // the encoded runs long enough to be cut
 	// carriers is set for a text whose parts are scanned.
 	carriers *textCarriers
-	// decoded marks a copy without its escapes, which is scanned beside the text.
-	// Decoding can damage a compressed file, so the text itself answers for those.
-	decoded bool
+	// syntheticDecoded marks a decoded copy produced by a transform that can damage
+	// an unrelated compressed carrier (such as form '+' -> ' ' or synthetic QP).
+	syntheticDecoded bool
 }
 
 // sectionCut is a place where a text may be divided.
@@ -268,6 +268,10 @@ func shortenSectionGaps(text string) string {
 		start := i
 		for start > kept && text[start-1] == text[start-1+unit] {
 			start--
+		}
+		if isInsideCompressionCarrier(text, start) {
+			i = end
+			continue
 		}
 		// Whole groups go, so an encoded run around the gap keeps its phase.
 		step := unit * sectionPhase
@@ -654,9 +658,9 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if stops.Load() >= sectionStops {
 		return TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
 	}
-	isCopy := whole.decoded
-	var scan func(ctx context.Context, part string) (TextDLPResult, bool)
-	scan = func(ctx context.Context, part string) (TextDLPResult, bool) {
+	isSynthetic := whole.syntheticDecoded
+	var scan func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool)
+	scan = func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool) {
 		scanCtx, done := sectionScanContext(ctx)
 		text, cards := "", ""
 		if asText {
@@ -668,17 +672,23 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 		r := s.scanTextDLPViews(scanCtx, text, cards, opts)
 		own := done()
 		if slices.ContainsFunc(r.Matches, isUnreadableFile) {
-			if rest, ok := whole.withoutCutCarriers(ctx, part); ok && !whole.decoded {
+			if whole.syntheticDecoded {
+				r.Matches, own = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile), false
+				r.Clean = len(r.Matches) == 0 && !r.Incomplete
+			} else if rest, cut := whole.cutCarriersIn(partStart, partEnd); len(cut) > 0 {
 				r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile)
-				more, _ := scan(ctx, rest)
+				for _, c := range cut {
+					cr := c.scanDLP(ctx, s, whole.text[c.start:c.end], asText, asCards, opts)
+					r.Incomplete = r.Incomplete || cr.Incomplete
+					r.Matches = append(r.Matches, cr.Matches...)
+					r.InformationalMatches = append(slices.Clip(r.InformationalMatches), cr.InformationalMatches...)
+				}
+				more, _ := scan(ctx, rest, -1, -1)
 				r.Incomplete = r.Incomplete || more.Incomplete
 				r.Matches = append(r.Matches, more.Matches...)
 				r.InformationalMatches = append(slices.Clip(r.InformationalMatches), more.InformationalMatches...)
 				r.Clean = len(r.Matches) == 0 && !r.Incomplete
-				own = false // the whole text answers for the file
-			} else if whole.decoded {
-				r.Matches, own = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile), false
-				r.Clean = len(r.Matches) == 0 && !r.Incomplete
+				own = false // the whole text answers for the cut carrier
 			}
 		}
 		return r, own
@@ -688,17 +698,25 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if limited != nil {
 		result = *limited
 	} else {
-		result, own = scan(ctx, section)
+		result, own = scan(ctx, section, at.start, at.end)
 	}
 	inPieces := limitedByDecoding(result) && ctx.Err() == nil
 	if inPieces {
 		result.Matches, result.InformationalMatches = withoutDecodingLimit(result.Matches), slices.Clip(result.InformationalMatches)
 		finished := readInPieces(ctx, section, stops, func(ctx context.Context, p sectionPiece) bool {
-			r, pieceOwn := scan(ctx, p.text)
+			pStart, pEnd := -1, -1
+			if p.start >= 0 {
+				pStart, pEnd = at.start+p.start, at.start+p.end
+			}
+			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
 			result.Incomplete = result.Incomplete || r.Incomplete
 			if !limitedByDecoding(r) && len(p.wide) > len(p.text) && len(r.Matches)+len(r.InformationalMatches) > 0 {
-				confirmed, wideOwn := scan(ctx, p.wide)
+				wStart, wEnd := -1, -1
+				if p.wideStart >= 0 {
+					wStart, wEnd = at.start+p.wideStart, at.start+p.wideEnd
+				}
+				confirmed, wideOwn := scan(ctx, p.wide, wStart, wEnd)
 				own = own && wideOwn
 				r.Matches, r.InformationalMatches = confirmFindings(r, confirmed)
 			}
@@ -709,20 +727,39 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 		if !finished {
 			result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
 			own = own && !stops.spent()
-		} else if decoded := decodedSection(ctx, section, false); decoded != "" {
-			whole.decoded = true
-			r, decodedOwn := scan(ctx, decoded)
-			whole.decoded = isCopy
-			own = own && decodedOwn
-			result.Matches = append(result.Matches, withoutDecodingLimit(r.Matches)...)
-			result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
+		} else {
+			sectionForDecode := section
+			if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
+				sectionForDecode = rest
+				own = false
+				for _, c := range cut {
+					cr := c.scanDLP(ctx, s, whole.text[c.start:c.end], asText, asCards, opts)
+					result.Incomplete = result.Incomplete || cr.Incomplete
+					result.Matches = append(result.Matches, cr.Matches...)
+					result.InformationalMatches = append(result.InformationalMatches, cr.InformationalMatches...)
+				}
+			}
+			if decoded, settled, syn := decodedSection(ctx, sectionForDecode, false); decoded != "" {
+				whole.syntheticDecoded = isSynthetic || syn
+				r, decodedOwn := scan(ctx, decoded, -1, -1)
+				whole.syntheticDecoded = isSynthetic
+				own = own && decodedOwn
+				result.Incomplete = result.Incomplete || r.Incomplete
+				result.Matches = append(result.Matches, r.Matches...)
+				result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
+				if !settled && !limitedByDecoding(r) {
+					result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
+				}
+			} else if !settled {
+				result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
+			}
 		}
 		result.Clean = len(result.Matches) == 0 && !result.Incomplete
 	}
 	if limitedByDecoding(result) {
 		stops.Add(1)
 	} else if !inPieces && len(wide) > len(section) && len(result.Matches)+len(result.InformationalMatches) > 0 {
-		confirmed, wideOwn := scan(ctx, wide)
+		confirmed, wideOwn := scan(ctx, wide, left, right)
 		own = own && wideOwn
 		result.Matches, result.InformationalMatches = confirmFindings(result, confirmed)
 		result.Clean = len(result.Matches) == 0 && !result.Incomplete
@@ -777,8 +814,8 @@ func sectionsWithFillers(ctx context.Context, text string, around int, wording b
 	}
 	fillers, settled := body.aroundFillers(ctx, around, wording)
 	for _, filler := range fillers {
-		body, own := sectionsOf(filler, around)
-		body.decoded = true
+		body, own := sectionsOf(filler.text, around)
+		body.syntheticDecoded = filler.synthetic
 		add(body, own)
 	}
 	return bodies, sections, settled
@@ -805,6 +842,14 @@ func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
 	var lowered dlpLoweredBytes
 	lowered.add(cleaned)
 	matches := append(s.matchCoreDLPPatternsLowered(cleaned, text, "", &lowered, nil), s.matchDLPPatternsLowered(cleaned, "", text, &lowered, textDLPAllPatterns)...)
+	if strings.Contains(cleaned, ".") {
+		if dotless := removeHostnameDots(cleaned); dotless != cleaned {
+			var dotLowered dlpLoweredBytes
+			dotLowered.add(dotless)
+			matches = append(matches, s.matchCoreDLPPatternsLowered(dotless, text, "subdomain", &dotLowered, nil)...)
+			matches = append(matches, s.matchDLPPatternsLowered(dotless, "subdomain", text, &dotLowered, textDLPNonCardPatterns)...)
+		}
+	}
 	if compacted, offsets := compactTextDLPWhitespaceWithOffsets(cleaned); compacted != cleaned {
 		matches = append(matches, s.matchCoreDLPWhitespaceView(compacted, cleaned, offsets, nil)...)
 		matches = append(matches, s.matchDLPPatternsInWhitespaceView(compacted, cleaned, text, offsets, nil, nil)...)
@@ -1043,30 +1088,39 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 	if stops.Load() >= sectionStops {
 		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
 	}
-	isCopy := whole.decoded
-	var scan func(ctx context.Context, part string) (ResponseScanResult, bool)
-	scan = func(ctx context.Context, part string) (ResponseScanResult, bool) {
+	isSynthetic := whole.syntheticDecoded
+	var scan func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool)
+	scan = func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool) {
 		scanCtx, done := sectionScanContext(ctx)
 		r := s.ScanResponseOutbound(scanCtx, part)
 		own := done()
 		if isUnreadableFileError(r.ScanError) {
-			if rest, ok := whole.withoutCutCarriers(ctx, part); ok && !whole.decoded {
-				more, _ := scan(ctx, rest)
-				r, own = mergeInjectionSections([]ResponseScanResult{foundBeforeLimit(r), more}), false
-			} else if whole.decoded {
+			if whole.syntheticDecoded {
 				r, own = foundBeforeLimit(r), false
+			} else if rest, cut := whole.cutCarriersIn(partStart, partEnd); len(cut) > 0 {
+				parts := []ResponseScanResult{foundBeforeLimit(r)}
+				for _, c := range cut {
+					parts = append(parts, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+				}
+				more, _ := scan(ctx, rest, -1, -1)
+				parts = append(parts, more)
+				r, own = mergeInjectionSections(parts), false
 			}
 		}
 		return r, own
 	}
 	result, own := ResponseScanResult{Clean: true, InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, true
 	if !limited {
-		result, own = scan(ctx, section)
+		result, own = scan(ctx, section, at.start, at.end)
 	}
 	if result.ScanError == injectionDecodeLimitReason && ctx.Err() == nil {
 		pieces := []ResponseScanResult{foundBeforeLimit(result)}
 		finished := readInPieces(ctx, section, stops, func(ctx context.Context, p sectionPiece) bool {
-			r, pieceOwn := scan(ctx, p.text)
+			pStart, pEnd := -1, -1
+			if p.start >= 0 {
+				pStart, pEnd = at.start+p.start, at.start+p.end
+			}
+			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
 			limited := r.ScanError == injectionDecodeLimitReason
 			if limited {
@@ -1078,15 +1132,27 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 		if !finished {
 			pieces = append(pieces, ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason})
 			own = own && !stops.spent()
-		} else if decoded := decodedSection(ctx, section, true); decoded != "" {
-			whole.decoded = true
-			r, decodedOwn := scan(ctx, decoded)
-			whole.decoded = isCopy
-			own = own && decodedOwn
-			if r.ScanError == injectionDecodeLimitReason {
-				r = foundBeforeLimit(r)
+		} else {
+			sectionForDecode := section
+			if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
+				sectionForDecode = rest
+				own = false
+				for _, c := range cut {
+					pieces = append(pieces, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+				}
 			}
-			pieces = append(pieces, r)
+			if decoded, settled, syn := decodedSection(ctx, sectionForDecode, true); decoded != "" {
+				whole.syntheticDecoded = isSynthetic || syn
+				r, decodedOwn := scan(ctx, decoded, -1, -1)
+				whole.syntheticDecoded = isSynthetic
+				own = own && decodedOwn
+				pieces = append(pieces, r)
+				if !settled && r.ScanError != injectionDecodeLimitReason {
+					pieces = append(pieces, ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason})
+				}
+			} else if !settled {
+				pieces = append(pieces, ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason})
+			}
 		}
 		result = mergeInjectionSections(pieces)
 	}

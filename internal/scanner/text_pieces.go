@@ -61,17 +61,36 @@ func (c *sectionCounts) spent() bool {
 }
 
 // sectionPiece is a piece with its context. wide holds twice as much of it.
+// start and end are text's byte bounds within the section passed to readInPieces.
 type sectionPiece struct {
 	at         int
+	start, end int
+	wideStart  int
+	wideEnd    int
 	text, wide string
 }
 
 func sectionPieces(text string, size int, yield func(sectionPiece) bool) {
 	body := sectionText{text: text}
 	body.places()
+	body.pieces(0, size, yield)
+}
+
+func (t *sectionText) pieces(base, size int, yield func(sectionPiece) bool) {
+	text := t.text
 	for at := 0; at < len(text); at += size {
 		end := min(len(text), at+size)
-		if !yield(sectionPiece{at, text[body.before(at, size):body.after(end, size)], text[body.before(at, 2*size):body.after(end, 2*size)]}) {
+		pStart, pEnd := t.before(at, size), t.after(end, size)
+		wStart, wEnd := t.before(at, 2*size), t.after(end, 2*size)
+		if !yield(sectionPiece{
+			at:        at,
+			start:     base + pStart,
+			end:       base + pEnd,
+			wideStart: base + wStart,
+			wideEnd:   base + wEnd,
+			text:      text[pStart:pEnd],
+			wide:      text[wStart:wEnd],
+		}) {
 			return
 		}
 	}
@@ -83,39 +102,83 @@ func readInPieces(ctx context.Context, section string, counts *sectionCounts, re
 	if counts.retries.Add(1) > sectionRetries {
 		return false
 	}
+	body := sectionText{text: section}
+	body.places()
 	dense := context.WithValue(ctx, denseDecodeKey{}, true)
-	var divide func(text string, sizes []int) bool
-	divide = func(text string, sizes []int) bool {
+	type pieceKey struct {
+		start, end int
+		dense      bool
+	}
+	// Remember exact slice outcomes within this section so overlapping offsets
+	// inside a run up to sectionRunBytes never scan the same slice twice.
+	seen := map[pieceKey]bool{{0, len(section), false}: false}
+	var divide func(from, to int, sizes []int) bool
+	divide = func(from, to int, sizes []int) bool {
 		size, rest := sizes[0], sizes[1:]
-		if len(rest) > 0 && len(text) <= size {
-			return divide(text, rest)
+		if len(rest) > 0 && to-from <= size {
+			return divide(from, to, rest)
 		}
-		body, all := sectionText{text: text}, true
-		sectionPieces(text, size, func(p sectionPiece) bool {
-			pieceCtx := ctx
-			if size < sectionPieceBytes {
-				pieceCtx = dense
-				if counts.dense.Add(1) > densePieces {
-					all = false
-					return false
+		all := true
+		for at := from; at < to; at += size {
+			end := min(to, at+size)
+			pStart, pEnd := body.before(at, size), body.after(end, size)
+			wStart, wEnd := body.before(at, 2*size), body.after(end, 2*size)
+			p := sectionPiece{
+				at:        at,
+				start:     pStart,
+				end:       pEnd,
+				wideStart: wStart,
+				wideEnd:   wEnd,
+				text:      section[pStart:pEnd],
+				wide:      section[wStart:wEnd],
+			}
+			isDense := size < sectionPieceBytes
+			if isDense && seen[pieceKey{pStart, pEnd, false}] {
+				continue
+			}
+			key := pieceKey{pStart, pEnd, isDense}
+			ok, done := seen[key]
+			if !done {
+				pieceCtx := ctx
+				if isDense {
+					pieceCtx = dense
+					if counts.dense.Add(1) > densePieces {
+						all = false
+						return false
+					}
 				}
+				ok = read(pieceCtx, p)
+				seen[key] = ok
 			}
 			switch {
-			case read(pieceCtx, p):
+			case ok:
 			case ctx.Err() != nil:
 				all = false
 			case len(rest) == 0:
-				short := sectionPiece{p.at, shortenEntityChains(p.text), shortenEntityChains(p.wide)}
+				short := sectionPiece{
+					at:        p.at,
+					start:     -1,
+					end:       -1,
+					wideStart: -1,
+					wideEnd:   -1,
+					text:      shortenEntityChains(p.text),
+					wide:      shortenEntityChains(p.wide),
+				}
+				pieceCtx := ctx
+				if isDense {
+					pieceCtx = dense
+				}
 				all = short.text != p.text && read(pieceCtx, short)
 			default:
-				// The rest of its context belongs to the pieces beside it.
-				all = divide(text[body.before(p.at, rest[0]):body.after(min(len(text), p.at+size), rest[0])], rest)
+				all = divide(at, end, rest)
 			}
-			return all
-		})
+			if !all {
+				return false
+			}
+		}
 		return all
 	}
-	return divide(section, []int{sectionPieceBytes, densePieceBytes, leastPieceBytes})
+	return divide(0, len(section), []int{sectionPieceBytes, densePieceBytes, leastPieceBytes})
 }
 
 const (

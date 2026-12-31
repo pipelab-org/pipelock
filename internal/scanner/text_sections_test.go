@@ -619,4 +619,10 @@ func TestMatchTextAsWrittenFindsSpacedCoreCredential(t *testing.T) {
 	if !slices.ContainsFunc(gotGH, func(m TextDLPMatch) bool { return m.PatternName == "GitHub Token" }) {
 		t.Fatalf("MatchTextAsWritten missed spaced GitHub Token: %+v", gotGH)
 	}
+	// bodyDLPJoinSeparator joins JSON strings with '.'.
+	dotGH := "ghp_R8sK2vQ9" + "." + "mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	gotDot := s.MatchTextAsWritten("note: " + dotGH + " end")
+	if !slices.ContainsFunc(gotDot, func(m TextDLPMatch) bool { return m.PatternName == "GitHub Token" }) {
+		t.Fatalf("MatchTextAsWritten missed dot-joined GitHub Token: %+v", gotDot)
+	}
 }
