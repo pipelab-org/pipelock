@@ -452,6 +452,9 @@ func TestTrustForPreviewBuilds(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
+			if err != nil && strings.Contains(err.Error(), "no embedded release verification keys") {
+				t.Fatalf("a build with Ed25519 keys was told it has none: %v", err)
+			}
 			if err == nil && len(readTrust(t, target).RevokedKeys) != 0 {
 				t.Fatal("a Preview withdrew a Stable key")
 			}

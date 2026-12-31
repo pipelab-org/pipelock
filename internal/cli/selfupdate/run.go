@@ -223,7 +223,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	verification, err := o.trustFor(rel.TagName, state).Verify(manifestData, manifestSig, manifestMLDSASig)
 	if err != nil {
-		if errors.Is(err, releasetrust.ErrNoReleaseKey) {
+		if errors.Is(err, releasetrust.ErrNoReleaseKey) && strings.TrimSpace(o.ReleaseKeyringHex) == "" {
 			err = fmt.Errorf("%w: this binary has no embedded release verification keys; "+
 				"install an official release, or update manually after verifying the release archive "+
 				"(https://github.com/pipelab-org/pipelock#quick-start)", err)
