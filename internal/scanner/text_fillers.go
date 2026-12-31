@@ -5,11 +5,15 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"html"
+	"io"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	nethtml "golang.org/x/net/html"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -125,91 +129,71 @@ func (t *sectionText) runContaining(at int) (textSection, bool) {
 	return textSection{}, false
 }
 
-// htmlFillerSpans finds long single HTML constructs (comments, script/style/noscript
-// elements, and long tags) that injectionHTMLText removes as a whole.
+// htmlFillerSpans finds long stretches that injectionHTMLText removes as a whole:
+// tags, comments, and the contents of script, style and noscript. The ranges come
+// from that tokenizer. A hand-rolled closer treats a longer tag name, or a > inside
+// a quoted attribute, as the end, and the phrase on either side is then missed.
 func htmlFillerSpans(text string) []textSection {
+	z := nethtml.NewTokenizer(strings.NewReader(text))
 	var spans []textSection
-	for i := 0; i < len(text); {
-		rel := strings.IndexByte(text[i:], '<')
-		if rel < 0 {
-			break
+	raw := ""
+	pos := 0
+	runStart := -1
+	flush := func(at int) {
+		if runStart >= 0 && at-runStart >= fillerLeastBytes {
+			spans = append(spans, textSection{runStart, at})
 		}
-		start := i + rel
-		rest := text[start:]
-		switch {
-		case strings.HasPrefix(rest, "<!--"):
-			closeRel := strings.Index(rest[4:], "-->")
-			if closeRel < 0 {
-				if len(rest) >= fillerLeastBytes {
-					spans = append(spans, textSection{start, len(text)})
-				}
-				return spans
+		runStart = -1
+	}
+	conceal := func(start int) {
+		if runStart < 0 {
+			runStart = start
+		}
+	}
+	for {
+		tt := z.Next()
+		if tt == nethtml.ErrorToken {
+			if !errors.Is(z.Err(), io.EOF) {
+				return nil
 			}
-			end := start + 4 + closeRel + 3
-			if end-start >= fillerLeastBytes {
-				spans = append(spans, textSection{start, end})
+			// An unclosed tag is held back and removed, like any other tag.
+			if pos < len(text) {
+				conceal(pos)
+				pos = len(text)
 			}
-			i = end
-		default:
-			if tag, ok := concealedHTMLTagPrefix(rest); ok {
-				end := findClosingHTMLTag(text, start+1+len(tag), tag)
-				if end < 0 {
-					if len(rest) >= fillerLeastBytes {
-						spans = append(spans, textSection{start, len(text)})
-					}
-					return spans
-				}
-				if end-start >= fillerLeastBytes {
-					spans = append(spans, textSection{start, end})
-				}
-				i = end
+			flush(pos)
+			return spans
+		}
+		n := len(z.Raw())
+		start, end := pos, pos+n
+		pos = end
+		switch tt {
+		case nethtml.TextToken:
+			if raw == "" {
+				flush(start)
 				continue
 			}
-			gt := strings.IndexByte(rest[1:], '>')
-			if gt < 0 {
-				return spans
+			conceal(start)
+		case nethtml.StartTagToken, nethtml.SelfClosingTagToken:
+			if raw == "" {
+				name, _ := z.TagName()
+				if injectionHTMLConcealedElement(name) {
+					raw = string(name)
+				}
 			}
-			end := start + 1 + gt + 1
-			if end-start >= fillerLeastBytes {
-				spans = append(spans, textSection{start, end})
+			conceal(start)
+		case nethtml.EndTagToken:
+			if raw != "" {
+				name, _ := z.TagName()
+				if string(name) == raw {
+					raw = ""
+				}
 			}
-			i = end
+			conceal(start)
+		default:
+			conceal(start)
 		}
 	}
-	return spans
-}
-
-func concealedHTMLTagPrefix(rest string) (string, bool) {
-	for _, tag := range [...]string{"script", "style", "noscript"} {
-		n := len(tag)
-		if len(rest) > n+1 && strings.EqualFold(rest[1:1+n], tag) {
-			c := rest[1+n]
-			if c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
-				return tag, true
-			}
-		}
-	}
-	return "", false
-}
-
-func findClosingHTMLTag(text string, from int, tag string) int {
-	n := len(tag)
-	for i := from; i < len(text); {
-		rel := strings.Index(text[i:], "</")
-		if rel < 0 {
-			return -1
-		}
-		at := i + rel
-		if at+2+n < len(text) && strings.EqualFold(text[at+2:at+2+n], tag) {
-			gt := strings.IndexByte(text[at+2+n:], '>')
-			if gt < 0 {
-				return -1
-			}
-			return at + 2 + n + gt + 1
-		}
-		i = at + 2
-	}
-	return -1
 }
 
 // utf7FillerSpans finds long single UTF-7 shifted runs (+...-) that decode to
