@@ -501,3 +501,257 @@ func TestOperatorLogRetryAfterInterruptedOperatorChange(t *testing.T) {
 		})
 	}
 }
+
+// Same-operator setup that fails during --grant-operator-log-read and cannot
+// roll back the log ACL keeps parent traversal for the recorder. A subsequent
+// no-flag retry must clear those unconfirmed log ACLs instead of treating them
+// as a surviving prior grant; once a grant completes, repair keeps it.
+func TestOperatorLogSameOperatorIncompleteUndoClearsPendingGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{name: "incomplete grant cleared on no-flag retry", confirmed: false},
+		{name: "completed grant survives no-flag repair", confirmed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			env.runCmd = realRunCommand
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == testLogReader {
+					return &user.User{Username: name, Uid: name, Gid: name}, nil
+				}
+				return lookup(name)
+			}
+			dir, log := env.logsDir(), env.serviceAuditLog
+			hasLogs := func() bool {
+				entry := "user:" + testLogReader + ":"
+				return strings.Contains(currentLogACL(t, dir)+currentLogACL(t, log), entry)
+			}
+
+			// Initial install without log access.
+			env.operatorUser, env.grantOperatorLogRead = testLogReader, false
+			if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("initial install: applied=%t err=%v", applied, err)
+			}
+			if err := confirmEvidenceACLInventory(env); err != nil {
+				t.Fatal(err)
+			}
+
+			// Upgrade with --grant-operator-log-read.
+			env.grantOperatorLogRead = true
+			upgrade := stepGrantEvidenceACLs()
+			if applied, err := upgrade.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("upgrade apply: applied=%t err=%v", applied, err)
+			}
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == "sudo" {
+					return "", 0, nil
+				}
+				return realRunCommand(ctx, name, args...)
+			}
+			if tc.confirmed {
+				if err := finishOperatorLogGrant(t.Context(), env); err != nil {
+					t.Fatalf("finishOperatorLogGrant: %v", err)
+				}
+			} else {
+				pending := pendingServiceInstallPath(env)
+				if err := os.MkdirAll(filepath.Dir(pending), modeDirTraversable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(pending, []byte(pendingServiceInstallRecord), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origRemove := env.removeFile
+				env.removeFile = func(path string) error {
+					if path == pending {
+						return os.ErrPermission
+					}
+					return origRemove(path)
+				}
+				sets := 0
+				restoreErr := errors.New("log restore failed")
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if name == "setfacl" {
+						if sets++; sets > 2 {
+							return "", 1, restoreErr
+						}
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
+				err := finishOperatorLogGrant(t.Context(), env)
+				if !errors.Is(err, os.ErrPermission) || !errors.Is(err, restoreErr) || !env.logRestoreFailed {
+					t.Fatalf("expected incomplete log rollback, got err=%v logRestoreFailed=%t", err, env.logRestoreFailed)
+				}
+				env.runViewerACL = runViewerACLCommand
+				env.removeFile = origRemove
+				if err := upgrade.undo(t.Context(), env); err != nil {
+					t.Fatalf("upgrade undo: %v", err)
+				}
+			}
+			env.runCmd = realRunCommand
+
+			// Retry without --grant-operator-log-read.
+			env.grantOperatorLogRead = false
+			if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("no-flag retry: applied=%t err=%v", applied, err)
+			}
+			if err := confirmEvidenceACLInventory(env); err != nil {
+				t.Fatal(err)
+			}
+			inv, err := loadEvidenceACLInventory(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if inv.PendingLogGrant || inv.Replacing != "" {
+				t.Errorf("confirmed inventory retained transient markers: %+v", inv)
+			}
+			if gotLogs := hasLogs(); gotLogs != tc.confirmed {
+				t.Errorf("log ACLs after no-flag retry = %t, want %t (inv=%+v)", gotLogs, tc.confirmed, inv)
+			}
+			if gotDir := slices.Contains(inv.Dirs, dir); gotDir != tc.confirmed {
+				t.Errorf("inventory logsDir = %t, want %t (inv=%+v)", gotDir, tc.confirmed, inv)
+			}
+		})
+	}
+}
+
+// When undo of an operator change restores the earlier operator but fails to
+// revoke the replacement (leaving both on dataDir), a retry for any operator
+// must finish the interrupted undo and leave only the selected operator active.
+// After a completed operator change, a manual administrator grant on the backup
+// operator stays untouched.
+func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
+	const first, replacement, third = testLogReader, "60121", "60122"
+	for _, tc := range []struct {
+		name             string
+		next             string
+		grantOnFailedRun bool
+		failFirstParent  bool
+	}{
+		{name: "retry first operator", next: first},
+		{name: "retry replacement operator", next: replacement, grantOnFailedRun: true},
+		{name: "retry third operator", next: third},
+		{name: "first parent restore failed retry first", next: first, failFirstParent: true},
+		{name: "first parent restore failed retry third", next: third, failFirstParent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			env.runCmd = realRunCommand
+			lookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if slices.Contains([]string{first, replacement, third}, name) {
+					return &user.User{Username: name, Uid: name, Gid: name}, nil
+				}
+				return lookup(name)
+			}
+			dir, log := env.logsDir(), env.serviceAuditLog
+			has := func(uid string) (parent, logs bool) {
+				entry := "user:" + uid + ":"
+				return strings.Contains(currentLogACL(t, env.dataDir), entry), strings.Contains(currentLogACL(t, dir)+currentLogACL(t, log), entry)
+			}
+			logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+			logFixtureACL(t, dir, "setfacl", "-m", "u:"+first+":r-x")
+			logFixtureACL(t, log, "setfacl", "-m", "u:"+first+":r--")
+			if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
+				t.Fatal(err)
+			}
+
+			env.operatorUser, env.grantOperatorLogRead = replacement, tc.grantOnFailedRun
+			change := stepGrantEvidenceACLs()
+			if applied, err := change.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("change apply: applied=%t err=%v", applied, err)
+			}
+			if tc.grantOnFailedRun {
+				sets := 0
+				unavailable := errors.New("log grant unavailable")
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if name == "setfacl" {
+						if sets++; sets > 1 {
+							return "", 1, unavailable
+						}
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
+				if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, unavailable) || !env.logRestoreFailed {
+					t.Fatalf("expected failed log grant with logRestoreFailed: %v", err)
+				}
+				env.runViewerACL = runViewerACLCommand
+			}
+			revokeErr := errors.New("revoke replacement failed")
+			restoreParentErr := errors.New("restore first parent failed")
+			env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+				joined := strings.Join(args, " ")
+				if name == "setfacl" && strings.Contains(joined, "-x u:"+replacement) {
+					return "injected", 1, revokeErr
+				}
+				if tc.failFirstParent && name == "setfacl" && strings.Contains(joined, "-m u:"+first+":--x") {
+					return "injected", 1, restoreParentErr
+				}
+				return realRunCommand(ctx, name, args...)
+			}
+			if err := change.undo(t.Context(), env); !errors.Is(err, revokeErr) {
+				t.Fatalf("expected revoke failure on undo: %v", err)
+			}
+			env.runCmd = realRunCommand
+
+			// Retry without --grant-operator-log-read.
+			env.operatorUser, env.grantOperatorLogRead = tc.next, false
+			retry := stepGrantEvidenceACLs()
+			if applied, err := retry.apply(t.Context(), env); err != nil || !applied {
+				t.Fatalf("retry apply: applied=%t err=%v", applied, err)
+			}
+			if err := confirmEvidenceACLInventory(env); err != nil {
+				t.Fatal(err)
+			}
+			for _, uid := range []string{first, replacement, third} {
+				parent, logs := has(uid)
+				wantParent := uid == tc.next
+				wantLogs := uid == first && tc.next == first && !tc.failFirstParent
+				if parent != wantParent || logs != wantLogs {
+					t.Errorf("%s after retry: parent=%t (want %t) logs=%t (want %t)", uid, parent, wantParent, logs, wantLogs)
+				}
+			}
+			if err := revokeEvidenceACLs(t.Context(), env, true); err != nil {
+				t.Fatalf("rollback: %v", err)
+			}
+			for _, uid := range []string{first, replacement, third} {
+				if parent, logs := has(uid); parent || logs {
+					t.Errorf("%s after rollback: parent=%t logs=%t", uid, parent, logs)
+				}
+			}
+		})
+	}
+
+	t.Run("completed change preserves manual grant on backup operator", func(t *testing.T) {
+		env := logAccessFixture(t)
+		env.runCmd = realRunCommand
+		lookup := env.lookupUser
+		env.lookupUser = func(name string) (*user.User, error) {
+			if slices.Contains([]string{first, replacement}, name) {
+				return &user.User{Username: name, Uid: name, Gid: name}, nil
+			}
+			return lookup(name)
+		}
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: []string{env.recorderDir()}}); err != nil {
+			t.Fatal(err)
+		}
+		env.operatorUser, env.grantOperatorLogRead = replacement, false
+		if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
+			t.Fatalf("change apply: applied=%t err=%v", applied, err)
+		}
+		if err := confirmEvidenceACLInventory(env); err != nil {
+			t.Fatal(err)
+		}
+		// Administrator manually re-grants first after completed change.
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+		if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
+			t.Fatalf("repair apply: applied=%t err=%v", applied, err)
+		}
+		if !strings.Contains(currentLogACL(t, env.dataDir), "user:"+first+":") {
+			t.Fatal("repair revoked a manual grant on the backup operator after a completed change")
+		}
+	})
+}

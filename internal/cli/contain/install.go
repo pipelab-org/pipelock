@@ -806,7 +806,10 @@ func stepWaitPipelockReady() step {
 			if env.grantOperatorLogRead {
 				return false, finishOperatorLogGrant(ctx, env)
 			}
-			return false, clearPendingServiceInstall(env)
+			if err := clearPendingServiceInstall(env); err != nil {
+				return false, err
+			}
+			return false, confirmEvidenceACLInventory(env)
 		},
 	}
 }

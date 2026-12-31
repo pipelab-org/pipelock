@@ -45,10 +45,14 @@ func (e *installEnv) evidenceACLDirs() []string {
 
 // evidenceACLInventory tracks the operator evidence ACL grant so rollback can
 // revoke it (mirrors workspaceInventory). It records the resolved operator user
-// and the dirs that received the grant.
+// and the dirs that received the grant. PendingLogGrant and Replacing are
+// transient markers cleared once setup finishes; they let a retry distinguish
+// an incomplete undo from a completed grant or manual administrator change.
 type evidenceACLInventory struct {
-	Operator string   `json:"operator"`
-	Dirs     []string `json:"dirs"`
+	Operator        string   `json:"operator"`
+	Dirs            []string `json:"dirs"`
+	PendingLogGrant bool     `json:"pending_log_grant,omitempty"`
+	Replacing       string   `json:"replacing,omitempty"`
 }
 
 // evidenceACLCommands builds the operator-only setfacl plan:
@@ -162,6 +166,7 @@ func stepGrantEvidenceACLs() step {
 			if err != nil {
 				return false, err
 			}
+			diskInventory := priorInventory
 			// Normal removal revokes traversal but keeps the inventory with
 			// the data. Check before applying this attempt's first grant.
 			if priorInventory.Operator != "" {
@@ -170,23 +175,37 @@ func stepGrantEvidenceACLs() step {
 					return false, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
 				}
 				priorTraversal = aclHasNamedUser(acl, priorInventory.Operator)
-				// An incomplete undo can leave log entries behind after it
-				// removes parent traversal. Finish that cleanup before a new
-				// grant can make them effective or replace the inventory.
+				// An incomplete undo or interrupted install can leave log
+				// entries behind without a completed grant (either after
+				// removing parent traversal, or while PendingLogGrant is still
+				// set on the inventory). Finish that cleanup before a new grant
+				// can make them effective or keep them across a no-flag retry.
 				// A later undo must not put abandoned entries back.
-				if !priorTraversal && slices.Contains(priorInventory.Dirs, env.logsDir()) {
+				if (!priorTraversal || priorInventory.PendingLogGrant) && slices.Contains(priorInventory.Dirs, env.logsDir()) {
 					var abandoned logACLChanges
 					if err := abandoned.remove(ctx, env, priorInventory.Operator); err != nil {
 						return false, fmt.Errorf("finish prior log permission cleanup: %w", err)
 					}
+					if priorInventory.PendingLogGrant {
+						priorInventory.Dirs = slices.DeleteFunc(slices.Clone(priorInventory.Dirs), func(dir string) bool { return dir == env.logsDir() })
+						priorInventory.PendingLogGrant = false
+					}
 				}
-				if !priorTraversal {
+				if !priorTraversal || priorInventory.Replacing != "" {
 					restored, err := finishOperatorChangeUndo(ctx, env, priorInventory, acl)
 					if err != nil {
 						return false, err
 					}
 					if restored.Operator != "" {
-						priorInventory, priorTraversal = restored, true
+						priorInventory, priorTraversal, diskInventory = restored, true, restored
+						if priorInventory.PendingLogGrant && slices.Contains(priorInventory.Dirs, env.logsDir()) {
+							var abandoned logACLChanges
+							if err := abandoned.remove(ctx, env, priorInventory.Operator); err != nil {
+								return false, fmt.Errorf("finish prior log permission cleanup: %w", err)
+							}
+							priorInventory.Dirs = slices.DeleteFunc(slices.Clone(priorInventory.Dirs), func(dir string) bool { return dir == env.logsDir() })
+							priorInventory.PendingLogGrant = false
+						}
 					}
 				}
 			}
@@ -234,15 +253,26 @@ func stepGrantEvidenceACLs() step {
 			}
 			// Dirs records cleanup roots, including any older recursive or
 			// inherited permissions. It never supplies consent for a new grant.
+			hadCommittedLogGrant := priorTraversal &&
+				priorInventory.Operator == operator &&
+				slices.Contains(priorInventory.Dirs, env.logsDir()) &&
+				!priorInventory.PendingLogGrant
 			inventory := *granted
 			if priorTraversal && priorInventory.Operator == operator {
 				inventory.Dirs = append(slices.Clone(priorInventory.Dirs), dirs...)
 			}
+			if priorTraversal && priorInventory.Operator != "" && priorInventory.Operator != operator {
+				inventory.Replacing = priorInventory.Operator
+			}
 			if env.grantOperatorLogRead {
 				inventory.Dirs = append(slices.Clone(inventory.Dirs), env.logsDir())
+				inventory.PendingLogGrant = !hadCommittedLogGrant
 			}
 			inventory.Dirs = slices.Compact(slices.Sorted(slices.Values(inventory.Dirs)))
-			if priorInventory.Operator == operator && slices.Equal(priorInventory.Dirs, inventory.Dirs) {
+			if diskInventory.Operator == inventory.Operator &&
+				slices.Equal(diskInventory.Dirs, inventory.Dirs) &&
+				diskInventory.PendingLogGrant == inventory.PendingLogGrant &&
+				diskInventory.Replacing == inventory.Replacing {
 				return true, nil
 			}
 			if err := writeEvidenceACLInventory(env, inventory); err != nil {
@@ -301,17 +331,38 @@ func stepGrantEvidenceACLs() step {
 }
 
 // finishOperatorChangeUndo completes the undo of an interrupted change of
-// operator. That undo gives the earlier operator access again but keeps the
-// inventory of the account it was replaced with. The earlier operator is then
-// recorded only in the backup, where the next grant would overlook it and
-// leave its access in place. Restore that record and treat it as the prior one.
-// The result is empty when the backup names nobody who still has access.
+// operator. That undo gives the earlier operator access again (or restores its
+// log entries before failing) while keeping the inventory of the account it was
+// replaced with. The earlier operator is then recorded only in the backup,
+// where the next grant would overlook it and leave its access in place. Restore
+// that record and treat it as the prior one. The result is empty when the
+// backup names nobody who still has active traversal.
 func finishOperatorChangeUndo(ctx context.Context, env *installEnv, abandoned evidenceACLInventory, acl string) (evidenceACLInventory, error) {
 	earlier, err := loadEvidenceACLInventoryPath(env, env.evidenceACLInvPath+".bak")
 	if err != nil {
 		return evidenceACLInventory{}, fmt.Errorf("read earlier evidence ACL inventory: %w", err)
 	}
-	if earlier.Operator == "" || earlier.Operator == abandoned.Operator || !aclHasNamedUser(acl, earlier.Operator) {
+	if earlier.Operator == "" || earlier.Operator == abandoned.Operator {
+		return evidenceACLInventory{}, nil
+	}
+	if !aclHasNamedUser(acl, earlier.Operator) {
+		// An interrupted change whose undo restored the earlier operator's log
+		// entries before failing to restore parent traversal can leave residual
+		// log ACLs without a parent entry. Clear them so a retry cannot revive
+		// or orphan them.
+		if abandoned.Replacing == earlier.Operator && slices.Contains(earlier.Dirs, env.logsDir()) {
+			var stale logACLChanges
+			if err := stale.remove(ctx, env, earlier.Operator); err != nil {
+				return evidenceACLInventory{}, fmt.Errorf("finish earlier operator log permission cleanup: %w", err)
+			}
+		}
+		return evidenceACLInventory{}, nil
+	}
+	// When the abandoned operator still has parent traversal, finish the
+	// interrupted change only if this inventory explicitly records that it was
+	// replacing the backup operator. That avoids revoking an account an
+	// administrator granted by hand after a completed operator change.
+	if aclHasNamedUser(acl, abandoned.Operator) && abandoned.Replacing != earlier.Operator {
 		return evidenceACLInventory{}, nil
 	}
 	// The caller has already cleared log entries under the shared mask.
@@ -469,6 +520,16 @@ func loadEvidenceACLInventoryPath(env *installEnv, path string) (evidenceACLInve
 	return inv, nil
 }
 
+func marshalEvidenceACLInventory(inv evidenceACLInventory) ([]byte, error) {
+	// De-dupe and sort dirs so a re-run produces stable, non-duplicated output.
+	inv.Dirs = slices.Compact(slices.Sorted(slices.Values(inv.Dirs)))
+	data, err := json.MarshalIndent(inv, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal evidence ACL inventory: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
 func writeEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error {
 	if err := env.mkdirAll(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(env.evidenceACLInvPath), err)
@@ -476,12 +537,35 @@ func writeEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error 
 	if err := env.chmod(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
 		return fmt.Errorf("chmod %s: %w", filepath.Dir(env.evidenceACLInvPath), err)
 	}
-	// De-dupe and sort dirs so a re-run produces stable, non-duplicated output.
-	inv.Dirs = slices.Compact(slices.Sorted(slices.Values(inv.Dirs)))
-	data, err := json.MarshalIndent(inv, "", "  ")
+	data, err := marshalEvidenceACLInventory(inv)
 	if err != nil {
-		return fmt.Errorf("marshal evidence ACL inventory: %w", err)
+		return err
 	}
-	data = append(data, '\n')
 	return backupAndWrite(env, env.evidenceACLInvPath, data, modePinSecret)
+}
+
+// confirmEvidenceACLInventory clears transient in-flight markers once setup
+// finishes. It rewrites the live inventory in place so the previous backup
+// stays intact if any later cleanup runs.
+func confirmEvidenceACLInventory(env *installEnv) error {
+	inv, err := loadEvidenceACLInventory(env)
+	if err != nil {
+		return fmt.Errorf("read evidence ACL inventory: %w", err)
+	}
+	if !inv.PendingLogGrant && inv.Replacing == "" {
+		return nil
+	}
+	inv.PendingLogGrant = false
+	inv.Replacing = ""
+	if err := ensureSafeWriteTarget(env, env.evidenceACLInvPath); err != nil {
+		return fmt.Errorf("confirm evidence ACL inventory: %w", err)
+	}
+	data, err := marshalEvidenceACLInventory(inv)
+	if err != nil {
+		return err
+	}
+	if err := env.writeFile(env.evidenceACLInvPath, data, modePinSecret); err != nil {
+		return fmt.Errorf("confirm evidence ACL inventory: %w", err)
+	}
+	return nil
 }
