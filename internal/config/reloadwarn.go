@@ -62,7 +62,9 @@ func languageModeWeakened(old, updated string) bool {
 // EscrowKeyReloadMessage describes a key change that takes effect on restart.
 func EscrowKeyReloadMessage(prior, next string) string {
 	message := "Changing the escrow public key requires a restart"
-	if strings.HasPrefix(prior, escrow.Prefix) && next != "" && !strings.Contains(next, ":") {
+	priorKey, priorErr := escrow.ParsePublicKey(prior)
+	nextKey, nextErr := escrow.ParsePublicKey(next)
+	if priorErr == nil && priorKey.IsHybrid() && nextErr == nil && nextKey != nil && !nextKey.IsHybrid() {
 		message += "; new files will use legacy X25519 after restart"
 	}
 	return message

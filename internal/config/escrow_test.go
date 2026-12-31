@@ -51,3 +51,50 @@ func TestLoadFlightRecorderEscrowKey(t *testing.T) {
 		})
 	}
 }
+
+func TestEscrowKeyReloadMessageAndValidateReload(t *testing.T) {
+	hybrid, _, err := escrow.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name           string
+		prior, next    string
+		wantLegacyNote bool
+	}{
+		{"hybrid to legacy", hybrid, legacy, true},
+		{"hybrid to placeholder", hybrid, "set-me-later", false},
+		{"hybrid to cleared", hybrid, "", false},
+		{"invalid hybrid prefix to legacy", escrow.Prefix + "00", legacy, false},
+		{"legacy to hybrid", legacy, hybrid, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EscrowKeyReloadMessage(tc.prior, tc.next)
+			hasNote := strings.Contains(got, "legacy X25519")
+			if hasNote != tc.wantLegacyNote {
+				t.Fatalf("EscrowKeyReloadMessage = %q, wantLegacyNote=%t", got, tc.wantLegacyNote)
+			}
+			oldCfg := Defaults()
+			oldCfg.FlightRecorder.EscrowPublicKey = tc.prior
+			newCfg := oldCfg.Clone()
+			newCfg.FlightRecorder.EscrowPublicKey = tc.next
+			warnings := ValidateReload(oldCfg, newCfg)
+			found := false
+			for _, w := range warnings {
+				if w.Field == "flight_recorder.escrow_public_key" {
+					found = true
+					if w.Disposition != ReloadWarningDispositionAdvisory {
+						t.Fatalf("warning disposition = %q, want advisory", w.Disposition)
+					}
+					if w.Message != got {
+						t.Fatalf("warning message = %q, want %q", w.Message, got)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("ValidateReload missing flight_recorder.escrow_public_key warning: %#v", warnings)
+			}
+		})
+	}
+}

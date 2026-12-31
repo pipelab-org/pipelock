@@ -39,3 +39,26 @@ func TestServerReloadEscrowKeyRequiresRestart(t *testing.T) {
 		t.Fatal("unchanged recorder key requires a restart")
 	}
 }
+
+func TestServerReloadEscrowWarningNotHiddenBySigningKeyChange(t *testing.T) {
+	s, stderr := newTestServer(t, nil)
+	hybrid, _, err := escrow.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := s.proxy.CurrentConfig()
+	live.FlightRecorder.EscrowPublicKey = hybrid
+
+	updated := live.Clone()
+	updated.FlightRecorder.SigningKeyPath = "/tmp/other-signing.key"
+	updated.FlightRecorder.EscrowPublicKey = strings.Repeat("ab", 32)
+	if err := s.Reload(updated); err != nil {
+		t.Fatal(err)
+	}
+	if s.proxy.CurrentConfig().FlightRecorder.EscrowPublicKey != hybrid {
+		t.Fatal("reload changed the live key")
+	}
+	if !stderr.contains("flight_recorder.signing_key_path") || !stderr.contains("new files will use legacy X25519 after restart") {
+		t.Fatalf("expected both signing_key_path and escrow warnings, got:\n%s", stderr.String())
+	}
+}
