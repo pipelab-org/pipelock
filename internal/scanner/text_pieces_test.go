@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -126,6 +127,25 @@ func TestLargeFileKeepsItsReason(t *testing.T) {
 	}
 	if wording := s.ScanBodyFieldForInjection(t.Context(), text); !strings.Contains(wording.ScanError, compressionLimitReason) {
 		t.Errorf("wording: %q", wording.ScanError)
+	}
+}
+
+// The decoded copy of such text can reach a limit itself, and is then read in pieces
+// like the text.
+func TestDenseTextWithDenseCopy(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	dense := sectionDense()
+	for name, encoded := range map[string]string{
+		"hex":          hex.EncodeToString([]byte(dense)),
+		"base64 twice": base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString([]byte(dense)))),
+	} {
+		text := dense + encoded + "\n"
+		if got := s.ScanBodyFieldForDLP(WithSectionStops(t.Context()), text, text); !got.Clean {
+			t.Errorf("%s: %v", name, sectionNames(got))
+		}
+		if raceEnabled {
+			break
+		}
 	}
 }
 

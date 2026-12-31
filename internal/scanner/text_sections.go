@@ -94,6 +94,8 @@ type sectionText struct {
 	// syntheticDecoded marks a decoded copy produced by a transform that can damage
 	// an unrelated compressed carrier (such as form '+' -> ' ' or synthetic QP).
 	syntheticDecoded bool
+	// copied is how many copies of copies led to this one.
+	copied int
 }
 
 // sectionCut is a place where a text may be divided.
@@ -667,7 +669,6 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if stops.Load() >= sectionStops {
 		return TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
 	}
-	isSynthetic := whole.syntheticDecoded
 	var scan func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool)
 	scan = func(ctx context.Context, part string, partStart, partEnd int) (TextDLPResult, bool) {
 		if !whole.syntheticDecoded && whole.mayHaveCutCarrier(partStart, partEnd) {
@@ -751,16 +752,14 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 					}
 				}
 			}
-			decodedViews, settled := decodedSection(ctx, sectionForDecode, false)
-			for _, dv := range decodedViews {
-				whole.syntheticDecoded = isSynthetic || dv.synthetic
-				r, decodedOwn := scan(ctx, dv.text, -1, -1)
-				whole.syntheticDecoded = isSynthetic
-				own = own && decodedOwn
+			copies, settled := whole.copiesOf(ctx, sectionForDecode, false)
+			for _, body := range copies {
+				r := s.scanDLPSection(ctx, body, textSection{0, len(body.text)}, asText, asCards, opts, stops, nil)
 				result.Incomplete = result.Incomplete || r.Incomplete
 				result.Matches = append(result.Matches, r.Matches...)
 				result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
 			}
+			own = own && (!limitedByDecoding(result) || !stops.spent())
 			if !settled && !limitedByDecoding(result) {
 				result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
 			}
@@ -1075,7 +1074,6 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 	if stops.Load() >= sectionStops {
 		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
 	}
-	isSynthetic := whole.syntheticDecoded
 	var scan func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool)
 	scan = func(ctx context.Context, part string, partStart, partEnd int) (ResponseScanResult, bool) {
 		if !whole.syntheticDecoded && whole.mayHaveCutCarrier(partStart, partEnd) {
@@ -1131,16 +1129,14 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 					}
 				}
 			}
-			decodedViews, settled := decodedSection(ctx, sectionForDecode, true)
+			copies, settled := whole.copiesOf(ctx, sectionForDecode, true)
 			decodedLimited := false
-			for _, dv := range decodedViews {
-				whole.syntheticDecoded = isSynthetic || dv.synthetic
-				r, decodedOwn := scan(ctx, dv.text, -1, -1)
-				whole.syntheticDecoded = isSynthetic
-				own = own && decodedOwn
+			for _, body := range copies {
+				r := s.scanInjectionSection(ctx, body, textSection{0, len(body.text)}, stops, false)
 				decodedLimited = decodedLimited || isInjectionDecodingLimit(r)
 				pieces = append(pieces, r)
 			}
+			own = own && (!decodedLimited || !stops.spent())
 			if !settled && !decodedLimited {
 				pieces = append(pieces, ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason})
 			}

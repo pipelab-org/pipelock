@@ -142,6 +142,22 @@ func decodedSection(ctx context.Context, text string, wording bool) (copies []de
 	return copies, settled
 }
 
+// copiesOf returns the copies of a section as texts of their own. They are read like
+// any section, in pieces if need be. A copy has no escapes left, so its own copies are
+// few and the second ones are the last.
+func (t *sectionText) copiesOf(ctx context.Context, section string, wording bool) (bodies []sectionText, settled bool) {
+	if t.copied > 1 {
+		return nil, true
+	}
+	copies, settled := decodedSection(ctx, section, wording)
+	for _, c := range copies {
+		body := sectionText{text: c.text, carriers: new(textCarriers), syntheticDecoded: t.syntheticDecoded || c.synthetic, copied: t.copied + 1}
+		body.places()
+		bodies = append(bodies, body)
+	}
+	return bodies, settled
+}
+
 // shortenMixedGaps shortens runs of characters that matching ignores with mark among
 // them: the dot that joins the strings of a body, or a plus sign that is a space. For
 // secrets a plus sign is a character of its own.
