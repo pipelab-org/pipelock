@@ -10,23 +10,17 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func forwarderNotifySocket(t *testing.T) *net.UnixConn {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "plk-ready-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "notify.sock")
+	path := testsocket.Path(t, "notify.sock")
 	ln, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Net: "unixgram", Name: path})
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +85,7 @@ func TestNetnsForwardBindFailureDoesNotReportReady(t *testing.T) {
 }
 
 func TestNetnsForwardNotifyFailureStopsStartup(t *testing.T) {
-	t.Setenv("NOTIFY_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+	t.Setenv("NOTIFY_SOCKET", testsocket.Path(t, "missing.sock"))
 	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Second))
 	defer cancel()
 	err := runNetnsForward(ctx, netnsForwardOpts{listen: "127.0.0.1:0", targetTCP: "127.0.0.1:1"}, io.Discard)

@@ -9,13 +9,14 @@ import (
 	"context"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 func TestPeerUIDReadsUnixCredentialsAndRejectsOtherTransport(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rfb.sock")
+	path := testsocket.Path(t, "rfb.sock")
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
