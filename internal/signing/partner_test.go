@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -820,4 +821,160 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 		}
 		assertRestored(t, ks, pubBefore)
 	})
+
+	t.Run("add partner refuses corrupt backup without creating empty agent dir", func(t *testing.T) {
+		ks := partnerStore(t)
+		backupDir := ks.agentBackupDir(testSigner)
+		if err := os.Rename(ks.agentDir(testSigner), backupDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(backupDir, publicKeyFile), []byte("corrupt\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), "not a coherent key pair") {
+			t.Fatalf("AddPartner with corrupt backup = %v", err)
+		}
+		if _, err := os.Lstat(ks.agentDir(testSigner)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused AddPartner left an empty agent directory: %v", err)
+		}
+	})
+}
+
+// groupReadableKeyMode is an intentionally over-broad mode for a private key file.
+var groupReadableKeyMode = os.FileMode(0o640)
+
+// When id_mldsa87.pub is gone and the lone id_mldsa87 file itself cannot be
+// loaded (corrupt, wrong purpose, bad permissions, or symlink), keygen --mldsa
+// fails in writePartner and cannot repair the key. Callers must not promise
+// --mldsa, must name backup/--force, and must not fall through to trusted_keys.
+func TestDamagedLoneMLDSAPrivateDoesNotOfferBrokenMLDSARepair(t *testing.T) {
+	const forceRepair = "run pipelock keygen " + testSigner + " --force to replace the agent's keys"
+	wrongPurposePath := filepath.Join(t.TempDir(), "other-purpose.key")
+	if _, err := pqsig.GenerateKeyFile(wrongPurposePath, "posture-capsule-signing"); err != nil {
+		t.Fatal(err)
+	}
+	wrongPurposeBytes, err := os.ReadFile(filepath.Clean(wrongPurposePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		breakFn func(t *testing.T, ks *Keystore)
+	}{
+		{
+			name: "corrupt json",
+			breakFn: func(t *testing.T, ks *Keystore) {
+				if err := os.WriteFile(ks.PartnerPrivateKeyPath(testSigner), []byte("{bad"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "wrong purpose",
+			breakFn: func(t *testing.T, ks *Keystore) {
+				if err := os.WriteFile(ks.PartnerPrivateKeyPath(testSigner), wrongPurposeBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "group readable",
+			breakFn: func(t *testing.T, ks *Keystore) {
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX mode bits do not apply on Windows")
+				}
+				if err := os.Chmod(ks.PartnerPrivateKeyPath(testSigner), groupReadableKeyMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "dangling symlink",
+			breakFn: func(t *testing.T, ks *Keystore) {
+				path := ks.PartnerPrivateKeyPath(testSigner)
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), path); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := partnerStore(t)
+			addPartner(t, ks)
+			// Plant a trusted key of the same name to prove no fallthrough.
+			other := partnerStore(t)
+			if err := ks.TrustKey(testSigner, other.PublicKeyPath(testSigner)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
+				t.Fatal(err)
+			}
+			tc.breakFn(t, ks)
+
+			for _, call := range []struct {
+				name string
+				fn   func() error
+			}{
+				{"GenerateAgent", func() error { _, err := ks.GenerateAgent(testSigner); return err }},
+				{"SignFile", func() error { _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); return err }},
+				{"ResolveVerifyKey", func() error { _, err := ks.ResolveVerifyKey(testSigner); return err }},
+			} {
+				err := call.fn()
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded", call.name)
+				}
+				if strings.Contains(err.Error(), "--mldsa") {
+					t.Fatalf("%s offered broken --mldsa repair for damaged private half: %v", call.name, err)
+				}
+				if !strings.Contains(err.Error(), forceRepair) {
+					t.Fatalf("%s = %v, want %q", call.name, err, forceRepair)
+				}
+			}
+			if _, err := ks.AddPartner(testSigner); err == nil {
+				t.Fatal("AddPartner unexpectedly succeeded with damaged ML-DSA private key")
+			}
+			// Named repair (--force) restores a working dual-key agent.
+			if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+				t.Fatalf("ForceGenerateAgent: %v", err)
+			}
+			if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+				t.Fatalf("ForceGenerateAgent left no usable dual key: %+v, %v", key, err)
+			}
+		})
+	}
+}
+
+// ed25519HalvesMatch must enforce keystore containment on id_ed25519.pub so a
+// symlink escaping the keystore is rejected instead of offering keygen --mldsa
+// (which AddPartner's loadLockedAgentPublic refuses).
+func TestCheckLonePartnerPrivateRejectsEscapedEd25519PubSymlink(t *testing.T) {
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	edPub := ks.PublicKeyPath(testSigner)
+	outside := filepath.Join(t.TempDir(), "outside_ed25519.pub")
+	raw, err := os.ReadFile(filepath.Clean(edPub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(edPub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, edPub); err != nil {
+		t.Fatal(err)
+	}
+	err = func() error { _, err := ks.GenerateAgent(testSigner); return err }()
+	if err == nil || !strings.Contains(err.Error(), "outside keystore") {
+		t.Fatalf("GenerateAgent = %v, want outside-keystore containment error", err)
+	}
 }

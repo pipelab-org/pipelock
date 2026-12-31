@@ -219,7 +219,8 @@ func mismatchedKeyHalf(name, algorithm string) error {
 // checkLonePartnerPrivate reports a private ML-DSA key whose public half is gone.
 // No public file and no private file means this agent has no partner.
 func (k *Keystore) checkLonePartnerPrivate(name string) error {
-	_, err := os.Lstat(k.PartnerPrivateKeyPath(name))
+	path := k.PartnerPrivateKeyPath(name)
+	_, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -230,9 +231,16 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 		return missingKeyHalf(name, "Ed25519", "private")
 	}
 	// keygen --mldsa rewrites the ML-DSA public half only when the Ed25519
-	// pair is one key. A mismatched pair has to be replaced with --force.
+	// pair is one key and the ML-DSA private file itself can be loaded.
+	// Otherwise the only working repair is restoring from backup or --force.
 	if err := k.ed25519HalvesMatch(name); err != nil {
 		return err
+	}
+	if err := k.validateContainment(path); err != nil {
+		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be used (%v); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err, name)
+	}
+	if _, err := pqsig.LoadKeyFile(path, partnerPurpose); err != nil {
+		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be read (%v); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err, name)
 	}
 	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half; run pipelock keygen %s --mldsa to write it again without replacing keys", name, name)
 }
@@ -241,18 +249,13 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 // It reads the files directly so a caller that already holds the agent lock
 // does not try to take that lock again.
 func (k *Keystore) ed25519HalvesMatch(name string) error {
-	pub, err := LoadPublicKeyFile(k.PublicKeyPath(name))
+	dir := k.agentDir(name)
+	pub, err := k.loadLockedAgentPublic(dir, name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return missingKeyHalf(name, "Ed25519", "public")
-		}
 		return err
 	}
-	priv, err := LoadPrivateKeyFile(filepath.Join(k.agentDir(name), privateKeyFile))
+	priv, err := k.loadLockedAgentPrivate(dir, name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return missingKeyHalf(name, "Ed25519", "private")
-		}
 		return err
 	}
 	derived, ok := priv.Public().(ed25519.PublicKey)
@@ -293,17 +296,18 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 		if _, backupErr := os.Lstat(k.agentBackupDir(name)); errors.Is(backupErr, os.ErrNotExist) {
 			return false, noAgentKeyPair(name)
 		}
-		parent := filepath.Dir(dir)
-		if err := k.validateContainment(parent); err != nil {
-			return false, fmt.Errorf("agents directory containment check: %w", err)
-		}
-		if err := os.MkdirAll(dir, dirPermission); err != nil {
-			return false, fmt.Errorf("creating agent directory: %w", err)
-		}
 	}
-	err = withAgentLock(filepath.Join(filepath.Dir(dir), agentLockPrefix+name), func() error {
-		if err := k.validateContainment(dir); err != nil {
-			return fmt.Errorf("agent directory containment check: %w", err)
+	parent := filepath.Dir(dir)
+	if err := k.validateContainment(parent); err != nil {
+		return false, fmt.Errorf("agents directory containment check: %w", err)
+	}
+	err = withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
+		if _, statErr := os.Lstat(dir); statErr == nil {
+			if err := k.validateContainment(dir); err != nil {
+				return fmt.Errorf("agent directory containment check: %w", err)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("checking agent directory: %w", statErr)
 		}
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
@@ -320,16 +324,8 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 			}
 			return noAgentKeyPair(name)
 		}
-		edPub, loadErr := k.loadLockedAgentPublic(dir, name)
-		if loadErr != nil {
-			return loadErr
-		}
-		edPriv, loadErr := k.loadLockedAgentPrivate(dir, name)
-		if loadErr != nil {
-			return loadErr
-		}
-		if derived, ok := edPriv.Public().(ed25519.PublicKey); !ok || !derived.Equal(edPub) {
-			return mismatchedKeyHalf(name, "Ed25519")
+		if err := k.ed25519HalvesMatch(name); err != nil {
+			return err
 		}
 		partner, err := k.loadPartnerPublic(filepath.Join(dir, partnerPublicFile))
 		if err != nil {
