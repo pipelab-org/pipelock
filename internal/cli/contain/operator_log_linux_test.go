@@ -915,7 +915,8 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 		var out bytes.Buffer
 		env.out = &out
 		env.runCmd = realRunCommand
-		env.lookupUser = numericUsers(env.lookupUser, first, selected)
+		lookup := numericUsers(env.lookupUser, first, selected)
+		env.lookupUser = lookup
 		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
 		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
 		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
@@ -945,7 +946,7 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 			if name == first {
 				return nil, user.UnknownUserError(first)
 			}
-			return numericUsers(user.Lookup, selected)(name)
+			return lookup(name)
 		}
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatalf("repair after deleting replaced account failed: %v", err)
