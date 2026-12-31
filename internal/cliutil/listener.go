@@ -116,11 +116,48 @@ func serviceConflicts(cfg *config.Config, overlaps func(string) bool) []string {
 	return fields
 }
 
+// LocalListenerConflict returns the address two services would compete for,
+// or an empty string if they are separate. Treat localhost as a possible
+// IPv4 bind. Report an unknown comparison instead of looking up other names.
+func LocalListenerConflict(left, right string) (address string, known bool) {
+	a, b := parseListener(left), parseListener(right)
+	if a.port == 0 || b.port == 0 {
+		return "", false
+	}
+	if a.port != b.port {
+		return "", true
+	}
+	hasLocalhost := a.host == "localhost" || b.host == "localhost"
+	for _, addr := range []*listenerAddress{&a, &b} {
+		switch addr.host {
+		case "":
+		case "localhost":
+			addr.host = "127.0.0.1"
+		default:
+			if ip, err := netip.ParseAddr(addr.host); err != nil || ip.Zone() != "" {
+				return "", false
+			}
+		}
+	}
+	if !a.overlapsAddress(b) {
+		// The IPv4 comparison cannot prove separation. For example,
+		// localhost can also bind the IPv6 loopback address.
+		return "", !hasLocalhost
+	}
+	if a.host == "" {
+		a.host = b.host
+	}
+	return net.JoinHostPort(a.host, strconv.Itoa(int(a.port))), true
+}
+
 func (a listenerAddress) overlaps(candidate string) bool {
 	if a.port == 0 || candidate == "" {
 		return false
 	}
-	b := parseListener(candidate)
+	return a.overlapsAddress(parseListener(candidate))
+}
+
+func (a listenerAddress) overlapsAddress(b listenerAddress) bool {
 	return a.port == b.port && (a.host == "" || b.host == "" || a.host == b.host)
 }
 

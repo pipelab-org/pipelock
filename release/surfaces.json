@@ -755,6 +755,15 @@
       "format": "version"
     },
     {
+      "id": "docs-contain-cli.md-3",
+      "path": "docs/contain-cli.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v3\\.9\\.0)(?= installer\\b)",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "The v3.9.0 installer can stop a running user service even when the system service uses a different port.",
+      "format": "version"
+    },
+    {
       "id": "docs-guides-autogen.md-1",
       "path": "docs/guides/autogen.md",
       "pattern": "(?P<value>(?<![A-Za-z0-9.])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9]|\\.[0-9]))",

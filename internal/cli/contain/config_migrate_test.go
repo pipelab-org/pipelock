@@ -118,7 +118,7 @@ learn_lock:
 		filepath.Join(env.configDir, "learn-privacy-salt"),
 		filepath.Join(env.configDir, "integrity", "manifest.json"),
 		filepath.Join(env.configDir, "roster.json"),
-		filepath.Join(env.dataDir, "recorder", "existing.jsonl"),
+		env.recorderDir(),
 		filepath.Join(env.dataDir, "captures", "local", "cap.jsonl"),
 		filepath.Join(env.dataDir, "baselines", "profile.json"),
 		filepath.Join(env.dataDir, "contracts", "active", "active.json"),
@@ -141,8 +141,264 @@ learn_lock:
 		}
 	}
 	assertContainFlightRecorderPublicKeySidecar(t, filepath.Join(env.configDir, "keys", "flight-recorder-signing.key"))
+	assertFileContents(t, filepath.Join(configDir, "recorder", "existing.jsonl"), []byte("{}\n"))
+	if entries, err := os.ReadDir(env.recorderDir()); err != nil || len(entries) != 0 {
+		t.Fatalf("first managed recorder must start empty, got %v, %v", entries, err)
+	}
 	if len(artifacts) == 0 {
 		t.Fatal("expected tracked migrated artifacts")
+	}
+}
+
+func TestRecorderMigrationKeepsHistoriesSeparate(t *testing.T) {
+	for _, dir := range []string{"recorder", "~/settings/recorder"} {
+		t.Run(dir, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			home := t.TempDir()
+			settings := filepath.Join(home, "settings")
+			source := filepath.Join(settings, "recorder")
+			managed := env.recorderDir()
+			// Even if both recorders use the same file name, the existing
+			// managed history must survive a retry with the original config.
+			const shard = "session.receipt-v3.jsonl"
+			mustWriteFile(t, filepath.Join(source, shard), "original\n")
+			mustWriteFile(t, filepath.Join(source, "older", "previous.jsonl"), "earlier\n")
+			mustWriteFile(t, filepath.Join(managed, shard), "managed\n")
+			check := func(wantFiles int) {
+				t.Helper()
+				assertFileContents(t, filepath.Join(source, shard), []byte("original\n"))
+				assertFileContents(t, filepath.Join(source, "older", "previous.jsonl"), []byte("earlier\n"))
+				assertFileContents(t, filepath.Join(managed, shard), []byte("managed\n"))
+				if entries, err := os.ReadDir(managed); err != nil || len(entries) != wantFiles {
+					t.Fatalf("unexpected files in managed recorder: %v, %v", entries, err)
+				}
+			}
+			ctx := &configMigrationContext{env: env, operatorHome: home, configDir: settings}
+			root, err := parseSingleYAMLDocument([]byte("flight_recorder: {dir: " + dir + "}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mapping := documentMapping(root)
+			if err := migrateContainWritablePaths(ctx, mapping); err != nil {
+				t.Fatal(err)
+			}
+			if got := scalarValue(getMappingPath(mapping, []string{"flight_recorder", "dir"})); got != managed {
+				t.Fatalf("managed recorder = %q, want %q", got, managed)
+			}
+			printRecorderLocations(env)
+			if !strings.Contains(out.String(), dir) || !strings.Contains(out.String(), "working directory") {
+				t.Fatalf("missing original relative recorder setting: %s", out)
+			}
+			check(1)
+			// A service may write a receipt before a later install step fails.
+			late := filepath.Join(managed, "attempt.jsonl")
+			mustWriteFile(t, late, "during install\n")
+			if err := cleanupMigratedConfigArtifacts(env, ctx.artifacts); err != nil {
+				t.Fatal(err)
+			}
+			assertFileContents(t, late, []byte("during install\n"))
+			check(2)
+		})
+	}
+}
+
+const exampleStream = "11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl"
+
+func writeExampleStream(t *testing.T, dir string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "sdk", "conformance", "testdata", "v3", "g02-valid-signature", exampleStream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(dir, exampleStream), string(b))
+}
+
+func TestRecorderMigrationPreservesFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings, destination, want string
+		existingService, legacySource     bool
+	}{
+		{name: "omitted", want: "v3"},
+		{name: "null", settings: "receipt_format: null", want: "v3"},
+		{name: "blank", settings: "receipt_format: ''", want: "v3"},
+		{name: "enabled", settings: "enabled: true", want: "v3"},
+		{name: "disabled", settings: "enabled: false"},
+		{name: "empty destination", destination: "empty", want: "v3"},
+		{name: "legacy requested", settings: "receipt_format: legacy", want: "legacy"},
+		{name: "v3 requested", settings: "receipt_format: v3", legacySource: true, want: "v3"},
+		{name: "legacy source", legacySource: true},
+		{name: "existing system service", existingService: true},
+		{name: "existing legacy history", destination: "legacy"},
+		{name: "existing v3 history", destination: "v3", legacySource: true},
+		{name: "retry with original file", destination: "v3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			home := t.TempDir()
+			dir := filepath.Join(home, "office files", "quarterly")
+			if tc.legacySource {
+				mustWriteFile(t, filepath.Join(dir, "evidence-00001.jsonl"), "{}\n")
+			} else {
+				writeExampleStream(t, dir)
+			}
+			switch tc.destination {
+			case "empty":
+				if err := os.MkdirAll(env.recorderDir(), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			case "v3":
+				writeExampleStream(t, env.recorderDir())
+			case "legacy":
+				mustWriteFile(t, filepath.Join(env.recorderDir(), "evidence-00001.jsonl"), "previous\n")
+			}
+			if tc.existingService {
+				runner.on(testSystemIdentityQuery, testSystemIdentity(env.proxyUserName, false), 0, nil)
+			}
+			for _, preview := range []bool{true, false} {
+				if err := checkSystemProxyChange(t.Context(), env, installOpts{dryRun: preview}, true); err != nil {
+					t.Fatal(err)
+				}
+				ctx := &configMigrationContext{env: env, operatorHome: home, configDir: home, preview: preview}
+				doc, err := parseSingleYAMLDocument([]byte("flight_recorder:\n  dir: " + filepath.ToSlash(dir) + "\n  " + tc.settings + "\n"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				root := documentMapping(doc)
+				if err := migrateRecorderDir(ctx, root); err != nil {
+					t.Fatal(err)
+				}
+				if got := scalarValue(getMappingPath(root, []string{"flight_recorder", "receipt_format"})); got != tc.want {
+					t.Errorf("preview=%v: format = %q, want %q", preview, got, tc.want)
+				}
+				if preview && tc.destination == "" {
+					if _, err := os.Stat(env.recorderDir()); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("preview changed the destination: %v", err)
+					}
+				}
+			}
+			if tc.destination != "v3" {
+				if _, err := os.Lstat(filepath.Join(env.recorderDir(), exampleStream)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("setup copied the original receipt: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRecorderMigrationUnreadableSource(t *testing.T) {
+	home := t.TempDir()
+	source := filepath.Join(home, "archive")
+	if err := os.Mkdir(source, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(source, 0o700) }) // #nosec G302 -- restore access for TempDir cleanup.
+	if _, err := os.ReadDir(source); err == nil {
+		t.Skip("test account can read a directory with no permissions")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                string
+		uid                 int
+		preview, deferCheck bool
+	}{
+		{name: "operator preview", uid: 1000, preview: true, deferCheck: true},
+		{name: "root preview", preview: true},
+		{name: "root install"},
+		{name: "operator outside preview", uid: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			env.newSystemService = true
+			env.euid = func() int { return tc.uid }
+			ctx := &configMigrationContext{env: env, operatorHome: home, configDir: home, preview: tc.preview}
+			doc, err := parseSingleYAMLDocument([]byte("flight_recorder:\n  dir: archive\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = migrateRecorderDir(ctx, documentMapping(doc))
+			if tc.deferCheck {
+				if err != nil || !strings.Contains(out.String(), "[DEFERRED] Cannot check the receipt format") {
+					t.Fatalf("expected deferred receipt check, got %v, %q", err, out)
+				}
+			} else if !errors.Is(err, os.ErrPermission) || strings.Contains(out.String(), "[DEFERRED]") {
+				t.Fatalf("expected permission failure, got %v, %q", err, out)
+			}
+			if _, err := os.Lstat(env.recorderDir()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected destination to remain absent, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRecorderMigrationUnclearFormat(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	env.newSystemService = true
+	home := t.TempDir()
+	source := filepath.Join(home, "archive")
+	mustWriteFile(t, filepath.Join(source, exampleStream), "")
+	ctx := &configMigrationContext{env: env, operatorHome: home, configDir: home}
+	for _, preview := range []bool{true, false} {
+		ctx.preview = preview
+		for _, explicit := range []bool{false, true} {
+			settings := "flight_recorder:\n  dir: archive\n"
+			if explicit {
+				settings += "  receipt_format: legacy\n"
+			}
+			doc, err := parseSingleYAMLDocument([]byte(settings))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = migrateRecorderDir(ctx, documentMapping(doc))
+			if explicit {
+				if err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(err.Error(), "flight_recorder.receipt_format") {
+				t.Fatalf("preview=%v: expected a format choice, got %v", preview, err)
+			}
+			if _, err := os.Lstat(env.recorderDir()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("set up a recorder despite the unresolved format: %v", err)
+			}
+		}
+	}
+}
+
+func TestRecorderMigrationChecksDirectories(t *testing.T) {
+	for _, side := range []string{"source", "destination", "linked source parent"} {
+		t.Run(side, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			home := t.TempDir()
+			ctx := &configMigrationContext{env: env, operatorHome: home, configDir: home}
+			path := filepath.Join(home, "settings", "receipts")
+			want := "not a directory"
+			switch side {
+			case "destination":
+				path = env.recorderDir()
+			case "linked source parent":
+				target := t.TempDir()
+				if err := os.Symlink(target, filepath.Join(home, "settings")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				path = filepath.Join(target, "receipts", "prior.jsonl")
+				want = "symlink component"
+			}
+			mustWriteFile(t, path, "regular file\n")
+			doc, err := parseSingleYAMLDocument([]byte("flight_recorder: {dir: settings/receipts}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = migrateContainWritablePaths(ctx, documentMapping(doc))
+			if err == nil || !strings.Contains(err.Error(), "flight_recorder.dir") || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected invalid %s directory diagnostic, got %v", side, err)
+			}
+			if len(ctx.artifacts) != 0 {
+				t.Fatalf("unexpected migration artifacts: %v", ctx.artifacts)
+			}
+			assertFileContents(t, path, []byte("regular file\n"))
+		})
 	}
 }
 

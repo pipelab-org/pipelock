@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"gopkg.in/yaml.v3"
 )
@@ -108,22 +110,7 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 		return nil, nil, err
 	}
 
-	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
-		return nil, ctx.artifacts, err
-	}
-	if err := migrateSaltSource(ctx, mapping); err != nil {
+	if err := migrateDirectFiles(ctx, mapping); err != nil {
 		return nil, ctx.artifacts, err
 	}
 	if err := migrateTLSCA(ctx, mapping); err != nil {
@@ -184,7 +171,7 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 
 // previewContainWritablePaths applies the same path rewrites as migration before
 // install can create users, directories, keys, or staging files.
-func previewContainWritablePaths(env *installEnv, source string, data []byte) ([]byte, error) {
+func previewContainWritablePaths(env *installEnv, source string, data []byte, reportCopies bool) ([]byte, error) {
 	root, err := parseSingleYAMLDocument(data)
 	if err != nil {
 		return nil, err
@@ -198,6 +185,11 @@ func previewContainWritablePaths(env *installEnv, source string, data []byte) ([
 		return nil, err
 	}
 	ctx := &configMigrationContext{env: env, configDir: filepath.Dir(source), operatorHome: home, preview: true}
+	if reportCopies {
+		if err := migrateDirectFiles(ctx, mapping); err != nil {
+			return nil, err
+		}
+	}
 	if err := migrateContainWritablePaths(ctx, mapping); err != nil {
 		return nil, err
 	}
@@ -209,7 +201,7 @@ func migrateContainWritablePaths(ctx *configMigrationContext, mapping *yaml.Node
 	if err := migrateScalarDir(ctx, mapping, []string{"rules", "rules_dir"}, filepath.Join(env.dataDir, "rules")); err != nil {
 		return err
 	}
-	if err := migrateScalarDir(ctx, mapping, []string{"flight_recorder", "dir"}, filepath.Join(env.dataDir, "recorder")); err != nil {
+	if err := migrateRecorderDir(ctx, mapping); err != nil {
 		return err
 	}
 	if err := migrateScalarDir(ctx, mapping, []string{"learn", "capture_dir"}, filepath.Join(env.dataDir, "captures", "local")); err != nil {
@@ -756,12 +748,45 @@ func operatorHomeDir(env *installEnv) (string, error) {
 	return filepath.Clean(u.HomeDir), nil
 }
 
+// Keep the order of the file operations and the list of fields in one place.
+func migrateDirectFiles(ctx *configMigrationContext, mapping *yaml.Node) error {
+	env := ctx.env
+	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
+		return err
+	}
+	// The recorder has its own recovery rules for a missing source.
+	if !ctx.preview {
+		if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
+			return err
+		}
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
+		return err
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
+		return err
+	}
+	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
+		return err
+	}
+	return migrateSaltSource(ctx, mapping)
+}
+
 func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []string, dest string, mode os.FileMode) error {
 	n := getMappingPath(root, path)
 	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
 		return nil
 	}
 	src, ok := ctx.resolveMigratablePath(n.Value)
+	if ctx.preview {
+		field := strings.Join(path, ".")
+		if !ok {
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Relative paths use the managed directory.\n", field)
+			return nil
+		}
+		ctx.previewCopy(field, src)
+		return nil
+	}
 	if !ok {
 		return nil
 	}
@@ -770,6 +795,56 @@ func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []stri
 	}
 	n.Value = dest
 	return nil
+}
+
+func (ctx *configMigrationContext) previewCopy(field, src string) {
+	status, detail := describeCopySource(ctx.operatorHome, src)
+	_, _ = fmt.Fprintf(ctx.env.out, "  [%s] %s %s\n", status, field, detail)
+}
+
+// Use file metadata only. Do not expose the configured path or read the file
+// as the installer. The installer still checks the staged configuration
+// under the service account.
+func describeCopySource(home, source string) (string, string) {
+	const (
+		deferred = "DEFERRED"
+		warn     = "WARN"
+		unknown  = "could not be checked in the operator's home. Check the source before installing."
+	)
+	rel, err := filepath.Rel(home, source)
+	if err != nil || home == "/" || !filepath.IsAbs(home) || !filepath.IsLocal(rel) {
+		return deferred, unknown
+	}
+	info, err := os.Lstat(home)
+	if err != nil || !info.IsDir() {
+		return deferred, unknown
+	}
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return deferred, unknown
+	}
+	defer func() { _ = root.Close() }()
+	path := ""
+	for part := range strings.SplitSeq(rel, string(os.PathSeparator)) {
+		path = filepath.Join(path, part)
+		info, err = root.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return warn, "is missing from the operator's home. Supply the file before installing."
+		}
+		if err != nil {
+			return deferred, unknown
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return warn, "uses a symbolic link. Setup needs a regular file."
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return warn, "does not point to a regular file."
+	}
+	if info.Size() == 0 {
+		return warn, "points to an empty file. Check the contents before installing."
+	}
+	return deferred, "will be copied from the operator's home. The preview cannot validate that copy."
 }
 
 func migrateFlightRecorderSigningKey(ctx *configMigrationContext, root *yaml.Node) error {
@@ -932,6 +1007,67 @@ func recoverExistingSigningKey(ctx *configMigrationContext, src, dest string) (b
 	return true, nil
 }
 
+// A new receipt could link to a copied file that rollback later removes.
+// Only redirect the writer. Leave both histories intact on setup and retry.
+func migrateRecorderDir(ctx *configMigrationContext, root *yaml.Node) error {
+	ctx.env.sourceRecorderDir = ""
+	n := getMappingPath(root, []string{"flight_recorder", "dir"})
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return nil
+	}
+	src, ok := ctx.resolveMigratablePath(n.Value)
+	dest := ctx.env.recorderDir()
+	if !ok || src == dest {
+		return nil
+	}
+	if ctx.env.newSystemService {
+		if err := preserveRecorderFormat(mappingValue(root, "flight_recorder"), src, dest); err != nil {
+			if !ctx.preview || installEnvIsRoot(ctx.env) || !errors.Is(err, os.ErrPermission) {
+				return fmt.Errorf("check flight_recorder.dir before selecting a receipt format: %w. Check the original directory or set flight_recorder.receipt_format to v3 or legacy", err)
+			}
+			_, _ = fmt.Fprintln(ctx.env.out, "  [DEFERRED] Cannot check the receipt format. Repeat the preview as root with the same operator and settings.")
+		}
+	}
+	if !ctx.preview {
+		if _, err := prepareMigrationDir(ctx, src, dest); err != nil {
+			return fmt.Errorf("migrate flight_recorder.dir: %w", err)
+		}
+	}
+	ctx.env.sourceRecorderDir = n.Value
+	n.Value = dest
+	return nil
+}
+
+// Only an empty destination needs help choosing a format. On repair or
+// retry the writer uses its own history, even if the original has changed.
+func preserveRecorderFormat(mapping *yaml.Node, src, dest string) error {
+	fr := config.Defaults().FlightRecorder
+	if err := mapping.Decode(&fr); err != nil {
+		return err
+	}
+	if !fr.Enabled || fr.ReceiptFormat != "" {
+		return nil
+	}
+	d, err := recorder.OpenEvidenceDirectory(dest)
+	if err == nil {
+		_, err = d.Readdirnames(1)
+		_ = d.Close()
+		if !errors.Is(err, io.EOF) {
+			return err // at least one entry, or a read error
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	useV3, err := v3.HasRecordedStream(src)
+	if err != nil {
+		return err
+	}
+	if useV3 {
+		setMappingScalar(mapping, "receipt_format", config.ReceiptFormatV3)
+	}
+	return nil
+}
+
 func migrateScalarDir(ctx *configMigrationContext, root *yaml.Node, path []string, dest string) error {
 	n := getMappingPath(root, path)
 	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
@@ -951,6 +1087,7 @@ func migrateScalarDir(ctx *configMigrationContext, root *yaml.Node, path []strin
 }
 
 func migrateSaltSource(ctx *configMigrationContext, root *yaml.Node) error {
+	const field = "learn.privacy.salt_source"
 	n := getMappingPath(root, []string{"learn", "privacy", "salt_source"})
 	if n == nil || n.Kind != yaml.ScalarNode {
 		return nil
@@ -960,12 +1097,20 @@ func migrateSaltSource(ctx *configMigrationContext, root *yaml.Node) error {
 		return nil
 	}
 	src, ok := ctx.resolveMigratablePath(strings.TrimPrefix(value, "file:"))
+	if ctx.preview {
+		if ok {
+			ctx.previewCopy(field, src)
+		} else {
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Use an absolute file path.\n", field)
+		}
+		return nil
+	}
 	if !ok {
 		return nil
 	}
 	dest := filepath.Join(ctx.env.configDir, "learn-privacy-salt")
 	if err := copyConfigFile(ctx, src, dest, modePinSecret); err != nil {
-		return fmt.Errorf("migrate learn.privacy.salt_source: %w", err)
+		return fmt.Errorf("migrate %s: %w", field, err)
 	}
 	n.Value = "file:" + dest
 	return nil
@@ -1166,24 +1311,31 @@ func copyConfigFile(ctx *configMigrationContext, src, dest string, mode os.FileM
 	return ctx.writeArtifact(dest, data, mode)
 }
 
-func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
+// prepareMigrationDir checks the source directory itself and prepares the
+// managed destination. The result says whether a source directory exists.
+func prepareMigrationDir(ctx *configMigrationContext, src, dest string) (bool, error) {
 	info, err := ctx.env.lstat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
+			return false, ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
 		}
-		return fmt.Errorf("stat source %s: %w", src, err)
+		return false, fmt.Errorf("stat source %s: %w", src, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("source %s is a symlink; refusing to copy as root", src)
+		return false, fmt.Errorf("source %s is a symlink; refusing to migrate as root", src)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("source %s is not a directory", src)
+		return false, fmt.Errorf("source %s is not a directory", src)
 	}
 	if err := rejectSymlinkComponents(ctx, src); err != nil {
-		return err
+		return false, err
 	}
-	if err := ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest)); err != nil {
+	return true, ensureMigratedDir(ctx, dest, migrationDirMode(ctx.env, dest))
+}
+
+func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
+	exists, err := prepareMigrationDir(ctx, src, dest)
+	if err != nil || !exists {
 		return err
 	}
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, walkErr error) error {

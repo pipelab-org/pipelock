@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // testUpgradeEnv returns an upgradeEnv wired to a temp directory with a fake
@@ -345,6 +347,16 @@ func TestUpgrade_BinaryIsSymlink_FailsClosed(t *testing.T) {
 	}
 }
 
+func checkLocalInstallerAdvice(t *testing.T, text string) {
+	t.Helper()
+	// Giving a new file to an old installer still uses the old service rules.
+	if !strings.Contains(text, "independently verified") ||
+		!strings.Contains(text, "/opt/next/pipelock contain install --dry-run") ||
+		strings.Contains(text, "install --pipelock-binary") {
+		t.Errorf("expected a preview run by the verified installer itself, got: %s", text)
+	}
+}
+
 func TestUpgrade_TamperedBinary_FailsClosed(t *testing.T) {
 	env := testUpgradeEnv(t)
 
@@ -363,6 +375,10 @@ func TestUpgrade_TamperedBinary_FailsClosed(t *testing.T) {
 	if !strings.Contains(err.Error(), "does not match integrity pin") {
 		t.Fatalf("error should mention hash mismatch, got: %v", err)
 	}
+	if code := cliutil.ExitCodeOf(err); code != cliutil.ExitGeneral {
+		t.Errorf("pin mismatch exit code = %d, want %d", code, cliutil.ExitGeneral)
+	}
+	checkLocalInstallerAdvice(t, err.Error())
 }
 
 func TestUpgrade_NoPinFile_FailsClosed(t *testing.T) {
@@ -379,6 +395,10 @@ func TestUpgrade_NoPinFile_FailsClosed(t *testing.T) {
 	if !strings.Contains(err.Error(), "no integrity pin") {
 		t.Fatalf("error should mention missing pin, got: %v", err)
 	}
+	if code := cliutil.ExitCodeOf(err); code != cliutil.ExitConfig {
+		t.Errorf("missing pin exit code = %d, want %d", code, cliutil.ExitConfig)
+	}
+	checkLocalInstallerAdvice(t, err.Error())
 }
 
 func TestUpgrade_UnreadablePin_FailsClosed(t *testing.T) {
@@ -711,6 +731,7 @@ func TestUpgradeCmd_Registration(t *testing.T) {
 	for _, sub := range cmd.Commands() {
 		if sub.Use == "upgrade" {
 			found = true
+			checkLocalInstallerAdvice(t, sub.Long)
 			break
 		}
 	}

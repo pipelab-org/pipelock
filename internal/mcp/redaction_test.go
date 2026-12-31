@@ -368,3 +368,32 @@ func TestReportTotal(t *testing.T) {
 		t.Fatal("placeholder constant unexpectedly contains whitespace")
 	}
 }
+
+func TestOrderedRawObject_ErrorsAndAppend(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"[]",
+		`{"a":`,
+		`{"a":1} {}`,
+	} {
+		if _, err := decodeOrderedRawObject([]byte(bad)); err == nil {
+			t.Fatalf("decodeOrderedRawObject(%q) succeeded, want error", bad)
+		}
+	}
+	obj, err := decodeOrderedRawObject([]byte(`{"b":1}`))
+	if err != nil {
+		t.Fatalf("decodeOrderedRawObject: %v", err)
+	}
+	obj.set("a", json.RawMessage(`2`))
+	got, err := obj.marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(got) != `{"b":1,"a":2}` {
+		t.Fatalf("marshal = %s, want %s", got, `{"b":1,"a":2}`)
+	}
+	obj.set("a", json.RawMessage(`{bad`))
+	if _, err := obj.marshal(); err == nil {
+		t.Fatal("marshal accepted invalid raw JSON value, want error")
+	}
+}

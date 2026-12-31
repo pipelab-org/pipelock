@@ -21,8 +21,8 @@ import (
 func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
-	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
-	s := stepStopUserService()
+	runner.on(testUserProxyState, "ActiveState=active\nMainPID=42\n", 0, nil)
+	s := stepStopUserService(installOpts{stopUserProxy: true})
 	applied, err := s.apply(context.Background(), env)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
@@ -53,7 +53,7 @@ func TestStepStopUserService_UndoRestartsStoppedUserService(t *testing.T) {
 func TestStepStopUserService_UndoNoOpWhenNoOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	env.operatorUser = ""
-	s := stepStopUserService()
+	s := stepStopUserService(installOpts{stopUserProxy: true})
 	if err := s.undo(context.Background(), env); err != nil {
 		t.Fatalf("undo: %v", err)
 	}
@@ -356,16 +356,13 @@ func plantResolvableDefaultTools(t *testing.T, env *installEnv, names ...string)
 		_, ok := targets[path]
 		return ok
 	}
+	// Filter only the default tool names. Preflight also needs to check
+	// unrelated executables such as /bin/bash in the same directories.
+	hideDefaultTools(env)
 	origStat := env.stat
 	env.stat = func(path string) (os.FileInfo, error) {
 		if _, ok := targets[path]; ok {
 			return fakeFileInfo{mode: 0o755}, nil
-		}
-		if strings.HasPrefix(path, "/home/"+env.agentUserName+"/.local/bin/") ||
-			strings.HasPrefix(path, "/usr/local/bin/") ||
-			strings.HasPrefix(path, "/usr/bin/") ||
-			strings.HasPrefix(path, "/bin/") {
-			return nil, os.ErrNotExist
 		}
 		return origStat(path)
 	}
@@ -543,4 +540,24 @@ func execRealCommand(t *testing.T, name string, args ...string) cmdResult {
 		return cmdResult{output: err.Error(), exit: -1}
 	}
 	return cmdResult{output: out, exit: code}
+}
+
+func TestInstallLeavesUserProxyRunningByDefault(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+	runner.on(testUserProxyState, "ActiveState=active\nMainPID=42\n", 0, nil)
+	for _, s := range installSteps(installOpts{}) {
+		if s.name != "stop-user-pipelock" {
+			continue
+		}
+		changed, err := s.apply(t.Context(), env)
+		if err != nil || changed || runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") {
+			t.Fatalf("unrequested interruption: changed=%v err=%v calls=%v", changed, err, runner.calls)
+		}
+		if err := s.undo(t.Context(), env); err != nil || runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "start", "pipelock") {
+			t.Fatalf("unrequested restart: err=%v calls=%v", err, runner.calls)
+		}
+		return
+	}
+	t.Fatal("missing user service step")
 }

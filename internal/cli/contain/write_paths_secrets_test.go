@@ -240,7 +240,7 @@ func TestInstallWritePathsPrivateMaterialUnreadableAlias(t *testing.T) {
 				t.Fatalf("expected real permission failure, got %v", err)
 			}
 			if !dryRun {
-				err = requireContainForwardProxy(env, managedPipelockConfigPath(env), managedPipelockConfigPath(env), installOpts{})
+				err = requireContainForwardProxy(env, managedPipelockConfigPath(env), managedPipelockConfigPath(env), installOpts{}, false)
 				if !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("private-input preflight accepted an unreadable evidence alias: %v", err)
 				}

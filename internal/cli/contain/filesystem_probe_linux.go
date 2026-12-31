@@ -91,6 +91,9 @@ func probeManagedRuntimeMounts(ctx context.Context, env *probeEnv, profile files
 	if err != nil {
 		return statusFail, fmt.Sprintf("prepare runtime mount canary: %v", err)
 	}
+	if reason := env.diagnosticProxyUnavailable(ctx, "runtime mount check"); reason != "" {
+		return statusUnknown, reason
+	}
 	out, code, err := env.runCmd(ctx, systemdRunPath, args...)
 	if err != nil {
 		return statusFail, fmt.Sprintf("runtime mount canary could not start: %v", err)

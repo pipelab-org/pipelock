@@ -782,13 +782,25 @@ func probeFilesystemConfinement(ctx context.Context, env *probeEnv) (string, str
 	if env.runtimeMountProbe != nil {
 		probe = env.runtimeMountProbe
 	}
-	if status, detail := probe(ctx, env, profile); status != statusPass {
-		return status, detail
+	runtimeStatus, runtimeDetail := probe(ctx, env, profile)
+	enforce := profile.Mode == config.ContainmentFilesystemModeEnforce
+	// The runtime guard needs the proxy. The filesystem baseline and
+	// canaries use only local paths, so maintenance need not hide a failure.
+	unmeasured := enforce && env.standaloneDiagnostic && runtimeStatus == statusUnknown
+	if runtimeStatus != statusPass && !unmeasured {
+		return runtimeStatus, runtimeDetail
 	}
-	if profile.Mode != config.ContainmentFilesystemModeEnforce {
+	if !enforce {
 		return statusFilesystemOff, "filesystem profile: off"
 	}
-	return probeFilesystemConfinementEnforce(ctx, env, profile)
+	status, detail := probeFilesystemConfinementEnforce(ctx, env, profile)
+	if unmeasured {
+		detail += "; " + runtimeDetail
+		if status != statusFail {
+			return statusUnknown, detail
+		}
+	}
+	return status, detail
 }
 
 // filesystemCanaryOutcome maps the canary process status. Exit 0 is the only

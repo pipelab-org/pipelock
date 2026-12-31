@@ -166,6 +166,51 @@ func identify(path string) (inputFile, bool) {
 	return file, true
 }
 
+// HasRecordedStream identifies the format to continue in a separate, empty
+// recorder. DirectoryHasV3 also claims unknown versions to protect legacy
+// readers. Such a claim alone must not opt a new writer into v3.
+// Check only the published stream names and fixed envelope prefixes. This is
+// not verification of the records or of the keys that signed them.
+func HasRecordedStream(dir string) (bool, error) {
+	d, err := recorder.OpenEvidenceDirectory(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = d.Close() }()
+	found := false
+	for {
+		entries, err := d.ReadDir(1)
+		if errors.Is(err, io.EOF) {
+			return found, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		entry := entries[0]
+		input, claimed := identify(entry.Name())
+		if !claimed || entry.IsDir() {
+			continue
+		}
+		if input.code != "" || !entry.Type().IsRegular() {
+			return false, errors.New("unrecognized receipt stream in the original recorder")
+		}
+		file, _, err := recorder.OpenEvidenceFileIn(d, entry.Name())
+		if err != nil {
+			return false, err
+		}
+		var header [len(layoutPrefix)]byte
+		_, err = io.ReadFull(file, header[:])
+		_ = file.Close()
+		if err != nil || string(header[:]) != layoutPrefix {
+			return false, errors.New("cannot identify the original receipt stream format")
+		}
+		found = true
+	}
+}
+
 // ClaimsInput identifies a v3 or later receipt claim before legacy dispatch.
 func ClaimsInput(path string, directory bool) (bool, error) {
 	return receiptinput.ClaimsInput(path, directory)
