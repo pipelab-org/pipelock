@@ -62,3 +62,27 @@ func TestServerReloadEscrowWarningNotHiddenBySigningKeyChange(t *testing.T) {
 		t.Fatalf("expected both signing_key_path and escrow warnings, got:\n%s", stderr.String())
 	}
 }
+
+func TestServerReloadEscrowKeyDoesNotHideOtherRecorderChanges(t *testing.T) {
+	s, stderr := newTestServer(t, nil)
+	hybrid, _, err := escrow.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := s.proxy.CurrentConfig()
+	live.FlightRecorder.EscrowPublicKey = hybrid
+	originalDir := live.FlightRecorder.Dir
+
+	updated := live.Clone()
+	updated.FlightRecorder.EscrowPublicKey = strings.Repeat("ab", 32)
+	updated.FlightRecorder.Dir = t.TempDir()
+	if err := s.Reload(updated); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.proxy.CurrentConfig().FlightRecorder.Dir; got != originalDir {
+		t.Fatalf("reload applied evidence dir %q, live dir was %q", got, originalDir)
+	}
+	if !stderr.contains("flight_recorder settings changed") || !stderr.contains("new files will use legacy X25519 after restart") {
+		t.Fatalf("directory change was hidden by the escrow warning:\n%s", stderr.String())
+	}
+}
