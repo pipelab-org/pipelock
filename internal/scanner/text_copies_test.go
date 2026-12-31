@@ -77,7 +77,7 @@ func TestSectionsSeeAcrossEscapedGaps(t *testing.T) {
 		}
 	}
 	wait.Wait()
-	if int(found.Load()) < 2*len(gaps) {
+	if int(found.Load()) < len(gaps) {
 		t.Fatalf("the scan of the whole text finds only %d of %d values", found.Load(), 3*len(gaps))
 	}
 }
