@@ -1826,6 +1826,7 @@ func TestDashboardOIDCMLDSA(t *testing.T) {
 		{"AKP priv null", []string{algorithm}, fmt.Sprintf(`{"keys":[{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"priv":null}]}`, algorithm, akpPub)},
 		{"AKP empty key_ops", []string{algorithm}, fmt.Sprintf(`{"keys":[{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"key_ops":[]}]}`, algorithm, akpPub)},
 		{"RSA private d", []string{"RS256"}, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q,"d":"AQAB"}]}`, rsaID, n, e)},
+		{"private field on an unused key", []string{"RS256"}, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q},{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"priv":null}]}`, rsaID, n, e, algorithm, akpPub)},
 		{"RSA partial private p", []string{"RS256"}, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q,"p":"AQAB"}]}`, rsaID, n, e)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

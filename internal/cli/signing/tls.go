@@ -144,6 +144,10 @@ func tlsIssueCmd() *cobra.Command {
 			if !caCert.IsCA || caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
 				return errors.New("--ca must be a certificate-signing CA")
 			}
+			// cert.pem holds only the new certificate, so peers must trust the CA that signed it.
+			if caCert.CheckSignatureFrom(caCert) != nil {
+				return errors.New("--ca must be a self-signed root CA. To use an intermediate, sign with your own CA tool and put the intermediate after the certificate in cert.pem")
+			}
 			if _, ok := caCert.PublicKey.(*mldsa.PublicKey); ok && opts.KeyType != certgen.MLDSA87 {
 				return errors.New("signing with an ML-DSA CA requires --key-type ml-dsa-87")
 			}

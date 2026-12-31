@@ -588,6 +588,10 @@ func (c *dashboardJWKSCache) fetchAndStore(ctx context.Context) error {
 }
 
 func (c *dashboardJWKSCache) parseKey(jwk dashboardJWK) (crypto.PublicKey, error) {
+	// A published private key is refused even on an entry this login wouldn't use.
+	if jwk.HasPrivateMaterial() {
+		return nil, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
+	}
 	if jwk.KeyType == "AKP" {
 		alg := jose.SignatureAlgorithm(jwk.Alg)
 		if !slices.Contains(c.algorithms, alg) || (jwk.Use != "" && jwk.Use != "sig") ||
@@ -596,9 +600,6 @@ func (c *dashboardJWKSCache) parseKey(jwk dashboardJWK) (crypto.PublicKey, error
 		}
 		if jwk.KeyID == "" || len(jwk.KeyID) > dashboardOIDCMaxRoleLength {
 			return nil, errors.New("OIDC JWKS has a usable AKP key with an empty or overlong kid")
-		}
-		if jwk.HasPrivateMaterial() {
-			return nil, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
 		}
 		return loginjwt.ParseMLDSAKey(alg, jwk.Public, jwk.Priv)
 	}

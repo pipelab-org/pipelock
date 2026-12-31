@@ -292,8 +292,10 @@ pipelock tls init --key-type ml-dsa-87 --out ./fleet-ca
 pipelock tls issue --key-type ml-dsa-87 --ca ./fleet-ca/ca.pem --ca-key ./fleet-ca/ca-key.pem \
   --out ./conductor --dns conductor.vendor.example --validity 24h
 pipelock tls issue --key-type ml-dsa-87 --ca ./fleet-ca/ca.pem --ca-key ./fleet-ca/ca-key.pem \
-  --out ./follower --client-uri spiffe://vendor.example/orgs/example/fleets/fleet-a/instances/node-a/environments/prod --validity 24h
+  --out ./follower --client-uri spiffe://pipelock.local/orgs/example/fleets/fleet-a/instances/node-a/environments/prod --validity 24h
 ```
+
+The trust domain in `--client-uri` has to match `conductor serve --follower-trust-domain`, which defaults to `pipelock.local`. `--ca` has to be a self-signed root.
 
 Install each peer's `cert.pem` and `key.pem` on that peer. Pin only the dedicated ML-DSA CA certificate in the Conductor and fleet sink client trust bundles and in the Conductor server trust bundles on clients. Pipelock refuses classical keys in a chain verified against an ML-DSA anchor on these connections. A bundle that still contains a classical trust anchor can accept a classical chain. Keep the CA private key on the issuing machine.
 

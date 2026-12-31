@@ -167,6 +167,12 @@ func CheckMLDSAPeerHandshakes(t *testing.T, listener func(string) (*tls.Config, 
 		runMTLSRequest(t, serverTLS, serverCert, &http.Client{Transport: transport}, true)
 	})
 
+	// A subtest skips here, so the classical half still counts on older Go.
+	t.Run("ML-DSA trust bundle", func(t *testing.T) { checkMLDSAListener(t, listener) })
+}
+
+func checkMLDSAListener(t *testing.T, listener func(string) (*tls.Config, error)) {
+	t.Helper()
 	ca, caKey, caPEM, err := certgen.GenerateCAWithKeyType("Private test", time.Hour, certgen.MLDSA87)
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") && errors.Is(err, certgen.ErrMLDSATLSUnsupported) {
 		t.Skip("this Go toolchain lacks native ML-DSA X.509 and TLS support")
@@ -301,6 +307,12 @@ func CheckMLDSAPeerClientHandshakes(t *testing.T, newClient func(caPath, clientC
 		}, serverCert, true)
 	})
 
+	// A subtest skips here, so the classical half still counts on older Go.
+	t.Run("ML-DSA trust bundle", func(t *testing.T) { checkMLDSAClient(t, runClientCase) })
+}
+
+func checkMLDSAClient(t *testing.T, runClientCase func(t *testing.T, caPath, clientCertPath, clientKeyPath string, serverTLS *tls.Config, serverCert tls.Certificate, wantOK bool)) {
+	t.Helper()
 	ca, caKey, caPEM, err := certgen.GenerateCAWithKeyType("Private test", time.Hour, certgen.MLDSA87)
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") && errors.Is(err, certgen.ErrMLDSATLSUnsupported) {
 		t.Skip("this Go toolchain lacks native ML-DSA X.509 and TLS support")

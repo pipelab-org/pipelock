@@ -5,13 +5,21 @@ package signing
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"go/build"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
@@ -504,5 +512,79 @@ func TestTLSIssueRejectsInvalidDNS(t *testing.T) {
 		if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("invalid --dns %q created output dir: %v", bad, statErr)
 		}
+	}
+}
+
+func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
+	caDir := t.TempDir()
+	run := func(args ...string) error {
+		cmd := TlsCmd()
+		cmd.SetArgs(args)
+		cmd.SetOut(new(bytes.Buffer))
+		cmd.SetErr(new(bytes.Buffer))
+		return cmd.Execute()
+	}
+	if err := run("init", "--out", caDir); err != nil {
+		t.Fatal(err)
+	}
+	root, rootKey := filepath.Join(caDir, "ca.pem"), filepath.Join(caDir, "ca-key.pem")
+
+	// An intermediate signed by that root.
+	signer, err := tlsfile.LoadX509KeyPair(root, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := x509.ParseCertificate(signer.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "intermediate"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, IsCA: true, BasicConstraintsValid: true,
+	}, parent, key.Public(), signer.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, midKey := filepath.Join(caDir, "mid.pem"), filepath.Join(caDir, "mid-key.pem")
+	for path, block := range map[string]*pem.Block{mid: {Type: "CERTIFICATE", Bytes: der}, midKey: {Type: "EC PRIVATE KEY", Bytes: keyDER}} {
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const uri = "spiffe://vendor.example/node-a"
+	for _, tc := range []struct {
+		name, ca, key, want string
+		args                []string
+	}{
+		{"malformed IP", root, rootKey, "invalid --ip", []string{"--ip", "10.0.0"}},
+		{"malformed SPIFFE ID", root, rootKey, "--client-uri requires", []string{"--client-uri", "https://vendor.example/node-a"}},
+		{"SPIFFE ID without a path", root, rootKey, "--client-uri requires", []string{"--client-uri", "spiffe://vendor.example"}},
+		{"client and server names", root, rootKey, "cannot be combined", []string{"--client-uri", uri, "--dns", "a.example"}},
+		{"client name and IP", root, rootKey, "cannot be combined", []string{"--client-uri", uri, "--ip", "127.0.0.1"}},
+		{"zero validity", root, rootKey, "--validity must be", []string{"--dns", "a.example", "--validity", "0s"}},
+		{"negative validity", root, rootKey, "--validity must be", []string{"--dns", "a.example", "--validity", "-1h"}},
+		{"unknown key type", root, rootKey, "key type", []string{"--dns", "a.example", "--key-type", "rsa"}},
+		{"intermediate CA", mid, midKey, "self-signed root", []string{"--dns", "a.example"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "leaf")
+			err := run(append([]string{"issue", "--ca", tc.ca, "--ca-key", tc.key, "--out", out, "--validity", "24h"}, tc.args...)...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused request left output: %v", err)
+			}
+		})
 	}
 }
