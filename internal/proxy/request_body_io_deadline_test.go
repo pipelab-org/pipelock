@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -917,6 +921,177 @@ func TestRequestDeadlineOversizeRemainderDeliversRefusal(t *testing.T) {
 		case <-finished:
 		case <-time.After(testwait.Deadline(time.Second)):
 			t.Fatal("handler did not finish within bounded drain window")
+		}
+	})
+}
+
+func TestRequestDeadlineStalledOversizePreservesEgressRun(t *testing.T) {
+	t.Run("forward_http1", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.MaxBodyBytes = 1024
+		})
+		run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+		upURL, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finished := make(chan struct{})
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(finished)
+			p.handleForwardHTTP(w, r)
+		}))
+		defer proxySrv.Close()
+
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", proxySrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(conn, "POST %s/upload HTTP/1.1\r\nHost: %s\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\n\r\n%s", upstream.URL, upURL.Host, strings.Repeat("a", 2048)); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBodyDeadlineResponse(t, resp, http.StatusForbidden)
+		select {
+		case <-finished:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Fatal("forward handler did not finish")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("upstream hits=%d, want 0", hits.Load())
+		}
+		if run.Interrupted() {
+			t.Fatalf("stalled oversized forward HTTP/1.1 refusal interrupted shared egress run: %+v", run.Report())
+		}
+	})
+
+	t.Run("intercept_http1", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+			cfg.TLSInterception.Enabled = true
+			cfg.TLSInterception.MaxResponseBytes = 1024 * 1024
+			cfg.RequestBodyScanning.MaxBodyBytes = 1024
+			cfg.TrustedDomains = []string{"api.vendor.example"}
+			cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+		})
+		run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		cache, roots, _, _, _, m := testInterceptSetup(t)
+		oldTimeout := requestBodyScanDuration
+		requestBodyScanDuration = bodyIOTimeout
+		t.Cleanup(func() { requestBodyScanDuration = oldTimeout })
+		var calls atomic.Int32
+		rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+		})
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = interceptTunnel(ctx, conn, &InterceptContext{
+				TargetHost: "api.vendor.example",
+				TargetPort: "443",
+				ClientIP:   "192.0.2.1",
+				RequestID:  "oversize-egress-run",
+				Config:     cfg,
+				Scanner:    sc,
+				CertCache:  cache,
+				Logger:     audit.NewNop(),
+				Metrics:    m,
+				Proxy:      p,
+				UpstreamRT: rt,
+			})
+		}()
+		raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+		if err != nil {
+			cancel()
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		client := tls.Client(raw, &tls.Config{
+			ServerName: "api.vendor.example",
+			RootCAs:    roots,
+			NextProtos: []string{"http/1.1"},
+		})
+		t.Cleanup(func() {
+			cancel()
+			_ = client.Close()
+			_ = ln.Close()
+		})
+		if err := client.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.HandshakeContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(client, "POST /upload HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\n\r\n"+strings.Repeat("a", 2048)); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBodyDeadlineResponse(t, resp, http.StatusForbidden)
+		_ = client.Close()
+		select {
+		case <-done:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Fatal("intercept tunnel did not finish")
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("upstream calls=%d, want 0", calls.Load())
+		}
+		if run.Interrupted() {
+			t.Fatalf("stalled oversized intercept HTTP/1.1 refusal interrupted shared egress run: %+v", run.Report())
+		}
+	})
+
+	t.Run("real_client_cancel_still_interrupts", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionBlock, false)
+		run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Scheme: "https", Host: httpTestHost}, egressevidence.TransportForward)
+		defer tr.close()
+		tr.checkBody(metrics.EgressClean, false)
+		if !run.Interrupted() {
+			t.Fatal("real client cancellation failed to interrupt shared egress run")
+		}
+	})
+
+	t.Run("cleanup_cancel_retains_unverified_status", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionBlock, false)
+		run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Scheme: "https", Host: httpTestHost}, egressevidence.TransportForward)
+		defer tr.close()
+		tr.checkBody(metrics.EgressUnverified, true)
+		if run.Interrupted() {
+			t.Fatal("body cleanup cancellation interrupted shared egress run")
+		}
+		if !tr.unverified {
+			t.Fatal("body cleanup cancellation dropped unverified status")
 		}
 	})
 }

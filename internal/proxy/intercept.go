@@ -1693,7 +1693,7 @@ func newInterceptHandler(
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
-			evidence.check(bodyCheckStatus)
+			evidence.checkBody(bodyCheckStatus, result.bodyCleanupCanceled)
 			bodyElapsed := time.Since(bodyStart)
 			requestBodyElapsed = &bodyElapsed
 			if requestBodyClientCanceled(r.Context(), result) {

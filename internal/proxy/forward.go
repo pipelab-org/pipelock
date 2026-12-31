@@ -2150,7 +2150,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		evidence.exemptions(httpBodyOriginal, bodyResult.exemptions(droppedBody))
 		bodyCheckStatus := egressBodyResult(bodyResult)
 		bodyCheck.Finish(bodyCheckStatus)
-		evidence.check(bodyCheckStatus)
+		evidence.checkBody(bodyCheckStatus, bodyResult.bodyCleanupCanceled)
 		if requestBodyClientCanceled(r.Context(), bodyResult) {
 			evidence.body(bodyResult, true)
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
