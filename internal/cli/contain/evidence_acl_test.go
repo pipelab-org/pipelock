@@ -209,7 +209,11 @@ func TestStepGrantEvidenceACLs_Idempotent(t *testing.T) {
 }
 
 func priorEvidenceTraversal(env *installEnv, runner *fakeRunner) {
-	runner.on(argvFor("getfacl", "-p", env.dataDir), "user::rwx\nuser:"+containInstallOperatorUser+":--x\ngroup::---\nmask::--x\nother::---\n", 0, nil)
+	uid := "1000"
+	if u, err := env.lookupUser(containInstallOperatorUser); err == nil {
+		uid = u.Uid
+	}
+	runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), "user::rwx\nuser:"+uid+":--x\ngroup::---\nmask::--x\nother::---\n", 0, nil)
 }
 
 func TestStepGrantEvidenceACLs_RetainedInventory(t *testing.T) {
@@ -225,7 +229,7 @@ func TestStepGrantEvidenceACLs_RetainedInventory(t *testing.T) {
 			}
 			// Normal removal retains the inventory but revokes access. A
 			// different user or a default ACL is not a live traversal grant.
-			runner.on(argvFor("getfacl", "-p", env.dataDir), "user::rwx\nuser:"+prior+"2:--x\ngroup::---\nmask::--x\nother::---\ndefault:user:"+prior+":--x\n", 0, nil)
+			runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), "user::rwx\nuser:"+inv.UID+"2:--x\ngroup::---\nmask::--x\nother::---\ndefault:user:"+inv.UID+":--x\n", 0, nil)
 			step := stepGrantEvidenceACLs()
 			if applied, err := step.apply(t.Context(), env); err != nil || !applied {
 				t.Fatalf("apply = (%t, %v)", applied, err)
@@ -255,7 +259,7 @@ func TestStepGrantEvidenceACLs_UnreadablePriorTraversal(t *testing.T) {
 	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: env.operatorUser, Dirs: env.evidenceACLDirs()}); err != nil {
 		t.Fatal(err)
 	}
-	runner.on(argvFor("getfacl", "-p", env.dataDir), "permission denied", 1, nil)
+	runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), "permission denied", 1, nil)
 	applied, err := stepGrantEvidenceACLs().apply(t.Context(), env)
 	if applied || err == nil || !strings.Contains(err.Error(), env.dataDir) {
 		t.Errorf("apply = (%t, %v), want an error naming the directory", applied, err)

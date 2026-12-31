@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Keep the recorder grant separate from access to the system activity log.
@@ -62,6 +63,9 @@ type evidenceACLInventory struct {
 	Dirs            []string `json:"dirs"`
 	PendingLogGrant bool     `json:"pending_log_grant,omitempty"`
 	Cleanup         []string `json:"cleanup,omitempty"`
+	// Replacing is a legacy field written by earlier builds during an operator
+	// change; read-only on upgrade and never emitted by new writes.
+	Replacing string `json:"replacing,omitempty"`
 }
 
 // evidenceACLCommands builds the operator-only setfacl plan:
@@ -187,10 +191,12 @@ func stepGrantEvidenceACLs() step {
 				}
 			}
 
-			// Record the account before it can gain access.
+			// Record the account and target directory before it can gain access.
 			before := prior.inventory
 			if previous != selected {
 				before.Cleanup = append(slices.Clone(before.Cleanup), selected)
+			} else if !slices.Contains(before.Dirs, env.recorderDir()) {
+				before.Dirs = append(slices.Clone(before.Dirs), env.recorderDir())
 			}
 			if err := record(env, before); err != nil {
 				return false, err
@@ -319,37 +325,75 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	if prior.inventory.Operator == "" {
 		return prior, nil
 	}
-	acl, err := readAccessACL(ctx, env.runCmd, env.dataDir)
+	acl, err := readNumericAccessACL(ctx, env.runCmd, env.dataDir)
 	if err != nil {
 		return prior, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
 	}
-	// getfacl prints a name while that account exists. The name on record can
-	// belong to a different account by now.
+	// Query numeric UIDs so renamed accounts, deleted accounts, and reused
+	// names are matched by their actual numeric entry on disk.
 	reaches := func(inv evidenceACLInventory) bool {
-		if inv.UID == "" {
-			return aclHasNamedUser(acl, inv.Operator)
-		}
-		uid, err := evidenceAccountUID(env, inv.Operator)
-		return aclHasNamedUser(acl, inv.UID) || (err == nil && uid == inv.UID && aclHasNamedUser(acl, inv.Operator))
+		uid, err := inv.account(env)
+		return err == nil && aclHasNamedUser(acl, uid)
 	}
 	prior.traversal = reaches(prior.inventory)
-	if live == nil || prior.traversal {
+	// Modern records carry a UID and track interrupted changes in Cleanup
+	// without writing a backup. Legacy records (no UID or a Replacing marker)
+	// and records without live traversal still consult a backup from earlier
+	// versions.
+	if live == nil || (prior.traversal && live.UID != "" && live.Replacing == "") {
+		prior.inventory.Replacing = ""
 		return prior, nil
 	}
 	if err := readBackup(); err != nil {
 		return prior, err
 	}
-	if backup == nil || backup.Operator == "" || backup.Operator == live.Operator || !reaches(*backup) {
-		return prior, nil
+	if backup != nil && backup.Operator != "" && reaches(*backup) {
+		backupUID, err := backup.account(env)
+		if err != nil {
+			return prior, err
+		}
+		abandoned, err := live.account(env)
+		if err != nil {
+			return prior, err
+		}
+		if backupUID != abandoned {
+			prior.inventory = *backup
+			prior.inventory.Replacing = ""
+			prior.inventory.Cleanup = append(slices.Clone(live.Cleanup), abandoned)
+			prior.traversal = true
+			return prior, nil
+		}
 	}
-	abandoned, err := live.account(env)
-	if err != nil {
-		return prior, err
+	if live.Replacing != "" && live.Replacing != live.Operator {
+		replaced, err := evidenceAccountUID(env, live.Replacing)
+		if err != nil {
+			return prior, err
+		}
+		prior.inventory.Cleanup = append(slices.Clone(prior.inventory.Cleanup), replaced)
+		if backup != nil && backup.Operator == live.Replacing {
+			for _, dir := range backup.recorderDirs(env) {
+				if !slices.Contains(prior.inventory.Dirs, dir) {
+					prior.inventory.Dirs = append(prior.inventory.Dirs, dir)
+				}
+			}
+		}
 	}
-	prior.inventory = *backup
-	prior.inventory.Cleanup = append(slices.Clone(live.Cleanup), abandoned)
-	prior.traversal = true
+	prior.inventory.Replacing = ""
 	return prior, nil
+}
+
+func readNumericAccessACL(ctx context.Context, run runCommand, path string) (string, error) {
+	if run == nil {
+		return "", fmt.Errorf("ACL reader unavailable")
+	}
+	out, code, err := run(ctx, "getfacl", "-p", "-n", path)
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return "", fmt.Errorf("getfacl exit %d: %s", code, strings.TrimSpace(out))
+	}
+	return out, nil
 }
 
 // finishEvidenceCleanup removes access that earlier attempts left behind. The
@@ -516,6 +560,11 @@ func revokeEvidenceACLs(ctx context.Context, env *installEnv, keepData bool) err
 				revokeErr = errors.Join(revokeErr, fmt.Errorf("revoke evidence ACLs of account %s from %s: %w", uid, path, err))
 			}
 		}
+		if inv.Replacing != "" {
+			if err := revokeEvidenceACLDirs(ctx, env, evidenceACLInventory{Operator: inv.Replacing, Dirs: append(inv.recorderDirs(env), env.logsDir())}); err != nil {
+				revokeErr = errors.Join(revokeErr, fmt.Errorf("revoke replaced evidence ACLs of account %s from %s: %w", inv.Replacing, path, err))
+			}
+		}
 	}
 	if revokeErr != nil {
 		return revokeErr
@@ -611,6 +660,7 @@ func marshalEvidenceACLInventory(inv evidenceACLInventory) ([]byte, error) {
 	// De-dupe and sort so a re-run produces stable, non-duplicated output.
 	inv.Dirs = slices.Compact(slices.Sorted(slices.Values(inv.Dirs)))
 	inv.Cleanup = slices.Compact(slices.Sorted(slices.Values(inv.Cleanup)))
+	inv.Replacing = ""
 	data, err := json.MarshalIndent(inv, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal evidence ACL inventory: %w", err)
@@ -642,17 +692,35 @@ func writeEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error 
 // as the last act of a successful setup. A failure here must not undo that
 // setup. Entries left behind only make the next setup repeat its cleanup.
 func confirmEvidenceACLInventory(env *installEnv) {
+	if env.operatorUser == "" {
+		return
+	}
+	selected, uidErr := evidenceAccountUID(env, env.operatorUser)
+	if uidErr != nil {
+		return
+	}
 	inv, err := loadEvidenceACLInventory(env)
-	if err == nil && (inv.Operator != env.operatorUser || (!inv.PendingLogGrant && len(inv.Cleanup) == 0)) {
+	if err == nil && (inv.Operator == "" || inv.Operator != env.operatorUser || (inv.UID != "" && inv.UID != selected)) {
 		return
 	}
 	pending := inv.PendingLogGrant || env.grantOperatorLogRead
-	if err == nil {
+	if err == nil && (inv.PendingLogGrant || len(inv.Cleanup) > 0) {
 		inv.PendingLogGrant = false
 		inv.Cleanup = nil
 		err = writeEvidenceACLInventory(env, inv)
 	}
 	if err == nil {
+		// A confirmed modern inventory supersedes any regular .bak left by
+		// earlier versions. Leave non-regular paths (such as symlinks) alone
+		// so removal still refuses them explicitly.
+		if inv.UID == selected {
+			bak := env.evidenceACLInvPath + ".bak"
+			if info, lerr := env.lstat(bak); lerr == nil && info.Mode().IsRegular() {
+				if rerr := env.removeFile(bak); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but stale permission backup %s could not be removed: %v\n", bak, rerr)
+				}
+			}
+		}
 		return
 	}
 	_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but its permission record could not be finished: %v\n", err)
