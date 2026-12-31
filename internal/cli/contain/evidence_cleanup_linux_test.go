@@ -283,6 +283,53 @@ func TestEvidenceAccessSurvivesAccountAlias(t *testing.T) {
 	}
 }
 
+// An account deleted and created again under the same name is a different
+// person's account. The old number must lose access, and undo must not give the
+// new account anything.
+func TestEvidenceAccessOfRecreatedAccount(t *testing.T) {
+	const name, old, recreated = "shared-name", "60121", "60122"
+	for _, undo := range []bool{false, true} {
+		t.Run(map[bool]string{false: "setup", true: "undo"}[undo], func(t *testing.T) {
+			env := evidenceCleanupFixture(t)
+			lookup, uid := env.lookupUser, old
+			env.lookupUser = func(account string) (*user.User, error) {
+				if account == name {
+					return &user.User{Username: name, Uid: uid, Gid: uid}, nil
+				}
+				return lookup(account)
+			}
+			env.runCmd = func(ctx context.Context, command string, args ...string) (string, int, error) {
+				args = slices.Clone(args)
+				for i := range args {
+					args[i] = strings.ReplaceAll(args[i], "u:"+name+":", "u:"+uid+":") // no such host account
+				}
+				return realRunCommand(ctx, command, args...)
+			}
+			env.operatorUser = name
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			confirmEvidenceACLInventory(env)
+
+			uid = recreated
+			setup := stepGrantEvidenceACLs()
+			if _, err := setup.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if undo {
+				if err := setup.undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, path := range []string{env.dataDir, env.recorderDir()} {
+				if hasEvidenceEntry(t, path, old) != undo || hasEvidenceEntry(t, path, recreated) == undo {
+					t.Errorf("access to %s: %s", path, currentLogACL(t, path))
+				}
+			}
+		})
+	}
+}
+
 func TestEvidenceInventoryRejectsUntrustedRecords(t *testing.T) {
 	for _, tc := range []struct{ name, body, want string }{
 		{"account name", `{"operator":"60121","dirs":[],"cleanup":["someone"]}`, "not a numeric user ID"},

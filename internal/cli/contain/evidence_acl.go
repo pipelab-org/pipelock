@@ -138,6 +138,7 @@ func stepGrantEvidenceACLs() step {
 		granted  bool
 		operator string                // account this attempt sets up
 		selected string                // its UID
+		previous string                // UID of the operator on record, if any
 		prior    priorEvidenceAccess   // access held before this attempt
 		logs     logACLChanges         // the prior operator's log entries
 		dirs     []string              // directories granted by this attempt
@@ -159,7 +160,7 @@ func stepGrantEvidenceACLs() step {
 		name: "grant-evidence-acls",
 		desc: "prepare evidence directories and apply operator permissions to the recorder",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			granted, current, logs = false, nil, nil
+			granted, current, logs, previous = false, nil, nil, ""
 			env.evidenceACLPreexisting = false
 			env.logRestoreFailed = false
 			var ok bool
@@ -178,17 +179,17 @@ func stepGrantEvidenceACLs() step {
 				return false, err
 			}
 			current = prior.live
-			if previous := prior.inventory.Operator; previous != "" && previous != operator {
-				// Two names for one account are the same operator. Revoking the
-				// old name would remove the access granted to the new one.
-				if uid, err := prior.inventory.account(env); err == nil && uid == selected {
-					prior.inventory.Operator = operator
+			// Compare accounts by number. An account can be renamed, and a
+			// deleted one can be created again under the same name.
+			if prior.inventory.Operator != "" {
+				if previous, err = prior.inventory.account(env); err != nil {
+					return false, err
 				}
 			}
 
 			// Record the account before it can gain access.
 			before := prior.inventory
-			if before.Operator != operator {
+			if previous != selected {
 				before.Cleanup = append(slices.Clone(before.Cleanup), selected)
 			}
 			if err := record(env, before); err != nil {
@@ -214,7 +215,7 @@ func stepGrantEvidenceACLs() step {
 				}
 			}
 
-			env.evidenceACLPreexisting = prior.traversal && evidenceACLInventoryValueCovers(prior.inventory, operator, dirs)
+			env.evidenceACLPreexisting = prior.traversal && previous == selected && slices.Contains(prior.inventory.Dirs, env.recorderDir())
 			// From here on some ACLs may be applied, so every error reports
 			// applied and undo revokes the grant.
 			granted = true
@@ -225,19 +226,15 @@ func stepGrantEvidenceACLs() step {
 			// inherited permissions. It never supplies consent for a new grant.
 			roots := prior.inventory.recorderDirs(env)
 			inventory := evidenceACLInventory{Operator: operator, UID: selected, Dirs: slices.Clone(roots)}
-			switch prior.inventory.Operator {
+			switch previous {
 			case "":
-			case operator:
+			case selected:
 				if prior.traversal {
 					inventory.Dirs = append(inventory.Dirs, prior.inventory.Dirs...)
 				}
 			default:
 				// Only a change of operator retires earlier access. Undo can
 				// restore it, so keep the account listed until setup finishes.
-				previous, err := prior.inventory.account(env)
-				if err != nil {
-					return true, err
-				}
 				inventory.Cleanup = []string{previous}
 				if err := logs.remove(ctx, env, previous); err != nil {
 					return true, fmt.Errorf("remove prior operator log access: %w", err)
@@ -268,7 +265,7 @@ func stepGrantEvidenceACLs() step {
 			}
 			if undoErr != nil || env.logRestoreFailed {
 				// The readiness step reports the original log restoration error.
-				if prior.inventory.Operator == operator {
+				if previous == selected {
 					return undoErr // the inventory already lists what may remain
 				}
 				// The previous operator is the current one again. The account
@@ -326,8 +323,14 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	if err != nil {
 		return prior, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
 	}
+	// getfacl prints a name while that account exists. The name on record can
+	// belong to a different account by now.
 	reaches := func(inv evidenceACLInventory) bool {
-		return aclHasNamedUser(acl, inv.Operator) || (inv.UID != "" && aclHasNamedUser(acl, inv.UID))
+		if inv.UID == "" {
+			return aclHasNamedUser(acl, inv.Operator)
+		}
+		uid, err := evidenceAccountUID(env, inv.Operator)
+		return aclHasNamedUser(acl, inv.UID) || (err == nil && uid == inv.UID && aclHasNamedUser(acl, inv.Operator))
 	}
 	prior.traversal = reaches(prior.inventory)
 	if live == nil || prior.traversal {
@@ -445,29 +448,6 @@ func restoreRecorderAccess(ctx context.Context, env *installEnv, inv evidenceACL
 		return fmt.Errorf("restore prior evidence ACLs: %w", err)
 	}
 	return nil
-}
-
-// evidenceACLInventoryCovers reports whether the recorded inventory already
-// grants operator every dir in dirs. An unreadable or malformed inventory
-// counts as not covered, so rollback revokes what this install applied.
-func evidenceACLInventoryCovers(env *installEnv, operator string, dirs []string) bool {
-	inv, err := loadEvidenceACLInventory(env)
-	if err != nil {
-		return false
-	}
-	return evidenceACLInventoryValueCovers(inv, operator, dirs)
-}
-
-func evidenceACLInventoryValueCovers(inv evidenceACLInventory, operator string, dirs []string) bool {
-	if inv.Operator != operator {
-		return false
-	}
-	for _, dir := range dirs {
-		if !slices.Contains(inv.Dirs, dir) {
-			return false
-		}
-	}
-	return true
 }
 
 // resolveEvidenceOperator returns the operator username if it is set AND

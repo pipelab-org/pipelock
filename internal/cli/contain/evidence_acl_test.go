@@ -917,3 +917,10 @@ func planHasDefaultACL(commands []workspaceCommand, dir, operator string) bool {
 	}
 	return false
 }
+
+// evidenceACLInventoryCovers reports whether the live inventory names operator
+// and every dir.
+func evidenceACLInventoryCovers(env *installEnv, operator string, dirs []string) bool {
+	inv, err := loadEvidenceACLInventory(env)
+	return err == nil && inv.Operator == operator && !slices.ContainsFunc(dirs, func(dir string) bool { return !slices.Contains(inv.Dirs, dir) })
+}
