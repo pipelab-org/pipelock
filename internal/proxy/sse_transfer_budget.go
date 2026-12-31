@@ -27,14 +27,16 @@ const maxPendingSSETransferBytes = transport.MaxLineSize
 // aborts without the blank line that would dispatch the event.
 // remaining is a transfer allowance, never a buffered response scan-size limit.
 type sseTransferWriter struct {
-	writer    io.Writer
-	flusher   http.Flusher
-	remaining int64
-	written   int64
-	pending   []byte
-	lineBytes int
-	cr        bool
-	err       error
+	writer      io.Writer
+	flusher     http.Flusher
+	remaining   int64
+	written     int64
+	pending     []byte
+	lineBytes   int
+	lineComment bool
+	inEvent     bool
+	cr          bool
+	err         error
 }
 
 func (w *sseTransferWriter) Write(p []byte) (int, error) {
@@ -73,13 +75,20 @@ func (w *sseTransferWriter) Write(p []byte) (int, error) {
 				return i + 1, err
 			}
 		default:
+			if w.lineBytes == 0 {
+				if b == ':' {
+					w.lineComment = true
+				} else {
+					w.inEvent = true
+				}
+			}
 			w.lineBytes++
 		}
 	}
-	// A blank line ending in CR completes the event. Do not wait for a possible
-	// LF: the upstream may send nothing more until the client reacts. An LF
-	// that does follow is released on its own.
-	if w.cr && w.lineBytes == 0 {
+	// A blank line or standalone comment line ending in CR is complete. Do not
+	// wait for a possible LF: the upstream may send nothing more until the
+	// client reacts. An LF that does follow is released on its own.
+	if w.cr && (w.lineBytes == 0 || (w.lineComment && !w.inEvent)) {
 		if err := w.endLine(); err != nil {
 			return len(p), err
 		}
@@ -110,9 +119,14 @@ func (w *sseTransferWriter) appendByte(b byte) error {
 
 func (w *sseTransferWriter) endLine() error {
 	empty := w.lineBytes == 0
+	commentOnly := !empty && w.lineComment && !w.inEvent
 	w.lineBytes = 0
-	if !empty || len(w.pending) == 0 {
+	w.lineComment = false
+	if (!empty && !commentOnly) || len(w.pending) == 0 {
 		return nil
+	}
+	if empty {
+		w.inEvent = false
 	}
 	_, err := w.release(w.pending)
 	w.pending = w.pending[:0]

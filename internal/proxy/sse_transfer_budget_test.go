@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -691,3 +692,148 @@ func TestSSETransferWriterDeliversCREventImmediately(t *testing.T) {
 		}
 	}
 }
+
+func TestSSETransferBudgetForwardRecordsAllowedMetric(t *testing.T) {
+	const first = "data: {\"text\":\"ordinary first event\"}\n\n"
+	const body = first + "data: {\"text\":\"ordinary second event\"}\n\n"
+	d, w, out, _, _ := newStreamDelivery(t, strings.NewReader(body), int64(len(first)))
+	d.cfg.ResponseScanning.SSEStreaming.Enabled = true
+	d.cfg.ResponseScanning.SSEStreaming.Action = config.ActionBlock
+	d.sc = scanner.MustNew(d.cfg)
+	t.Cleanup(d.sc.Close)
+	d.resp.StatusCode = http.StatusOK
+	d.resp.Header.Set("Content-Type", "text/event-stream")
+	d.observeResponseFindings = func([]session.HostileFindingKind) {}
+
+	d.deliverSSE()
+
+	if w.Body.String() != first || out.reason != scanner.AuditBudgetTruncated {
+		t.Fatalf("body=%q reason=%q, want %q and %q", w.Body.String(), out.reason, first, scanner.AuditBudgetTruncated)
+	}
+	statsRec := httptest.NewRecorder()
+	d.p.metrics.StatsHandler().ServeHTTP(statsRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
+	var stats struct {
+		Requests struct {
+			Total   int64 `json:"total"`
+			Allowed int64 `json:"allowed"`
+			Blocked int64 `json:"blocked"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	if stats.Requests.Allowed != 1 || stats.Requests.Blocked != 0 || stats.Requests.Total != 1 {
+		t.Fatalf("requests stats=%+v, want allowed=1 blocked=0 total=1", stats.Requests)
+	}
+}
+
+func TestSSETransferWriterDeliversCommentHeartbeatsImmediately(t *testing.T) {
+	t.Run("standalone LF and CR heartbeats", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			first  string
+			second string
+		}{
+			{name: "lf", first: ": ping\n", second: "data: next\n\n"},
+			{name: "crlf", first: ": ping\r\n", second: "data: next\r\n\r\n"},
+			{name: "cr_only", first: ": ping\r", second: "data: next\r\r"},
+			{name: "split_crlf", first: ": ping\r", second: "\ndata: next\n\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var dst bytes.Buffer
+				w := &sseTransferWriter{writer: &dst, flusher: httptest.NewRecorder(), remaining: 100}
+				if _, err := w.Write([]byte(tc.first)); err != nil || dst.String() != tc.first {
+					t.Fatalf("after first write: dst=%q err=%v, want %q", dst.String(), err, tc.first)
+				}
+				if _, err := w.Write([]byte(tc.second)); err != nil || dst.String() != tc.first+tc.second {
+					t.Fatalf("after second write: dst=%q err=%v, want %q", dst.String(), err, tc.first+tc.second)
+				}
+				if w.written != int64(len(tc.first)+len(tc.second)) {
+					t.Fatalf("written=%d, want %d", w.written, len(tc.first)+len(tc.second))
+				}
+			})
+		}
+	})
+
+	t.Run("comment inside event stays buffered until blank line", func(t *testing.T) {
+		var dst bytes.Buffer
+		w := &sseTransferWriter{writer: &dst, flusher: httptest.NewRecorder(), remaining: 100}
+		if _, err := w.Write([]byte("data: a\n: mid\n")); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Len() != 0 {
+			t.Fatalf("released partial event early: %q", dst.String())
+		}
+		if _, err := w.Write([]byte("\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got := dst.String(); got != "data: a\n: mid\n\n" {
+			t.Fatalf("released %q, want complete event", got)
+		}
+	})
+
+	t.Run("over-budget comment is withheld", func(t *testing.T) {
+		var dst bytes.Buffer
+		w := &sseTransferWriter{writer: &dst, flusher: httptest.NewRecorder(), remaining: 3}
+		_, err := w.Write([]byte(": ping\n"))
+		if !errors.Is(err, errSSETransferBudget) {
+			t.Fatalf("err=%v, want errSSETransferBudget", err)
+		}
+		if dst.Len() != 0 || w.written != 0 {
+			t.Fatalf("released %q written=%d on over-budget comment", dst.String(), w.written)
+		}
+	})
+
+	t.Run("passthrough pipe delivers heartbeat before next upstream byte", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		delivered := make(chan string, 2)
+		sink := &channelSSEWriter{ch: delivered}
+		tw := &sseTransferWriter{writer: sink, flusher: sink, remaining: 100}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- DispatchSSEScan(t.Context(), pr, tw, tw, nil, SSEDispatchOptions{})
+		}()
+
+		if _, err := io.WriteString(pw, ": ping\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-delivered:
+			if got != ": ping\n" {
+				t.Fatalf("first chunk=%q, want %q", got, ": ping\n")
+			}
+		case err := <-done:
+			t.Fatalf("stream exited early before heartbeat delivery: %v", err)
+		}
+
+		if _, err := io.WriteString(pw, "data: after\n\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("DispatchSSEScan: %v", err)
+		}
+		if err := tw.finish(nil); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		if got := <-delivered; got != "data: after\n\n" {
+			t.Fatalf("second chunk=%q, want %q", got, "data: after\n\n")
+		}
+	})
+}
+
+type channelSSEWriter struct {
+	ch chan string
+}
+
+func (w *channelSSEWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.ch <- string(p)
+	}
+	return len(p), nil
+}
+
+func (w *channelSSEWriter) Flush() {}

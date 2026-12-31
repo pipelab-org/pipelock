@@ -247,9 +247,11 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, errSSETransferBudget) {
+			duration := time.Since(start)
 			d.activity.finish(config.ActionAllow)
+			p.metrics.RecordAllowed(duration, agentLabel)
 			p.logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
-			d.recordDelivery(delivery.written, time.Since(start), scanner.AuditBudgetTruncated)
+			d.recordDelivery(delivery.written, duration, scanner.AuditBudgetTruncated)
 			emitForwardAllowReceipt()
 			abortSSEStream(r.Context(), flusher, err)
 			return
