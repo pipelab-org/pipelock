@@ -683,8 +683,15 @@ func grantEverything(t *testing.T, env *installEnv, uid string) {
 		if err := os.MkdirAll(dir, modeDirPrivate); err != nil {
 			t.Fatal(err)
 		}
-		logFixtureACL(t, dir, "setfacl", "-R", "-m", "u:"+uid+":rX")
+		// Pass the real directory path rather than /proc/self/fd/3: older
+		// setfacl releases treat /proc/self/fd/N as a symlink and skip recursion.
+		if out, code, err := realRunCommand(t.Context(), testSetfaclCmd, "-R", "-m", "u:"+uid+":rX", dir); err != nil || code != 0 {
+			t.Fatalf("setfacl -R %s: exit %d: %v: %s", dir, code, err, out)
+		}
 		logFixtureACL(t, dir, "setfacl", "-m", "d:u:"+uid+":rX")
+	}
+	if !hasEvidenceEntry(t, env.serviceAuditLog, uid) {
+		t.Fatalf("grantEverything did not grant %s on %s", uid, env.serviceAuditLog)
 	}
 }
 
@@ -798,4 +805,130 @@ func TestRevokeEvidenceACLs_SymlinkBackupFailsClosed(t *testing.T) {
 	if _, lerr := os.Lstat(env.evidenceACLInvPath); lerr != nil {
 		t.Errorf("live inventory deleted despite symlink backup refusal: %v", lerr)
 	}
+}
+
+// A crash between writing the UID-tagged live record and deleting the backup,
+// or a backup account that only later becomes resolvable, leaves .bak next to a
+// modern live record. The next setup must still inspect, clean up, and retire
+// that backup, and refuse a symlink in its place.
+func TestEvidenceUpgradeRecoversBackupAlongsideUIDRecord(t *testing.T) {
+	t.Run("killed upgrade retires backup and allows removal after leaver deletion", func(t *testing.T) {
+		const leaver, leaverUID, current = "former-operator", "60121", "60122"
+		env := evidenceCleanupFixture(t)
+		origLookup := env.lookupUser
+		env.lookupUser = func(name string) (*user.User, error) {
+			if name == leaver {
+				return &user.User{Username: leaver, Uid: leaverUID, Gid: leaverUID}, nil
+			}
+			return origLookup(name)
+		}
+		grantEverything(t, env, leaverUID)
+		logFixtureACL(t, env.dataDir, "setfacl", "-x", "u:"+leaverUID)
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+current+":--x")
+		writeInventoryBackup(t, env, evidenceACLInventory{Operator: leaver, Dirs: env.evidenceACLDirs()})
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: current, Dirs: []string{env.recorderDir()}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1 writes live.UID, then crashes before confirmEvidenceACLInventory unlinks .bak.
+		env.operatorUser = current
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		bak := env.evidenceACLInvPath + ".bak"
+		if _, err := os.Lstat(bak); err != nil {
+			t.Fatalf("precondition: expected .bak still present before confirm: %v", err)
+		}
+
+		// Run 2 finishes cleanly and must retire the leftover .bak.
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		confirmEvidenceACLInventory(env)
+		if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("backup remained after clean post-crash setup: %v", err)
+		}
+
+		// Deleting the leaver later must not block removal.
+		env.lookupUser = origLookup
+		if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
+			t.Errorf("removal after leaver deletion: %v", err)
+		}
+	})
+
+	t.Run("temporarily unresolvable backup account is cleaned up once resolvable again", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, next string
+			keepLogs   bool
+		}{
+			{name: "same operator repair", next: "60122", keepLogs: true},
+			{name: "operator switch", next: "60123", keepLogs: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const former, current = "60121", "60122"
+				env := evidenceCleanupFixture(t)
+				grantEverything(t, env, former)
+				grantEverything(t, env, current)
+				writeInventoryBackup(t, env, evidenceACLInventory{Operator: former, Dirs: env.evidenceACLDirs()})
+				if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: current, Dirs: env.evidenceACLDirs()}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Run 1: former is unresolvable, so .bak stays while live upgrades to UID.
+				origLookup := env.lookupUser
+				env.lookupUser = func(name string) (*user.User, error) {
+					if name == former {
+						return nil, user.UnknownUserError(name)
+					}
+					return origLookup(name)
+				}
+				env.operatorUser = current
+				if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				confirmEvidenceACLInventory(env)
+				bak := env.evidenceACLInvPath + ".bak"
+				if _, err := os.Lstat(bak); err != nil {
+					t.Fatalf("precondition: expected unresolved .bak kept: %v", err)
+				}
+
+				// Run 2: former is resolvable again; setup must revoke former, retire .bak,
+				// and preserve current's completed log grant on same-operator repair.
+				env.lookupUser = origLookup
+				env.operatorUser = tc.next
+				if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				confirmEvidenceACLInventory(env)
+				assertNoEvidenceAccess(t, env, former)
+				if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("backup remained after former account cleanup: %v", err)
+				}
+				if got := hasEvidenceEntry(t, env.serviceAuditLog, current); got != tc.keepLogs {
+					t.Errorf("current operator log access = %t, want %t: %s", got, tc.keepLogs, currentLogACL(t, env.serviceAuditLog))
+				}
+			})
+		}
+	})
+
+	t.Run("symlink backup next to UID-tagged live record fails closed on setup", func(t *testing.T) {
+		const current = "60122"
+		env := evidenceCleanupFixture(t)
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+current+":--x")
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: current, UID: current, Dirs: []string{env.recorderDir()}}); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "target.json")
+		if err := os.WriteFile(target, []byte(`{"operator":"60121","dirs":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, env.evidenceACLInvPath+".bak"); err != nil {
+			t.Fatal(err)
+		}
+		env.operatorUser = current
+		applied, err := stepGrantEvidenceACLs().apply(t.Context(), env)
+		if applied || err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("apply = (%t, %v), want symlink refusal", applied, err)
+		}
+	})
 }

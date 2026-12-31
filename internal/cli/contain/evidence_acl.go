@@ -331,9 +331,6 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	if uid, err := prior.inventory.account(env); err == nil {
 		prior.traversal = reaches(uid)
 	}
-	if live != nil && live.UID != "" && prior.traversal {
-		return prior, nil // the setup that added the UID checked the backup
-	}
 	if live != nil {
 		if err := readBackup(); err != nil {
 			return prior, err
@@ -359,7 +356,7 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	cleanup := slices.Concat(live.Cleanup, backup.Cleanup)
 	switch {
 	case old == current:
-	case reaches(old):
+	case reaches(old) && (live.UID == "" || !prior.traversal):
 		// An undone change of operator. The backup names the rightful one.
 		prior.inventory, prior.traversal = *backup, true
 		old, current = current, old
