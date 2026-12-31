@@ -2603,6 +2603,8 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	var droppedBody []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
+		responseWriter:  w,
+		http1Body:       r.ProtoMajor == 1,
 		policy:          cfg,
 		AuditMode:       !cfg.EnforceEnabled(),
 		Body:            r.Body,
@@ -2653,7 +2655,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID), blockedErr.reason)
 		return true, config.ActionBlock, nil, true, nil
 	}
-	if clientCanceledIncompleteBody(r.Context(), result) {
+	if requestBodyClientCanceled(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)
 		writeClientCanceled(w)
 		return true, "", nil, false, nil

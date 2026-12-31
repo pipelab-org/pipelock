@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -923,4 +924,43 @@ func TestIncompleteBodyReverseCancelRecordsOneReceipt(t *testing.T) {
 	if len(receipts) != 1 || !strings.Contains(receipts[0].ActionRecord.Pattern, incompleteNote) {
 		t.Fatalf("status %d, %d receipts: %+v", w.Code, len(receipts), receipts)
 	}
+}
+
+// Audit mode sends only a body it has read to the end. One whose client stopped
+// sending is refused at the deadline, whatever arrived before.
+func TestIncompleteBodyStalledUploadIsRefused(t *testing.T) {
+	req := incompleteRequest(t, incompleteConfig(false, config.ActionWarn), "", "text/plain")
+	reader, peer := net.Pipe()
+	defer func() { _ = reader.Close(); _ = peer.Close() }()
+	req.Body = reader
+	go func() { _, _ = io.WriteString(peer, "the first half of an upload") }()
+	body, r := scanRequestBodyWithin(t.Context(), req, 50*time.Millisecond)
+	if body != nil || r.Clean || r.InspectionIncomplete != "" || r.ScanError != errRequestScanTimeout.Error() {
+		t.Fatalf("body of %d bytes, clean=%v, unfinished=%q, error=%q", len(body), r.Clean, r.InspectionIncomplete, r.ScanError)
+	}
+	if !r.interruptedRequest() {
+		t.Error("the refusal's own interruption would be logged as the client's")
+	}
+}
+
+// The deadline of a body that audit mode sends didn't interrupt the request, so a
+// cancellation after it is the client's.
+func TestIncompleteBodyClientCancelAfterDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := incompleteRequest(t, incompleteConfig(false, config.ActionWarn), "ordinary text", "text/plain")
+		req.Body = slowBody{req.Body}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		body, r := scanRequestBody(ctx, req)
+		if body == nil || r.InspectionIncomplete == "" {
+			t.Fatalf("not delivered: %q", r.Reason)
+		}
+		if r.interruptedRequest() || requestBodyClientCanceled(ctx, r) {
+			t.Error("a delivered body counts as interrupted")
+		}
+		cancel()
+		if !requestBodyClientCanceled(ctx, r) {
+			t.Error("the client's cancellation is not recognized")
+		}
+	})
 }

@@ -892,6 +892,8 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
 	observed httpEgressObservation
+	// Cleanup after a settled refusal can cancel the transport's request context.
+	bodyCleanupCanceled bool
 	// Preserve audit attribution without changing the memory refusal or its signed pattern.
 	memoryStopHadEntropy bool
 	// neverScanned marks, for audit only, a request that ended before its turn to be scanned.
@@ -997,6 +999,10 @@ type BodyEntropyWarnRouteMatch struct {
 // BodyScanRequest groups the parameters for scanRequestBody, keeping the
 // function signature under the 6-parameter guideline (ctx is passed separately).
 type BodyScanRequest struct {
+	// responseWriter supplies the protocol-specific request body read deadline.
+	// HTTP middleware must expose Unwrap so the controller reaches the transport.
+	responseWriter http.ResponseWriter
+	http1Body      bool
 	// policy is the immutable caller snapshot used to preserve refusal policy across retries.
 	policy *config.Config
 	// AuditMode retains delivery for incomplete upload inspection.
@@ -1196,7 +1202,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
 	// compressed input and, after a supported coding, the decoded bytes.
-	raw, err := io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
+	raw, err := input.read(ctx, req)
 	if err != nil {
 		result := BodyScanResult{
 			Clean:  false,
@@ -1208,6 +1214,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		// ordinary fail-closed blocks.
 		if requestClientCanceled(ctx) {
 			result.ScanError = context.Canceled.Error()
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			result.ScanError = context.DeadlineExceeded.Error()
 		}
 		return nil, result
 	}
