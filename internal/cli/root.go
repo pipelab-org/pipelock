@@ -85,6 +85,9 @@ In a second terminal, use the path to the same file.
 		Version:       cliutil.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			return cliutil.RefuseEmptyMLDSAFlags(cmd)
+		},
 	}
 
 	// Route command results to stdout.

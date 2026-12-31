@@ -155,6 +155,9 @@ Examples:
 			if cmd.Flags().Changed(signedexport.PinFlag) && (mldsaPin == "" || !fleetReport && posturePath == "") {
 				return configError(fmt.Errorf("--%s requires a nonempty pin and --fleet-report or --posture", signedexport.PinFlag))
 			}
+			if mldsaPin != "" && groupID != "" {
+				return configError(fmt.Errorf("--%s can't be combined with --group, which doesn't read a posture capsule", signedexport.PinFlag))
+			}
 			if mldsaPin != "" && !fleetReport && (cleanReport != "" ||
 				chainDir == "" && (len(args) != 1 || !strings.HasSuffix(args[0], ".jsonl"))) {
 				return configError(fmt.Errorf("--%s with --posture requires chain verification", signedexport.PinFlag))

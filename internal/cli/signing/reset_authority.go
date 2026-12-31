@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
@@ -102,6 +103,9 @@ func resetMintCmd() *cobra.Command {
 			if ttl <= 0 {
 				return errors.New("--ttl must be positive")
 			}
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
 			cleanOut := filepath.Clean(outPath)
 			if !force {
 				if _, err := os.Lstat(cleanOut); err == nil {
@@ -167,6 +171,9 @@ func resetInspectCmd() *cobra.Command {
 		Short: "Inspect and verify a signed MCP reset delegation",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
 			publicKey, err := readResetAuthorityPublicKey(publicKeyPath)
 			if err != nil {
 				return err

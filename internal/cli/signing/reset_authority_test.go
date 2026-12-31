@@ -456,6 +456,12 @@ func TestResetMintAndInspectWithTwoSignatures(t *testing.T) {
 	if _, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public, "--mldsa-public-key-file", mldsaPublic); err == nil {
 		t.Fatal("inspect accepted a delegation without the required ML-DSA signature")
 	}
+	if _, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public, "--mldsa-public-key-file", ""); err == nil {
+		t.Fatal("an empty ML-DSA key flag skipped the check it asked for")
+	}
+	if _, err := mint("empty", "--mldsa-key", ""); err == nil {
+		t.Fatal("an empty ML-DSA key flag minted with one signature")
+	}
 	wrong := filepath.Join(dir, "wrong.json")
 	if _, err := run(keyGenerateMLDSACmd(), "--purpose", "receipt-signing", "--out", wrong); err != nil {
 		t.Fatal(err)

@@ -65,6 +65,13 @@ func TestVerifyReceiptCmdGroupRejectsDeletedShard(t *testing.T) {
 	if out, err := verify(); err != nil || !strings.Contains(out, "GROUP_VALID") {
 		t.Fatalf("complete group output=%q err=%v", out, err)
 	}
+	pinned := VerifyReceiptCmd()
+	pinned.SetOut(&bytes.Buffer{})
+	pinned.SetErr(&bytes.Buffer{})
+	pinned.SetArgs([]string{"--chain", dir, "--group", open.GroupID, "--key", hex.EncodeToString(pub), "--posture", "proof.json", "--mldsa-public-key", "00"})
+	if err := pinned.Execute(); err == nil || !strings.Contains(err.Error(), "--group") {
+		t.Fatalf("group verification ignored an ML-DSA pin: %v", err)
+	}
 	files, err := filepath.Glob(filepath.Join(dir, "evidence-"+open.Shards[1].SessionID+"-*.jsonl"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("shard evidence files=%v err=%v", files, err)

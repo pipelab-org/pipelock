@@ -1094,6 +1094,9 @@ Key-free evidence capture:
 			if sandboxIntent && hasUpstream {
 				return errors.New("--sandbox cannot be used with --upstream (cannot sandbox a remote server)")
 			}
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
 			if adaptiveResetFile == "" && (adaptiveResetAuthorityPublicKeyFile != "" || adaptiveResetMLDSAPublicKeyFile != "" || adaptiveResetTarget != "") {
 				return errors.New("--adaptive-reset-authority-public-key-file, --adaptive-reset-authority-mldsa-public-key-file and --adaptive-reset-target require --adaptive-reset-file")
 			}
