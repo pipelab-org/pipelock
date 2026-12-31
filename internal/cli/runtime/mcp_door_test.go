@@ -279,6 +279,7 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 		"`scope=offline_access`",
 		"from any `callers` or `except_callers` list",
 		"empty `callers` or `except_callers` list",
+		"`mcp_tool_policy.enabled: false`",
 		"remove the `except_callers` key",
 	} {
 		if !strings.Contains(jwtSection, phrase) {
