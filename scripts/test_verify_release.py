@@ -217,6 +217,18 @@ class VerifyRelease(unittest.TestCase):
         self.refused("mldsa_keys.txt is missing or unreadable")
 
     @unittest.skipUnless(has("ml-dsa-87"), "requires OpenSSL 3.5")
+    def test_crlf_key_file_matches_the_go_parser(self):
+        # internal/release accepts CRLF. A checker that calls the same file
+        # malformed refuses a release the product keyring would trust.
+        self.trust(self.pq)
+        self.publish(self.pq)
+        # No trailing comment: a '#' would swallow the carriage return, and the
+        # Go parser's CRLF case is an uncommented key line.
+        path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
+        path.write_bytes(f"stable {self.pq['public_hex']}\r\n".encode())
+        self.ok("--file", self.dir / ARCHIVE, signatures="ed25519 and ml-dsa-87")
+
+    @unittest.skipUnless(has("ml-dsa-87"), "requires OpenSSL 3.5")
     def test_ml_dsa(self):
         both = "ed25519 and ml-dsa-87"
         self.trust(self.pq, self.recovery)

@@ -99,7 +99,9 @@ proof="ed25519"
 unchecked=false
 
 # --- ML-DSA-87, required once this checkout lists keys ---
-listed="$(sed 's/#.*//' "$mldsa_keys" | awk 'NF')"
+# Drop CR so a CRLF checkout matches the Go key parser. A trailing comment
+# would hide the CR; an uncommented key line would not, and would look damaged.
+listed="$(tr -d '\r' < "$mldsa_keys" | sed 's/#.*//' | awk 'NF')"
 if [ -n "$listed" ]; then
 	stable=""
 	seen_keys=""
