@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -417,25 +418,32 @@ func TestRequestDeadlineReadBoundary(t *testing.T) {
 		name     string
 		reader   io.Reader
 		failures []error
+		cause    error
 		want     error
 		calls    int
 	}{
 		{name: "success clears deadline", reader: strings.NewReader("ordinary"), calls: 1},
-		{name: "size limit retains deadline", reader: strings.NewReader(strings.Repeat("a", 1025)), calls: 0},
+		{name: "size limit retains deadline", reader: strings.NewReader(strings.Repeat("a", 1026)), calls: 0},
 		{name: "unsupported recorder", reader: strings.NewReader("ordinary"), failures: []error{http.ErrNotSupported}, calls: 1},
 		{name: "cannot clear", reader: strings.NewReader("ordinary"), failures: []error{sentinel}, want: sentinel, calls: 1},
-		{name: "deadline expired", reader: bodyDeadlineErrorReader{os.ErrDeadlineExceeded}, want: errRequestScanTimeout, calls: 0},
+		{name: "inspection expired", reader: bodyDeadlineErrorReader{os.ErrDeadlineExceeded}, cause: errRequestScanTimeout, want: errRequestScanTimeout, calls: 1},
+		{name: "caller deadline expired", reader: bodyDeadlineErrorReader{os.ErrDeadlineExceeded}, cause: context.DeadlineExceeded, want: context.DeadlineExceeded, calls: 1},
+		{name: "server deadline expired", reader: bodyDeadlineErrorReader{os.ErrDeadlineExceeded}, want: os.ErrDeadlineExceeded, calls: 0},
 		{name: "ordinary read failure", reader: bodyDeadlineErrorReader{io.ErrUnexpectedEOF}, want: io.ErrUnexpectedEOF, calls: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer := &bodyDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), failures: tc.failures}
-			deadline := time.Now().Add(-time.Second)
-			_, err := readRequestBody(t.Context(), BodyScanRequest{Body: tc.reader, MaxBytes: 1024, responseWriter: writer, http1Body: true}, deadline)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			if tc.cause != nil {
+				cancel(tc.cause)
+			}
+			_, _, err := readRequestBody(ctx, BodyScanRequest{Body: tc.reader, MaxBytes: 1024, responseWriter: writer, http1Body: true})
 			if !errors.Is(err, tc.want) || len(writer.deadlines) != tc.calls {
 				t.Fatalf("err=%v deadlines=%v", err, writer.deadlines)
 			}
-			if tc.calls == 1 && !writer.deadlines[0].IsZero() {
-				t.Fatal("deadline not cleared")
+			if tc.calls == 1 && writer.deadlines[0].IsZero() != (tc.cause == nil) {
+				t.Fatalf("unexpected deadline %v", writer.deadlines[0])
 			}
 		})
 	}
@@ -590,4 +598,96 @@ func TestRequestDeadlineJoinsInterrupt(t *testing.T) {
 			t.Fatalf("unexpected result: %+v", result)
 		}
 	})
+}
+
+// A body one byte over the limit is finished as well as refused. net/http then
+// watches the socket for a disconnect, so the refusal must not expire that read
+// and make a connected client look canceled.
+func TestRequestDeadlineFinishedOversizeBody(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		size   int
+		reused bool
+	}{
+		{"finished at the limit check", 1025, true},
+		{"unread remainder", 1026, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canceled := make(chan bool, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, got := scanRequestBodyWithin(r.Context(), BodyScanRequest{Body: r.Body, MaxBytes: 1024, responseWriter: w, http1Body: true}, 10*time.Second)
+				select {
+				case <-r.Context().Done():
+					canceled <- true
+				case <-time.After(100 * time.Millisecond):
+					canceled <- false
+				}
+				w.WriteHeader(requestBodyRefusalStatus(got))
+			}))
+			defer server.Close()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(conn)
+			for range 2 {
+				if _, err := fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Length: %d\r\n\r\n%s", tc.size, strings.Repeat("a", tc.size)); err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(reader, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if <-canceled {
+					t.Fatal("refusal canceled a connected client's request")
+				}
+				if resp.StatusCode != http.StatusForbidden || resp.Close == tc.reused {
+					t.Fatalf("status=%d close=%t", resp.StatusCode, resp.Close)
+				}
+				if !tc.reused {
+					return
+				}
+			}
+		})
+	}
+}
+
+// The submit profile's total request timeout can end the read before the
+// inspection deadline. The refusal must name that limit, as it does when the
+// same timeout expires during the scan.
+func TestRequestDeadlineNamesSubmitTimeout(t *testing.T) {
+	var calls atomic.Int32
+	upstream := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	cfg, upstreamURL := submitProfileTestConfig(upstream.URL)
+	cfg.ReverseProxy.RequestTimeoutSeconds = 1
+	server := submitProfileReverseProxy(t, cfg, upstreamURL)
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "POST /v1/batch HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), context.DeadlineExceeded.Error()) || strings.Contains(string(body), errRequestScanTimeout.Error()) {
+		t.Fatalf("status=%d body=%s err=%v", resp.StatusCode, body, err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls=%d", calls.Load())
+	}
 }

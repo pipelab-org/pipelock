@@ -1169,6 +1169,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		// ordinary fail-closed blocks.
 		if requestClientCanceled(ctx) {
 			result.ScanError = context.Canceled.Error()
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			result.ScanError = context.DeadlineExceeded.Error()
 		}
 		return nil, result
 	}
