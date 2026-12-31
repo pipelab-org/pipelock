@@ -573,6 +573,38 @@ func TestRollback_FailedAttemptLeavesTrustUntouchedAndPreservesBridgeWarning(t *
 	}
 }
 
+func TestRollback_ShortKeyringTextDoesNotHideTheBridgeWarning(t *testing.T) {
+	_, public, _ := newMLDSAKey(t)
+	prev := releasetrust.MLDSAKeyringHex
+	releasetrust.MLDSAKeyringHex = " "
+	t.Cleanup(func() { releasetrust.MLDSAKeyringHex = prev })
+	sentinel := releasetrust.MLDSAKeyringFor("9.0.0")
+	releasetrust.MLDSAKeyringHex = prev
+	if sentinel == "" || len(sentinel) > 32 || bytes.Contains([]byte(public), []byte(sentinel)) {
+		t.Fatalf("damaged keyring = %q", sentinel)
+	}
+	// The sentinel is not a public key, and neither is a short fragment beside one.
+	// Both strings occur in a binary that does not carry this build's key.
+	for _, keyring := range []string{sentinel, "ab," + public} {
+		target := writeTargetBinary(t, "NEW")
+		body := []byte("runtime: invalid argument\nab\n")
+		if bytes.Contains(body, []byte(public)) {
+			t.Fatal("fixture contains the public key")
+		}
+		if err := os.WriteFile(target+backupSuffix, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := enrolled(t, target, testLatest, keyring, nil)
+		opts.CurrentVersion = "9.0.0"
+		if _, err := opts.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stderrOf(opts), "checks only the Ed25519 signature") {
+			t.Fatalf("keyring text hid the warning: stderr %q", stderrOf(opts))
+		}
+	}
+}
+
 func TestRollback_DevBuildDoesNotBrickFutureUpdates(t *testing.T) {
 	key, public, _ := newMLDSAKey(t)
 	target := writeTargetBinary(t, "DEV")

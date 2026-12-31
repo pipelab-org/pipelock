@@ -6,12 +6,15 @@ package selfupdate
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"filippo.io/mldsa"
 
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
@@ -416,17 +419,31 @@ func (o *Options) Rollback(_ context.Context) (*Status, error) {
 // targetHoldsMLDSAKey reports whether the installed file contains one of this
 // build's ML-DSA keys. A build that requires both signatures carries its keys as
 // plain text, and the saved record can't tell which build a backup holds.
+// Only a full public key counts. The damaged-key sentinel is the word "invalid",
+// and that word also appears in an ordinary binary that has no ML-DSA key.
 func (o *Options) targetHoldsMLDSAKey() bool {
 	data, err := os.ReadFile(o.TargetPath)
 	if err != nil {
 		return false
 	}
 	for key := range strings.SplitSeq(o.ReleaseMLDSAKeyringHex, ",") {
-		if key = strings.TrimSpace(key); key != "" && bytes.Contains(data, []byte(key)) {
+		key = strings.TrimSpace(key)
+		if !mldsaPublicKeyText(key) {
+			continue
+		}
+		if bytes.Contains(data, []byte(key)) {
 			return true
 		}
 	}
 	return false
+}
+
+func mldsaPublicKeyText(key string) bool {
+	if len(key) != hex.EncodedLen(mldsa.MLDSA87PublicKeySize) {
+		return false
+	}
+	_, err := hex.DecodeString(key)
+	return err == nil
 }
 
 // stageAndVerifySignature writes checksums.txt (+ .sig + .pem if present) into
