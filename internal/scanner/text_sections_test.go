@@ -203,30 +203,64 @@ func TestShortenSectionGaps(t *testing.T) {
 	}
 }
 
-func TestEncodedHTMLGapFollowsTheDecoder(t *testing.T) {
-	cases := []struct {
-		in string
-		n  int
-	}{
-		{"&#32", 4},
-		{"&#32;", 5},
-		{"&#x20", 5},
-		{"&#x0a;", 6},
-		{"&#10", 4},
-		{"&#9", 0},
-		{"&#9;", 4},
-		{"&nbsp", 5},
-		{"&nbsp;", 6},
-		{"&nbspX", 5},
-		{"&amp;", 0},
-		{"&", 0},
-		{"&#65", 0},
-		{"&NewLine;", 9},
+// Whatever the decoders turn into spaces or drop is padding, in any mix, and
+// nothing else is.
+func TestShortenEncodedGapsFollowsTheDecoders(t *testing.T) {
+	gaps := []string{
+		"%20", "%09", "%2520", "%25252509", "%E2%80%8B", "%c2%a0", "&#32;", "&#32", "&#x20;", "&#0000032;", "&#x0a", "&nbsp;", "&nbsp", "&Tab;",
+		"&NewLine;", "&ThickSpace;", "&ZeroWidthSpace;", "&amp;nbsp;", `\u0020`, `\u200b`, `\u0301`, `\n`, `\t`, "=20", "=09", "=C2=A0", "=\n", " ", "\t", "\u200b", "\u0301",
 	}
-	for _, tc := range cases {
-		if got := encodedHTMLGapLen(tc.in, 0); got != tc.n {
-			t.Errorf("%q: got %d, want %d", tc.in, got, tc.n)
+	r := sectionRandom(91)
+	mix := func(units []string, size int) string {
+		var b strings.Builder
+		for b.Len() < size {
+			b.WriteString(units[r.Intn(len(units))])
 		}
+		return b.String()
+	}
+	for _, unit := range gaps {
+		// Beside another one, so that it isn't a repeated unit.
+		if got := shortenSectionGaps("left" + mix([]string{unit, "%20", "&#9;"}, 60<<10) + "right"); len(got) > 6*sectionGapKeep || !strings.HasPrefix(got, "left") || !strings.HasSuffix(got, "right") {
+			t.Errorf("%q: %d bytes left", unit, len(got))
+		}
+	}
+	for range 20 {
+		if got := shortenSectionGaps("left" + mix(gaps, 60<<10) + "right"); len(got) > 6*sectionGapKeep {
+			t.Errorf("a mix of all: %d bytes left", len(got))
+		}
+	}
+	for _, unit := range []string{"%41", "&#65;", "&amp;", "&lt;", `\u0041`, "=41", "x", "&notin;", "&#0;"} {
+		text := mix([]string{unit, "%20", "&#9;"}, 60<<10)
+		if got := shortenSectionGaps(text); got != text {
+			t.Errorf("%q: %d of %d bytes left", unit, len(got), len(text))
+		}
+	}
+}
+
+// An escape that is too long for one character is text, whatever it decodes to.
+func TestShortenEncodedGapsKeepsLongEscapes(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	token := "gh" + "p_" + "R8sK2vQ9mX4nB7cJ1hL6tW3yZ5pD0fG8aEuV"
+	pad := strings.Repeat("%20%09%0a=20&#9;", 200)
+	text := sectionProse(sectionRandom(92), 140<<10) + "\n" + pad + "&#x" + hex.EncodeToString([]byte(token)) + "00000020;" + pad + "\nend"
+	if got := s.ScanRequestDocumentForDLP(t.Context(), text); !slices.Contains(sectionNames(got), "GitHub Token") {
+		t.Fatalf("found %v", sectionNames(got))
+	}
+}
+
+func BenchmarkShortenSectionGaps(b *testing.B) {
+	for name, text := range map[string]string{
+		"prose":   sectionProse(sectionRandom(93), 1<<20),
+		"escapes": strings.Repeat("%20%09&#32;=09&nbsp", 1<<20/19),
+		"zeros":   strings.Repeat("&#"+strings.Repeat("0", 2060)+"32; =\n", 1<<20/2070),
+		"near":    strings.Repeat("%20%09&#32;=09&nbsp%41", 1<<20/22),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				shortenSectionGaps(text)
+			}
+		})
 	}
 }
 
@@ -265,6 +299,7 @@ func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
 		// A repeated block longer than sectionGapUnit is not periodic padding.
 		// These references omit the semicolon; the decoder still accepts them.
 		"html no semicolon":  strings.Repeat("&#32&#10&nbsp&#x0a", (160<<10)/len("&#32&#10&nbsp&#x0a")),
+		"html thick space":   makeMixed(58, []string{"&ThickSpace;", "&nbsp;"}, 160<<10),
 		"json unicode mixed": makeMixed(56, []string{`\u0020`, `\u0009`, `\u000a`, `\u200b`}, 160<<10),
 		"qp mixed":           makeMixed(57, []string{"=20", "=09", "=\n"}, 160<<10),
 	} {

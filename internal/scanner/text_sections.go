@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"context"
-	"html"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -290,60 +289,76 @@ func shortenSectionGaps(text string) string {
 	return shortenEncodedGaps(text)
 }
 
-// shortenEncodedGaps collapses long runs of mixed or non-periodic encoded
-// whitespace, control, invisible, and combining-mark escapes (percent, JSON
-// unicode, HTML entities, and quoted-printable) on token boundaries while
-// keeping at least sectionGapKeep bytes at each end. Runs already reduced by
-// the periodic pass stay untouched so their phase alignment is preserved.
+const (
+	// sectionGapBlock is the length of text that is decoded to see whether it is
+	// padding.
+	sectionGapBlock = 256
+	// sectionGapToken is the longest escape of one character, without the zeros a
+	// number may start with. No value worth finding is that short.
+	sectionGapToken = 16
+)
+
+// shortenEncodedGaps cuts the middle out of long runs of escaped spaces and
+// invisible characters, in any mix. The scanner's own decoders say what a block of
+// escapes stands for, so there is no second list of them to keep in step.
 func shortenEncodedGaps(text string) string {
-	const encodedGapMinRun = 3 * sectionGapKeep
-	if len(text) <= encodedGapMinRun || !strings.ContainsAny(text, `%&=\`) {
+	if !strings.ContainsAny(text, `%&=\`) {
 		return text
 	}
-	var out strings.Builder
-	kept := 0
-	runStart, prefixEnd, tailPos := -1, 0, 0
-	hasEncoded := false
-	flush := func(end int) {
-		if runStart >= 0 && hasEncoded && end-runStart > encodedGapMinRun && prefixEnd > 0 && tailPos > prefixEnd {
-			out.WriteString(text[kept:prefixEnd])
-			out.WriteString(opaqueKeptBreak(text[prefixEnd:tailPos]))
-			kept = tailPos
+	var (
+		out   strings.Builder
+		kept  int
+		ends  []int // of the blocks of the run, after its start
+		block = -1  // start of the block being read
+		bare  int   // characters since the last escape began
+		plain bool  // the last one was a space itself
+	)
+	flush := func() {
+		if len(ends) > 1 && ends[len(ends)-1]-ends[0] > 3*sectionGapKeep {
+			from, _ := slices.BinarySearch(ends, ends[0]+sectionGapKeep)
+			to, _ := slices.BinarySearch(ends, ends[len(ends)-1]-sectionGapKeep)
+			if to > from {
+				out.WriteString(text[kept:ends[from]])
+				out.WriteString(opaqueKeptBreak(text[ends[from]:ends[to]]))
+				kept = ends[to]
+			}
 		}
-		runStart, prefixEnd, tailPos, hasEncoded = -1, 0, 0, false
+		ends = ends[:0]
 	}
-	for i := 0; i < len(text); {
-		n, encoded := encodedGapTokenLen(text, i)
-		if n == 0 {
-			flush(i)
-			if text[i] < utf8.RuneSelf {
-				i++
-			} else {
-				_, size := utf8.DecodeRuneInString(text[i:])
-				i += max(1, size)
+	for i := range len(text) {
+		c := text[i]
+		escape := c == '%' || c == '&' || c == '=' || c == '\\'
+		space := !escape && (c >= utf8.RuneSelf || opaqueGapRune(rune(c)))
+		if !escape && !space {
+			if c != '0' {
+				bare++
+			}
+			if block >= 0 && (plain || bare > sectionGapToken) {
+				flush()
+				block = -1
 			}
 			continue
 		}
-		if runStart < 0 {
-			runStart, tailPos = i, i
-		}
-		if encoded {
-			hasEncoded = true
-		}
-		end := i + n
-		if prefixEnd == 0 && end-runStart >= sectionGapKeep {
-			prefixEnd = end
-		}
-		for end-tailPos > sectionGapKeep {
-			tn, _ := encodedGapTokenLen(text, tailPos)
-			if tn == 0 || end-(tailPos+tn) < sectionGapKeep {
-				break
+		bare, plain = 0, space
+		switch {
+		case !utf8.RuneStart(c):
+		case i > 0 && (text[i-1] == '=' || text[i-1] == '\r'):
+			// A soft line break isn't divided.
+		case block < 0:
+			block = i
+		case i-block >= sectionGapBlock:
+			if gapBlock(text[block:i]) {
+				if len(ends) == 0 {
+					ends = append(ends, block)
+				}
+				ends = append(ends, i)
+			} else {
+				flush()
 			}
-			tailPos += tn
+			block = i
 		}
-		i = end
 	}
-	flush(len(text))
+	flush()
 	if kept == 0 {
 		return text
 	}
@@ -351,228 +366,36 @@ func shortenEncodedGaps(text string) string {
 	return out.String()
 }
 
-// encodedGapTokenLen returns the byte length of one raw or encoded gap token at
-// text[i:], or 0 if text[i:] does not begin a gap token.
-func encodedGapTokenLen(text string, i int) (int, bool) {
-	c := text[i]
-	switch c {
-	case '%', '=':
-		if c == '=' {
-			if i+2 < len(text) && text[i+1] == '\r' && text[i+2] == '\n' {
-				return 3, true
-			}
-			if i+1 < len(text) && text[i+1] == '\n' {
-				return 2, true
-			}
-		}
-		if n := encodedHexGapLen(text, i, c); n > 0 {
-			return n, true
-		}
-		return 0, false
-	case '\\':
-		if i+1 < len(text) {
-			switch text[i+1] {
-			case 'r', 'n', 't':
-				return 2, true
-			case 'u', 'U':
-				if text[i+1] == 'u' && i+6 <= len(text) {
-					if v, ok := parseHexUint(text[i+2 : i+6]); ok && opaqueGapRune(rune(v)) { // #nosec G115 -- four hex digits
-						return 6, true
-					}
-				}
-			}
-		}
-		return 0, false
-	case '&':
-		if n := encodedHTMLGapLen(text, i); n > 0 {
-			return n, true
-		}
-		return 0, false
-	}
-	if c < utf8.RuneSelf {
-		if opaqueGapRune(rune(c)) {
-			return 1, false
-		}
-		return 0, false
-	}
-	r, size := utf8.DecodeRuneInString(text[i:])
-	if (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
-		return size, false
-	}
-	return 0, false
-}
+var gapBlockBreaks = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t")
 
-// encodedHexGapLen matches 1 to 4 prefix-hex bytes (e.g. %20, %2520, %e2%80%8b,
-// =20, =C2=A0) that decode to a single UTF-8 rune satisfying opaqueGapRune.
-func encodedHexGapLen(text string, i int, prefix byte) int {
-	var buf [utf8.UTFMax]byte
-	pos := i
-	for k := range len(buf) {
-		next, b, ok := parsePrefixedHexByte(text, pos, prefix)
-		if !ok {
-			return 0
+// gapBlock reports whether a block of escapes stands for nothing but spaces and
+// characters that matching ignores.
+func gapBlock(block string) bool {
+	for range responseDecodeMaxDepth {
+		decoded := resolveEscapes(gapBlockBreaks.Replace(block))
+		if hasQuotedPrintable(decoded) {
+			decoded, _ = decodeQuotedPrintable(decoded, false)
 		}
-		buf[k] = b
-		pos = next
-		if k == 0 && b < utf8.RuneSelf {
-			if opaqueGapRune(rune(b)) {
-				return pos - i
-			}
-			return 0
+		if decoded == block {
+			break
 		}
-		if utf8.FullRune(buf[:k+1]) {
-			r, size := utf8.DecodeRune(buf[:k+1])
-			if size == k+1 && (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
-				return pos - i
-			}
-			return 0
+		block = decoded
+	}
+	// A character of several bytes can be divided between two blocks.
+	for n := 0; n < utf8.UTFMax-1 && block != "" && !utf8.RuneStart(block[0]); n++ {
+		block = block[1:]
+	}
+	for block != "" {
+		r, size := utf8.DecodeRuneInString(block)
+		if r == utf8.RuneError && size == 1 {
+			return !utf8.FullRuneInString(block)
 		}
-	}
-	return 0
-}
-
-func parsePrefixedHexByte(text string, pos int, prefix byte) (next int, b byte, ok bool) {
-	if pos >= len(text) || text[pos] != prefix {
-		return 0, 0, false
-	}
-	p := pos + 1
-	// Peel nested percent layers such as %2520 or %252520.
-	if prefix == '%' {
-		for layers := 0; layers < 8 && p+3 < len(text) && text[p] == '2' && text[p+1] == '5'; layers++ {
-			p += 2
+		if !opaqueGapRune(r) {
+			return false
 		}
+		block = block[size:]
 	}
-	if p+2 > len(text) {
-		return 0, 0, false
-	}
-	v, ok := parseHexUint(text[p : p+2])
-	if !ok {
-		return 0, 0, false
-	}
-	return p + 2, byte(v), true // #nosec G115 -- two hex digits
-}
-
-// htmlNamedEntityMax is the longest HTML5 name. The decoder and this cut share it
-// so a run of letters after "&" is not scanned to the end of the text.
-const htmlNamedEntityMax = 32
-
-// encodedHTMLGapLen is the length of one HTML character reference at text[i:]
-// that decodes to a single gap rune, or 0. It follows html.UnescapeString,
-// including references that omit the semicolon and names that leave a suffix.
-func encodedHTMLGapLen(text string, i int) int {
-	rest := text[i:]
-	if len(rest) < 3 || rest[0] != '&' {
-		return 0
-	}
-	if rest[1] == '#' {
-		n := htmlNumericRefLen(rest)
-		if n >= 3 && htmlDecodedGap(rest[:n]) {
-			return n
-		}
-		return 0
-	}
-	return htmlNamedGapLen(rest)
-}
-
-func htmlNumericRefLen(rest string) int {
-	i := 2
-	hex := false
-	if i < len(rest) && (rest[i] == 'x' || rest[i] == 'X') {
-		hex = true
-		i++
-	}
-	start := i
-	for i < len(rest) {
-		c := rest[i]
-		digit := c >= '0' && c <= '9'
-		hexDigit := c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
-		if digit && !hex || hex && (digit || hexDigit) {
-			i++
-			continue
-		}
-		break
-	}
-	if i == start {
-		return 0
-	}
-	if i < len(rest) && rest[i] == ';' {
-		i++
-	}
-	return i
-}
-
-func htmlNamedGapLen(rest string) int {
-	if !htmlNameByte(rest[1]) {
-		return 0
-	}
-	end := 1
-	limit := min(len(rest), 1+htmlNamedEntityMax)
-	for end < limit && htmlNameByte(rest[end]) {
-		end++
-	}
-	if end-1 < 2 {
-		return 0
-	}
-	withSemi := end
-	if end < len(rest) && rest[end] == ';' {
-		withSemi++
-	}
-	if withSemi != end && htmlDecodedGap(rest[:withSemi]) {
-		return withSemi
-	}
-	if htmlDecodedGap(rest[:end]) {
-		return end
-	}
-	// "&notit;" decodes as NOT plus the leftover "it;". Keep the reference only
-	// when that first rune is a gap and the leftover is still sitting in the raw text.
-	raw := rest[:withSemi]
-	got := html.UnescapeString(raw)
-	r, size := utf8.DecodeRuneInString(got)
-	if size == 0 || size == len(got) || !opaqueGapRune(r) {
-		return 0
-	}
-	tail := got[size:]
-	if !strings.HasSuffix(raw, tail) {
-		return 0
-	}
-	cut := len(raw) - len(tail)
-	if cut < 3 || !htmlDecodedGap(raw[:cut]) {
-		return 0
-	}
-	return cut
-}
-
-func htmlNameByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-}
-
-func htmlDecodedGap(entity string) bool {
-	got := html.UnescapeString(entity)
-	if got == entity || got == "" {
-		return false
-	}
-	r, size := utf8.DecodeRuneInString(got)
-	return size == len(got) && (r != utf8.RuneError || size > 1) && opaqueGapRune(r)
-}
-
-func parseHexUint(s string) (uint32, bool) {
-	var v uint32
-	for i := range len(s) {
-		c := s[i]
-		var d uint32
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint32(c - '0')
-		case c >= 'a' && c <= 'f':
-			d = uint32(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			d = uint32(c-'A') + 10
-		default:
-			return 0, false
-		}
-		v = v<<4 | d
-	}
-	return v, len(s) > 0
+	return true
 }
 
 // repeatedUnit returns the length of a unit that repeats from at for longer than
