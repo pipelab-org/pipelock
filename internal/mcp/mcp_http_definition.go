@@ -162,6 +162,9 @@ func (d mcpContractDiscoveryRequest) matchInventory(ctx context.Context, f *defi
 			}
 			var err error
 			active := d.state.commitIfActive(func() {
+				if err = ctx.Err(); err != nil {
+					return
+				}
 				if d.state.baseline.HeaderContract(d.tool).State == tools.HeaderContractUnknown {
 					err = d.state.baseline.SetToolHeaderBindings([]tools.ToolDef{matched})
 				}
