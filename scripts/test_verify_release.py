@@ -567,6 +567,31 @@ class VerifyRelease(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("release.json.mldsa is missing", done.stderr)
         self.assertFalse(installed)
+        # A file that is present but not a signature is the same kind of error.
+        (self.dir / "release.json.mldsa").write_text("present\n")
+        done, _, installed = self.action(OPENSSL=missing)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("malformed signature line", done.stderr)
+        self.assertNotIn("::warning::", done.stdout)
+        self.assertFalse(installed)
+
+    def test_damage_known_without_openssl_is_an_error(self):
+        missing = {"OPENSSL": "/nonexistent/openssl"}
+        (self.dir / "release.json.sig").write_text("nope\n")
+        self.refused("release.json.sig is malformed", **missing)
+        self.publish()
+        revoked = self.checkout / "cmd" / "pipelock-release-manifest" / "revoked_keys.txt"
+        revoked.write_bytes(b"\0")
+        self.refused("revoked_keys.txt is damaged", **missing)
+        self.revoke()
+        self.trust(self.pq)
+        (self.dir / "release.json.mldsa").write_text("\n")
+        self.refused("is empty", **missing)
+        (self.dir / "release.json.mldsa").write_text("present\n")
+        self.refused("malformed signature line", **missing)
+        path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
+        path.write_text(f"stable {self.pq['public_hex']}\n")
+        self.refused("exactly one Preview key", **missing)
 
 
 if __name__ == "__main__":

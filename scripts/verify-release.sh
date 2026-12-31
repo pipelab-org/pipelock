@@ -68,12 +68,62 @@ listed_lines() {
 	plain_text "$work/listed" || return 1
 	awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }' "$work/listed"
 }
-# A missing file is an error even where the tools below are missing too. Exit 3
-# would let a caller treat it as something this machine just can't check.
+# Damage that can be seen without jq or openssl is an error. Exit 3 means this
+# machine cannot check, and the GitHub Action treats that as a warning.
 listed="$(listed_lines "$mldsa_keys")" || fail "internal/release/mldsa_keys.txt is damaged"
 [ -z "$listed" ] || [ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
-command -v jq >/dev/null || cannot "jq is not installed"
-command -v "$openssl" >/dev/null || cannot "openssl is not installed"
+stable=""
+mldsa_clean=""
+if [ -n "$listed" ]; then
+	previews=0
+	seen_keys=""
+	while IFS= read -r entry; do
+		read -r chan key extra <<<"$entry"
+		[ -n "$key" ] && [ -z "$extra" ] || fail "internal/release/mldsa_keys.txt has a malformed line"
+		case "$chan" in
+			stable) ;;
+			preview) previews=$((previews + 1)) ;;
+			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
+		esac
+		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
+		# macOS allows at most 255 repeats in a regular expression.
+		[[ "${#key}" -eq 5184 && "$key" =~ ^[0-9a-f]+$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
+		! grep -Fxq -- "$key" <<<"$seen_keys" || fail "internal/release/mldsa_keys.txt lists a repeated key"
+		seen_keys+="$key"$'\n'
+		[ "$chan" != "stable" ] || stable+="$key"$'\n'
+	done <<<"$listed"
+	stable="${stable%$'\n'}"
+	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
+	[ "$previews" -eq 1 ] || fail "internal/release/mldsa_keys.txt must list exactly one Preview key"
+	plain_text "$dir/release.json.mldsa" || fail "release.json.mldsa is malformed"
+	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"
+	[ "$mldsa_size" -le 32768 ] || fail "release.json.mldsa exceeds 32768 bytes"
+	# Shape is checked before any tool lookup. A malformed file must not be
+	# reported as a missing checker.
+	mldsa_clean="$work/mldsa.lines"
+	awk '
+		{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); lines[NR] = $0 }
+		END {
+			start = 1; while (start <= NR && lines[start] == "") start++
+			end = NR; while (end >= start && lines[end] == "") end--
+			for (i = start; i <= end; i++) print lines[i]
+		}' "$dir/release.json.mldsa" > "$mldsa_clean"
+	[ -s "$mldsa_clean" ] || fail "release.json.mldsa is empty"
+	line_count="$(wc -l < "$mldsa_clean" | tr -d '[:space:]')"
+	[ "$line_count" -le 4 ] || fail "release.json.mldsa has more than 4 signatures"
+	seen_ids=""
+	while IFS= read -r sigline; do
+		[[ "$sigline" =~ ^([a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}):([A-Za-z0-9+/]+=*)$ ]] || fail "release.json.mldsa has a malformed signature line"
+		sig_id="${BASH_REMATCH[1]}"
+		sig_b64="${BASH_REMATCH[2]}"
+		! grep -Fxq -- "$sig_id" <<<"$seen_ids" || fail "release.json.mldsa has two signatures from $sig_id"
+		seen_ids+="$sig_id"$'\n'
+		# 4627 decoded bytes encode to 6172 characters. A shorter line is damage.
+		case "$sig_id" in
+			ml-dsa-87:*) [ "${#sig_b64}" -eq 6172 ] || fail "release.json.mldsa has wrong signature length for $sig_id" ;;
+		esac
+	done < "$mldsa_clean"
+fi
 revoked_ids=""
 revoked_lines="$(listed_lines "$revoked")" || fail "cmd/pipelock-release-manifest/revoked_keys.txt is damaged"
 if [ -n "$revoked_lines" ]; then
@@ -88,6 +138,19 @@ if [ -n "$revoked_lines" ]; then
 		revoked_ids+="$rid"$'\n'
 	done <<<"$revoked_lines"
 fi
+plain_text "$dir/release.json.sig" || fail "release.json.sig is malformed"
+# Ignore only surrounding whitespace, as strings.TrimSpace does. Deleting
+# whitespace inside the hex would verify a file encoding/hex refuses.
+sig="$(awk '
+	{ rec = rec $0 "\n" }
+	END {
+		sub(/^[[:space:]]+/, "", rec)
+		sub(/[[:space:]]+$/, "", rec)
+		printf "%s", rec
+	}' "$dir/release.json.sig")"
+[[ "$sig" =~ ^ed25519:[0-9a-fA-F]{128}$ ]] || fail "release.json.sig is malformed"
+command -v jq >/dev/null || cannot "jq is not installed"
+command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 
 sha256() { "$openssl" dgst -sha256 -r "$1" | cut -d' ' -f1; }
 unhex() { # portable hex to bytes, without xxd
@@ -132,17 +195,6 @@ end' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
-plain_text "$dir/release.json.sig" || fail "release.json.sig is malformed"
-# Ignore only surrounding whitespace, as strings.TrimSpace does. Deleting
-# whitespace inside the hex would verify a file encoding/hex refuses.
-sig="$(awk '
-	{ rec = rec $0 "\n" }
-	END {
-		sub(/^[[:space:]]+/, "", rec)
-		sub(/[[:space:]]+$/, "", rec)
-		printf "%s", rec
-	}' "$dir/release.json.sig")"
-[[ "$sig" =~ ^ed25519:[0-9a-fA-F]{128}$ ]] || fail "release.json.sig is malformed"
 unhex "${sig#ed25519:}" > "$work/sig"
 { printf 'Pipelock release manifest signature v1\n'; cat "$manifest"; } > "$work/message"
 pem 302a300506032b6570032100 "$signer" "$work/ed25519.pem"
@@ -163,45 +215,9 @@ proof="ed25519"
 unchecked=false
 
 # --- ML-DSA-87, required once this checkout lists keys ---
+# Line shape was checked above. Base64 still needs openssl, and a malformed
+# file must not be reported as an old OpenSSL.
 if [ -n "$listed" ]; then
-	stable=""
-	previews=0
-	seen_keys=""
-	while IFS= read -r entry; do
-		read -r chan key extra <<<"$entry"
-		[ -n "$key" ] && [ -z "$extra" ] || fail "internal/release/mldsa_keys.txt has a malformed line"
-		case "$chan" in
-			stable) ;;
-			preview) previews=$((previews + 1)) ;;
-			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
-		esac
-		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
-		# macOS allows at most 255 repeats in a regular expression.
-		[[ "${#key}" -eq 5184 && "$key" =~ ^[0-9a-f]+$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
-		! grep -Fxq -- "$key" <<<"$seen_keys" || fail "internal/release/mldsa_keys.txt lists a repeated key"
-		seen_keys+="$key"$'\n'
-		[ "$chan" != "stable" ] || stable+="$key"$'\n'
-	done <<<"$listed"
-	stable="${stable%$'\n'}"
-	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
-	[ "$previews" -eq 1 ] || fail "internal/release/mldsa_keys.txt must list exactly one Preview key"
-	plain_text "$dir/release.json.mldsa" || fail "release.json.mldsa is malformed"
-	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"
-	[ "$mldsa_size" -le 32768 ] || fail "release.json.mldsa exceeds 32768 bytes"
-	# Validate every line in release.json.mldsa strictly (matching internal/pqsig)
-	# before checking OpenSSL capabilities, so a malformed file never reads as an
-	# old OpenSSL.
-	mldsa_clean="$work/mldsa.lines"
-	awk '
-		{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); lines[NR] = $0 }
-		END {
-			start = 1; while (start <= NR && lines[start] == "") start++
-			end = NR; while (end >= start && lines[end] == "") end--
-			for (i = start; i <= end; i++) print lines[i]
-		}' "$dir/release.json.mldsa" > "$mldsa_clean"
-	[ -s "$mldsa_clean" ] || fail "release.json.mldsa is empty"
-	line_count="$(wc -l < "$mldsa_clean" | tr -d '[:space:]')"
-	[ "$line_count" -le 4 ] || fail "release.json.mldsa has more than 4 signatures"
 	seen_ids=""
 	while IFS= read -r sigline; do
 		[[ "$sigline" =~ ^([a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}):([A-Za-z0-9+/]+=*)$ ]] || fail "release.json.mldsa has a malformed signature line"
