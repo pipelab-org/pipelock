@@ -5813,6 +5813,15 @@ func TestValidate_MCPToolScanningListenerDriftResetAuthority(t *testing.T) {
 	}) {
 		t.Fatalf("removing the ML-DSA reset key gave no reload warning: %+v", reloaded)
 	}
+	revoked := Defaults()
+	if err := revoked.Validate(); err != nil {
+		t.Fatalf("revoked listener reset authority rejected: %v", err)
+	}
+	if warnings := ValidateReload(dual, revoked); slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
+		return w.Field == "mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file"
+	}) {
+		t.Fatalf("full revocation of listener reset authority falsely reported ML-DSA downgrade: %+v", warnings)
+	}
 	for _, bad := range []string{malformedKeyPath, filepath.Join(t.TempDir(), "missing")} {
 		broken := valid.Clone()
 		broken.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = bad
@@ -17433,24 +17442,48 @@ func TestToolProvenanceMLDSAKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	with := func(keys ...string) *Config {
+	other, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "other.json"), "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edKey := strings.Repeat("aa", 32)
+	with := func(edKeys, pqKeys []string) *Config {
 		cfg := Defaults()
 		cfg.MCPToolProvenance.Enabled = true
 		cfg.MCPToolProvenance.Action = ActionBlock
-		cfg.MCPToolProvenance.TrustedMLDSAKeys = keys
+		cfg.MCPToolProvenance.TrustedKeys = edKeys
+		cfg.MCPToolProvenance.TrustedMLDSAKeys = pqKeys
 		return cfg
 	}
-	if err := with(public).Validate(); err != nil {
+	if err := with([]string{edKey}, []string{public}).Validate(); err != nil {
 		t.Fatal(err)
 	}
 	for _, keys := range [][]string{{"not-hex"}, {""}, {public, public}} {
-		if err := with(keys...).Validate(); err == nil {
+		if err := with([]string{edKey}, keys).Validate(); err == nil {
 			t.Errorf("accepted %.20q", keys)
 		}
 	}
-	if warnings := ValidateReload(with(public), with()); !slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
-		return w.Field == "mcp_tool_provenance.trusted_mldsa_keys"
-	}) {
-		t.Errorf("removing the keys gave no reload warning: %+v", warnings)
+	hasPinWarning := func(warnings []ReloadWarning) bool {
+		return slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
+			return w.Field == "mcp_tool_provenance.trusted_mldsa_keys"
+		})
+	}
+	// Removing ML-DSA pins while Ed25519 keys remain trusted is a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public}), with([]string{edKey}, nil)); !hasPinWarning(warnings) {
+		t.Errorf("removing the ML-DSA pin while keeping Ed25519 keys gave no reload warning: %+v", warnings)
+	}
+	// Fully revoking a compromised key (both Ed25519 and ML-DSA cleared) is not a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public}), with(nil, nil)); hasPinWarning(warnings) {
+		t.Errorf("full revocation of trusted provenance keys falsely reported a downgrade: %+v", warnings)
+	}
+	// Revoking one of two ML-DSA keys while another remains pinned is not a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public, other}), with([]string{edKey}, []string{other})); hasPinWarning(warnings) {
+		t.Errorf("revoking one of two ML-DSA keys falsely reported a downgrade: %+v", warnings)
+	}
+	// Enabling provenance from off without ML-DSA pins is not a downgrade.
+	disabled := with([]string{edKey}, []string{public})
+	disabled.MCPToolProvenance.Enabled = false
+	if warnings := ValidateReload(disabled, with([]string{edKey}, nil)); hasPinWarning(warnings) {
+		t.Errorf("enabling provenance from disabled falsely reported a downgrade: %+v", warnings)
 	}
 }
