@@ -408,6 +408,54 @@ commands.on('data', chunk => {{
         thread.start()
         return server, thread
 
+    def test_slow_browser_start_is_not_a_failure(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        server, thread = self._start_stub_proxy("SYNTHETIC_CANARY_TOKEN")
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                # Opens its first tab after the 12-second limit for ordinary
+                # commands, then refuses the next one to end the run.
+                chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {
+      setTimeout(() => send({id, result: {targetId: 't-slow'}}), 12500);
+    } else if (method === 'Target.attachToTarget') {
+      send({id, error: {message: 'reached the tab'}});
+    } else {
+      send({id, result: {}});
+      if (method === 'Browser.close') process.exit(0);
+    }
+  }
+});
+""")
+                settings = root / "settings.json"
+                settings.write_text(json.dumps({"mode": "proxy-only", "headed": False,
+                                                "canary": "SYNTHETIC_CANARY_TOKEN",
+                                                "port": server.server_address[1],
+                                                "proxy": f"http://127.0.0.1:{server.server_address[1]}",
+                                                "chromium": str(chromium), "profile": str(root / "profile"),
+                                                "output": str(root)}))
+                driver = Path(__file__).with_name("driver.mjs")
+                subprocess.run([node, str(driver), str(settings)], capture_output=True, text=True, timeout=40)
+                record = json.loads((root / "browser.json").read_bytes())
+                self.assertEqual(record["failure"], "reached the tab")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_cold_frame_timeout_preserves_failure_snapshot_and_pending_requests(self):
         node = shutil.which("node")
         if not node:
