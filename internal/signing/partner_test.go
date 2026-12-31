@@ -318,7 +318,7 @@ func TestDamagedPartnerIsNeverNoPartner(t *testing.T) {
 		t.Fatal(err)
 	}
 	kept := path + SigExtension + PartnerSigExtension
-	before, err := os.ReadFile(kept)
+	before, err := os.ReadFile(filepath.Clean(kept))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestDamagedPartnerIsNeverNoPartner(t *testing.T) {
 	if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), "incomplete key") {
 		t.Fatalf("verified with a lone ML-DSA private half: %v", err)
 	}
-	after, err := os.ReadFile(kept)
+	after, err := os.ReadFile(filepath.Clean(kept))
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("refused sign changed the second signature: %v", err)
 	}
