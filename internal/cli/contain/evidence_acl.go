@@ -162,9 +162,33 @@ func stepGrantEvidenceACLs() step {
 				return false, fmt.Errorf("stat evidence ACL inventory %s: %w", env.evidenceACLInvPath, err)
 			}
 			var err error
-			priorInventory, err = loadEvidenceACLInventory(env)
-			if err != nil {
-				return false, err
+			if priorInventoryExisted {
+				priorInventory, err = loadEvidenceACLInventory(env)
+				if err != nil {
+					return false, err
+				}
+			} else {
+				// A crash or failed restore inside backupAndWrite can leave the
+				// live inventory absent while .bak still holds the active
+				// operator. Recover .bak before applying any new grant.
+				bakPath := env.evidenceACLInvPath + ".bak"
+				if info, bakErr := env.lstat(bakPath); bakErr == nil {
+					if info.Mode()&os.ModeSymlink != 0 {
+						return false, fmt.Errorf("evidence ACL inventory backup %s is a symlink", bakPath)
+					}
+					priorInventory, err = loadEvidenceACLInventoryPath(env, bakPath)
+					if err != nil {
+						return false, fmt.Errorf("read earlier evidence ACL inventory: %w", err)
+					}
+					if priorInventory.Operator != "" {
+						if err := restoreBackup(env, env.evidenceACLInvPath); err != nil {
+							return false, fmt.Errorf("restore earlier evidence ACL inventory: %w", err)
+						}
+						priorInventoryExisted = true
+					}
+				} else if !errors.Is(bakErr, os.ErrNotExist) {
+					return false, fmt.Errorf("stat evidence ACL inventory backup %s: %w", bakPath, bakErr)
+				}
 			}
 			diskInventory := priorInventory
 			// Normal removal revokes traversal but keeps the inventory with
@@ -552,7 +576,7 @@ func confirmEvidenceACLInventory(env *installEnv) {
 	if err == nil && !inv.PendingLogGrant && inv.Replacing == "" {
 		return
 	}
-	pending := inv.PendingLogGrant
+	pending := inv.PendingLogGrant || env.grantOperatorLogRead
 	if err == nil {
 		inv.PendingLogGrant = false
 		inv.Replacing = ""
@@ -564,6 +588,8 @@ func confirmEvidenceACLInventory(env *installEnv) {
 	_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but its permission record could not be finished: %v\n", err)
 	if pending {
 		_, _ = fmt.Fprintln(env.out, "  A later repair may remove activity log access. To keep it, run contain install again with --grant-operator-log-read.")
+	} else {
+		_, _ = fmt.Fprintln(env.out, "  A later repair may recheck the previous operator. Run contain install again to finish updating the record.")
 	}
 }
 

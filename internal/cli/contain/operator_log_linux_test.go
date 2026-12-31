@@ -876,6 +876,179 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 			check("after repair", committed)
 		})
 	}
+
+	t.Run("transient read error during grant confirmation still warns about log removal", func(t *testing.T) {
+		env := logAccessFixture(t)
+		var out bytes.Buffer
+		env.out = &out
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if name == "sudo" {
+				return "", 0, nil
+			}
+			return realRunCommand(ctx, name, args...)
+		}
+		env.lookupUser = numericUsers(env.lookupUser, selected)
+		env.operatorUser, env.grantOperatorLogRead = selected, true
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		readFile, readErr := env.readFile, errors.New("transient read error")
+		env.readFile = func(path string) ([]byte, error) {
+			if path == env.evidenceACLInvPath {
+				return nil, readErr
+			}
+			return readFile(path)
+		}
+		if err := finishOperatorLogGrant(t.Context(), env); err != nil {
+			t.Fatalf("a successful setup was undone: %v", err)
+		}
+		env.readFile = readFile
+		for _, want := range []string{"[WARN]", readErr.Error(), "A later repair may remove activity log access", "--grant-operator-log-read"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in %s", want, out.String())
+			}
+		}
+	})
+
+	t.Run("operator change without log flag warns with working remedy", func(t *testing.T) {
+		env := logAccessFixture(t)
+		var out bytes.Buffer
+		env.out = &out
+		env.runCmd = realRunCommand
+		env.lookupUser = numericUsers(env.lookupUser, first, selected)
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
+		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
+			t.Fatal(err)
+		}
+		env.operatorUser, env.grantOperatorLogRead = selected, false
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		writeFile, writeErr := env.writeFile, errors.New("inventory write failed")
+		env.writeFile = func(string, []byte, os.FileMode) error { return writeErr }
+		confirmEvidenceACLInventory(env)
+		env.writeFile = writeFile
+		for _, want := range []string{"[WARN]", writeErr.Error(), "contain install"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in %s", want, out.String())
+			}
+		}
+		// Running the warned remedy clears Replacing so later repairs do not
+		// depend on the replaced account still existing.
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		confirmEvidenceACLInventory(env)
+		env.lookupUser = func(name string) (*user.User, error) {
+			if name == first {
+				return nil, user.UnknownUserError(first)
+			}
+			return numericUsers(user.Lookup, selected)(name)
+		}
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatalf("repair after deleting replaced account failed: %v", err)
+		}
+	})
+}
+
+// A crash or failed restore inside backupAndWrite can leave evidence-acls.json
+// missing while evidence-acls.json.bak still records the active operator. The
+// next setup must recover .bak before granting a different operator, and fail
+// closed if .bak is a symlink or malformed.
+func TestOperatorLogRecoversBackupWhenLiveInventoryMissing(t *testing.T) {
+	const first, second, third = "60121", testLogReader, "60122"
+
+	t.Run("failed backupAndWrite write and restore leaves bak recovered on next setup", func(t *testing.T) {
+		env := logAccessFixture(t)
+		env.runCmd = realRunCommand
+		env.lookupUser = numericUsers(env.lookupUser, first, second, third)
+		env.preservePriorBackups = true
+		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
+		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
+			t.Fatal(err)
+		}
+
+		env.operatorUser, env.grantOperatorLogRead = second, true
+		origWrite, origRename := env.writeFile, env.rename
+		syncErr, renameErr := errors.New("sync dir failed"), errors.New("restore rename failed")
+		env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if path == env.evidenceACLInvPath {
+				env.rename = func(oldp, newp string) error {
+					if newp == env.evidenceACLInvPath {
+						return renameErr
+					}
+					return origRename(oldp, newp)
+				}
+				return errors.Join(origWrite(path, data, mode), syncErr)
+			}
+			return origWrite(path, data, mode)
+		}
+		st := stepGrantEvidenceACLs()
+		applied, err := st.apply(t.Context(), env)
+		if !applied || !errors.Is(err, syncErr) {
+			t.Fatalf("apply = (%t, %v), want (true, syncErr)", applied, err)
+		}
+		env.writeFile = origWrite
+		if rbErr := rollbackApplied(t.Context(), env, env.out, []step{st}); !errors.Is(rbErr, renameErr) {
+			t.Fatalf("rollbackApplied = %v, want renameErr", rbErr)
+		}
+		env.rename = origRename
+		if _, err := os.Lstat(env.evidenceACLInvPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected live inventory absent after failed restore: %v", err)
+		}
+
+		env.operatorUser, env.grantOperatorLogRead = third, false
+		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+			t.Fatalf("next setup apply: %v", err)
+		}
+		confirmEvidenceACLInventory(env)
+		for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
+			got := currentLogACL(t, path)
+			if strings.Contains(got, "user:"+first+":") {
+				t.Errorf("replaced operator %s kept access on %s: %s", first, path, got)
+			}
+			if want := path == env.dataDir; strings.Contains(got, "user:"+third+":") != want {
+				t.Errorf("third operator %s on %s, want %t: %s", third, path, want, got)
+			}
+		}
+	})
+
+	t.Run("missing live inventory with symlink or malformed backup fails closed", func(t *testing.T) {
+		for _, kind := range []string{"symlink", "malformed"} {
+			t.Run(kind, func(t *testing.T) {
+				env := logAccessFixture(t)
+				env.runCmd = realRunCommand
+				env.lookupUser = numericUsers(env.lookupUser, third)
+				if err := os.MkdirAll(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
+					t.Fatal(err)
+				}
+				bak := env.evidenceACLInvPath + ".bak"
+				if kind == "symlink" {
+					target := filepath.Join(t.TempDir(), "other")
+					if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, bak); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(bak, []byte("{corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				env.operatorUser, env.grantOperatorLogRead = third, false
+				applied, err := stepGrantEvidenceACLs().apply(t.Context(), env)
+				if applied || err == nil {
+					t.Fatalf("apply = (%t, %v), want fail-closed error", applied, err)
+				}
+				if got := currentLogACL(t, env.dataDir); strings.Contains(got, "user:"+third+":") {
+					t.Fatalf("failed setup granted traversal: %s", got)
+				}
+			})
+		}
+	})
 }
 
 func numericUsers(lookup func(string) (*user.User, error), names ...string) func(string) (*user.User, error) {
