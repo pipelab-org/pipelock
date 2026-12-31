@@ -451,8 +451,13 @@ func TestDoctorEnforceReachesFilesystemCanary(t *testing.T) {
 			}
 			return nil, os.ErrNotExist
 		},
-		runCmd: func(context.Context, string, ...string) (string, int, error) {
-			called++
+		runCmd: func(_ context.Context, name string, args ...string) (string, int, error) {
+			if name == testSystemctl && containsArg(args, "--property=ActiveState,SubState") {
+				return "ActiveState=active\nSubState=running\n", 0, nil
+			}
+			if name == systemdRunPath {
+				called++
+			}
 			return "", 0, nil
 		},
 	}

@@ -105,6 +105,20 @@ func flightRecorderEvidenceWarning(dir string, retentionDays int) string {
 	return health.FileCountVerdict()
 }
 
+// printFlightRecorderStatus reports where the enabled recorder writes. Callers
+// derive recording from the live recorder or v3 receipt stream, not from the
+// enabled setting: without a directory the recorder discards every entry, and
+// calling that enabled would claim receipts that do not exist.
+func printFlightRecorderStatus(logW io.Writer, recording bool, dir string) {
+	if !recording {
+		_, _ = fmt.Fprint(logW, "  Recorder: enabled but inert - no flight_recorder.dir configured; "+
+			"no receipts will be written. Run 'pipelock init' and pass its config with --config, "+
+			"or set flight_recorder.dir + signing_key_path.\n")
+		return
+	}
+	_, _ = fmt.Fprintf(logW, "  Recorder: %s (flight recorder enabled)\n", dir)
+}
+
 func printFlightRecorderEvidenceWarning(logW io.Writer, dir string, retentionDays int) {
 	if logW == nil || dir == "" {
 		return

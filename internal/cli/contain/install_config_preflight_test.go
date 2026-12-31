@@ -822,13 +822,13 @@ func newPreflightInstallEnv(t *testing.T) (*installEnv, *fakeRunner, *strings.Bu
 	env, runner, buf := newFakeEnv(t)
 	binDir := installContainCommandFixtures(t)
 	env.nftPath = filepath.Join(binDir, "nft")
+	// Keep tool availability independent of the host's installed programs
+	// and the umask used to create the temporary installer binary.
+	plantResolvableDefaultTools(t, env, "claude")
 	origStat := env.stat
 	env.stat = func(path string) (os.FileInfo, error) {
 		if path == env.nftPath {
 			return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-		}
-		if path == "/usr/local/bin/claude" {
-			return origStat(env.pipelockBinary)
 		}
 		return origStat(path)
 	}

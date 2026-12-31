@@ -118,6 +118,16 @@ jobs:
             done
           done
 
+      # Main builds embed scripts/public-keys.json. Stop if it no longer names
+      # the keys configured here.
+      - name: Check the public keys main builds embed
+        if: ${{ steps.plan.outputs.build == 'true' && steps.plan.outputs.publish == 'true' }}
+        env:
+          LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+          RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+        run: python3 scripts/public_keys.py match
+
   frozen:
     needs: [plan]
     if: ${{ needs.plan.outputs.build == 'true' }}

@@ -11,13 +11,14 @@ import (
 func Cmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "contain",
-		Short: "Host containment for AI coding agents",
-		Long: `Install, verify, and roll back a kernel-level nftables containment model
-for AI coding agents on Linux hosts.
+		Short: "Set up and check managed tool launches on Linux",
+		Long: `Run registered tools under a separate Linux account with a private
+network. The operator starts the tool as pipelock-agent. The system
+proxy runs as pipelock-proxy. Check file access separately.
 
-The model splits a single host into three system users
-(operator / pipelock-proxy / pipelock-agent) and uses nftables owner-match
-rules to force every agent process through the Pipelock proxy.
+Installing the proxy alone leaves ordinary programs on their existing
+network. Use pipelock exec to point a cooperative tool at a running
+proxy. For one Linux command with its own proxy, see pipelock sandbox.
 
 Subcommands:
   install     Create users, systemd unit, nft rules, wrappers, sudoers.
@@ -25,8 +26,8 @@ Subcommands:
   run         Verify containment, then launch a registered agent tool.
   audit-workspace
               Compare workspace control paths against a local baseline.
-  verify      Run containment probes; report pass/fail/skip.
-  doctor      Live self-test of the runtime contract; report remediation.
+  verify      Check the installation and report incomplete measurements.
+  doctor      Test common clients and show how to fix failures.
   view        Connect a VNC client to the contained display.
   rollback    Undo install (idempotent).
   add-tool    Drop a new /usr/local/bin/plk-<name> wrapper.
@@ -38,8 +39,9 @@ Subcommands:
               List recorded workspace grants (path, mode, owner, expiry, status).
   ca-refresh  Rebuild the combined CA bundle after a CA rotation.
 
-All mutating subcommands except 'upgrade' and 'audit-workspace' accept --dry-run to print the
-planned actions without touching state.`,
+Run pipelock contain install --dry-run as root to see which changes
+need permission.
+The verify and doctor checks leave a stopped system service stopped.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

@@ -92,23 +92,23 @@ func verifyAgentCannotReadSigningKey(ctx context.Context, env *probeEnv, cfg *co
 	if cfg.FlightRecorder.SigningKeyPath == "" || keyPath == "." {
 		return errors.New("flight_recorder.signing_key_path is required for service posture")
 	}
-	_, code, err := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-e", "/")
+	_, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-e", "/")
 	if err != nil {
 		return fmt.Errorf("cannot switch to %s to check signing-key isolation: %w", env.agentUserName, err)
 	}
 	if code != 0 {
 		return fmt.Errorf("cannot switch to %s to check signing-key isolation: sudo exit %d", env.agentUserName, code)
 	}
-	out, code, err := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-r", keyPath)
+	out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-r", keyPath)
 	if err != nil {
 		return fmt.Errorf("check signing-key isolation: %w", err)
 	}
 	switch code {
 	case 0:
 		return fmt.Errorf("refusing to sign: %s can read flight_recorder.signing_key_path and could forge its own containment evidence", env.agentUserName)
-	case 1:
+	case agentPathDenied:
 		return nil
 	default:
-		return fmt.Errorf("check whether %s can read flight_recorder.signing_key_path: sudo exit %d: %s", env.agentUserName, code, oneLine(out))
+		return fmt.Errorf("check whether %s can read flight_recorder.signing_key_path: %s", env.agentUserName, agentPathFailure(code, out))
 	}
 }

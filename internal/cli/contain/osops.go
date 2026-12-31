@@ -41,6 +41,8 @@ type installEnv struct {
 	// Config validation has its own environment/identity boundary. Never
 	// replace it with runCmd, which inherits the installer's environment.
 	checkServiceConfig func(context.Context, serviceenv.CheckOptions) error
+	readUserProxy      func(string) (userProxy, error)
+	userProxyListeners func(pid, uid int) []string
 	dialCtx            dialFunc
 	wait               waitFunc
 
@@ -196,9 +198,10 @@ type installEnv struct {
 	nftPath                string
 	curlPath               string
 	proxyPort              int
+	plannedProxyListen     string // configured host listener, which may cover more than the namespace address
 	lookPath               func(string) (string, error)
 	// toolCanExecute overrides agent-context tool eligibility in isolated tests.
-	// Nil uses the full filesystem and identity check in agentCanExecute.
+	// Nil checks existing accounts as the agent during privileged setup.
 	toolCanExecute func(string) bool
 	// toolCheckDenied records that the agent-tool check hit a permission
 	// error, so an unprivileged dry run can defer it instead of reporting
@@ -267,8 +270,9 @@ type installEnv struct {
 	serviceConfigChanged bool
 	// serviceFilesChanged covers files the config names, such as the CA. They
 	// are copied to fixed paths, so replacing one leaves the config identical.
-	serviceFilesChanged bool
-	serviceUnitChanged  bool
+	serviceFilesChanged    bool
+	serviceUnitChanged     bool
+	serviceIdentityChanged bool
 	// systemdVersion is the running systemd major version read from
 	// `systemctl --version` before the unit is rendered. Zero means unknown,
 	// which renders the legacy simple unit because that shape loads everywhere.
@@ -279,7 +283,11 @@ type installEnv struct {
 	previousServiceUID       string
 	previousAuditLog         string
 	previousRecorderDir      string
+	newSystemService         bool   // systemd confirmed there is no existing system unit
+	sourceRecorderDir        string // original setting in --config, before rewriting a home path
+	receiptFormat            string // format selected in the proposed system configuration
 	serviceAuditLog          string
+	recorderConfigured       bool
 	deferServiceRestart      bool
 	serviceRestartPending    bool
 	previousServiceStopped   bool // set when rollback stops a service that was running
@@ -304,6 +312,8 @@ func defaultInstallEnv(out io.Writer) *installEnv {
 		lstat:                         os.Lstat,
 		readFile:                      os.ReadFile,
 		readFileBounded:               readContainFileBounded,
+		readUserProxy:                 readUserProxy,
+		userProxyListeners:            userProxyListeners,
 		readDir:                       os.ReadDir,
 		writeFile:                     writeFileAtomic,
 		removeFile:                    os.Remove,

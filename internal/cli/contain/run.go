@@ -113,12 +113,15 @@ func runCmd() *cobra.Command {
 		Short: "Verify containment, then launch a registered agent tool",
 		Long: `Verify the installed host containment boundary before starting an agent.
 
-The command runs the same containment probes as verify, adds a privilege-escape
-canary, emits a signed posture capsule, then launches the requested registered
-tool through plk-launch as the contained pipelock-agent user.
+The command runs the containment checks from verify, checks the tool and
+the agent's privileges, then emits a signed posture capsule before launch.
+It starts the registered tool through plk-launch as pipelock-agent.
 
-Must be run as root. The launched tool reads its own environment and credentials;
-Pipelock does not read or store agent secrets.`,
+If a required check fails or is inconclusive, the tool won't start.
+This can happen offline, even for a local command such as codex --version.
+The installed plk wrappers don't run this full set of checks.
+
+Run as root. The launched tool uses its own environment and credentials.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {

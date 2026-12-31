@@ -136,11 +136,16 @@ This eliminates the gap between 'pipelock update' and the containment
 integrity pin: an ordinary update leaves the pin stale, causing probe 10
 to report a mismatch on a host that is actually healthy.
 
-Release-signature verification is performed by the deployed binary, not by
-whichever copy you invoke this command from. A build with no embedded release
-keyring cannot verify a release and its 'update' step will refuse; recover
-such a host with 'contain install --pipelock-binary <path>' after independent
-signature, checksum, and attestation verification.
+The deployed binary verifies the release signature, even when you run this
+command from another copy. If the deployed binary lacks the release keyring,
+the update stops. Verify the new file's signature, checksum and attestation
+separately. Run the independently verified binary itself. This example
+assumes you're the operator and the verified file is /opt/next/pipelock.
+
+  sudo /opt/next/pipelock contain install --dry-run
+
+For a root job, specify --operator-user. Review the plan before repeating
+the command without --dry-run.
 
 Must be run as root.
 
@@ -165,6 +170,8 @@ Exit codes:
 
 	return cmd
 }
+
+const localReinstallHint = "Run the independently verified binary itself to preview the repair, for example 'sudo /opt/next/pipelock contain install --dry-run' as the operator"
 
 var (
 	errUpgradeVerify    = errors.New("post-upgrade verification failed")
@@ -224,19 +231,18 @@ func runUpgrade(ctx context.Context, env *upgradeEnv, opts upgradeOpts) error {
 		}
 		if subtle.ConstantTimeCompare([]byte(currentHash), []byte(pinned)) != 1 {
 			return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf(
-				"%w: deployed binary hash does not match integrity pin (binary may be tampered; "+
-					"recover with 'contain install --pipelock-binary <path>' after independent verification)",
-				errUpgradeIntegrity))
+				"%w: deployed binary hash does not match integrity pin (possible tampering). "+
+					"Investigate the mismatch before reinstalling. %s",
+				errUpgradeIntegrity, localReinstallHint))
 		}
 		_, _ = fmt.Fprintln(w, "pre-upgrade integrity check passed")
 	case errors.Is(oldPinErr, fs.ErrNotExist):
 		// No pin file — this is a first install or the pin was never written.
 		// FAIL-CLOSED: refuse to execute an unpinned binary as root.
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf(
-			"%w: no integrity pin at %s; cannot verify deployed binary before executing it as root "+
-				"(run 'contain install' first to establish the pin, or "+
-				"'contain install --pipelock-binary <path>' to re-pin a known-good binary)",
-			errUpgradeIntegrity, env.integrityPin))
+			"%w: no integrity pin at %s. Cannot verify the deployed binary before running it as root. "+
+				"%s. For first setup, supply --config to the verified installer",
+			errUpgradeIntegrity, env.integrityPin, localReinstallHint))
 	default:
 		// Pin file exists but is unreadable (permission error, I/O error).
 		// FAIL-CLOSED: an unreadable pin could be tamper evidence.

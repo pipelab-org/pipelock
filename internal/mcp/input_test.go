@@ -2833,7 +2833,8 @@ func TestScanSplitSecret_AllFieldConcatenationPrecedesCapacityGuard(t *testing.T
 
 	// Strategy 1 deliberately has no field-count cap. The 65 values form a
 	// secret only after every sorted value is concatenated, so this test proves
-	// that the capacity guard runs after that full-value scan.
+	// that the capacity guard runs after that full-value scan. The guard still
+	// refuses: the unrun pairwise scan could hold a split core credential.
 	prefix := "pair-left-"
 	suffix := "right-token"
 	fields := []string{fmt.Sprintf(`"a_prefix":%q`, prefix), fmt.Sprintf(`"b_suffix":%q`, suffix)}
@@ -2845,10 +2846,9 @@ func TestScanSplitSecret_AllFieldConcatenationPrecedesCapacityGuard(t *testing.T
 	if result.Clean {
 		t.Fatal("all-value concatenation should detect the 65-field split secret")
 	}
-	for _, match := range result.Matches {
-		if match.PatternName == uninspectableSplitSecretFieldsReason {
-			t.Fatalf("full-value concatenation was skipped in favor of capacity denial: %+v", result)
-		}
+	if len(result.Matches) != 2 || result.Matches[0].PatternName != "pairwise-capacity-test" ||
+		result.Matches[1].PatternName != uninspectableSplitSecretFieldsReason {
+		t.Fatalf("matches = %+v, want the full-value finding then the capacity denial", result.Matches)
 	}
 }
 

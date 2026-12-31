@@ -102,6 +102,12 @@
     "reason": "Manages commitment keys and uses recorder durability facilities."
   },
   {
+    "package": "internal/cli/contain",
+    "role": "v3-runtime",
+    "reason": "During first setup, checks source stream names and headers to preserve v3 for an empty system recorder when the format is unspecified.",
+    "test": "TestRecorderMigrationPreservesFormat"
+  },
+  {
     "package": "internal/cli/diag",
     "role": "refuses-v3",
     "reason": "Doctor checks v3 configuration and refers evidence verification to verify-receipt. Logs refuse receipt-profile input.",

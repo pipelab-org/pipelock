@@ -70,7 +70,7 @@ func TestProbeWorkspaceAccessSurfacesUnsafeStates(t *testing.T) {
 			paths: []string{dir},
 			stat:  os.Stat,
 			run: func(context.Context, string, ...string) (string, int, error) {
-				return "denied\nwith detail", 1, nil
+				return "denied\nwith detail", agentPathDenied, nil
 			},
 			wantStatus: statusFail,
 			wantDetail: "not readable/traversable",
@@ -442,10 +442,11 @@ func TestProbeBinaryIntegrity_DoesNotMisreportAliasedInvokingBinary(t *testing.T
 
 func TestProbeBinaryIntegrity_VerifiesEffectiveServiceCommandAndRunningImage(t *testing.T) {
 	tests := []struct {
-		name       string
-		setup      func(t *testing.T, target, pinPath string) (execPath, mainPID, runningImage string, readLinkErr error)
-		wantStatus string
-		wantDetail string
+		name              string
+		setup             func(t *testing.T, target, pinPath string) (execPath, mainPID, runningImage string, readLinkErr error)
+		wantStatus        string
+		wantDetail        string
+		wantRestartAdvice bool
 	}{
 		{
 			name: "clean deployed command and running image match",
@@ -486,8 +487,9 @@ func TestProbeBinaryIntegrity_VerifiesEffectiveServiceCommandAndRunningImage(t *
 				mustWriteFile(t, pinPath, pinned+"\n")
 				return target, "4242", oldImage, nil
 			},
-			wantStatus: statusFail,
-			wantDetail: "running service image",
+			wantStatus:        statusFail,
+			wantDetail:        "running service image",
+			wantRestartAdvice: true,
 		},
 		{
 			name: "systemd reports no main process",
@@ -533,6 +535,7 @@ func TestProbeBinaryIntegrity_VerifiesEffectiveServiceCommandAndRunningImage(t *
 			execPath, mainPID, runningImage, readLinkErr := tc.setup(t, target, pinPath)
 			procExe := serviceProcessExePath(testServicePID)
 			env := makeProbeEnv(t, func(env *probeEnv) {
+				env.port = 9432
 				env.pipelockTarget = target
 				env.pinPath = pinPath
 				env.readFile = os.ReadFile
@@ -576,6 +579,13 @@ func TestProbeBinaryIntegrity_VerifiesEffectiveServiceCommandAndRunningImage(t *
 			status, detail := probeBinaryIntegrity(context.Background(), env)
 			if status != tc.wantStatus || !strings.Contains(detail, tc.wantDetail) {
 				t.Fatalf("probe = (%q, %q), want (%q, containing %q)", status, detail, tc.wantStatus, tc.wantDetail)
+			}
+			if strings.Contains(detail, "restarting pipelock.service") != tc.wantRestartAdvice {
+				t.Fatalf("unexpected restart advice in %q", detail)
+			}
+			if tc.wantRestartAdvice && (!strings.Contains(detail, "verify the replacement before restarting pipelock.service") ||
+				!strings.Contains(detail, "`pipelock contain verify --port 9432` as root")) {
+				t.Fatalf("expected verification advice and a recheck on the selected port, got %q", detail)
 			}
 		})
 	}

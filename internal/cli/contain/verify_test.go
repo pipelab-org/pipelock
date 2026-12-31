@@ -190,7 +190,7 @@ func TestProbeListedToolTargets_AgentContextFailuresSkip(t *testing.T) {
 				}
 				e.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
 					if name != testSudoCmd || !containsArg(args, target) {
-						t.Fatalf("command = %q %v, want sudo test of %q", name, args, target)
+						t.Fatalf("command = %q %v, want access check of %q as the agent", name, args, target)
 					}
 					return tc.output, 1, tc.runErr
 				}
@@ -4202,23 +4202,22 @@ func defaultRunForAllPass(name string, args []string) (string, int, error) {
 	case testNFT:
 		return nftListingForTest(renderNFTRules(1000, 988, 987, 8888, testTable, testChain)), 0, nil
 	case testSudoCmd:
-		// The identity-switch probe must succeed before the signing-key read
-		// probe can distinguish an unreadable key from sudo's own exit 1.
-		if containsArg(args, "test") && containsArg(args, "-e") && len(args) > 0 && args[len(args)-1] == "/" {
+		// The identity switch succeeds before the access probe.
+		if containsArg(args, "pipelock-access") && containsArg(args, "-e") && len(args) > 0 && args[len(args)-1] == "/" {
 			return "", 0, nil
 		}
 		// Containment posture signing must prove the managed agent cannot read
-		// the private signing key. Exit 1 is test(1)'s ordinary "not readable".
-		if containsArg(args, "test") && containsArg(args, "-r") && len(args) > 0 && strings.HasSuffix(args[len(args)-1], ".key") {
-			return "", 1, nil
+		// the private signing key. Only an explicit denial proves that.
+		if containsArg(args, "pipelock-access") && containsArg(args, "-r") && len(args) > 0 && strings.HasSuffix(args[len(args)-1], ".key") {
+			return "", agentPathDenied, nil
 		}
 		// Probe 11: plk-launch allow-list probe invokes plk-launch with a
 		// sentinel tool name. Expect exit 5 = denial.
 		if containsArg(args, "plk-launch") || containsArg(args, probe11Sentinel) {
 			return "plk-launch: tool " + probe11Sentinel + " not in pipelock contain allow-list", 5, nil
 		}
-		// Probe 12: positive agent-context executability/traversal check.
-		if containsArg(args, "test") && containsArg(args, "-x") {
+		// Tool and workspace access checks use the same agent identity.
+		if containsArg(args, "pipelock-access") && (containsArg(args, "-x") || containsArg(args, "-rx") || containsArg(args, "-r")) {
 			return "", 0, nil
 		}
 		// Either pipelock-agent (probe 8) or operator (probe 9). Match by argv.

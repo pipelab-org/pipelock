@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -195,6 +197,173 @@ func makeDiffWithSecret(file, line string) string {
 `, file, file, file, file, line)
 }
 
+func TestScanDiffGitHunkBody(t *testing.T) {
+	t.Parallel()
+	key := fakeKey("EXAMPLE")
+	for _, tc := range []struct {
+		name, before, after string
+		wantLine            int
+	}{
+		{"ordinary addition", "", key + "\n", 1},
+		{"prefixed header", "", "++ b/" + key + "\n", 1},
+		{"plain header", "", "++ " + key + "\n", 1},
+		{"excluded path stays content", "", "++ b/vendor/excluded.go\n" + key + "\n", 2},
+		{"removed header", "-- a/file.go\n", key + "\n", 1},
+		{"no final newline", "before", "++ " + key, 1},
+		{"clean", "-- a/file.go\n", "++ b/vendor/excluded.go\n", 0},
+		{"blank context", "first\n\nold\n\nlast\n", "first\n\n" + key + "\n\nlast\n", 3},
+		{"clean blank context", "first\n\nold\n\nlast\n", "first\n\nclean\n\nlast\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			runTrustedScanGitCommand(t, dir, "init", "-q")
+			const file = "source.txt"
+			write := func(content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(tc.before)
+			runTrustedScanGitCommand(t, dir, "add", "--", file)
+			write(tc.after)
+			diff := runTrustedScanGitCommand(t, dir, "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--", file)
+			result, err := ScanDiff(diff, testPatterns())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantLine == 0 {
+				if len(result.Findings) != 0 {
+					t.Fatal("unexpected finding in clean diff")
+				}
+				return
+			}
+			if len(result.Findings) != 1 || result.Findings[0].File != file || result.Findings[0].Line != tc.wantLine {
+				t.Fatalf("want one finding at %s:%d, got %+v", file, tc.wantLine, result.Findings)
+			}
+		})
+	}
+}
+
+func TestScanDiffHunkBoundaries(t *testing.T) {
+	t.Parallel()
+	const header = "--- a/file\n+++ b/file\n"
+	key := fakeKey("EXAMPLE")
+	diff := header + "@@ -1 +1 @@ title\n-old\n+++ " + key + "\n" +
+		"@@ -7,2 +7,2 @@\n\n--- old\n+++ b/" + key + "\n" +
+		"--- a/other\n+++ b/other\n@@ -1 +0,0 @@\n-old\n"
+	result, err := ScanDiff(diff, testPatterns())
+	if err != nil || len(result.Findings) != 2 || result.Findings[0].Line != 1 || result.Findings[1].Line != 8 {
+		t.Fatalf("unexpected multi-hunk result: %+v, %v", result, err)
+	}
+}
+
+func TestScanDiffMalformedHunk(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, body string }{
+		{"bad old start", "@@ -x +1 @@\n+clean\n"},
+		{"bad old count", "@@ -1,x +1 @@\n+clean\n"},
+		{"bad new count", "@@ -1 +1,x @@\n+clean\n"},
+		{"zero old start", "@@ -0 +1 @@\n+clean\n"},
+		{"missing delimiter", "@@ -0,0 +1\n+clean\n"},
+		{"extra addition", "@@ -0,0 +1 @@\n+clean\n+extra\n"},
+		{"extra header-like addition", "@@ -0,0 +1 @@\n+clean\n+++ b/extra\n"},
+		{"addition during deletion", "@@ -1 +0,0 @@\n+++ b/extra\n-old\n"},
+		{"extra removal", "@@ -0,0 +1 @@\n-extra\n+clean\n"},
+		{"extra context", "@@ -0,0 +1 @@\n extra\n+clean\n"},
+		{"truncated addition", "@@ -0,0 +1,2 @@\n+clean\n"},
+		{"interrupted by metadata", "@@ -0,0 +1,2 @@\n+clean\ndiff --git a/next b/next\n"},
+		{"EOF is not context", "@@ -1 +1,2 @@\n+clean\n"},
+		{"EOF without terminator", "@@ -1 +1,2 @@\n+clean"},
+		{"extra blank context", "@@ -0,0 +1 @@\n+clean\n \n"},
+		{"interrupted by hunk", "@@ -0,0 +1,2 @@\n+clean\n@@ -3 +3 @@\n-x\n+y\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ScanDiff("--- a/file\n+++ b/file\n"+tc.body, testPatterns())
+			if !errors.Is(err, ErrUnattributedAddedLines) {
+				t.Fatalf("want unattributed input error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestScanDiffUnverifiableErrPreservedWithFindings(t *testing.T) {
+	t.Parallel()
+	key := fakeKey("EXAMPLE")
+
+	truncatedWithFinding := "diff --git a/vendor/excluded.go b/vendor/excluded.go\n" +
+		"--- a/vendor/excluded.go\n" +
+		"+++ b/vendor/excluded.go\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+var key = \"" + key + "\"\n" +
+		"diff --git a/source.go b/source.go\n" +
+		"--- a/source.go\n" +
+		"+++ b/source.go\n" +
+		"@@ -0,0 +1,2 @@\n" +
+		"+clean\n"
+	res, err := ScanDiff(truncatedWithFinding, testPatterns())
+	if err != nil {
+		t.Fatalf("unexpected error when finding is present: %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].File != "vendor/excluded.go" {
+		t.Fatalf("want one finding in vendor/excluded.go, got %+v", res.Findings)
+	}
+	if !errors.Is(res.UnverifiableErr, ErrUnattributedAddedLines) {
+		t.Fatalf("want UnverifiableErr=%v, got %v", ErrUnattributedAddedLines, res.UnverifiableErr)
+	}
+
+	headerlessWithFinding := "var key = \"" + key + "\"\n"
+	res, err = ScanDiff(headerlessWithFinding, testPatterns())
+	if err != nil {
+		t.Fatalf("unexpected error for headerless finding: %v", err)
+	}
+	if len(res.Findings) != 1 {
+		t.Fatalf("want one headerless finding, got %+v", res.Findings)
+	}
+	if !errors.Is(res.UnverifiableErr, ErrNoDiffHeaders) {
+		t.Fatalf("want UnverifiableErr=%v, got %v", ErrNoDiffHeaders, res.UnverifiableErr)
+	}
+
+	cleanDiff := "diff --git a/vendor/excluded.go b/vendor/excluded.go\n" +
+		"--- a/vendor/excluded.go\n" +
+		"+++ b/vendor/excluded.go\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+var key = \"" + key + "\"\n"
+	res, err = ScanDiff(cleanDiff, testPatterns())
+	if err != nil || res.UnverifiableErr != nil {
+		t.Fatalf("want nil error and nil UnverifiableErr for valid diff, got err=%v unverifiable=%v", err, res.UnverifiableErr)
+	}
+}
+
+func TestParseHunkHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, header                 string
+		newStart, oldCount, newCount int
+		ok                           bool
+	}{
+		{"omitted counts", "@@ -5 +7 @@", 7, 1, 1, true},
+		{"explicit counts", "@@ -5,2 +7,3 @@ title", 7, 2, 3, true},
+		{"deletion", "@@ -1,2 +0,0 @@", 0, 2, 0, true},
+		{"empty ranges", "@@ -0,0 +0,0 @@", 0, 0, 0, true},
+		{"old start overflow", "@@ -999999999999999999999 +1 @@", 1, 0, 0, false},
+		{"new start overflow", "@@ -1 +999999999999999999999 @@", 1, 0, 0, false},
+		{"old count overflow", "@@ -1,999999999999999999999 +1 @@", 1, 0, 0, false},
+		{"new count overflow", "@@ -1 +1,999999999999999999999 @@", 1, 0, 0, false},
+		{"old range overflow", fmt.Sprintf("@@ -%d,3 +1 @@", maxDiffLineNumber), 1, 0, 0, false},
+		{"new range overflow", fmt.Sprintf("@@ -1 +%d,3 @@", maxDiffLineNumber), 1, 0, 0, false},
+		{"negative count", "@@ -1,-1 +1 @@", 1, 0, 0, false},
+		{"trailing junk", "@@ -1 +1 @@junk", 1, 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start, oldCount, newCount, ok := parseHunkHeader(tc.header)
+			if start != tc.newStart || oldCount != tc.oldCount || newCount != tc.newCount || ok != tc.ok {
+				t.Fatalf("got (%d, %d, %d, %v), want (%d, %d, %d, %v)", start, oldCount, newCount, ok, tc.newStart, tc.oldCount, tc.newCount, tc.ok)
+			}
+		})
+	}
+}
+
 func TestScanDiff_FindsSecret(t *testing.T) {
 	key := fakeKey("EXAMPLE")
 	diff := makeDiffWithSecret("config.go", `var key = "`+key+`"`)
@@ -258,7 +427,7 @@ func TestParseHunkNewStartOK(t *testing.T) {
 		{"mid-file deletion", "@@ -3,2 +2,0 @@", 2, true},
 		{"malformed zero-start with content", "@@ -1,1 +0,5 @@", 1, false},
 		{"nonnumeric zero-start count", "@@ -1,1 +0,invalid @@", 1, false},
-		{"deletion count at end of header", "@@ -1,1 +0,0", 0, true},
+		{"missing closing delimiter", "@@ -1,1 +0,0", 1, false},
 		{"zero-start no explicit count", "@@ -1,1 +0 @@", 1, false},
 		{"no plus token", "@@ nonsense @@", 1, false},
 	}
@@ -757,7 +926,7 @@ func TestScanDiff_CleanMetadataOnlyDiffs(t *testing.T) {
 		},
 		{
 			name: "no prefix clean",
-			diff: "diff --git main.go main.go\n--- main.go\n+++ main.go\n@@ -1,2 +1,3 @@\n package main\n+import \"fmt\"\n",
+			diff: "diff --git main.go main.go\n--- main.go\n+++ main.go\n@@ -1 +1,2 @@\n package main\n+import \"fmt\"\n",
 		},
 		{
 			name: "clean text with binary summary",

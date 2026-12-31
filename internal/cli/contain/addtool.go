@@ -98,16 +98,20 @@ func runAddTool(ctx context.Context, env *installEnv, name string, opts addToolO
 	// and does not depend on a separate which(1) package.
 	target := opts.target
 	if target == "" {
+		// As with the access check, only the helper can report a negative
+		// result. A failure to switch accounts says nothing about the PATH.
 		out, code, err := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--",
-			"env", "PATH="+agentExecPath(env.agentUserName), "sh", "-c", `command -v -- "$1"`, "sh", name)
+			"env", "-i", "PATH="+agentExecPath(env.agentUserName), "/bin/sh", "-c", `command -v -- "$1" || exit 3`, "sh", name)
 		if err != nil {
-			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve tool %q in pipelock-agent's PATH: %w", name, err))
+			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve tool %q in %s's PATH: %w", name, env.agentUserName, err))
+		}
+		if code == agentPathDenied {
+			return cliutil.ExitCodeError(cliutil.ExitConfig,
+				fmt.Errorf("tool %q not found in %s's PATH (pass --target if it lives elsewhere)", name, env.agentUserName))
 		}
 		if code != 0 {
-			return cliutil.ExitCodeError(
-				cliutil.ExitConfig,
-				fmt.Errorf("tool %q not found in pipelock-agent's PATH (pass --target if it lives elsewhere)", name),
-			)
+			return cliutil.ExitCodeError(cliutil.ExitConfig,
+				fmt.Errorf("resolve tool %q as %s: %s", name, env.agentUserName, agentPathFailure(code, out)))
 		}
 		target = strings.TrimSpace(out)
 	}
@@ -132,11 +136,13 @@ func runAddTool(ctx context.Context, env *installEnv, name string, opts addToolO
 	if info.Mode().Perm()&0o111 == 0 {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("target %q is not executable", target))
 	}
-	if out, code, err := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-x", target); err != nil {
+	if out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-x", target); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("validate target %q as %s: %w", target, env.agentUserName, err))
+	} else if code == agentPathDenied {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("target %q is not executable by %s", target, env.agentUserName))
 	} else if code != 0 {
 		return cliutil.ExitCodeError(cliutil.ExitConfig,
-			fmt.Errorf("target %q is not executable by %s (sudo test exit=%d: %s)", target, env.agentUserName, code, oneLine(out)))
+			fmt.Errorf("target %q as %s: %s", target, env.agentUserName, agentPathFailure(code, out)))
 	}
 
 	if opts.dryRun {

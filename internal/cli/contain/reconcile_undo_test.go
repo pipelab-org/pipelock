@@ -192,8 +192,8 @@ func TestToolsListEntryRunnableUsesInjectedLookup(t *testing.T) {
 				}
 				return runnable
 			}}
-			if got := toolsListEntryRunnable(env, toolsListEntry{name: "custom", target: target}); got != runnable {
-				t.Fatalf("runnable = %t, want %t", got, runnable)
+			if got, err := toolsListEntryRunnable(t.Context(), env, toolsListEntry{name: "custom", target: target}, false); err != nil || got != runnable {
+				t.Fatalf("runnable = %t, err = %v, want %t", got, err, runnable)
 			}
 		})
 	}
@@ -213,7 +213,7 @@ func TestDefaultToolFixtureDoesNotReadHostEligibility(t *testing.T) {
 				t.Fatalf("tool fixture consulted host metadata for %s", path)
 				return nil, os.ErrNotExist
 			}
-			_, err := plannedToolsList(env)
+			_, err := plannedToolsList(t.Context(), env, true)
 			if present && err != nil {
 				t.Fatalf("synthetic installed tool was refused: %v", err)
 			}

@@ -293,7 +293,6 @@ def test_inventory_change_during_malformed_group_read_is_incomplete(
 
     changed = _extract_fixture("group-valid", tmp_path / "changed")
     stable = _extract_fixture("group-valid", tmp_path / "stable")
-    open_path = changed / f"receipt-group-{GROUP_ID}-open.json"
     original = group_module._strict_artifact
 
     def mutate_then_parse(path: Path, kind: str):

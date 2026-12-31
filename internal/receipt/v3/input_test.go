@@ -148,6 +148,60 @@ func TestCallerPins(t *testing.T) {
 	}
 }
 
+func TestHasRecordedStream(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(dir string, want, wantErr bool) {
+		t.Helper()
+		got, err := HasRecordedStream(dir)
+		if got != want || (err != nil) != wantErr {
+			t.Fatalf("HasRecordedStream(%q) = %v, %v, want %v, error=%v", dir, got, err, want, wantErr)
+		}
+	}
+	check(filepath.Join(root, "missing"), false, false)
+	check(root, false, false)
+	check(filepath.Join(corpusRoot, "g02-valid-signature"), true, false)
+	check(filepath.Join(corpusRoot, "g01-empty-v3-file"), false, true)
+	check(filepath.Join(corpusRoot, "g01-bom"), false, true)
+
+	// A planned cutover leaves the old format in place until a stream exists.
+	inventory := "receipt-v3-cutover-" + strings.Repeat("0", 64) + ".json"
+	if err := os.WriteFile(filepath.Join(root, inventory), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(root, false, false)
+	check(filepath.Join(root, inventory), false, true)
+	name := strings.Repeat("a", 32) + "-0000000000000000"
+	if err := os.WriteFile(filepath.Join(root, name+".receipt-v4.jsonl"), []byte(layoutPrefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(root, false, true)
+}
+
+func TestHasRecordedStreamDoesNotFollowLinks(t *testing.T) {
+	root := t.TempDir()
+	target, err := filepath.Abs(filepath.Join(corpusRoot, "g02-valid-signature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "original")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	if found, err := HasRecordedStream(link); err == nil || found {
+		t.Fatalf("linked directory: %v, %v", found, err)
+	}
+	name := strings.Repeat("1", 32) + "-0000000000000000.receipt-v3.jsonl"
+	if err := os.Symlink(filepath.Join(target, name), filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := HasRecordedStream(root); err == nil || found {
+		t.Fatalf("linked stream: %v, %v", found, err)
+	}
+}
+
 func TestInputClaims(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "example.jsonl")

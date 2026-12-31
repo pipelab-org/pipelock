@@ -121,6 +121,12 @@ func assembledSameProjection(a, b string, codec int) bool {
 // sync.Pool recycles only cleared storage, as described by Go's sync package.
 // A scan retains its owner until all of that scan's terminal consumers finish.
 // The array stores integers and fingerprints; it owns no graph payloads.
+// Projection probing uses a bit mask, which requires a power-of-two cap.
+// Reject an incompatible cap at compile time instead of risking a probe cycle.
+const _ uint16 = maxDecodeCandidates - 1 // zero is not a power of two
+
+var _ [0]struct{} = [maxDecodeCandidates & (maxDecodeCandidates - 1)]struct{}{}
+
 type assembledProjectionStorage struct {
 	table   []assembledProjectionEntry
 	kinds   map[string]assembledViewKind

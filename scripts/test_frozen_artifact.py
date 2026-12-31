@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -646,6 +648,17 @@ class Fetch(unittest.TestCase):
         linux = self.tmp / "nightly" / "pipelock_linux_amd64" / "pipelock"
         self.assertTrue(os.access(linux, os.X_OK))
 
+    def test_the_manifest_beside_the_record_leaves_the_fetch_unchanged(self):
+        self.record["manifest_sha256"] = hashlib.sha256((self.dist / "manifest.json").read_bytes()).hexdigest()
+        self.seal()
+        buffer = io.BytesIO(self.zips[9])
+        with zipfile.ZipFile(buffer, "a") as bundle:
+            bundle.write(self.dist / "manifest.json", "manifest.json")
+        self.zips[9] = buffer.getvalue()
+        self.artifacts[9]["digest"] = "sha256:" + hashlib.sha256(self.zips[9]).hexdigest()
+        _, artifact, manifest = self.fetch()
+        self.assertEqual((artifact["id"], manifest["commit"]), (5, COMMIT))
+
     def test_older_artifact_with_the_same_name_is_never_used(self):
         # Review R2-F1: a failed best-effort replacement leaves an older frozen-<sha>; the record
         # names the artifact smoke actually checked, so the older one is never selected.
@@ -787,8 +800,8 @@ class Workflow(unittest.TestCase):
     def test_freeze_is_unprivileged_and_required(self):
         freeze, smoke, build = self.jobs["freeze"], self.jobs["artifact-smoke"], self.jobs["build"]
         self.assertEqual(freeze["permissions"], {"contents": "read"})
-        self.assertNotIn("secrets.", json.dumps(freeze))
-        self.assertNotIn("secrets.", json.dumps(smoke))
+        for job in (freeze, smoke, build):
+            self.assertNotRegex(json.dumps(job), re.compile("secrets", re.I))
         self.assertIn("freeze", build["needs"])
         self.assertIn("artifact-smoke", build["needs"])
         script = build["steps"][0]["run"]
@@ -888,17 +901,36 @@ class Workflow(unittest.TestCase):
             dist = make_dist(root, variants=True)
             scripts = root / "scripts"
             scripts.mkdir()
-            for name in ("frozen_artifact.py", "git-version.sh"):
-                shutil.copy2(ROOT / "scripts" / name, scripts)
+            shutil.copy2(ROOT / "scripts" / "frozen_artifact.py", scripts)
             # Supply build metadata without requiring a Git checkout or a Go installation.
             inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\n"
             env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2",
-                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+                       GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary", VERSION="3.9.1-snapshot.7.gabc")
             result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
             self.assertEqual(outputs["attempt"], "2")
+            self.assertEqual(outputs["version"], "3.9.1-snapshot.7.gabc")
+            self.assertEqual(base64.b64decode(outputs["manifest_base64"], validate=True), (dist / "manifest.json").read_bytes())
             self.assertEqual(outputs["manifest_sha256"], hashlib.sha256((dist / "manifest.json").read_bytes()).hexdigest())
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux freeze tools")
+    def test_freeze_stops_when_a_manifest_input_fails(self):
+        # A failure inside another command's arguments doesn't stop a script, even with pipefail.
+        writer = next(s for s in self.jobs["freeze"]["steps"] if s.get("id") == "manifest")
+        for failing in ("git", "go", "base64"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                make_dist(root)
+                (root / "scripts").mkdir()
+                shutil.copy2(ROOT / "scripts" / "frozen_artifact.py", root / "scripts")
+                inputs = f"git() {{ echo {COMMIT}; }}\ngo() {{ echo go1.26.12; }}\n{failing}() {{ return 1; }}\n"
+                env = dict(os.environ, GITHUB_SHA=COMMIT, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2",
+                           VERSION="3.9.1-snapshot.7.gabc", GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+                (root / "outputs").touch()
+                result = subprocess.run(["bash", "-c", inputs + writer["run"]], cwd=root, env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("manifest_base64", (root / "outputs").read_text())
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_smoke_checks_the_original_manifest_before_running_binaries(self):
@@ -941,12 +973,94 @@ class Workflow(unittest.TestCase):
         self.assertIn("first-run smoke failed: init saved no config", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    def test_snapshot_version_comes_from_git_version(self):
+    def test_snapshot_version_comes_from_snapshot_version(self):
         import yaml
         config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
         self.assertEqual(config["snapshot"]["version_template"], "{{ .Env.PIPELOCK_SNAPSHOT_VERSION }}")
         build_step = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")
-        self.assertIn('PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"', build_step["run"])
+        # One step names the build; the binaries and the manifest both take that name.
+        steps = self.jobs["freeze"]["steps"]
+        name = next(s for s in steps if s.get("id") == "version")
+        self.assertIn('version="$(python3 scripts/snapshot_version.py)"', name["run"])
+        self.assertEqual(build_step["env"]["PIPELOCK_SNAPSHOT_VERSION"], "${{ steps.version.outputs.version }}")
+        writer = next(s for s in steps if s.get("id") == "manifest")
+        self.assertEqual(writer["env"]["VERSION"], "${{ steps.version.outputs.version }}")
+
+    def test_public_builds_keep_the_settings_that_make_rebuilds_match(self):
+        # ShortCommit's length follows the clone's size and core.abbrev.
+        import yaml
+        config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
+        public = [b for b in config["builds"] if b["id"] in fa.IDS]
+        self.assertEqual(len(public), len(fa.IDS))
+        allowed = {".Version", ".CommitDate", ".Env.GOVERSION", ".Env.LICENSE_PUBLIC_KEY", ".Env.RULES_KEYRING_HEX",
+                   ".Env.RELEASE_KEYRING_HEX", "slice .FullCommit 0 12"}
+        for build in public:
+            with self.subTest(build=build["id"]):
+                flags = " ".join(build["ldflags"])
+                self.assertIn("cliutil.GitCommit={{ slice .FullCommit 0 12 }}", flags)
+                self.assertLessEqual({t.strip() for t in re.findall(r"\{\{(.*?)\}\}", flags)}, allowed)
+                self.assertEqual(build["flags"], ["-trimpath", "-buildvcs=false"])
+                self.assertEqual(build["env"], ["CGO_ENABLED=0"])
+                # More than one compiler worker can change the bytes from run to run.
+                self.assertEqual(build["gcflags"], ["all=-c=1"])
+                # A target override would replace these settings for that target only.
+                self.assertNotIn("overrides", build)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_the_build_gets_the_public_keys_or_stops(self):
+        build = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")
+        self.assertEqual(set(build["env"]), {"PIPELOCK_SNAPSHOT_VERSION"})
+        names = ("LICENSE_PUBLIC_KEY", "RULES_KEYRING_HEX", "RELEASE_KEYRING_HEX")
+        show = " ".join(f'"${name}"' for name in names)
+        every = "\n".join(f"{n}=key-{n}" for n in names)
+        for prints, code, works in ((every, 0, True), ("", 1, False), ("LICENSE_PUBLIC_KEY=half", 1, False), ("", 0, False)):
+            with self.subTest(code=code, prints=prints), tempfile.TemporaryDirectory() as tmp:
+                stubs = (f"go() {{ echo go1.26.12; }}\npython3() {{ [ \"$*\" = \"scripts/public_keys.py env\" ] || exit 9; "
+                         f"printf '%s\\n' '{prints}'; return {code}; }}\n"
+                         f"goreleaser() {{ touch reached; printf '%s\\n' {show} > built; }}\n")
+                env = {k: v for k, v in os.environ.items() if k not in names}
+                result = subprocess.run(["bash", "-c", stubs + build["run"]], cwd=tmp, env=env, capture_output=True)
+                built = Path(tmp) / "built"
+                self.assertEqual(result.returncode == 0, works, result.stderr)
+                self.assertEqual((Path(tmp) / "reached").exists(), works)
+                if works:
+                    self.assertEqual(built.read_text().split(), [f"key-{n}" for n in names])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires the Linux gate tools")
+    def test_the_gate_keeps_the_accepted_manifest_beside_the_record(self):
+        gate = self.jobs["build"]["steps"]
+        record = next(s for s in gate if s.get("name") == "Record the accepted frozen artifact")
+        for name, output in (("MANIFEST_SHA256", "manifest_sha256"), ("MANIFEST_BASE64", "manifest_base64")):
+            self.assertEqual(record["env"][name], "${{ needs.freeze.outputs." + output + " }}")
+            self.assertEqual(self.jobs["freeze"]["outputs"][output], "${{ steps.manifest.outputs." + output + " }}")
+        upload = gate[gate.index(record) + 1]
+        self.assertEqual(upload["with"]["path"].split(), [
+            "${{", "runner.temp", "}}/accepted/accepted.json", "${{", "runner.temp", "}}/accepted/manifest.json"])
+        manifest, digest = b'{"schema": 1}\n', "a" * 64
+        good = {"FROZEN_ID": "5", "FROZEN_DIGEST": digest, "FROZEN_ATTEMPT": "1",
+                "MANIFEST_SHA256": hashlib.sha256(manifest).hexdigest(),
+                "MANIFEST_BASE64": base64.b64encode(manifest).decode(),
+                "GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": "2"}
+
+        def run(**change):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(["bash", "-c", record["run"]], capture_output=True,
+                                        env={**os.environ, **good, "RUNNER_TEMP": tmp, **change})
+                out = Path(tmp) / "accepted"
+                accepted = out / "accepted.json"
+                return (result.returncode, json.loads(accepted.read_text()) if accepted.exists() else None,
+                        (out / "manifest.json").read_bytes() if accepted.exists() else None)
+        self.assertEqual(run(), (0, {
+            "schema": 1, "commit": COMMIT, "run_id": "100", "run_attempt": "2", "freeze_attempt": "1",
+            "artifact_id": 5, "artifact_digest": "sha256:" + digest, "manifest_sha256": good["MANIFEST_SHA256"]}, manifest))
+        changed = base64.b64encode(manifest + b" ").decode()
+        for change in ({"FROZEN_ID": ""}, {"FROZEN_ID": "x"}, {"FROZEN_ID": "0"}, {"FROZEN_ID": "05"}, {"FROZEN_ATTEMPT": "01"}, {"FROZEN_DIGEST": ""}, {"FROZEN_DIGEST": "x"},
+                       {"FROZEN_ATTEMPT": ""}, {"MANIFEST_SHA256": ""}, {"MANIFEST_SHA256": "0" * 64},
+                       {"MANIFEST_BASE64": ""}, {"MANIFEST_BASE64": changed}, {"MANIFEST_BASE64": "%%%"}):
+            with self.subTest(change=change):
+                code, written, _ = run(**change)
+                self.assertNotEqual(code, 0)
+                self.assertIsNone(written)
 
 
 class ReleaseBinding(unittest.TestCase):

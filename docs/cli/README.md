@@ -1,6 +1,7 @@
 # CLI Reference
 
-This index covers the commands with a dedicated page. Run `pipelock --help` for
+Start with [which process makes the request](../guides/transport-modes.md#which-process-makes-the-request) to compare proxy setup, launch choices and MCP connections.
+Run `pipelock --help` for
 the full command tree and `pipelock <command> --help` for any command's flags.
 
 | Command | Purpose |
@@ -8,6 +9,8 @@ the full command tree and `pipelock <command> --help` for any command's flags.
 | [`pipelock check`](check.md) | Validate config, test a URL, or check config using the local service's configuration environment. |
 | [`pipelock verify-receipt`](verify-receipt.md) | Verify signatures, chain integrity, and the declared evidence endpoint. |
 | [`pipelock sandbox`](sandbox.md) | Run one Linux command with filesystem and network restrictions. |
+| [`pipelock contain`](../contain-cli.md) | Set up and check a managed Linux installation. Launch registered tools under a separate account with a private network. |
+| [`pipelock mcp proxy`](../guides/transport-modes.md#mcp-stdio-proxy-pipelock-mcp-proxy----command) | Check messages between a client and a tool server. Check the server's own web access separately. |
 | [`pipelock exec`](exec.md) | Check a running proxy and launch a cooperative client with proxy and CA settings. |
 | [`pipelock guard`](guard.md) | Linux preview. Run one command with declared file access and HTTP/HTTPS restrictions, or inspect its declarations. |
 | [`pipelock baseline`](baseline.md) | Inspect, ratify, and relearn behavioral-baseline profiles through the admin API. |

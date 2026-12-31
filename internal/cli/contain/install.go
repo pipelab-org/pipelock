@@ -38,11 +38,14 @@ import (
 // fields on installEnv so the step functions can read them without holding
 // a reference to the flag layer.
 type installOpts struct {
-	dryRun         bool
-	operatorUser   string
-	proxyPort      int
-	pipelockBinary string
-	configSource   string
+	replaceProxyUsers    []string
+	stopUserProxy        bool
+	takeUserProxyAddress string
+	dryRun               bool
+	operatorUser         string
+	proxyPort            int
+	pipelockBinary       string
+	configSource         string
 }
 
 var containUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
@@ -68,32 +71,54 @@ func installCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Install the containment model (creates users, unit, nft rules, wrappers)",
-		Long: `Install the kernel-level nftables workstation containment model.
+		Short: "Set up the Pipelock system service and a private network for registered tools",
+		Long: `Set up managed tool launches on this Linux host.
 
 Creates the pipelock-proxy and pipelock-agent system users and installs a
 system service, nftables owner-match rules, wrapper scripts, a sudoers
 entry and the combined CA bundle.
 
-Setup can stop the operator's personal pipelock.service. Its login settings
-stay in place. If both proxies use the same address, the personal service
-may fail to start at the next login.
+With filesystem enforcement, registered tools can start only if the
+operator's home and its resolved path are under /home or /root. A fresh
+install enables this restriction when the mode is omitted. Check the
+preview for the account you selected with --operator-user.
+
+If the system service runs or would start under a different account, name
+that account with --replace-proxy-user. This also applies when the service
+is stopped. Use --dry-run to see which accounts would change.
+
+The system service runs independently of user logins. If the operator
+also runs Pipelock as a user service (systemctl --user), setup leaves it
+running unless you pass --stop-user-proxy. To use its saved login address,
+pass --take-user-proxy-address with the address shown in the preview.
+Stopping the service and using its address need separate permissions.
+Login settings stay in place, so the user service can fail at the next
+login. To keep both services, give the system service a different listen
+port and set --proxy-port to match.
+
+If --config points the recorder into the operator's home, earlier receipts
+stay there. Check /var/lib/pipelock/recorder separately for decisions
+made by the system service, including during a failed setup. On first
+setup, an empty system recorder keeps v3 if the original recorder uses it
+and flight_recorder.receipt_format is unset.
 
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
 ownership changes kept so the previous service can restart.
 
-The installed binary is pinned at install time (SHA-256 stored in
-/etc/pipelock/integrity/binary-pin.sha256); subsequent verify runs
-re-hash and compare so a swapped binary is caught on the next probe.
+Setup saves the installed binary's SHA-256 hash in
+/etc/pipelock/integrity/binary-pin.sha256. Run pipelock contain verify as root
+to check both the installed file and the running service against that hash.
 
-Flags let CI and reviewers see the planned commands before running.
+Run the preview as root so it can read the firewall rules. With --dry-run,
+exit 0 means the plan was printed. Check [REQUIRED] for permissions still
+needed and [DEFERRED] for checks left to installation.
 
 Exit codes:
-  0  All steps applied (or already in place).
+  0  Steps applied, already in place, or preview printed.
   1  A step failed. If an undo also failed, the error names it.
      Check the reported paths before retrying the install.
-  2  Precondition error (not root, missing executable, bad --config).`,
+  2  A prerequisite or permission is missing, or the configuration is invalid.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -126,8 +151,11 @@ Exit codes:
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "print the planned steps without mutating state")
 	cmd.Flags().StringVar(&opts.operatorUser, "operator-user", "", "operator user the pipelock-agent wrappers run from (default: $SUDO_USER)")
 	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "proxy port for the agent namespace and wrappers (must match fetch_proxy.listen)")
-	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "path to the pipelock binary to install (default: current process)")
+	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "file to install and pin (defaults to this binary). The installer you start controls service changes")
 	cmd.Flags().StringVar(&opts.configSource, "config", "", "source pipelock.yaml to copy to /etc/pipelock/pipelock.yaml")
+	cmd.Flags().StringArrayVar(&opts.replaceProxyUsers, "replace-proxy-user", nil, "allow replacement of this system service account (name or UID, repeat for distinct accounts)")
+	cmd.Flags().BoolVar(&opts.stopUserProxy, "stop-user-proxy", false, "stop the operator's running Pipelock user service without changing login settings")
+	cmd.Flags().StringVar(&opts.takeUserProxyAddress, "take-user-proxy-address", "", "let the system service use the user service's login address shown in the preview")
 
 	return cmd
 }
@@ -157,13 +185,19 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.serviceConfigChanged = false
 	env.serviceFilesChanged = false
 	env.serviceUnitChanged = false
+	env.serviceIdentityChanged = false
+	env.plannedProxyListen = ""
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
 	env.previousProxyUID = ""
 	env.previousServiceUID = ""
 	env.previousAuditLog = ""
 	env.previousRecorderDir = ""
+	env.newSystemService = false
+	env.sourceRecorderDir = ""
+	env.receiptFormat = ""
 	env.serviceAuditLog = ""
+	env.recorderConfigured = false
 	env.serviceReadOnlyPaths = nil
 	if opts.operatorUser != "" {
 		env.operatorUser = opts.operatorUser
@@ -231,16 +265,22 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		// or directories for a service that cannot start.
 		return cliutil.ExitCodeError(cliutil.ExitConfig, missingManagedPipelockConfigError(target.unitPath))
 	}
-	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts); err != nil {
+	if err := requireContainForwardProxy(env, target.checkPath, target.checkPath, opts, true); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 	if err := preflightInstallNFTRules(ctx, env, target.checkPath); err != nil {
 		if !opts.dryRun {
 			err = errors.Join(err, revokeInstallRefusalDoorways(ctx, env, target.checkPath))
+		} else if !installEnvIsRoot(env) {
+			err = fmt.Errorf("%w\nPreview stopped before checking proxy changes. "+
+				"If access to the firewall rules was denied, repeat the preview as root with --dry-run and the same operator and settings", err)
 		}
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
 
+	if err := errors.Join(checkSystemProxyChange(ctx, env, opts, true), checkUserProxyChange(ctx, env, opts, true)); err != nil {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
 	if opts.dryRun {
 		if err := dryRunHostPreflight(ctx, env, opts); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
@@ -249,15 +289,21 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
 		printPlan(env.out, "pipelock contain install — planned steps:", steps)
+		printInstallEvidence(env)
 		return nil
 	}
 
 	_, _ = fmt.Fprintln(env.out, "pipelock contain install")
 	err = runInstallSteps(ctx, env, steps)
 	if err != nil {
+		// The new service may have handled a request before rollback.
+		if env.recorderConfigured && env.sourceRecorderDir != "" {
+			_, _ = fmt.Fprintln(env.out, "  If the system service handled requests during setup, check both histories.")
+			printRecorderLocations(env)
+		}
 		return cliutil.ExitCodeError(cliutil.ExitGeneral, err)
 	}
-	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` to confirm.\n", verifyCommandForPort(env.proxyPort))
+	_, _ = fmt.Fprintf(env.out, "install complete — run `%s` as root to check the installation and running service.\n", verifyCommandForPort(env.proxyPort))
 	printPostInstallNextActions(env)
 	return nil
 }
@@ -269,9 +315,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 // deferred only when a sudo secure_path directory cannot be searched; a
 // command absent from both is refused. The privileged install repeats a
 // deferred check. A root dry run refuses every failure.
-func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
+func dryRunHostPreflight(ctx context.Context, env *installEnv, opts installOpts) error {
 	root := installEnvIsRoot(env)
-	for _, check := range hostPreflightChecks(env, opts) {
+	for _, check := range hostPreflightChecks(ctx, env, opts) {
 		err := check()
 		if err == nil {
 			continue
@@ -411,10 +457,39 @@ func printPostInstallNextActions(env *installEnv) {
 	_, _ = fmt.Fprintf(env.out, "    Then wrap the agent with:\n")
 	_, _ = fmt.Fprintf(env.out, "      plk-<name> [args...]\n")
 
-	// 3. Evidence / receipts location.
-	_, _ = fmt.Fprintf(env.out, "  - Evidence and receipts are written to:\n")
-	_, _ = fmt.Fprintf(env.out, "      logs:     %s\n", env.logsDir())
-	_, _ = fmt.Fprintf(env.out, "      receipts: %s\n", env.recorderDir())
+	printInstallEvidence(env)
+}
+
+// Report settings from the checked configuration. Setup does not run an
+// evidence check or change the directory in an existing user timer.
+func printInstallEvidence(env *installEnv) {
+	_, _ = fmt.Fprintln(env.out, "  System service configuration")
+	if env.serviceAuditLog == "" {
+		_, _ = fmt.Fprintln(env.out, "    logs:     no file output")
+	} else {
+		_, _ = fmt.Fprintf(env.out, "    logs:     %q\n", env.serviceAuditLog)
+	}
+	if !env.recorderConfigured {
+		_, _ = fmt.Fprintln(env.out, "    receipts: off (flight recorder disabled or no directory configured)")
+		return
+	}
+	printRecorderLocations(env)
+	_, _ = fmt.Fprintln(env.out, "    Any evidence timer installed by 'pipelock init' keeps its original directory.")
+	_, _ = fmt.Fprintln(env.out, "    Check the system recorder separately if the directories differ.")
+}
+
+func printRecorderLocations(env *installEnv) {
+	_, _ = fmt.Fprintf(env.out, "    receipts: %s\n", env.recorderDir())
+	if env.receiptFormat != "" {
+		_, _ = fmt.Fprintf(env.out, "    System service receipt format: %s\n", env.receiptFormat)
+	}
+	if env.sourceRecorderDir == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(env.out, "    Earlier receipts stay in %q. Setup leaves the histories separate.\n", env.sourceRecorderDir)
+	if !filepath.IsAbs(env.sourceRecorderDir) {
+		_, _ = fmt.Fprintln(env.out, "    Resolve a relative path from the original proxy's working directory.")
+	}
 }
 
 // checkSudoSecurePath runs `sudo -V` and checks whether /usr/local/bin is in
@@ -505,8 +580,8 @@ func installSteps(opts installOpts) []step {
 		stepGrantEvidenceACLs(),
 		stepInstallPipelockBinary(),
 		stepWriteIntegrityPin(),
-		stepStopUserService(),
-		stepWriteSystemUnit(),
+		stepStopUserService(opts),
+		stepWriteSystemUnit(opts),
 		stepEnableSystemUnit(),
 		stepExportPipelockCA(),
 		stepWriteCombinedCABundle(),
@@ -1009,7 +1084,7 @@ func stepWriteToolsList() step {
 	return step{
 		name: "write-tools-list",
 		desc: "write /etc/pipelock/contain/tools.list (plk-launch runtime allow-list)",
-		apply: func(_ context.Context, env *installEnv) (bool, error) {
+		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			// /etc/pipelock/contain must be traversable by pipelock-agent so the
 			// wrapper can open tools.list. The file itself is world-readable
 			// (modeAllowListReadable); mutation is gated by directory write
@@ -1020,7 +1095,7 @@ func stepWriteToolsList() step {
 			if err := env.chmod(filepath.Dir(env.toolsListPath), modeDirTraversable); err != nil {
 				return false, fmt.Errorf("chmod %s: %w", filepath.Dir(env.toolsListPath), err)
 			}
-			plan, err := plannedToolsList(env)
+			plan, err := plannedToolsList(ctx, env, false)
 			if err != nil {
 				return false, err
 			}
@@ -1048,9 +1123,9 @@ type toolsListPlan struct {
 // plannedToolsList computes the allow-list stepWriteToolsList writes: the
 // existing tools.list (parsed, so a malformed file fails here) merged with the
 // default tools pipelock-agent can execute. It fails unless at least one entry
-// is runnable. Preflight and the write step share it, so a host the write step
-// would refuse is refused before any step mutates it.
-func plannedToolsList(env *installEnv) (toolsListPlan, error) {
+// is runnable. Only preflight can estimate access before account creation.
+// The write step must check the actual account.
+func plannedToolsList(ctx context.Context, env *installEnv, preflight bool) (toolsListPlan, error) {
 	env.toolCheckDenied = false
 	defaults := resolvableDefaultToolEntries(env)
 	existing, err := readToolsList(env)
@@ -1065,17 +1140,33 @@ func plannedToolsList(env *installEnv) (toolsListPlan, error) {
 	if existed {
 		plan.entries, plan.changed = mergeDefaultToolEntries(existing, defaults)
 	}
+	creating := false
+	if preflight && env.toolCanExecute == nil {
+		_, err := env.lookupUser(env.agentUserName)
+		creating = errors.As(err, new(user.UnknownUserError))
+		if err != nil && !creating {
+			return toolsListPlan{}, fmt.Errorf("look up %s: %w", env.agentUserName, err)
+		}
+	}
 	// plk-launch uses the first line whose name matches, so only the first
 	// entry for each name decides whether that tool can launch.
+	var checkErr error
 	seen := make(map[string]bool, len(plan.entries))
 	for _, e := range plan.entries {
 		if seen[e.name] {
 			continue
 		}
 		seen[e.name] = true
-		if toolsListEntryRunnable(env, e) {
+		ok, err := toolsListEntryRunnable(ctx, env, e, creating)
+		if err != nil && checkErr == nil {
+			checkErr = fmt.Errorf("check tool %q: %w", e.name, err)
+		}
+		if ok {
 			return plan, nil
 		}
+	}
+	if checkErr != nil {
+		return toolsListPlan{}, checkErr
 	}
 	return toolsListPlan{}, noAgentToolsError(env)
 }
@@ -1089,8 +1180,8 @@ func toolsListModeCurrent(env *installEnv) bool {
 }
 
 // agentToolsPrereq is the preflight form of plannedToolsList.
-func agentToolsPrereq(env *installEnv) error {
-	_, err := plannedToolsList(env)
+func agentToolsPrereq(ctx context.Context, env *installEnv) error {
+	_, err := plannedToolsList(ctx, env, true)
 	return err
 }
 
@@ -1098,19 +1189,48 @@ func agentToolsPrereq(env *installEnv) error {
 // pipelock-agent: a pinned target, or the path an unpinned name resolves to in
 // pipelock-agent PATH, must be a regular file pipelock-agent can execute and
 // reach through directories it can search.
-func toolsListEntryRunnable(env *installEnv, e toolsListEntry) bool {
+func toolsListEntryRunnable(ctx context.Context, env *installEnv, e toolsListEntry, creating bool) (bool, error) {
 	target := e.target
 	if target == "" {
 		resolved, ok := resolveToolInAgentPath(env, e.name)
 		if !ok {
-			return false
+			return false, nil
 		}
 		target = resolved
 	}
 	if env.toolCanExecute != nil {
-		return env.toolCanExecute(target)
+		return env.toolCanExecute(target), nil
 	}
-	return agentCanExecute(env, target)
+	if !filepath.IsAbs(target) {
+		return false, nil
+	}
+	if creating {
+		return agentCanExecute(env, target), nil
+	}
+	if !installEnvIsRoot(env) {
+		// A preview must never ask sudo to switch accounts. Mode bits
+		// cannot prove or rule out an existing account's ACL permissions.
+		if !agentCanExecute(env, target) {
+			info, statErr := env.stat(target)
+			noteToolCheckDenied(env, statErr)
+			if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+				return false, nil
+			}
+		}
+		return false, fmt.Errorf("checking execution as %s requires a privileged preview: %w", env.agentUserName, fs.ErrPermission)
+	}
+	out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-fx", target)
+	if err != nil {
+		return false, err
+	}
+	switch code {
+	case 0:
+		return true, nil
+	case agentPathDenied:
+		return false, nil
+	default:
+		return false, errors.New(agentPathFailure(code, out))
+	}
 }
 
 // agentIdentity is the uid and group set execute permission is judged against.
@@ -1456,8 +1576,8 @@ func stepPreflight(opts installOpts) step {
 	return step{
 		name: "preflight",
 		desc: "preflight: required binaries present (useradd / systemctl / visudo / sudo / setfacl / certutil) and an agent tool to allow-list",
-		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			for _, check := range hostPreflightChecks(env, opts) {
+		apply: func(ctx context.Context, env *installEnv) (bool, error) {
+			for _, check := range hostPreflightChecks(ctx, env, opts) {
 				if err := check(); err != nil {
 					return false, err
 				}
@@ -1472,7 +1592,7 @@ func stepPreflight(opts installOpts) step {
 // hostPreflightChecks lists the step-1 checks in order. Each is independent,
 // so a dry run can defer one it cannot resolve and still run the rest; the
 // install itself stops at the first failure.
-func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
+func hostPreflightChecks(ctx context.Context, env *installEnv, opts installOpts) []func() error {
 	// Config promotion checks every parent, even for an existing directory.
 	// Refuse the same layout before account setup and before a preview can
 	// defer service validation. Only an unprivileged preview can defer EACCES.
@@ -1514,7 +1634,7 @@ func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
 			}
 			return nil
 		},
-		func() error { return agentToolsPrereq(env) },
+		func() error { return agentToolsPrereq(ctx, env) },
 		func() error {
 			configPath := managedPipelockConfigPath(env)
 			if opts.configSource != "" {
@@ -1607,6 +1727,13 @@ func stepCreateUser(proxyUser bool) step {
 				}
 			}
 			reportRetainedOwnership(env, account)
+			// A previously loaded unit can already name the account we
+			// just created, even though its old process ran as someone
+			// else. Restarting that unit after deletion cannot restore it.
+			if env.installServiceWasActive && account.Uid != "" && env.previousServiceUID == account.Uid {
+				withholdServiceRestart(env)
+				return errors.Join(deleteErr, fmt.Errorf("the previous unit requires %s, removed during rollback. Restore the previous service definition and its account before starting it, or correct the installation error and retry", name))
+			}
 			return deleteErr
 		},
 	}
@@ -2224,7 +2351,13 @@ func stepPreflightPipelockConfig(opts installOpts) step {
 			// Check a reinstall against the unit and drop-ins now on disk, which
 			// are what the service will start with.
 			if err := withReloadedUnits(ctx, env, func() error {
-				return preflightPipelockConfig(ctx, env, opts, false)
+				if err := preflightPipelockConfig(ctx, env, opts, false); err != nil {
+					return err
+				}
+				if env.previousServiceUID != "" {
+					return requireProxyReplacement(env, opts, env.previousServiceUID)
+				}
+				return nil
 			}); err != nil {
 				return false, err
 			}
@@ -2321,11 +2454,11 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if err := env.checkServiceConfig(ctx, check); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must set up the service account and config directory access, validate the staged configuration, then validate again before service start.")
-			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false)
 		}
 		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] systemd has not loaded the current unit files, and a dry run does not reload them; configuration not validated. The install reloads them and then validates.")
-			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
 			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules. Resolve the reported error and rerun install",
@@ -2342,7 +2475,7 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 			"Refusing before replacing the service binary, writing the system unit, restarting pipelock, or loading nftables rules; rerun install with a stable --pipelock-binary path",
 			target.unitPath, env.pipelockBinary)
 	}
-	if err := requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts); err != nil {
+	if err := requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts, false); err != nil {
 		return err
 	}
 	if !dryRun {
@@ -2361,13 +2494,13 @@ func missingManagedPipelockConfigError(path string) error {
 
 // General config validation permits fetch-only operation. Containment needs
 // forwarding because its clients use CONNECT and absolute-URI requests.
-func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts) error {
+func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, opts installOpts, initial bool) error {
 	data, err := env.readFile(checkPath)
 	if err != nil {
 		return fmt.Errorf("contain install config preflight failed for %s: read config: %w; refusing config promotion, binary installation, service restart, or nftables loading", displayPath, err)
 	}
 	if opts.configSource != "" {
-		data, err = previewContainWritablePaths(env, opts.configSource, data)
+		data, err = previewContainWritablePaths(env, opts.configSource, data, initial && opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("contain install config preflight failed for %s: parse config for migration preview: %w", displayPath, err)
 		}
@@ -2390,10 +2523,56 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	if err := requireContainWritePaths(env, cfg, displayPath, opts.dryRun); err != nil {
 		return err
 	}
-	if !opts.dryRun {
-		env.serviceAuditLog = env.auditLogPath(cfg.Logging)
+	if initial {
+		reportInstallOperatorHome(env, opts, data, cfg.Containment.Filesystem)
 	}
+	// An all-interface host listener can occupy another loopback address
+	// even though the private network uses 127.0.0.1.
+	env.plannedProxyListen = cfg.FetchProxy.Listen
+	env.serviceAuditLog = env.auditLogPath(cfg.Logging)
+	env.recorderConfigured = cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != ""
+	env.receiptFormat = cfg.FlightRecorder.ReceiptFormat
 	return nil
+}
+
+// A system service can start even when the operator's tools cannot. Report
+// the launch restriction before setup changes the host. The launcher still
+// checks the actual home and filesystem profile on every invocation.
+func reportInstallOperatorHome(env *installEnv, opts installOpts, data []byte, profile config.ContainmentFilesystem) {
+	if profile.Mode == config.ContainmentFilesystemModeOff {
+		return
+	}
+	home, err := operatorHomeDir(env)
+	if err == nil && refuseUnsupportedOperatorHome(home) == nil {
+		home, err = resolveOperatorHome(home)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && refuseUnsupportedOperatorHome(home) == nil) {
+			return
+		}
+	}
+	// Only a source without an explicit mode can inherit enforcement. Use
+	// the staging decision without printing the install message twice.
+	if opts.configSource != "" && profile.Mode == "" {
+		preview := *env
+		preview.out = io.Discard
+		candidate, modeErr := applyFreshFilesystemDefault(&preview, data)
+		var planned struct {
+			Containment config.ContainmentConfig `yaml:"containment"`
+		}
+		if modeErr != nil || yaml.Unmarshal(candidate, &planned) != nil {
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] Cannot determine whether filesystem enforcement will hide the operator's home. Check the installed settings and run a registered tool as the operator.")
+			return
+		}
+		profile = planned.Containment.Filesystem
+	}
+	if profile.EffectiveMode() != config.ContainmentFilesystemModeEnforce {
+		return
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(env.out, "  [DEFERRED] Cannot resolve the home directory for %s. Check that it resolves under /home or /root before launching a registered tool.\n", env.operatorUser)
+		return
+	}
+	_, _ = fmt.Fprintf(env.out, "  [WARN] Registered tools cannot start for %s. Filesystem enforcement cannot hide the operator home %q. "+
+		"Check --operator-user. The home and its resolved path must be under /home or /root.\n", env.operatorUser, home)
 }
 
 // pipelockConfigPreflightTargetFor resolves which config path preflight checks
@@ -2762,19 +2941,24 @@ func ensureIntegrityOwnership(env *installEnv) error {
 // Step 11: stop the user-mode pipelock service
 // ---------------------------------------------------------------------------
 
-func stepStopUserService() step {
+func stepStopUserService(opts installOpts) step {
 	var stopped bool
+	desc := "leave the operator's Pipelock user service running"
+	if opts.stopUserProxy {
+		desc = "stop the operator's Pipelock user service if running, keeping login settings"
+	}
 	return step{
 		name: "stop-user-pipelock",
-		desc: "stop the operator's user-mode pipelock.service (if running)",
+		desc: desc,
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			stopped = false
-			if env.operatorUser == "" || !operatorManagerActive(ctx, env) {
+			if err := checkUserProxyChange(ctx, env, opts, false); err != nil {
+				return false, err
+			}
+			if !opts.stopUserProxy {
 				return false, nil
 			}
-			// Best-effort: query is-active first; only stop if active.
-			out, code, err := env.runCmd(ctx, "systemctl", "--user", "-M", env.operatorUser+"@.host", "is-active", "pipelock")
-			if err != nil || code != 0 || strings.TrimSpace(out) != systemctlActive {
+			if _, active := userProxyState(ctx, env); !active {
 				return false, nil
 			}
 			if err := runOrErr(ctx, env, "systemctl", "--user", "-M", env.operatorUser+"@.host", "stop", "pipelock"); err != nil {
@@ -2795,7 +2979,7 @@ func stepStopUserService() step {
 	}
 }
 
-// Even an is-active query via systemctl --user -M can start an idle user
+// Even a status query via systemctl --user -M can start an idle user
 // manager and its login services. Ask the system manager first. This is a
 // snapshot, not a lock against a concurrent logout.
 func operatorManagerActive(ctx context.Context, env *installEnv) bool {
@@ -2809,7 +2993,7 @@ func operatorManagerActive(ctx context.Context, env *installEnv) bool {
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the personal proxy.\n", env.operatorUser)
+	_, _ = fmt.Fprintf(env.out, "  [WARN] Could not confirm the user manager is active for %s. Skipped checking the user service.\n", env.operatorUser)
 	return false
 }
 
@@ -2830,12 +3014,15 @@ func installUnitActive(state string) (active, known bool) {
 // Step 12: write the system pipelock.service unit
 // ---------------------------------------------------------------------------
 
-func stepWriteSystemUnit() step {
+func stepWriteSystemUnit(opts installOpts) step {
 	return step{
 		name: "write-system-unit",
 		desc: "write /etc/systemd/system/pipelock.service",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			env.serviceUnitChanged = false
+			if err := checkSystemProxyChange(ctx, env, opts, false); err != nil {
+				return false, err
+			}
 			env.systemdVersion = detectSystemdVersion(ctx, env)
 			body := renderSystemUnit(env)
 			// Idempotency: only write if content differs.
@@ -3063,7 +3250,7 @@ func stepEnableSystemUnit() step {
 				return false, err
 			}
 			pendingOnlyRestart := pending && !env.serviceConfigChanged && !env.serviceFilesChanged
-			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
+			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged || env.serviceIdentityChanged
 			if !wasActive {
 				return true, runOrErr(ctx, env, "systemctl", "enable", "--now", "pipelock")
 			}
@@ -3104,7 +3291,7 @@ func stepEnableSystemUnit() step {
 			// Stop a replacement running under a different account before
 			// restoring file access and removing any user we just created.
 			// The original unit restarts after its files have been restored.
-			if !wasActive || (restarted && env.serviceUnitChanged && !keepProxyOwnership(env)) {
+			if !wasActive || (restarted && (env.serviceUnitChanged || env.serviceIdentityChanged) && !keepProxyOwnership(env)) {
 				if err := runSystemctlCleanupUnit(ctx, env, "stop", "pipelock"); err != nil {
 					return fmt.Errorf("stop pipelock during rollback: %w", err)
 				}
@@ -3192,6 +3379,7 @@ func validateProspectivePipelockConfig(ctx context.Context, env *installEnv) err
 		Binary: env.pipelockTarget, ConfigFile: managedPipelockConfigPath(env), Service: serviceenv.Unit,
 		RequireBuildCompatibility: true, ExpectedFragmentPath: env.systemUnitPath,
 		ExpectedExecStart: managedServiceArgv(env),
+		ExpectedUser:      env.proxyUserName,
 	}); err != nil {
 		return fmt.Errorf("prospective pipelock.service configuration validation failed before service start: %w", err)
 	}

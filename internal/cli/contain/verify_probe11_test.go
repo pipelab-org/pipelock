@@ -91,8 +91,8 @@ func TestVerifySudoDiagnosticDistinguishesRefusalFromCommandFailure(t *testing.T
 	}{
 		{"ca bundle", probeCABundle, statusFail, "error: keystore missing", "show-ca exited 1"},
 		{"ca export", probeCurrentCAExport, statusFail, "error: keystore missing", "show-ca exited 1"},
-		{"workspace", probeWorkspaceAccess, statusFail, "", "grant-workspace"},
-		{"executable", probeListedToolTargets, statusFail, "", "not executable/traversable"},
+		{"workspace", probeWorkspaceAccess, statusFail, "", "access check failed (exit 1)"},
+		{"executable", probeListedToolTargets, statusFail, "", "access check failed (exit 1)"},
 		{"allow-list", probeCCLaunchAllowList, statusFail, "launch failed", "plk-launch exit 1"},
 		{"agent network", probeCCAgentEgressDenied, statusUnknown, "", "curl failed"},
 		{"operator network", probeOperatorEgress, statusFail, "", "operator curl failed"},
@@ -135,8 +135,8 @@ func TestVerifySudoDiagnosticDistinguishesRefusalFromCommandFailure(t *testing.T
 				t.Errorf("missing checked account in %q", detail)
 			}
 
-			// test(1) is silent when access is denied. The warning may be
-			// the only output even though sudo ran the command.
+			// A sudo warning alone does not identify a refusal. An exit of 1
+			// also cannot prove a failed permission check.
 			output = warning + tc.commandError
 			status, detail = tc.run(t.Context(), env)
 			if status != tc.want || !strings.Contains(detail, tc.wantDetail) || strings.Contains(detail, "administrator") {
@@ -306,7 +306,7 @@ func TestProbeWorkspaceAccess(t *testing.T) {
 		dir := t.TempDir()
 		env.workspacePaths = []string{dir}
 		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
-			return "Permission denied", 1, nil
+			return "Permission denied", agentPathDenied, nil
 		}
 		status, detail := probeWorkspaceAccess(context.Background(), env)
 		if status != statusFail {
@@ -371,7 +371,7 @@ func TestProbeListedToolTargets_PassWithExplicitTarget(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "claude")
 	writeFakeWrapper(t, target, 0o755)
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
-		if name != "sudo" || !containsArg(args, "test") || !containsArg(args, "-x") || !containsArg(args, target) {
+		if name != "sudo" || !containsArg(args, "pipelock-access") || !containsArg(args, "-x") || !containsArg(args, target) {
 			t.Fatalf("unexpected agent executable check: %s %v", name, args)
 		}
 		return "", 0, nil
@@ -426,7 +426,7 @@ func TestProbeListedToolTargets_PassWithAgentPathLookup(t *testing.T) {
 	}
 	writeFakeWrapper(t, filepath.Join(agentHomeBin, "claude"), 0o755)
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
-		if name != "sudo" || !containsArg(args, "test") || !containsArg(args, "-x") ||
+		if name != "sudo" || !containsArg(args, "pipelock-access") || !containsArg(args, "-x") ||
 			!containsArg(args, "/home/"+testAgentUser+"/.local/bin/claude") {
 			t.Fatalf("unexpected agent executable check: %s %v", name, args)
 		}
@@ -461,7 +461,7 @@ func TestProbeListedToolTargets_FailsWhenOnlyRootCanTraverseTarget(t *testing.T)
 		if name != "sudo" || !containsArg(args, target) {
 			t.Fatalf("unexpected agent executable check: %s %v", name, args)
 		}
-		return "test: " + target + ": Permission denied", 1, nil
+		return "", agentPathDenied, nil
 	}
 
 	status, detail := probeListedToolTargets(context.Background(), env)
@@ -563,11 +563,8 @@ func TestProbeListedToolTargets_EdgeFailures(t *testing.T) {
 	}
 }
 
-// TestProbeWorkspaceAccess_EmptyToolOutputNamesACLCause reproduces the live
-// bug: POSIX `test -r`/`-x` prints nothing on a permission denial, so the old
-// message read "... not readable/traversable by pipelock-agent: " with
-// nothing after the colon. The probe must fall back to a real `getfacl -p`
-// read and explain the actual drift shape instead of an empty reason. The
+// A silent denial must fall back to a real `getfacl -p` read and explain
+// the permission change instead of giving an empty reason. The
 // getfacl fixture below is captured verbatim from a real host
 // (`chmod 750 <dir>; setfacl -m u:daemon:rwx <dir>; chmod 750 <dir>; getfacl
 // -p <dir>`), the exact form `getfacl -p` prints, not an invented shape.
@@ -578,8 +575,8 @@ func TestProbeWorkspaceAccess_EmptyToolOutputNamesACLCause(t *testing.T) {
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
 		switch name {
 		case "sudo":
-			// A denied POSIX `test` prints nothing; this is the live shape.
-			return "", 1, nil
+			// The path check exits silently on denial.
+			return "", agentPathDenied, nil
 		case "getfacl":
 			return "# file: " + dir + "\n" +
 				"# owner: root\n" +
@@ -620,7 +617,7 @@ func TestProbeWorkspaceAccess_EmptyToolOutputMissingACLEntry(t *testing.T) {
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
 		switch name {
 		case "sudo":
-			return "", 1, nil
+			return "", agentPathDenied, nil
 		case "getfacl":
 			return "# file: " + dir + "\n" +
 				"# owner: root\n" +
@@ -656,7 +653,7 @@ func TestProbeWorkspaceAccess_GetfaclFailureStillNamesRemedy(t *testing.T) {
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
 		switch name {
 		case "sudo":
-			return "", 1, nil
+			return "", agentPathDenied, nil
 		case "getfacl":
 			return "", 1, nil
 		default:
@@ -668,7 +665,7 @@ func TestProbeWorkspaceAccess_GetfaclFailureStillNamesRemedy(t *testing.T) {
 	if status != statusFail {
 		t.Fatalf("status: %s, want fail; detail=%s", status, detail)
 	}
-	if !strings.Contains(detail, "exit 1") {
+	if !strings.Contains(detail, "exit 3") {
 		t.Fatalf("detail does not fall back to the exit code: %q", detail)
 	}
 	if !strings.Contains(detail, "pipelock contain grant-workspace "+dir) {

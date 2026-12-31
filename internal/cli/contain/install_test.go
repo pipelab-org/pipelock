@@ -219,11 +219,17 @@ func newFakeEnv(t *testing.T) (*installEnv, *fakeRunner, *bytes.Buffer) {
 	t.Helper()
 	root := t.TempDir()
 	runner := newFakeRunner()
+	runner.on(testSystemIdentityQuery, testSystemMissing, 4, nil)
 	out := &bytes.Buffer{}
 	env := &installEnv{
+		// Real installs run as root. Preview tests can select an ordinary UID
+		// without depending on the account running the Go tests.
+		euid:                func() int { return 0 },
 		displayTmpfilesPath: filepath.Join(root, "etc", "tmpfiles.d", "pipelock-agent-display.conf"),
 		rfbSocketPath:       filepath.Join(root, "run", "pipelock-agent-display", "rfb.sock"),
 		runCmd:              runner.run,
+		readUserProxy:       func(string) (userProxy, error) { return userProxy{}, nil },
+		userProxyListeners:  func(int, int) []string { return nil },
 		dialCtx: func(_ context.Context, _, _ string, _ time.Duration) (net.Conn, error) {
 			client, server := net.Pipe()
 			_ = server.Close()
@@ -535,11 +541,14 @@ func TestRunInstall_DryRunSucceedsWithoutMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run err: %v", err)
 	}
-	// Dry-run may validate the config, but it must not shell out for
-	// service or nft mutation.
-	assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
-	if len(runner.calls) != 2 {
-		t.Errorf("dry-run calls: got %v, want nft observation and config preflight", runner.calls)
+	// Read system state without waking the inactive user manager. Only
+	// these observations and the config check belong in this preview.
+	assertSawCall(t, runner, env.nftPath, "-n", "-a", "list", "chain", "inet", defaultNFTTable, defaultNFTChain)
+	assertSawCall(t, runner, testSystemctl, "show", "--all", "--property=Id,LoadState,NeedDaemonReload,ActiveState,User,MainPID", defaultServiceName)
+	assertSawCall(t, runner, testSystemctl, "show", "--property=ActiveState", "--value", "user@1000.service")
+	assertSawCall(t, runner, env.pipelockBinary, "check", "--config", src, "--require-build-compatibility")
+	if len(runner.calls) != 4 {
+		t.Errorf("unexpected extra dry-run commands: %v", runner.calls)
 	}
 	if !strings.Contains(buf.String(), "planned steps") {
 		t.Errorf("missing 'planned steps' header: %q", buf.String())
@@ -578,23 +587,8 @@ func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
 
 func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
 	t.Helper()
-	env, runner, buf := newFakeEnv(t)
+	env, runner, buf := newPreflightInstallEnv(t)
 	env.proxyPort = port
-	binDir := installContainCommandFixtures(t)
-	env.nftPath = filepath.Join(binDir, "nft")
-
-	// Let the default allow-list find one agent tool without depending on
-	// host-global /usr/local/bin contents.
-	origStat := env.stat
-	env.stat = func(path string) (os.FileInfo, error) {
-		if path == "/usr/local/bin/claude" {
-			return origStat(env.pipelockBinary)
-		}
-		if path == env.nftPath {
-			return fakeFileInfo{mode: 0o700, sys: fakeFileSysWithUID(0)}, nil
-		}
-		return origStat(path)
-	}
 	if err := os.WriteFile(env.caExportPath, []byte(testPEMCA(t)), 0o600); err != nil {
 		t.Fatalf("write ca export: %v", err)
 	}
@@ -626,7 +620,7 @@ func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
 			t.Fatalf("expected install artifact %s: %v", path, err)
 		}
 	}
-	if !strings.Contains(buf.String(), "install complete — run `"+verify+"` to confirm.") {
+	if !strings.Contains(buf.String(), "install complete — run `"+verify+"` as root") {
 		t.Fatalf("missing verification command %q:\n%s", verify, buf.String())
 	}
 	if _, err := os.Stat(pendingServiceInstallPath(env)); !errors.Is(err, os.ErrNotExist) {
@@ -988,11 +982,11 @@ func makePreflightReady(t *testing.T, env *installEnv) {
 	agentIsCurrentUser(t, env)
 }
 
-// agentIsCurrentUser maps pipelock-agent to the test process's uid and gid, so
-// fixtures under t.TempDir (0700, owned by the test user) are reachable by the
-// agent identity that agentCanExecute judges.
+// agentIsCurrentUser models ordinary permissions without switching users.
+// These fixtures are owned by the test user and have no named ACLs.
 func agentIsCurrentUser(t *testing.T, env *installEnv) {
 	t.Helper()
+	env.toolCanExecute = func(path string) bool { return agentCanExecute(env, path) }
 	me, err := user.Current()
 	if err != nil {
 		t.Fatalf("current user: %v", err)
@@ -1367,7 +1361,7 @@ func TestStepPreflightChecksFirstEntryPerName(t *testing.T) {
 
 func TestStepWriteToolsListRepairsModeWhenContentUnchanged(t *testing.T) {
 	env := preflightReadyEnv(t)
-	plan, err := plannedToolsList(env)
+	plan, err := plannedToolsList(t.Context(), env, false)
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
@@ -1377,7 +1371,7 @@ func TestStepWriteToolsListRepairsModeWhenContentUnchanged(t *testing.T) {
 	if err := os.Chmod(env.toolsListPath, 0o600); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
-	if again, err := plannedToolsList(env); err != nil || again.changed {
+	if again, err := plannedToolsList(t.Context(), env, false); err != nil || again.changed {
 		t.Fatalf("fixture must have unchanged content: changed=%v err=%v", again.changed, err)
 	}
 	applied, err := stepWriteToolsList().apply(context.Background(), env)
@@ -1490,7 +1484,7 @@ func TestStepCreateUser_CallsUseradd(t *testing.T) {
 
 func TestStepWriteSystemUnit_IdempotentOnReapply(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
-	s := stepWriteSystemUnit()
+	s := stepWriteSystemUnit(installOpts{})
 	a1, err := s.apply(context.Background(), env)
 	if err != nil {
 		t.Fatalf("apply 1: %v", err)
@@ -1514,7 +1508,7 @@ func TestStepWriteSystemUnit_UndoRestoresBackup(t *testing.T) {
 	if err := os.WriteFile(env.systemUnitPath, prior, 0o600); err != nil {
 		t.Fatalf("seed unit: %v", err)
 	}
-	s := stepWriteSystemUnit()
+	s := stepWriteSystemUnit(installOpts{})
 	if _, err := s.apply(context.Background(), env); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -2786,14 +2780,19 @@ func TestInstallSteps_Count(t *testing.T) {
 
 func TestInstallCmd_Wiring(t *testing.T) {
 	cmd := installCmd()
+	if !strings.Contains(cmd.Long, "contain verify as root") || !strings.Contains(cmd.Long, "running service") {
+		t.Error("install help must explain how to check the running service after setup")
+	}
 	if cmd.Use != "install" {
 		t.Errorf("cmd.Use: %q", cmd.Use)
 	}
 	if cmd.Flag("dry-run") == nil {
 		t.Errorf("--dry-run flag missing")
 	}
-	if cmd.Flag("pipelock-binary") == nil {
+	if flag := cmd.Flag("pipelock-binary"); flag == nil {
 		t.Errorf("--pipelock-binary flag missing")
+	} else if !strings.Contains(flag.Usage, "installer") || !strings.Contains(flag.Usage, "service changes") {
+		t.Errorf("--pipelock-binary should explain which installer controls service changes: %s", flag.Usage)
 	}
 	if cmd.Flag("config") == nil {
 		t.Errorf("--config flag missing")
@@ -4072,11 +4071,11 @@ func TestPlannedToolsListResetsPermissionDenialBetweenAttempts(t *testing.T) {
 		}
 		return realStat(path)
 	}
-	if _, err := plannedToolsList(env); !errors.Is(err, fs.ErrPermission) {
+	if _, err := plannedToolsList(t.Context(), env, true); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("denied attempt err = %v, want a permission error", err)
 	}
 	deny = false
-	_, err := plannedToolsList(env)
+	_, err := plannedToolsList(t.Context(), env, true)
 	if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
 		t.Fatalf("readable attempt err = %v, want no agent tools found", err)
 	}

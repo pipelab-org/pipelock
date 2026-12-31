@@ -2,8 +2,9 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Resolve the product version from git tags. Single source of truth for every
-# local and CI build that stamps a version into the binary.
+# Resolve the product version from git tags, for every local and CI build that
+# stamps a version into the binary except ci.yaml's frozen one, which needs a
+# version that sorts: scripts/snapshot_version.py.
 #
 # Only product release tags are considered. The repository also carries
 # independently-versioned tags for the published verifiers (for example

@@ -604,7 +604,7 @@ type doctorCheck struct {
 
 func allDoctorChecks() []doctorCheck {
 	return []doctorCheck{
-		{1, "gateway_health", "pipelock proxy reachable on loopback", checkGatewayHealth},
+		{1, "gateway_health", "TCP connection to the loopback proxy port", checkGatewayHealth},
 		{2, "curl_through_proxy", "curl request with explicit proxy settings", checkCurlThroughProxy},
 		{3, "python_through_proxy", "request using pipelock-python", checkPythonThroughProxy},
 		{4, "node_through_proxy", "request using pipelock-node", checkNodeThroughProxy},
@@ -630,6 +630,7 @@ func checkRuntimeSocketIsolation(ctx context.Context, env *doctorEnv) doctorResu
 // the same socket for all three.
 func filesystemProbeEnvForDoctor(env *doctorEnv) *probeEnv {
 	probe := defaultProbeEnv()
+	probe.standaloneDiagnostic = true
 	if env == nil {
 		return probe
 	}
@@ -661,6 +662,8 @@ func checkFilesystemConfinement(ctx context.Context, env *doctorEnv) doctorResul
 		return doctorResult{status: statusFilesystemOff, detail: detail}
 	case statusSkip:
 		return skip(detail, "rerun "+verifyCommandForPort(env.port)+" on Linux as root")
+	case statusUnknown:
+		return unknown(detail, "rerun this check when pipelock.service is running")
 	default:
 		remedy := filesystemDoctorRemediation(detail)
 		if strings.Contains(detail, "contained proxy doorway is not healthy") {
@@ -929,11 +932,11 @@ func checkGatewayHealth(ctx context.Context, env *doctorEnv) doctorResult {
 	conn, err := env.dialCtx(ctx, "tcp", addr, probeDialTimeout)
 	if err != nil {
 		return fail(classInfra,
-			fmt.Sprintf("could not connect to the proxy at %s: %v", addr, err),
+			fmt.Sprintf("could not connect to the proxy port at %s: %v", addr, err),
 			env.portRemedy("inspect `systemctl status pipelock`, then run `"+verifyCommandForPort(env.port)+"` after restoring the service"))
 	}
 	_ = conn.Close()
-	return pass(fmt.Sprintf("proxy accepting connections on %s", addr))
+	return pass(fmt.Sprintf("TCP connection to %s succeeded. This check does not identify the service.", addr))
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,6 +1286,8 @@ func doctorCmd() *cobra.Command {
 		Long: `Run live checks of proxy connectivity, direct egress restrictions and
 the tools available to the contained agent. Run as root so doctor can
 run client checks as the agent.
+The filesystem check reports unknown if it cannot confirm pipelock.service
+is running. Connecting through the managed socket could start a stopped proxy.
 
 Checks 2–4 report the HTTP status or client error. A failed request alone
 doesn't tell you whether Pipelock blocked it or the tool ignored the proxy.
@@ -1457,13 +1462,10 @@ func writeDoctorLine(w io.Writer, c doctorCheck, res doctorResult) {
 	}
 }
 
-// printEvidencePaths emits the resolved evidence/receipts paths after the
-// doctor result summary. Operators running doctor are typically debugging
-// containment and need to know where to find audit logs and receipts.
+// These are the standard paths. The diagnostic does not read the proxy's
+// logging and recorder settings here.
 func printEvidencePaths(w io.Writer) {
-	// Use the same default paths from the install env so there is a single
-	// source of truth for the filesystem layout.
-	_, _ = fmt.Fprintln(w, "Evidence paths:")
+	_, _ = fmt.Fprintln(w, "Evidence paths: standard locations only")
 	_, _ = fmt.Fprintf(w, "  logs:     %s\n", filepath.Join(defaultDataDir, "logs"))
 	_, _ = fmt.Fprintf(w, "  receipts: %s\n", filepath.Join(defaultDataDir, "recorder"))
 }
