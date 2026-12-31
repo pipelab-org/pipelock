@@ -6,7 +6,6 @@
 package contain
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -98,7 +97,7 @@ func TestEvidenceCleanupAfterRepeatedFailures(t *testing.T) {
 				if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 					t.Fatal(err)
 				}
-				confirmEvidenceACLInventory(t.Context(), env)
+				confirmEvidenceACLInventory(env)
 				inv, err := loadEvidenceACLInventory(env)
 				if err != nil || inv.Operator != selected || len(inv.Cleanup) != 0 {
 					t.Errorf("finished record: %+v, %v", inv, err)
@@ -125,7 +124,7 @@ func TestEvidenceCleanupAfterFailedOperatorChange(t *testing.T) {
 	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
-	confirmEvidenceACLInventory(t.Context(), env)
+	confirmEvidenceACLInventory(env)
 	failEvidenceSetup(t, env, second)
 	inv, err := loadEvidenceACLInventory(env)
 	if err != nil || inv.Operator != first || !slices.Equal(inv.Cleanup, []string{second}) {
@@ -225,7 +224,7 @@ func TestEvidenceAccessAfterOperatorIsDeleted(t *testing.T) {
 			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 				t.Fatal(err)
 			}
-			confirmEvidenceACLInventory(t.Context(), env)
+			confirmEvidenceACLInventory(env)
 
 			env.lookupUser, env.runCmd = lookup, realRunCommand
 			if remove {
@@ -256,7 +255,7 @@ func TestEvidenceAccessSurvivesAccountAlias(t *testing.T) {
 	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
-	confirmEvidenceACLInventory(t.Context(), env)
+	confirmEvidenceACLInventory(env)
 	lookup := env.lookupUser
 	env.lookupUser = func(name string) (*user.User, error) {
 		if name == alias {
@@ -275,7 +274,7 @@ func TestEvidenceAccessSurvivesAccountAlias(t *testing.T) {
 	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
-	confirmEvidenceACLInventory(t.Context(), env)
+	confirmEvidenceACLInventory(env)
 	if !hasEvidenceEntry(t, env.dataDir, uid) || !hasEvidenceEntry(t, env.recorderDir(), uid) {
 		t.Error("renaming the operator removed its access")
 	}
@@ -310,7 +309,7 @@ func TestEvidenceAccessOfRecreatedAccount(t *testing.T) {
 			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 				t.Fatal(err)
 			}
-			confirmEvidenceACLInventory(t.Context(), env)
+			confirmEvidenceACLInventory(env)
 
 			uid = recreated
 			setup := stepGrantEvidenceACLs()
@@ -497,8 +496,7 @@ func TestEvidenceRenamedRealUserKeepsLogGrantAndCleansBackup(t *testing.T) {
 }
 
 // An earlier version can leave both the live and backup accounts with access
-// after an interrupted change. Upgrading must revoke both, and a clean upgrade
-// must retire the stale backup.
+// after an interrupted change. Upgrading must revoke both.
 func TestEvidenceUpgradeFromLegacyFailedRevokeUndo(t *testing.T) {
 	const first, second, third = "60121", "60122", "60123"
 
@@ -519,7 +517,7 @@ func TestEvidenceUpgradeFromLegacyFailedRevokeUndo(t *testing.T) {
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatal(err)
 		}
-		confirmEvidenceACLInventory(t.Context(), env)
+		confirmEvidenceACLInventory(env)
 		for _, path := range []string{env.dataDir, dir, log} {
 			if hasEvidenceEntry(t, path, first) || hasEvidenceEntry(t, path, second) {
 				t.Errorf("legacy account kept access to %s: %s", path, currentLogACL(t, path))
@@ -550,76 +548,152 @@ func TestEvidenceUpgradeFromLegacyFailedRevokeUndo(t *testing.T) {
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatal(err)
 		}
-		confirmEvidenceACLInventory(t.Context(), env)
+		confirmEvidenceACLInventory(env)
 		for _, path := range []string{env.dataDir, dir, log} {
 			if hasEvidenceEntry(t, path, first) || hasEvidenceEntry(t, path, second) {
 				t.Errorf("legacy replacing account kept access to %s: %s", path, currentLogACL(t, path))
 			}
 		}
 	})
-
-	t.Run("clean legacy upgrade retires stale backup so later account deletion cannot block removal", func(t *testing.T) {
-		env := evidenceCleanupFixture(t)
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+second+":--x")
-		writeInventoryBackup(t, env, evidenceACLInventory{Operator: "former-deleted-user", Dirs: env.evidenceACLDirs()})
-		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: second, Dirs: []string{env.recorderDir()}}); err != nil {
-			t.Fatal(err)
-		}
-
-		env.operatorUser = second
-		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-			t.Fatal(err)
-		}
-		confirmEvidenceACLInventory(t.Context(), env)
-		if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
-			t.Fatalf("removal blocked by stale legacy backup: %v", err)
-		}
-	})
 }
 
 // An old backup can name an account that was deleted while it still had access.
-// Its name no longer leads to that access, so the backup must survive as the
-// reason removal reports incomplete cleanup.
-func TestEvidenceUpgradeKeepsBackupWhileAnotherAccountHasAccess(t *testing.T) {
+// Setup can't find that access by name, so the backup must survive and removal
+// must refuse to report success.
+func TestEvidenceUpgradeKeepsBackupOfDeletedAccount(t *testing.T) {
 	const deleted, selected = "60121", "60122"
 	env := evidenceCleanupFixture(t)
-	for _, uid := range []string{deleted, selected} {
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+uid+":--x")
-	}
+	grantEverything(t, env, deleted)
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+selected+":--x")
 	writeInventoryBackup(t, env, evidenceACLInventory{Operator: "former-deleted-user", Dirs: env.evidenceACLDirs()})
 	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: selected, Dirs: []string{env.recorderDir()}}); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	env.out = &out
 	env.operatorUser = selected
-	setup := func() {
-		t.Helper()
+	bak := env.evidenceACLInvPath + ".bak"
+	// Clearing only some of the access must not discard the record either.
+	for _, path := range []string{"", env.dataDir} {
+		if path != "" {
+			logFixtureACL(t, path, "setfacl", "-x", "u:"+deleted)
+		}
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatal(err)
 		}
-		confirmEvidenceACLInventory(t.Context(), env)
+		confirmEvidenceACLInventory(env)
+		if _, err := os.Lstat(bak); err != nil {
+			t.Fatalf("backup discarded: %v", err)
+		}
 	}
-	bak := env.evidenceACLInvPath + ".bak"
-	setup()
-	if _, err := os.Lstat(bak); err != nil {
-		t.Fatalf("backup discarded while another account had access: %v", err)
+	err := revokeEvidenceACLs(t.Context(), env, false)
+	if err == nil {
+		t.Fatal("removal reported success with another account's access in place")
 	}
-	if !strings.Contains(out.String(), "another account may still have access to "+env.dataDir) {
-		t.Errorf("no warning about the remaining access: %s", out.String())
+	for _, want := range []string{"former-deleted-user", "getfacl -R -n " + env.dataDir, "delete " + bak} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
 	}
-	if err := revokeEvidenceACLs(t.Context(), env, true); err == nil {
-		t.Error("removal reported success with another account's access in place")
-	}
-
-	// The backup has served its purpose once that access is gone.
-	logFixtureACL(t, env.dataDir, "setfacl", "-x", "u:"+deleted)
-	setup()
-	if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("backup kept after the access was removed: %v", err)
+	// The remedy the error gives must work.
+	if err := os.Remove(bak); err != nil {
+		t.Fatal(err)
 	}
 	if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
 		t.Error(err)
+	}
+}
+
+// The usual reason to change operator is that someone leaves. Upgrading must
+// clear the previous account even without parent access, and must not leave a
+// backup that blocks removal after that account is deleted.
+func TestEvidenceUpgradeClearsPreviousOperator(t *testing.T) {
+	const previous, selected = "60121", "60122"
+	env := evidenceCleanupFixture(t)
+	grantEverything(t, env, previous)
+	logFixtureACL(t, env.dataDir, "setfacl", "-x", "u:"+previous)
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+selected+":--x")
+	writeInventoryBackup(t, env, evidenceACLInventory{Operator: previous, Dirs: env.evidenceACLDirs()})
+	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: selected, Dirs: []string{env.recorderDir()}}); err != nil {
+		t.Fatal(err)
+	}
+	env.operatorUser = selected
+	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	bak := env.evidenceACLInvPath + ".bak"
+	if _, err := os.Lstat(bak); err != nil {
+		t.Fatalf("backup discarded before setup finished: %v", err)
+	}
+	confirmEvidenceACLInventory(env)
+	assertNoEvidenceAccess(t, env, previous)
+	if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("finished backup kept: %v", err)
+	}
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == previous {
+			return nil, user.UnknownUserError(name)
+		}
+		return lookup(name)
+	}
+	if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
+		t.Errorf("removal after the account was deleted: %v", err)
+	}
+}
+
+// Some builds named a replaced operator in a separate field, and a crash could
+// leave that record only in the backup.
+func TestEvidenceUpgradeFromReplacingField(t *testing.T) {
+	const first, second, third = "60121", "60122", "60123"
+	for _, suffix := range []string{"", ".bak"} {
+		for _, action := range []string{"setup", "removal"} {
+			t.Run("record"+suffix+" "+action, func(t *testing.T) {
+				env := evidenceCleanupFixture(t)
+				grantEverything(t, env, first)
+				grantEverything(t, env, second)
+				record := `{"operator":"` + second + `","dirs":["` + env.logsDir() + `","` + env.recorderDir() + `"],"replacing":"` + first + `"}`
+				if err := os.MkdirAll(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(env.evidenceACLInvPath+suffix, []byte(record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if action == "removal" {
+					if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					env.operatorUser = third
+					if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+						t.Fatal(err)
+					}
+					confirmEvidenceACLInventory(env)
+				}
+				assertNoEvidenceAccess(t, env, first)
+				assertNoEvidenceAccess(t, env, second)
+			})
+		}
+	}
+}
+
+// grantEverything gives uid the entries a released version granted.
+func grantEverything(t *testing.T, env *installEnv, uid string) {
+	t.Helper()
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+uid+":--x")
+	for _, dir := range env.evidenceACLDirs() {
+		if err := os.MkdirAll(dir, modeDirPrivate); err != nil {
+			t.Fatal(err)
+		}
+		logFixtureACL(t, dir, "setfacl", "-R", "-m", "u:"+uid+":rX")
+		logFixtureACL(t, dir, "setfacl", "-m", "d:u:"+uid+":rX")
+	}
+}
+
+func assertNoEvidenceAccess(t *testing.T, env *installEnv, uid string) {
+	t.Helper()
+	for _, path := range []string{env.dataDir, env.recorderDir(), env.logsDir(), env.serviceAuditLog} {
+		if hasEvidenceEntry(t, path, uid) {
+			t.Errorf("account %s kept access to %s: %s", uid, path, currentLogACL(t, path))
+		}
 	}
 }
 
@@ -632,7 +706,7 @@ func TestConfirmEvidenceACLInventorySkipsUnconfirmedRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 		env.operatorUser = ""
-		confirmEvidenceACLInventory(t.Context(), env)
+		confirmEvidenceACLInventory(env)
 		inv, err := loadEvidenceACLInventory(env)
 		if err != nil || !slices.Equal(inv.Cleanup, []string{"60121"}) {
 			t.Fatalf("cleanup list cleared without an operator: %+v, %v", inv, err)
@@ -651,7 +725,7 @@ func TestConfirmEvidenceACLInventorySkipsUnconfirmedRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 		env.operatorUser = "missing-operator"
-		confirmEvidenceACLInventory(t.Context(), env)
+		confirmEvidenceACLInventory(env)
 		inv, err := loadEvidenceACLInventory(env)
 		if err != nil || !inv.PendingLogGrant || !slices.Equal(inv.Cleanup, []string{"60122"}) {
 			t.Fatalf("markers cleared while operator was unresolved: %+v, %v", inv, err)
@@ -723,204 +797,5 @@ func TestRevokeEvidenceACLs_SymlinkBackupFailsClosed(t *testing.T) {
 	}
 	if _, lerr := os.Lstat(env.evidenceACLInvPath); lerr != nil {
 		t.Errorf("live inventory deleted despite symlink backup refusal: %v", lerr)
-	}
-}
-
-// Residual subdirectory or default ACLs (and malformed backups) must keep the
-// old backup in place until every managed evidence path is clean.
-func TestEvidenceBackupRetirementChecksSubdirsAndMalformedRecords(t *testing.T) {
-	t.Run("residual recorder default and log ACLs keep backup after parent is cleared", func(t *testing.T) {
-		const deleted, selected = "60121", "60122"
-		env := evidenceCleanupFixture(t)
-		if err := os.MkdirAll(env.recorderDir(), modeDirPrivate); err != nil {
-			t.Fatal(err)
-		}
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+deleted+":--x")
-		logFixtureACL(t, env.recorderDir(), "setfacl", "-R", "-m", "u:"+deleted+":rX")
-		logFixtureACL(t, env.recorderDir(), "setfacl", "-m", "d:u:"+deleted+":rX")
-		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+deleted+":r-x")
-		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+deleted+":r--")
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+selected+":--x")
-		writeInventoryBackup(t, env, evidenceACLInventory{Operator: "former-deleted-user", Dirs: env.evidenceACLDirs()})
-		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: selected, Dirs: []string{env.recorderDir()}}); err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		env.out = &out
-		env.operatorUser = selected
-		setup := func() {
-			t.Helper()
-			out.Reset()
-			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-				t.Fatal(err)
-			}
-			confirmEvidenceACLInventory(t.Context(), env)
-		}
-		bak := env.evidenceACLInvPath + ".bak"
-		setup()
-		for _, want := range []string{env.dataDir, env.recorderDir(), env.logsDir()} {
-			if !strings.Contains(out.String(), want) {
-				t.Errorf("warning omitted %s:\n%s", want, out.String())
-			}
-		}
-
-		// Clearing only dataDir must not retire the backup while subdir ACLs remain.
-		logFixtureACL(t, env.dataDir, "setfacl", "-x", "u:"+deleted)
-		setup()
-		if _, err := os.Lstat(bak); err != nil {
-			t.Fatalf("backup retired while subdir ACLs remained: %v", err)
-		}
-		if err := revokeEvidenceACLs(t.Context(), env, true); err == nil {
-			t.Fatal("removal succeeded while subdir ACLs remained")
-		}
-
-		// Clearing logsDir and access on recorderDir while leaving default:user on recorderDir must still keep backup.
-		logFixtureACL(t, env.logsDir(), "setfacl", "-n", "-R", "-x", "u:"+deleted)
-		logFixtureACL(t, env.recorderDir(), "setfacl", "-R", "-x", "u:"+deleted)
-		setup()
-		if _, err := os.Lstat(bak); err != nil {
-			t.Fatalf("backup retired while default ACL remained on recorderDir: %v", err)
-		}
-
-		// Clearing the remaining default ACL retires the backup cleanly.
-		logFixtureACL(t, env.recorderDir(), "setfacl", "-x", "d:u:"+deleted)
-		setup()
-		if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("backup kept after all residual ACLs were removed: %v (out=%s)", err, out.String())
-		}
-		if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("renamed legacy operator selected without log flag keeps backup while unrecorded log ACL remains", func(t *testing.T) {
-		realUser, err := user.Lookup("nobody")
-		if err != nil {
-			realUser, err = user.Current()
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		if realUser.Username == realUser.Uid {
-			t.Skip("real user name equals UID")
-		}
-		env := evidenceCleanupFixture(t)
-		lookup := env.lookupUser
-		env.lookupUser = func(name string) (*user.User, error) {
-			if name == realUser.Username {
-				return realUser, nil
-			}
-			return lookup(name)
-		}
-		if err := os.MkdirAll(env.recorderDir(), modeDirPrivate); err != nil {
-			t.Fatal(err)
-		}
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+realUser.Uid+":--x")
-		logFixtureACL(t, env.recorderDir(), "setfacl", "-R", "-m", "u:"+realUser.Uid+":rX")
-		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+realUser.Uid+":r-x")
-		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+realUser.Uid+":r--")
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:60122:--x")
-		writeInventoryBackup(t, env, evidenceACLInventory{Operator: "former-name", Dirs: env.evidenceACLDirs()})
-		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: "60122", Dirs: []string{env.recorderDir()}}); err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		env.out = &out
-		env.operatorUser, env.grantOperatorLogRead = realUser.Username, false
-		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-			t.Fatal(err)
-		}
-		confirmEvidenceACLInventory(t.Context(), env)
-		bak := env.evidenceACLInvPath + ".bak"
-		if _, err := os.Lstat(bak); err != nil {
-			t.Fatalf("backup retired despite unrecorded log ACL: %v", err)
-		}
-		if !strings.Contains(out.String(), env.logsDir()) {
-			t.Errorf("warning did not identify %s:\n%s", env.logsDir(), out.String())
-		}
-
-		// Removing the unrecorded log ACL allows the real user's setup to retire .bak cleanly
-		// (also proving retireEvidenceBackup reads numeric UIDs rather than symbolic usernames).
-		logFixtureACL(t, env.logsDir(), "setfacl", "-n", "-R", "-x", "u:"+realUser.Uid)
-		out.Reset()
-		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-			t.Fatal(err)
-		}
-		confirmEvidenceACLInventory(t.Context(), env)
-		if _, err := os.Lstat(bak); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("backup not retired for real user after clearing unrecorded log ACL: %v (out=%s)", err, out.String())
-		}
-	})
-
-	t.Run("malformed backup is kept with warning", func(t *testing.T) {
-		env := evidenceCleanupFixture(t)
-		var out bytes.Buffer
-		env.out = &out
-		env.operatorUser = "60122"
-		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-			t.Fatal(err)
-		}
-		bak := env.evidenceACLInvPath + ".bak"
-		if err := os.WriteFile(bak, []byte("{corrupt"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		confirmEvidenceACLInventory(t.Context(), env)
-		if _, err := os.Lstat(bak); err != nil {
-			t.Fatalf("corrupt backup was deleted: %v", err)
-		}
-		if !strings.Contains(out.String(), "could not be read") {
-			t.Errorf("expected warning for unreadable backup, got:\n%s", out.String())
-		}
-		if err := revokeEvidenceACLs(t.Context(), env, false); err == nil {
-			t.Fatal("removal succeeded despite corrupt backup")
-		}
-	})
-}
-
-// A crash during an earlier version's backupAndWrite can leave only .bak with a
-// legacy Replacing marker. Setup must still revoke the replaced operator.
-func TestEvidenceUpgradeFromBackupOnlyWithReplacingMarker(t *testing.T) {
-	const first, second, third = "60121", "60122", "60123"
-	for _, parentGone := range []bool{false, true} {
-		name := "with parent traversal"
-		if parentGone {
-			name = "without parent traversal"
-		}
-		t.Run(name, func(t *testing.T) {
-			env := evidenceCleanupFixture(t)
-			if err := os.MkdirAll(env.recorderDir(), modeDirPrivate); err != nil {
-				t.Fatal(err)
-			}
-			if !parentGone {
-				logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
-			}
-			logFixtureACL(t, env.recorderDir(), "setfacl", "-R", "-m", "u:"+first+":rX")
-			logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
-			logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
-			logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+second+":--x")
-			if err := os.MkdirAll(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
-				t.Fatal(err)
-			}
-			legacyBak := `{"operator":"` + second + `","dirs":["` + env.logsDir() + `","` + env.recorderDir() + `"],"replacing":"` + first + `"}`
-			if err := os.WriteFile(env.evidenceACLInvPath+".bak", []byte(legacyBak), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			env.operatorUser = third
-			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-				t.Fatal(err)
-			}
-			confirmEvidenceACLInventory(t.Context(), env)
-			for _, path := range []string{env.dataDir, env.recorderDir(), env.logsDir(), env.serviceAuditLog} {
-				if hasEvidenceEntry(t, path, first) || hasEvidenceEntry(t, path, second) {
-					t.Errorf("prior account kept access to %s: %s", path, currentLogACL(t, path))
-				}
-			}
-			if _, err := os.Lstat(env.evidenceACLInvPath + ".bak"); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("legacy backup remained after full cleanup: %v", err)
-			}
-			if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
-				t.Fatal(err)
-			}
-		})
 	}
 }

@@ -809,7 +809,7 @@ func stepWaitPipelockReady() step {
 			if err := clearPendingServiceInstall(env); err != nil {
 				return false, err
 			}
-			confirmEvidenceACLInventory(ctx, env)
+			confirmEvidenceACLInventory(env)
 			return false, nil
 		},
 	}
