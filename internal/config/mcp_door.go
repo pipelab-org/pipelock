@@ -27,7 +27,7 @@ type MCPDoor struct {
 	Issuer            string              `yaml:"issuer"`
 	Audience          string              `yaml:"audience"`
 	Mode              string              `yaml:"mode"`
-	SigningAlgorithms []string            `yaml:"signing_algorithms,omitempty"`
+	SigningAlgorithms []string            `yaml:"signing_algorithms,omitempty" json:",omitempty"`
 	JWKSFile          string              `yaml:"jwks_file"`
 	IntrospectionURL  string              `yaml:"introspection_url"`
 	ClientID          string              `yaml:"client_id"`

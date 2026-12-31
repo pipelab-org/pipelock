@@ -4,6 +4,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -150,6 +152,16 @@ func TestMCPDoorCloneAndHash(t *testing.T) {
 	}
 	if c.CanonicalPolicyHash() == clone.CanonicalPolicyHash() {
 		t.Fatal("door authorization omitted from policy hash")
+	}
+	// A door configured before this field existed keeps its policy hash.
+	unset := c.Clone()
+	unset.MCPDoor.SigningAlgorithms = nil
+	encoded, err := json.Marshal(unset.MCPDoor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("SigningAlgorithms")) {
+		t.Fatal("an unset signing_algorithms is part of the policy hash")
 	}
 	algOnly := c.Clone()
 	algOnly.MCPDoor.SigningAlgorithms = []string{"ML-DSA-87"}
