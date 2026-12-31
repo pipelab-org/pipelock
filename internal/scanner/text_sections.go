@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -1482,14 +1483,14 @@ func expressionWidth(re *syntax.Regexp) (width int, unlimited bool) {
 	}
 }
 
-// expressionTakes reports whether a repeat of the expression can be read over words
-// of any kind, and over the spaces between them. A list of certain words cannot.
+// expressionTakes reports whether a repeat of the expression can be read over words,
+// if only certain ones, and over the spaces between them.
 func expressionTakes(re *syntax.Regexp) (letters, spaces bool) {
 	switch re.Op {
 	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
 		return true, true
 	case syntax.OpLiteral:
-		return false, strings.ContainsAny(string(re.Rune), " \n")
+		return strings.ContainsFunc(string(re.Rune), unicode.IsLetter), strings.ContainsAny(string(re.Rune), " \n")
 	case syntax.OpCharClass:
 		var small, large int // letters of either case
 		for i := 0; i < len(re.Rune); i += 2 {

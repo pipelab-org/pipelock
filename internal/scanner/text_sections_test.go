@@ -319,7 +319,7 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 		},
 	} {
 		s := cleanMemoScanner(t, build)
-		if s.dlpSpansText != (name == "dlp") || s.wordingSpansText != (name == "wording") {
+		if s.dlpSpansText != (name == "dlp") || !s.wordingSpansText { // two shipped wording rules do
 			t.Fatalf("%s: dlp=%v wording=%v", name, s.dlpSpansText, s.wordingSpansText)
 		}
 		if name == "dlp" {
@@ -332,8 +332,8 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 			t.Errorf("not found: %+v", got)
 		}
 	}
-	if s := cleanMemoScanner(t, nil); s.dlpSpansText || s.wordingSpansText {
-		t.Fatal("no shipped rule spans ordinary text")
+	if s := cleanMemoScanner(t, nil); s.dlpSpansText {
+		t.Fatal("no shipped rule for secrets spans ordinary text")
 	}
 }
 
@@ -396,12 +396,31 @@ func TestNeedsAnchor(t *testing.T) {
 	}
 }
 
+// A rule can repeat a few words for longer than a section sees.
+func TestSectionsMatchRulesThatRepeatWords(t *testing.T) {
+	r := sectionRandom(110)
+	var words strings.Builder
+	for words.Len() < 300<<10 {
+		words.WriteString([]string{"alpha ", "bravo ", "alpha.", "bravo."}[r.Intn(4)])
+	}
+	text := "x BEGIN" + words.String() + "END x"
+	expression := `BEGIN(?:alpha[ .]|bravo[ .])+END`
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Words", Regex: expression, Severity: config.SeverityHigh})
+	})
+	if got := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), text, ""); !slices.Contains(sectionNames(got), "Words") {
+		t.Errorf("not found: %v", sectionNames(got))
+	}
+}
+
 func TestSpansText(t *testing.T) {
 	for expression, want := range map[string]bool{
 		`AKIA[A-Z0-9]{16}`:                  false,
 		`key\s*=\s*[A-Za-z0-9+/]{20,}`:      false,
 		`postgres://[^\s:/?#]*:[^\s/?#@]+@`: false,
-		`(?:(?:secure|external)\s+)*link`:   false,
+		`(?:(?:secure|external)\s+)*link`:   true,
+		`BEGIN(?:alpha[ .]|bravo[ .])+END`:  true,
+		`a(?:12 )*b`:                        false,
 		`a[^\n]{0,200}b`:                    false,
 		`a[\s\S]*b`:                         true,
 		`(?s)a.+b`:                          true,
