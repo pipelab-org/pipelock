@@ -278,11 +278,12 @@ func TestDoorDefinitionContractActivatedDuringDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name, args string
 		activate   bool
+		warned     bool
 	}{
-		{"clean call", `{}`, true},
-		{"warned call", warnArgs, true},
-		{"unchanged contract", `{}`, false},
-		{"unchanged contract on a warned call", warnArgs, false},
+		{"clean call", `{}`, true, false},
+		{"warned call", warnArgs, true, true},
+		{"unchanged contract", `{}`, false, false},
+		{"unchanged contract on a warned call", warnArgs, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			door := newDoorFixture(t, config.MCPDoorJWT)
@@ -293,7 +294,10 @@ func TestDoorDefinitionContractActivatedDuringDiscovery(t *testing.T) {
 			deny := mcpLiveLockLoader(t, contractruntime.ModeLive, rule)
 			var loader atomic.Pointer[contractruntime.Loader]
 			loader.Store(observe)
+			rec := &mockRecorder{}
 			opts := recoveryOpts(t, door)
+			opts.Store = &mockStore{rec: rec}
+			opts.AdaptiveCfg = adaptiveCfgEnabled()
 			opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock}
 			opts.ContractLoaderPtr = &loader
 			opts.ContractAgent = mcpLiveLockAgent
@@ -311,6 +315,13 @@ func TestDoorDefinitionContractActivatedDuringDiscovery(t *testing.T) {
 			}
 			if f.lists.Load() != 1 || f.calls.Load() != want || strings.Contains(body, "definition_unverified") != tc.activate {
 				t.Fatalf("lists=%d calls=%d want %d: %s", f.lists.Load(), f.calls.Load(), want, body)
+			}
+			var wantSignals []session.SignalType
+			if tc.warned {
+				wantSignals = []session.SignalType{session.SignalWarning}
+			}
+			if !slices.Equal(rec.signals, wantSignals) {
+				t.Fatalf("adaptive signals = %v, want %v", rec.signals, wantSignals)
 			}
 		})
 	}

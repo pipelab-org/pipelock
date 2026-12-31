@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -418,7 +419,10 @@ func TestDoorDefinitionSkipsDiscoveryOnLaterInputGates(t *testing.T) {
 			t.Run("input_"+inputAction, func(t *testing.T) {
 				door := newDoorFixture(t, config.MCPDoorJWT)
 				var loaderPtr atomic.Pointer[contractruntime.Loader]
+				rec := &mockRecorder{}
 				opts := baseDoorOpts(t, door)
+				opts.Store = &mockStore{rec: rec}
+				opts.AdaptiveCfg = adaptiveCfgEnabled()
 				opts.InputCfg = &InputScanConfig{Enabled: true, Action: inputAction, OnParseError: config.ActionBlock}
 				opts.ContractLoaderPtr = &loaderPtr
 				opts.ContractAgent = mcpLiveLockAgent
@@ -457,6 +461,13 @@ func TestDoorDefinitionSkipsDiscoveryOnLaterInputGates(t *testing.T) {
 				data := decodeRPCError(t, string(body))
 				if got := data[mcpBlockReasonKey]; got != string(blockreason.ContractDefaultDeny) {
 					t.Fatalf("block_reason = %v, want %s", got, blockreason.ContractDefaultDeny)
+				}
+				var wantSignals []session.SignalType
+				if inputAction == config.ActionWarn {
+					wantSignals = []session.SignalType{session.SignalWarning}
+				}
+				if !slices.Equal(rec.signals, wantSignals) {
+					t.Fatalf("adaptive signals = %v, want %v", rec.signals, wantSignals)
 				}
 			})
 		}
