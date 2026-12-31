@@ -722,7 +722,9 @@ func mcpCmdWithAuditLoggerFactory(newAuditLogger mcpAuditLoggerFactory) *cobra.C
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "MCP (Model Context Protocol) security scanning",
-		Long: `Scan MCP JSON-RPC 2.0 responses for inbound generic credentials, and any wording rules that are on, before they reach the agent.
+		Long: `Use mcp proxy to check messages between a client and a tool server.
+Use mcp scan to check responses read from standard input for credentials
+and any wording rules that are on.
 
 Examples:
   mcp-server | pipelock mcp scan
@@ -931,8 +933,17 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 	cmd := &cobra.Command{
 		Use:   "proxy [flags] [-- COMMAND [ARGS...]]",
 		Short: "Proxy an MCP server, scanning requests and responses",
-		Long: `Launches an MCP server subprocess and proxies its stdio transport with
-bidirectional scanning:
+		Long: `Check messages between an MCP client and a tool server. Start a local
+server over standard input and output, or connect to an MCP server or
+gateway with --upstream. Add --listen to accept HTTP clients with an
+HTTP upstream.
+
+The server can make its own web requests. Checking MCP messages
+doesn't force those connections through the web proxy. For a local
+server, --child-proxy supplies proxy settings a program can ignore.
+--sandbox requests operating system restrictions on that process.
+Only the Linux sandbox has a web proxy bridge. Choose one option.
+A remote server needs its own network controls.
 
   - Responses (server->client) are scanned for credentials, and for any wording rules that are on.
   - Requests (client->server) are scanned for secret leaks, and for any wording rules that are on.
@@ -1617,7 +1628,8 @@ Key-free evidence capture:
 					HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
 					Session:             runSession,
 				}
-				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
+				// A whitespace-only dir makes the recorder a no-op, but a v3 stream still writes there.
+				printFlightRecorderStatus(cmd.ErrOrStderr(), useV3 || !rec.IsNop(), cfg.FlightRecorder.Dir)
 				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
 					surfaces := []string{surface}

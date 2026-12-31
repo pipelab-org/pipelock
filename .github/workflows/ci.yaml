@@ -2497,12 +2497,16 @@ jobs:
   # (pipelock and pipelock-verifier on six platforms) are built once with the
   # pinned Go and GoReleaser and the release build flags, and
   # scripts/frozen_artifact.py records each binary's SHA-256 against an
-  # inventory it holds independently of GoReleaser's output. No secrets: the
-  # binaries embed no keyrings and carry scripts/git-version.sh's development
-  # version, so they are development evidence, never a release candidate.
+  # inventory it holds independently of GoReleaser's output. They carry
+  # scripts/snapshot_version.py's version, so they are development evidence,
+  # never a release candidate. They embed the public verification keys from
+  # scripts/public-keys.json, so they can check signed rule bundles, licenses
+  # and Stable updates. No secrets and no signing key are here.
   # build-binaries above keeps the OSS build and its checks. artifact-smoke runs
   # exactly these bytes on each platform. A green main push run's frozen
-  # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch).
+  # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch). Its
+  # manifest is also in the small accepted artifact, so a local build of the
+  # same commit can be checked against the accepted digests without it.
   freeze:
     needs: [security-scan, changed-files]
     # Skipped only where build-binaries is: a documentation-only pull request or
@@ -2518,6 +2522,7 @@ jobs:
       version: ${{ steps.manifest.outputs.version }}
       attempt: ${{ steps.manifest.outputs.attempt }}
       manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+      manifest_base64: ${{ steps.manifest.outputs.manifest_base64 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
       linux_amd64: ${{ steps.linux_amd64.outputs.artifact-id }}
@@ -2563,32 +2568,43 @@ jobs:
           test "$got" = "${GORELEASER_VERSION#v}"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
-      # Development keyrings are empty, as in build-binaries; release-build
-      # alone embeds the real public keyrings.
-      - name: Build the public targets once
-        env:
-          LICENSE_PUBLIC_KEY: ''
-          RULES_KEYRING_HEX: ''
-          RELEASE_KEYRING_HEX: ''
+      - name: Name the build
+        id: version
         run: |
           set -euo pipefail
-          PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"
+          version="$(python3 scripts/snapshot_version.py)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the public targets once
+        env:
+          PIPELOCK_SNAPSHOT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
           GOVERSION="$(go env GOVERSION)"
-          export PIPELOCK_SNAPSHOT_VERSION GOVERSION
+          export GOVERSION
+          public_keys="$(python3 scripts/public_keys.py env)"
+          while IFS= read -r line; do export "${line?}"; done <<< "$public_keys"
           goreleaser build --snapshot --clean --id pipelock --id pipelock-verifier
 
       - name: Write the digest manifest
         id: manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          version="$(./scripts/git-version.sh)"
+          version="$VERSION"
+          # On their own lines, so a failure stops the step instead of leaving a blank.
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          go_version="$(go env GOVERSION)"
           python3 scripts/frozen_artifact.py write dist dist/manifest.json \
-            --version "$version" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
-            --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --version "$version" --commit "$GITHUB_SHA" --tree "$tree" \
+            --go "$go_version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           digest="$(sha256sum dist/manifest.json | cut -d' ' -f1)"
           echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
+          manifest_base64="$(base64 < dist/manifest.json | tr -d '\n')"
+          echo "manifest_base64=$manifest_base64" >> "$GITHUB_OUTPUT"
           printf 'manifest sha256 %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
 
       # All six main jobs check the very archive the nightly record names.
@@ -3010,31 +3026,39 @@ jobs:
 
       # Only after the gate above passed, and only on a main push (the only
       # runs a nightly fetch reads): name the exact frozen artifact this run
-      # accepted. A nightly fetch resolves the build through this record, by
-      # artifact ID and digest, and never by name.
+      # accepted, and keep its manifest beside the record. A nightly fetch
+      # resolves the build through this record, by artifact ID and digest, and
+      # never by name.
       - name: Record the accepted frozen artifact
         if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         env:
           FROZEN_ID: ${{ needs.freeze.outputs.artifact_id }}
           FROZEN_DIGEST: ${{ needs.freeze.outputs.artifact_digest }}
           FROZEN_ATTEMPT: ${{ needs.freeze.outputs.attempt }}
+          MANIFEST_SHA256: ${{ needs.freeze.outputs.manifest_sha256 }}
+          MANIFEST_BASE64: ${{ needs.freeze.outputs.manifest_base64 }}
         run: |
           set -euo pipefail
           digest="${FROZEN_DIGEST#sha256:}"
-          [[ "$FROZEN_ID" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[0-9]+$ ]] || {
+          [[ "$FROZEN_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
             echo "freeze reported no artifact identity" >&2
             exit 1
           }
           mkdir -p "$RUNNER_TEMP/accepted"
-          printf '{"schema": 1, "commit": "%s", "run_id": "%s", "run_attempt": "%s", "freeze_attempt": "%s", "artifact_id": %s, "artifact_digest": "sha256:%s"}\n' \
+          printf '%s' "$MANIFEST_BASE64" | base64 --decode > "$RUNNER_TEMP/accepted/manifest.json"
+          printf '%s  %s\n' "$MANIFEST_SHA256" "$RUNNER_TEMP/accepted/manifest.json" | sha256sum --check
+          printf '{"schema": 1, "commit": "%s", "run_id": "%s", "run_attempt": "%s", "freeze_attempt": "%s", "artifact_id": %s, "artifact_digest": "sha256:%s", "manifest_sha256": "%s"}\n' \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$FROZEN_ATTEMPT" "$FROZEN_ID" "$digest" \
+            "$MANIFEST_SHA256" \
             > "$RUNNER_TEMP/accepted/accepted.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           name: accepted-${{ github.sha }}
-          path: ${{ runner.temp }}/accepted/accepted.json
+          path: |
+            ${{ runner.temp }}/accepted/accepted.json
+            ${{ runner.temp }}/accepted/manifest.json
           overwrite: true
           if-no-files-found: error
           retention-days: 30

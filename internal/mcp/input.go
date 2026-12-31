@@ -198,6 +198,11 @@ type InputVerdict struct {
 	// partialDLP records a known finding on an incomplete scan for local
 	// diagnostics only. Keep it out of match handling and the wire verdict.
 	partialDLP bool
+	// splitCoreDLP records that a core-critical DLP match came from multi-field
+	// split-secret reassembly. Per-scalar redaction cannot scrub a secret
+	// spread across separate fields, so preRedactionBlock must not defer the
+	// immutable core floor for it.
+	splitCoreDLP bool
 	// Assessment is runtime recovery evidence, separate from delivery.
 	Assessment      scanner.InjectionAssessment `json:"-"`
 	ID              json.RawMessage             `json:"id"`

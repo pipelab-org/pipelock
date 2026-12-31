@@ -1,0 +1,79 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package cliutil
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/hex"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// WalkTCPListeners visits the listening sockets in one Linux /proc/net/tcp
+// or /proc/net/tcp6 table. The inode identifies the open socket, independent
+// of the account or process that created it.
+func WalkTCPListeners(path string, visit func(ip net.IP, port uint16, inode uint64)) error {
+	const tcpStateListen = "0A" // hex 10, LISTEN per include/net/tcp_states.h
+	f, err := os.Open(path)     // #nosec G304 -- /proc path is constant
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	first := true
+	for scanner.Scan() {
+		if first {
+			first = false // header row
+			continue
+		}
+		fields := strings.Fields(scanner.Text())
+		// Required columns: local_address, state (index 3), inode (index 9).
+		if len(fields) < 10 {
+			continue
+		}
+		if fields[3] != tcpStateListen {
+			continue
+		}
+		// fields[1] is "ADDR:PORT" hex. Take last 4 chars (port).
+		localCol := fields[1]
+		idx := strings.LastIndex(localCol, ":")
+		if idx < 0 || idx+1 >= len(localCol) {
+			continue
+		}
+		ip := parseProcNetIP(localCol[:idx], strings.HasSuffix(path, "tcp6"))
+		port64, err := strconv.ParseUint(localCol[idx+1:], 16, 16)
+		if err != nil {
+			continue
+		}
+		inode, err := strconv.ParseUint(fields[9], 10, 64)
+		if err != nil || inode == 0 {
+			continue
+		}
+		visit(ip, uint16(port64), inode)
+	}
+	return scanner.Err()
+}
+
+func parseProcNetIP(hexAddr string, isIPv6 bool) net.IP {
+	size := net.IPv4len
+	if isIPv6 {
+		size = net.IPv6len
+	}
+	raw, err := hex.DecodeString(hexAddr)
+	if err != nil || len(raw) != size {
+		return nil
+	}
+	// Both Linux TCP tables print each network address word as a
+	// host-order integer. Store each word back in its original order.
+	for i := 0; i < len(raw); i += 4 {
+		binary.NativeEndian.PutUint32(raw[i:], binary.BigEndian.Uint32(raw[i:]))
+	}
+	return net.IP(raw).To16()
+}

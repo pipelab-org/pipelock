@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -77,7 +78,7 @@ type upgradeEnv struct {
 	integrityPin   string
 	serviceName    string
 	unitPath       string
-	proxyPort      int
+	nftRulesPath   string
 
 	// Readiness.
 	readinessTimeout time.Duration
@@ -105,7 +106,7 @@ func defaultUpgradeEnv(out, errOut io.Writer) *upgradeEnv {
 		integrityPin:     defaultIntegrityPin,
 		serviceName:      defaultServiceName,
 		unitPath:         defaultSystemUnitPath,
-		proxyPort:        defaultProxyPort,
+		nftRulesPath:     defaultNFTRulesPath,
 		readinessTimeout: installReadinessTimeout,
 	}
 }
@@ -125,7 +126,8 @@ The upgrade is FAIL-CLOSED at every step:
      checksums, and signatures fail-closed before replacing itself.
   2. Re-pin the integrity hash against the newly deployed binary.
   3. Restart the pipelock systemd service and wait for readiness.
-  4. Run 'contain verify' and require exit 0 (every probe passed).
+  4. Run 'contain verify' on the installed proxy port and require exit 0
+     (every probe passed).
 
 If any step after binary replacement fails, the previous binary, integrity
 pin, and any migrated service unit are restored before exit.
@@ -134,11 +136,16 @@ This eliminates the gap between 'pipelock update' and the containment
 integrity pin: an ordinary update leaves the pin stale, causing probe 10
 to report a mismatch on a host that is actually healthy.
 
-Release-signature verification is performed by the deployed binary, not by
-whichever copy you invoke this command from. A build with no embedded release
-keyring cannot verify a release and its 'update' step will refuse; recover
-such a host with 'contain install --pipelock-binary <path>' after independent
-signature, checksum, and attestation verification.
+The deployed binary verifies the release signature, even when you run this
+command from another copy. If the deployed binary lacks the release keyring,
+the update stops. Verify the new file's signature, checksum and attestation
+separately. Run the independently verified binary itself. This example
+assumes you're the operator and the verified file is /opt/next/pipelock.
+
+  sudo /opt/next/pipelock contain install --dry-run
+
+For a root job, specify --operator-user. Review the plan before repeating
+the command without --dry-run.
 
 Must be run as root.
 
@@ -163,6 +170,8 @@ Exit codes:
 
 	return cmd
 }
+
+const localReinstallHint = "Run the independently verified binary itself to preview the repair, for example 'sudo /opt/next/pipelock contain install --dry-run' as the operator"
 
 var (
 	errUpgradeVerify    = errors.New("post-upgrade verification failed")
@@ -222,19 +231,18 @@ func runUpgrade(ctx context.Context, env *upgradeEnv, opts upgradeOpts) error {
 		}
 		if subtle.ConstantTimeCompare([]byte(currentHash), []byte(pinned)) != 1 {
 			return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf(
-				"%w: deployed binary hash does not match integrity pin (binary may be tampered; "+
-					"recover with 'contain install --pipelock-binary <path>' after independent verification)",
-				errUpgradeIntegrity))
+				"%w: deployed binary hash does not match integrity pin (possible tampering). "+
+					"Investigate the mismatch before reinstalling. %s",
+				errUpgradeIntegrity, localReinstallHint))
 		}
 		_, _ = fmt.Fprintln(w, "pre-upgrade integrity check passed")
 	case errors.Is(oldPinErr, fs.ErrNotExist):
 		// No pin file — this is a first install or the pin was never written.
 		// FAIL-CLOSED: refuse to execute an unpinned binary as root.
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf(
-			"%w: no integrity pin at %s; cannot verify deployed binary before executing it as root "+
-				"(run 'contain install' first to establish the pin, or "+
-				"'contain install --pipelock-binary <path>' to re-pin a known-good binary)",
-			errUpgradeIntegrity, env.integrityPin))
+			"%w: no integrity pin at %s. Cannot verify the deployed binary before running it as root. "+
+				"%s. For first setup, supply --config to the verified installer",
+			errUpgradeIntegrity, env.integrityPin, localReinstallHint))
 	default:
 		// Pin file exists but is unreadable (permission error, I/O error).
 		// FAIL-CLOSED: an unreadable pin could be tamper evidence.
@@ -249,7 +257,8 @@ func runUpgrade(ctx context.Context, env *upgradeEnv, opts upgradeOpts) error {
 	// restart so a host whose managed config drifted out of containment posture
 	// stops with its running service untouched.
 	_, _ = fmt.Fprintln(w, "validating containment managed config...")
-	if err := preflightUpgradeManagedConfig(ctx, env); err != nil {
+	proxyPort, err := preflightUpgradeManagedConfig(ctx, env)
+	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("%w: %w", errUpgradeConfig, err))
 	}
 	_, _ = fmt.Fprintln(w, "  managed config accepted")
@@ -383,7 +392,7 @@ func runUpgrade(ctx context.Context, env *upgradeEnv, opts upgradeOpts) error {
 
 	// ── Step 7: final verification ──────────────────────────────────────
 	_, _ = fmt.Fprintln(w, "running post-upgrade verification...")
-	if err := upgradePostVerify(ctx, env); err != nil {
+	if err := upgradePostVerify(ctx, env, proxyPort); err != nil {
 		_, _ = fmt.Fprintf(env.errOut, "post-upgrade verify failed: %v\n", err)
 		if rbErr := rollbackAll(); rbErr != nil {
 			return cliutil.ExitCodeError(cliutil.ExitGeneral, errors.Join(
@@ -538,16 +547,24 @@ func upgradeRestartAndWait(ctx context.Context, env *upgradeEnv) error {
 // rechecks the managed config. The latter repeats the pre-mutation condition:
 // a concurrent config edit cannot make an otherwise successful binary upgrade
 // bless a host whose metrics surface no longer satisfies containment policy.
-func upgradePostVerify(ctx context.Context, env *upgradeEnv) error {
-	out, code, err := env.runCmd(ctx, env.pipelockTarget, "contain", "verify")
+func upgradePostVerify(ctx context.Context, env *upgradeEnv, proxyPort int) error {
+	args := []string{"contain", "verify"}
+	if proxyPort != defaultProxyPort {
+		args = append(args, "--port", strconv.Itoa(proxyPort))
+	}
+	out, code, err := env.runCmd(ctx, env.pipelockTarget, args...)
 	if err != nil {
 		return fmt.Errorf("exec contain verify: %w", err)
 	}
 	if code != 0 {
 		return fmt.Errorf("contain verify exited %d: %s", code, truncateForErr(out))
 	}
-	if err := preflightUpgradeManagedConfig(ctx, env); err != nil {
+	currentPort, err := preflightUpgradeManagedConfig(ctx, env)
+	if err != nil {
 		return err
+	}
+	if currentPort != proxyPort {
+		return fmt.Errorf("managed proxy port changed during upgrade from %d to %d", proxyPort, currentPort)
 	}
 	return nil
 }
@@ -810,37 +827,59 @@ func insertServiceDirective(body, line string) (string, bool) {
 // for both the deployed runtime binary and the containment service sandbox.
 // It intentionally runs only after runUpgrade verified the deployed binary's
 // integrity pin, because this invokes that binary as root.
-func preflightUpgradeManagedConfig(ctx context.Context, env *upgradeEnv) error {
+func preflightUpgradeManagedConfig(ctx context.Context, env *upgradeEnv) (int, error) {
 	configPath := filepath.Clean(env.configPath)
 	data, err := env.readFile(configPath)
 	if err != nil {
-		return fmt.Errorf("read managed config %s: %w", configPath, err)
+		if errors.Is(err, os.ErrNotExist) {
+			if port, portErr := installedProxyPort(env.readFile, env.nftRulesPath); portErr == nil {
+				return 0, fmt.Errorf("read managed config %s: %w; %s", configPath, err, missingConfigRemedy(port))
+			}
+		}
+		return 0, fmt.Errorf("read managed config %s: %w", configPath, err)
 	}
-	if _, err := containServiceReadOnlyPaths(data, env.proxyPort); err != nil {
-		return fmt.Errorf("validate managed config %s for containment: %w", configPath, err)
+	port, err := installedProxyPort(env.readFile, env.nftRulesPath)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := containServiceReadOnlyPaths(data, port); err != nil {
+		return 0, fmt.Errorf("validate managed config %s for containment: %w", configPath, err)
+	}
+	// An upgrade replaces the binary, not the installed namespace or its
+	// forwarder. A valid listener on a different port would strand the tools.
+	var cfg struct {
+		FetchProxy struct {
+			Listen string `yaml:"listen"`
+		} `yaml:"fetch_proxy"`
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return 0, fmt.Errorf("read managed listener in %s: %w", configPath, err)
+	}
+	if configured := configuredProxyPort(cfg.FetchProxy.Listen, port); configured != port {
+		return 0, fmt.Errorf("fetch_proxy.listen in %s uses port %d but containment uses %d. Restore the matching listener before upgrading", configPath, configured, port)
 	}
 
 	binaryHashBefore, err := env.hashFile(env.pipelockTarget)
 	if err != nil {
-		return fmt.Errorf("hash deployed binary before config check: %w", err)
+		return 0, fmt.Errorf("hash deployed binary before config check: %w", err)
 	}
 	out, code, err := env.runCmd(ctx, env.pipelockTarget, "check", "--config", configPath)
 	if err != nil {
-		return fmt.Errorf("run deployed binary config check for %s: %w", configPath, err)
+		return 0, fmt.Errorf("run deployed binary config check for %s: %w", configPath, err)
 	}
 	if code != 0 {
 		detail := strings.TrimSpace(out)
 		if detail == "" {
 			detail = fmt.Sprintf("pipelock check exited %d", code)
 		}
-		return fmt.Errorf("deployed binary rejected managed config %s: %s", configPath, oneLine(detail))
+		return 0, fmt.Errorf("deployed binary rejected managed config %s: %s", configPath, oneLine(detail))
 	}
 	binaryHashAfter, err := env.hashFile(env.pipelockTarget)
 	if err != nil {
-		return fmt.Errorf("hash deployed binary after config check: %w", err)
+		return 0, fmt.Errorf("hash deployed binary after config check: %w", err)
 	}
 	if binaryHashAfter != binaryHashBefore {
-		return errors.New("deployed binary changed during managed config check")
+		return 0, errors.New("deployed binary changed during managed config check")
 	}
 	// The config gets the same treatment as the binary above. Two separate
 	// things inspected this file, the containment validator on bytes already in
@@ -850,12 +889,12 @@ func preflightUpgradeManagedConfig(ctx context.Context, env *upgradeEnv) error {
 	// it turns a silent disagreement into a refusal.
 	dataAfter, err := env.readFile(configPath)
 	if err != nil {
-		return fmt.Errorf("re-read managed config %s after config check: %w", configPath, err)
+		return 0, fmt.Errorf("re-read managed config %s after config check: %w", configPath, err)
 	}
 	if !bytes.Equal(dataAfter, data) {
-		return fmt.Errorf("managed config %s changed during its own validation; refusing to upgrade against a config neither check describes", configPath)
+		return 0, fmt.Errorf("managed config %s changed during its own validation; refusing to upgrade against a config neither check describes", configPath)
 	}
-	return nil
+	return port, nil
 }
 
 // upgradeCopyFile copies src to dst preserving the source permissions. It

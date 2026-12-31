@@ -116,7 +116,7 @@ func TestInputSplitOriginalAtoms(t *testing.T) {
 		joined := joinStrings(strs)
 		initial := scanner.TextDLPResult{Clean: true}
 		want, partial := scanSplitSecret(t.Context(), raw, joined, sc, initial)
-		got, gotPartial, _, _ := scanInputSplit(t.Context(), sc, initial, inputSplitViews{
+		got, gotPartial, _, _, _ := scanInputSplit(t.Context(), sc, initial, inputSplitViews{
 			raw: raw, joined: joined, atoms: fields.Atoms, method: methodToolsCall, strs: strs, baseCount: len(fields.Strings),
 		})
 		if !reflect.DeepEqual(got, want) || gotPartial != partial {

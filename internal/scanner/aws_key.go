@@ -549,16 +549,21 @@ func HeaderPairForDLP(name, value string) (string, string) {
 // values as they are and with their escapes resolved, so a caller can try
 // several orders.
 func SplitAWSAccessKeyIDs(values []string) []string {
+	return SplitAWSAccessKeyIDsWithContext(context.Background(), values)
+}
+
+// SplitAWSAccessKeyIDsWithContext uses the caller's decode allowance and cancellation.
+func SplitAWSAccessKeyIDsWithContext(ctx context.Context, values []string) []string {
 	if len(values) < 2 {
 		return nil
 	}
 	joined := strings.Join(values, "\n")
 	ids := splitAWSKeyIDs(joined, values)
 	// Resolve the joined values, because an escape may go on in the next one.
-	if text := resolveEscapes(joined); text != joined {
+	if text := resolveEscapesWithContext(ctx, joined); text != joined {
 		resolved := make([]string, len(values))
 		for i, value := range values {
-			resolved[i] = resolveEscapes(value)
+			resolved[i] = resolveEscapesWithContext(ctx, value)
 		}
 		ids = append(ids, splitAWSKeyIDs(text, resolved)...)
 	}
@@ -587,10 +592,14 @@ func splitAWSKeyIDs(text string, values []string) []string {
 // resolveEscapes decodes the escapes that stand for single characters inside a
 // text: JSON, HTML and percent escapes, also one inside another.
 func resolveEscapes(text string) string {
+	return resolveEscapesWithContext(context.Background(), text)
+}
+
+func resolveEscapesWithContext(ctx context.Context, text string) string {
 	for spent, round := 0, 0; round < maxDecodeRounds; round++ {
 		// Share the work limit of the other decoders, which refuse outbound
 		// text that runs past it.
-		if spent += len(text); spent > maxDecodeTotalBytes || !strings.ContainsAny(text, `%&\`) {
+		if spent += len(text); requestDecodeStopped(ctx) || spent > decodeLimitsFor(ctx).bytes || !strings.ContainsAny(text, `%&\`) {
 			break
 		}
 		// One pass per round: the bounded HTML decoder here would multiply
@@ -770,7 +779,7 @@ func escapedAWSKeyIDs(text string, decodes *decodingMemo) []string {
 	}
 	// The core rule and its configured copy ask about the same text.
 	if !decodes.awsEscapedRead || decodes.awsEscapedText != text {
-		decodes.awsEscapedRead, decodes.awsEscapedText, decodes.awsEscapedKeys = true, text, keysBehindEscapes(text)
+		decodes.awsEscapedRead, decodes.awsEscapedText, decodes.awsEscapedKeys = true, text, keysBehindEscapesWithContext(decodes.scanCtx, text)
 	}
 	return decodes.awsEscapedKeys
 }
@@ -781,11 +790,15 @@ func hidesAWSKey(ctx context.Context, text string) bool {
 	if joined := joinedTextFrom(ctx); joined.source != "" && joined.text == text {
 		text = joined.source
 	}
-	return len(keysBehindEscapes(text)) > 0
+	return len(keysBehindEscapesWithContext(ctx, text)) > 0
 }
 
 func keysBehindEscapes(text string) []string {
-	resolved := resolveEscapes(text)
+	return keysBehindEscapesWithContext(context.Background(), text)
+}
+
+func keysBehindEscapesWithContext(ctx context.Context, text string) []string {
+	resolved := resolveEscapesWithContext(ctx, text)
 	if resolved == text {
 		return nil
 	}

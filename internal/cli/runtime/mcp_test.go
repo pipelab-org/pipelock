@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1385,6 +1386,152 @@ func TestMcpProxyCmd_FlightRecorderDisabled_NoReceipts(t *testing.T) {
 
 	if _, statErr := os.Stat(evidenceDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected no evidence dir when flight recorder disabled, stat err=%v", statErr)
+	}
+}
+
+// A recorder without a directory discards every entry, so no entry point may
+// report it as recording. The recorder is on by default, which makes this the
+// output of a first run with no config.
+func TestFlightRecorderStartupStatus(t *testing.T) {
+	t.Parallel()
+
+	const inert = "  Recorder: enabled but inert - no flight_recorder.dir configured; no receipts will be written."
+	const remedy = "Run 'pipelock init' and pass its config with --config, or set flight_recorder.dir + signing_key_path."
+	const active = "(flight recorder enabled)"
+
+	upstream := fakeMCPHTTPServer(t)
+	t.Cleanup(upstream.Close)
+
+	stdio := func(t *testing.T, configArgs []string) string {
+		args := append([]string{"proxy", "--env", "PIPELOCK_TEST_MCP_HELPER=1"}, configArgs...)
+		_, stderr, err := runMCPProxyCommandWithArgs(t, append(args, "--", os.Args[0], "-test.run=TestMCPRuntimeHelperProcess$"))
+		if err != nil {
+			t.Fatalf("mcp proxy: %v\n%s", err, stderr)
+		}
+		return stderr
+	}
+	httpUpstream := func(t *testing.T, configArgs []string) string {
+		_, stderr, err := runMCPProxyCommandWithArgs(t, append([]string{"proxy", "--upstream", upstream.URL}, configArgs...))
+		if err != nil {
+			t.Fatalf("mcp proxy --upstream: %v\n%s", err, stderr)
+		}
+		return stderr
+	}
+	listener := func(t *testing.T, configArgs []string) string {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stderr syncBuffer
+		cmd := McpCmd()
+		cmd.SetContext(ctx)
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs(append([]string{"proxy", "--listen", "127.0.0.1:0", "--upstream", upstream.URL}, configArgs...))
+		done := make(chan error, 1)
+		go func() { done <- cmd.Execute() }()
+		waitForServerOutput(t, &stderr, "MCP reverse proxy listening on ")
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("mcp proxy --listen: %v\n%s", err, stderr.String())
+			}
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Fatal("mcp proxy --listen did not stop")
+		}
+		return stderr.String()
+	}
+	run := func(t *testing.T, configArgs []string) string {
+		var stderr syncBuffer
+		opts := ServerOpts{Stdout: io.Discard, Stderr: &stderr}
+		if len(configArgs) == 2 {
+			opts.ConfigFile = configArgs[1]
+		}
+		s, err := NewServer(opts)
+		if err != nil {
+			t.Fatalf("NewServer: %v\n%s", err, stderr.String())
+		}
+		s.cleanup()
+		return stderr.String()
+	}
+
+	for _, entry := range []struct {
+		name  string
+		start func(*testing.T, []string) string
+	}{
+		{"mcp stdio", stdio},
+		{"mcp http upstream", httpUpstream},
+		{"mcp listener", listener},
+		{"run", run},
+	} {
+		for _, tc := range []struct {
+			name, recorder string // recorder is the flight_recorder YAML; empty means no config file
+			want           []string
+			unwanted       string
+		}{
+			{name: "no config", want: []string{inert, remedy}, unwanted: active},
+			{name: "blank directory", recorder: `{enabled: true, dir: "   "}`, want: []string{inert, remedy}, unwanted: active},
+			{name: "directory", recorder: `{enabled: true, dir: %q, sign_checkpoints: false}`, want: []string{active}, unwanted: "inert"},
+			{name: "disabled", recorder: `{enabled: false}`, unwanted: "Recorder:"},
+		} {
+			t.Run(entry.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				var configArgs []string
+				want := tc.want
+				if tc.recorder != "" {
+					recorderYAML := tc.recorder
+					if strings.Contains(recorderYAML, "%q") {
+						dir := filepath.Join(t.TempDir(), "evidence")
+						recorderYAML = fmt.Sprintf(recorderYAML, dir)
+						want = []string{"  Recorder: " + dir + " " + active}
+					}
+					path := filepath.Join(t.TempDir(), "pipelock.yaml")
+					if err := os.WriteFile(path, []byte("flight_recorder: "+recorderYAML+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					configArgs = []string{"--config", path}
+				}
+				stderr := entry.start(t, configArgs)
+				for _, line := range want {
+					if !strings.Contains(stderr, line) {
+						t.Errorf("startup output missing %q:\n%s", line, stderr)
+					}
+				}
+				if strings.Contains(stderr, tc.unwanted) {
+					t.Errorf("startup output contains %q:\n%s", tc.unwanted, stderr)
+				}
+			})
+		}
+	}
+}
+
+// A v3 stream writes receipts to a whitespace-only directory even though the
+// recorder itself is a no-op there, so startup must not deny them.
+func TestFlightRecorderStartupStatus_V3BlankDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not keep a directory name made only of spaces")
+	}
+	const blank = "   "
+	upstream := fakeMCPHTTPServer(t)
+	defer upstream.Close()
+	_, keyPath := writeReceiptSigningKey(t)
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	body := fmt.Sprintf("flight_recorder: {enabled: true, dir: %q, signing_key_path: %q, receipt_format: v3, redact: false}\n", blank, keyPath)
+	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	t.Chdir(work)
+
+	_, stderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--upstream", upstream.URL, "--config", configPath})
+	if err != nil {
+		t.Fatalf("mcp proxy: %v\n%s", err, stderr)
+	}
+	receipts, err := filepath.Glob(filepath.Join(work, blank, "*.receipt-v3.jsonl"))
+	if err != nil || len(receipts) == 0 {
+		t.Fatalf("v3 receipts = %v, %v; want at least one file\n%s", receipts, err, stderr)
+	}
+	if strings.Contains(stderr, "no receipts will be written") || !strings.Contains(stderr, "(flight recorder enabled)") {
+		t.Errorf("startup output denies receipts that were written:\n%s", stderr)
 	}
 }
 

@@ -157,8 +157,8 @@ func TestPrintEvidencePaths(t *testing.T) {
 	printEvidencePaths(&buf)
 	output := buf.String()
 
-	if !strings.Contains(output, "Evidence paths:") {
-		t.Error("missing 'Evidence paths:' header")
+	if !strings.Contains(output, "Evidence paths:") || !strings.Contains(output, "standard locations") {
+		t.Error("missing qualification for default paths")
 	}
 	if !strings.Contains(output, "/var/lib/pipelock/logs") {
 		t.Errorf("missing logs path, got: %s", output)

@@ -136,7 +136,7 @@ With install in place and the filesystem MCP server configured, an attempted
 boundary:
 
 ```text
-$ # tools/call write_file with content "AKIAIOSFODNN7EXAMPLE"
+$ # tools/call write_file with an AWS access key ID in its content
 pipelock: proxying MCP server [npx -y @modelcontextprotocol/server-filesystem /tmp]
           (response=warn, input=block, tools=block, policy=warn)
 pipelock: input line 3: blocked tools/call request (AWS Access ID)

@@ -7,7 +7,7 @@ A mediator-signed record of a supported action or security decision. It is evide
 _Avoid_: complete audit trail, AEL grade
 
 **ActionReceipt v1**:
-The default **Action Receipt** format for a mediated decision, including its verdict and context. **Receipt v3** is its opt-in format, available in Pipelock 3.9.0 and later (note: the config selector for v1/v2 still uses the literal value `legacy`).
+The default **Action Receipt** format in a new evidence directory, recording the verdict and context for a mediated decision. In Pipelock 3.9.0 and later, operators can opt in to **Receipt v3**.
 _Avoid_: deprecated format, receipt v3, evidence receipt v2
 
 **EvidenceReceipt v2**:
@@ -15,11 +15,11 @@ A typed evidence format for contract lifecycle, shadow, drift, and contract-awar
 _Avoid_: action receipt v1, receipt v3
 
 **Receipt v3**:
-An opt-in format, available in Pipelock 3.9.0 and later,  for signed statements about mediated decisions in a linked stream. Its records can represent stages of a decision and its outcome.
-_Avoid_: default receipt format, released format
+An opt-in format available in Pipelock 3.9.0 and later. A linked stream of signed statements can record the stages of a mediated decision and its outcome.
+_Avoid_: default receipt format, unreleased format
 
 **Flight Recorder**:
-The configured evidence recording facility for supported Pipelock activity.
+The component that records evidence for supported Pipelock activity. A **User Service** and a **System Service** can write separate histories even when they use the same signing key.
 _Avoid_: proof of complete activity, independent witness
 
 **Hash Chain**:
@@ -31,7 +31,7 @@ A periodic record of **Hash Chain** state that can be signed.
 _Avoid_: guarantee of a complete history, external anchor
 
 **Transcript Root**:
-The hash of the final receipt in a verified writer chain, identifying that chain's presented end. The **Flight Recorder** also writes this value as a sealing entry on clean shutdown; without that entry, the recorder seal is absent, though a legacy chain's end can still be proven against an independently supplied expected head.
+The hash of the last receipt in a verified writer chain, sealed by the **Flight Recorder** on clean shutdown. Without that seal, a verifier can still check a legacy chain's end against an independently known final hash.
 _Avoid_: proof of all activity, automatically independent witness
 
 **Anchor**:

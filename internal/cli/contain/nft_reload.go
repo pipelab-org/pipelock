@@ -368,7 +368,7 @@ func reconcileDeclaredContainmentLoopbackServicesForReload(env *nftReloadEnv, pr
 			// found no config to read it from, not only that the config was
 			// malformed once it existed.
 			if env.warn != nil {
-				env.warn(fmt.Sprintf("containment: managed config %s not found; reloading without any declared loopback services; run `pipelock contain install` to restore it", env.configPath))
+				env.warn(fmt.Sprintf("containment: managed config %s not found; reloading without any declared loopback services; %s", env.configPath, missingConfigRemedy(proxyPort)))
 			}
 			return nil
 		}

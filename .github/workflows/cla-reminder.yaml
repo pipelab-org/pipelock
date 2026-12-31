@@ -1,0 +1,49 @@
+name: CLA reminder
+
+# Mentions a contributor whose CLA is still unsigned: once after a day and once
+# more a week later. It runs from main on a schedule, never on pull request
+# events, and never checks out or runs a contributor's code. A manual run only
+# prints what it would post unless you turn posting on.
+
+on:
+  schedule:
+    - cron: '23 14 * * *'
+  workflow_dispatch:
+    inputs:
+      post:
+        description: Post the comments instead of printing them
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: cla-reminder
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    name: Ask for unsigned CLAs
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Ask at most twice per pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST: ${{ github.event_name == 'schedule' || inputs.post == true }}
+        run: |
+          set -euo pipefail
+          if [ "$POST" = true ]; then
+            python3 scripts/cla_reminder.py --post
+          else
+            python3 scripts/cla_reminder.py
+          fi

@@ -293,7 +293,7 @@ func probeAgentNetworkNamespace(ctx context.Context, env *probeEnv) (string, str
 	// carries an entry Pipelock had to drop.
 	lapsed := "containment.loopback_services cannot be honored: " + decl.problem
 	if status != statusPass {
-		return status, detail + "; also " + lapsed
+		return statusFail, detail + "; also " + lapsed
 	}
 	return statusFail, lapsed
 }
@@ -330,7 +330,10 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 	if err != nil {
 		return statusFail, fmt.Sprintf("read loopback forwarder inventory %s: %v", env.loopbackForwarderInvPath, err)
 	}
-	if string(gotInventory) != string(wantInventory) {
+	// Without the managed config, desiredLoopbackForwarders(nil) cannot prove
+	// inventory drift; keep checking structural doorway/namespace health and
+	// report the missing config before probing the proxy socket.
+	if !decl.configMissing && string(gotInventory) != string(wantInventory) {
 		return statusFail, "loopback forwarder inventory does not match containment.loopback_services; run `pipelock contain reload-nft-rules`"
 	}
 
@@ -363,13 +366,21 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 		return statusFail, fmt.Sprintf("contained network namespace %s resolves to the host network namespace", namespaceUnit)
 	}
 
+	// Connecting to the proxy socket can start the service. Without its
+	// config those attempts can leave the socket failed during repair.
+	if decl.configMissing {
+		return statusFail, missingManagedConfigError(env.configPath, env.port).Error()
+	}
 	var boundaryStatus, boundaryDetail string
 	if env.networkNamespaceProbe != nil {
 		boundaryStatus, boundaryDetail = env.networkNamespaceProbe(ctx, env)
 	} else {
 		boundaryStatus, boundaryDetail = probeNetworkNamespaceBoundary(ctx, env)
 	}
-	if boundaryStatus != statusPass {
+	// Only the reachability check needs the proxy. A standalone diagnostic
+	// can still inspect live processes and published services during a stop.
+	unmeasured := env.standaloneDiagnostic && boundaryStatus == statusUnknown
+	if boundaryStatus != statusPass && !unmeasured {
 		return boundaryStatus, boundaryDetail
 	}
 	var processStatus, processDetail string
@@ -378,11 +389,11 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 	} else {
 		processStatus, processDetail = probeAgentProcessNamespaces(ctx, env, agentNamespace)
 	}
-	if processStatus != statusPass {
+	if processStatus != statusPass && !unmeasured {
 		return processStatus, processDetail
 	}
 	publishedStatus, publishedDetail := probePublishedServices(ctx, env, pid, agentNamespace)
-	if publishedStatus != statusPass {
+	if publishedStatus != statusPass && !unmeasured {
 		return publishedStatus, publishedDetail
 	}
 	detail := boundaryDetail + "; " + processDetail + "; " + publishedDetail
@@ -390,7 +401,10 @@ func probeAgentNetworkNamespaceForServices(ctx context.Context, env *probeEnv, d
 	if socketDetail != doorwaysHealthyDetail {
 		detail += "; " + socketDetail
 	}
-	return statusPass, detail
+	if processStatus == statusFail || publishedStatus == statusFail {
+		return statusFail, detail
+	}
+	return boundaryStatus, detail
 }
 
 func managedDoorwaySocketNames(proxySocketPath string, services []config.ContainmentLoopbackService) []string {
@@ -661,6 +675,9 @@ func probeNetworkNamespaceBoundary(ctx context.Context, env *probeEnv) (string, 
 // probeContainedProxyReachability checks the whole proxy doorway from the
 // agent namespace, including the host relay and the proxy HTTP handler.
 func probeContainedProxyReachability(ctx context.Context, env *probeEnv) (string, string) {
+	if reason := env.diagnosticProxyUnavailable(ctx, "contained proxy reachability"); reason != "" {
+		return statusUnknown, reason
+	}
 	proxyArgs := namespaceProbeSystemdRunArgs(env, []string{
 		env.curlPath,
 		"--noproxy", "*",

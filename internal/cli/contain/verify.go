@@ -185,9 +185,10 @@ type probeEnv struct {
 	// workspaceInvErr records a recorded-inventory read that failed for any
 	// reason other than absence. The workspace probe fails on it so a permission
 	// or parse error cannot make verify pass with the grant set silently empty.
-	workspaceInvErr    error
-	pipelockTarget     string
-	verifyRunningImage bool
+	workspaceInvErr      error
+	pipelockTarget       string
+	verifyRunningImage   bool
+	standaloneDiagnostic bool
 	// postureProofPath is the resolved path the current `contain run` writes its
 	// signed posture capsule to. It is exported into the contained launch env as
 	// PIPELOCK_POSTURE_PROOF so an in-child emitter binds the exact capsule this
@@ -539,18 +540,18 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 		if skipped != "" {
 			continue
 		}
-		args := []string{"-n", "-u", env.agentUserName, "--", "test", "-r", clean}
+		mode := "-r"
 		if info.IsDir() {
-			args = []string{"-n", "-u", env.agentUserName, "--", "test", "-r", clean, "-a", "-x", clean}
+			mode = "-rx"
 			// The credential guard deliberately cuts its config roots back to
 			// traverse-only so the agent can reach granted subpaths but never
 			// list the directory holding credential files. Requiring read there
 			// would fail every install and name a remedy the guard reverts.
 			if guardedRoots[clean] {
-				args = []string{"-n", "-u", env.agentUserName, "--", "test", "-x", clean}
+				mode = "-x"
 			}
 		}
-		out, code, err := env.runCmd(ctx, "sudo", args...)
+		out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, mode, clean)
 		if err != nil {
 			bad = append(bad, fmt.Sprintf("%s check failed: %v", clean, err))
 			continue
@@ -566,6 +567,14 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 		if code != 0 {
 			if isSudoRSRefusal(out, code) {
 				bad = append(bad, clean+": "+sudoCheckRefused)
+				continue
+			}
+			if code != agentPathDenied {
+				bad = append(bad, clean+": "+agentPathFailure(code, out))
+				continue
+			}
+			if !info.IsDir() {
+				bad = append(bad, fmt.Sprintf("%s is not readable by %s. Check file permissions and access to the parent directories", clean, env.agentUserName))
 				continue
 			}
 			reason := oneLine(out)
@@ -598,8 +607,7 @@ func pathCheckResult(bad []string, skipped, passed string) (string, string) {
 	return statusPass, passed
 }
 
-// diagnoseWorkspaceACLCause explains WHY a workspace-access check failed with
-// no output of its own (POSIX `test` prints nothing on a permission denial).
+// diagnoseWorkspaceACLCause explains a silent workspace directory denial.
 // It reads the real ACL via `getfacl` and distinguishes the two drift shapes
 // seen live: a directory mask reset by a later chmod that silently caps an
 // otherwise-correct grant ("#effective:" suffix on the entry), versus a grant
@@ -719,7 +727,7 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 			continue
 		}
 
-		out, code, runErr := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-x", target)
+		out, code, runErr := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-x", target)
 		if runErr != nil {
 			skipped = fmt.Sprintf("could not verify %s as %s: %v", target, env.agentUserName, runErr)
 			continue
@@ -737,8 +745,12 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 				bad = append(bad, target+": "+sudoCheckRefused)
 				continue
 			}
-			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s: %s",
-				entry.name, target, env.agentUserName, oneLine(out)))
+			if code != agentPathDenied {
+				bad = append(bad, target+": "+agentPathFailure(code, out))
+				continue
+			}
+			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s",
+				entry.name, target, env.agentUserName))
 		}
 	}
 	return pathCheckResult(bad, skipped, fmt.Sprintf("%d allow-listed tool target(s) resolvable via %s", len(entries), agentPath))
@@ -895,6 +907,21 @@ func probeLaunchEnvAllowList(_ context.Context, env *probeEnv) (string, string) 
 	// on install-time paths this probe does not rediscover, so demanding a value
 	// for them would refuse legitimate non-default installs.
 	if name, want, got, ok := firstLaunchEnvValueMismatch(assigns, env); !ok {
+		if want == proxyURLFor(env.port) {
+			if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && got == proxyURLFor(installed) {
+				installedEnv := *env
+				installedEnv.port = installed
+				otherName, otherWant, otherGot, installedOK := firstLaunchEnvValueMismatch(assigns, &installedEnv)
+				if installedOK {
+					return statusFail, fmt.Sprintf("plk-launch sets %s=%s, expected %s; %s", name, got, want, hint)
+				}
+				if otherWant != proxyURLFor(installed) {
+					name, want, got = otherName, otherWant, otherGot
+				} else if otherGot != proxyURLFor(env.port) {
+					name, want, got = otherName, proxyURLFor(env.port), otherGot
+				}
+			}
+		}
 		return statusFail, fmt.Sprintf("plk-launch env -i block sets %s=%s, expected %s; the contained agent would not be bound to this install's %s - reinstall with `%s`",
 			name, got, want, launchEnvValueSubject(name), installCommandForPort(env.port))
 	}
@@ -1325,7 +1352,9 @@ func probeBinaryIntegrity(ctx context.Context, env *probeEnv) (string, string) {
 		return statusFail, fmt.Sprintf("stat running service image %s: %v", procExe, err)
 	}
 	if !os.SameFile(targetInfo, runningInfo) {
-		return statusFail, fmt.Sprintf("running service image %s differs from deployed binary %s", oneLine(runningPath), oneLine(target))
+		return statusFail, fmt.Sprintf("running service image %s differs from deployed binary %s. "+
+			"Investigate unexpected changes. For a planned change, verify the replacement before restarting pipelock.service. "+
+			"Then rerun `%s` as root.", oneLine(runningPath), oneLine(target), verifyCommandForPort(env.port))
 	}
 
 	runningHash, err := env.hashFile(procExe)
@@ -1450,38 +1479,31 @@ func verifyCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "verify",
-		Short: "Run containment probes against the containment model",
-		Long: `Run nineteen fixed probes to verify the workstation containment model
-is installed correctly and the boundary is intact. A conditional workspace
-probe runs as an additional result when workspace paths or grants are present.
+		Short: "Check the managed installation and report what could be measured",
+		Long: `Check the managed Linux accounts, service, network rules, launch scripts,
+files, certificates and installed binary. Additional checks depend on the
+workspace, display and agent home. Use --workspace to check access to a
+project directory.
 
-Probes inspect system users, the pipelock systemd unit, nftables rules,
-wrapper scripts, the CA bundle, the pipelock loopback bind, the NO_PROXY
-policy, run two egress canaries (pipelock-agent must NOT reach the internet
-directly; the operator user must still reach the internet), verify the
-deployed and running service binaries match the TOFU integrity pin written at
-install time, run plk-launch as the agent to check that it rejects an
-unregistered tool, and check that the managed config keeps metrics on
-loopback or uses a current, source-scoped exception. A temporary file in
-the operator's /tmp tests whether the transient service used by contain
-run can see it. Pass --workspace to verify that pipelock-agent can read
-and traverse project directories.
-Pass --enforcement-only when another process owns the proxy lifecycle;
-that mode verifies the kernel/user/wrapper controls and the pinned file at the
-deployed path, while skipping proxy liveness and running-service-image checks.
+Two checks cover direct connections. Pipelock looks for evidence that the
+host blocked a connection from pipelock-agent. It also tests whether the
+operator can reach https://example.com/. An offline host can fail the
+second check and leave the first inconclusive.
 
-The allow-list check does not test the operator's permission to start a
-tool. Test a registered tool separately as the intended operator.
+--enforcement-only omits the separate service, loopback and running
+binary checks. It still checks the installed binary against its pin.
+In either mode, checks that could start a stopped proxy through its socket
+report unknown unless pipelock.service is running. Rerun them after maintenance.
 
-verify removes its temporary /tmp and /var/tmp canaries before returning.
-Probes that require root visibility (nft list ruleset and the private-temp
-canary) record skip when run unprivileged.
+Run as root to read the saved binary hash, inspect the system rules and
+check temporary file isolation. Verification removes its temporary files
+before returning. Test a registered tool separately as the operator who
+will use it.
 
 Exit codes:
-  0  All probes passed.
-  1  At least one probe failed (containment is broken or partially installed).
-  2  Verification incomplete (one or more probes skipped or inconclusive,
-     curl/sudo missing, context cancelled).`,
+  0  All applicable checks passed. A disabled filesystem policy reports off.
+  1  At least one check failed. Read the result for that check.
+  2  Verification incomplete. A check was skipped or inconclusive.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -1508,7 +1530,7 @@ Exit codes:
 	}
 
 	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "emit newline-delimited JSON instead of text")
-	cmd.Flags().BoolVar(&opts.enforcementOnly, "enforcement-only", false, "skip service, loopback, and running-service-image checks")
+	cmd.Flags().BoolVar(&opts.enforcementOnly, "enforcement-only", false, "omit separate service, loopback and running binary checks (socket checks still need a running proxy)")
 	cmd.Flags().IntVar(&opts.port, "port", defaultProxyPort, "pipelock listen port to probe on loopback")
 	cmd.Flags().StringArrayVar(&opts.workspacePaths, "workspace", nil, "workspace path that pipelock-agent must be able to read/traverse (repeatable)")
 
@@ -1534,6 +1556,7 @@ func runVerify(cmd *cobra.Command, env *probeEnv, opts verifyOpts) error {
 	// tests and embedders, so never toggle a field on their environment while a
 	// verification is running.
 	runEnv := *env
+	runEnv.standaloneDiagnostic = true
 	if opts.enforcementOnly {
 		runEnv.verifyRunningImage = false
 	}
@@ -1717,6 +1740,25 @@ func probeSystemUsers(_ context.Context, env *probeEnv) (string, string) {
 // Probe 2: pipelock_systemd_unit
 // ---------------------------------------------------------------------------
 
+// A connection to the namespace doorway can start pipelock.service. Recheck
+// immediately before each such probe, including in enforcement-only mode.
+// Setup and actual launches retain their normal socket activation behavior.
+func (env *probeEnv) diagnosticProxyUnavailable(ctx context.Context, measurement string) string {
+	if !env.standaloneDiagnostic {
+		return ""
+	}
+	out, code, err := env.runCmd(ctx, "systemctl", "show", env.serviceName, "--property=ActiveState,SubState")
+	fields := parseSystemdShow(out)
+	active, sub := fields["ActiveState"], fields["SubState"]
+	if err != nil || code != 0 || active == "" || sub == "" {
+		return fmt.Sprintf("%s not measured because the state of %s could not be confirmed", measurement, env.serviceName)
+	}
+	if active != "active" || sub != "running" {
+		return fmt.Sprintf("%s not measured because %s is %s/%s. Rerun when the service is running", measurement, env.serviceName, active, sub)
+	}
+	return ""
+}
+
 func probeSystemdUnit(ctx context.Context, env *probeEnv) (string, string) {
 	out, code, err := env.runCmd(ctx, "systemctl", "show", env.serviceName,
 		"--property=ActiveState,SubState,User,Type",
@@ -1797,8 +1839,31 @@ func probeManagedConfigMetrics(_ context.Context, env *probeEnv) (string, string
 // probeNFTContainment verifies the installed nftables boundary structure,
 // ordering, UID ownership, and persistence wiring.
 func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
-	status, detail, _ := probeNFTContainmentClassified(ctx, env)
+	var advice nftProbeAdvice
+	status, detail, _ := advice.probeNFTContainmentClassified(ctx, env)
+	if advice.restoreConfig {
+		detail += "; " + missingConfigRemedy(env.port)
+	} else if advice.portHint != "" {
+		detail += "; " + advice.portHint
+	}
 	return status, detail
+}
+
+// A missing listener configuration and a confirmed difference in the rules
+// can coexist. Preserve both observations, but restore the configuration
+// before recommending any reconciliation based on it.
+type nftProbeAdvice struct {
+	restoreConfig bool
+	rulesDiffer   bool
+	portHint      string
+}
+
+func (advice *nftProbeAdvice) withRemedy(detail, remedy string, err error) string {
+	if errors.Is(err, errMissingListenerConfig) {
+		advice.restoreConfig = true
+		return detail
+	}
+	return detail + "; " + remedy
 }
 
 // probeNFTContainmentClassified is probeNFTContainment plus whether a FAIL
@@ -1806,7 +1871,7 @@ func probeNFTContainment(ctx context.Context, env *probeEnv) (string, string) {
 // rather than from a confirmed structural problem. contain verify treats both
 // as FAIL; doctor needs the distinction to report an unreadable chain as
 // inconclusive and a confirmed missing rule as FAIL.
-func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
+func (advice *nftProbeAdvice) probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultStatus, resultDetail string, unreadable bool) {
 	// Structural checks and remedy prediction share one file observation.
 	snapshot := *env
 	snapshot.readFile, _ = snapshotReconcileReads(env.readFile)
@@ -1829,7 +1894,7 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 					if predictionErr != nil {
 						detail += "; " + predictionErr.Error()
 					}
-					detail += "; " + remedy
+					detail = advice.withRemedy(detail, remedy, predictionErr)
 				}
 			}
 			return statusFail, detail, false
@@ -1863,12 +1928,18 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 			return
 		}
 		if predictionErr == nil && (plan.kernelChanged || plan.fileChanged) {
+			const drift = "managed nft rules differ from the reconciliation plan"
+			if advice.restoreConfig {
+				advice.rulesDiffer = true
+				resultDetail += "; " + drift
+				return
+			}
 			if resultStatus == statusPass {
-				resultStatus, resultDetail = statusFail, "managed nft rules differ from the reconciliation plan"
+				resultStatus, resultDetail = statusFail, drift
 			}
 			resultDetail += "; " + remedy
 		} else if predictionErr != nil && resultStatus == statusPass {
-			resultStatus, resultDetail = statusFail, predictionErr.Error()+"; "+remedy
+			resultStatus, resultDetail = statusFail, advice.withRemedy(predictionErr.Error(), remedy, predictionErr)
 		}
 	}()
 	// The base-chain contract comes first. Without the output hook no rule in
@@ -1889,8 +1960,22 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 	if rule, ok := agentUIDBareAcceptBeforeDrop(lines, current.agentUID); ok {
 		return statusFail, fmt.Sprintf(containmentBypassDetailFormat, rule), false
 	}
+	const unexpectedVerdict = "chain contains unexpected verdict before agent drop"
 	if rule, ok := agentUIDConditionalAcceptBeforeDrop(lines, current, env.port); ok {
 		detail := containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + rule
+		// A port mismatch still fails. Suggest retrying with the saved port
+		// only if no independent verdict would remain before the agent drop.
+		if installed, hint := diagnosticPortHint(env.readFile, env.nftRulesPath, env.port); hint != "" && lineHasAgentProxyLoopbackAllow(rule, current.agentUID, installed) {
+			if hole, hasHole := agentUIDConditionalAcceptBeforeDrop(lines, current, installed); hasHole {
+				detail = containmentHoleDetailPrefix + " conditional agent UID accept bypasses managed catch-all DROP: " + hole
+			} else if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, installed) {
+				detail = fmt.Sprintf("%s; checked port %d differs from managed port %d", unexpectedVerdict, env.port, installed)
+				advice.portHint = "inspect the unexpected nftables verdict before changing proxy rules"
+			} else {
+				advice.portHint = hint
+				detail = "live proxy rule allows a different port than requested: " + rule
+			}
+		}
 		if _, problem, _ := declaredContainmentLoopbackServicesForVerify(env, env.port); problem != "" {
 			detail += "; " + problem
 		}
@@ -1911,6 +1996,10 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 		return statusFail, "chain present but containment.agent_listener owner guard is missing or malformed", false
 	}
 	if agentListener == "" && chainLinesHaveAgentListenerGuardLine(lines) {
+		if errors.Is(listenerReadErr, os.ErrNotExist) {
+			advice.restoreConfig = true
+			return statusFail, "chain contains a containment.agent_listener owner guard but the managed config is missing", false
+		}
 		return statusFail, "chain contains a containment.agent_listener owner guard but no listener is configured", false
 	}
 	if current.operatorKnown && !chainLinesHaveSkuidAcceptForUID(lines, current.operatorUID) {
@@ -1941,7 +2030,7 @@ func probeNFTContainmentClassified(ctx context.Context, env *probeEnv) (resultSt
 		return statusFail, fmt.Sprintf("chain present but current agent uid %d tcp/53 DNS drop rule missing or appears after the agent catch-all drop", current.agentUID), false
 	}
 	if chainLinesHaveUnsafeVerdictBeforeAgentDrop(lines, current, env.port) {
-		return statusFail, "chain contains unexpected verdict before agent drop", false
+		return statusFail, unexpectedVerdict, false
 	}
 	if env.nftPersistUnitPath != "" && env.nftRulesPath != "" {
 		// Persistence failures are reported as structural. The only consumer
@@ -2068,6 +2157,37 @@ type nftRulesHeaderUIDs struct {
 	proxyUID    int
 	agentUID    int
 	proxyPort   int
+}
+
+// installedProxyPort reads the same installed namespace port as reload-nft-rules.
+// Existing launchers pass no port to launch-properties. A service's current
+// listen address is not evidence of the port installed in the namespace.
+func installedProxyPort(readFile func(string) ([]byte, error), path string) (int, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read installed proxy port from %s: %w", path, err)
+	}
+	header, ok, err := parseNFTRulesHeaderUIDs(data)
+	if err != nil {
+		return 0, fmt.Errorf("parse installed proxy port from %s: %w", path, err)
+	}
+	if !ok {
+		return 0, fmt.Errorf("missing managed header in %s, cannot determine the installed proxy port", path)
+	}
+	return header.proxyPort, nil
+}
+
+// The saved port informs the next step only. Never redirect a probe or
+// change its result based on a header that could itself be out of date.
+func diagnosticPortHint(readFile func(string) ([]byte, error), path string, checked int) (int, string) {
+	if readFile == nil || path == "" || checked == 0 {
+		return 0, ""
+	}
+	installed, err := installedProxyPort(readFile, path)
+	if err != nil || installed == checked {
+		return 0, ""
+	}
+	return installed, fmt.Sprintf("this check used port %d, but the managed rules specify %d. If you meant to check that port, rerun with `--port %d` before making changes", checked, installed, installed)
 }
 
 func parseNFTRulesHeaderUIDs(data []byte) (nftRulesHeaderUIDs, bool, error) {
@@ -2663,10 +2783,11 @@ func declaredContainmentLoopbackServicesForVerify(env *probeEnv, proxyPort int) 
 // or more expired entries: services holds the unexpired ones, which a probe
 // can still check, and the probe must still FAIL naming the expired entry.
 type verifyLoopbackDeclaration struct {
-	services   []config.ContainmentLoopbackService
-	problem    string
-	unusable   bool
-	lapsedOnly bool
+	services      []config.ContainmentLoopbackService
+	problem       string
+	unusable      bool
+	lapsedOnly    bool
+	configMissing bool
 }
 
 func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackDeclaration {
@@ -2678,7 +2799,10 @@ func readVerifyLoopbackDeclaration(env *probeEnv, proxyPort int) verifyLoopbackD
 			// than reporting no problem at all: an operator who expects a
 			// declared service reachable needs to know verify found no
 			// managed config to read it from.
-			return verifyLoopbackDeclaration{problem: fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath)}
+			return verifyLoopbackDeclaration{
+				configMissing: true,
+				problem:       fmt.Sprintf("no managed config was found at %s; containment.loopback_services cannot be honored until it exists", env.configPath),
+			}
 		}
 		return verifyLoopbackDeclaration{problem: fmt.Sprintf("managed config %s could not be read (%v); treating the declared set as empty until it is readable again", env.configPath, err)}
 	}
@@ -4004,10 +4128,10 @@ const sudoCheckRefused = "sudo -n refused this check. Ask an administrator to ru
 
 var errVerifySudoRefused = errors.New("sudo -n refused verification check")
 
-// sudo forwards the command's exit code and can print a warning even when
-// test(1) ran and returned 1 silently. Only use the explicit sudo-rs denial
-// for advice. Keep its original fail/unknown outcome separate from the
-// classic refusals that can skip a probe.
+// sudo forwards the command's exit code and can print a warning even
+// when the check ran. Only use the explicit sudo-rs denial for advice.
+// Keep its fail/unknown outcome separate from classic refusals that can
+// skip a probe.
 func isSudoRSRefusal(out string, code int) bool {
 	if code != 1 {
 		return false

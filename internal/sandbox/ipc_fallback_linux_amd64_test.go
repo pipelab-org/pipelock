@@ -42,6 +42,7 @@ func TestTargetUnixSocketFilter(t *testing.T) {
 		{"x32 socket", 0x40000000 | unix.SYS_SOCKET, unix.AF_UNIX, 0, deny},
 		{"TCP bridge", unix.SYS_SOCKET, unix.AF_INET, 0, unix.SECCOMP_RET_ALLOW},
 		{"IPv6", unix.SYS_SOCKET, unix.AF_INET6, 0, unix.SECCOMP_RET_ALLOW},
+		{"socket domain matching SYS_SOCKETPAIR", unix.SYS_SOCKET, unix.SYS_SOCKETPAIR, unix.SOCK_DGRAM, unix.SECCOMP_RET_ALLOW},
 		{"pipe", unix.SYS_PIPE2, 0, 0, unix.SECCOMP_RET_ALLOW},
 		{"read", unix.SYS_READ, 0, 0, unix.SECCOMP_RET_ALLOW},
 	} {

@@ -1348,7 +1348,7 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 			at = card
 		}
 	}
-	if opts.scanSecretLeak && !inboundDirection(ctx) && decodes.inspectionIncomplete() && !HasInspectionLimit(result.Matches[:at]) {
+	if opts.scanSecretLeak && !inboundDirection(ctx) && decodes.inspectionLimitReached() && !HasInspectionLimit(result.Matches[:at]) {
 		result.Matches = slices.Insert(result.Matches, at, uninspectableEncodedContentMatchForIssue(decodes.compressionIssue))
 		result.Clean = false
 	}
@@ -1389,7 +1389,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// inspect retained image bytes and surrounding text, never the removed
 	// base64 carrier whose alphabet runs can consume the terminal allowance.
 	if decodes != nil {
-		if len(text) > maxDecodeTotalBytes {
+		if len(text) > decodes.limits().bytes {
 			decodes.decode(text, true)
 		} else {
 			decodes.reassemblyObserve(text)

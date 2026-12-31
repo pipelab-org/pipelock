@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -22,20 +23,23 @@ import (
 // entire walk; budget/cap boundaries and phase-closure doubts still fall back
 // to the canonical walk.
 func decodeKnownPrefixDelta(key decodingMemoKey, base decodedRun) (memoDecode, bool) {
-	return decodeKnownPrefixDeltaWithArena(key, base, nil, nil)
+	return decodeKnownPrefixDeltaWithArena(context.Background(), key, base, nil, nil)
 }
 
-func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) (memoDecode, bool) {
+func decodeKnownPrefixDeltaWithArena(ctx context.Context, key decodingMemoKey, base decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) (memoDecode, bool) {
 	steps := base.knownSteps
 	minimum := key.minPrefix
-	if minimum <= 0 || (!key.inbound && key.knownCredit <= 0) || (key.inbound && len(key.text) > maxDecodeTotalBytes) ||
+	if minimum <= 0 || (!key.inbound && key.knownCredit <= 0) || (key.inbound && len(key.text) > decodeLimitsFor(ctx).bytes) ||
 		int(base.key.knownMinimum) != minimum ||
-		!base.complete || len(base.views) >= maxDecodeCandidates || len(steps) != len(base.views)+1 {
+		!base.complete || len(base.views) >= decodeLimitsFor(ctx).candidates || len(steps) != len(base.views)+1 {
 		return memoDecode{}, false
 	}
 
 	baseIdx := make(map[string]int, len(base.views))
 	for i, view := range base.views {
+		if requestDecodeStopped(ctx) {
+			return memoDecode{}, false
+		}
 		if len(view.text) >= minimum {
 			baseIdx[view.text] = i + 1
 		}
@@ -48,6 +52,9 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 	views := scratch[:0]
 	basePrefix, consumed := 0, 0
 	for head := -1; head < len(out); head++ {
+		if requestDecodeStopped(ctx) {
+			return memoDecode{}, false
+		}
 		text := key.text
 		if head >= 0 {
 			text = out[head].text
@@ -80,7 +87,7 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 					stepArena = &w
 				}
 			}
-			views, complete = decodeEncodingsOnceInto(views[:0], text, decodeStepOptions{includeURL: key.includeURL, minPrefix: key.minPrefix, arenaWin: stepArena})
+			views, complete = decodeEncodingsOnceInto(views[:0], text, decodeStepOptions{ctx: ctx, includeURL: key.includeURL, minPrefix: key.minPrefix, arenaWin: stepArena})
 			if !complete || !deltaDecodePhasesClosed(text, views) {
 				return memoDecode{}, false
 			}
@@ -97,16 +104,16 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 				return memoDecode{}, false
 			}
 			if key.inbound {
-				if len(view.text) > maxDecodeTotalBytes-consumed {
+				if len(view.text) > decodeLimitsFor(ctx).bytes-consumed {
 					return memoDecode{}, false
 				}
 				consumed += len(view.text)
-				if consumed >= maxDecodeTotalBytes || len(out)+1 >= maxDecodeCandidates {
+				if consumed >= decodeLimitsFor(ctx).bytes || len(out)+1 >= decodeLimitsFor(ctx).candidates {
 					return memoDecode{}, false
 				}
 			} else {
 				if !charged {
-					if len(text) > maxDecodeTotalBytes-consumed {
+					if len(text) > decodeLimitsFor(ctx).bytes-consumed {
 						return memoDecode{}, false
 					}
 					consumed += len(text)
@@ -114,7 +121,7 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 				}
 				// The canonical path owns phase ordering, transferred slots and
 				// the resumed flag whenever the original candidate cap is hit.
-				if len(out)+1 == maxDecodeCandidates {
+				if len(out)+1 == decodeLimitsFor(ctx).candidates {
 					return memoDecode{}, false
 				}
 			}

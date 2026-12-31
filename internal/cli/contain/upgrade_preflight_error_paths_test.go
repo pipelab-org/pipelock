@@ -6,6 +6,7 @@ package contain
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,31 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 				env.readFile = func(string) ([]byte, error) { return nil, errors.New("permission denied") }
 			},
 			wantErr: "read managed config",
+		},
+		{
+			name: "installed rules missing",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.nftRulesPath += ".missing"
+			},
+			wantErr: "read installed proxy port",
+		},
+		{
+			name: "installed port is invalid",
+			arrange: func(t *testing.T, env *upgradeEnv) {
+				if err := writeFileAtomic(env.nftRulesPath, []byte("# operator=1000 pipelock-proxy=990 pipelock-agent=991 proxy-port=0\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "parse installed proxy port",
+		},
+		{
+			name: "listener has the wrong type",
+			arrange: func(t *testing.T, env *upgradeEnv) {
+				if err := writeFileAtomic(env.configPath, []byte(safeConfig+"fetch_proxy:\n  listen: [invalid]\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "read managed listener",
 		},
 		{
 			name: "config violates the containment contract",
@@ -77,6 +103,24 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 			wantErr: "exited 3",
 		},
 		{
+			name: "binary disappears during validation",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return "", 0, os.Rename(env.pipelockTarget, env.pipelockTarget+".old")
+				}
+			},
+			wantErr: "hash deployed binary after config check",
+		},
+		{
+			name: "config disappears during validation",
+			arrange: func(_ *testing.T, env *upgradeEnv) {
+				env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+					return "", 0, os.Rename(env.configPath, env.configPath+".old")
+				}
+			},
+			wantErr: "re-read managed config",
+		},
+		{
 			name: "the binary changes underneath the check",
 			arrange: func(_ *testing.T, env *upgradeEnv) {
 				calls := 0
@@ -103,7 +147,7 @@ func TestPreflightUpgradeManagedConfigRefusals(t *testing.T) {
 			}
 			tt.arrange(t, env)
 
-			err := preflightUpgradeManagedConfig(context.Background(), env)
+			_, err := preflightUpgradeManagedConfig(context.Background(), env)
 			if err == nil {
 				t.Fatalf("preflight accepted a state it must refuse (%s)", tt.name)
 			}
@@ -125,7 +169,7 @@ func TestPreflightUpgradeManagedConfigAcceptsACompliantHost(t *testing.T) {
 	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
 		return "Config validation: OK", 0, nil
 	}
-	if err := preflightUpgradeManagedConfig(context.Background(), env); err != nil {
+	if _, err := preflightUpgradeManagedConfig(context.Background(), env); err != nil {
 		t.Fatalf("preflight refused a compliant host: %v", err)
 	}
 }
@@ -152,7 +196,7 @@ func TestPreflightUpgradeManagedConfigRefusesAConfigThatChangedMidCheck(t *testi
 		return "Config validation: OK", 0, nil
 	}
 
-	err := preflightUpgradeManagedConfig(context.Background(), env)
+	_, err := preflightUpgradeManagedConfig(context.Background(), env)
 	if err == nil {
 		t.Fatal("preflight accepted a config that changed during its own validation")
 	}

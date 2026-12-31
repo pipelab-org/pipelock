@@ -307,9 +307,9 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 	if budget.memo.keywordsActive() {
 		budget.memo.registerKeywordTransform(view, decoded, encoding)
 	}
-	remaining := maxDecodeTotalBytes - budget.used
+	remaining := budget.bytesLimit() - budget.used
 	if len(decoded) > remaining {
-		budget.used = maxDecodeTotalBytes
+		budget.used = budget.bytesLimit()
 		budget.incomplete = true
 		result.incomplete = true
 		return result, false
@@ -331,7 +331,7 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 			pattern = &copyPattern
 		}
 		start, end, ok := pattern.matchSpanInView(decoded, decoded)
-		if !ok && pattern.keywords != nil && budget.memo != nil && (budget.memo.inspectionIncomplete() || budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete) {
+		if !ok && pattern.keywords != nil && budget.memo != nil && (budget.memo.inspectionLimitReached() || budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete) {
 			plain.keywordIncomplete()
 		}
 		if ok {

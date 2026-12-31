@@ -389,7 +389,7 @@ func TestStepChownToProxy_CallsChownPerFile(t *testing.T) {
 func TestStepStopUserService_NoOpWhenNoOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
 	env.operatorUser = ""
-	s := stepStopUserService()
+	s := stepStopUserService(installOpts{stopUserProxy: true})
 	applied, err := s.apply(context.Background(), env)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
@@ -402,26 +402,107 @@ func TestStepStopUserService_NoOpWhenNoOperator(t *testing.T) {
 	}
 }
 
+func TestStepStopUserService_DoesNotWakeUserManager(t *testing.T) {
+	for _, state := range []string{"inactive", "failed", "deactivating", "activating", "maintenance", ""} {
+		t.Run(state, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
+			// Contacting the bus can itself start the manager and its enabled services.
+			runner.on(testUserProxyState, "ActiveState=active\nMainPID=42\n", 0, nil)
+			s := stepStopUserService(installOpts{stopUserProxy: true})
+			applied, err := s.apply(t.Context(), env)
+			if err != nil || applied {
+				t.Fatalf("apply: %v, %v", applied, err)
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.calls) != 1 || containsArg(runner.calls[0].args, "--user") {
+				t.Fatalf("expected only the system manager query, got %+v", runner.calls)
+			}
+		})
+	}
+}
+
+func TestStepStopUserService_UnavailableManager(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lookupFails bool
+		code        int
+		err         error
+	}{
+		{name: "operator lookup", lookupFails: true},
+		{name: "failed status", code: 1},
+		{name: "command error", err: errors.New("manager unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			if tc.lookupFails {
+				env.lookupUser = func(string) (*user.User, error) {
+					return nil, errors.New("operator unavailable")
+				}
+			}
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", tc.code, tc.err)
+			applied, err := stepStopUserService(installOpts{stopUserProxy: true}).apply(t.Context(), env)
+			if err != nil || applied || !strings.Contains(out.String(), "Skipped checking the user service") {
+				t.Fatalf("apply = %v, %v, output %q", applied, err, out)
+			}
+			for _, call := range runner.calls {
+				if containsArg(call.args, "--user") {
+					t.Fatalf("contacted the user manager: %v", call.args)
+				}
+			}
+		})
+	}
+}
+
+func TestStepStopUserService_RequiresActiveUserService(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		code        int
+		err         error
+	}{
+		{name: "inactive", state: "inactive", code: 3},
+		{name: "failed query", state: "active", code: 1},
+		{name: "command error", state: "active", err: errors.New("bus unavailable")},
+		{name: "unknown", state: "activating"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", "active\n", 0, nil)
+			runner.on(testUserProxyState, "ActiveState="+tc.state+"\n", tc.code, tc.err)
+			s := stepStopUserService(installOpts{stopUserProxy: true})
+			if applied, err := s.apply(t.Context(), env); err != nil || applied {
+				t.Fatalf("apply: %v, %v", applied, err)
+			}
+			if err := s.undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.calls) != 2 || !containsArg(runner.calls[1].args, "--property=ActiveState,MainPID") {
+				t.Fatalf("expected only state checks, got %+v", runner.calls)
+			}
+			if strings.Contains(out.String(), "Could not confirm the user service state") != (tc.state != "inactive") {
+				t.Fatalf("uncertain service state warning: %s", out.String())
+			}
+		})
+	}
+}
+
 func TestStepStopUserService_StopsWhenActive(t *testing.T) {
-	env, runner, _ := newFakeEnv(t)
-	// runCmd returns "active" for is-active.
-	runner.on(argvFor(testSystemctl, "--user", "-M", "operator@.host", "is-active", "pipelock"), "active\n", 0, nil)
-	s := stepStopUserService()
-	applied, err := s.apply(context.Background(), env)
-	if err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	if !applied {
-		t.Errorf("expected applied=true when active")
-	}
-	var sawStop bool
-	for _, c := range runner.calls {
-		if c.name == testSystemctl && containsArg(c.args, "stop") {
-			sawStop = true
-		}
-	}
-	if !sawStop {
-		t.Errorf("expected systemctl stop, got %v", runner.calls)
+	for _, state := range []string{"active", "reloading", "refreshing"} {
+		t.Run(state, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			runner.on("systemctl show --property=ActiveState --value user@1000.service", state+"\n", 0, nil)
+			runner.on(testUserProxyState, "ActiveState="+state+"\n", 0, nil)
+			s := stepStopUserService(installOpts{stopUserProxy: true})
+			applied, err := s.apply(t.Context(), env)
+			if err != nil || !applied || !runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "stop", "pipelock") {
+				t.Fatalf("apply = %v, %v, calls = %+v", applied, err, runner.calls)
+			}
+			if err := s.undo(t.Context(), env); err != nil || !runnerSawSystemctl(runner, "--user", "-M", "operator@.host", "start", "pipelock") {
+				t.Fatalf("undo = %v, calls = %+v", err, runner.calls)
+			}
+		})
 	}
 }
 
@@ -666,7 +747,7 @@ func TestStepWriteSystemUnit_RendersShapeForDetectedSystemd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
 			runner.on(argvFor(testSystemctl, "show", "--property=Version", "--value"), tc.managerOut, 0, nil)
-			if _, err := stepWriteSystemUnit().apply(context.Background(), env); err != nil {
+			if _, err := stepWriteSystemUnit(installOpts{}).apply(context.Background(), env); err != nil {
 				t.Fatalf("apply: %v", err)
 			}
 			body, err := env.readFile(env.systemUnitPath)
@@ -741,7 +822,7 @@ func TestChangedRuntimeArtifacts_RollbackRestoresAndRestartsPriorService(t *test
 		if err := os.WriteFile(env.systemUnitPath, []byte("old unit"), 0o600); err != nil {
 			t.Fatalf("WriteFile old unit: %v", err)
 		}
-		step := stepWriteSystemUnit()
+		step := stepWriteSystemUnit(installOpts{})
 		if applied, err := step.apply(context.Background(), env); err != nil || !applied {
 			t.Fatalf("apply = %v, %v", applied, err)
 		}

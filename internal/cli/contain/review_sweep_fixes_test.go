@@ -65,7 +65,7 @@ func TestProbeWorkspaceAccess_ChecksRecordedGrantPaths(t *testing.T) {
 
 	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
 		if name == "sudo" && strings.Contains(strings.Join(args, " "), dir) {
-			return "", 1, nil
+			return "", agentPathDenied, nil
 		}
 		return "", 0, nil
 	}
@@ -186,9 +186,8 @@ func TestProbeWorkspaceAccess_CredentialGuardRootsAreTraverseOnly(t *testing.T) 
 		if name != "sudo" {
 			return "", 0, nil
 		}
-		joined := strings.Join(args, " ")
-		if strings.Contains(joined, "test -r") {
-			return "", 1, nil // the agent has --x only, as the guard sets it
+		if containsArg(args, "-r") || containsArg(args, "-rx") {
+			return "", agentPathDenied, nil // the agent has --x only, as the guard sets it
 		}
 		return "", 0, nil
 	}
