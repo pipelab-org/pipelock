@@ -197,6 +197,15 @@ func TestPublicKeys(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
+	if key, err := ParseOptionalPublicKey(""); err != nil || key != nil {
+		t.Fatalf("no pin: %v, %v", key, err)
+	}
+	if key, err := ParseOptionalPublicKey(a); err != nil || EncodePublicKey(key) != a {
+		t.Fatalf("pin: %v", err)
+	}
+	if _, err := ParseOptionalPublicKey(" "); !errors.Is(err, ErrKey) {
+		t.Fatalf("a blank pin counts as no pin: %v", err)
+	}
 	for id, ok := range map[string]bool{
 		KeyID(newKey(t).PublicKey()): true, "x-1:" + strings.Repeat("0", 64): true, "X:" + strings.Repeat("0", 64): false, "x:0": false, "": false,
 	} {
@@ -216,6 +225,25 @@ func TestKeyFiles(t *testing.T) {
 	key, err := LoadKeyFile(path, purpose)
 	if err != nil || EncodePublicKey(key.PublicKey()) != public {
 		t.Fatalf("load: %v", err)
+	}
+	if key, err := LoadOptionalKeyFile("", purpose); err != nil || key != nil {
+		t.Fatalf("no key file: %v", err)
+	}
+	if key, err := LoadOptionalKeyFile(path, purpose); err != nil || key == nil {
+		t.Fatalf("named key file: %v", err)
+	}
+	if _, err := LoadOptionalKeyFile(path+"-missing", purpose); err == nil {
+		t.Fatal("a missing key file counts as none")
+	}
+	publicPath := path + ".pub"
+	if _, err := LoadPublicKeyFile(publicPath); err == nil {
+		t.Fatal("loaded a missing public key")
+	}
+	if err := os.WriteFile(publicPath, []byte(public+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := LoadPublicKeyFile(publicPath); err != nil || EncodePublicKey(loaded) != public {
+		t.Fatalf("public key: %v", err)
 	}
 	if _, err := GenerateKeyFile(path, purpose); err == nil {
 		t.Fatal("replaced a key")
@@ -249,5 +277,22 @@ func TestKeyFiles(t *testing.T) {
 	}
 	if _, err := LoadKeyFile(filepath.Join(t.TempDir(), "missing"), purpose); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestValidateLine(t *testing.T) {
+	line, err := Domain("test/v1").Sign(newKey(t), []byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLine(line); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]string{
+		"empty": "", "two lines": line + "\n" + line, "space": line + " ", "another type": "x" + line, "short": line[:len(line)-4],
+	} {
+		if err := ValidateLine(bad); !errors.Is(err, ErrSignature) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

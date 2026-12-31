@@ -127,7 +127,7 @@ func TestRollbackFailsClosedWithBackupIntact(t *testing.T) {
 				t.Fatalf("probe read-only directory: %v", err)
 			}
 			return target
-		}, want: "opening self-update lock", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
+		}, want: "creating self-update lock", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
