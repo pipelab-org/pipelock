@@ -4,13 +4,17 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"filippo.io/mldsa"
 
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
@@ -101,7 +105,7 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
-	state, _, err := o.loadTrust()
+	state, err := o.loadTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +140,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
-	state, _, err := o.loadTrust()
+	state, err := o.loadTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +344,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 // confirms the release still clears both the version floor and any newly
 // withdrawn keys before trust or the binary changes.
 func (o *Options) reverifyUnderLock(tag string, manifestData, manifestSig, manifestMLDSASig []byte) error {
-	current, _, err := o.loadTrust()
+	current, err := o.loadTrust()
 	if err != nil {
 		return err
 	}
@@ -395,30 +399,51 @@ func (o *Options) Rollback(_ context.Context) (*Status, error) {
 		return st, err
 	}
 	defer unlock()
-	// Inspect saved state before restoring so we know whether a prior
-	// dual-signed install recorded a version, but only write after rollback
-	// succeeds so a failed rollback (e.g. ErrNoBackup) mutates nothing and
-	// never suppresses the downgrade-past-bridge warning on retry.
-	priorState, recorded, loadErr := o.loadTrust()
 	backup, err := rollbackLocked(o.TargetPath)
 	if err != nil {
 		return st, err
 	}
 	st.BackupPath = backup
 	st.Applied = true
-	// The restored binary may be older than this one's record. Rollback is the
-	// recovery path, so trouble with the record never blocks it.
-	if loadErr == nil {
-		loadErr = o.learnTrust(o.CurrentVersion, nil)
+	// Rollback is the recovery path, so trouble with the record never blocks it.
+	if err := o.learnTrust(o.CurrentVersion, nil); err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", err)
 	}
-	if loadErr != nil {
-		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", loadErr)
-	}
-	if o.requiresMLDSA() && (!recorded || priorState.HighestVersion == "") {
+	if o.requiresMLDSA() && !o.targetHoldsMLDSAKey() {
 		_, _ = fmt.Fprintln(o.Stderr, "warning: the restored binary may be from before both release signatures were required. "+
 			"If so, its next update checks only the Ed25519 signature.")
 	}
 	return st, nil
+}
+
+// targetHoldsMLDSAKey reports whether the installed file contains one of this
+// build's ML-DSA keys. A build that requires both signatures carries its keys as
+// plain text, and the saved record can't tell which build a backup holds.
+// Only a full public key counts. The damaged-key sentinel is the word "invalid",
+// and that word also appears in an ordinary binary that has no ML-DSA key.
+func (o *Options) targetHoldsMLDSAKey() bool {
+	data, err := os.ReadFile(o.TargetPath)
+	if err != nil {
+		return false
+	}
+	for key := range strings.SplitSeq(o.ReleaseMLDSAKeyringHex, ",") {
+		key = strings.TrimSpace(key)
+		if !mldsaPublicKeyText(key) {
+			continue
+		}
+		if bytes.Contains(data, []byte(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+func mldsaPublicKeyText(key string) bool {
+	if len(key) != hex.EncodedLen(mldsa.MLDSA87PublicKeySize) {
+		return false
+	}
+	_, err := hex.DecodeString(key)
+	return err == nil
 }
 
 // stageAndVerifySignature writes checksums.txt (+ .sig + .pem if present) into

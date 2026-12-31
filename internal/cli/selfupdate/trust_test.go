@@ -356,7 +356,8 @@ func TestRollback_KeepsRevocationsAndTheVersionFloor(t *testing.T) {
 	routine, routinePub, routineID := newMLDSAKey(t)
 	recovery, recoveryPub, _ := newMLDSAKey(t)
 	keyring := routinePub + "," + recoveryPub
-	target := writeTargetBinary(t, "OLD")
+	old := "OLD " + keyring // a build that requires both signatures holds its keys
+	target := writeTargetBinary(t, old)
 	ctx := context.Background()
 
 	// The recovery key signs the release that withdraws the routine key.
@@ -368,7 +369,7 @@ func TestRollback_KeepsRevocationsAndTheVersionFloor(t *testing.T) {
 	if _, err := newer.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if string(readT(target)) != "OLD" || stderrOf(newer) != "" {
+	if string(readT(target)) != old || stderrOf(newer) != "" {
 		t.Fatalf("rollback: %q, stderr %q", readT(target), stderrOf(newer))
 	}
 
@@ -440,7 +441,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 		target := writeTargetBinary(t, "OLD")
 		writeTrust(t, target, body)
 		opts := &Options{TargetPath: target, ReleaseMLDSAKeyringHex: public}
-		if _, _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) || !strings.Contains(err.Error(), target+trustSuffix) {
+		if _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) || !strings.Contains(err.Error(), target+trustSuffix) {
 			t.Fatalf("%s: err = %v", name, err)
 		}
 	}
@@ -449,7 +450,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := &Options{TargetPath: target, ReleaseMLDSAKeyringHex: public}
-	if _, _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) {
+	if _, err := opts.loadTrust(); !errors.Is(err, ErrTrustState) {
 		t.Fatalf("directory: err = %v", err)
 	}
 	if err := opts.learnTrust(testLatest, nil); !errors.Is(err, ErrTrustState) {
@@ -465,7 +466,7 @@ func TestLoadTrustRefusesWhatItCannotRead(t *testing.T) {
 			t.Fatal(err)
 		}
 		symOpts := &Options{TargetPath: symTarget, ReleaseMLDSAKeyringHex: public}
-		if _, _, err := symOpts.loadTrust(); !errors.Is(err, ErrTrustState) {
+		if _, err := symOpts.loadTrust(); !errors.Is(err, ErrTrustState) {
 			t.Fatalf("symlink: err = %v", err)
 		}
 	}
@@ -556,20 +557,51 @@ func TestRollback_FailedAttemptLeavesTrustUntouchedAndPreservesBridgeWarning(t *
 		t.Fatalf("missing bridge warning after retry: %q", stderrOf(opts))
 	}
 
-	// Even when a prior failed update wrote revocations with no HighestVersion,
-	// rolling back to the untouched pre-bridge .bak still prints the warning.
-	target2 := writeTargetBinary(t, "NEW")
-	if err := os.WriteFile(target2+backupSuffix, []byte("OLD"), 0o600); err != nil {
+	// A saved version says nothing about the backup. It can be there because a
+	// later update failed, or because of an earlier rollback to the same build.
+	writeTrust(t, target, `{"schema":"`+trustSchema+`","highest_version":"v9.0.0"}`)
+	if err := os.WriteFile(target+backupSuffix, []byte("OLD"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeTrust(t, target2, `{"schema":"`+trustSchema+`","revoked_keys":["ed25519:`+strings.Repeat("a", 64)+`"]}`)
-	opts2 := enrolled(t, target2, testLatest, public, nil)
-	opts2.CurrentVersion = "9.0.0"
-	if _, err := opts2.Rollback(context.Background()); err != nil {
-		t.Fatalf("rollback with revocations only: %v", err)
+	again := enrolled(t, target, testLatest, public, nil)
+	again.CurrentVersion = "9.0.0"
+	if _, err := again.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(stderrOf(opts2), "checks only the Ed25519 signature") {
-		t.Fatalf("missing bridge warning when HighestVersion was empty: %q", stderrOf(opts2))
+	if !strings.Contains(stderrOf(again), "checks only the Ed25519 signature") {
+		t.Fatalf("no warning when a version was saved: %q", stderrOf(again))
+	}
+}
+
+func TestRollback_ShortKeyringTextDoesNotHideTheBridgeWarning(t *testing.T) {
+	_, public, _ := newMLDSAKey(t)
+	prev := releasetrust.MLDSAKeyringHex
+	releasetrust.MLDSAKeyringHex = " "
+	t.Cleanup(func() { releasetrust.MLDSAKeyringHex = prev })
+	sentinel := releasetrust.MLDSAKeyringFor("9.0.0")
+	releasetrust.MLDSAKeyringHex = prev
+	if sentinel == "" || len(sentinel) > 32 || bytes.Contains([]byte(public), []byte(sentinel)) {
+		t.Fatalf("damaged keyring = %q", sentinel)
+	}
+	// The sentinel is not a public key, and neither is a short fragment beside one.
+	// Both strings occur in a binary that does not carry this build's key.
+	for _, keyring := range []string{sentinel, "ab," + public} {
+		target := writeTargetBinary(t, "NEW")
+		body := []byte("runtime: invalid argument\nab\n")
+		if bytes.Contains(body, []byte(public)) {
+			t.Fatal("fixture contains the public key")
+		}
+		if err := os.WriteFile(target+backupSuffix, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := enrolled(t, target, testLatest, keyring, nil)
+		opts.CurrentVersion = "9.0.0"
+		if _, err := opts.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stderrOf(opts), "checks only the Ed25519 signature") {
+			t.Fatalf("keyring text hid the warning: stderr %q", stderrOf(opts))
+		}
 	}
 }
 
