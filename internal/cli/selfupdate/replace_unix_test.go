@@ -77,3 +77,126 @@ func TestReplacementLockRefusesWhatIsNotItsFile(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementLockRefusesHardLinkWithoutChmod(t *testing.T) {
+	target := writeTargetBinary(t, "OLD")
+	victim := filepath.Join(filepath.Dir(target), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := target + replacementSuffix + ".lock"
+	if err := os.Link(victim, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireReplacementLock(target); err == nil || !strings.Contains(err.Error(), "links, expected 1") {
+		t.Fatalf("err = %v, want link-count refusal", err)
+	}
+	info, err := os.Lstat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("hard-linked victim perm = %#o, want 0644 (must not chmod)", got)
+	}
+}
+
+func TestReplacementLockRefusesOtherOwnerAndSwappedFile(t *testing.T) {
+	t.Run("foreign owner not chmodded", func(t *testing.T) {
+		target := writeTargetBinary(t, "OLD")
+		path := target + replacementSuffix + ".lock"
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate a different effective UID (such as root opening a user's lock file).
+		otherEUID := os.Geteuid() + 1
+		if os.Geteuid() != 0 {
+			otherEUID = 0
+		}
+		_, err := acquireReplacementLockFor(target, otherEUID, nil)
+		if err == nil || !strings.Contains(err.Error(), "belongs to another user") || !strings.Contains(err.Error(), "delete it if no update is running") {
+			t.Fatalf("err = %v, want foreign-owner refusal", err)
+		}
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if got := info.Mode().Perm(); got != 0o644 {
+			t.Fatalf("other user's file perm = %#o, want 0644 (must not chmod)", got)
+		}
+	})
+
+	t.Run("sticky directory advice", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, os.ModeSticky|0o777); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dir, "pipelock")
+		if err := os.WriteFile(target, []byte("OLD"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		path := target + replacementSuffix + ".lock"
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Non-root user who owns neither the sticky directory nor the lock file
+		// cannot delete it themselves.
+		otherNonRoot := os.Geteuid() + 1
+		_, err := acquireReplacementLockFor(target, otherNonRoot, nil)
+		if err == nil || !strings.Contains(err.Error(), "ask its owner or an administrator to delete it") {
+			t.Fatalf("err = %v, want sticky-dir owner/admin advice", err)
+		}
+	})
+
+	t.Run("swapped file before flock", func(t *testing.T) {
+		target := writeTargetBinary(t, "OLD")
+		path := target + replacementSuffix + ".lock"
+		_, err := acquireReplacementLockFor(target, os.Geteuid(), func() {
+			_ = os.Remove(path)
+			_ = os.WriteFile(path, nil, 0o600)
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed while locking") {
+			t.Fatalf("err = %v, want swapped-file refusal", err)
+		}
+	})
+
+	t.Run("hard link added before flock", func(t *testing.T) {
+		target := writeTargetBinary(t, "OLD")
+		path := target + replacementSuffix + ".lock"
+		extra := filepath.Join(filepath.Dir(target), "extra-link")
+		_, err := acquireReplacementLockFor(target, os.Geteuid(), func() {
+			_ = os.Link(path, extra)
+		})
+		if err == nil || !strings.Contains(err.Error(), "links, expected 1") {
+			t.Fatalf("err = %v, want post-lock link-count refusal", err)
+		}
+	})
+
+	t.Run("own wide lock file tightened to 0600", func(t *testing.T) {
+		target := writeTargetBinary(t, "OLD")
+		path := target + replacementSuffix + ".lock"
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := acquireReplacementLock(target)
+		if err != nil {
+			t.Fatalf("acquireReplacementLock: %v", err)
+		}
+		unlock()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("lock perm = %#o, want 0600", got)
+		}
+	})
+}
