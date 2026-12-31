@@ -249,7 +249,7 @@ func TestConversationUTF8RunPreservesCompressedArchiveInspection(t *testing.T) {
 	var cjk strings.Builder
 	cjk.WriteByte('a')
 	for range 48000 {
-		cjk.WriteRune(rune(0x4e00 + r.Intn(4000)))
+		cjk.WriteRune(rune(0x4e00 + r.Intn(4000))) // #nosec G115 -- below 0x6000
 	}
 	var gzBuf bytes.Buffer
 	gw := gzip.NewWriter(&gzBuf)

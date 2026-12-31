@@ -464,7 +464,7 @@ func TestSectionBeforePreservesUTF8Validity(t *testing.T) {
 	var b strings.Builder
 	b.WriteByte('a')
 	for range 48000 {
-		b.WriteRune(rune(0x4e00 + r.Intn(4000)))
+		b.WriteRune(rune(0x4e00 + r.Intn(4000))) // #nosec G115 -- below 0x6000
 	}
 	text := b.String()
 	body, sections := sectionsOf(text, sectionContextBytes)

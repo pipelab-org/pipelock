@@ -192,6 +192,7 @@ func TestSectionCostIsLinear(t *testing.T) {
 		"encoded openers":    func(size int) string { return strings.Repeat("%3Cscript%3E ", size/13) },
 		"plus signs":         func(size int) string { return strings.Repeat("+ACA +", size/6) },
 		"percent layers":     func(size int) string { return strings.Repeat("%"+strings.Repeat("25", 400)+"20 ", size/804) },
+		"layers in entities": func(size int) string { return strings.Repeat("&#x25;"+strings.Repeat("25", 400)+"20 ", size/809) },
 	} {
 		cost := func(size int) time.Duration {
 			text := build(size)

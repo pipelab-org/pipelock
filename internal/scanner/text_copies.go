@@ -50,7 +50,8 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 		if ctx.Err() != nil {
 			return text, false, synthetic
 		}
-		cur := normalize.DecodeJSONUnicodeEscapes(joinCutEscapes(text))
+		// A chain can also come out of another escape.
+		cur := normalize.DecodeJSONUnicodeEscapes(joinCutEscapes(shortenEscapeChains(text)))
 		if strings.Contains(cur, "&") {
 			var htmlOK bool
 			cur, htmlOK = decodeHTMLEntitiesChecked(cur)
@@ -110,19 +111,18 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 
 // decodedSection returns the copies of a section that was read in pieces, for a value
 // that is longer than a piece.
-func decodedSection(ctx context.Context, section string, wording bool) (copies []decodedCopy, settled bool) {
-	text := shortenEscapeChains(section)
+func decodedSection(ctx context.Context, text string, wording bool) (copies []decodedCopy, settled bool) {
 	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
 	textHasPct := strings.Contains(text, "%")
 	add := func(form, quoted bool) {
 		other, ok, synthetic := decodeText(ctx, text, form, quoted, wording)
 		settled = settled && ok
-		if other != decoded && other != section {
+		if other != decoded && other != text {
 			allowPlus := form || textHasPct || strings.Contains(other, "%")
 			copies = append(copies, newDecodedCopy(other, synthetic, wording, allowPlus))
 		}
 	}
-	if decoded != section {
+	if decoded != text {
 		allowPlus := textHasPct || strings.Contains(decoded, "%")
 		copies = append(copies, newDecodedCopy(decoded, synthetic, wording, allowPlus))
 	}
@@ -188,9 +188,8 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 	if len(sections) == 1 {
 		return bodies, sections, true // it holds every gap whole
 	}
-	shortened := shortenEscapeChains(text)
-	decoded, settled, synthetic := decodeText(ctx, shortened, false, true, wording)
-	allowPlus := strings.Contains(shortened, "%") || strings.Contains(decoded, "%")
+	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
+	allowPlus := strings.Contains(text, "%") || strings.Contains(decoded, "%")
 	copied := newDecodedCopy(decoded, synthetic, wording, allowPlus)
 	if copied.text == text {
 		return bodies, sections, settled
