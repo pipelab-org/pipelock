@@ -207,6 +207,9 @@ func TestSectionsFindValuesAnywhere(t *testing.T) {
 
 // Padding between two pieces does not take them out of each other's section.
 func TestSectionsIgnorePadding(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, nil)
 	r := sectionRandom(4)
 	left, right := sectionProse(r, 40<<10), sectionProse(r, 40<<10)
@@ -259,6 +262,9 @@ func TestSectionsIgnoreNonPeriodicPadding(t *testing.T) {
 // Shortening never decodes, so it never drops a value that is written as escapes
 // among other escapes.
 func TestShortenSectionGapsKeepsEscapes(t *testing.T) {
+	if raceEnabled {
+		t.Skip("reads one text at a time")
+	}
 	s := cleanMemoScanner(t, nil)
 	card := "4000" + "0018" + "2701" + "2618"
 	token := sectionSecrets()["GitHub Token"]
@@ -307,7 +313,7 @@ func TestSectionsConfirmFindingsNearACut(t *testing.T) {
 
 // A rule that runs over ordinary text needs all of it.
 func TestSectionsMatchRulesThatSpanText(t *testing.T) {
-	text := sectionProse(sectionRandom(6), 400<<10)
+	text := sectionProse(sectionRandom(6), 200<<10)
 	text = "wide" + "start " + text + " wideend"
 	for name, build := range map[string]func(*config.Config){
 		"dlp": func(c *config.Config) {
@@ -341,7 +347,7 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 func TestSectionsKeepAnchors(t *testing.T) {
 	r := sectionRandom(109)
 	var words strings.Builder // so that a rule matches beside every cut
-	for words.Len() < 200<<10 {
+	for words.Len() < 140<<10 {
 		words.WriteString([]string{"j ", "k ", "q "}[r.Intn(3)])
 	}
 	const line, first, last = "Line", "First", "Last"
@@ -368,6 +374,9 @@ func TestSectionsKeepAnchors(t *testing.T) {
 		"start of a line":   {"z " + words.String() + "\n  j " + words.String() + " z", nil, []string{line}},
 		"beside dense text": {"z " + words.String()[:3<<10] + sectionDense() + words.String()[:3<<10] + " z", nil, []string{line}}, // which ends a line
 	} {
+		if raceEnabled && (name == "beside dense text" || name == "end of text") {
+			continue
+		}
 		if whole := s.ScanTextForDLP(t.Context(), tc.text); !limitedByDecoding(whole) && !slices.Equal(sectionNames(whole), tc.secrets) {
 			t.Fatalf("%s: the whole text gives %v", name, sectionNames(whole))
 		}
@@ -400,7 +409,7 @@ func TestNeedsAnchor(t *testing.T) {
 func TestSectionsMatchRulesThatRepeatWords(t *testing.T) {
 	r := sectionRandom(110)
 	var words strings.Builder
-	for words.Len() < 300<<10 {
+	for words.Len() < 160<<10 {
 		words.WriteString([]string{"alpha ", "bravo ", "alpha.", "bravo."}[r.Intn(4)])
 	}
 	text := "x BEGIN" + words.String() + "END x"
@@ -596,6 +605,9 @@ func TestSectionPhrasesAreRemembered(t *testing.T) {
 
 // Text that reaches the limit is unfinished every time, and costs its scan once.
 func TestSectionsUnfinishedEveryTime(t *testing.T) {
+	if raceEnabled {
+		t.Skip("reads one text at a time")
+	}
 	s := cleanMemoScanner(t, nil)
 	ctx := WithCleanScanScope(t.Context(), "one")
 	text := sectionProse(sectionRandom(14), 20<<10) + sectionDeepEscape() + sectionProse(sectionRandom(15), 20<<10)

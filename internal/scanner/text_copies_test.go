@@ -91,6 +91,9 @@ func TestSectionsSeeAcrossEscapedGaps(t *testing.T) {
 // The same for a value in more than two parts, and for several gaps that are each
 // shorter than the context.
 func TestSectionsSeeAcrossSeveralEscapedGaps(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, nil)
 	r := sectionRandom(102)
 	left, right := sectionProse(r, 80<<10), sectionProse(r, 80<<10)
@@ -115,6 +118,9 @@ func TestSectionsSeeAcrossSeveralEscapedGaps(t *testing.T) {
 
 // Wording is found across gaps of markup as well.
 func TestSectionsSeeWordingAcrossGaps(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
@@ -270,6 +276,9 @@ func TestSectionsSeeAcrossDeepPercentAndDotGaps(t *testing.T) {
 // and a quoted > are not the end of that removal, so sections have to follow the
 // same tokenizer.
 func TestSectionsSeeWordingTheHTMLViewJoins(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}

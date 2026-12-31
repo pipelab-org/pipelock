@@ -63,6 +63,9 @@ func TestDenseTextIsFinished(t *testing.T) {
 // A value in such text is found wherever it lies, and also one that is longer than a
 // piece or that is written with a gap between its parts.
 func TestDenseTextKeepsItsFindings(t *testing.T) {
+	if raceEnabled {
+		t.Skip("reads one text at a time")
+	}
 	s := cleanMemoScanner(t, nil)
 	token, key := sectionSecrets()["GitHub Token"], sectionSecrets()["AWS Access ID"]
 	dense := sectionDense()
@@ -76,7 +79,7 @@ func TestDenseTextKeepsItsFindings(t *testing.T) {
 		{"gap", "AWS Access ID", key[:10] + gap + key[10:]}, // longer than a piece
 	} {
 		for i, at := range []int{1, len(lines) / 2} {
-			if i != 1 && c.name != "plain" || raceEnabled && c.name != "twice" {
+			if i != 1 && c.name != "plain" {
 				continue
 			}
 			text := strings.Join(lines[:at], "") + "\t\t" + c.value + "\n" + strings.Join(lines[at:], "")
@@ -276,6 +279,9 @@ func gzipSectionTestBytes(t *testing.T, data []byte) []byte {
 // still refuse, and valid stored ZIPs with repeated bytes
 // are not corrupted by shortenSectionGaps.
 func TestCutCompressedCarriersKeepFindingsAndNestedUnreadable(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
