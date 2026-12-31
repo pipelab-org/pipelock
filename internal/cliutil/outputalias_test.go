@@ -375,3 +375,42 @@ func TestExistingRegularFilesLabelsOnlyRegularFiles(t *testing.T) {
 		t.Fatalf("ExistingRegularFiles missing dir = %#v, want empty", got)
 	}
 }
+
+// Clean drops "link/.." before a symlink is followed and the kernel doesn't, so
+// one spelling can name two files. Both have to be protected.
+func TestRefuseOutputAliasesChecksTheCleanedPath(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"a", filepath.Join("b", "sub")} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "b", "sub"), filepath.Join(dir, "a", "link")); err != nil {
+		t.Skipf("symlinks unsupported here: %v", err)
+	}
+	key := filepath.Join(dir, "a", "escrow.key")
+	sep := string(filepath.Separator)
+	winding := filepath.Join(dir, "a", "link") + sep + ".." + sep + "escrow.key"
+	if err := os.WriteFile(key, []byte("key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, decoy := range []bool{false, true} {
+		if decoy {
+			if err := os.WriteFile(filepath.Join(dir, "b", "escrow.key"), []byte("other"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, tc := range map[string]struct{ key, out string }{
+			"winding key":    {winding, key},
+			"winding output": {key, winding},
+		} {
+			protected := ExistingFileLabels("--key-file", []string{tc.key})
+			if err := RefuseOutputAliases(protected, map[string]string{"--out": tc.out}); err == nil {
+				t.Errorf("%s with decoy %t: accepted an output that replaces the key", name, decoy)
+			}
+		}
+		if err := RefuseOutputAliases(ExistingFileLabels("--key-file", []string{winding}), map[string]string{"--out": filepath.Join(dir, "report.md")}); err != nil {
+			t.Errorf("refused an unrelated output: %v", err)
+		}
+	}
+}

@@ -9,7 +9,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,9 +19,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/escrow"
-
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -84,18 +84,21 @@ type Writer struct {
 	redactFn     recorder.RedactFunc
 	privKey      ed25519.PrivateKey
 	escrowPub    *escrow.PublicKey
-	dropSink     DropSink
-	metricsSink  MetricsSink
-	recorders    map[string]*recorder.Recorder
-	payloadSeq   map[string]uint64
-	metaRec      *recorder.Recorder
-	ch           chan captureEntry
-	buildVersion string
-	buildSHA     string
-	dropped      atomic.Int64
-	closed       atomic.Bool
-	closeOnce    sync.Once
-	done         chan struct{}
+	writeSidecar func(path string, data []byte, mode os.FileMode) error
+	// sidecarFailures belongs to the worker goroutine.
+	sidecarFailures int
+	dropSink        DropSink
+	metricsSink     MetricsSink
+	recorders       map[string]*recorder.Recorder
+	payloadSeq      map[string]uint64
+	metaRec         *recorder.Recorder
+	ch              chan captureEntry
+	buildVersion    string
+	buildSHA        string
+	dropped         atomic.Int64
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	done            chan struct{}
 }
 
 // captureEntry is the internal message passed through the async channel from
@@ -136,6 +139,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		redactFn:     cfg.RedactFn,
 		privKey:      cfg.PrivKey,
 		escrowPub:    escrowPub,
+		writeSidecar: writeNewSidecar,
 		dropSink:     cfg.DropSink,
 		metricsSink:  cfg.MetricsSink,
 		recorders:    make(map[string]*recorder.Recorder),
@@ -218,13 +222,36 @@ func (w *Writer) writePayloadSidecar(sessionDir, sessionID string, seq uint64, p
 
 	write := os.WriteFile
 	if w.escrowPub.IsHybrid() {
-		write = atomicfile.WriteNew
+		write = w.writeSidecar
 	}
 	if err := write(path, encrypted, 0o600); err != nil {
 		return "", fmt.Errorf("write payload sidecar: %w", err)
 	}
 
 	return filename, nil
+}
+
+// writeNewSidecar creates a file that must not exist and removes it again if the
+// write fails. It needs no hard links, so it works on network and FUSE mounts.
+func writeNewSidecar(path string, data []byte, mode os.FileMode) error {
+	file, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
+// reportSidecarFailure logs the first lost payload and every 100th after it.
+// The summary is still recorded, so nothing else tells the operator.
+func (w *Writer) reportSidecarFailure(err error) {
+	w.sidecarFailures++
+	if w.sidecarFailures%dropSentinelInterval == 1 {
+		slog.Error("captured payload wasn't saved; only its summary was recorded", "failures", w.sidecarFailures, "error", err)
+	}
 }
 
 // worker reads entries from the channel and persists them. It runs in a
@@ -257,6 +284,7 @@ func (w *Writer) worker() {
 		payloadRef, sidecarErr := w.writePayloadSidecar(sessionDir, ce.entry.SessionID, payloadSeq, sidecarPayload)
 		if sidecarErr != nil {
 			// Sidecar failed -- keep the summary with PayloadComplete: false.
+			w.reportSidecarFailure(sidecarErr)
 			ce.summary.PayloadComplete = false
 			ce.summary.PayloadRef = ""
 		} else if payloadRef != "" {
