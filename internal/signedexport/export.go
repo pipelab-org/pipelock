@@ -16,7 +16,7 @@ import (
 type Kind string
 
 const (
-	CoverageCert Kind = "coverage-certificate-signing"
+	CoverageCert Kind = "coverage-cert-signing"
 	FleetReport  Kind = "fleet-report-signing"
 	Posture      Kind = "posture-capsule-signing"
 	Workspace    Kind = "workspace-statement-signing"

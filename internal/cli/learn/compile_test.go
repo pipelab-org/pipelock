@@ -468,6 +468,14 @@ func TestRefuseOutputsOverKeystoreKeys(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatal("keystore key was overwritten")
 	}
+	if _, err := ks.AddPartner("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseOutputsOverKeystoreKeys(dir, map[string]string{
+		"the compile signing key": "alice",
+	}, map[string]string{"--output": ks.PartnerPrivateKeyPath("alice")}); err == nil || !strings.Contains(err.Error(), "ML-DSA") {
+		t.Fatalf("an output over the ML-DSA key was accepted: %v", err)
+	}
 	if err := refuseOutputsOverKeystoreKeys(dir, map[string]string{
 		"the compile signing key": "alice",
 	}, map[string]string{"--output": filepath.Join(dir, "candidate.yaml")}); err != nil {

@@ -24,7 +24,7 @@ public key in hex. Use the purpose of the Ed25519 key it goes with. A verifier
 that pins both public keys requires both signatures.
 
 Some keys have a purpose of their own:
-  coverage-certificate-signing       coverage certificates
+  coverage-cert-signing              coverage certificates
   posture-capsule-signing            posture capsules
   workspace-statement-signing        workspace change statements
   installation-report-signing        installation reports`,
