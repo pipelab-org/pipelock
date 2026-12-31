@@ -301,7 +301,7 @@ func (r *wsRelay) writeReceiptFrame(ctx context.Context, boundary string, write 
 		Target: r.targetURL, RequestID: r.requestID, Agent: r.agent,
 	}
 	if boundary == boundaryUpstreamSend && r.clientIncomplete != "" {
-		opts.Verdict, opts.Layer, opts.Pattern = config.ActionWarn, scanner.ScannerContext, r.clientIncomplete
+		opts.Verdict, opts.Layer, opts.Pattern, opts.RedactionReport = config.ActionWarn, scanner.ScannerContext, r.clientIncomplete, r.clientIncompleteRedaction
 	}
 	token, err := r.proxy.admitEffect(ctx, r.cfg, opts, boundary)
 	if err != nil {

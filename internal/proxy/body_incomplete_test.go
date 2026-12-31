@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -24,9 +25,11 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -744,4 +747,136 @@ func TestIncompleteBodyDeadlineBlocksSpacedCoreCredential(t *testing.T) {
 				body == nil, r.Clean, dlpMatchNames(r.DLPMatches), r.Reason)
 		}
 	})
+}
+
+// With v3 receipts enabled, reverse proxy and WebSocket record audit-mode
+// incomplete deliveries through the v3 effect gate without emitting duplicate
+// legacy receipts.
+func TestIncompleteBodyV3ReceiptsSuppressLegacyDuplicates(t *testing.T) {
+	for _, surface := range []string{"reverse", "websocket"} {
+		t.Run(surface, func(t *testing.T) {
+			p, writer, dir, _ := newTestV3HTTPProxy(t, surface, false, nil, func(cfg *config.Config) {
+				enforce := false
+				cfg.Enforce = &enforce
+				cfg.DLP.ScanEnv = false
+				cfg.DNS.HostOverrides = map[string][]string{incompleteHost: {"93.184.216.34"}}
+				cfg.RequestBodyScanning.Enabled = true
+				cfg.RequestBodyScanning.Action = config.ActionWarn
+				cfg.RequestBodyScanning.ContentEntropyEnabled = false
+			})
+			cfg := p.ConfigPtr().Load()
+			sc := p.ScannerPtr().Load()
+			var logs bytes.Buffer
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			legacy := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(legacy.emitter)
+
+			body := compressedLimitBody()
+			if surface == "reverse" {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(srv.Close)
+				upstream, err := url.Parse(srv.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/notes", strings.NewReader(body))
+				req.Header.Set("Content-Type", "text/plain")
+				req.Header.Set(AgentHeader, incompleteAgent)
+				rev := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), logger, p.metrics, nil, nil, nil)
+				rev.SetOwnerProxy(p)
+				rev.SetReceiptEmitter(&p.receiptEmitterPtr)
+				w := httptest.NewRecorder()
+				rev.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("reverse status=%d body=%s", w.Code, w.Body.String())
+				}
+			} else {
+				var wire bytes.Buffer
+				if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(body)); err != nil {
+					t.Fatal(err)
+				}
+				relay := &wsRelay{
+					proxy: p, cfg: cfg, scanner: sc, hostname: incompleteHost, targetURL: "wss://" + incompleteHost + "/notes",
+					maxMsg: cfg.WebSocketProxy.MaxMessageBytes, scanText: true, allowBinary: true, agent: incompleteAgent, requestID: "incomplete", clientIP: "192.0.2.1",
+					clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+					upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+				}
+				_, _, _, blocked := relay.clientToUpstream(t.Context(), func() {}, 0)
+				if blocked {
+					t.Fatal("websocket blocked in audit mode")
+				}
+			}
+			_ = writer.Close(t.Context(), nil)
+			actions := readV3TransportActions(t, dir)
+			hasV3Warn := slices.ContainsFunc(actions, func(a v3.Action) bool {
+				return a.Verdict == config.ActionWarn && strings.Contains(a.Pattern, incompleteNote) && a.EffectBoundary == boundaryUpstreamSend
+			})
+			if !hasV3Warn {
+				t.Errorf("%s: missing v3 upstream_send ActionWarn receipt", surface)
+			}
+			if got := len(legacy.findReceipts(t)); got != 0 {
+				t.Errorf("%s: emitted %d legacy receipts while v3 receipts are enabled", surface, got)
+			}
+		})
+	}
+}
+
+// A reverse-proxy request whose body scan did not finish must not emit a
+// legacy upstream-send warning receipt when a later policy check blocks it.
+func TestIncompleteBodyReverseLaterBlockSkipsSendWarnReceipt(t *testing.T) {
+	cfg := incompleteConfig(false, config.ActionWarn)
+	var logs bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	legacy := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	p.receiptEmitterPtr.Store(legacy.emitter)
+
+	body := compressedLimitBody()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+incompleteHost+"/notes", strings.NewReader(body))
+	req.RemoteAddr = "192.0.2.1:12345"
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set(AgentHeader, incompleteAgent)
+	upstream := *req.URL
+	upstream.Path = ""
+	rev := NewReverseProxy(&upstream, p.ConfigPtr(), p.ScannerPtr(), logger, p.metrics, nil, nil, nil)
+	rev.SetOwnerProxy(p)
+	rev.SetReceiptEmitter(&p.receiptEmitterPtr)
+	rev.SetRequestPolicyFn(func(in requestPolicyInput) requestPolicyResult {
+		return requestPolicyResult{
+			Block:  true,
+			Info:   blockreason.Info{Reason: blockreason.RequestPolicyDeny, Layer: blockLayerRequestPolicy},
+			Reason: "blocked by policy",
+		}
+	})
+	sent := false
+	rev.proxy.Transport = forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		sent = true
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	w := httptest.NewRecorder()
+	rev.ServeHTTP(w, req)
+	if sent || w.Code != http.StatusForbidden {
+		t.Fatalf("expected post-scan block (403, sent=false), got status=%d sent=%v", w.Code, sent)
+	}
+	for _, r := range legacy.findReceipts(t) {
+		if r.ActionRecord.Verdict == config.ActionWarn && strings.Contains(r.ActionRecord.Pattern, incompleteNote) {
+			t.Fatalf("emitted premature ActionWarn receipt on blocked request: %+v", r.ActionRecord)
+		}
+	}
 }

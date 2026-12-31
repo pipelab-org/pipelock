@@ -2120,6 +2120,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
 	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
+		if reverseIncomplete != "" {
+			// Legacy best-effort mode emits no receipt for an ordinary send, so an
+			// unfinished scan records its warning here once every policy check passes.
+			_ = rp.emitReceipt(withReceiptConfig(reverseAllowReceipt, cfg))
+		}
 		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
 	}
 	if outcomeTracker != nil {
@@ -2920,21 +2925,6 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	if result.InspectionIncomplete != "" {
 		if receiptInput.Incomplete != nil {
 			*receiptInput.Incomplete = receiptPattern
-		}
-		if !rp.legacyReceiptsRequired(cfg) {
-			// This path emits no receipt for an ordinary send, so the
-			// unfinished scan gets its own.
-			_ = rp.emitReceipt(withReceiptConfig(withReceiptShard(receipt.EmitOpts{
-				ActionID:  receipt.NewActionID(),
-				Verdict:   config.ActionWarn,
-				Layer:     layer,
-				Pattern:   receiptPattern,
-				Transport: TransportReverse,
-				Method:    r.Method,
-				Target:    receiptInput.Target,
-				RequestID: receiptInput.RequestID,
-				Agent:     receiptInput.Agent,
-			}, receiptShardFromContext(r.Context())), cfg))
 		}
 		actx = newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
 	}

@@ -127,8 +127,9 @@ type wsRelay struct {
 	// clientDataBytes is the size of the client message being checked, and zero
 	// for control frames. clientIncomplete is the reason already recorded when
 	// audit mode sends it without a finished scan. Client relay only.
-	clientDataBytes  int
-	clientIncomplete string
+	clientDataBytes           int
+	clientIncomplete          string
+	clientIncompleteRedaction *redact.Report
 
 	// lastActivity is the shared idle clock, updated by BOTH relay directions
 	// on every frame read as monotonic nanoseconds since clockStart. Idle is
@@ -2196,6 +2197,20 @@ func (r *wsRelay) writeClientEgressFrame(ctx context.Context, op ws.OpCode, payl
 	if r.refuseWSEgress() {
 		return egresswriter.ErrWriterUnavailable
 	}
+	if r.proxy != nil && !r.proxy.v3ReceiptsEnabled() && r.clientIncomplete != "" {
+		_ = r.proxy.emitReceipt(withReceiptConfig(withReceiptShard(receipt.EmitOpts{
+			ActionID:        receipt.NewActionID(),
+			Verdict:         config.ActionWarn,
+			Layer:           scanner.ScannerContext,
+			Pattern:         r.clientIncomplete,
+			Transport:       TransportWS,
+			Method:          "WS",
+			Target:          r.targetURL,
+			RequestID:       r.requestID,
+			Agent:           r.agent,
+			RedactionReport: r.clientIncompleteRedaction,
+		}, firstReceiptShard(r.clientFrameAdmission, r.receiptShard)), r.frameReceiptConfig(boundaryUpstreamSend)))
+	}
 	return r.writeReceiptFrame(ctx, boundaryUpstreamSend, func() error {
 		if r.egress != nil && len(payload) > 0 && (!r.scanText || op == ws.OpBinary && !r.cfg.RequestBodyScanning.Enabled) {
 			r.egress.recordIncompleteInspection()
@@ -3199,19 +3214,8 @@ func (r *wsRelay) reportIncompleteMessage(log *audit.Logger, result BodyScanResu
 		return
 	}
 	r.clientIncomplete = result.Reason
+	r.clientIncompleteRedaction = result.RedactionReport
 	recordIncompleteFileObservation(r.egressMetrics(), log, newHTTPAuditContext(r.auditProvenanceCtx(), log, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent}), config.ActionWarn, r.metricAgent, result)
-	_ = r.emitFrameReceipt(boundaryUpstreamSend, r.clientFrameAdmission, receipt.EmitOpts{
-		ActionID:        receipt.NewActionID(),
-		Verdict:         config.ActionWarn,
-		Layer:           scanner.ScannerContext,
-		Pattern:         result.Reason,
-		Transport:       TransportWS,
-		Method:          "WS",
-		Target:          r.targetURL,
-		RequestID:       r.requestID,
-		Agent:           r.agent,
-		RedactionReport: result.RedactionReport,
-	})
 }
 
 // deliverIncompleteText reports a client message whose text check reached the
@@ -3796,7 +3800,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
-			r.clientDataBytes, r.clientIncomplete = 0, ""
+			r.clientDataBytes, r.clientIncomplete, r.clientIncompleteRedaction = 0, "", nil
 			r.egress = r.proxy.newWSEgressTrackerForPolicy(ctx, r.cfg, r.serverPolicyHash, r.scanner, r.egressTarget)
 			if r.egress != nil {
 				r.egress.textSite = SiteWSControl
@@ -3935,7 +3939,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		r.resetCredentialAudienceAllows()
 		r.resetDroppedDLP()
 
-		r.clientDataBytes, r.clientIncomplete = len(msg), ""
+		r.clientDataBytes, r.clientIncomplete, r.clientIncompleteRedaction = len(msg), "", nil
 
 		// Complete message available. Count and scan.
 		isTextMessage := frag.Opcode == ws.OpText || hdr.OpCode == ws.OpText

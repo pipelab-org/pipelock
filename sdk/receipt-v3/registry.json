@@ -1456,10 +1456,6 @@
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`opCode == ws.OpBinary` and `mediaVerdict.Blocked`. Records `ActionBlock`"
     },
-    "internal/proxy/websocket.go/(*wsRelay).reportIncompleteMessage/emitFrameReceipt/1060d9e1f4aadc97": {
-      "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
-      "when": "The first client message whose scan did not finish, once for each message. Records `ActionWarn`"
-    },
     "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/blockCrossMessageIncomplete/cc64c6738926b17f": {
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`!reported && c.fields.Incomplete(frame)`"
@@ -1599,10 +1595,6 @@
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/e72559171e6e2c63": {
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "response memory admission times out on the first read or a continuation (`errResponseMemory`). Records `ActionBlock`"
-    },
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).scanRequest/emitReceipt/a095a576cb4a95a2": {
-      "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
-      "when": "`result.InspectionIncomplete != \"\"` and `!rp.legacyReceiptsRequired(cfg)`. Records `ActionWarn`"
     }
   },
   "emit_exclusions": {
@@ -1666,7 +1658,9 @@
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/ff77609bd917fbc4": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/8b4fe82254ed7d60": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/8b4fe82254ed7d60-2": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).errorHandler/emitReceipt/2b009837206889c7": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate."
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).errorHandler/emitReceipt/2b009837206889c7": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).ServeHTTP/emitReceipt/e66689ab061f96d5": "Writes a legacy best-effort unfinished-scan warning receipt only when v3 receipts are disabled and legacy receipts are not required; v3 records the upstream send through the effect gate.",
+    "internal/proxy/websocket.go/(*wsRelay).writeClientEgressFrame/emitReceipt/a9a11af8d3cdaceb": "Writes a legacy best-effort unfinished-scan warning receipt for a client WebSocket message only when v3 receipts are disabled; v3 records the upstream frame send through the effect gate."
   },
   "emit_forwarders": {
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3Effect/Admit/08f2bf06b46e00c1": "The shared receipt adapter forwards the boundary and decision attribution supplied by the producer to the v3 effect gate.",
@@ -2193,7 +2187,6 @@
     "internal/proxy/websocket.go/(*wsRelay).upstreamToClient/emitFrameReceipt/326882b648dca853": "downstream_delivery",
     "internal/proxy/websocket.go/(*wsRelay).upstreamToClient/emitFrameReceipt/1bdfc480bc0c8644": "downstream_delivery",
     "internal/proxy/websocket.go/(*wsRelay).upstreamToClient/emitFrameReceipt/b88be76a47248651": "downstream_delivery",
-    "internal/proxy/websocket.go/(*wsRelay).reportIncompleteMessage/emitFrameReceipt/1060d9e1f4aadc97": "upstream_send",
     "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/blockCrossMessageIncomplete/cc64c6738926b17f": "downstream_delivery",
     "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/closeCrossMessageIncomplete/a707e4eb4d865ea7": "downstream_delivery",
     "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViewsWithRolling/closeUpstreamCrossMessage/968a59074efa021d": "downstream_delivery",
@@ -2228,8 +2221,7 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/717b0c4c86c6587a": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/4780eb3b3d54d3cd": "none",
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/00ebe10c5bda1a81": "none",
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/e72559171e6e2c63": "downstream_delivery",
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).scanRequest/emitReceipt/a095a576cb4a95a2": "upstream_send"
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/e72559171e6e2c63": "downstream_delivery"
   },
   "enums": {
     "action_policy_source": [
