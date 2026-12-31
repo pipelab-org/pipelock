@@ -4,10 +4,12 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,5 +151,109 @@ func TestDoorDefinitionCallerIsolation(t *testing.T) {
 	unblock()
 	if body := <-first; !strings.Contains(body, `"error"`) || f.calls.Load() != 1 || f.lists.Load() != 2 {
 		t.Fatalf("first caller: %s, lists=%d calls=%d", body, f.lists.Load(), f.calls.Load())
+	}
+}
+
+func TestDoorDefinitionSkipsDiscoveryOnInputDLPBlock(t *testing.T) {
+	const def = `{"inputSchema":{"type":"object"},"name":"echo"}`
+	door := newDoorFixture(t, config.MCPDoorJWT)
+	opts := principalStateOpts(t, "")
+	opts.ListenerDoor = door.verifier
+	opts.ApprovedDefinitions = map[string]string{"echo": fmt.Sprintf("%x", sha256.Sum256([]byte(def)))}
+	opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionBlock}
+	opts.ToolCfg = &tools.ToolScanConfig{
+		Action:                  config.ActionBlock,
+		DetectDrift:             true,
+		NewToolAdmission:        config.NewToolWithhold,
+		Baseline:                tools.NewToolBaseline(),
+		BindingNoBaselineAction: config.ActionBlock,
+		BindingUnknownAction:    config.ActionBlock,
+	}
+	f := newDiscoveryFixture(t, opts, func(w http.ResponseWriter, r *http.Request, frame MCPFrame, _ int) {
+		discoveryList(w, frame, "["+def+"]", "")
+	})
+	secret := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	call := principalControlToolCall(2, "echo", fmt.Sprintf(`{"token":%q}`, secret))
+	resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), call, nil)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.lists.Load() != 0 || f.calls.Load() != 0 {
+		t.Fatalf("DLP-blocked call triggered upstream traffic: lists=%d calls=%d body=%s", f.lists.Load(), f.calls.Load(), body)
+	}
+	if !strings.Contains(string(body), `"error"`) || strings.Contains(string(body), "definition_unverified") {
+		t.Fatalf("unexpected refusal body: %s", body)
+	}
+}
+
+func TestDoorDefinitionLeaderCancelRetriesFollower(t *testing.T) {
+	const def = `{"inputSchema":{"type":"object"},"name":"echo"}`
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(def)))
+	entered := make(chan struct{})
+	var lists atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := lists.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		frame := ParseMCPFrame(body)
+		if n == 1 {
+			close(entered)
+			<-r.Context().Done()
+			return
+		}
+		discoveryList(w, frame, "["+def+"]", "")
+	}))
+	defer up.Close()
+
+	state := newMCPListenerClientState("", "one")
+	opts := principalStateOpts(t, "")
+	opts.ToolCfg = &tools.ToolScanConfig{
+		Action:                  config.ActionBlock,
+		DetectDrift:             true,
+		NewToolAdmission:        config.NewToolWithhold,
+		Baseline:                state.baseline,
+		BindingNoBaselineAction: config.ActionBlock,
+		BindingUnknownAction:    config.ActionBlock,
+	}
+	newReq := func(ctx context.Context) mcpContractDiscoveryRequest {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, up.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set(listenerProtocolVersion, "2026-07-28")
+		return mcpContractDiscoveryRequest{
+			request: r, client: up.Client(), upstream: up.URL, opts: opts,
+			state: state, log: io.Discard, tool: "echo",
+		}
+	}
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderRes := make(chan bool, 1)
+	go func() { leaderRes <- newReq(leaderCtx).verifyApproved(digest) }()
+	select {
+	case <-entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("leader discovery did not start")
+	}
+	observed := &discoveryWaitContext{Context: t.Context(), entered: make(chan struct{})}
+	followerRes := make(chan bool, 1)
+	go func() { followerRes <- newReq(observed).verifyApproved(digest) }()
+	select {
+	case <-observed.entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("follower did not attach to leader flight")
+	}
+	cancelLeader()
+	if got := <-leaderRes; got {
+		t.Fatal("canceled leader unexpectedly verified")
+	}
+	select {
+	case got := <-followerRes:
+		if !got || lists.Load() != 2 {
+			t.Fatalf("follower failed after leader cancel: verified=%t lists=%d", got, lists.Load())
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("follower did not complete")
 	}
 }

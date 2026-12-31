@@ -18,6 +18,9 @@ type definitionFlight struct {
 	version                         uint64
 	done                            chan struct{}
 	matched                         bool
+	// leaderEnded marks a failure caused by the initiating request ending. It
+	// says nothing about the upstream definition, so followers retry it.
+	leaderEnded bool
 }
 
 func (d mcpContractDiscoveryRequest) verifyApproved(digest string) bool {
@@ -40,6 +43,7 @@ func (d mcpContractDiscoveryRequest) verifyApproved(digest string) bool {
 		state.discoveryMu.Unlock()
 		if leader {
 			f.matched = d.matchInventory(ctx, f)
+			f.leaderEnded = ctx.Err() != nil
 			state.discoveryMu.Lock()
 			state.verification = nil
 			close(f.done)
@@ -51,6 +55,9 @@ func (d mcpContractDiscoveryRequest) verifyApproved(digest string) bool {
 			case <-f.done:
 			}
 			if f.session != session || f.protocol != protocol || f.tool != d.tool || f.digest != digest {
+				continue
+			}
+			if !f.matched && f.leaderEnded {
 				continue
 			}
 		}
