@@ -10,6 +10,7 @@ import (
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,7 +122,7 @@ func (tc peerCase) run(serverConfig ServerConfig, newClient NewClient) error {
 		_ = resp.Body.Close()
 	}
 	if accepted := err == nil && resp.StatusCode == http.StatusOK; accepted != tc.want {
-		return fmt.Errorf("accepted = %v, want %v (%v)", accepted, tc.want, err)
+		return errors.Join(fmt.Errorf("accepted = %v, want %v", accepted, tc.want), err)
 	}
 	return nil
 }
