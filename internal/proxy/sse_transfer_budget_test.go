@@ -899,7 +899,7 @@ func TestSSETransferWriterDeliversCommentHeartbeatsImmediately(t *testing.T) {
 
 func TestSSETransferBudgetAdaptiveRefusalDoesNotCharge(t *testing.T) {
 	const body = "data: withheld upstream error event\n\n"
-	for _, route := range []string{"forward", "intercept"} {
+	for _, route := range []string{"forward", "forward_v3", "intercept"} {
 		for _, remaining := range []int64{-1, 10} {
 			t.Run(fmt.Sprintf("%s/remaining=%d", route, remaining), func(t *testing.T) {
 				d, w, out, budget, _ := newStreamDelivery(t, strings.NewReader(body), remaining)
@@ -914,13 +914,24 @@ func TestSSETransferBudgetAdaptiveRefusalDoesNotCharge(t *testing.T) {
 				d.observeResponseFindings = func([]session.HostileFindingKind) {}
 				adaptiveCfg := adaptiveConfigBlockAll()
 
-				if route == "forward" {
+				if route != "intercept" {
 					d.w = d.p.withAdaptiveRefusal(w, adaptiveRefusalOptions{
 						config:    adaptiveCfg,
 						transport: TransportForward,
 						level:     func() int { return 1 },
 					})
+					if route == "forward_v3" {
+						d.w = &v3DeliveryWriter{
+							ResponseWriter: d.w, proxy: d.p, cfg: d.cfg, request: d.r,
+							options: receipt.EmitOpts{Transport: TransportForward},
+						}
+					}
 					d.deliverSSE()
+					// The v3 writer fails the discarded write, so the upstream
+					// body must stay recorded as undelivered.
+					if route == "forward_v3" && (out.sseDelivered || out.reason != receiptReasonSSEStreamCancelled) {
+						t.Fatalf("delivered=%t reason=%q, want undelivered %q", out.sseDelivered, out.reason, receiptReasonSSEStreamCancelled)
+					}
 					if w.Code != http.StatusForbidden {
 						t.Fatalf("status=%d, want 403 adaptive refusal", w.Code)
 					}

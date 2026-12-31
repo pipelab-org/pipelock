@@ -181,9 +181,14 @@ func (w *sseTransferWriter) release(p []byte) (int, error) {
 
 // isAdaptiveRefused reports whether an underlying adaptiveRefusalWriter already
 // projected this response to a 403 refusal and is discarding body writes.
+// A denied v3 delivery writer is excluded: it fails each write with zero bytes,
+// which charges nothing and keeps the stream recorded as undelivered.
 func isAdaptiveRefused(w io.Writer) bool {
 	rw, ok := w.(http.ResponseWriter)
 	for ok && rw != nil {
+		if v3, ok := rw.(*v3DeliveryWriter); ok && v3.denied != nil {
+			return false
+		}
 		if a, ok := rw.(*adaptiveRefusalWriter); ok && a.refused {
 			return true
 		}
