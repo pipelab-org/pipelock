@@ -155,6 +155,9 @@ class VerifyRelease(unittest.TestCase):
         self.refused("malformed")
         (self.dir / "release.json.sig").write_text(core[:mid] + "\n" + core[mid:])
         self.refused("malformed")
+        # Bash drops zero bytes, so it would never see this one.
+        (self.dir / "release.json.sig").write_text(core[:mid] + "\0" + core[mid:])
+        self.refused("malformed")
         (self.dir / "release.json.sig").unlink()
         self.refused("missing")
         self.refused("Stable release tag", tag="v9.9.9-preview.1")
@@ -419,6 +422,8 @@ class VerifyRelease(unittest.TestCase):
         self.assertGreater(padding, 0)
         (self.dir / "release.json.mldsa").write_text(body[:-1] + digits[digits.index(body[-1]) + 1] + "=" * padding + "\n")
         self.refused("malformed base64")
+        (self.dir / "release.json.mldsa").write_text(old[:90] + "\0" + old[90:])
+        self.refused("malformed")
         (self.dir / "release.json.mldsa").write_text(old + old)
         self.refused("two signatures from")
         (self.dir / "release.json.mldsa").write_text(old + "junk\n")

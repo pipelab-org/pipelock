@@ -81,6 +81,8 @@ unhex() { # portable hex to bytes, without xxd
 	done
 	printf '%b' "$out"
 }
+# Bash and some awks drop zero bytes, so they would hide a damaged signature file.
+plain_text() { [ "$(LC_ALL=C tr -d '\011-\015\040-\176' < "$1" | wc -c)" -eq 0 ]; }
 is_revoked() {
 	[ -n "$revoked_ids" ] && grep -Fxq -- "$1" <<<"$revoked_ids" && return 0
 	jq -e --arg id "$1" '(.revoked_keys // []) | index($id) != null' "$manifest" >/dev/null 2>&1
@@ -115,6 +117,7 @@ end' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
+plain_text "$dir/release.json.sig" || fail "release.json.sig is malformed"
 # Ignore only surrounding whitespace, as strings.TrimSpace does. Deleting
 # whitespace inside the hex would verify a file encoding/hex refuses.
 sig="$(awk '
@@ -160,6 +163,7 @@ if [ -n "$listed" ]; then
 	stable="${stable%$'\n'}"
 	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
 	[ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
+	plain_text "$dir/release.json.mldsa" || fail "release.json.mldsa is malformed"
 	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"
 	[ "$mldsa_size" -le 32768 ] || fail "release.json.mldsa exceeds 32768 bytes"
 	# Validate every line in release.json.mldsa strictly (matching internal/pqsig)
