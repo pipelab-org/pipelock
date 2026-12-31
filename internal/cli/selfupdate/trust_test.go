@@ -637,15 +637,19 @@ func TestRun_StopsWhenTheRunningVersionCannotBeSaved(t *testing.T) {
 	if err := os.WriteFile(backup, []byte("EARLIER"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	opts, server := enrolledWithServer(t, target, testLatest, public, nil, key)
-	server.onDownload = func(asset string) {
-		if strings.HasPrefix(asset, "pipelock_") {
-			// A folder that appears after the first check can't be replaced by a file.
-			_ = os.MkdirAll(filepath.Join(target+trustSuffix, "in-the-way"), 0o700)
-		}
+	opts := enrolled(t, target, testLatest, public, nil, key)
+	// The reload of saved trust has to succeed. A directory in place of the
+	// trust file fails that reload, so the test would pass even if the save
+	// error were ignored.
+	opts.trustWrite = func(string, []byte, os.FileMode) error {
+		return errors.New("no space")
 	}
-	if st, err := opts.Run(context.Background()); err == nil || st.Applied {
+	st, err := opts.Run(context.Background())
+	if err == nil || st.Applied {
 		t.Fatalf("updated without saving the running version: %+v, %v", st, err)
+	}
+	if !strings.Contains(err.Error(), "saving update trust") {
+		t.Fatalf("err = %v, want the trust save to stop the update", err)
 	}
 	if string(readT(target)) != "RUNNING" || string(readT(backup)) != "EARLIER" {
 		t.Fatal("a refused update changed the binary or its backup")
