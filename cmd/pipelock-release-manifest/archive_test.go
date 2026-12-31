@@ -129,8 +129,18 @@ func TestManifestListsExecutablesAndRegistryArtifacts(t *testing.T) {
 	if len(m.OCI) != 2 || m.OCI[0] != (releasetrust.OCIArtifact{Name: image, Digest: digest}) || m.Assets[0].BinarySHA256 != sha256Hex([]byte("fake executable")) {
 		t.Fatalf("manifest = %+v", m)
 	}
+	if err := generate("registry.vendor.example:5000/team/pipelock@" + digest); err != nil {
+		t.Fatalf("registry with a port: %v", err)
+	}
 	for _, bad := range [][]string{
-		{image}, {image + ":3.9.9@" + digest}, {"pipelock@" + digest}, {image + "@sha256:abc"}, {image + "@" + strings.Repeat("a", 64)}, {image + "@" + digest, image + "@" + digest},
+		{"registry.vendor.example:/team/pipelock@" + digest},
+		{"registry.vendor.example/team:5000/pipelock@" + digest},
+		{image},
+		{image + ":3.9.9@" + digest},
+		{"pipelock@" + digest},
+		{image + "@sha256:abc"},
+		{image + "@" + strings.Repeat("a", 64)},
+		{image + "@" + digest, image + "@" + digest},
 	} {
 		if err := generate(bad...); err == nil {
 			t.Fatalf("accepted %q", bad)

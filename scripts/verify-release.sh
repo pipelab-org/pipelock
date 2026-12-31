@@ -14,11 +14,13 @@
 # from that release. --file checks a release file; add checksums.txt to DIR for
 # files other than the pipelock archives. --binary checks the executable however it
 # was installed: Homebrew, an image or the GitHub Action. --oci checks an image or
-# the Helm chart by digest. Releases before those were listed say so.
+# the Helm chart by digest. A release whose release.json doesn't list executables
+# or registry artifacts can't be checked that way, and the script says so.
 #
 # Exit 0: verified, and the last line of output names the signatures checked.
 # Exit 1: something doesn't match. Don't use the file.
-# Exit 3: this machine can't make a check that is needed. If the last line of output
+# Exit 3: a check that is needed can't be made, because of this machine or because
+#         the release doesn't list that kind of file. If the last line of output
 #         says "partly verified", everything but the ML-DSA-87 signature passed.
 #         Otherwise nothing is proven.
 
@@ -53,6 +55,20 @@ command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 
 manifest="$dir/release.json"
 [ -s "$manifest" ] && [ -s "$dir/release.json.sig" ] || fail "release.json or release.json.sig is missing for $tag"
+revoked_ids=""
+revoked_lines="$(tr -d '\r' < "$revoked" | sed 's/#.*//' | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
+if [ -n "$revoked_lines" ]; then
+	# Same ceiling as internal/release maxRevokedKeys. A longer list is damage,
+	# not a list this checkout can apply.
+	revoked_count=0
+	while IFS= read -r rid; do
+		[[ "$rid" =~ ^[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}$ ]] || fail "cmd/pipelock-release-manifest/revoked_keys.txt has a malformed key ID"
+		! grep -Fxq -- "$rid" <<<"$revoked_ids" || fail "cmd/pipelock-release-manifest/revoked_keys.txt lists a repeated key ID"
+		revoked_count=$((revoked_count + 1))
+		[ "$revoked_count" -le 256 ] || fail "cmd/pipelock-release-manifest/revoked_keys.txt lists more than 256 key IDs"
+		revoked_ids+="$rid"$'\n'
+	done <<<"$revoked_lines"
+fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -66,7 +82,7 @@ unhex() { # portable hex to bytes, without xxd
 	printf '%b' "$out"
 }
 is_revoked() {
-	sed "s/#.*//; s/[[:space:]]//g" "$revoked" | grep -Fxq -- "$1" && return 0
+	[ -n "$revoked_ids" ] && grep -Fxq -- "$1" <<<"$revoked_ids" && return 0
 	jq -e --arg id "$1" '(.revoked_keys // []) | index($id) != null' "$manifest" >/dev/null 2>&1
 }
 # pem PREFIX_HEX KEY_HEX OUT
@@ -79,10 +95,24 @@ pem() {
 }
 
 # --- Ed25519, the signature every release has ---
-signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "release.json names no signer"
-[[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
-jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
+# jq streams concatenated JSON values and -e reports only the last one, so a
+# trailing object could hide a revoked_keys or type error in the first.
+jq -se 'length == 1 and (.[0] | type) == "object"' "$manifest" >/dev/null 2>&1 || fail "release.json is not a single JSON object"
+signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest" 2>/dev/null)" || fail "release.json names no signer"
+jq -e '(.signer_key_id | ascii_downcase | test("\\A[0-9a-f]{64}\\z"))' "$manifest" >/dev/null 2>&1 || fail "release.json names a malformed signer"
+jq -se --arg k "$signer" 'length == 1 and (.[0] | type) == "object" and (.[0].release | type) == "array" and (.[0].release | index($k) != null)' "$keys" >/dev/null 2>&1 ||
 	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
+# Missing and JSON null mean there is nothing to apply. Do not use // here:
+# jq treats false as empty, so a damaged list would verify as "not withdrawn".
+# The ID rule is pqsig.ValidKeyID; 256 is internal/release maxRevokedKeys.
+# \z, because jq lets $ match before a trailing newline.
+jq -e 'if .revoked_keys == null then true else
+	(.revoked_keys | type) == "array" and
+	(.revoked_keys | length) <= 256 and
+	(.revoked_keys | all(.[]; type == "string" and test("\\A[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}\\z"))) and
+	(.revoked_keys | length) == (.revoked_keys | unique | length)
+end' "$manifest" >/dev/null 2>&1 ||
+	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
 sig="$(tr -d '[:space:]' < "$dir/release.json.sig")"
@@ -113,7 +143,8 @@ if [ -n "$listed" ]; then
 			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
 		esac
 		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
-		[[ "$key" =~ ^[0-9a-f]{5184}$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
+		# macOS allows at most 255 repeats in a regular expression.
+		[[ "${#key}" -eq 5184 && "$key" =~ ^[0-9a-f]+$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
 		! grep -Fxq -- "$key" <<<"$seen_keys" || fail "internal/release/mldsa_keys.txt lists a repeated key"
 		seen_keys+="$key"$'\n'
 		[ "$chan" != "stable" ] || stable+="$key"$'\n'
@@ -174,13 +205,17 @@ if [ -n "$listed" ]; then
 fi
 
 # --- What the signatures cover ---
-[ "$(jq -r .tag "$manifest")" = "$tag" ] || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
+# Missing and JSON null mean there is no oci list. Do not use // here:
+# jq treats false as empty, so oci:false would verify as "no registry artifacts".
+jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci == null) or ((.oci | type) == "array" and all(.oci[]; type == "object")))' "$manifest" >/dev/null 2>&1 ||
+	fail "release.json has a malformed assets or oci list"
+jq -e --arg t "$tag" '.tag == $t' "$manifest" >/dev/null 2>&1 || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
 if [ -n "$file" ]; then
 	name="$(basename "$file")"
-	want="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | .sha256] | if length == 1 then .[0] else "" end' "$manifest")"
+	want="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n)] | if length == 1 then (.[0].sha256 | if type == "string" and test("\\A[0-9a-f]{64}\\z") then . else "invalid" end) else "" end' "$manifest")"
 	if [ -z "$want" ]; then
 		[ -s "$dir/checksums.txt" ] || fail "$name isn't in release.json; add the release's checksums.txt to $dir"
-		[ "$(sha256 "$dir/checksums.txt")" = "$(jq -r .checksum_file_sha256 "$manifest")" ] || fail "checksums.txt isn't the one release.json names"
+		jq -e --arg h "$(sha256 "$dir/checksums.txt")" '.checksum_file_sha256 == $h' "$manifest" >/dev/null 2>&1 || fail "checksums.txt isn't the one release.json names"
 		want="$(awk -v n="$name" '$2 == n { print $1 }' "$dir/checksums.txt")"
 	fi
 	[[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "$name isn't part of $tag"
@@ -188,12 +223,12 @@ if [ -n "$file" ]; then
 fi
 if [ -n "$binary" ]; then
 	jq -e '[.assets[] | select(.binary_sha256)] | length > 0' "$manifest" >/dev/null ||
-		fail "$tag was published before release.json listed executables; check its archive with --file"
+		cannot "$tag doesn't list executables in release.json; check its archive with --file"
 	got="$(sha256 "$binary")"
 	jq -e --arg h "$got" 'any(.assets[]; .binary_sha256 == $h)' "$manifest" >/dev/null || fail "$binary isn't an executable from $tag"
 fi
 if [ -n "$oci" ]; then
-	jq -e '.oci | length > 0' "$manifest" >/dev/null 2>&1 || fail "$tag was published before release.json listed registry artifacts"
+	jq -e '.oci | length > 0' "$manifest" >/dev/null 2>&1 || cannot "$tag doesn't list registry artifacts in release.json, so an image or chart can't be checked against it"
 	jq -e --arg n "${oci%@*}" --arg d "${oci##*@}" 'any(.oci[]; .name == $n and .digest == $d)' "$manifest" >/dev/null ||
 		fail "$oci isn't an artifact of $tag"
 fi

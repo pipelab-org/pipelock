@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -96,6 +97,13 @@ class VerifyRelease(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (code, ""), done.stderr)
         self.assertIn(why, done.stderr)
 
+    def test_regular_expressions_work_on_macos(self):
+        # macOS refuses a repeat count above 255, so the match always fails there.
+        text = (ROOT / "scripts" / "verify-release.sh").read_text()
+        counts = [int(n) for n in re.findall(r"\{(?:\d+,)?(\d+)\}", text)]
+        self.assertTrue(counts)
+        self.assertLessEqual(max(counts), 255)
+
     def test_every_kind_of_artifact(self):
         self.ok("--file", self.dir / ARCHIVE)
         self.ok("--file", self.dir / "other.txt")
@@ -105,6 +113,17 @@ class VerifyRelease(unittest.TestCase):
         self.refused("isn't an executable from", "--binary", self.binary)
         self.refused("isn't an artifact of", "--oci", f"{IMAGE}@sha256:{'b' * 64}")
         self.refused("isn't an artifact of", "--oci", f"{IMAGE}-init@{DIGEST}")
+        self.run_tool("-dist", self.dir, "-tag", TAG, "-commit", "c", "-signer-key-id", self.ed["public_hex"])
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
+        self.refused("doesn't list registry artifacts", "--oci", f"{IMAGE}@{DIGEST}", code=3)
+        manifest = self.dir / "release.json"
+        release = json.loads(manifest.read_text())
+        for artifact in release["assets"]:
+            artifact.pop("binary_sha256", None)
+        manifest.write_text(json.dumps(release))
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
+        self.refused("doesn't list executables", "--binary", self.binary, code=3)
+        self.publish()
         (self.dir / "other.txt").write_bytes(b"changed")
         self.refused("isn't the file that was released", "--file", self.dir / "other.txt")
         self.refused("isn't part of", "--file", self.binary)
@@ -137,6 +156,24 @@ class VerifyRelease(unittest.TestCase):
         revoked_path = self.checkout / "cmd" / "pipelock-release-manifest" / "revoked_keys.txt"
         revoked_path.unlink()
         self.refused("revoked_keys.txt is missing or unreadable")
+        # A malformed or duplicate revocation list must fail closed, never silently
+        # skip an intended revocation.
+        for bad, why in (
+            (f"{ed_id} stray_note\n", "malformed key ID"),
+            (f"{ed_id.upper()}\n", "malformed key ID"),
+            ("<<<<<<< HEAD\n", "malformed key ID"),
+            (f"{ed_id}\n{ed_id}\n", "repeated key ID"),
+        ):
+            revoked_path.write_text(bad)
+            self.refused(why)
+        # CRLF in revoked_keys.txt matches the Go parser and still revokes the key.
+        revoked_path.write_bytes(f"{ed_id}\r\n".encode())
+        self.refused("withdrawn")
+        # 256 is the manifest limit. One more is damage, not a longer list to apply.
+        revoked_path.write_text("".join(f"ed25519:{i:064x}\n" for i in range(256)))
+        self.ok("--file", self.dir / ARCHIVE)
+        revoked_path.write_text("".join(f"ed25519:{i:064x}\n" for i in range(257)))
+        self.refused("more than 256")
 
     def test_manifest_self_revocation_is_refused(self):
         # Publish a manifest whose revoked_keys includes the Ed25519 signer, signed
@@ -155,6 +192,126 @@ class VerifyRelease(unittest.TestCase):
         subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der_path, "-keyform", "DER", "-rawin", "-in", msg_path, "-out", sig_path], check=True)
         (self.dir / "release.json.sig").write_text("ed25519:" + sig_path.read_bytes().hex() + "\n")
         self.refused("withdrawn")
+
+    def test_a_damaged_manifest_revocation_list_is_refused(self):
+        # The signature covers the damaged list, so a checker that only tests
+        # JSON types reports the release verified and skips the withdrawal.
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
+        other = "ed25519:" + "ab" * 32
+        base = json.loads((self.dir / "release.json").read_text())
+
+        def publish(value):
+            self.sign_raw((json.dumps({**base, "revoked_keys": value}) + "\n").encode(), self.ed)
+
+        publish([other])
+        self.ok("--file", self.dir / ARCHIVE)
+        publish([])
+        self.ok("--file", self.dir / ARCHIVE)
+        publish(None)
+        self.ok("--file", self.dir / ARCHIVE)
+        publish(["ed25519:" + f"{i:064x}" for i in range(256)])
+        self.ok("--file", self.dir / ARCHIVE)
+        for bad in (
+            False,
+            [ed_id + " "],
+            [ed_id.upper()],
+            [ed_id + "\n"],
+            ["not-a-key"],
+            [other, other],
+            ["ed25519:" + f"{i:064x}" for i in range(257)],
+            [1],
+        ):
+            publish(bad)
+            self.refused("malformed revoked_keys")
+
+    def sign_raw(self, raw, key):
+        """Sign bytes the manifest tool would refuse to write."""
+        (self.dir / "release.json").write_bytes(raw)
+        der, msg, sig = self.home / "ed_priv.der", self.home / "msg", self.home / "sig.bin"
+        der.write_bytes(bytes.fromhex("302e020100300506032b657004220420" + key["private_hex"]))
+        msg.write_bytes(b"Pipelock release manifest signature v1\n" + raw)
+        subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der, "-keyform", "DER", "-rawin", "-in", msg, "-out", sig], check=True)
+        (self.dir / "release.json.sig").write_text("ed25519:" + sig.read_bytes().hex() + "\n")
+
+    def test_wrong_json_types_are_refused(self):
+        base = json.loads((self.dir / "release.json").read_text())
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
+        for bad in (
+            {"assets": None},
+            {"assets": {"x": base["assets"][0]}},
+            {"assets": ["x"]},
+            {"oci": {"k": {}}},
+            # jq's // treats false as empty, so a boolean must not pass as "no oci list".
+            {"oci": False},
+            {"oci": True},
+            {"oci": 0},
+            {"oci": "x"},
+            {"oci": ["x"]},
+            {"oci": [None]},
+        ):
+            self.sign_raw(json.dumps({**base, **bad}).encode(), self.ed)
+            self.refused("malformed assets or oci")
+        # A concatenated second JSON object must not mask self-revocation or
+        # malformed fields in the first object (jq -e inspects only the last).
+        doc1 = {**base, "revoked_keys": [ed_id], "oci": False}
+        doc2 = {"signer_key_id": "", "tag": "", "assets": []}
+        self.sign_raw((json.dumps(doc1) + "\n" + json.dumps(doc2) + "\n").encode(), self.ed)
+        self.refused("not a single JSON object")
+        # Trailing newlines inside JSON strings must not be stripped by command substitution.
+        self.sign_raw(json.dumps({**base, "signer_key_id": base["signer_key_id"] + "\n"}).encode(), self.ed)
+        self.refused("malformed signer")
+        self.sign_raw(json.dumps({**base, "tag": TAG + "\n"}).encode(), self.ed)
+        self.refused("is for")
+        bad_asset = {**base["assets"][0], "sha256": base["assets"][0]["sha256"] + "\n"}
+        self.sign_raw(json.dumps({**base, "assets": [bad_asset]}).encode(), self.ed)
+        self.refused("isn't part of")
+        self.sign_raw(json.dumps({**base, "checksum_file_sha256": base["checksum_file_sha256"] + "\n"}).encode(), self.ed)
+        self.refused("checksums.txt isn't the one", "--file", self.dir / "other.txt")
+        kept = {k: v for k, v in base.items() if k != "oci"}
+        self.sign_raw(json.dumps(kept).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        self.sign_raw(json.dumps({**base, "oci": None}).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        self.sign_raw(json.dumps({**base, "oci": []}).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        # jq's index() also finds text inside a string, and a second JSON object
+        # in public-keys.json must not override the first.
+        self.publish()
+        (self.checkout / "scripts" / "public-keys.json").write_text(json.dumps({"release": "x" + self.ed["public_hex"] + "x"}))
+        self.refused("doesn't trust")
+        (self.checkout / "scripts" / "public-keys.json").write_text(
+            json.dumps({"release": []}) + "\n" + json.dumps({"release": [self.ed["public_hex"]]}) + "\n"
+        )
+        self.refused("doesn't trust")
+
+    def test_an_untrusted_signer_gets_no_benefit_from_odd_json(self):
+        # release.json is only read as ours once a trusted key signed it, so the
+        # script doesn't repeat every rule the release tool applies to its layout.
+        stranger = self.run_tool("-gen-key")
+        text = (self.dir / "release.json").read_text().replace(self.ed["public_hex"], stranger["public_hex"])
+        body = text.rstrip().removesuffix("}")
+        ours = json.dumps(self.ed["public_hex"])
+        for raw in (
+            text,
+            body + f', "signer_key_id": {json.dumps(stranger["public_hex"])}}}',
+            text.replace('"signer_key_id"', '"Signer_Key_ID"'),
+            body + f', "Signer_Key_ID": {ours}}}',
+            text + text,
+        ):
+            self.sign_raw(raw.encode(), stranger)
+            self.refused("")
+        # Naming our key while another key signs fails the signature itself.
+        self.sign_raw((body + f', "signer_key_id": {ours}}}').encode(), stranger)
+        self.refused("signature is wrong")
+
+    def test_key_rules_match_the_go_code(self):
+        script = (ROOT / "scripts" / "verify-release.sh").read_text()
+        limit = re.search(r"maxRevokedKeys = (\d+)", (ROOT / "internal" / "release" / "mldsa.go").read_text()).group(1)
+        rule = re.search(r"keyIDPattern = regexp\.MustCompile\(`\^(.+)\$`\)", (ROOT / "internal" / "pqsig" / "pqsig.go").read_text()).group(1)
+        self.assertIn(f"-le {limit} ]", script)
+        self.assertIn(f"length) <= {limit} and", script)
+        self.assertIn(f"=~ ^{rule}$ ]]", script)
+        self.assertIn(f'test("\\\\A{rule}\\\\z")', script)
 
     def test_an_openssl_that_cannot_check_proves_nothing(self):
         stub = self.home / "openssl"

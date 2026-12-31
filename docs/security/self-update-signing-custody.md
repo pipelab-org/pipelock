@@ -152,18 +152,22 @@ scripts/verify-release.sh --tag "$VERSION" --dir release \
 - `--binary` checks an installed executable, however it got there. The Homebrew
   formula and the container images carry the same executables as the archives.
 - `--oci` checks a container image or the Helm chart by digest. Pin that digest
-  in `image.digest` for the Helm chart.
+  in `image.digest` for the Helm chart. The release workflow doesn't put registry
+  digests in `release.json` yet, so this check isn't available for current
+  releases. Use the attestation commands in the [README](../../README.md) for
+  those.
 
-Older releases don't list executables or registry digests, so only `--file` works
-for them, and the script says so. The last line of output names the signatures that were checked.
+Older releases don't list executables either, so only `--file` works for them.
+The script exits 3 when a release doesn't list what you asked about. The last line of output names the signatures that were checked.
 
 The GitHub Action runs the same script on the archive before unpacking it, with
 the keys from the action's own checkout. Pin the action to a commit to decide
 which keys it trusts. A wrong or missing signature is always an error. The action
 warns and goes on when the runner's OpenSSL can't make a check, or when the
 workflow names a version from before signed manifests or a prerelease. Set
-`require-signature: true` to make those errors too. `latest` never goes on without
-a signature.
+`require-signature: true` to make those errors too. If `latest` turns out to name a
+prerelease or a version from before signed manifests, the action always stops. A
+runner that can't make the check only gets the warning, with `latest` too.
 
 Homebrew and container clients don't run this check themselves. GitHub, Homebrew
 and Sigstore choose their own algorithms, and their signatures are separate from

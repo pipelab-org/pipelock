@@ -160,7 +160,10 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 	if !isPublicKeyHex(*signerKeyID) {
 		return errors.New("--signer-key-id must be a 32-byte Ed25519 public key encoded as 64 hex characters")
 	}
-	revoked := parseRevokedKeys(revokedKeysText)
+	revoked, err := embeddedRevokedKeys()
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*mldsaKeyringHex) == "" {
 		*mldsaKeyringHex = releasetrust.MLDSAKeyringFor(*tag)
 	}
@@ -252,6 +255,10 @@ func runVerify(dist, manifestPath, keyringHex, mldsaKeyringHex string, stdout io
 	if err != nil {
 		return fmt.Errorf("read %s (sign the manifest offline with --sign-only before publishing): %w", releasetrust.ManifestSigFile, err)
 	}
+	revoked, err := embeddedRevokedKeys()
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(mldsaKeyringHex) == "" {
 		manifest, err := releasetrust.ParseManifest(data)
 		if err != nil {
@@ -262,6 +269,7 @@ func runVerify(dist, manifestPath, keyringHex, mldsaKeyringHex string, stdout io
 	trust := releasetrust.Trust{
 		Ed25519Hex: keyringHex, MLDSAHex: mldsaKeyringHex,
 		RequireMLDSA: strings.TrimSpace(mldsaKeyringHex) != "",
+		Revoked:      revoked,
 	}
 	var mldsaSig []byte
 	if trust.RequireMLDSA {
@@ -275,6 +283,9 @@ func runVerify(dist, manifestPath, keyringHex, mldsaKeyringHex string, stdout io
 		return fmt.Errorf("verify %s: %w", releasetrust.ManifestFile, err)
 	}
 	// A keyring that still lists a revoked key would ship it in new binaries.
+	if err := releasetrust.CheckNotRevoked(revoked, keyringHex, mldsaKeyringHex); err != nil {
+		return err
+	}
 	if err := releasetrust.CheckNotRevoked(verification.Manifest.RevokedKeys, keyringHex, mldsaKeyringHex); err != nil {
 		return err
 	}
@@ -330,7 +341,15 @@ func runSignMLDSA(dist, manifestPath, seedHex string) error {
 	if err != nil {
 		return err
 	}
-	if err := releasetrust.CheckNotRevoked(manifest.RevokedKeys, hex.EncodeToString(key.PublicKey().Bytes())); err != nil {
+	revoked, err := embeddedRevokedKeys()
+	if err != nil {
+		return err
+	}
+	pub := hex.EncodeToString(key.PublicKey().Bytes())
+	if err := releasetrust.CheckNotRevoked(revoked, pub); err != nil {
+		return err
+	}
+	if err := releasetrust.CheckNotRevoked(manifest.RevokedKeys, pub); err != nil {
 		return err
 	}
 	line, err := releasetrust.SignManifestMLDSA(data, key)
@@ -352,6 +371,13 @@ func runExternalSigning(dist, manifestPath, mldsaPublicHex, prepareDir, attachDi
 	}
 	manifest, err := releasetrust.ParseManifest(data)
 	if err != nil {
+		return err
+	}
+	revoked, err := embeddedRevokedKeys()
+	if err != nil {
+		return err
+	}
+	if err := releasetrust.CheckNotRevoked(revoked, manifest.SignerKeyID, mldsaPublicHex); err != nil {
 		return err
 	}
 	if err := releasetrust.CheckNotRevoked(manifest.RevokedKeys, manifest.SignerKeyID, mldsaPublicHex); err != nil {
@@ -411,6 +437,16 @@ func addMLDSALine(manifestPath, line string) error {
 	return nil
 }
 
+// embeddedRevokedKeys parses and validates the compiled-in revocation list so
+// verify and sign paths refuse revoked keys even when a manifest omits them.
+func embeddedRevokedKeys() ([]string, error) {
+	revoked := parseRevokedKeys(revokedKeysText)
+	if err := releasetrust.ValidateRevokedKeys(revoked); err != nil {
+		return nil, fmt.Errorf("embedded revoked_keys.txt: %w", err)
+	}
+	return revoked, nil
+}
+
 // parseRevokedKeys drops comments and blank lines. ValidateManifest checks the IDs.
 func parseRevokedKeys(text string) []string {
 	var ids []string
@@ -442,6 +478,13 @@ func runSignOnly(dist, manifestPath, keyHex string) error {
 	pub := publicKeyHex(priv.Public().(ed25519.PublicKey))
 	if !strings.EqualFold(manifest.SignerKeyID, pub) {
 		return fmt.Errorf("offline signing key %s does not match release.json signer_key_id %s", pub, manifest.SignerKeyID)
+	}
+	revoked, err := embeddedRevokedKeys()
+	if err != nil {
+		return err
+	}
+	if err := releasetrust.CheckNotRevoked(revoked, pub); err != nil {
+		return err
 	}
 	if err := releasetrust.CheckNotRevoked(manifest.RevokedKeys, pub); err != nil {
 		return err

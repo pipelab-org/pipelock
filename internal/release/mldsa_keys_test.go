@@ -31,6 +31,7 @@ func TestMLDSAKeyringFor(t *testing.T) {
 		"no channel":       {routine, invalidMLDSAKeyring, invalidMLDSAKeyring},
 		"damaged key":      {strings.Replace(both, routine[:4], "zz", 1), invalidMLDSAKeyring, invalidMLDSAKeyring},
 		"byte order mark":  {"\ufeff" + both, invalidMLDSAKeyring, invalidMLDSAKeyring},
+		"two in one line":  {"stable " + routine + "\npreview " + preview + "," + recovery, invalidMLDSAKeyring, invalidMLDSAKeyring},
 		"repeated stable":  {both + "stable " + routine, invalidMLDSAKeyring, invalidMLDSAKeyring},
 		"crlf":             {strings.ReplaceAll(both, "\n", "\r\n"), routine + "," + recovery, preview + "," + routine + "," + recovery},
 	} {

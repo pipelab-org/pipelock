@@ -64,9 +64,9 @@ type trustState struct {
 func (o *Options) trustPath() string { return o.TargetPath + trustSuffix }
 
 // requiresMLDSA reports whether the installed binary was built to require both
-// release signatures. Any non-blank value counts, so a malformed keyring is
-// refused later and never read as "not required".
-func (o *Options) requiresMLDSA() bool { return strings.TrimSpace(o.ReleaseMLDSAKeyringHex) != "" }
+// release signatures. Any value counts, even whitespace, so a malformed keyring
+// is refused later and never read as "not required".
+func (o *Options) requiresMLDSA() bool { return o.ReleaseMLDSAKeyringHex != "" }
 
 // loadTrust reads the saved state. A binary without an ML-DSA keyring neither
 // reads nor writes it, so its behavior is unchanged.
@@ -128,8 +128,7 @@ func (o *Options) loadTrust() (state trustState, found bool, err error) {
 
 // learnTrust merges newly verified facts into the saved state and writes it
 // durably. It only ever raises the version and adds revocations. The caller
-// holds no lock: on Unix a concurrent update could overwrite this one's entry,
-// and the next release repeats the full revocation list.
+// holds the replacement lock, so a concurrent update can't lose an entry.
 func (o *Options) learnTrust(version string, revoked []string) error {
 	if !o.requiresMLDSA() {
 		return nil

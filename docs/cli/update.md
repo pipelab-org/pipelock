@@ -91,6 +91,13 @@ installed binary unchanged**:
    On Linux and macOS, renaming over a running executable is allowed, and a
    failed rename leaves the original untouched.
 
+   Update, rollback, and cleanup share an exclusive lock; an update that
+   encounters a busy lock stops before changing the binary or its backup. The
+   `<binary>.pipelock-update.lock` file remains between runs and must not be
+   deleted while a command is running. On Linux and macOS, a filesystem
+   that doesn't support locks doesn't stop an update, so run only one at a time
+   there.
+
    Windows cannot delete a running executable but can rename it. There the
    updater moves the running image into a recovery directory named
    `<binary>.pipelock-update`, then moves the verified binary into place. These
@@ -101,10 +108,7 @@ installed binary unchanged**:
    the files the updater recorded; anything else is kept, with a warning. If
    the process or machine stops between the two renames, the binary is missing:
    move `previous.exe` from the recovery directory back, or copy `<binary>.bak`
-   into place. Update, rollback, and cleanup share an exclusive lock; an update
-   that encounters a busy lock stops before changing the binary or its backup.
-   The `<binary>.pipelock-update.lock` file remains between runs and must not
-   be deleted while a command is running.
+   into place.
    A retained recovery directory blocks the next update before it changes
    `<binary>.bak`. Rollback can reuse a valid retained directory when the backup
    matches the recorded original. It keeps `previous.exe` and moves the updated
@@ -152,8 +156,9 @@ and then needs both signatures on every release. If either one is missing or
 wrong, the update stops and the installed binary stays as it was.
 
 `pipelock version` prints `post-quantum release signature: required (ML-DSA-87)`
-on a build that does this. A build that doesn't print that line checks only the
-Ed25519 signature. `--json` reports the check as `mldsa_signature_verified`.
+on a build that does this. If it prints `unavailable` there, the build's ML-DSA
+keys are damaged and updates are refused. A build that prints no such line checks
+only the Ed25519 signature. `--json` reports the check as `mldsa_signature_verified`.
 
 - The installed binary decides. A downloaded release can't turn the check off.
 - The second signature is its own file, `release.json.mldsa`. Older versions
