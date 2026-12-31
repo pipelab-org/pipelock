@@ -70,7 +70,7 @@ func TestProbeWorkspaceAccessSurfacesUnsafeStates(t *testing.T) {
 			paths: []string{dir},
 			stat:  os.Stat,
 			run: func(context.Context, string, ...string) (string, int, error) {
-				return "denied\nwith detail", 1, nil
+				return "denied\nwith detail", agentPathDenied, nil
 			},
 			wantStatus: statusFail,
 			wantDetail: "not readable/traversable",

@@ -132,11 +132,13 @@ func runAddTool(ctx context.Context, env *installEnv, name string, opts addToolO
 	if info.Mode().Perm()&0o111 == 0 {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("target %q is not executable", target))
 	}
-	if out, code, err := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-x", target); err != nil {
+	if out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-x", target); err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("validate target %q as %s: %w", target, env.agentUserName, err))
+	} else if code == agentPathDenied {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("target %q is not executable by %s", target, env.agentUserName))
 	} else if code != 0 {
 		return cliutil.ExitCodeError(cliutil.ExitConfig,
-			fmt.Errorf("target %q is not executable by %s (sudo test exit=%d: %s)", target, env.agentUserName, code, oneLine(out)))
+			fmt.Errorf("target %q as %s: %s", target, env.agentUserName, agentPathFailure(code, out)))
 	}
 
 	if opts.dryRun {

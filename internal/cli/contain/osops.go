@@ -198,7 +198,7 @@ type installEnv struct {
 	proxyPort              int
 	lookPath               func(string) (string, error)
 	// toolCanExecute overrides agent-context tool eligibility in isolated tests.
-	// Nil uses the full filesystem and identity check in agentCanExecute.
+	// Nil checks existing accounts as the agent during privileged setup.
 	toolCanExecute func(string) bool
 	// toolCheckDenied records that the agent-tool check hit a permission
 	// error, so an unprivileged dry run can defer it instead of reporting

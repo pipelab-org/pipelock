@@ -114,7 +114,7 @@ func TestRunAddTool_FailsWhenExplicitTargetNotExecutableByAgent(t *testing.T) {
 	if err := os.WriteFile(target, []byte("x"), 0o755); err != nil { //nolint:gosec // tmpdir
 		t.Fatalf("plant target: %v", err)
 	}
-	runner.on(argvFor(testSudoCmd, "-n", "-u", "pipelock-agent", "--", "test", "-x", target), "permission denied\n", 1, nil)
+	runner.on(argvFor(testSudoCmd, "-n", "-u", "pipelock-agent", "--", "env", "-i", "/bin/bash", "--noprofile", "--norc", "-c", agentPathScript, "pipelock-access", "-x", target), "", agentPathDenied, nil)
 	err := runAddTool(context.Background(), env, "private", addToolOpts{target: target})
 	if err == nil {
 		t.Fatal("expected error")

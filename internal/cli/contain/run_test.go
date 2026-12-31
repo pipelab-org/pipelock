@@ -600,7 +600,7 @@ func TestEmitContainRunPostureRejectsAgentReadableSigningKey(t *testing.T) {
 	env := allPassEnv(t)
 	baseRun := env.runCmd
 	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
-		if name == "sudo" && containsArg(args, "test") && containsArg(args, "-r") {
+		if name == "sudo" && containsArg(args, "pipelock-access") && containsArg(args, "-r") {
 			return "", 0, nil
 		}
 		return baseRun(ctx, name, args...)

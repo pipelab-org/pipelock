@@ -221,6 +221,9 @@ func newFakeEnv(t *testing.T) (*installEnv, *fakeRunner, *bytes.Buffer) {
 	runner := newFakeRunner()
 	out := &bytes.Buffer{}
 	env := &installEnv{
+		// Real installs run as root. Preview tests can select an ordinary UID
+		// without depending on the account running the Go tests.
+		euid:                func() int { return 0 },
 		displayTmpfilesPath: filepath.Join(root, "etc", "tmpfiles.d", "pipelock-agent-display.conf"),
 		rfbSocketPath:       filepath.Join(root, "run", "pipelock-agent-display", "rfb.sock"),
 		runCmd:              runner.run,
@@ -988,11 +991,11 @@ func makePreflightReady(t *testing.T, env *installEnv) {
 	agentIsCurrentUser(t, env)
 }
 
-// agentIsCurrentUser maps pipelock-agent to the test process's uid and gid, so
-// fixtures under t.TempDir (0700, owned by the test user) are reachable by the
-// agent identity that agentCanExecute judges.
+// agentIsCurrentUser models ordinary permissions without switching users.
+// These fixtures are owned by the test user and have no named ACLs.
 func agentIsCurrentUser(t *testing.T, env *installEnv) {
 	t.Helper()
+	env.toolCanExecute = func(path string) bool { return agentCanExecute(env, path) }
 	me, err := user.Current()
 	if err != nil {
 		t.Fatalf("current user: %v", err)
@@ -1367,7 +1370,7 @@ func TestStepPreflightChecksFirstEntryPerName(t *testing.T) {
 
 func TestStepWriteToolsListRepairsModeWhenContentUnchanged(t *testing.T) {
 	env := preflightReadyEnv(t)
-	plan, err := plannedToolsList(env)
+	plan, err := plannedToolsList(t.Context(), env, false)
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
@@ -1377,7 +1380,7 @@ func TestStepWriteToolsListRepairsModeWhenContentUnchanged(t *testing.T) {
 	if err := os.Chmod(env.toolsListPath, 0o600); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
-	if again, err := plannedToolsList(env); err != nil || again.changed {
+	if again, err := plannedToolsList(t.Context(), env, false); err != nil || again.changed {
 		t.Fatalf("fixture must have unchanged content: changed=%v err=%v", again.changed, err)
 	}
 	applied, err := stepWriteToolsList().apply(context.Background(), env)
@@ -4072,11 +4075,11 @@ func TestPlannedToolsListResetsPermissionDenialBetweenAttempts(t *testing.T) {
 		}
 		return realStat(path)
 	}
-	if _, err := plannedToolsList(env); !errors.Is(err, fs.ErrPermission) {
+	if _, err := plannedToolsList(t.Context(), env, true); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("denied attempt err = %v, want a permission error", err)
 	}
 	deny = false
-	_, err := plannedToolsList(env)
+	_, err := plannedToolsList(t.Context(), env, true)
 	if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
 		t.Fatalf("readable attempt err = %v, want no agent tools found", err)
 	}

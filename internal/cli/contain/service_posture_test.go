@@ -280,10 +280,11 @@ func TestVerifyAgentCannotReadSigningKey(t *testing.T) {
 		runErr    error
 		wantErr   string
 	}{
-		{name: "unreadable", code: 1},
+		{name: "unreadable", code: agentPathDenied},
+		{name: "check could not run", code: 1, wantErr: "access check failed (exit 1)"},
 		{name: "identity switch denied", probeCode: 1, code: 1, wantErr: "cannot switch to " + testAgentUser + " to check signing-key isolation"},
 		{name: "readable", code: 0, wantErr: "could forge its own containment evidence"},
-		{name: "unknown exit", code: 2, wantErr: "sudo exit 2"},
+		{name: "unknown exit", code: 2, wantErr: "access check failed (exit 2)"},
 		{name: "probe error", runErr: errors.New("exec failed"), wantErr: "check signing-key isolation"},
 	}
 	for _, tc := range tests {
@@ -292,13 +293,13 @@ func TestVerifyAgentCannotReadSigningKey(t *testing.T) {
 			env := &probeEnv{
 				agentUserName: testAgentUser,
 				runCmd: func(_ context.Context, name string, args ...string) (string, int, error) {
-					if name != "sudo" || len(args) < 7 || args[0] != "-n" || args[1] != "-u" || args[2] != testAgentUser || args[3] != "--" || args[4] != "test" {
+					if name != "sudo" || len(args) < 7 || args[0] != "-n" || args[1] != "-u" || args[2] != testAgentUser || args[3] != "--" || !containsArg(args, "pipelock-access") {
 						t.Fatalf("unexpected identity probe: %s %v", name, args)
 					}
-					if args[5] == "-e" && args[6] == "/" {
+					if args[len(args)-2] == "-e" && args[len(args)-1] == "/" {
 						return "", tc.probeCode, nil
 					}
-					if args[5] != "-r" || args[6] != "/operator/receipt.key" {
+					if args[len(args)-2] != "-r" || args[len(args)-1] != "/operator/receipt.key" {
 						t.Fatalf("unexpected key probe: %v", args)
 					}
 					readProbeCalled = true
