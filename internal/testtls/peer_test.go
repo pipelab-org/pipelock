@@ -57,20 +57,24 @@ func TestBadPeersFail(t *testing.T) {
 // have to notice that on both sides.
 func TestPlainTrustPoolFails(t *testing.T) {
 	cases := mldsaCases(t)
-	plain := func(path string) *x509.CertPool {
+	plain := func(path string) (*x509.CertPool, error) {
 		data, err := os.ReadFile(filepath.Clean(path))
-		ok(t, err)
 		pool := x509.NewCertPool()
 		pool.AppendCertsFromPEM(data)
-		return pool
+		return pool, err
 	}
 	server := func(path string) (*tls.Config, error) {
-		return &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: plain(path)}, nil
+		pool, err := plain(path)
+		return &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}, err
 	}
 	client := func(path, cert, key, _ string) (*http.Client, error) {
+		pool, err := plain(path)
+		if err != nil {
+			return nil, err
+		}
 		pair, err := tlsfile.LoadX509KeyPair(cert, key)
 		return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS13, RootCAs: plain(path), Certificates: []tls.Certificate{pair},
+			MinVersion: tls.VersionTLS13, RootCAs: pool, Certificates: []tls.Certificate{pair},
 		}}}, err
 	}
 	if got, want := failed(cases, server, referenceClient), []string{

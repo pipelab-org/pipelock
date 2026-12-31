@@ -84,7 +84,7 @@ func classicalCases(t *testing.T) []peerCase {
 	t.Helper()
 	ca := newRoot(t, certgen.ECDSAP256)
 	other := newRoot(t, certgen.ECDSAP256)
-	server := ca.issue(t, certgen.ECDSAP256, x509.ExtKeyUsageServerAuth)
+	server := ca.issue(t, "", x509.ExtKeyUsageServerAuth) // the default key type
 	client := ca.issue(t, certgen.ECDSAP256, x509.ExtKeyUsageClientAuth)
 	return []peerCase{
 		{"both from the trusted CA", ca, server, client, true},
