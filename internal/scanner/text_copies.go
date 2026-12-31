@@ -33,7 +33,11 @@ type decodedCopy struct {
 }
 
 func newDecodedCopy(text string, synthetic, wording bool) decodedCopy {
-	return decodedCopy{shortenMixedGaps(shortenSectionGaps(text), wording), synthetic}
+	text = shortenSectionGaps(text)
+	if !wording {
+		text = shortenMixedGaps(text, '.')
+	}
+	return decodedCopy{text, synthetic}
 }
 
 // decodeText takes every layer of escapes off a text. settled is false when some are
@@ -89,6 +93,11 @@ func decodeText(ctx context.Context, text string, form, quoted, wording bool) (d
 			}
 		}
 		if wording {
+			// Text with percent escapes is also read as a form, in which a plus sign is
+			// a space. Shifted text begins with one too, so gaps of them go first.
+			if pctRounds > 0 && strings.Contains(cur, "+") {
+				cur = shortenMixedGaps(cur, '+')
+			}
 			if utf7 := injectionUTF7View(cur); utf7 != cur {
 				synthetic = true
 				cur = utf7
@@ -133,35 +142,31 @@ func decodedSection(ctx context.Context, text string, wording bool) (copies []de
 	return copies, settled
 }
 
-// shortenMixedGaps shortens runs of characters that matching ignores when a dot
-// that joins the strings of a body is among them. A plus sign is not one of those
-// characters: it stands for a space only in a form field, which the form reader
-// has already turned into a space. Treating every plus as a space because some
-// other field contains a percent sign assembles credentials the field scan does not.
-func shortenMixedGaps(text string, wording bool) string {
-	if wording {
-		return text
+// shortenMixedGaps shortens runs of characters that matching ignores with mark among
+// them: the dot that joins the strings of a body, or a plus sign that is a space. For
+// secrets a plus sign is a character of its own.
+func shortenMixedGaps(text string, mark rune) string {
+	left := string(mark)
+	if mark == '+' {
+		left = " "
 	}
 	var out strings.Builder
-	kept, start, runes := 0, -1, 0
-	hasDot := false
+	kept, start, runes, marked := 0, -1, 0, false
 	flush := func(end int) {
-		if start >= 0 && hasDot && runes > 2*opaqueFieldGap {
+		if start >= 0 && marked && runes > 2*opaqueFieldGap {
 			out.WriteString(text[kept:start])
-			out.WriteString(strings.Repeat(".", opaqueFieldGap))
+			out.WriteString(strings.Repeat(left, opaqueFieldGap))
 			kept = end
 		}
-		start, runes = -1, 0
-		hasDot = false
+		start, runes, marked = -1, 0, false
 	}
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		isDot := r == '.'
-		if isDot || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
+		if r == mark || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
 			if start < 0 {
 				start = i
 			}
-			hasDot = hasDot || isDot
+			marked = marked || r == mark
 			runes++
 		} else {
 			flush(i)
