@@ -156,7 +156,11 @@ func (o *Options) learnTrust(version string, revoked []string) error {
 	if err != nil {
 		return fmt.Errorf("encoding update trust: %w", err)
 	}
-	if err := atomicfile.Write(o.trustPath(), append(data, '\n'), trustPerm); err != nil {
+	write := o.trustWrite
+	if write == nil {
+		write = atomicfile.Write
+	}
+	if err := write(o.trustPath(), append(data, '\n'), trustPerm); err != nil {
 		return fmt.Errorf("saving update trust %s: %w", o.trustPath(), err)
 	}
 	return nil

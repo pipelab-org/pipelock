@@ -195,6 +195,10 @@ type Options struct {
 
 	// Stdout / Stderr for human messaging. Default: os.Stdout / os.Stderr.
 	Stdout, Stderr io.Writer
+
+	// trustWrite, when set, replaces the trust-file write. Tests use it to
+	// make that write fail after the saved record has already been read.
+	trustWrite func(path string, data []byte, perm os.FileMode) error
 }
 
 // compiledMLDSAKeys is a variable so tests don't depend on which keys are listed.

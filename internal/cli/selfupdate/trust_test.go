@@ -606,24 +606,53 @@ func TestRun_PinnedDowngradeFromFreshInstallPreservesCurrentFloor(t *testing.T) 
 }
 
 // The older binary must not start without the floor, even if the process stops
-// right after the swap. So the floor is on disk before anything is replaced.
+// right after the swap. So the running version is on disk before anything is
+// replaced, and the version being installed isn't.
 func TestRun_SavesTheRunningVersionBeforeReplacing(t *testing.T) {
 	key, public, _ := newMLDSAKey(t)
-	target := writeTargetBinary(t, "NEW")
-	if err := os.MkdirAll(filepath.Join(target+backupSuffix, "in-the-way"), 0o700); err != nil {
+	for _, release := range []string{"v2.7.0", "v2.9.0"} {
+		target := writeTargetBinary(t, "RUNNING")
+		if err := os.MkdirAll(filepath.Join(target+backupSuffix, "in-the-way"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		opts := enrolled(t, target, release, public, nil, key)
+		opts.CurrentVersion = "2.8.0"
+		opts.TargetVersion = release
+		if st, err := opts.Run(context.Background()); err == nil || st.Applied {
+			t.Fatalf("%s replaced the binary without a backup: %+v, %v", release, st, err)
+		}
+		if got := readTrust(t, target).HighestVersion; got != "v2.8.0" {
+			t.Fatalf("floor after a failed %s = %q, want v2.8.0", release, got)
+		}
+		if string(readT(target)) != "RUNNING" {
+			t.Fatal("a failed update changed the binary")
+		}
+	}
+}
+
+func TestRun_StopsWhenTheRunningVersionCannotBeSaved(t *testing.T) {
+	key, public, _ := newMLDSAKey(t)
+	target := writeTargetBinary(t, "RUNNING")
+	backup := target + backupSuffix
+	if err := os.WriteFile(backup, []byte("EARLIER"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	opts := enrolled(t, target, "v2.7.0", public, nil, key)
-	opts.CurrentVersion = "2.8.0"
-	opts.TargetVersion = "v2.7.0"
-	if st, err := opts.Run(context.Background()); err == nil || st.Applied {
-		t.Fatalf("replaced the binary without a backup: %+v, %v", st, err)
+	opts := enrolled(t, target, testLatest, public, nil, key)
+	// The reload of saved trust has to succeed. A directory in place of the
+	// trust file fails that reload, so the test would pass even if the save
+	// error were ignored.
+	opts.trustWrite = func(string, []byte, os.FileMode) error {
+		return errors.New("no space")
 	}
-	if got := readTrust(t, target).HighestVersion; got != "v2.8.0" {
-		t.Fatalf("floor = %q, want v2.8.0", got)
+	st, err := opts.Run(context.Background())
+	if err == nil || st.Applied {
+		t.Fatalf("updated without saving the running version: %+v, %v", st, err)
 	}
-	if string(readT(target)) != "NEW" {
-		t.Fatal("a failed update changed the binary")
+	if !strings.Contains(err.Error(), "saving update trust") {
+		t.Fatalf("err = %v, want the trust save to stop the update", err)
+	}
+	if string(readT(target)) != "RUNNING" || string(readT(backup)) != "EARLIER" {
+		t.Fatal("a refused update changed the binary or its backup")
 	}
 }
 
