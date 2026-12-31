@@ -30,15 +30,17 @@ func TestReadEscrowKeysEnforcesPrivateFileBoundaries(t *testing.T) {
 		if err := os.WriteFile(legacyPath, []byte(legacyPriv+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(legacyPath, 0o640); err != nil { //nolint:gosec // test: a group-readable key file is allowed
-			t.Fatal(err)
-		}
-		keys, err := ReadEscrowKeys("", []string{hybridPath, legacyPath})
-		if err != nil {
-			t.Fatalf("ReadEscrowKeys(0600, 0640) = %v", err)
-		}
-		if keys.Empty() {
-			t.Fatal("ReadEscrowKeys returned empty key set")
+		for _, mode := range []os.FileMode{0o600, 0o640} {
+			if err := os.Chmod(legacyPath, mode); err != nil {
+				t.Fatal(err)
+			}
+			keys, err := ReadEscrowKeys("", []string{hybridPath, legacyPath})
+			if err != nil {
+				t.Fatalf("mode %#o: %v", mode, err)
+			}
+			if keys.Empty() {
+				t.Fatalf("mode %#o: no keys loaded", mode)
+			}
 		}
 	})
 

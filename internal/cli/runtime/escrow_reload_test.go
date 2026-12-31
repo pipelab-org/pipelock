@@ -32,6 +32,9 @@ func TestServerReloadEscrowKeyRequiresRestart(t *testing.T) {
 		!slices.Contains(s.reloadOutcome.RestartRequiredFields, "flight_recorder") {
 		t.Fatalf("missing restart and format warning: %s", stderr.String())
 	}
+	if stderr.contains("flight_recorder settings changed") {
+		t.Fatalf("a key-only change was reported twice: %s", stderr.String())
+	}
 	if err := s.Reload(s.proxy.CurrentConfig().Clone()); err != nil {
 		t.Fatal(err)
 	}
