@@ -778,10 +778,14 @@ func (t *httpEgressTracker) checkURL(status metrics.EgressResult) {
 }
 
 func (t *httpEgressTracker) check(status metrics.EgressResult) {
+	t.checkBody(status, false)
+}
+
+func (t *httpEgressTracker) checkBody(status metrics.EgressResult, cleanupCanceled bool) {
 	if t == nil {
 		return
 	}
-	if t.ctx != nil && t.ctx.Err() != nil {
+	if !cleanupCanceled && t.ctx != nil && t.ctx.Err() != nil {
 		t.recordIncompleteInspection()
 		return
 	}

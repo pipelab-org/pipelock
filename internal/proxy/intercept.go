@@ -114,6 +114,7 @@ type InterceptContext struct {
 	// TargetHost only in its ClientHello. Response bytes count against both.
 	RequestedAddress string
 
+	Budget          edition.BudgetChecker
 	Config          *config.Config
 	Scanner         *scanner.Scanner
 	RateReservation *scanner.RateReservation
@@ -799,6 +800,7 @@ func newInterceptHandler(
 		w = timing
 		var upstreamWait time.Duration
 		var requestBodyElapsed *time.Duration
+		var requestBodyCanceledRead bool
 		// Set only when the transport reports the request fully written, so a
 		// DNS, dial, TLS or dial-guard failure records no upstream wait.
 		var reachedUpstream atomic.Bool
@@ -806,15 +808,16 @@ func newInterceptHandler(
 			// Destination only. A blocked request's path or query can carry
 			// the very secret its block event redacts, so this line never
 			// records either.
+			canceled := r.Context().Err() != nil && !requestBodyCanceledRead
 			timingCtx := newHTTPAuditContext(r.Context(), ic.Logger, httpAuditEvent{Method: r.Method, TargetURL: "https://" + target, ClientIP: ic.ClientIP, RequestID: ic.RequestID, Agent: ic.Agent})
 			ic.Logger.LogInterceptHTTP(timingCtx, audit.InterceptTiming{
-				StatusCode:      timing.finalStatus(r.Context().Err() != nil),
+				StatusCode:      timing.finalStatus(canceled),
 				SizeBytes:       timing.bytes,
 				Duration:        time.Since(reqStart),
 				Upstream:        upstreamWait,
 				RequestBody:     requestBodyElapsed,
 				ReachedUpstream: reachedUpstream.Load(),
-				RequestCanceled: r.Context().Err() != nil,
+				RequestCanceled: canceled,
 			})
 		}()
 
@@ -1633,6 +1636,8 @@ func newInterceptHandler(
 			}
 			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
+				responseWriter:   w,
+				http1Body:        r.ProtoMajor == 1,
 				policy:           ic.Config,
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
@@ -1683,13 +1688,16 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			if result.ScanError == errRequestScanTimeout.Error() || result.bodyCleanupCanceled {
+				requestBodyCanceledRead = true
+			}
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
-			evidence.check(bodyCheckStatus)
+			evidence.checkBody(bodyCheckStatus, result.bodyCleanupCanceled)
 			bodyElapsed := time.Since(bodyStart)
 			requestBodyElapsed = &bodyElapsed
-			if clientCanceledIncompleteBody(r.Context(), result) {
+			if requestBodyClientCanceled(r.Context(), result) {
 				evidence.body(result, true)
 				logRequestCanceled(ic.Logger, actx, result.Reason)
 				ic.activity.cancelBeforeDecision(w)
@@ -2977,9 +2985,26 @@ func newInterceptHandler(
 			if !ok {
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
-			streamErr := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, ic.Scanner, sseOpts)
+			budget := ic.Budget
+			if budget == nil {
+				budget = edition.NoopBudget
+			}
+			delivery := &sseTransferWriter{writer: w, flusher: flusher, remaining: budget.RemainingBytes()}
+			defer func() {
+				ic.recordDomainBytes(int(delivery.written))
+				_ = budget.RecordBytes(delivery.written)
+			}()
+			streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, ic.Scanner, sseOpts)
+			streamErr = delivery.finish(r.Context(), streamErr)
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
 			observeResponseFindings(responseFindingKinds)
+			if errors.Is(streamErr, errSSETransferBudget) {
+				ic.activity.finish(config.ActionAllow)
+				ic.Logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, delivery.written, scanner.AuditBudgetTruncated)
+				abortSSEStream(r.Context(), flusher, streamErr)
+				return
+			}
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {
 					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)

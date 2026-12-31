@@ -1278,6 +1278,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		named.admit()
 		activity.finish(config.ActionAllow)
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
+			Budget:             resolved.Budget,
 			TargetHost:         host,
 			TargetPort:         port,
 			RequestedAddress:   named.requestedAddress(),
@@ -2105,6 +2106,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if cfg.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 		var droppedBody []droppedBodyDLPMatch
 		bodyReq := BodyScanRequest{
+			responseWriter:   w,
+			http1Body:        r.ProtoMajor == 1,
 			policy:           cfg,
 			AuditMode:        !cfg.EnforceEnabled(),
 			Body:             r.Body,
@@ -2148,8 +2151,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		evidence.exemptions(httpBodyOriginal, bodyResult.exemptions(droppedBody))
 		bodyCheckStatus := egressBodyResult(bodyResult)
 		bodyCheck.Finish(bodyCheckStatus)
-		evidence.check(bodyCheckStatus)
-		if clientCanceledIncompleteBody(r.Context(), bodyResult) {
+		evidence.checkBody(bodyCheckStatus, bodyResult.bodyCleanupCanceled)
+		if requestBodyClientCanceled(r.Context(), bodyResult) {
 			evidence.body(bodyResult, true)
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
 			activity.cancelBeforeDecision(w)
