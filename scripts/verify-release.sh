@@ -93,9 +93,12 @@ pem() {
 }
 
 # --- Ed25519, the signature every release has ---
-signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "release.json names no signer"
-[[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
-jq -e --arg k "$signer" '.release | type == "array" and index($k) != null' "$keys" >/dev/null 2>&1 ||
+# jq streams concatenated JSON values and -e reports only the last one, so a
+# trailing object could hide a revoked_keys or type error in the first.
+jq -se 'length == 1 and (.[0] | type) == "object"' "$manifest" >/dev/null 2>&1 || fail "release.json is not a single JSON object"
+signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest" 2>/dev/null)" || fail "release.json names no signer"
+jq -e '(.signer_key_id | ascii_downcase | test("\\A[0-9a-f]{64}\\z"))' "$manifest" >/dev/null 2>&1 || fail "release.json names a malformed signer"
+jq -se --arg k "$signer" 'length == 1 and (.[0] | type) == "object" and (.[0].release | type) == "array" and (.[0].release | index($k) != null)' "$keys" >/dev/null 2>&1 ||
 	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
 # Missing and JSON null mean there is nothing to apply. Do not use // here:
 # jq treats false as empty, so a damaged list would verify as "not withdrawn".
@@ -201,15 +204,15 @@ fi
 # --- What the signatures cover ---
 # Missing and JSON null mean there is no oci list. Do not use // here:
 # jq treats false as empty, so oci:false would verify as "no registry artifacts".
-jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci == null) or ((.oci | type) == "array"))' "$manifest" >/dev/null 2>&1 ||
+jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci == null) or ((.oci | type) == "array" and all(.oci[]; type == "object")))' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed assets or oci list"
-[ "$(jq -r .tag "$manifest")" = "$tag" ] || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
+jq -e --arg t "$tag" '.tag == $t' "$manifest" >/dev/null 2>&1 || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
 if [ -n "$file" ]; then
 	name="$(basename "$file")"
-	want="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | .sha256] | if length == 1 then .[0] else "" end' "$manifest")"
+	want="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n)] | if length == 1 then (.[0].sha256 | if type == "string" and test("\\A[0-9a-f]{64}\\z") then . else "invalid" end) else "" end' "$manifest")"
 	if [ -z "$want" ]; then
 		[ -s "$dir/checksums.txt" ] || fail "$name isn't in release.json; add the release's checksums.txt to $dir"
-		[ "$(sha256 "$dir/checksums.txt")" = "$(jq -r .checksum_file_sha256 "$manifest")" ] || fail "checksums.txt isn't the one release.json names"
+		jq -e --arg h "$(sha256 "$dir/checksums.txt")" '.checksum_file_sha256 == $h' "$manifest" >/dev/null 2>&1 || fail "checksums.txt isn't the one release.json names"
 		want="$(awk -v n="$name" '$2 == n { print $1 }' "$dir/checksums.txt")"
 	fi
 	[[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "$name isn't part of $tag"

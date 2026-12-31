@@ -217,6 +217,7 @@ class VerifyRelease(unittest.TestCase):
 
     def test_wrong_json_types_are_refused(self):
         base = json.loads((self.dir / "release.json").read_text())
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
         for bad in (
             {"assets": None},
             {"assets": {"x": base["assets"][0]}},
@@ -227,17 +228,42 @@ class VerifyRelease(unittest.TestCase):
             {"oci": True},
             {"oci": 0},
             {"oci": "x"},
+            {"oci": ["x"]},
+            {"oci": [None]},
         ):
             self.sign_raw(json.dumps({**base, **bad}).encode(), self.ed)
             self.refused("malformed assets or oci")
+        # A concatenated second JSON object must not mask self-revocation or
+        # malformed fields in the first object (jq -e inspects only the last).
+        doc1 = {**base, "revoked_keys": [ed_id], "oci": False}
+        doc2 = {"signer_key_id": "", "tag": "", "assets": []}
+        self.sign_raw((json.dumps(doc1) + "\n" + json.dumps(doc2) + "\n").encode(), self.ed)
+        self.refused("not a single JSON object")
+        # Trailing newlines inside JSON strings must not be stripped by command substitution.
+        self.sign_raw(json.dumps({**base, "signer_key_id": base["signer_key_id"] + "\n"}).encode(), self.ed)
+        self.refused("malformed signer")
+        self.sign_raw(json.dumps({**base, "tag": TAG + "\n"}).encode(), self.ed)
+        self.refused("is for")
+        bad_asset = {**base["assets"][0], "sha256": base["assets"][0]["sha256"] + "\n"}
+        self.sign_raw(json.dumps({**base, "assets": [bad_asset]}).encode(), self.ed)
+        self.refused("isn't part of")
+        self.sign_raw(json.dumps({**base, "checksum_file_sha256": base["checksum_file_sha256"] + "\n"}).encode(), self.ed)
+        self.refused("checksums.txt isn't the one", "--file", self.dir / "other.txt")
         kept = {k: v for k, v in base.items() if k != "oci"}
         self.sign_raw(json.dumps(kept).encode(), self.ed)
         self.ok("--file", self.dir / ARCHIVE)
         self.sign_raw(json.dumps({**base, "oci": None}).encode(), self.ed)
         self.ok("--file", self.dir / ARCHIVE)
-        # jq's index() also finds text inside a string.
+        self.sign_raw(json.dumps({**base, "oci": []}).encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        # jq's index() also finds text inside a string, and a second JSON object
+        # in public-keys.json must not override the first.
         self.publish()
         (self.checkout / "scripts" / "public-keys.json").write_text(json.dumps({"release": "x" + self.ed["public_hex"] + "x"}))
+        self.refused("doesn't trust")
+        (self.checkout / "scripts" / "public-keys.json").write_text(
+            json.dumps({"release": []}) + "\n" + json.dumps({"release": [self.ed["public_hex"]]}) + "\n"
+        )
         self.refused("doesn't trust")
 
     def test_an_untrusted_signer_gets_no_benefit_from_odd_json(self):
