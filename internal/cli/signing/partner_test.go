@@ -13,6 +13,46 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func TestKeygenMLDSARecoversInterruptedAgent(t *testing.T) {
+	owner := t.TempDir()
+	const agent = "signer"
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := KeygenCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := run(agent, "--keystore", owner); err != nil {
+		t.Fatalf("keygen: %v\n%s", err, out)
+	}
+	agentDir := filepath.Join(owner, "agents", agent)
+	pubPath := filepath.Join(agentDir, "id_ed25519.pub")
+	before, err := os.ReadFile(pubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(agentDir, filepath.Join(owner, "agents", ".pipelock-backup@"+agent)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(agent, "--mldsa", "--keystore", owner)
+	if err != nil || !strings.Contains(out, "ML-DSA key added") {
+		t.Fatalf("keygen --mldsa after an interrupted replacement: %v\n%s", err, out)
+	}
+	after, err := os.ReadFile(pubPath)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("recovered keygen replaced the Ed25519 public key: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(agentDir, "id_mldsa87")); err != nil {
+		t.Fatalf("ML-DSA private key: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(agentDir, "id_mldsa87.pub")); err != nil {
+		t.Fatalf("ML-DSA public key: %v", err)
+	}
+}
+
 func TestPartnerKeyCommands(t *testing.T) {
 	owner, verifier, work := t.TempDir(), t.TempDir(), t.TempDir()
 	run := func(cmd *cobra.Command, args ...string) (string, error) {

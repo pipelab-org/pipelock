@@ -151,7 +151,7 @@ func (k *Keystore) LoadSigningKey(name string) (SigningKey, error) {
 			return err
 		}
 		if !public.Equal(key.Partner.PublicKey()) {
-			return errors.New("the two halves of the ML-DSA key don't match")
+			return mismatchedKeyHalf(name, "ML-DSA")
 		}
 		return nil
 	})
@@ -193,12 +193,27 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 	return errors.New("the key kept changing while it was read; try again")
 }
 
+// ErrNoAgentKeyPair means this name has no key files and no recoverable
+// backup. keygen --mldsa creates a new pair only in that case.
+var ErrNoAgentKeyPair = errors.New("no key pair exists")
+
+func noAgentKeyPair(name string) error {
+	return fmt.Errorf("%w for agent %q", ErrNoAgentKeyPair, name)
+}
+
 // missingKeyHalf names the repair for a lost key half that cannot be
 // re-derived. Only --force writes new keys; --mldsa alone doesn't. The error
 // doesn't wrap os.ErrNotExist, because a lookup would then move on to the
 // trusted keys.
 func missingKeyHalf(name, algorithm, half string) error {
 	return fmt.Errorf("incomplete key: %s %s key for agent %q is missing; restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", algorithm, half, name, name)
+}
+
+// mismatchedKeyHalf names the repair for two halves that are not one key.
+// --mldsa refuses this state, so the remedy has to be --force, which replaces
+// the agent's keys.
+func mismatchedKeyHalf(name, algorithm string) error {
+	return fmt.Errorf("the two halves of the %s key for agent %q don't match; restore the matching half from a backup, or run pipelock keygen %s --force to replace the agent's keys", algorithm, name, name)
 }
 
 // checkLonePartnerPrivate reports a private ML-DSA key whose public half is gone.
@@ -214,7 +229,37 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 	if !k.AgentExists(name) {
 		return missingKeyHalf(name, "Ed25519", "private")
 	}
+	// keygen --mldsa rewrites the ML-DSA public half only when the Ed25519
+	// pair is one key. A mismatched pair has to be replaced with --force.
+	if err := k.ed25519HalvesMatch(name); err != nil {
+		return err
+	}
 	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half; run pipelock keygen %s --mldsa to write it again without replacing keys", name, name)
+}
+
+// ed25519HalvesMatch reports whether the agent's Ed25519 files are one key.
+// It reads the files directly so a caller that already holds the agent lock
+// does not try to take that lock again.
+func (k *Keystore) ed25519HalvesMatch(name string) error {
+	pub, err := LoadPublicKeyFile(k.PublicKeyPath(name))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return missingKeyHalf(name, "Ed25519", "public")
+		}
+		return err
+	}
+	priv, err := LoadPrivateKeyFile(filepath.Join(k.agentDir(name), privateKeyFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return missingKeyHalf(name, "Ed25519", "private")
+		}
+		return err
+	}
+	derived, ok := priv.Public().(ed25519.PublicKey)
+	if !ok || !derived.Equal(pub) {
+		return mismatchedKeyHalf(name, "Ed25519")
+	}
+	return nil
 }
 
 // loadPartnerPublic returns nil only when no file exists. A file that can't be
@@ -240,11 +285,21 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 		return false, err
 	}
 	dir := k.agentDir(name)
-	if !k.AgentExists(name) {
-		if keyPathPresent(filepath.Join(dir, publicKeyFile)) || partnerExistsIn(dir) {
-			return false, missingKeyHalf(name, "Ed25519", "private")
+	// Nothing to recover or refuse. Deciding this before the lock avoids
+	// creating an agent directory for a name that was never keyed. A name
+	// with a partial directory or a backup is handled under the lock, after
+	// recovery, so a crash leftover is not reported as a missing half.
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if _, backupErr := os.Lstat(k.agentBackupDir(name)); errors.Is(backupErr, os.ErrNotExist) {
+			return false, noAgentKeyPair(name)
 		}
-		return false, fmt.Errorf("no key pair exists for agent %q", name)
+		parent := filepath.Dir(dir)
+		if err := k.validateContainment(parent); err != nil {
+			return false, fmt.Errorf("agents directory containment check: %w", err)
+		}
+		if err := os.MkdirAll(dir, dirPermission); err != nil {
+			return false, fmt.Errorf("creating agent directory: %w", err)
+		}
 	}
 	err = withAgentLock(filepath.Join(filepath.Dir(dir), agentLockPrefix+name), func() error {
 		if err := k.validateContainment(dir); err != nil {
@@ -252,6 +307,18 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 		}
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
+		}
+		if err := k.validateContainment(dir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return noAgentKeyPair(name)
+			}
+			return fmt.Errorf("agent directory containment check: %w", err)
+		}
+		if !k.AgentExists(name) {
+			if keyPathPresent(filepath.Join(dir, publicKeyFile)) || partnerExistsIn(dir) {
+				return missingKeyHalf(name, "Ed25519", "private")
+			}
+			return noAgentKeyPair(name)
 		}
 		edPub, loadErr := k.loadLockedAgentPublic(dir, name)
 		if loadErr != nil {
@@ -262,7 +329,7 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 			return loadErr
 		}
 		if derived, ok := edPriv.Public().(ed25519.PublicKey); !ok || !derived.Equal(edPub) {
-			return errors.New("the two halves of the Ed25519 key don't match")
+			return mismatchedKeyHalf(name, "Ed25519")
 		}
 		partner, err := k.loadPartnerPublic(filepath.Join(dir, partnerPublicFile))
 		if err != nil {
@@ -277,7 +344,7 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 				return privErr
 			}
 			if !partner.Equal(priv.PublicKey()) {
-				return errors.New("the two halves of the ML-DSA key don't match")
+				return mismatchedKeyHalf(name, "ML-DSA")
 			}
 			return nil
 		}

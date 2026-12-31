@@ -155,7 +155,9 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 					return missingKeyHalf(name, "ML-DSA", "private")
 				}
 				if hasPartnerPriv && !hasPartnerPub {
-					return k.checkLonePartnerPrivate(name)
+					if err := k.checkLonePartnerPrivate(name); err != nil {
+						return err
+					}
 				}
 				return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
 			case hasEdPriv:

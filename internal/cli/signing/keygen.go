@@ -4,6 +4,7 @@
 package signing
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -44,18 +45,20 @@ Examples:
 			}
 			ks := domsigning.NewKeystore(dir)
 
-			if partner && !force && ks.AgentExists(name) {
+			if partner && !force {
 				added, err := ks.AddPartner(name)
-				if err != nil {
+				if err != nil && !errors.Is(err, domsigning.ErrNoAgentKeyPair) {
 					return err
 				}
-				if !added {
-					_, _ = fmt.Fprintf(out, "Agent %q already has an ML-DSA key\n", name)
+				if err == nil {
+					if !added {
+						_, _ = fmt.Fprintf(out, "Agent %q already has an ML-DSA key\n", name)
+						return nil
+					}
+					_, _ = fmt.Fprintf(out, "ML-DSA key added for agent %q. Sign its files again\n", name)
+					_, _ = fmt.Fprintf(out, "Share with: pipelock trust %s %s --mldsa-key %s\n", name, ks.PublicKeyPath(name), ks.PartnerPublicKeyPath(name))
 					return nil
 				}
-				_, _ = fmt.Fprintf(out, "ML-DSA key added for agent %q. Sign its files again\n", name)
-				_, _ = fmt.Fprintf(out, "Share with: pipelock trust %s %s --mldsa-key %s\n", name, ks.PublicKeyPath(name), ks.PartnerPublicKeyPath(name))
-				return nil
 			}
 			switch {
 			case force && partner:

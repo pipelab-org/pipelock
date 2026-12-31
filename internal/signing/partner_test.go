@@ -644,3 +644,180 @@ func TestMissingKeyHalfMatrix(t *testing.T) {
 		}
 	})
 }
+
+// A mismatched Ed25519 pair must not be told to run keygen --mldsa. That
+// command refuses the pair and writes nothing, so the only repair that
+// works is --force, and the error has to say that it replaces keys.
+func TestMismatchedEd25519DoesNotOfferBrokenMLDSARepair(t *testing.T) {
+	const forceRepair = "run pipelock keygen " + testSigner + " --force to replace the agent's keys"
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	other := partnerStore(t)
+	foreignPub, err := os.ReadFile(filepath.Clean(other.PublicKeyPath(testSigner)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ks.PublicKeyPath(testSigner), foreignPub, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	edPriv, err := ks.PrivateKeyPath(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edBefore, err := os.ReadFile(filepath.Clean(edPriv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	partnerBefore, err := os.ReadFile(filepath.Clean(ks.PartnerPrivateKeyPath(testSigner)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"GenerateAgent", func() error { _, err := ks.GenerateAgent(testSigner); return err }},
+		{"SignFile", func() error { _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); return err }},
+		{"ResolveVerifyKey", func() error { _, err := ks.ResolveVerifyKey(testSigner); return err }},
+		{"AddPartner", func() error { _, err := ks.AddPartner(testSigner); return err }},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			err := call.fn()
+			if err == nil || !strings.Contains(err.Error(), forceRepair) {
+				t.Fatalf("%s = %v, want %q", call.name, err, forceRepair)
+			}
+			if strings.Contains(err.Error(), "--mldsa") {
+				t.Fatalf("%s offered keygen --mldsa, which cannot repair a mismatched Ed25519 pair: %v", call.name, err)
+			}
+		})
+	}
+	edAfter, err := os.ReadFile(filepath.Clean(edPriv))
+	if err != nil || string(edAfter) != string(edBefore) {
+		t.Fatalf("refused repair changed the Ed25519 private key: %v", err)
+	}
+	partnerAfter, err := os.ReadFile(filepath.Clean(ks.PartnerPrivateKeyPath(testSigner)))
+	if err != nil || string(partnerAfter) != string(partnerBefore) {
+		t.Fatalf("refused repair changed the ML-DSA private key: %v", err)
+	}
+	if _, err := os.Lstat(ks.PartnerPublicKeyPath(testSigner)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused repair wrote an ML-DSA public key: %v", err)
+	}
+	if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+		t.Fatalf("ForceGenerateAgent: %v", err)
+	}
+	// A surviving ML-DSA file makes --force publish a new partner with the
+	// new Ed25519 key. The command has to leave a pair that signs.
+	if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+		t.Fatalf("ForceGenerateAgent left no usable key: %+v, %v", key, err)
+	}
+}
+
+// A private key with no public half is damage, even when trusted_keys holds
+// the matching public key. Signing and verifying must fail closed instead of
+// using that trusted key.
+func TestPrivateKeyOnlyDoesNotUseTrustedKey(t *testing.T) {
+	ks := partnerStore(t)
+	if err := ks.TrustKey(testSigner, ks.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ks.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("SignFile = %v", err)
+	}
+	if key, err := ks.ResolveVerifyKey(testSigner); err == nil {
+		t.Fatalf("private-only agent fell through to trusted key: %+v", key)
+	}
+}
+
+// An interrupted replacement leaves the coherent pair in the backup directory
+// and a partial active directory. The next read, keygen, or partner add
+// recovers that pair before a missing-half error can apply.
+func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
+	plantPartial := func(t *testing.T, ks *Keystore) []byte {
+		t.Helper()
+		pubBefore, err := os.ReadFile(filepath.Clean(ks.PublicKeyPath(testSigner)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(ks.agentDir(testSigner), ks.agentBackupDir(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(ks.agentDir(testSigner), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		partial, err := os.ReadFile(filepath.Clean(filepath.Join(ks.agentBackupDir(testSigner), publicKeyFile)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ks.PublicKeyPath(testSigner), partial, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return pubBefore
+	}
+	assertRestored := func(t *testing.T, ks *Keystore, pubBefore []byte) {
+		t.Helper()
+		restored, err := os.ReadFile(filepath.Clean(ks.PublicKeyPath(testSigner)))
+		if err != nil || string(restored) != string(pubBefore) {
+			t.Fatalf("pending backup was not restored: %v", err)
+		}
+		if _, err := os.Lstat(ks.agentBackupDir(testSigner)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("backup still pending after recovery: %v", err)
+		}
+	}
+
+	t.Run("read", func(t *testing.T) {
+		ks := partnerStore(t)
+		pubBefore := plantPartial(t, ks)
+		if _, err := ks.LoadPublicKey(testSigner); err != nil {
+			t.Fatalf("LoadPublicKey during pending backup: %v", err)
+		}
+		assertRestored(t, ks, pubBefore)
+		if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), "use --force to overwrite") {
+			t.Fatalf("GenerateAgent after recovery = %v", err)
+		}
+	})
+
+	t.Run("add partner", func(t *testing.T) {
+		ks := partnerStore(t)
+		pubBefore := plantPartial(t, ks)
+		created, err := ks.AddPartner(testSigner)
+		if err != nil || !created {
+			t.Fatalf("AddPartner during pending backup = %v, %v", created, err)
+		}
+		assertRestored(t, ks, pubBefore)
+		if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+			t.Fatalf("recovered agent has no ML-DSA partner: %v", err)
+		}
+	})
+
+	t.Run("active directory absent", func(t *testing.T) {
+		ks := partnerStore(t)
+		pubBefore, err := os.ReadFile(filepath.Clean(ks.PublicKeyPath(testSigner)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(ks.agentDir(testSigner), ks.agentBackupDir(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		created, err := ks.AddPartner(testSigner)
+		if err != nil || !created {
+			t.Fatalf("AddPartner with only a backup = %v, %v", created, err)
+		}
+		assertRestored(t, ks, pubBefore)
+	})
+
+	t.Run("generate", func(t *testing.T) {
+		ks := partnerStore(t)
+		pubBefore := plantPartial(t, ks)
+		if _, err := ks.GenerateAgentWithPartner(testSigner); err == nil || !strings.Contains(err.Error(), "use --force to overwrite") {
+			t.Fatalf("GenerateAgentWithPartner during pending backup = %v", err)
+		}
+		assertRestored(t, ks, pubBefore)
+	})
+}
