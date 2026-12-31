@@ -355,4 +355,17 @@ func TestConversationDecodedCopyParityWithMain(t *testing.T) {
 			}
 		}
 	})
+
+	// A percent sign in another message does not make a plus sign a space.
+	t.Run("plus runs beside a percent do not glue tokens", func(t *testing.T) {
+		for name, parts := range map[string][]string{
+			"other message": {padA, "see %20", aws[:4] + strings.Repeat("+", 300) + aws[4:], padB},
+			"same message":  {padA, aws[:4] + strings.Repeat("+", 100) + "%20" + strings.Repeat("+", 100) + aws[4:], padB},
+		} {
+			got := scan(parts...)
+			if !got.Clean {
+				t.Errorf("%s: false finding: dlp=%v inj=%v err=%q", name, dlpMatchNames(got.DLPMatches), got.InjectionMatches, got.ScanError)
+			}
+		}
+	})
 }

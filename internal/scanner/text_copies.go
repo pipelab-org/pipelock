@@ -32,8 +32,8 @@ type decodedCopy struct {
 	synthetic bool
 }
 
-func newDecodedCopy(text string, synthetic, wording, allowPlus bool) decodedCopy {
-	return decodedCopy{shortenMixedGaps(shortenSectionGaps(text), wording, allowPlus), synthetic}
+func newDecodedCopy(text string, synthetic, wording bool) decodedCopy {
+	return decodedCopy{shortenMixedGaps(shortenSectionGaps(text), wording), synthetic}
 }
 
 // decodeText takes every layer of escapes off a text. settled is false when some are
@@ -118,13 +118,11 @@ func decodedSection(ctx context.Context, text string, wording bool) (copies []de
 		other, ok, synthetic := decodeText(ctx, text, form, quoted, wording)
 		settled = settled && ok
 		if other != decoded && other != text {
-			allowPlus := form || textHasPct || strings.Contains(other, "%")
-			copies = append(copies, newDecodedCopy(other, synthetic, wording, allowPlus))
+			copies = append(copies, newDecodedCopy(other, synthetic, wording))
 		}
 	}
 	if decoded != text {
-		allowPlus := textHasPct || strings.Contains(decoded, "%")
-		copies = append(copies, newDecodedCopy(decoded, synthetic, wording, allowPlus))
+		copies = append(copies, newDecodedCopy(decoded, synthetic, wording))
 	}
 	if synthetic && !wording && hasQuotedPrintable(text) && strings.ContainsAny(text, `%&\`) {
 		add(false, false)
@@ -135,35 +133,34 @@ func decodedSection(ctx context.Context, text string, wording bool) (copies []de
 	return copies, settled
 }
 
-// shortenMixedGaps shortens runs of characters that matching ignores with plus signs
-// among them (only when percent-encoding is present so '+' can stand for a space), or
-// with the dots that join the strings of a body.
-func shortenMixedGaps(text string, wording, allowPlus bool) string {
+// shortenMixedGaps shortens runs of characters that matching ignores when a dot
+// that joins the strings of a body is among them. A plus sign is not one of those
+// characters: it stands for a space only in a form field, which the form reader
+// has already turned into a space. Treating every plus as a space because some
+// other field contains a percent sign assembles credentials the field scan does not.
+func shortenMixedGaps(text string, wording bool) string {
+	if wording {
+		return text
+	}
 	var out strings.Builder
 	kept, start, runes := 0, -1, 0
-	hasDot, hasPlus := false, false
+	hasDot := false
 	flush := func(end int) {
-		if start >= 0 && (hasDot || hasPlus) && runes > 2*opaqueFieldGap {
-			left := " "
-			if !wording && hasDot {
-				left = "."
-			}
+		if start >= 0 && hasDot && runes > 2*opaqueFieldGap {
 			out.WriteString(text[kept:start])
-			out.WriteString(strings.Repeat(left, opaqueFieldGap))
+			out.WriteString(strings.Repeat(".", opaqueFieldGap))
 			kept = end
 		}
 		start, runes = -1, 0
-		hasDot, hasPlus = false, false
+		hasDot = false
 	}
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		isPlus := allowPlus && r == '+'
-		isDot := !wording && r == '.'
-		if isPlus || isDot || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
+		isDot := r == '.'
+		if isDot || (r != utf8.RuneError || size > 1) && opaqueGapRune(r) {
 			if start < 0 {
 				start = i
 			}
-			hasPlus = hasPlus || isPlus
 			hasDot = hasDot || isDot
 			runes++
 		} else {
@@ -189,8 +186,7 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 		return bodies, sections, true // it holds every gap whole
 	}
 	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
-	allowPlus := strings.Contains(text, "%") || strings.Contains(decoded, "%")
-	copied := newDecodedCopy(decoded, synthetic, wording, allowPlus)
+	copied := newDecodedCopy(decoded, synthetic, wording)
 	if copied.text == text {
 		return bodies, sections, settled
 	}
