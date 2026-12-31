@@ -116,6 +116,13 @@ class VerifyRelease(unittest.TestCase):
         self.run_tool("-dist", self.dir, "-tag", TAG, "-commit", "c", "-signer-key-id", self.ed["public_hex"])
         self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
         self.refused("doesn't list registry artifacts", "--oci", f"{IMAGE}@{DIGEST}", code=3)
+        manifest = self.dir / "release.json"
+        release = json.loads(manifest.read_text())
+        for artifact in release["assets"]:
+            artifact.pop("binary_sha256", None)
+        manifest.write_text(json.dumps(release))
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
+        self.refused("doesn't list executables", "--binary", self.binary, code=3)
         self.publish()
         (self.dir / "other.txt").write_bytes(b"changed")
         self.refused("isn't the file that was released", "--file", self.dir / "other.txt")
