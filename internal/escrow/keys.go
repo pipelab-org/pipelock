@@ -74,7 +74,7 @@ type Keys struct {
 	hybrid    hpke.PrivateKey
 }
 
-// Empty reports whether decryption was requested with any key.
+// Empty reports whether no private key was supplied.
 func (k Keys) Empty() bool {
 	return k.legacy == nil && k.hybrid == nil
 }
