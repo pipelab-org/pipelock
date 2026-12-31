@@ -356,7 +356,7 @@ func TestSectionResultsAreRemembered(t *testing.T) {
 	}
 	// A longer conversation adds a few sections.
 	s.ScanJoinedTextForDLP(ctx, text+sectionProse(sectionRandom(8), 4<<10), "")
-	if added := s.sectionResults.size() - 2*stored; added > 3 {
+	if added := s.sectionResults.size() - 2*stored; added > 6 { // of the text and of its copy
 		t.Fatalf("%d of %d sections were read again", added, stored)
 	}
 }

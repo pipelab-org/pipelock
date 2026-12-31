@@ -160,8 +160,8 @@ func readInPieces(ctx context.Context, section string, counts *sectionCounts, re
 					end:       -1,
 					wideStart: -1,
 					wideEnd:   -1,
-					text:      shortenEntityChains(p.text),
-					wide:      shortenEntityChains(p.wide),
+					text:      shortenEscapeChains(p.text),
+					wide:      shortenEscapeChains(p.wide),
 				}
 				pieceCtx := ctx
 				if isDense {
@@ -180,24 +180,29 @@ func readInPieces(ctx context.Context, section string, counts *sectionCounts, re
 	return divide(0, len(section), []int{sectionPieceBytes, densePieceBytes, leastPieceBytes})
 }
 
-const (
-	ampLayer      = "amp;"
-	ampLayersKept = 8 // half of what one decoding takes off
-)
+// escapeChainKept is half of what one decoding of entities takes off.
+const escapeChainKept = 8
 
-// shortenEntityChains shortens an ampersand that was escaped again and again. What is
-// left stands for the same character.
-func shortenEntityChains(text string) string {
+// shortenEscapeChains shortens an ampersand or a percent sign that was escaped again
+// and again. What is left stands for the same character.
+func shortenEscapeChains(text string) string {
+	return shortenChain(shortenChain(text, "&", "amp;"), "%", "25")
+}
+
+func shortenChain(text, first, layer string) string {
+	chain := first + strings.Repeat(layer, escapeChainKept+1)
+	if !strings.Contains(text, chain) {
+		return text
+	}
 	var out strings.Builder
 	for {
-		i := strings.Index(text, "&"+strings.Repeat(ampLayer, ampLayersKept))
+		i := strings.Index(text, chain)
 		if i < 0 {
 			break
 		}
-		i += 1 + ampLayersKept*len(ampLayer)
-		out.WriteString(text[:i])
-		for text = text[i:]; strings.HasPrefix(text, ampLayer); {
-			text = text[len(ampLayer):]
+		out.WriteString(text[:i+len(chain)-len(layer)])
+		for text = text[i+len(chain):]; strings.HasPrefix(text, layer); {
+			text = text[len(layer):]
 		}
 	}
 	out.WriteString(text)

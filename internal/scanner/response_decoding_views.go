@@ -166,6 +166,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			if outbound {
 				out.Clean = false
 				out.ScanError = injectionInspectionPrefix + issue.reason()
+				out.compressionStarved = issue.limited && issue.starved
 			} else {
 				s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch(issue)})
 			}
@@ -754,7 +755,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	}
 	if cost > budget {
 		if view.label == encodingCompressed {
-			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
+			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true, starved: cost <= maxDecodeTotalBytes})
 		}
 		w.drop(head, view.label != encodingCompressed, reported)
 		return true

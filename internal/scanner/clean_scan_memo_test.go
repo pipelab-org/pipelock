@@ -458,6 +458,7 @@ func TestCleanScanMemo_ResultFieldsAreAccountedFor(t *testing.T) {
 	}
 	want := []string{
 		"Clean", "Matches", "Assessment", "WarnedMatches", "InspectionIncomplete", "ScanError",
+		"compressionStarved", // only with a ScanError that is not remembered
 		"SuppressedMatches", "ObservedCoreMatches", "TransformedContent", "StegoDetected", "StegoDensity",
 	}
 	if got := fields(ResponseScanResult{}); !slices.Equal(got, want) {

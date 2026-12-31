@@ -6,24 +6,27 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
-	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
 
 // A section or piece can hold only part of a compressed file. Alone that part looks
-// unreadable and would refuse the request, while skipping the carrier altogether
-// would lose secrets or nested unreadable archives inside it. When a carrier is cut
-// by a section or piece boundary, we strip only that cut slice from the part and
-// scan the full carrier once from the whole text, merging its real findings.
+// unreadable (or, for zlib, unconfirmed) and would either refuse the request or drop
+// findings after the cut, while skipping the carrier altogether would lose secrets
+// or nested unreadable archives inside it. When a carrier is cut by a section or
+// piece boundary, we strip only that cut slice from the part and scan the full
+// carrier once from the whole text, merging its real findings.
 
 // textCarriers indexes the compressed-file carriers in one text, once needed, and
 // caches each cut carrier's full scan so it runs at most once per mode.
 type textCarriers struct {
-	once sync.Once
-	runs []*textCarrier
+	wholeOnce   sync.Once
+	wholePrefix bool
+	once        sync.Once
+	runs        []*textCarrier
 }
 
 type textCarrier struct {
@@ -42,6 +45,29 @@ func (t *sectionText) carrierRuns() []*textCarrier {
 		t.carriers.runs = findCompressionCarriers(t.text)
 	})
 	return t.carriers.runs
+}
+
+// cutAtBase64Boundary reports whether pos cuts inside a base64/hex/base32 data run
+// or between its data bytes and trailing '=' padding.
+func cutAtBase64Boundary(text string, pos int) bool {
+	return pos > 0 && pos < len(text) && isBase64DataByte(text[pos-1]) && (isBase64DataByte(text[pos]) || text[pos] == '=')
+}
+
+// mayHaveCutCarrier reports in O(1) whether [partStart, partEnd] could slice a
+// compressed-file carrier in t.text (either at a base64/hex/base32 boundary or
+// inside a whitespace-wrapped whole-text carrier).
+func (t *sectionText) mayHaveCutCarrier(partStart, partEnd int) bool {
+	if t.carriers == nil || partStart < 0 || partEnd > len(t.text) || partStart >= partEnd || (partStart == 0 && partEnd == len(t.text)) {
+		return false
+	}
+	if cutAtBase64Boundary(t.text, partStart) || cutAtBase64Boundary(t.text, partEnd) {
+		return true
+	}
+	t.carriers.wholeOnce.Do(func() {
+		head := strings.TrimLeftFunc(t.text[:min(len(t.text), 2048)], unicode.IsSpace)
+		t.carriers.wholePrefix = hasCompressionCarrierPrefix(head)
+	})
+	return t.carriers.wholePrefix
 }
 
 // findCompressionCarriers returns the byte spans of prefix-recognized compressed
@@ -101,8 +127,7 @@ type carrierRunCheck struct {
 }
 
 func (c *carrierRunCheck) holds(at int) bool {
-	data := func(i int) bool { return isBase64DataByte(c.text[i]) || c.text[i] == '=' }
-	if at < 0 || at >= len(c.text) || !data(at) {
+	if at < 0 || at >= len(c.text) || !isBase64DataByte(c.text[at]) {
 		return false
 	}
 	if at >= c.end {
@@ -110,10 +135,15 @@ func (c *carrierRunCheck) holds(at int) bool {
 		for c.start > 0 && isBase64DataByte(c.text[c.start-1]) {
 			c.start--
 		}
-		for c.end < len(c.text) && data(c.end) {
+		for c.end < len(c.text) && isBase64DataByte(c.text[c.end]) {
 			c.end++
 		}
-		c.carrier = hasCompressionCarrierPrefix(c.text[c.start:c.end])
+		padEnd := c.end
+		maxBase32Padding := base32Alphabets[0].padded.EncodedLen(1) - rawBase32Standard.EncodedLen(1)
+		for padEnd < min(len(c.text), c.end+maxBase32Padding) && c.text[padEnd] == '=' {
+			padEnd++
+		}
+		c.carrier = hasCompressionCarrierPrefix(c.text[c.start:padEnd])
 	}
 	return c.carrier && at >= c.start
 }
@@ -193,38 +223,9 @@ func (c *textCarrier) scanInjection(ctx context.Context, s *Scanner, full string
 }
 
 func isUnreadableFile(m TextDLPMatch) bool {
-	return m.PatternName == UninspectableEncodedContentPattern && m.inspectionCompression.kind != ""
+	return m.PatternName == UninspectableEncodedContentPattern && m.inspectionCompression.kind != "" && !m.inspectionCompression.starved
 }
 
-func isUnreadableFileError(reason string) bool {
-	return strings.HasPrefix(reason, injectionInspectionPrefix) && reason != injectionDecodeLimitReason
-}
-
-// carriersReadable reports whether every compressed file in a text can be read to its
-// end, if nothing else uses up the limits.
-func carriersReadable(ctx context.Context, text string) bool {
-	own, _ := sectionScanContext(ctx)
-	walk := compressionWalk{ctx: own}
-	walk.expandDLP(nil, text, 0, 0)
-	return walk.issue.kind == "" && ctx.Err() == nil
-}
-
-// The files in a text share their limit with the decoders. Beside text that uses it
-// up, a file that is well within it can't be read either. That is the decoding limit,
-// and the text is read in pieces. A file that is too large on its own stays one.
-func fileLimitAsDecodingLimit(ctx context.Context, text string, r TextDLPResult) TextDLPResult {
-	i := slices.IndexFunc(r.Matches, func(m TextDLPMatch) bool { return isUnreadableFile(m) && m.inspectionCompression.limited })
-	if i < 0 || !carriersReadable(ctx, text) {
-		return r
-	}
-	r.Matches = slices.Clone(r.Matches)
-	r.Matches[i] = uninspectableEncodedContentMatch()
-	return r
-}
-
-func fileErrorAsDecodingLimit(ctx context.Context, text, reason string) string {
-	if reason == injectionInspectionPrefix+compressionLimitReason && carriersReadable(ctx, text) {
-		return injectionDecodeLimitReason
-	}
-	return reason
+func isUnreadableFileError(r ResponseScanResult) bool {
+	return strings.HasPrefix(r.ScanError, injectionInspectionPrefix) && r.ScanError != injectionDecodeLimitReason && !r.compressionStarved
 }

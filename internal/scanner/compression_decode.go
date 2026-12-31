@@ -29,6 +29,7 @@ type compressionIssue struct {
 	kind           string
 	limited        bool
 	uploadZIPLimit bool
+	starved        bool // limited only because surrounding decoders spent the shared walk budget
 }
 
 func (i compressionIssue) reason() string {
@@ -53,7 +54,7 @@ func compressionIssueFor(result fileinspect.Result) compressionIssue {
 }
 
 func (i *compressionIssue) record(other compressionIssue) {
-	if i.kind == "" || other.limited && (!i.limited || !other.uploadZIPLimit) {
+	if i.kind == "" || other.limited && (!i.limited || !other.uploadZIPLimit && (i.uploadZIPLimit || i.starved && !other.starved)) {
 		*i = other
 	}
 }
@@ -187,7 +188,11 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 	}
 	var result fileinspect.Result
 	uploadZIPLimit := false
+	uploadBudget := maxDecodeTotalBytes
 	if upload := httpUploadCompressionFrom(w.ctx); upload != nil {
+		upload.mu.Lock()
+		uploadBudget = min(uploadBudget, max(0, upload.remaining))
+		upload.mu.Unlock()
 		result, uploadZIPLimit = upload.read(w.ctx, uploadCompressionRead{digest: key, depth: depth}, raw, limits, max(0, slots))
 	} else {
 		result = fileinspect.InspectPrefix(w.ctx, raw, limits, max(0, slots), extract.MaxExtractDepth)
@@ -196,6 +201,16 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 	if !scanContextDone(w.ctx) && result.Recognized && !result.Complete {
 		issue := compressionIssueFor(result)
 		issue.uploadZIPLimit = uploadZIPLimit
+		byteStarved := spent > 0 && limits.MaxBytes < uploadBudget
+		slotStarved := result.EntryLimited && slots < maxDecodeCandidates
+		if issue.limited && !uploadZIPLimit && (byteStarved || slotStarved) && (!w.issue.limited || w.issue.starved) {
+			soloLimits := fileinspect.Limits{
+				MaxBytes: uploadBudget,
+				MaxDepth: responseDecodeMaxDepth - depth,
+			}
+			solo := fileinspect.InspectPrefix(w.ctx, raw, soloLimits, maxDecodeCandidates, extract.MaxExtractDepth)
+			issue.starved = solo.Recognized && solo.Complete
+		}
 		w.issue.record(issue)
 	}
 	return result
@@ -254,7 +269,7 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 				continue
 			}
 			if room <= 0 {
-				w.issue.record(compressionIssue{kind: result.Type, limited: true})
+				w.issue.record(compressionIssue{kind: result.Type, limited: true, starved: usedSlots > 0})
 				return
 			}
 			w.remember(decoded, compressionParent{depth: parent.depth + 1, raw: true})
