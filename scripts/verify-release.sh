@@ -56,7 +56,7 @@ command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 manifest="$dir/release.json"
 [ -s "$manifest" ] && [ -s "$dir/release.json.sig" ] || fail "release.json or release.json.sig is missing for $tag"
 revoked_ids=""
-revoked_lines="$(tr -d '\r' < "$revoked" | sed 's/#.*//' | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
+revoked_lines="$(sed 's/#.*//' "$revoked" | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
 if [ -n "$revoked_lines" ]; then
 	# Same ceiling as internal/release maxRevokedKeys. A longer list is damage,
 	# not a list this checkout can apply.
@@ -82,7 +82,11 @@ unhex() { # portable hex to bytes, without xxd
 	printf '%b' "$out"
 }
 # Bash and some awks drop zero bytes, so they would hide a damaged signature file.
-plain_text() { [ "$(LC_ALL=C tr -d '\011-\015\040-\176' < "$1" | wc -c)" -eq 0 ]; }
+plain_text() {
+	local bad
+	bad="$(LC_ALL=C tr -d '\011-\015\040-\176' < "$1" | wc -c)" || return 1
+	[ "$bad" -eq 0 ]
+}
 is_revoked() {
 	[ -n "$revoked_ids" ] && grep -Fxq -- "$1" <<<"$revoked_ids" && return 0
 	jq -e --arg id "$1" '(.revoked_keys // []) | index($id) != null' "$manifest" >/dev/null 2>&1
@@ -140,9 +144,9 @@ proof="ed25519"
 unchecked=false
 
 # --- ML-DSA-87, required once this checkout lists keys ---
-# Drop CR so a CRLF checkout matches the Go key parser. A trailing comment
-# would hide the CR; an uncommented key line would not, and would look damaged.
-listed="$(tr -d '\r' < "$mldsa_keys" | sed 's/#.*//' | awk 'NF')"
+# Trim surrounding whitespace (including CR on a CRLF checkout) without
+# deleting CR inside a key, matching the Go key parser.
+listed="$(sed 's/#.*//' "$mldsa_keys" | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
 if [ -n "$listed" ]; then
 	stable=""
 	seen_keys=""
@@ -170,13 +174,13 @@ if [ -n "$listed" ]; then
 	# before checking OpenSSL capabilities, so a malformed file never reads as an
 	# old OpenSSL.
 	mldsa_clean="$work/mldsa.lines"
-	tr -d '\r' < "$dir/release.json.mldsa" | awk '
+	awk '
 		{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); lines[NR] = $0 }
 		END {
 			start = 1; while (start <= NR && lines[start] == "") start++
 			end = NR; while (end >= start && lines[end] == "") end--
 			for (i = start; i <= end; i++) print lines[i]
-		}' > "$mldsa_clean"
+		}' "$dir/release.json.mldsa" > "$mldsa_clean"
 	[ -s "$mldsa_clean" ] || fail "release.json.mldsa is empty"
 	line_count="$(wc -l < "$mldsa_clean" | tr -d '[:space:]')"
 	[ "$line_count" -le 4 ] || fail "release.json.mldsa has more than 4 signatures"

@@ -158,6 +158,14 @@ class VerifyRelease(unittest.TestCase):
         # Bash drops zero bytes, so it would never see this one.
         (self.dir / "release.json.sig").write_text(core[:mid] + "\0" + core[mid:])
         self.refused("malformed")
+        # If tr fails inside plain_text, the check must fail closed rather than
+        # treating wc's empty-stdin 0 as valid plain text.
+        bad_bin = self.home / "bad-tr-bin"
+        bad_bin.mkdir(exist_ok=True)
+        bad_tr = bad_bin / "tr"
+        bad_tr.write_text("#!/bin/sh\nexit 1\n")
+        bad_tr.chmod(0o755)
+        self.refused("malformed", PATH=f"{bad_bin}:{os.environ['PATH']}")
         (self.dir / "release.json.sig").unlink()
         self.refused("missing")
         self.refused("Stable release tag", tag="v9.9.9-preview.1")
@@ -181,9 +189,12 @@ class VerifyRelease(unittest.TestCase):
         ):
             revoked_path.write_text(bad)
             self.refused(why)
-        # CRLF in revoked_keys.txt matches the Go parser and still revokes the key.
+        # CRLF in revoked_keys.txt matches the Go parser and still revokes the key;
+        # CR inside a key ID is malformed, matching Go.
         revoked_path.write_bytes(f"{ed_id}\r\n".encode())
         self.refused("withdrawn")
+        revoked_path.write_bytes(f"{ed_id[:12]}\r{ed_id[12:]}\n".encode())
+        self.refused("malformed key ID")
         # 256 is the manifest limit. One more is damage, not a longer list to apply.
         revoked_path.write_text("".join(f"ed25519:{i:064x}\n" for i in range(256)))
         self.ok("--file", self.dir / ARCHIVE)
@@ -399,6 +410,8 @@ class VerifyRelease(unittest.TestCase):
         path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
         path.write_bytes(f"stable {self.pq['public_hex']}\r\n".encode())
         self.ok("--file", self.dir / ARCHIVE, signatures="ed25519 and ml-dsa-87")
+        path.write_bytes(f"stable {self.pq['public_hex'][:10]}\r{self.pq['public_hex'][10:]}\n".encode())
+        self.refused("malformed key")
 
     @unittest.skipUnless(has("ml-dsa-87"), "requires OpenSSL 3.5")
     def test_ml_dsa(self):
@@ -424,6 +437,12 @@ class VerifyRelease(unittest.TestCase):
         self.refused("malformed base64")
         (self.dir / "release.json.mldsa").write_text(old[:90] + "\0" + old[90:])
         self.refused("malformed")
+        # CRLF line endings match Go, while a CR inside the key ID does not.
+        (self.dir / "release.json.mldsa").write_bytes(old.rstrip("\n").encode() + b"\r\n")
+        self.ok("--file", self.dir / ARCHIVE, signatures=both)
+        for pos in (3, 15, old.index(":"), old.index(":", old.index(":") + 1)):
+            (self.dir / "release.json.mldsa").write_bytes((old[:pos] + "\r" + old[pos:]).encode())
+            self.refused("malformed signature line")
         (self.dir / "release.json.mldsa").write_text(old + old)
         self.refused("two signatures from")
         (self.dir / "release.json.mldsa").write_text(old + "junk\n")
