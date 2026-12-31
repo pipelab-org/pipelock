@@ -64,9 +64,9 @@ type trustState struct {
 func (o *Options) trustPath() string { return o.TargetPath + trustSuffix }
 
 // requiresMLDSA reports whether the installed binary was built to require both
-// release signatures. Any non-blank value counts, so a malformed keyring is
-// refused later and never read as "not required".
-func (o *Options) requiresMLDSA() bool { return strings.TrimSpace(o.ReleaseMLDSAKeyringHex) != "" }
+// release signatures. Any value counts, even whitespace, so a malformed keyring
+// is refused later and never read as "not required".
+func (o *Options) requiresMLDSA() bool { return o.ReleaseMLDSAKeyringHex != "" }
 
 // loadTrust reads the saved state. A binary without an ML-DSA keyring neither
 // reads nor writes it, so its behavior is unchanged.

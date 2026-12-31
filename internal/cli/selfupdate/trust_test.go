@@ -117,6 +117,7 @@ func TestRun_DualSignatureFailuresChangeNothing(t *testing.T) {
 		"no ML-DSA signature": {public, nil, nil, ErrSignatureVerify},
 		"untrusted signer":    {public, []*mldsa.PrivateKey{other}, nil, releasetrust.ErrMLDSASignature},
 		"malformed keyring":   {"zz", []*mldsa.PrivateKey{key}, nil, releasetrust.ErrReleaseTrustInput},
+		"blank keyring":       {" ", []*mldsa.PrivateKey{key}, nil, releasetrust.ErrNoReleaseKey},
 		"no Ed25519 keyring":  {public, []*mldsa.PrivateKey{key}, func(o *Options, _ string) { o.ReleaseKeyringHex = " " }, releasetrust.ErrNoReleaseKey},
 		"revoked by saved log": {public, []*mldsa.PrivateKey{key}, func(_ *Options, target string) {
 			writeTrust(t, target, `{"schema":"`+trustSchema+`","revoked_keys":["`+id+`"]}`)
