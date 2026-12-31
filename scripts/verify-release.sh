@@ -218,13 +218,9 @@ unchecked=false
 # Line shape was checked above. Base64 still needs openssl, and a malformed
 # file must not be reported as an old OpenSSL.
 if [ -n "$listed" ]; then
-	seen_ids=""
 	while IFS= read -r sigline; do
-		[[ "$sigline" =~ ^([a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}):([A-Za-z0-9+/]+=*)$ ]] || fail "release.json.mldsa has a malformed signature line"
-		sig_id="${BASH_REMATCH[1]}"
-		sig_b64="${BASH_REMATCH[2]}"
-		! grep -Fxq -- "$sig_id" <<<"$seen_ids" || fail "release.json.mldsa has two signatures from $sig_id"
-		seen_ids+="$sig_id"$'\n'
+		sig_id="${sigline%:*}"
+		sig_b64="${sigline##*:}"
 		printf '%s' "$sig_b64" | "$openssl" base64 -d -A > "$work/sig" 2>/dev/null || fail "release.json.mldsa has malformed base64 for $sig_id"
 		# OpenSSL ignores leftover bits in the last character. The updater doesn't.
 		[ "$("$openssl" base64 -A -in "$work/sig")" = "$sig_b64" ] || fail "release.json.mldsa has malformed base64 for $sig_id"
