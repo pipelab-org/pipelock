@@ -310,6 +310,19 @@ class VerifyRelease(unittest.TestCase):
         )
         self.refused("doesn't trust")
 
+    def test_fields_jq_would_hide_are_refused(self):
+        text = (self.dir / "release.json").read_text().rstrip()
+        self.sign_raw((text + "\n").encode(), self.ed)
+        self.ok("--file", self.dir / ARCHIVE)
+        withdrawn = json.dumps(["ed25519:" + "a" * 64])
+        for odd in (
+            text[:-1].rstrip() + f', "revoked_keys": {withdrawn}, "revoked_keys": []}}\n',
+            "\ufeff" + text + "\n",
+            text.replace('"tag"', '"t\\u0061g"', 1) + "\n",
+        ):
+            self.sign_raw(odd.encode(), self.ed)
+            self.refused("isn't written the way")
+
     def test_an_untrusted_signer_gets_no_benefit_from_odd_json(self):
         # release.json is only read as ours once a trusted key signed it, so the
         # script doesn't repeat every rule the release tool applies to its layout.

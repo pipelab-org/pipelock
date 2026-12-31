@@ -140,6 +140,11 @@ pem 302a300506032b6570032100 "$signer" "$work/ed25519.pem"
 	grep -qi 'signature verif.*fail' "$work/out" || cannot "this openssl can't check an Ed25519 signature; install OpenSSL 3"
 	fail "the Ed25519 release signature is wrong"
 }
+# jq hides a repeated field or a byte order mark, and the updater refuses both.
+# Printing the file again shows whether jq read all of it.
+tr -d '[:space:]' < "$manifest" > "$work/read"
+jq . "$manifest" | tr -d '[:space:]' > "$work/reprinted"
+cmp -s "$work/read" "$work/reprinted" || fail "release.json isn't written the way the release tool writes it"
 proof="ed25519"
 unchecked=false
 
