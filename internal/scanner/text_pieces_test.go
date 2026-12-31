@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
 
 // sectionDense is code that writes text in several encodings, as the tests of a
@@ -638,5 +639,76 @@ func TestCutCompressedCarrierKeepsFullDecodeAllowance(t *testing.T) {
 	}
 	if got := s.ScanBodyFieldForInjection(WithSectionStops(t.Context()), beside); !got.Clean {
 		t.Errorf("piece-cut wording falsely refused clean cut carrier: %+v", got)
+	}
+}
+
+// Section scan contexts must reuse already-read archives from the request's
+// uploadCompression budget without double-charging remaining bytes, and
+// synthetic decoded copies must never mark the request unread or spend its
+// remaining budget on damaged archives.
+func TestSectionUploadCompressionParentAndSyntheticIsolation(t *testing.T) {
+	ctx, unreadReason := WithHTTPUploadCompression(t.Context(), maxDecodeTotalBytes)
+	parent := httpUploadCompressionFrom(ctx)
+	gz45M := gzipSectionTestBytes(t, bytes.Repeat([]byte("hello world "), (4500<<10)/12))
+	key := uploadCompressionRead{digest: sum256String(string(gz45M)), depth: 0}
+
+	// First read (e.g. ScanBodyFieldForDLP) spends ~4.5 MiB of the 8 MiB budget.
+	firstCtx, firstDone := sectionScanContext(ctx)
+	firstRead, _ := httpUploadCompressionFrom(firstCtx).read(firstCtx, key, gz45M, fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}, maxDecodeCandidates)
+	if !firstRead.Recognized || !firstRead.Complete {
+		t.Fatalf("first read failed: %+v", firstRead)
+	}
+	if firstDone() {
+		t.Fatal("first section with recognized archive reported cacheable")
+	}
+	remAfterFirst := parent.remaining
+	if remAfterFirst >= maxDecodeTotalBytes/2 {
+		t.Fatalf("expected remaining < 4 MiB after 4.5 MiB read, got %d", remAfterFirst)
+	}
+
+	// A second section (e.g. ScanJoinedTextForDLP/Injection) reading the exact
+	// same archive must hit parent.reads, succeed despite remaining < 4.5 MiB,
+	// stay non-cacheable, and leave parent.remaining unchanged.
+	secondCtx, secondDone := sectionScanContext(ctx)
+	secondRead, _ := httpUploadCompressionFrom(secondCtx).read(secondCtx, key, gz45M, fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}, maxDecodeCandidates)
+	if !secondRead.Recognized || !secondRead.Complete {
+		t.Fatalf("second section failed to reuse parent read: %+v", secondRead)
+	}
+	if secondDone() {
+		t.Fatal("second section reusing recognized archive reported cacheable")
+	}
+	if parent.remaining != remAfterFirst {
+		t.Fatalf("reused read changed parent.remaining from %d to %d", remAfterFirst, parent.remaining)
+	}
+
+	// A synthetic decoded copy reading a damaged archive (different digest) must
+	// neither set parent.unread nor spend parent.remaining, while still
+	// reporting non-cacheable.
+	damaged := gz45M[:len(gz45M)-16]
+	dmgKey := uploadCompressionRead{digest: sum256String(string(damaged)), depth: 0}
+	synCtx, synDone := syntheticSectionScanContext(ctx)
+	synRead, _ := httpUploadCompressionFrom(synCtx).read(synCtx, dmgKey, damaged, fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}, maxDecodeCandidates)
+	if !synRead.Recognized || synRead.Complete {
+		t.Fatalf("expected damaged gzip to be recognized and incomplete: %+v", synRead)
+	}
+	if synDone() {
+		t.Fatal("synthetic section with damaged archive reported cacheable")
+	}
+	if got := unreadReason(); got != "" {
+		t.Fatalf("synthetic section leaked unread reason onto parent: %q", got)
+	}
+	if parent.remaining != remAfterFirst {
+		t.Fatalf("synthetic section spent parent.remaining: got %d, want %d", parent.remaining, remAfterFirst)
+	}
+
+	// adopt on a child uploadCompression must still reject keys booked as
+	// recognized on parent.
+	childCtx, _ := sectionScanContext(ctx)
+	child := httpUploadCompressionFrom(childCtx)
+	proof := &uploadCompression{reads: map[uploadCompressionRead]fileinspect.Result{
+		key: {ReadBytes: 128, Recognized: false},
+	}}
+	if child.adopt(proof) {
+		t.Fatal("child.adopt accepted a key already recognized on parent")
 	}
 }

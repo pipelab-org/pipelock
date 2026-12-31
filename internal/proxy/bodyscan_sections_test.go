@@ -788,3 +788,89 @@ func TestConversationCarrierPrefixDoesNotSwallowTrailingText(t *testing.T) {
 		t.Fatalf("encrypted zip was not refused: clean=%v file=%q dlp=%v", got.Clean, got.FileInspectionIncomplete, dlpMatchNames(got.DLPMatches))
 	}
 }
+
+// A legitimate 4.5 MiB uncompressed gzip in a >128 KiB conversation fits inside
+// the 8 MiB upload compression budget. Sectioned joined scans must reuse the
+// request's prior read instead of re-reading against the reduced remaining
+// budget, and synthetic decoded copies (form '+' -> ' ' or UTF-7) must not
+// burn the shared budget on damaged copies. Two distinct 4.5 MiB gzips (9 MiB
+// total) must still refuse.
+func TestConversationLargeArchiveReusesUploadCompressionBudget(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	on := true
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	gzipB64 := func(seed byte) string {
+		var payload bytes.Buffer
+		payload.Grow(4500<<10 + 64)
+		for payload.Len() < 4500<<10 {
+			payload.WriteString("hello world ")
+		}
+		tail := make([]byte, 64)
+		state := uint32(seed) + 1
+		for i := range tail {
+			state = state*1664525 + 1013904223
+			tail[i] = byte(state >> 24)
+		}
+		payload.Write(tail)
+		var gz bytes.Buffer
+		w := gzip.NewWriter(&gz)
+		if _, err := w.Write(payload.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(gz.Bytes())
+	}
+
+	words := strings.Repeat("alpha bravo charlie delta echo foxtrot golf hotel india ", (80<<10)/56+1)[:80<<10]
+	archiveA := gzipB64(1)
+	archiveB := gzipB64(2)
+
+	jsonMsgs := func(parts ...string) []byte {
+		msgs := make([]map[string]string, len(parts))
+		for i, p := range parts {
+			msgs[i] = map[string]string{"role": "user", "content": p}
+		}
+		body, err := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	scan := func(ct string, body []byte) BodyScanResult {
+		_, got := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: bytes.NewReader(body), ContentType: ct, MaxBytes: 16 << 20,
+			Scanner: sc, Action: config.ActionBlock, Host: "api.vendor.example", Path: "/v1", Method: http.MethodPost,
+		})
+		return got
+	}
+
+	for name, tc := range map[string]struct {
+		ct   string
+		body []byte
+	}{
+		"plain conversation": {contentTypeJSON, jsonMsgs(words, archiveA, words)},
+		"form copy":          {contentTypeJSON, jsonMsgs(words+" %20 a+b ", archiveA, words)},
+		"utf7 copy":          {contentTypeJSON, jsonMsgs(words+" +ACA- ", archiveA, words)},
+		"text plain form":    {"text/plain", []byte(words + " %20 a+b \n" + archiveA + "\n" + words)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := scan(tc.ct, tc.body)
+			if !got.Clean || got.FileInspectionIncomplete != "" || got.ScanError != "" {
+				t.Fatalf("%s falsely refused: clean=%v dlp=%v inj=%v file=%q err=%q", name, got.Clean, dlpMatchNames(got.DLPMatches), got.InjectionMatches, got.FileInspectionIncomplete, got.ScanError)
+			}
+		})
+	}
+
+	t.Run("two distinct 4.5 MiB archives exceed 8 MiB budget", func(t *testing.T) {
+		got := scan(contentTypeJSON, jsonMsgs(words, archiveA, archiveB, words))
+		if got.Clean {
+			t.Fatalf("two distinct 4.5 MiB archives (9 MiB > 8 MiB) passed clean")
+		}
+	})
+}

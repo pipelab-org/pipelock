@@ -384,21 +384,41 @@ func sectionScanContext(ctx context.Context) (scan context.Context, done func() 
 		return touchCtx, func() bool { return !touched.Load() }
 	}
 	parent.mu.Lock()
-	own := &uploadCompression{remaining: parent.remaining}
+	own := &uploadCompression{parent: parent, remaining: parent.remaining}
 	parent.mu.Unlock()
 	return context.WithValue(ctx, uploadCompressionKey{}, own), func() bool { return parent.include(own) }
 }
 
-// forgetUnread drops an incomplete-file mark on this budget. A decoded copy can
-// damage an archive and then ignore that report; the mark must not refuse the
-// request, because the text itself answers for its files.
-func (u *uploadCompression) forgetUnread() {
-	if u == nil {
-		return
+// syntheticSectionScanContext isolates a synthetic decoded copy's compression
+// reads from the request budget. The copy stays bounded by the remaining
+// allowance and never caches compression-dependent results, while damaged copies
+// neither mark the request unread nor spend the upload budget reserved for real
+// files.
+func syntheticSectionScanContext(ctx context.Context) (scan context.Context, done func() bool) {
+	ctx = context.WithValue(ctx, compressionSourceKey{}, (*compressionSourceRef)(nil))
+	parent := httpUploadCompressionFrom(ctx)
+	if parent == nil {
+		touchCtx, touched := withCleanScanCompressionObserver(ctx)
+		return touchCtx, func() bool { return !touched.Load() }
 	}
+	parent.mu.Lock()
+	own := &uploadCompression{parent: parent, remaining: parent.remaining}
+	parent.mu.Unlock()
+	return context.WithValue(ctx, uploadCompressionKey{}, own), own.hasNoReads
+}
+
+func (u *uploadCompression) hasNoReads() bool {
 	u.mu.Lock()
-	u.unread = compressionIssue{}
-	u.mu.Unlock()
+	defer u.mu.Unlock()
+	if u.unread.kind != "" {
+		return false
+	}
+	for _, read := range u.reads {
+		if read.Recognized {
+			return false
+		}
+	}
+	return true
 }
 
 // include books a section's reads of compressed files. It reports whether there
@@ -722,7 +742,13 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				return r, false // the whole text answers for the cut carrier
 			}
 		}
-		scanCtx, done := sectionScanContext(ctx)
+		var scanCtx context.Context
+		var done func() bool
+		if whole.syntheticDecoded {
+			scanCtx, done = syntheticSectionScanContext(ctx)
+		} else {
+			scanCtx, done = sectionScanContext(ctx)
+		}
 		text, cards := "", ""
 		if asText {
 			text = part
@@ -731,12 +757,6 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			cards = part
 		}
 		r := s.scanTextDLPViews(scanCtx, text, cards, opts)
-		if whole.syntheticDecoded {
-			// A decoded copy can damage an archive and record it as unreadable
-			// without a finding. The text itself answers for its files, so that
-			// mark must not reach the request.
-			httpUploadCompressionFrom(scanCtx).forgetUnread()
-		}
 		own := done()
 		if whole.syntheticDecoded && slices.ContainsFunc(r.Matches, isUnreadableFile) {
 			r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), isUnreadableFile)
@@ -1134,11 +1154,14 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 				return mergeInjectionSections(parts), false
 			}
 		}
-		scanCtx, done := sectionScanContext(ctx)
-		r := s.ScanResponseOutbound(scanCtx, part)
+		var scanCtx context.Context
+		var done func() bool
 		if whole.syntheticDecoded {
-			httpUploadCompressionFrom(scanCtx).forgetUnread()
+			scanCtx, done = syntheticSectionScanContext(ctx)
+		} else {
+			scanCtx, done = sectionScanContext(ctx)
 		}
+		r := s.ScanResponseOutbound(scanCtx, part)
 		own := done()
 		if whole.syntheticDecoded && isUnreadableFileError(r) {
 			r, own = foundBeforeLimit(r), false

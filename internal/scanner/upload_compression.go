@@ -21,6 +21,7 @@ type uploadCompressionRead struct {
 
 type uploadCompression struct {
 	mu        sync.Mutex
+	parent    *uploadCompression
 	reads     map[uploadCompressionRead]fileinspect.Result
 	remaining int
 	unread    compressionIssue
@@ -50,10 +51,37 @@ func isUploadZIPLimit(r fileinspect.Result) bool {
 	return r.Recognized && !r.Complete && r.Limited && !r.EntryLimited && strings.HasSuffix(r.Type, "ZIP")
 }
 
+func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (fileinspect.Result, bool) {
+	if read, ok := u.reads[key]; ok {
+		return read, true
+	}
+	for p := u.parent; p != nil; p = p.parent {
+		p.mu.Lock()
+		read, ok := p.reads[key]
+		p.mu.Unlock()
+		if ok {
+			return read, true
+		}
+	}
+	return fileinspect.Result{}, false
+}
+
 func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if read, ok := u.reads[key]; ok {
+	read, ok := u.reads[key]
+	if !ok {
+		if inherited, found := u.lookupLocked(key); found {
+			read, ok = inherited, true
+			if len(u.reads) < maxDecodeCandidates {
+				if u.reads == nil {
+					u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+				}
+				u.reads[key] = read
+			}
+		}
+	}
+	if ok {
 		if read.ReadBytes > limits.MaxBytes {
 			kind := read.Type
 			if kind == "" {
@@ -79,7 +107,7 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}, false
 	}
 	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining))
-	read := fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)
+	read = fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)
 	u.remaining -= read.ReadBytes
 	if ctx.Err() != nil {
 		return read, false
@@ -112,7 +140,7 @@ func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 		if read.Recognized {
 			return false
 		}
-		booked, known := u.reads[key]
+		booked, known := u.lookupLocked(key)
 		if known && (booked.Recognized || booked.Limited) {
 			return false // the scan would refuse by that read
 		}
