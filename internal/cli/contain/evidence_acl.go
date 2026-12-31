@@ -141,11 +141,13 @@ func stepGrantEvidenceACLs() step {
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			granted = nil
 			inventoryWritten = false
+			attempt = evidenceACLInventory{}
 			priorInventory = evidenceACLInventory{}
 			priorLogs = nil
 			priorInventoryExisted = false
 			priorTraversal = false
 			env.evidenceACLPreexisting = false
+			env.evidenceACLConfirmAttempted = false
 			env.logRestoreFailed = false
 			operator, ok := resolveEvidenceOperator(env)
 			if !ok {
@@ -272,6 +274,7 @@ func stepGrantEvidenceACLs() step {
 				slices.Equal(diskInventory.Dirs, inventory.Dirs) &&
 				diskInventory.PendingLogGrant == inventory.PendingLogGrant &&
 				diskInventory.Replacing == inventory.Replacing {
+				attempt = inventory
 				return true, nil
 			}
 			if err := writeEvidenceACLInventory(env, inventory); err != nil {
@@ -287,15 +290,16 @@ func stepGrantEvidenceACLs() step {
 			}
 			// Restore the previous operator even if removing the new grant fails.
 			// Keep the current inventory on any error: a new ACL may still exist.
-			var rollbackErr error
-			if inventoryWritten {
+			var markerErr error
+			if env.evidenceACLConfirmAttempted && (attempt.PendingLogGrant || attempt.Replacing != "") {
 				// Confirmation can clear the markers and still report an error.
-				// A retry needs them if any of the cleanup below fails.
-				rollbackErr = replaceEvidenceACLInventory(env, attempt)
+				// Put them back before changing ACLs so an interrupted or failed
+				// undo still leaves the recovery markers on disk.
+				markerErr = replaceEvidenceACLInventory(env, attempt)
 			}
-			rollbackErr = errors.Join(rollbackErr, priorLogs.restore(ctx, env))
+			aclErr := priorLogs.restore(ctx, env)
 			if !env.evidenceACLPreexisting {
-				rollbackErr = errors.Join(rollbackErr, revokeEvidenceACLDirs(ctx, env, *granted))
+				aclErr = errors.Join(aclErr, revokeEvidenceACLDirs(ctx, env, *granted))
 			}
 			if !env.evidenceACLPreexisting && priorTraversal && len(priorInventory.Dirs) > 0 {
 				var existingDirs []string
@@ -308,28 +312,32 @@ func stepGrantEvidenceACLs() step {
 					if _, err := env.stat(dir); err == nil {
 						existingDirs = append(existingDirs, dir)
 					} else if !errors.Is(err, os.ErrNotExist) {
-						rollbackErr = errors.Join(rollbackErr, fmt.Errorf("stat prior evidence dir %s: %w", dir, err))
+						aclErr = errors.Join(aclErr, fmt.Errorf("stat prior evidence dir %s: %w", dir, err))
 					}
 				}
 				if err := runWorkspaceCommands(ctx, env, evidenceACLCommands(priorInventory.Operator, env.dataDir, existingDirs)); err != nil {
-					rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore prior evidence ACLs: %w", err))
+					aclErr = errors.Join(aclErr, fmt.Errorf("restore prior evidence ACLs: %w", err))
 				}
 			}
-			if rollbackErr != nil || env.logRestoreFailed {
+			if aclErr != nil || env.logRestoreFailed {
 				// The readiness step reports the original log restoration error.
 				// Keep the cleanup inventory if any part of that grant may remain.
-				return rollbackErr
+				return errors.Join(markerErr, aclErr)
 			}
 			if !inventoryWritten {
-				// backupAndWrite restored a failed write inline (or recorded it
-				// for retry), so there is no successful inventory to undo here.
-				return nil
+				// Either apply reused a matching on-disk inventory (whose
+				// markers were restored above without touching .bak) or
+				// backupAndWrite already restored a failed write inline.
+				return markerErr
 			}
+			var invErr error
 			if priorInventoryExisted {
-				return restoreBackup(env, env.evidenceACLInvPath)
+				invErr = restoreBackup(env, env.evidenceACLInvPath)
+			} else if err := env.removeFile(env.evidenceACLInvPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				invErr = fmt.Errorf("remove evidence ACL inventory: %w", err)
 			}
-			if err := env.removeFile(env.evidenceACLInvPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove evidence ACL inventory: %w", err)
+			if invErr != nil {
+				return errors.Join(markerErr, invErr)
 			}
 			return nil
 		},
@@ -577,5 +585,6 @@ func confirmEvidenceACLInventory(env *installEnv) error {
 	}
 	inv.PendingLogGrant = false
 	inv.Replacing = ""
+	env.evidenceACLConfirmAttempted = true
 	return replaceEvidenceACLInventory(env, inv)
 }

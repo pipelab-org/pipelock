@@ -865,6 +865,193 @@ func TestOperatorLogConfirmationErrorKeepsMarkers(t *testing.T) {
 	}
 }
 
+func TestOperatorLogPendingRetryConfirmationErrorKeepsMarker(t *testing.T) {
+	const priorBackupOp = "60122"
+	for _, tc := range []struct {
+		name           string
+		failLogRestore bool
+	}{
+		{name: "incomplete log restore keeps pending marker and clears on no-flag retry", failLogRestore: true},
+		{name: "clean log restore keeps pending marker without restoring unrelated backup", failLogRestore: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			runCmd := func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == "sudo" {
+					return "", 0, nil
+				}
+				return realRunCommand(ctx, name, args...)
+			}
+			env.runCmd = runCmd
+			env.lookupUser = numericUsers(env.lookupUser, testLogReader, priorBackupOp)
+
+			// Seed an unrelated .bak and a matching pending inventory on disk
+			// (e.g. a prior killed --grant-operator-log-read attempt), so the
+			// retry takes the diskInventory == inventory early-return path.
+			logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+testLogReader+":--x")
+			if err := writeEvidenceACLInventory(env, evidenceACLInventory{
+				Operator: priorBackupOp,
+				Dirs:     []string{env.recorderDir()},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeEvidenceACLInventory(env, evidenceACLInventory{
+				Operator:        testLogReader,
+				Dirs:            env.evidenceACLDirs(),
+				PendingLogGrant: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			bakBefore, err := os.ReadFile(env.evidenceACLInvPath + ".bak")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			env.operatorUser, env.grantOperatorLogRead = testLogReader, true
+			retry := stepGrantEvidenceACLs()
+			if _, err := retry.apply(t.Context(), env); err != nil {
+				t.Fatalf("retry apply: %v", err)
+			}
+			writeFile := env.writeFile
+			syncErr := errors.New("directory sync failed")
+			restoreErr := errors.New("log restore failed")
+			env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+				if path == env.evidenceACLInvPath {
+					if tc.failLogRestore {
+						env.runViewerACL = func(context.Context, *os.File, string, ...string) (string, int, error) {
+							return "", 1, restoreErr
+						}
+					}
+					return errors.Join(writeFile(path, data, mode), syncErr)
+				}
+				return writeFile(path, data, mode)
+			}
+			err = finishOperatorLogGrant(t.Context(), env)
+			if !errors.Is(err, syncErr) {
+				t.Fatalf("expected confirmation sync error: %v", err)
+			}
+			if tc.failLogRestore && !errors.Is(err, restoreErr) {
+				t.Fatalf("expected log restore error: %v", err)
+			}
+			env.writeFile, env.runViewerACL = writeFile, runViewerACLCommand
+			if err := retry.undo(t.Context(), env); err != nil {
+				t.Fatalf("retry undo: %v", err)
+			}
+
+			invAfterUndo, err := loadEvidenceACLInventory(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !invAfterUndo.PendingLogGrant || invAfterUndo.Operator != testLogReader {
+				t.Fatalf("undo lost pending marker on disk: %+v", invAfterUndo)
+			}
+			bakAfter, err := os.ReadFile(env.evidenceACLInvPath + ".bak")
+			if err != nil {
+				t.Fatalf("undo removed unrelated backup: %v", err)
+			}
+			if string(bakAfter) != string(bakBefore) {
+				t.Fatalf("undo altered unrelated backup: got %q want %q", bakAfter, bakBefore)
+			}
+
+			// A subsequent repair without --grant-operator-log-read must clear
+			// any leftover log ACLs and keep recorder access for the operator.
+			env.grantOperatorLogRead = false
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatalf("no-flag repair apply: %v", err)
+			}
+			if err := confirmEvidenceACLInventory(env); err != nil {
+				t.Fatalf("no-flag repair confirm: %v", err)
+			}
+			for _, path := range []string{env.logsDir(), env.serviceAuditLog} {
+				if got := currentLogACL(t, path); strings.Contains(got, "user:"+testLogReader+":") {
+					t.Errorf("no-flag repair left unconsented log access on %s: %s", path, got)
+				}
+			}
+			if got := currentLogACL(t, env.dataDir); !strings.Contains(got, "user:"+testLogReader+":--x") {
+				t.Errorf("no-flag repair removed recorder traversal: %s", got)
+			}
+		})
+	}
+}
+
+func TestOperatorLogCleanUndoPreservesCommittedGrantOnWriteError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		afterConfirm bool
+	}{
+		{name: "failure before confirmation skips redundant inventory rewrite", afterConfirm: false},
+		{name: "confirmation write error still restores backup after clean log undo", afterConfirm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			runCmd := func(ctx context.Context, name string, args ...string) (string, int, error) {
+				if name == "sudo" {
+					return "", 0, nil
+				}
+				return realRunCommand(ctx, name, args...)
+			}
+			env.runCmd = runCmd
+			env.lookupUser = numericUsers(env.lookupUser, testLogReader)
+
+			// Establish a committed log grant for the operator.
+			env.operatorUser, env.grantOperatorLogRead = testLogReader, true
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if err := finishOperatorLogGrant(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+
+			// Rerun with --grant-operator-log-read; undo encounters a writeFile error
+			// (such as ENOSPC or directory sync failure) where rename still succeeds.
+			regrant := stepGrantEvidenceACLs()
+			if _, err := regrant.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			writeFile := env.writeFile
+			writeErr := errors.New("inventory write failed")
+			undoWriteCalls := 0
+			if tc.afterConfirm {
+				env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+					return errors.Join(writeFile(path, data, mode), writeErr)
+				}
+				if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, writeErr) {
+					t.Fatalf("expected confirmation write error: %v", err)
+				}
+			} else {
+				env.writeFile = func(string, []byte, os.FileMode) error {
+					undoWriteCalls++
+					return writeErr
+				}
+			}
+			if err := regrant.undo(t.Context(), env); err != nil {
+				t.Fatalf("expected clean undo via backup restore, got: %v", err)
+			}
+			env.writeFile = writeFile
+			if !tc.afterConfirm && undoWriteCalls != 0 {
+				t.Fatalf("undo before confirmation rewrote inventory %d time(s)", undoWriteCalls)
+			}
+
+			invAfterUndo, err := loadEvidenceACLInventory(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if invAfterUndo.PendingLogGrant {
+				t.Fatalf("clean undo left PendingLogGrant set: %+v", invAfterUndo)
+			}
+
+			// Next repair without the flag must keep the operator's committed log grant.
+			env.grantOperatorLogRead = false
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if got := currentLogACL(t, env.serviceAuditLog); !strings.Contains(got, "user:"+testLogReader+":r--") {
+				t.Errorf("no-flag repair lost committed log grant: %s", got)
+			}
+		})
+	}
+}
+
 func numericUsers(lookup func(string) (*user.User, error), names ...string) func(string) (*user.User, error) {
 	return func(name string) (*user.User, error) {
 		if slices.Contains(names, name) {
