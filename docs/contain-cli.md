@@ -825,6 +825,8 @@ sudo pipelock contain add-tool claude
 
 Drops `/usr/local/bin/plk-claude`, records the wrapper in `/etc/pipelock/contain/wrappers.json`, and adds the tool to `/etc/pipelock/contain/tools.list`.
 
+`add-tool` checks execute permission as the agent without running the program. During a repair, setup also checks whether that account can run at least one listed tool. On a fresh install, setup estimates access before creating the account and checks again as the new user before writing the list. Run the preview as root for a definite answer.
+
 Flags:
 
 | Flag | Default | Purpose |
@@ -834,13 +836,15 @@ Flags:
 
 ## `pipelock contain grant-workspace`
 
-Grants `pipelock-agent` access to one project directory after containment is installed. This is the normal fix for a contained tool that launches correctly through `plk-*` but cannot read or edit the operator's repo.
+Grants `pipelock-agent` access to one directory after containment is installed. For example, a tool might need read access to incoming orders and write access to a separate drafts directory. Grant each directory the access the job needs.
 
 ```bash
 sudo pipelock contain grant-workspace /home/alice/src/my-project
 ```
 
 By default the command grants execute-only traversal on parent directories and read-only access inside the workspace. Use `--mode read-write` only when the contained agent should edit files in place.
+
+Use `sudo pipelock contain verify --workspace /home/alice/src/my-project` to check access. The `workspace_access` result checks read and directory traversal permissions, including named access control list (ACL) grants. It doesn't test writing. If the access check itself fails, check that `sudo` can run `/bin/bash` as the agent before changing file permissions.
 
 ```bash
 sudo pipelock contain grant-workspace /home/alice/src/my-project --mode read-write

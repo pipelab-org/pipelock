@@ -269,9 +269,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 // deferred only when a sudo secure_path directory cannot be searched; a
 // command absent from both is refused. The privileged install repeats a
 // deferred check. A root dry run refuses every failure.
-func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
+func dryRunHostPreflight(ctx context.Context, env *installEnv, opts installOpts) error {
 	root := installEnvIsRoot(env)
-	for _, check := range hostPreflightChecks(env, opts) {
+	for _, check := range hostPreflightChecks(ctx, env, opts) {
 		err := check()
 		if err == nil {
 			continue
@@ -1009,7 +1009,7 @@ func stepWriteToolsList() step {
 	return step{
 		name: "write-tools-list",
 		desc: "write /etc/pipelock/contain/tools.list (plk-launch runtime allow-list)",
-		apply: func(_ context.Context, env *installEnv) (bool, error) {
+		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			// /etc/pipelock/contain must be traversable by pipelock-agent so the
 			// wrapper can open tools.list. The file itself is world-readable
 			// (modeAllowListReadable); mutation is gated by directory write
@@ -1020,7 +1020,7 @@ func stepWriteToolsList() step {
 			if err := env.chmod(filepath.Dir(env.toolsListPath), modeDirTraversable); err != nil {
 				return false, fmt.Errorf("chmod %s: %w", filepath.Dir(env.toolsListPath), err)
 			}
-			plan, err := plannedToolsList(env)
+			plan, err := plannedToolsList(ctx, env, false)
 			if err != nil {
 				return false, err
 			}
@@ -1048,9 +1048,9 @@ type toolsListPlan struct {
 // plannedToolsList computes the allow-list stepWriteToolsList writes: the
 // existing tools.list (parsed, so a malformed file fails here) merged with the
 // default tools pipelock-agent can execute. It fails unless at least one entry
-// is runnable. Preflight and the write step share it, so a host the write step
-// would refuse is refused before any step mutates it.
-func plannedToolsList(env *installEnv) (toolsListPlan, error) {
+// is runnable. Only preflight can estimate access before account creation.
+// The write step must check the actual account.
+func plannedToolsList(ctx context.Context, env *installEnv, preflight bool) (toolsListPlan, error) {
 	env.toolCheckDenied = false
 	defaults := resolvableDefaultToolEntries(env)
 	existing, err := readToolsList(env)
@@ -1065,17 +1065,33 @@ func plannedToolsList(env *installEnv) (toolsListPlan, error) {
 	if existed {
 		plan.entries, plan.changed = mergeDefaultToolEntries(existing, defaults)
 	}
+	creating := false
+	if preflight && env.toolCanExecute == nil {
+		_, err := env.lookupUser(env.agentUserName)
+		creating = errors.As(err, new(user.UnknownUserError))
+		if err != nil && !creating {
+			return toolsListPlan{}, fmt.Errorf("look up %s: %w", env.agentUserName, err)
+		}
+	}
 	// plk-launch uses the first line whose name matches, so only the first
 	// entry for each name decides whether that tool can launch.
+	var checkErr error
 	seen := make(map[string]bool, len(plan.entries))
 	for _, e := range plan.entries {
 		if seen[e.name] {
 			continue
 		}
 		seen[e.name] = true
-		if toolsListEntryRunnable(env, e) {
+		ok, err := toolsListEntryRunnable(ctx, env, e, creating)
+		if err != nil && checkErr == nil {
+			checkErr = fmt.Errorf("check tool %q: %w", e.name, err)
+		}
+		if ok {
 			return plan, nil
 		}
+	}
+	if checkErr != nil {
+		return toolsListPlan{}, checkErr
 	}
 	return toolsListPlan{}, noAgentToolsError(env)
 }
@@ -1089,8 +1105,8 @@ func toolsListModeCurrent(env *installEnv) bool {
 }
 
 // agentToolsPrereq is the preflight form of plannedToolsList.
-func agentToolsPrereq(env *installEnv) error {
-	_, err := plannedToolsList(env)
+func agentToolsPrereq(ctx context.Context, env *installEnv) error {
+	_, err := plannedToolsList(ctx, env, true)
 	return err
 }
 
@@ -1098,19 +1114,48 @@ func agentToolsPrereq(env *installEnv) error {
 // pipelock-agent: a pinned target, or the path an unpinned name resolves to in
 // pipelock-agent PATH, must be a regular file pipelock-agent can execute and
 // reach through directories it can search.
-func toolsListEntryRunnable(env *installEnv, e toolsListEntry) bool {
+func toolsListEntryRunnable(ctx context.Context, env *installEnv, e toolsListEntry, creating bool) (bool, error) {
 	target := e.target
 	if target == "" {
 		resolved, ok := resolveToolInAgentPath(env, e.name)
 		if !ok {
-			return false
+			return false, nil
 		}
 		target = resolved
 	}
 	if env.toolCanExecute != nil {
-		return env.toolCanExecute(target)
+		return env.toolCanExecute(target), nil
 	}
-	return agentCanExecute(env, target)
+	if !filepath.IsAbs(target) {
+		return false, nil
+	}
+	if creating {
+		return agentCanExecute(env, target), nil
+	}
+	if !installEnvIsRoot(env) {
+		// A preview must never ask sudo to switch accounts. Mode bits
+		// cannot prove or rule out an existing account's ACL permissions.
+		if !agentCanExecute(env, target) {
+			info, statErr := env.stat(target)
+			noteToolCheckDenied(env, statErr)
+			if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+				return false, nil
+			}
+		}
+		return false, fmt.Errorf("checking execution as %s requires a privileged preview: %w", env.agentUserName, fs.ErrPermission)
+	}
+	out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-fx", target)
+	if err != nil {
+		return false, err
+	}
+	switch code {
+	case 0:
+		return true, nil
+	case agentPathDenied:
+		return false, nil
+	default:
+		return false, errors.New(agentPathFailure(code, out))
+	}
 }
 
 // agentIdentity is the uid and group set execute permission is judged against.
@@ -1456,8 +1501,8 @@ func stepPreflight(opts installOpts) step {
 	return step{
 		name: "preflight",
 		desc: "preflight: required binaries present (useradd / systemctl / visudo / sudo / setfacl / certutil) and an agent tool to allow-list",
-		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			for _, check := range hostPreflightChecks(env, opts) {
+		apply: func(ctx context.Context, env *installEnv) (bool, error) {
+			for _, check := range hostPreflightChecks(ctx, env, opts) {
 				if err := check(); err != nil {
 					return false, err
 				}
@@ -1472,7 +1517,7 @@ func stepPreflight(opts installOpts) step {
 // hostPreflightChecks lists the step-1 checks in order. Each is independent,
 // so a dry run can defer one it cannot resolve and still run the rest; the
 // install itself stops at the first failure.
-func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
+func hostPreflightChecks(ctx context.Context, env *installEnv, opts installOpts) []func() error {
 	// Config promotion checks every parent, even for an existing directory.
 	// Refuse the same layout before account setup and before a preview can
 	// defer service validation. Only an unprivileged preview can defer EACCES.
@@ -1514,7 +1559,7 @@ func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
 			}
 			return nil
 		},
-		func() error { return agentToolsPrereq(env) },
+		func() error { return agentToolsPrereq(ctx, env) },
 		func() error {
 			configPath := managedPipelockConfigPath(env)
 			if opts.configSource != "" {

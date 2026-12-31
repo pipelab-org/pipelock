@@ -539,18 +539,18 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 		if skipped != "" {
 			continue
 		}
-		args := []string{"-n", "-u", env.agentUserName, "--", "test", "-r", clean}
+		mode := "-r"
 		if info.IsDir() {
-			args = []string{"-n", "-u", env.agentUserName, "--", "test", "-r", clean, "-a", "-x", clean}
+			mode = "-rx"
 			// The credential guard deliberately cuts its config roots back to
 			// traverse-only so the agent can reach granted subpaths but never
 			// list the directory holding credential files. Requiring read there
 			// would fail every install and name a remedy the guard reverts.
 			if guardedRoots[clean] {
-				args = []string{"-n", "-u", env.agentUserName, "--", "test", "-x", clean}
+				mode = "-x"
 			}
 		}
-		out, code, err := env.runCmd(ctx, "sudo", args...)
+		out, code, err := runAgentPathTest(ctx, env.runCmd, env.agentUserName, mode, clean)
 		if err != nil {
 			bad = append(bad, fmt.Sprintf("%s check failed: %v", clean, err))
 			continue
@@ -566,6 +566,14 @@ func probeWorkspaceAccess(ctx context.Context, env *probeEnv) (string, string) {
 		if code != 0 {
 			if isSudoRSRefusal(out, code) {
 				bad = append(bad, clean+": "+sudoCheckRefused)
+				continue
+			}
+			if code != agentPathDenied {
+				bad = append(bad, clean+": "+agentPathFailure(code, out))
+				continue
+			}
+			if !info.IsDir() {
+				bad = append(bad, fmt.Sprintf("%s is not readable by %s. Check file permissions and access to the parent directories", clean, env.agentUserName))
 				continue
 			}
 			reason := oneLine(out)
@@ -598,8 +606,7 @@ func pathCheckResult(bad []string, skipped, passed string) (string, string) {
 	return statusPass, passed
 }
 
-// diagnoseWorkspaceACLCause explains WHY a workspace-access check failed with
-// no output of its own (POSIX `test` prints nothing on a permission denial).
+// diagnoseWorkspaceACLCause explains a silent workspace directory denial.
 // It reads the real ACL via `getfacl` and distinguishes the two drift shapes
 // seen live: a directory mask reset by a later chmod that silently caps an
 // otherwise-correct grant ("#effective:" suffix on the entry), versus a grant
@@ -719,7 +726,7 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 			continue
 		}
 
-		out, code, runErr := env.runCmd(ctx, "sudo", "-n", "-u", env.agentUserName, "--", "test", "-x", target)
+		out, code, runErr := runAgentPathTest(ctx, env.runCmd, env.agentUserName, "-x", target)
 		if runErr != nil {
 			skipped = fmt.Sprintf("could not verify %s as %s: %v", target, env.agentUserName, runErr)
 			continue
@@ -737,8 +744,12 @@ func probeListedToolTargets(ctx context.Context, env *probeEnv) (string, string)
 				bad = append(bad, target+": "+sudoCheckRefused)
 				continue
 			}
-			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s: %s",
-				entry.name, target, env.agentUserName, oneLine(out)))
+			if code != agentPathDenied {
+				bad = append(bad, target+": "+agentPathFailure(code, out))
+				continue
+			}
+			bad = append(bad, fmt.Sprintf("%s target %s is not executable/traversable by %s",
+				entry.name, target, env.agentUserName))
 		}
 	}
 	return pathCheckResult(bad, skipped, fmt.Sprintf("%d allow-listed tool target(s) resolvable via %s", len(entries), agentPath))
@@ -4101,10 +4112,10 @@ const sudoCheckRefused = "sudo -n refused this check. Ask an administrator to ru
 
 var errVerifySudoRefused = errors.New("sudo -n refused verification check")
 
-// sudo forwards the command's exit code and can print a warning even when
-// test(1) ran and returned 1 silently. Only use the explicit sudo-rs denial
-// for advice. Keep its original fail/unknown outcome separate from the
-// classic refusals that can skip a probe.
+// sudo forwards the command's exit code and can print a warning even
+// when the check ran. Only use the explicit sudo-rs denial for advice.
+// Keep its fail/unknown outcome separate from classic refusals that can
+// skip a probe.
 func isSudoRSRefusal(out string, code int) bool {
 	if code != 1 {
 		return false
