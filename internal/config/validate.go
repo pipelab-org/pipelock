@@ -5685,6 +5685,14 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 		}
 		c.FlightRecorder.PostureSignerPublicKey = append([]byte(nil), publicKey...)
 	}
+	if pin := c.FlightRecorder.PostureSignerMLDSAKey; pin != "" {
+		if !c.FlightRecorder.RequireContainmentEvidence {
+			return errors.New("flight_recorder.posture_signer_mldsa_public_key requires flight_recorder.require_containment_evidence")
+		}
+		if _, err := pqsig.ParsePublicKey(pin); err != nil {
+			return fmt.Errorf("flight_recorder.posture_signer_mldsa_public_key: %w", err)
+		}
+	}
 	if !c.FlightRecorder.Enabled {
 		return nil
 	}

@@ -23,12 +23,14 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 type fleetCompareOptions struct {
 	historyApproval, historyKeyring                     string
 	report, reportKey, recorderDir, recorderKey         string
+	reportMLDSAPin                                      string
 	orgID, fleetID, instanceID, session, licenseCRLFile string
 }
 
@@ -68,6 +70,10 @@ It returns nonzero on differences, an unproven local end or invalid inputs.`,
 			maxReceiptInventoryBytes>>20, clientHTTPTimeout),
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// An empty pin, as from an unset shell variable, must not turn the check off.
+			if cmd.Flags().Changed(signedexport.PinFlag) && opts.reportMLDSAPin == "" {
+				return fmt.Errorf("--%s requires a public key", signedexport.PinFlag)
+			}
 			if _, err := license.VerifyFleetWithOptions(license.FleetVerifyInputs{CRLFile: effectiveLicenseCRLFile(opts.licenseCRLFile)}); err != nil {
 				return err
 			}
@@ -79,6 +85,7 @@ It returns nonzero on differences, an unproven local end or invalid inputs.`,
 	f.StringVar(&opts.historyKeyring, "history-keyring", "", "separate offline queue keyring for the approved files")
 	f.StringVar(&opts.report, "report", "", "signed Fleet Receipt Report file (required)")
 	f.StringVar(&opts.reportKey, "report-key", "", "trusted report signer public key file (required)")
+	f.StringVar(&opts.reportMLDSAPin, signedexport.PinFlag, "", signedexport.PinHelp+" beside --report")
 	f.StringVar(&opts.recorderDir, "recorder-dir", "", "offline recorder root including retained epochs (required)")
 	f.StringVar(&opts.recorderKey, "recorder-key", "", "trusted recorder public key file (required)")
 	f.StringVar(&opts.orgID, "org-id", "", "expected organization (required)")
@@ -196,6 +203,9 @@ func readComparisonReport(opts fleetCompareOptions) (fleetreceipt.Predicate, err
 	verified, err := fleetreceipt.VerifyEnvelope(env, map[string]ed25519.PublicKey{env.Signatures[0].KeyID: key})
 	if err != nil || !verified.Trusted {
 		return fleetreceipt.Predicate{}, errors.New("fleet report verification failed")
+	}
+	if _, err := signedexport.FleetReport.Verify(opts.report, data, opts.reportMLDSAPin); err != nil {
+		return fleetreceipt.Predicate{}, fmt.Errorf("--%s: %w", signedexport.PinFlag, err)
 	}
 	p := verified.Statement.Predicate
 	if p.SchemaVersion != fleetreceipt.SchemaVersionV2 {

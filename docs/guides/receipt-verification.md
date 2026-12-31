@@ -240,6 +240,10 @@ pipelock conductor fleet compare \
   --session proxy.run.0123456789abcdef0123456789abcdef
 ```
 
+If the report was saved with an ML-DSA signature, add
+`--mldsa-public-key HEX` to require it. The `.mldsa` file must be beside the
+report.
+
 The command reads local files and prints JSON counts. It never opens the
 follower queue or the receiver database. Keep the original files unchanged.
 Point `--recorder-dir` at one stopped recorder root. Set `--session` to the

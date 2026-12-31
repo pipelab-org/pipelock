@@ -2029,6 +2029,9 @@ type FlightRecorder struct {
 	Completeness                FlightRecorderCompleteness   `yaml:"completeness" json:"-"`                    // restart-only evidence completeness knobs
 	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health,omitempty" json:"-"`       // process-local evidence health monitoring
 	Anchor                      FlightRecorderAnchor         `yaml:"anchor,omitempty" json:"-"`                // optional runtime receipt-chain anchoring
+	// PostureSignerMLDSAKey is an optional ML-DSA-87 public key in hex. When set,
+	// required containment evidence needs both signatures.
+	PostureSignerMLDSAKey string `yaml:"posture_signer_mldsa_public_key,omitempty" json:"-"`
 }
 
 // EffectiveReceiptFormat returns the configured format with the legacy default.

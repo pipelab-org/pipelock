@@ -655,6 +655,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			ReceiptSigningEnabled:      cfg.FlightRecorder.SigningKeyPath != "",
 			RequireContainmentEvidence: cfg.FlightRecorder.RequireContainmentEvidence,
 			PinnedPostureSignerKey:     cfg.FlightRecorder.PostureSignerPublicKey,
+			PinnedPostureMLDSAKey:      cfg.FlightRecorder.PostureSignerMLDSAKey,
 			Stderr:                     opts.Stderr,
 		})
 		if bindErr != nil {

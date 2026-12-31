@@ -26,6 +26,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
 	"gopkg.in/yaml.v3"
 )
 
@@ -12530,6 +12532,40 @@ func TestLoad_FlightRecorderRequireContainmentEvidenceReloadStates(t *testing.T)
 	if third.FlightRecorder.RequireContainmentEvidence != second.FlightRecorder.RequireContainmentEvidence {
 		t.Fatalf("reload without change RequireContainmentEvidence = %v, want %v",
 			third.FlightRecorder.RequireContainmentEvidence, second.FlightRecorder.RequireContainmentEvidence)
+	}
+}
+
+func TestValidate_FlightRecorderPostureSignerMLDSAKey(t *testing.T) {
+	publicKey, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pin, _ := testsignedexport.Key(t, signedexport.Posture)
+	for _, tc := range []struct {
+		name, value, wantErr string
+		required             bool
+	}{
+		{name: "omitted", required: true},
+		{name: "null", value: "~", required: true},
+		{name: "valid", value: pin, required: true},
+		{name: "malformed", value: "abcd", required: true, wantErr: "posture_signer_mldsa_public_key"},
+		{name: "blank text", value: "' '", required: true, wantErr: "posture_signer_mldsa_public_key"},
+		{name: "nothing checks it", value: pin, wantErr: "requires flight_recorder.require_containment_evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  dir: /tmp/recorder\n  signing_key_path: /tmp/recorder.key\n  posture_signer_key: %x\n  require_containment_evidence: %t\n", publicKey, tc.required)
+			if tc.value != "" {
+				body += "  posture_signer_mldsa_public_key: " + tc.value + "\n"
+			}
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

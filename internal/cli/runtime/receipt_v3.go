@@ -246,7 +246,8 @@ func checkV3ReloadCoverage(oldCfg, newCfg *config.Config, hasMCPListener, revers
 	case oldFR.Redact != newFR.Redact:
 		return errors.New("flight_recorder.redact changed; restart required")
 	case oldFR.RequireContainmentEvidence != newFR.RequireContainmentEvidence ||
-		oldFR.PostureSignerKey != newFR.PostureSignerKey:
+		oldFR.PostureSignerKey != newFR.PostureSignerKey ||
+		oldFR.PostureSignerMLDSAKey != newFR.PostureSignerMLDSAKey:
 		return errors.New("flight_recorder containment posture changed; restart required")
 	case !slices.Equal(serverReceiptSurfaces(oldCfg, hasMCPListener, reverseFlag), serverReceiptSurfaces(newCfg, hasMCPListener, reverseFlag)):
 		return errors.New("receipt coverage surfaces changed; restart required")
