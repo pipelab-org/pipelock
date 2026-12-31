@@ -91,6 +91,11 @@ installed binary unchanged**:
    On Linux and macOS, renaming over a running executable is allowed, and a
    failed rename leaves the original untouched.
 
+   Update, rollback, and cleanup share an exclusive lock; an update that
+   encounters a busy lock stops before changing the binary or its backup. The
+   `<binary>.pipelock-update.lock` file remains between runs and must not be
+   deleted while a command is running.
+
    Windows cannot delete a running executable but can rename it. There the
    updater moves the running image into a recovery directory named
    `<binary>.pipelock-update`, then moves the verified binary into place. These
@@ -101,10 +106,7 @@ installed binary unchanged**:
    the files the updater recorded; anything else is kept, with a warning. If
    the process or machine stops between the two renames, the binary is missing:
    move `previous.exe` from the recovery directory back, or copy `<binary>.bak`
-   into place. Update, rollback, and cleanup share an exclusive lock; an update
-   that encounters a busy lock stops before changing the binary or its backup.
-   The `<binary>.pipelock-update.lock` file remains between runs and must not
-   be deleted while a command is running.
+   into place.
    A retained recovery directory blocks the next update before it changes
    `<binary>.bak`. Rollback can reuse a valid retained directory when the backup
    matches the recorded original. It keeps `previous.exe` and moves the updated
