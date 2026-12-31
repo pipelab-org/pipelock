@@ -465,3 +465,19 @@ func TestRewriteJSON_SigV4ExtendedTerminatorStillRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestRewriteJSON_PreservesObjectKeyOrder(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"z_host":"10.0.0.1","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE","nested":{"b":"second","a":"first"},"empty_arr":[],"empty_obj":{}}`)
+	out, report, err := RewriteJSON(body, NewDefaultMatcher(), NewRedactor(), Limits{})
+	if err != nil {
+		t.Fatalf("RewriteJSON: %v", err)
+	}
+	if report.TotalRedactions != 1 {
+		t.Fatalf("TotalRedactions = %d, want 1", report.TotalRedactions)
+	}
+	want := `{"z_host":"<pl:ipv4:1>","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE","nested":{"b":"second","a":"first"},"empty_arr":[],"empty_obj":{}}`
+	if string(out) != want {
+		t.Fatalf("RewriteJSON reordered keys:\ngot:  %s\nwant: %s", out, want)
+	}
+}

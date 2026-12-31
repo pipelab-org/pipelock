@@ -6,6 +6,8 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -123,11 +125,8 @@ func RewriteJSON(body []byte, m *Matcher, r *Redactor, lim Limits) ([]byte, *Rep
 		}
 	}
 
-	var root interface{}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	// UseNumber to preserve numeric fidelity on re-encode.
-	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
+	root, err := decodeOrderedJSON(body)
+	if err != nil {
 		return nil, nil, newBlock(ReasonBodyUnparseable, 0, err.Error())
 	}
 
@@ -139,27 +138,151 @@ func RewriteJSON(body []byte, m *Matcher, r *Redactor, lim Limits) ([]byte, *Rep
 
 	// Disable HTML escaping so `<pl:CLASS:N>` placeholders appear as
 	// literal characters in the output bytes, not `\u003cpl:...\u003e`.
-	// This is API traffic, not HTML; the upstream provider parses the
-	// JSON and sees the same string either way, but literal form keeps
-	// byte-level inspection and telemetry readable.
+	// Preserving object key order keeps downstream written-order scans
+	// aligned with what the caller actually sent.
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(rewritten); err != nil {
+	if err := encodeOrderedJSON(&buf, rewritten); err != nil {
 		// Input was parseable (we already decoded it above); only the
 		// rewritten tree failed to re-encode. Distinct reason so telemetry
 		// separates attacker-malformed input from an implementation bug.
 		return nil, nil, newBlock(ReasonRemarshalFailed, r.Total(), err.Error())
 	}
-	// Encoder appends a trailing newline; trim it so the output is a bare
-	// JSON value, matching what callers get from json.Marshal.
-	out := bytes.TrimRight(buf.Bytes(), "\n")
+	out := buf.Bytes()
 
 	return out, &Report{
 		Applied:         true,
 		TotalRedactions: r.Total(),
 		ByClass:         r.ByClass(),
 	}, nil
+}
+
+type orderedJSONMember struct {
+	key string
+	val any
+}
+
+type orderedJSONObject struct {
+	members []orderedJSONMember
+}
+
+func decodeOrderedJSON(body []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	val, err := decodeOrderedJSONValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing JSON token")
+	}
+	return val, nil
+}
+
+func decodeOrderedJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > absoluteDepthCap+16 {
+		return nil, fmt.Errorf("JSON nesting exceeds decoder ceiling")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		var members []orderedJSONMember
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected JSON object key, got %T", keyTok)
+			}
+			val, err := decodeOrderedJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			members = append(members, orderedJSONMember{key: key, val: val})
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim('}') {
+			return nil, fmt.Errorf("expected '}', got %v", end)
+		}
+		return orderedJSONObject{members: members}, nil
+	case '[':
+		var elems []any
+		for dec.More() {
+			val, err := decodeOrderedJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			elems = append(elems, val)
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim(']') {
+			return nil, fmt.Errorf("expected ']', got %v", end)
+		}
+		return elems, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func encodeOrderedJSON(buf *bytes.Buffer, v any) error {
+	switch x := v.(type) {
+	case orderedJSONObject:
+		buf.WriteByte('{')
+		for i, m := range x.members {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := encodeOrderedJSONScalar(buf, m.key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := encodeOrderedJSON(buf, m.val); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := encodeOrderedJSON(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	default:
+		return encodeOrderedJSONScalar(buf, x)
+	}
+}
+
+func encodeOrderedJSONScalar(buf *bytes.Buffer, v any) error {
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] == '\n' {
+		buf.Truncate(len(b) - 1)
+	}
+	return nil
 }
 
 // walker carries scan state across recursive calls.
@@ -180,16 +303,17 @@ func (w *walker) walkWithKey(node interface{}, depth int, key string) (interface
 	switch v := node.(type) {
 	case string:
 		return w.rewriteScalarWithKey(v, key)
-	case map[string]interface{}:
-		out := make(map[string]interface{}, len(v))
-		for k, child := range v {
+	case orderedJSONObject:
+		out := make([]orderedJSONMember, len(v.members))
+		seenKeys := make(map[string]struct{}, len(v.members))
+		for i, member := range v.members {
 			// Scan and redact the key. A secret stuffed into a JSON key
 			// name would otherwise bypass value-only scanning.
-			rewrittenKey, err := w.rewriteScalar(k)
+			rewrittenKey, err := w.rewriteScalar(member.key)
 			if err != nil {
 				return nil, err
 			}
-			rewritten, err := w.walkWithKey(child, depth+1, k)
+			rewritten, err := w.walkWithKey(member.val, depth+1, member.key)
 			if err != nil {
 				return nil, err
 			}
@@ -197,12 +321,13 @@ func (w *walker) walkWithKey(node interface{}, depth int, key string) (interface
 			// produce the same output key, silently overwriting the
 			// earlier sibling changes forwarded object structure and
 			// could be abused to drop fields. Fail closed.
-			if _, exists := out[rewrittenKey]; exists {
+			if _, exists := seenKeys[rewrittenKey]; exists {
 				return nil, newBlock(ReasonKeyCollision, w.redactor.Total(), "two keys redact to the same placeholder")
 			}
-			out[rewrittenKey] = rewritten
+			seenKeys[rewrittenKey] = struct{}{}
+			out[i] = orderedJSONMember{key: rewrittenKey, val: rewritten}
 		}
-		return out, nil
+		return orderedJSONObject{members: out}, nil
 	case []interface{}:
 		out := make([]interface{}, len(v))
 		for i, child := range v {

@@ -4,18 +4,22 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestScanRequest_WrittenOrderThreeFieldSplitSecret(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
@@ -149,7 +153,7 @@ func TestScanRequest_WrittenOrderThreeFieldSplitSecret(t *testing.T) {
 				t.Fatalf("Matches = %+v, want pattern %q", verdict.Matches, tc.wantPattern)
 			}
 			extracted := extract.AllStringsFromJSONResult(json.RawMessage(tc.msg))
-			_, _, view, _ := scanInputSplit(context.Background(), sc, scanner.TextDLPResult{Clean: true}, inputSplitViews{
+			_, _, view, _, _ := scanInputSplit(context.Background(), sc, scanner.TextDLPResult{Clean: true}, inputSplitViews{
 				raw:       []byte(tc.msg),
 				joined:    joinStrings(extracted.Strings),
 				atoms:     extracted.Atoms,
@@ -184,5 +188,217 @@ func TestScanSplitSecret_WrittenOrderTruncationFailsClosed(t *testing.T) {
 	got, _ := scanSplitSecret(t.Context(), raw, "a\nx\nb\ny", sc, scanner.TextDLPResult{Clean: true})
 	if got.Clean || len(got.Matches) != 1 || got.Matches[0].PatternName != uninspectableJSONDepthReason {
 		t.Fatalf("written-order truncation = %+v, want %q", got, uninspectableJSONDepthReason)
+	}
+}
+
+func TestForwardScannedInput_WrittenOrderSplitCoreBlocksUnderWarnAndRedaction(t *testing.T) {
+	sc := testInputScanner(t)
+	decoySecret := "AKIA" + "0000000000000000"
+	tests := []struct {
+		name string
+		msg  string
+	}{
+		{
+			name: "three-field split AWS key without unrelated redaction",
+			msg: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"region":"us-east-1","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+		{
+			name: "three-field split AWS key with unrelated redactable IPv4",
+			msg: `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"host":"10.0.0.9","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+		{
+			name: "three-field split AWS key behind decoy redactable core credential",
+			msg: `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"decoy":"` + decoySecret + `","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var serverBuf, logBuf bytes.Buffer
+			blockedCh := make(chan BlockedRequest, 1)
+			opts := buildTestOpts(sc, withRedaction(testRedactionMatcher()))
+			opts.Transport = transportMCPStdio
+
+			ForwardScannedInput(
+				transport.NewStdioReader(strings.NewReader(tc.msg+"\n")),
+				transport.NewStdioWriter(&serverBuf),
+				&logBuf,
+				config.ActionWarn,
+				config.ActionBlock,
+				blockedCh,
+				nil,
+				nil,
+				opts,
+			)
+
+			if _, ok := <-blockedCh; !ok {
+				t.Fatalf("expected split core credential under warn+redaction to block; forwarded=%q log=%q",
+					serverBuf.String(), logBuf.String())
+			}
+			if serverBuf.Len() != 0 {
+				t.Fatalf("blocked split core credential was forwarded: %s", serverBuf.String())
+			}
+			if strings.Contains(logBuf.String(), redactedDLPMarker) {
+				t.Fatalf("unredacted split core credential was marked redacted: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+func TestScanHTTPInput_WrittenOrderSplitCoreBlocksUnderWarnAndRedaction(t *testing.T) {
+	sc := testScannerForHTTP(t)
+	decoySecret := "AKIA" + "0000000000000000"
+	tests := []struct {
+		name string
+		msg  string
+	}{
+		{
+			name: "three-field split AWS key without unrelated redaction",
+			msg: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"region":"us-east-1","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+		{
+			name: "three-field split AWS key with unrelated redactable IPv4",
+			msg: `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"host":"10.0.0.9","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+		{
+			name: "three-field split AWS key behind decoy redactable core credential",
+			msg: `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"decoy":"` + decoySecret + `","access_key_prefix":"AKIA","access_key_middle":"IOSFODNN7","access_key_suffix":"EXAMPLE"` +
+				`}}}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			decision := scanHTTPInputDecision([]byte(tc.msg), &logBuf, "", "", MCPProxyOpts{
+				Scanner:       sc,
+				InputCfg:      &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+				RedactMatcher: testHTTPRedactionMatcher(),
+				RedactLimits:  redact.DefaultLimits().ToLimits(),
+				RedactProfile: "code",
+				Transport:     transportMCPHTTP,
+			})
+			if decision.Blocked == nil {
+				t.Fatalf("expected split core credential under warn+redaction to block; forwarded=%q log=%q",
+					string(decision.ForwardMessage), logBuf.String())
+			}
+			if strings.Contains(logBuf.String(), redactedDLPMarker) {
+				t.Fatalf("unredacted split core credential was marked redacted: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+func TestScanHTTPInput_WrittenOrderNonCoreSplitWarnPreservedUnderRedaction(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "custom-three-part-token",
+		Regex:    `PIPE3PART_[A-Z0-9]{12}`,
+		Severity: config.SeverityCritical,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	tests := []struct {
+		name           string
+		msg            string
+		expectRedacted bool
+	}{
+		{
+			name: "no unrelated redaction keeps warn finding",
+			msg: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"` +
+				`}}}`,
+			expectRedacted: false,
+		},
+		{
+			name: "unrelated IPv4 redaction does not mark split finding redacted",
+			msg: `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"store_diagnostic","arguments":{` +
+				`"host":"10.0.0.9","tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"` +
+				`}}}`,
+			expectRedacted: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			decision := scanHTTPInputDecision([]byte(tc.msg), &logBuf, "", "", MCPProxyOpts{
+				Scanner:       sc,
+				InputCfg:      &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+				RedactMatcher: testHTTPRedactionMatcher(),
+				RedactLimits:  redact.DefaultLimits().ToLimits(),
+				RedactProfile: "code",
+				Transport:     transportMCPHTTP,
+			})
+			if decision.Blocked != nil {
+				t.Fatalf("non-core split finding under warn must forward, got blocked: %+v", decision.Blocked)
+			}
+			if !strings.Contains(logBuf.String(), "custom-three-part-token") {
+				t.Fatalf("warn log dropped non-core split finding: %s", logBuf.String())
+			}
+			if strings.Contains(logBuf.String(), redactedDLPMarker) {
+				t.Fatalf("unredacted non-core split finding was marked redacted: %s", logBuf.String())
+			}
+			if tc.expectRedacted {
+				if strings.Contains(string(decision.ForwardMessage), "10.0.0.9") {
+					t.Fatalf("unrelated IPv4 was not redacted: %s", decision.ForwardMessage)
+				}
+				if !strings.Contains(string(decision.ForwardMessage), "<pl:ipv4:1>") {
+					t.Fatalf("unrelated IPv4 placeholder missing: %s", decision.ForwardMessage)
+				}
+			}
+		})
+	}
+}
+
+func TestScanInputSplit_OutsideWarningPlusInsideEnforcingRetainsRawSite(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+		config.DLPPattern{
+			Name:     "outside-warn-pattern",
+			Regex:    `WARN_ABCDEF`,
+			Severity: config.SeverityMedium,
+			Action:   config.ActionWarn,
+		},
+		config.DLPPattern{
+			Name:     "custom-three-part-token",
+			Regex:    `PIPE3PART_[A-Z0-9]{12}`,
+			Severity: config.SeverityCritical,
+		},
+	)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	msg := `{"jsonrpc":"2.0","method":"tools/call","trace":{"b":"ABCDEF","a":"WARN_"},"params":{"name":"note","arguments":{"tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"}},"id":1}`
+	extracted := extract.AllStringsFromJSONResult(json.RawMessage(msg))
+	res, _, view, _, _ := scanInputSplit(context.Background(), sc, scanner.TextDLPResult{Clean: true}, inputSplitViews{
+		raw:       []byte(msg),
+		joined:    joinStrings(extracted.Strings),
+		atoms:     extracted.Atoms,
+		method:    methodToolsCall,
+		strs:      extracted.Strings,
+		baseCount: len(extracted.Strings),
+	})
+	if res.Clean {
+		t.Fatalf("expected enforcing split finding, got clean result: %+v", res)
+	}
+	if view != rawSite {
+		t.Fatalf("scanInputSplit view = %q, want %q when an earlier outside warning also matched", view, rawSite)
 	}
 }

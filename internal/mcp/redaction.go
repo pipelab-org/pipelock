@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -50,15 +51,15 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 		return nil, nil, err
 	}
 
-	var env map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &env); err != nil {
+	env, err := decodeOrderedRawObject(trimmed)
+	if err != nil {
 		return nil, nil, &redact.BlockError{
 			Reason: redact.ReasonBodyUnparseable,
 			Detail: fmt.Sprintf("invalid MCP JSON-RPC message: %v", err),
 		}
 	}
 
-	methodRaw, ok := env["method"]
+	methodRaw, ok := env.get("method")
 	if !ok {
 		return line, nil, nil
 	}
@@ -73,7 +74,7 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 		return line, nil, nil
 	}
 
-	paramsRaw, ok := env["params"]
+	paramsRaw, ok := env.get("params")
 	if !ok || len(paramsRaw) == 0 || string(paramsRaw) == jsonrpc.Null {
 		return line, nil, nil
 	}
@@ -83,9 +84,9 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 		if err != nil {
 			return nil, nil, err
 		}
-		env["params"] = rewrittenParams
+		env.set("params", rewrittenParams)
 
-		rewrittenLine, err := marshalMCPMessage(env)
+		rewrittenLine, err := env.marshal()
 		if err != nil {
 			return nil, nil, &redact.BlockError{
 				Reason:             redact.ReasonRemarshalFailed,
@@ -109,15 +110,15 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 		return nil, nil, err
 	}
 
-	var params map[string]json.RawMessage
-	if err := json.Unmarshal(paramsRaw, &params); err != nil {
+	params, err := decodeOrderedRawObject(paramsRaw)
+	if err != nil {
 		return nil, nil, &redact.BlockError{
 			Reason: redact.ReasonBodyUnparseable,
 			Detail: fmt.Sprintf("invalid tools/call params object: %v", err),
 		}
 	}
 
-	argsRaw, ok := params["arguments"]
+	argsRaw, ok := params.get("arguments")
 	if !ok || len(argsRaw) == 0 || string(argsRaw) == jsonrpc.Null {
 		return line, nil, nil
 	}
@@ -126,9 +127,9 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 	if err != nil {
 		return nil, nil, err
 	}
-	params["arguments"] = rewrittenArgs
+	params.set("arguments", rewrittenArgs)
 
-	rewrittenParams, err := marshalMCPMessage(params)
+	rewrittenParams, err := params.marshal()
 	if err != nil {
 		return nil, nil, &redact.BlockError{
 			Reason:             redact.ReasonRemarshalFailed,
@@ -136,9 +137,9 @@ func applyMCPToolCallRedactionWithConfig(line []byte, cfg MCPRedactionConfig) ([
 			Detail:             fmt.Sprintf("marshal rewritten tools/call params: %v", err),
 		}
 	}
-	env["params"] = rewrittenParams
+	env.set("params", rewrittenParams)
 
-	rewrittenLine, err := marshalMCPMessage(env)
+	rewrittenLine, err := env.marshal()
 	if err != nil {
 		return nil, nil, &redact.BlockError{
 			Reason:             redact.ReasonRemarshalFailed,
@@ -177,6 +178,96 @@ func rewriteRedactableJSON(raw json.RawMessage, cfg MCPRedactionConfig, objectKi
 		return nil, nil, err
 	}
 	return rewritten, report, nil
+}
+
+type orderedRawMember struct {
+	key string
+	val json.RawMessage
+}
+
+type orderedRawObject struct {
+	members []orderedRawMember
+}
+
+func decodeOrderedRawObject(raw []byte) (orderedRawObject, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return orderedRawObject{}, err
+	}
+	if tok != json.Delim('{') {
+		return orderedRawObject{}, fmt.Errorf("expected JSON object")
+	}
+	var members []orderedRawMember
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return orderedRawObject{}, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return orderedRawObject{}, fmt.Errorf("expected object key string")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return orderedRawObject{}, err
+		}
+		members = append(members, orderedRawMember{key: key, val: val})
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return orderedRawObject{}, err
+	}
+	if end != json.Delim('}') {
+		return orderedRawObject{}, fmt.Errorf("expected closing object brace")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return orderedRawObject{}, fmt.Errorf("unexpected trailing JSON token")
+	}
+	return orderedRawObject{members: members}, nil
+}
+
+func (o orderedRawObject) get(key string) (json.RawMessage, bool) {
+	for _, m := range o.members {
+		if m.key == key {
+			return m.val, true
+		}
+	}
+	return nil, false
+}
+
+func (o *orderedRawObject) set(key string, val json.RawMessage) {
+	for i := range o.members {
+		if o.members[i].key == key {
+			o.members[i].val = val
+			return
+		}
+	}
+	o.members = append(o.members, orderedRawMember{key: key, val: val})
+}
+
+func (o orderedRawObject) marshal() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, m := range o.members {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(m.key); err != nil {
+			return nil, err
+		}
+		if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] == '\n' {
+			buf.Truncate(len(b) - 1)
+		}
+		buf.WriteByte(':')
+		if err := json.Compact(&buf, m.val); err != nil {
+			return nil, err
+		}
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 func marshalMCPMessage(v any) ([]byte, error) {
