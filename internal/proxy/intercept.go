@@ -114,6 +114,7 @@ type InterceptContext struct {
 	// TargetHost only in its ClientHello. Response bytes count against both.
 	RequestedAddress string
 
+	Budget          edition.BudgetChecker
 	Config          *config.Config
 	Scanner         *scanner.Scanner
 	RateReservation *scanner.RateReservation
@@ -2977,7 +2978,24 @@ func newInterceptHandler(
 			if !ok {
 				flusher, _ = timing.ResponseWriter.(http.Flusher)
 			}
-			streamErr := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, ic.Scanner, sseOpts)
+			budget := ic.Budget
+			if budget == nil {
+				budget = edition.NoopBudget
+			}
+			delivery := &sseTransferWriter{writer: w, flusher: flusher, remaining: budget.RemainingBytes()}
+			defer func() {
+				ic.recordDomainBytes(int(delivery.written))
+				_ = budget.RecordBytes(delivery.written)
+			}()
+			streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, ic.Scanner, sseOpts)
+			streamErr = delivery.finish(streamErr)
+			if errors.Is(streamErr, errSSETransferBudget) {
+				ic.activity.finish(config.ActionAllow)
+				ic.Logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, delivery.written, scanner.AuditBudgetTruncated)
+				abortSSEStream(r.Context(), flusher, streamErr)
+				return
+			}
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
@@ -3055,7 +3073,7 @@ func newInterceptHandler(
 				}
 			}
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
-				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, delivery.written, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
 				abortSSEStream(r.Context(), flusher, streamErr)
