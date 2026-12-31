@@ -707,8 +707,10 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		switch {
 		case !verdict.Clean && auditContentAction(opts.auditMode(), verdict, action) == config.ActionBlock,
 			policyVerdict.Matched && policyVerdict.Action == config.ActionBlock,
+			policyVerdict.Matched && policyVerdict.Action == config.ActionRedirect && opts.receiptEffects.enabled,
 			eval.ChainAction == config.ActionBlock:
-			// A denied call never needs discovery.
+			// A denied call never needs discovery. Policy redirects are always
+			// refused while v3 receipts are enabled.
 		case opts.verifyDefinition():
 			eval.BindingAction, eval.BindingReason = "", ""
 		default:
