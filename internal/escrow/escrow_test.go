@@ -243,8 +243,10 @@ func TestEscrowRejectsMissingContext(t *testing.T) {
 		key     *PublicKey
 	}{
 		{"missing key", Binding{Kind: RecorderRaw, Ref: "file"}, nil},
+		{"zero key", Binding{Kind: RecorderRaw, Ref: "file"}, &PublicKey{}},
 		{"missing kind", Binding{Ref: "file"}, public},
 		{"missing reference", Binding{Kind: RecorderRaw}, public},
+		{"raw with session", Binding{Kind: RecorderRaw, Session: "s", Ref: "file"}, public},
 		{"missing session", Binding{Kind: CapturePayload, Ref: "file"}, public},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -262,6 +264,9 @@ func TestEscrowRejectsMissingContext(t *testing.T) {
 	}
 	if _, err := keys.Open(Binding{Kind: RecorderRaw}, frame); err == nil {
 		t.Fatal("opened without the required reference")
+	}
+	if _, err := keys.Open(Binding{Kind: RecorderRaw, Session: "s", Ref: "file"}, frame); err == nil {
+		t.Fatal("opened raw frame with unexpected session")
 	}
 	if _, err := keys.Open(Binding{Kind: RecorderRaw, Ref: "file"}, frame[:headerSize-1]); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("open partial header: %v", err)

@@ -62,6 +62,9 @@ func (b Binding) info(header []byte) ([]byte, error) {
 	if b.Ref == "" || (b.Kind == CapturePayload && b.Session == "") {
 		return nil, errors.New("missing escrow record identity")
 	}
+	if b.Kind == RecorderRaw && b.Session != "" {
+		return nil, errors.New("raw recorder escrow binding must not include a session ID")
+	}
 	info := append([]byte(nil), header...)
 	info = binary.BigEndian.AppendUint64(info, uint64(len(b.Session)))
 	info = append(info, b.Session...)
@@ -70,7 +73,7 @@ func (b Binding) info(header []byte) ([]byte, error) {
 
 // Seal encrypts a sidecar in the format selected by the public key.
 func (k *PublicKey) Seal(b Binding, plaintext []byte) ([]byte, error) {
-	if k == nil {
+	if k == nil || (k.hybrid == nil && k.legacy == nil) {
 		return nil, errors.New("escrow public key is not configured")
 	}
 	if b.Kind != RecorderRaw && b.Kind != CapturePayload {
