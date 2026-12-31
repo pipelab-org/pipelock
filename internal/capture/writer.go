@@ -231,16 +231,20 @@ func (w *Writer) writePayloadSidecar(sessionDir, sessionID string, seq uint64, p
 	return filename, nil
 }
 
-// writeNewSidecar creates a file that must not exist and removes it again if the
-// write fails. It needs no hard links, so it works on network and FUSE mounts.
+// writeNewSidecar creates a file that must not exist and removes that same file
+// if the write fails. It needs no hard links, so it works on network and FUSE
+// mounts. Open and remove both use the cleaned path: a directory symlink before
+// ".." makes the path as spelled a different file, and removing that spelling
+// would delete the wrong one and leave the partial sidecar behind.
 func writeNewSidecar(path string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	clean := filepath.Clean(path)
+	file, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(data)
 	if err = errors.Join(err, file.Close()); err != nil {
-		return errors.Join(err, os.Remove(path))
+		return errors.Join(err, os.Remove(clean))
 	}
 	return nil
 }

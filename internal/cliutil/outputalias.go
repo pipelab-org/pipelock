@@ -201,12 +201,22 @@ func RefuseOpenedFileAliases(opened *os.File, protected map[string]string) error
 		if protectedPath == "" {
 			continue
 		}
-		protectedInfo, statErr := os.Stat(protectedPath)
-		if statErr != nil {
-			return fmt.Errorf("verify the opened output file is not %s: %w", label, statErr)
-		}
-		if os.SameFile(openedInfo, protectedInfo) {
-			return fmt.Errorf("the output file resolved to %s: refusing to write over it", label)
+		// A cleaned writer opens filepath.Clean(protectedPath), which can be a
+		// different inode from the path as spelled. Check both. The spelled
+		// path still fails closed when it cannot be stat'd, because that is
+		// the path the caller already read. A cleaned spelling that is simply
+		// absent is not that file.
+		for _, spelling := range pathSpellings(protectedPath) {
+			protectedInfo, statErr := os.Stat(spelling)
+			if statErr != nil {
+				if spelling == protectedPath || !errors.Is(statErr, os.ErrNotExist) {
+					return fmt.Errorf("verify the opened output file is not %s: %w", label, statErr)
+				}
+				continue
+			}
+			if os.SameFile(openedInfo, protectedInfo) {
+				return fmt.Errorf("the output file resolved to %s: refusing to write over it", label)
+			}
 		}
 	}
 	return nil

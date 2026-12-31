@@ -304,6 +304,37 @@ func TestRefuseOpenedFileAliases(t *testing.T) {
 		}
 	})
 
+	t.Run("opened file that is only the cleaned spelling is refused", func(t *testing.T) {
+		// The kernel resolves "a/link/../escrow.key" to b/escrow.key. Clean
+		// resolves it to a/escrow.key. A writer that cleans opens the second
+		// file, so a hard link to that file has to be refused too.
+		root := t.TempDir()
+		for _, sub := range []string{"a", filepath.Join("b", "sub")} {
+			if err := os.MkdirAll(filepath.Join(root, sub), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(root, "b", "sub"), filepath.Join(root, "a", "link")); err != nil {
+			t.Skipf("symlinks unsupported here: %v", err)
+		}
+		key := filepath.Join(root, "a", "escrow.key")
+		if err := os.WriteFile(key, []byte("key-material"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "b", "escrow.key"), []byte("other"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sep := string(filepath.Separator)
+		winding := filepath.Join(root, "a", "link") + sep + ".." + sep + "escrow.key"
+		err := RefuseOpenedFileAliases(newOutput(t, key), map[string]string{"the signing key": winding})
+		if err == nil || !strings.Contains(err.Error(), "the signing key") {
+			t.Fatalf("error = %v, want a refusal naming the protected input", err)
+		}
+		if err := RefuseOpenedFileAliases(newOutput(t, filepath.Join(root, "ledger.jsonl")), map[string]string{"the signing key": winding}); err != nil {
+			t.Fatalf("RefuseOpenedFileAliases rejected a distinct output: %v", err)
+		}
+	})
+
 	t.Run("uninspectable opened file is refused", func(t *testing.T) {
 		// Identity is unknowable when the output itself cannot be inspected, so
 		// the write must not proceed. Closing the descriptor first is the
