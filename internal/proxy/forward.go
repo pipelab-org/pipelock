@@ -1278,6 +1278,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		named.admit()
 		activity.finish(config.ActionAllow)
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
+			Budget:             resolved.Budget,
 			TargetHost:         host,
 			TargetPort:         port,
 			RequestedAddress:   named.requestedAddress(),
