@@ -598,3 +598,95 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 		})
 	}
 }
+
+// The default path: ordinary certificates from an ordinary CA.
+func TestTLSIssueFromAClassicalCA(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := TlsCmd()
+		cmd.SetArgs(args)
+		cmd.SetOut(&out)
+		cmd.SetErr(new(bytes.Buffer))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if _, err := run("init", "--out", dir); err != nil {
+		t.Fatal(err)
+	}
+	ca, caKey := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	caPEM, err := os.ReadFile(filepath.Clean(ca))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, err := tlsfile.PeerCAPool(caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(out string, args ...string) error {
+		_, err := run(append([]string{"issue", "--ca", ca, "--ca-key", caKey, "--out", out, "--validity", "24h"}, args...)...)
+		return err
+	}
+	load := func(out string) *x509.Certificate {
+		t.Helper()
+		pair, err := tlsfile.LoadX509KeyPair(filepath.Join(out, "cert.pem"), filepath.Join(out, "key.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+
+	server := filepath.Join(dir, "server")
+	if err := issue(server, "--dns", "control.vendor.example", "--ip", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	leaf := load(server)
+	for _, name := range []string{"control.vendor.example", "127.0.0.1"} {
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: name}); err != nil {
+			t.Fatalf("server certificate for %s: %v", name, err)
+		}
+	}
+	client := filepath.Join(dir, "client")
+	if err := issue(client, "--client-uri", "spiffe://vendor.example/follower"); err != nil {
+		t.Fatal(err)
+	}
+	leaf = load(client)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatalf("client certificate: %v", err)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots}); err == nil {
+		t.Fatal("a client certificate also works for a server")
+	}
+	if len(leaf.URIs) != 1 || leaf.URIs[0].String() != "spiffe://vendor.example/follower" {
+		t.Fatalf("client identity = %v", leaf.URIs)
+	}
+
+	before, err := os.ReadFile(filepath.Clean(filepath.Join(server, "key.pem")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := issue(server, "--dns", "control.vendor.example"); err == nil {
+		t.Fatal("replaced an existing certificate")
+	}
+	if after, err := os.ReadFile(filepath.Clean(filepath.Join(server, "key.pem"))); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("a refused request changed the key: %v", err)
+	}
+
+	for name, args := range map[string][]string{
+		"no CA":            {"issue", "--out", dir, "--validity", "24h", "--dns", "a.example"},
+		"missing CA files": {"issue", "--ca", filepath.Join(dir, "none.pem"), "--ca-key", caKey, "--out", filepath.Join(dir, "x"), "--validity", "24h", "--dns", "a.example"},
+		"leaf as the CA":   {"issue", "--ca", filepath.Join(server, "cert.pem"), "--ca-key", filepath.Join(server, "key.pem"), "--out", filepath.Join(dir, "x"), "--validity", "24h", "--dns", "a.example"},
+		"no name":          {"issue", "--ca", ca, "--ca-key", caKey, "--out", filepath.Join(dir, "x"), "--validity", "24h"},
+	} {
+		if _, err := run(args...); err == nil {
+			t.Errorf("%s: issued a certificate", name)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "x")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: left output behind", name)
+		}
+	}
+}
