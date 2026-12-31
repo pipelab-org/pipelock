@@ -2988,7 +2988,7 @@ func newInterceptHandler(
 				_ = budget.RecordBytes(delivery.written)
 			}()
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, ic.Scanner, sseOpts)
-			streamErr = delivery.finish(streamErr)
+			streamErr = delivery.finish(r.Context(), streamErr)
 			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
 			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, errSSETransferBudget) {

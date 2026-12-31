@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,7 +13,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
 
-var errSSETransferBudget = errors.New("SSE response exceeds remaining byte budget")
+var (
+	errSSETransferBudget = errors.New("SSE response exceeds remaining byte budget")
+	sseUTF8BOM           = [...]byte{0xef, 0xbb, 0xbf}
+)
 
 // maxPendingSSETransferBytes bounds the memory one unfinished event can hold.
 // It matches the event reader's own ceiling for scanned streams.
@@ -36,12 +40,17 @@ type sseTransferWriter struct {
 	lineComment bool
 	inEvent     bool
 	cr          bool
+	bomPos      uint8
+	bomDone     bool
 	err         error
 }
 
 func (w *sseTransferWriter) Write(p []byte) (int, error) {
 	if w.err != nil {
 		return 0, w.err
+	}
+	if isAdaptiveRefused(w.writer) {
+		return len(p), nil
 	}
 	if w.remaining < 0 {
 		return w.release(p)
@@ -66,6 +75,22 @@ func (w *sseTransferWriter) Write(p []byte) (int, error) {
 		}
 		if err := w.appendByte(b); err != nil {
 			return i, err
+		}
+		// Preserve and charge a single leading UTF-8 BOM, but exclude it from
+		// line-1 field classification so standalone heartbeats still flush.
+		if !w.bomDone {
+			if b == sseUTF8BOM[w.bomPos] {
+				w.bomPos++
+				if w.bomPos == uint8(len(sseUTF8BOM)) {
+					w.bomDone = true
+				}
+				continue
+			}
+			w.bomDone = true
+			if w.bomPos > 0 {
+				w.inEvent = true
+				w.lineBytes += int(w.bomPos)
+			}
 		}
 		switch b {
 		case '\r':
@@ -104,6 +129,10 @@ func (w *sseTransferWriter) appendByte(b byte) error {
 		if _, err := w.release(nil); err != nil {
 			return err
 		}
+		if isAdaptiveRefused(w.writer) {
+			w.pending = w.pending[:0]
+			return nil
+		}
 		w.err = errSSETransferBudget
 		return w.err
 	}
@@ -134,7 +163,14 @@ func (w *sseTransferWriter) endLine() error {
 }
 
 func (w *sseTransferWriter) release(p []byte) (int, error) {
+	if isAdaptiveRefused(w.writer) {
+		return len(p), nil
+	}
 	n, err := (httpstream.Writer{Writer: w.writer}).Write(p)
+	if isAdaptiveRefused(w.writer) {
+		w.err = err
+		return n, err
+	}
 	w.written += int64(n)
 	if w.remaining >= 0 {
 		w.remaining -= int64(n)
@@ -143,24 +179,43 @@ func (w *sseTransferWriter) release(p []byte) (int, error) {
 	return n, err
 }
 
+// isAdaptiveRefused reports whether an underlying adaptiveRefusalWriter already
+// projected this response to a 403 refusal and is discarding body writes.
+func isAdaptiveRefused(w io.Writer) bool {
+	rw, ok := w.(http.ResponseWriter)
+	for ok && rw != nil {
+		if a, ok := rw.(*adaptiveRefusalWriter); ok && a.refused {
+			return true
+		}
+		u, hasUnwrap := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !hasUnwrap {
+			break
+		}
+		rw = u.Unwrap()
+	}
+	return false
+}
+
 // finish releases a final unterminated passthrough segment only on clean EOF.
 // On failure pending bytes have never left this writer and are not charged.
 // The scan error wins: it wraps a failed delivery, and it carries the reason
 // for a stop that expired the client write, such as a native capacity stop.
-func (w *sseTransferWriter) finish(scanErr error) error {
+func (w *sseTransferWriter) finish(ctx context.Context, scanErr error) error {
 	if scanErr != nil {
 		return scanErr
 	}
 	if w.err != nil {
-		return w.err
+		return classifySSEStreamError(ctx, w.err)
 	}
 	if len(w.pending) > 0 {
 		_, err := w.release(w.pending)
 		w.pending = nil
 		if err != nil {
-			return err
+			return classifySSEStreamError(ctx, err)
 		}
-		return w.FlushError()
+		if err := w.FlushError(); err != nil {
+			return classifySSEStreamError(ctx, err)
+		}
 	}
 	return nil
 }

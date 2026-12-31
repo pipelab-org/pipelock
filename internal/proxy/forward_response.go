@@ -242,7 +242,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		_ = d.budget.RecordBytes(delivery.written)
 	}()
 	streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, sc, sseOpts)
-	if err := delivery.finish(streamErr); err != nil {
+	if err := delivery.finish(r.Context(), streamErr); err != nil {
 		d.recordProgress(-1)
 		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)

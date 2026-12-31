@@ -199,7 +199,7 @@ func TestSSETransferWriterFraming(t *testing.T) {
 				} else {
 					_, err = w.Write([]byte(body))
 				}
-				err = w.finish(err)
+				err = w.finish(t.Context(), err)
 				if !errors.Is(err, errSSETransferBudget) {
 					t.Fatalf("error=%v", err)
 				}
@@ -237,7 +237,7 @@ func TestSSETransferWriterFraming(t *testing.T) {
 			if tc.fail {
 				scanErr = io.ErrUnexpectedEOF
 			}
-			if err = w.finish(scanErr); !errors.Is(err, scanErr) {
+			if err = w.finish(t.Context(), scanErr); !errors.Is(err, scanErr) {
 				t.Fatalf("finish=%v", err)
 			}
 			want := tc.body
@@ -289,7 +289,7 @@ func TestSSETransferWriterErrors(t *testing.T) {
 			}
 			_, err := w.Write([]byte(body))
 			if tc.name == "tail error" {
-				err = w.finish(err)
+				err = w.finish(t.Context(), err)
 			}
 			if tc.name == "short write" || tc.name == "write error" || tc.name == "tail error" {
 				if err == nil || w.written != 3 {
@@ -548,24 +548,48 @@ func (w sseCapacityWriter) Write([]byte) (int, error) {
 
 func TestSSETransferBudgetKeepsStopCause(t *testing.T) {
 	const body = "data: ordinary event\n\n"
-	for _, remaining := range []int64{-1, 100} {
-		for _, enabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("capacity/%d/scan=%t", remaining, enabled), func(t *testing.T) {
-				d, w, out, _, _ := newStreamDelivery(t, strings.NewReader(body), remaining)
-				t.Cleanup(d.sc.Close)
-				d.cfg.ResponseScanning.SSEStreaming.Enabled = enabled
-				d.observeResponseFindings = func([]session.HostileFindingKind) {}
-				ctx, cancel := context.WithCancelCause(d.r.Context())
-				defer cancel(nil)
-				d.r = d.r.WithContext(ctx)
-				d.w = sseCapacityWriter{ResponseWriter: w, cancel: cancel}
-				d.deliverSSE()
-				if out.reason != nativeCapacityStopReason {
-					t.Fatalf("reason=%q, want %q", out.reason, nativeCapacityStopReason)
-				}
-			})
-		}
+	for _, tc := range []struct {
+		name      string
+		body      string
+		remaining int64
+		enabled   bool
+	}{
+		{name: "terminated/-1/scan=false", body: body, remaining: -1, enabled: false},
+		{name: "terminated/-1/scan=true", body: body, remaining: -1, enabled: true},
+		{name: "terminated/100/scan=false", body: body, remaining: 100, enabled: false},
+		{name: "terminated/100/scan=true", body: body, remaining: 100, enabled: true},
+		{name: "unterminated_tail/100/scan=false", body: "data: unterminated tail", remaining: 100, enabled: false},
+	} {
+		t.Run("capacity/"+tc.name, func(t *testing.T) {
+			d, w, out, _, _ := newStreamDelivery(t, strings.NewReader(tc.body), tc.remaining)
+			t.Cleanup(d.sc.Close)
+			d.cfg.ResponseScanning.SSEStreaming.Enabled = tc.enabled
+			d.observeResponseFindings = func([]session.HostileFindingKind) {}
+			ctx, cancel := context.WithCancelCause(d.r.Context())
+			defer cancel(nil)
+			d.r = d.r.WithContext(ctx)
+			d.w = sseCapacityWriter{ResponseWriter: w, cancel: cancel}
+			d.deliverSSE()
+			if out.reason != nativeCapacityStopReason {
+				t.Fatalf("reason=%q, want %q", out.reason, nativeCapacityStopReason)
+			}
+		})
 	}
+	t.Run("capacity/unterminated_tail_receipt_priority", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		w := &sseTransferWriter{
+			writer:    sseBudgetFailWriter{err: mcp.ErrReceiptRequired},
+			remaining: 100,
+		}
+		if _, err := w.Write([]byte("data: unterminated tail")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		cancel(ael.ErrCapacity)
+		if err := w.finish(ctx, nil); !errors.Is(err, mcp.ErrReceiptRequired) {
+			t.Fatalf("finish err=%v, want mcp.ErrReceiptRequired", err)
+		}
+	})
 	// The refusal is committed before any event, so no allowance can turn it
 	// into an allowed truncation.
 	for _, remaining := range []int64{-1, 0, 1, 100} {
@@ -674,7 +698,7 @@ func TestSSETransferWriterBoundsPending(t *testing.T) {
 	}
 	// Still one unfinished event: the next byte is over the allowance.
 	_, err := w.Write([]byte("x"))
-	if err = w.finish(err); !errors.Is(err, errSSETransferBudget) || w.written > allowance {
+	if err = w.finish(t.Context(), err); !errors.Is(err, errSSETransferBudget) || w.written > allowance {
 		t.Fatalf("err=%v written=%d", err, w.written)
 	}
 }
@@ -816,13 +840,134 @@ func TestSSETransferWriterDeliversCommentHeartbeatsImmediately(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("DispatchSSEScan: %v", err)
 		}
-		if err := tw.finish(nil); err != nil {
+		if err := tw.finish(t.Context(), nil); err != nil {
 			t.Fatalf("finish: %v", err)
 		}
 		if got := <-delivered; got != "data: after\n\n" {
 			t.Fatalf("second chunk=%q, want %q", got, "data: after\n\n")
 		}
 	})
+
+	t.Run("leading UTF-8 BOM preserves bytes and flushes heartbeat", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			chunks []string
+		}{
+			{name: "single_write", chunks: []string{"\xef\xbb\xbf: ping\n"}},
+			{name: "split_1_1_rest", chunks: []string{"\xef", "\xbb", "\xbf: ping\n"}},
+			{name: "split_2_1_colon", chunks: []string{"\xef\xbb", "\xbf", ": ping\n"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var dst bytes.Buffer
+				w := &sseTransferWriter{writer: &dst, flusher: httptest.NewRecorder(), remaining: 100}
+				for _, chunk := range tc.chunks {
+					if _, err := w.Write([]byte(chunk)); err != nil {
+						t.Fatalf("Write(%q): %v", chunk, err)
+					}
+				}
+				const wantFirst = "\xef\xbb\xbf: ping\n"
+				if dst.String() != wantFirst || w.written != int64(len(wantFirst)) {
+					t.Fatalf("first: dst=%q written=%d, want %q (%d)", dst.String(), w.written, wantFirst, len(wantFirst))
+				}
+				const second = ": pong\n"
+				if _, err := w.Write([]byte(second)); err != nil {
+					t.Fatalf("Write second: %v", err)
+				}
+				if dst.String() != wantFirst+second || w.written != int64(len(wantFirst)+len(second)) {
+					t.Fatalf("second: dst=%q written=%d", dst.String(), w.written)
+				}
+			})
+		}
+
+		// A partial BOM prefix is real field content, not a BOM.
+		var dst bytes.Buffer
+		w := &sseTransferWriter{writer: &dst, flusher: httptest.NewRecorder(), remaining: 100}
+		if _, err := w.Write([]byte("\xef: ping\n")); err != nil {
+			t.Fatalf("Write partial BOM: %v", err)
+		}
+		if dst.Len() != 0 {
+			t.Fatalf("partial BOM flushed early: %q", dst.String())
+		}
+		if _, err := w.Write([]byte("\n")); err != nil {
+			t.Fatalf("Write blank line: %v", err)
+		}
+		if dst.String() != "\xef: ping\n\n" {
+			t.Fatalf("dst=%q, want full event", dst.String())
+		}
+	})
+}
+
+func TestSSETransferBudgetAdaptiveRefusalDoesNotCharge(t *testing.T) {
+	const body = "data: withheld upstream error event\n\n"
+	for _, route := range []string{"forward", "intercept"} {
+		for _, remaining := range []int64{-1, 10} {
+			t.Run(fmt.Sprintf("%s/remaining=%d", route, remaining), func(t *testing.T) {
+				d, w, out, budget, _ := newStreamDelivery(t, strings.NewReader(body), remaining)
+				d.cfg.ResponseScanning.SSEStreaming.Enabled = false
+				d.cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1
+				d.cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+				d.sc.Close()
+				d.sc = scanner.MustNew(d.cfg)
+				t.Cleanup(d.sc.Close)
+				d.resp.StatusCode = http.StatusServiceUnavailable
+				d.resp.Header.Set("Content-Type", "text/event-stream")
+				d.observeResponseFindings = func([]session.HostileFindingKind) {}
+				adaptiveCfg := adaptiveConfigBlockAll()
+
+				if route == "forward" {
+					d.w = d.p.withAdaptiveRefusal(w, adaptiveRefusalOptions{
+						config:    adaptiveCfg,
+						transport: TransportForward,
+						level:     func() int { return 1 },
+					})
+					d.deliverSSE()
+					if w.Code != http.StatusForbidden {
+						t.Fatalf("status=%d, want 403 adaptive refusal", w.Code)
+					}
+					if out.reason == scanner.AuditBudgetTruncated {
+						t.Fatalf("reason=%q, refused stream must not report budget_truncated", out.reason)
+					}
+				} else {
+					rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": {"text/event-stream"}},
+							Body:       io.NopCloser(strings.NewReader(body)),
+							Request:    r,
+						}, nil
+					})
+					ic := &InterceptContext{
+						TargetHost:       "api.vendor.example",
+						RequestedAddress: "93.184.216.34",
+						TargetPort:       "443",
+						Config:           d.cfg,
+						Scanner:          d.sc,
+						Logger:           audit.NewNop(),
+						Metrics:          d.p.metrics,
+						Proxy:            d.p,
+						Budget:           budget,
+					}
+					h := newInterceptHandler(ic, rt)
+					aw := d.p.withAdaptiveRefusal(w, adaptiveRefusalOptions{
+						config:    adaptiveCfg,
+						transport: TransportConnect,
+						level:     func() int { return 1 },
+					})
+					h.ServeHTTP(aw, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/events", nil))
+					if w.Code != http.StatusForbidden {
+						t.Fatalf("status=%d, want 403 adaptive refusal", w.Code)
+					}
+				}
+
+				if len(budget.recorded) != 1 || budget.recorded[0] != 0 {
+					t.Fatalf("budget charges=%v, want [0] for refused SSE stream", budget.recorded)
+				}
+				if !d.sc.CheckDataBudget("api.vendor.example").Allowed {
+					t.Fatal("domain budget was charged for refused SSE stream")
+				}
+			})
+		}
+	}
 }
 
 type channelSSEWriter struct {
