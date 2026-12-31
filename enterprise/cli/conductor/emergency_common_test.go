@@ -30,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 )
 
 const (
@@ -832,4 +833,15 @@ func TestSignEmergencyPreimagePropagatesError(t *testing.T) {
 	if _, err := signEmergencyPreimage(func() ([]byte, error) { return nil, wantErr }, signing.PurposeRemoteKillSigning, keys); !errors.Is(err, wantErr) {
 		t.Fatalf("signEmergencyPreimage error = %v, want preimage error", err)
 	}
+}
+
+func TestEmergencyClientMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerClientHandshakes(t, func(caPath, clientCertPath, clientKeyPath, serverURL string) (*http.Client, error) {
+		return buildEmergencyClient(emergencyClientOptions{
+			baseURL:  serverURL,
+			tlsCert:  clientCertPath,
+			tlsKey:   clientKeyPath,
+			serverCA: caPath,
+		})
+	})
 }

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 )
 
 type conductorReadRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -584,4 +585,24 @@ func TestEncodeQueryOmitsEmptyAndSorts(t *testing.T) {
 	if encodeQuery(map[string]string{"a": "", "b": " "}) != "" {
 		t.Fatalf("encodeQuery(all empty) = %q, want empty", encodeQuery(map[string]string{"a": ""}))
 	}
+}
+
+func TestConductorClientMLDSAPinnedPeerHandshakes(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("operator-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testtls.CheckMLDSAPeerClientHandshakes(t, func(caPath, clientCertPath, clientKeyPath, serverURL string) (*http.Client, error) {
+		c, err := newConductorClient(clientOptions{
+			server:         serverURL,
+			caFile:         caPath,
+			clientCertFile: clientCertPath,
+			clientKeyFile:  clientKeyPath,
+			tokenFile:      tokenFile,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.httpClient, nil
+	})
 }
