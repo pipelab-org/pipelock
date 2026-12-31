@@ -114,9 +114,7 @@ func finishOperatorLogGrant(ctx context.Context, env *installEnv) error {
 	if err := clearPendingServiceInstall(env); err != nil {
 		return undo(err)
 	}
-	if err := confirmEvidenceACLInventory(env); err != nil {
-		return undo(err)
-	}
+	confirmEvidenceACLInventory(env)
 	_, _ = fmt.Fprintf(env.out, "  %q can list %q and read all users' activity in %q.\n", env.operatorUser, env.logsDir(), env.serviceAuditLog)
 	return nil
 }
