@@ -56,9 +56,14 @@ manifest="$dir/release.json"
 revoked_ids=""
 revoked_lines="$(tr -d '\r' < "$revoked" | sed 's/#.*//' | awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }')"
 if [ -n "$revoked_lines" ]; then
+	# Same ceiling as internal/release maxRevokedKeys. A longer list is damage,
+	# not a list this checkout can apply.
+	revoked_count=0
 	while IFS= read -r rid; do
 		[[ "$rid" =~ ^[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}$ ]] || fail "cmd/pipelock-release-manifest/revoked_keys.txt has a malformed key ID"
 		! grep -Fxq -- "$rid" <<<"$revoked_ids" || fail "cmd/pipelock-release-manifest/revoked_keys.txt lists a repeated key ID"
+		revoked_count=$((revoked_count + 1))
+		[ "$revoked_count" -le 256 ] || fail "cmd/pipelock-release-manifest/revoked_keys.txt lists more than 256 key IDs"
 		revoked_ids+="$rid"$'\n'
 	done <<<"$revoked_lines"
 fi
@@ -92,7 +97,15 @@ signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "releas
 [[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
 jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
 	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
-jq -e '(.revoked_keys // []) | type == "array" and all(.[]; type == "string")' "$manifest" >/dev/null 2>&1 ||
+# Missing and JSON null mean there is nothing to apply. Do not use // here:
+# jq treats false as empty, so a damaged list would verify as "not withdrawn".
+# The ID rule is pqsig.ValidKeyID; 256 is internal/release maxRevokedKeys.
+jq -e 'if .revoked_keys == null then true else
+	(.revoked_keys | type) == "array" and
+	(.revoked_keys | length) <= 256 and
+	(.revoked_keys | all(.[]; type == "string" and test("^[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}$"))) and
+	(.revoked_keys | length) == (.revoked_keys | unique | length)
+end' "$manifest" >/dev/null 2>&1 ||
 	fail "release.json has a malformed revoked_keys list"
 unhex "$signer" > "$work/raw"
 ! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"

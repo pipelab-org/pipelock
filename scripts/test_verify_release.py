@@ -150,6 +150,11 @@ class VerifyRelease(unittest.TestCase):
         # CRLF in revoked_keys.txt matches the Go parser and still revokes the key.
         revoked_path.write_bytes(f"{ed_id}\r\n".encode())
         self.refused("withdrawn")
+        # 256 is the manifest limit. One more is damage, not a longer list to apply.
+        revoked_path.write_text("".join(f"ed25519:{i:064x}\n" for i in range(256)))
+        self.ok("--file", self.dir / ARCHIVE)
+        revoked_path.write_text("".join(f"ed25519:{i:064x}\n" for i in range(257)))
+        self.refused("more than 256")
 
     def test_manifest_self_revocation_is_refused(self):
         # Publish a manifest whose revoked_keys includes the Ed25519 signer, signed
@@ -168,6 +173,47 @@ class VerifyRelease(unittest.TestCase):
         subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der_path, "-keyform", "DER", "-rawin", "-in", msg_path, "-out", sig_path], check=True)
         (self.dir / "release.json.sig").write_text("ed25519:" + sig_path.read_bytes().hex() + "\n")
         self.refused("withdrawn")
+
+    def test_a_damaged_manifest_revocation_list_is_refused(self):
+        # The signature covers the damaged list, so a checker that only tests
+        # JSON types reports the release verified and skips the withdrawal.
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
+        other = "ed25519:" + "ab" * 32
+        base = json.loads((self.dir / "release.json").read_text())
+
+        def publish(value):
+            manifest = dict(base)
+            manifest["revoked_keys"] = value
+            raw = (json.dumps(manifest) + "\n").encode()
+            (self.dir / "release.json").write_bytes(raw)
+            pkcs8 = bytes.fromhex("302e020100300506032b657004220420" + self.ed["private_hex"])
+            der_path = self.home / "ed_priv.der"
+            der_path.write_bytes(pkcs8)
+            msg_path = self.home / "msg"
+            msg_path.write_bytes(b"Pipelock release manifest signature v1\n" + raw)
+            sig_path = self.home / "sig.bin"
+            subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der_path, "-keyform", "DER", "-rawin", "-in", msg_path, "-out", sig_path], check=True)
+            (self.dir / "release.json.sig").write_text("ed25519:" + sig_path.read_bytes().hex() + "\n")
+
+        publish([other])
+        self.ok("--file", self.dir / ARCHIVE)
+        publish([])
+        self.ok("--file", self.dir / ARCHIVE)
+        publish(None)
+        self.ok("--file", self.dir / ARCHIVE)
+        publish(["ed25519:" + f"{i:064x}" for i in range(256)])
+        self.ok("--file", self.dir / ARCHIVE)
+        for bad in (
+            False,
+            [ed_id + " "],
+            [ed_id.upper()],
+            ["not-a-key"],
+            [other, other],
+            ["ed25519:" + f"{i:064x}" for i in range(257)],
+            [1],
+        ):
+            publish(bad)
+            self.refused("malformed revoked_keys")
 
     def test_an_openssl_that_cannot_check_proves_nothing(self):
         stub = self.home / "openssl"
