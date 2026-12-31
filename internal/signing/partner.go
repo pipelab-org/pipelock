@@ -100,7 +100,10 @@ func (k *Keystore) ResolveVerifyKey(name string) (VerifyKey, error) {
 	err := k.readAgentKey(name, func(pub ed25519.PublicKey) (err error) {
 		key.Ed25519 = pub
 		key.Partner, err = k.loadPartnerPublic(k.PartnerPublicKeyPath(name))
-		return err
+		if err != nil || key.Partner != nil {
+			return err
+		}
+		return lonePartnerPrivate(k.PartnerPrivateKeyPath(name))
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		if key.Ed25519, err = k.LoadTrustedKey(name); err == nil {
@@ -130,8 +133,13 @@ func (k *Keystore) LoadSigningKey(name string) (SigningKey, error) {
 		}
 		key.Partner = nil
 		public, err := k.loadPartnerPublic(k.PartnerPublicKeyPath(name))
-		if err != nil || public == nil {
+		if err != nil {
 			return err
+		}
+		if public == nil {
+			// A private half alone is an interrupted or damaged key. Signing
+			// with Ed25519 only would drop the second signature.
+			return lonePartnerPrivate(k.PartnerPrivateKeyPath(name))
 		}
 		if key.Partner, err = pqsig.LoadKeyFile(k.PartnerPrivateKeyPath(name), partnerPurpose); err != nil {
 			return err
@@ -179,6 +187,19 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 	return errors.New("the key kept changing while it was read; try again")
 }
 
+// lonePartnerPrivate reports a private ML-DSA key whose public half is gone.
+// No public file and no private file means this agent has no partner.
+func lonePartnerPrivate(privatePath string) error {
+	_, err := os.Lstat(privatePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking ML-DSA private key: %w", err)
+	}
+	return errors.New("incomplete key: ML-DSA private key has no public half")
+}
+
 // loadPartnerPublic returns nil only when no file exists. A file that can't be
 // used is an error, never "no partner".
 func (k *Keystore) loadPartnerPublic(path string) (*pqsig.PublicKey, error) {
@@ -219,8 +240,8 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	return created && err == nil, err
 }
 
-// writePartner writes the private half first. If it stops in between, the agent
-// signs twice before anyone requires it, which is safe in that order only.
+// writePartner writes the private half first. If it stops in between, signing
+// and verifying fail until AddPartner writes the public half of that same key.
 func writePartner(dir string) error {
 	private := filepath.Join(dir, partnerPrivateFile)
 	public, err := pqsig.GenerateKeyFile(private, partnerPurpose)

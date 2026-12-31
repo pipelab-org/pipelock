@@ -280,6 +280,9 @@ func TestDamagedPartnerIsNeverNoPartner(t *testing.T) {
 	ks := partnerStore(t)
 	path := signedFile(t, ks)
 	addPartner(t, ks)
+	if _, err := ks.SignFile(testSigner, path, ""); err != nil {
+		t.Fatal(err)
+	}
 	public := ks.PartnerPublicKeyPath(testSigner)
 	private := filepath.Join(filepath.Dir(public), partnerPrivateFile)
 	for _, data := range []string{"", "zz"} {
@@ -308,13 +311,26 @@ func TestDamagedPartnerIsNeverNoPartner(t *testing.T) {
 	if _, err := ks.SignFile(testSigner, path, ""); err == nil {
 		t.Fatal("signed with halves that don't match")
 	}
-	// An interrupted AddPartner leaves only the private half. The agent still
-	// works, and trying again completes the same key.
+	// An interrupted AddPartner leaves only the private half. That is damage:
+	// signing and verifying must fail, and a refused sign must not delete a
+	// second signature. Trying again completes the same key.
 	if err := os.Remove(public); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(t, ks, signedFile(t, ks)); err != nil {
+	kept := path + SigExtension + PartnerSigExtension
+	before, err := os.ReadFile(kept)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(testSigner, path, ""); err == nil || !strings.Contains(err.Error(), "incomplete key") {
+		t.Fatalf("signed with a lone ML-DSA private half: %v", err)
+	}
+	if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), "incomplete key") {
+		t.Fatalf("verified with a lone ML-DSA private half: %v", err)
+	}
+	after, err := os.ReadFile(kept)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("refused sign changed the second signature: %v", err)
 	}
 	addPartner(t, ks)
 	if err := check(t, ks, signedFile(t, ks)); err != nil {
