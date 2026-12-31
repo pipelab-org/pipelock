@@ -1102,6 +1102,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		warnGateEvaluated  bool
 		warnContractGate   mcpContractGateOutput
 		warnContractErr    error
+		// A refusal that skipped verification must stay a refusal.
+		redirectRefusal string
 	)
 	if canVerifyDefinition {
 		shouldVerify := false
@@ -1113,9 +1115,10 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			if policyCfg != nil {
 				_, hasProfile = policyCfg.RedirectProfiles[policyVerdict.RedirectProfile]
 			}
+			redirectRefusal = mcpTaskReleaseRefusal(opts, frame, taintEval, true)
 			shouldVerify = !opts.receiptEffects.enabled &&
-				mcpTaskReleaseRefusal(opts, frame, taintEval, true) == "" &&
-				!(len(trimmedMsg) > 0 && trimmedMsg[0] == '[') &&
+				redirectRefusal == "" &&
+				(len(trimmedMsg) == 0 || trimmedMsg[0] != '[') &&
 				hasProfile
 		case config.ActionDefer:
 			deferContractGate, deferContractErr = evaluateMCPToolGate(frame, effectiveAction, len(reasons) > 0, opts)
@@ -1289,7 +1292,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			}
 			return result
 		}
-		if reason := mcpTaskReleaseRefusal(opts, frame, taintEval, true); reason != "" {
+		reason := redirectRefusal
+		if reason == "" {
+			reason = mcpTaskReleaseRefusal(opts, frame, taintEval, true)
+		}
+		if reason != "" {
 			refusalReason := taintEval.recordTaskReleaseRefusal(reason)
 			receiptLayer, receiptPattern, receiptSeverity = mcpReceiptLayerTaint, refusalReason, taintReceiptSeverity(taintEval)
 			denialAudit = mcpTaintDenialAudit()

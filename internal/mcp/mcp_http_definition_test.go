@@ -430,7 +430,7 @@ func TestDoorDefinitionSkipsDiscoveryOnLaterInputGates(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Allow the upstream HTTP URL and tool "other", so "echo" is refused by evaluateMCPToolGate.
+				// Allow tool "other" only, so "echo" is refused by evaluateMCPToolGate.
 				loaderPtr.Store(mcpLiveLockLoader(t, contractruntime.ModeLive,
 					contractruntimetest.HTTPEnforceRule("r-up", upParsed.Host, "/", http.MethodPost),
 					mcpCallableRule("r-other", "other", nil),
@@ -449,8 +449,10 @@ func TestDoorDefinitionSkipsDiscoveryOnLaterInputGates(t *testing.T) {
 				if f.lists.Load() != 0 || f.calls.Load() != 0 {
 					t.Fatalf("tool-gate-blocked call triggered upstream traffic: lists=%d calls=%d body=%s", f.lists.Load(), f.calls.Load(), body)
 				}
-				if strings.Contains(string(body), "definition_unverified") {
-					t.Fatalf("tool-gate denial masked by definition_unverified: %s", body)
+				// The upstream gate also refuses this test server's port, with
+				// the same block reason. Only the message tells the gates apart.
+				if !strings.Contains(string(body), "request blocked by live-lock contract") {
+					t.Fatalf("tool gate did not refuse the call first: %s", body)
 				}
 				data := decodeRPCError(t, string(body))
 				if got := data[mcpBlockReasonKey]; got != string(blockreason.ContractDefaultDeny) {

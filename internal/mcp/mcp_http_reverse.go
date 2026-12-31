@@ -2187,6 +2187,7 @@ func RunHTTPListenerProxy(
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
 		if opts.ApprovedDefinitions != nil && frame.IsToolsCall() {
+			contractAtScan := scanOpts.contractLoader().Current()
 			scanOpts.verifyDefinition = func() definitionVerifyOutcome {
 				if !stateBound || opts.ListenerDoor == nil || clientState.transient || headerVersion == "" || frame.ToolCallName == "" {
 					return definitionVerifyMismatch
@@ -2197,10 +2198,16 @@ func RunHTTPListenerProxy(
 				discoveryOpts := scanOpts
 				discoveryOpts.UpstreamHeaders = opts.UpstreamHeaders
 				discoveryOpts.verifyDefinition = nil
-				return (mcpContractDiscoveryRequest{
+				outcome := (mcpContractDiscoveryRequest{
 					request: r, client: upstreamClient, upstream: upstreamURL, opts: discoveryOpts,
 					state: clientState, log: safeLogW, tool: frame.ToolCallName,
 				}).verifyApproved(opts.ApprovedDefinitions[frame.ToolCallName])
+				// The contract gates ran before this wait and their verdicts are
+				// reused. A contract activated meanwhile may refuse the call.
+				if outcome == definitionVerifyMatched && scanOpts.contractLoader().Current() != contractAtScan {
+					return definitionVerifyUnavailable
+				}
+				return outcome
 			}
 		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
