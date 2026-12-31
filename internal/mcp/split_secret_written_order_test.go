@@ -571,6 +571,13 @@ func TestScanInputSplit_InitialOutsideFindingPlusInsideSplitRetainsRawSite(t *te
 			msg:      `{"jsonrpc":"2.0","method":"tools/call","trace":{"note":"WARN_ABCDEF"},"params":{"name":"note","arguments":{"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}},"id":2}`,
 			wantView: rawSite,
 		},
+		// The split passes read values only, so a finding in a member name is
+		// seen by the joined scan alone and split provenance cannot exclude it.
+		{
+			name:     "outside initial key warning plus inside core split retains rawSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","trace":{"WARN_ABCDEF":1},"params":{"name":"note","arguments":{"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}},"id":4}`,
+			wantView: rawSite,
+		},
 		{
 			name:     "inside initial warning plus inside split keeps splitSite",
 			msg:      `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"note","arguments":{"note":"WARN_ABCDEF","a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}},"id":3}`,
@@ -597,6 +604,68 @@ func TestScanInputSplit_InitialOutsideFindingPlusInsideSplitRetainsRawSite(t *te
 			if res.Clean {
 				t.Fatalf("expected enforcing split finding, got clean result: %+v", res)
 			}
+			if view != tc.wantView {
+				t.Fatalf("scanInputSplit view = %q, want %q", view, tc.wantView)
+			}
+		})
+	}
+}
+
+// Without a split addition, only findings that all sit inside params.arguments
+// may name the arguments site.
+func TestScanInputSplit_NoSplitAdditionViewSelection(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "outside-warn-pattern",
+		Regex:    `WARN_ABCDEF`,
+		Severity: config.SeverityMedium,
+		Action:   config.ActionWarn,
+	}, config.DLPPattern{
+		// Enforcing matches are deduplicated across passes, so a re-find is
+		// not counted as a split addition.
+		Name:     "inside-block-pattern",
+		Regex:    `BLOCK_QRSTUV`,
+		Severity: config.SeverityCritical,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	tests := []struct {
+		name     string
+		msg      string
+		wantView string
+	}{
+		{
+			name:     "no findings keeps rawSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"note","arguments":{"note":"hello"}},"id":1}`,
+			wantView: rawSite,
+		},
+		{
+			name:     "outside finding keeps rawSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","trace":{"WARN_ABCDEF":1},"params":{"name":"note","arguments":{"note":"hello"}},"id":2}`,
+			wantView: rawSite,
+		},
+		{
+			name:     "inside finding names argumentsSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"note","arguments":{"note":"BLOCK_QRSTUV"}},"id":3}`,
+			wantView: argumentsSite,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			extracted := extract.AllStringsFromJSONResult(json.RawMessage(tc.msg))
+			joined := joinStrings(extracted.Strings)
+			initial := sc.ScanTextForDLPWithTypedCardView(t.Context(), joined, extract.JoinCardAtoms(extracted.Atoms, " "))
+			_, _, view, _, _ := scanInputSplit(t.Context(), sc, initial, inputSplitViews{
+				raw:       []byte(tc.msg),
+				joined:    joined,
+				atoms:     extracted.Atoms,
+				method:    methodToolsCall,
+				strs:      extracted.Strings,
+				baseCount: len(extracted.Strings),
+			})
 			if view != tc.wantView {
 				t.Fatalf("scanInputSplit view = %q, want %q", view, tc.wantView)
 			}
