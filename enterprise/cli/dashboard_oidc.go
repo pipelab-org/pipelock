@@ -21,16 +21,19 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+
 	"github.com/luckyPipewrench/pipelock/enterprise/dashboard"
+	"github.com/luckyPipewrench/pipelock/internal/loginjwt"
 )
 
 const (
-	dashboardOIDCAlgorithm       = "RS256"
 	dashboardOIDCClockLeeway     = 30 * time.Second
 	dashboardOIDCDefaultCacheTTL = 5 * time.Minute
 	dashboardOIDCHTTPTimeout     = 5 * time.Second
@@ -44,20 +47,21 @@ const (
 )
 
 type dashboardOIDCOptions struct {
-	Issuer       string
-	Audience     string
-	RoleClaim    string
-	RoleMapJSON  string
-	HTTPClient   *http.Client
-	Now          func() time.Time
-	JWKSCacheTTL time.Duration
+	SigningAlgorithms []string
+	Issuer            string
+	Audience          string
+	RoleClaim         string
+	RoleMapJSON       string
+	HTTPClient        *http.Client
+	Now               func() time.Time
+	JWKSCacheTTL      time.Duration
 }
 
 func validateDashboardAuthenticatorConfig(opts dashboardServeOptions) error {
 	issuerConfigured := strings.TrimSpace(opts.oidcIssuer) != ""
 	anyOIDCOption := issuerConfigured || strings.TrimSpace(opts.oidcAudience) != "" ||
 		strings.TrimSpace(opts.oidcClientID) != "" || strings.TrimSpace(opts.oidcRoleClaim) != "" ||
-		strings.TrimSpace(opts.oidcRoleMap) != ""
+		strings.TrimSpace(opts.oidcRoleMap) != "" || opts.oidcSigningAlgorithms != nil
 	if anyOIDCOption && !issuerConfigured {
 		return errors.New("--oidc-issuer is required when any OIDC option is set")
 	}
@@ -75,6 +79,9 @@ func validateDashboardAuthenticatorConfig(opts dashboardServeOptions) error {
 	}
 	if !issuerConfigured {
 		return nil
+	}
+	if _, err := loginjwt.Algorithms(opts.oidcSigningAlgorithms); err != nil {
+		return fmt.Errorf("--oidc-signing-algorithms: %w", err)
 	}
 	if strings.TrimSpace(opts.oidcAudience) == "" && strings.TrimSpace(opts.oidcClientID) == "" {
 		return errors.New("--oidc-audience or --oidc-client-id is required with --oidc-issuer")
@@ -197,6 +204,10 @@ type dashboardOIDCDiscovery struct {
 }
 
 func newDashboardOIDCAuthenticator(ctx context.Context, opts dashboardOIDCOptions) (*dashboardOIDCAuthenticator, error) {
+	algorithms, err := loginjwt.Algorithms(opts.SigningAlgorithms)
+	if err != nil {
+		return nil, fmt.Errorf("--oidc-signing-algorithms: %w", err)
+	}
 	issuer := strings.TrimSpace(opts.Issuer)
 	if err := validateDashboardOIDCURL("--oidc-issuer", issuer); err != nil {
 		return nil, err
@@ -249,10 +260,11 @@ func newDashboardOIDCAuthenticator(ctx context.Context, opts dashboardOIDCOption
 		return nil, err
 	}
 	keys := &dashboardJWKSCache{
-		uri:    discovery.JWKSURI,
-		client: client,
-		now:    now,
-		ttl:    cacheTTL,
+		algorithms: algorithms,
+		uri:        discovery.JWKSURI,
+		client:     client,
+		now:        now,
+		ttl:        cacheTTL,
 	}
 	if err := keys.refresh(ctx); err != nil {
 		return nil, fmt.Errorf("load OIDC JWKS: %w", err)
@@ -362,15 +374,16 @@ func requireJSONEOF(decoder *json.Decoder) error {
 }
 
 type dashboardJWKSCache struct {
-	mu        sync.Mutex
-	uri       string
-	client    *http.Client
-	now       func() time.Time
-	ttl       time.Duration
-	keys      map[string]*rsa.PublicKey
-	expiresAt time.Time
-	lastMiss  time.Time
-	inflight  *dashboardJWKSRefresh
+	algorithms []jose.SignatureAlgorithm
+	mu         sync.Mutex
+	uri        string
+	client     *http.Client
+	now        func() time.Time
+	ttl        time.Duration
+	keys       map[string]crypto.PublicKey
+	expiresAt  time.Time
+	lastMiss   time.Time
+	inflight   *dashboardJWKSRefresh
 	// generation counts successful refreshes. A caller records it when it
 	// decides to refresh, so a refresh that completed after that decision
 	// satisfies the caller instead of admitting another fetch.
@@ -393,6 +406,8 @@ type dashboardJWKS struct {
 }
 
 type dashboardJWK struct {
+	loginjwt.PrivateKeyFields
+	Public  string   `json:"pub"`
 	KeyType string   `json:"kty"`
 	KeyID   string   `json:"kid"`
 	Use     string   `json:"use"`
@@ -402,7 +417,7 @@ type dashboardJWK struct {
 	E       string   `json:"e"`
 }
 
-func (c *dashboardJWKSCache) key(ctx context.Context, keyID string) (*rsa.PublicKey, error) {
+func (c *dashboardJWKSCache) key(ctx context.Context, keyID string) (crypto.PublicKey, error) {
 	c.mu.Lock()
 	now := c.now()
 	if key := c.keys[keyID]; key != nil && now.Before(c.expiresAt) {
@@ -548,13 +563,13 @@ func (c *dashboardJWKSCache) fetchAndStore(ctx context.Context) error {
 	if err := fetchDashboardOIDCJSON(ctx, c.client, c.uri, &set); err != nil {
 		return err
 	}
-	keys := make(map[string]*rsa.PublicKey)
+	keys := make(map[string]crypto.PublicKey)
 	for _, jwk := range set.Keys {
-		key, include, err := parseDashboardRSAJWK(jwk)
+		key, err := c.parseKey(jwk)
 		if err != nil {
 			return err
 		}
-		if !include {
+		if key == nil {
 			continue
 		}
 		if _, duplicate := keys[jwk.KeyID]; duplicate {
@@ -563,7 +578,7 @@ func (c *dashboardJWKSCache) fetchAndStore(ctx context.Context) error {
 		keys[jwk.KeyID] = key
 	}
 	if len(keys) == 0 {
-		return errors.New("OIDC JWKS contains no usable RS256 signing keys")
+		return errors.New("OIDC JWKS contains no usable signing keys for configured algorithms")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -572,15 +587,44 @@ func (c *dashboardJWKSCache) fetchAndStore(ctx context.Context) error {
 	return nil
 }
 
+func (c *dashboardJWKSCache) parseKey(jwk dashboardJWK) (crypto.PublicKey, error) {
+	// A published private key is refused even on an entry this login wouldn't use.
+	if jwk.HasPrivateMaterial() {
+		return nil, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
+	}
+	if jwk.KeyType == "AKP" {
+		alg := jose.SignatureAlgorithm(jwk.Alg)
+		if !slices.Contains(c.algorithms, alg) || (jwk.Use != "" && jwk.Use != "sig") ||
+			(jwk.KeyOps != nil && !containsString(jwk.KeyOps, "verify")) {
+			return nil, nil
+		}
+		if jwk.KeyID == "" || len(jwk.KeyID) > dashboardOIDCMaxRoleLength {
+			return nil, errors.New("OIDC JWKS has a usable AKP key with an empty or overlong kid")
+		}
+		return loginjwt.ParseMLDSAKey(alg, jwk.Public, jwk.Priv)
+	}
+	if !slices.Contains(c.algorithms, jose.RS256) {
+		return nil, nil
+	}
+	key, include, err := parseDashboardRSAJWK(jwk)
+	if !include || err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
 func parseDashboardRSAJWK(jwk dashboardJWK) (*rsa.PublicKey, bool, error) {
-	if jwk.KeyType != "RSA" || (jwk.Use != "" && jwk.Use != "sig") || (jwk.Alg != "" && jwk.Alg != dashboardOIDCAlgorithm) {
+	if jwk.KeyType != "RSA" || (jwk.Use != "" && jwk.Use != "sig") || (jwk.Alg != "" && jwk.Alg != string(jose.RS256)) {
+		return nil, false, nil
+	}
+	if jwk.KeyOps != nil && !containsString(jwk.KeyOps, "verify") {
 		return nil, false, nil
 	}
 	if jwk.KeyID == "" || len(jwk.KeyID) > dashboardOIDCMaxRoleLength {
 		return nil, false, errors.New("OIDC JWKS has a usable RSA key with an empty or overlong kid")
 	}
-	if len(jwk.KeyOps) > 0 && !containsString(jwk.KeyOps, "verify") {
-		return nil, false, nil
+	if jwk.HasPrivateMaterial() {
+		return nil, false, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
 	}
 	nBytes, err := base64.RawURLEncoding.Strict().DecodeString(jwk.N)
 	if err != nil {
@@ -631,8 +675,9 @@ func (a *dashboardOIDCAuthenticator) authenticate(r *http.Request) (*dashboardOI
 	if err := decodeDashboardJWTJSON(headerBytes, &header); err != nil {
 		return nil, fmt.Errorf("decode OIDC JWT header: %w", err)
 	}
-	if header.Algorithm != dashboardOIDCAlgorithm {
-		return nil, fmt.Errorf("OIDC JWT algorithm %q is not allowed; expected RS256", header.Algorithm)
+	algorithm := jose.SignatureAlgorithm(header.Algorithm)
+	if !slices.Contains(a.keys.algorithms, algorithm) {
+		return nil, fmt.Errorf("OIDC JWT algorithm %q is not allowed", algorithm)
 	}
 	if header.KeyID == "" || len(header.KeyID) > dashboardOIDCMaxRoleLength {
 		return nil, errors.New("OIDC JWT kid is empty or overlong")
@@ -648,9 +693,9 @@ func (a *dashboardOIDCAuthenticator) authenticate(r *http.Request) (*dashboardOI
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature); err != nil {
-		return nil, errors.New("OIDC JWT signature verification failed")
+	signingInput := []byte(parts[0] + "." + parts[1])
+	if err := verifyDashboardSignature(key, algorithm, signingInput, signature); err != nil {
+		return nil, err
 	}
 
 	// Claims are decoded only after the signature succeeds; no identity or
@@ -664,6 +709,23 @@ func (a *dashboardOIDCAuthenticator) authenticate(r *http.Request) (*dashboardOI
 		return nil, fmt.Errorf("decode verified OIDC claims: %w", err)
 	}
 	return a.principalFromClaims(claims)
+}
+
+func verifyDashboardSignature(key crypto.PublicKey, algorithm jose.SignatureAlgorithm, input, signature []byte) error {
+	switch key := key.(type) {
+	case *rsa.PublicKey:
+		if algorithm == jose.RS256 {
+			digest := sha256.Sum256(input)
+			if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) == nil {
+				return nil
+			}
+		}
+	case *loginjwt.MLDSAKey:
+		if key.VerifyPayload(input, signature, algorithm) == nil {
+			return nil
+		}
+	}
+	return errors.New("OIDC JWT signature verification failed")
 }
 
 func decodeDashboardJWTJSON(data []byte, dst any) error {

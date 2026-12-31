@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/loginjwt"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -365,12 +367,30 @@ func conductorSigningKeyAdvisories(cfg *config.Config) []string {
 	return out
 }
 
+// mcpDoorJWKSNeeds describes a key set the configured algorithms can use.
+func mcpDoorJWKSNeeds(configured []string) string {
+	algorithms, err := loginjwt.Algorithms(configured)
+	if err != nil {
+		return fmt.Sprintf("Fix mcp_door.signing_algorithms first: %v.", err)
+	}
+	var names, kinds []string
+	for _, algorithm := range algorithms {
+		names = append(names, string(algorithm))
+		if algorithm == jose.RS256 {
+			kinds = append(kinds, "An RSA key needs at least 2048 bits, and alg must be RS256 if it is set.")
+		} else {
+			kinds = append(kinds, fmt.Sprintf("An %s key needs kty AKP, alg %s and its public key in pub.", algorithm, algorithm))
+		}
+	}
+	return "Use a JWKS with at least one public key for " + strings.Join(names, ", ") + ", with distinct key IDs. " + strings.Join(kinds, " ") +
+		" If they are set, use must be sig and key_ops must include verify. Remove every private key field. Group and other users must not have write access."
+}
+
 // mcpDoorFileAdvisories reports verifier material that would stop the MCP
 // listener from starting. It never contacts the issuer.
 func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
 	field, path := "jwks_file", cfg.JWKSFile
-	needs := "Use a non-empty JWKS of public RSA signing keys of at least 2048 bits with distinct key IDs. " +
-		"If specified, alg must be RS256 and use must be sig. Group and other users must not have write access."
+	needs := mcpDoorJWKSNeeds(cfg.SigningAlgorithms)
 	if cfg.Mode == config.MCPDoorIntrospection {
 		field, path = "client_secret_file", cfg.ClientSecretFile
 		needs = "Use a non-empty one-line secret of at most 8192 bytes with owner-only permissions."

@@ -136,6 +136,7 @@ startup error.
 | `--rekor-log-key` | none | Pinned Rekor log public key for verifying Rekor SET, checkpoint, and inclusion proof. Repeat for rotations. |
 | `--license-crl-file` | none | Signed license revocation list; falls back to `PIPELOCK_LICENSE_CRL_FILE`. |
 | `--tls-cert`, `--tls-key` | none | TLS server certificate and key. Both or neither. |
+| `--oidc-signing-algorithms` | `RS256` | Comma-separated allowlist of `RS256`, `ML-DSA-65`, and `ML-DSA-87`. An explicit list replaces the default. |
 | `--oidc-issuer` | none | OIDC issuer URL used for discovery and exact issuer validation. |
 | `--oidc-audience` | none | Expected OIDC audience. Required with `--oidc-issuer` unless `--oidc-client-id` is set. |
 | `--oidc-client-id` | none | Alias for `--oidc-audience`; both values must match when both are set. |
@@ -255,11 +256,13 @@ ID, which Keycloak does for the client that obtained the token; the dashboard
 requires that `azp` match when more than one audience is present.
 
 Discovery and JWKS documents are size-bounded, duplicate JSON members are
-rejected, only RS256 signing keys are accepted, and token claims are decoded
+rejected, only configured signing algorithms are accepted, and token claims are decoded
 only after the signature verifies. An unknown JWT `kid` triggers at most one
 bounded JWKS refresh per refresh window. Additional unknown-key requests inside
 that window fail closed without refetching the JWKS endpoint; a throttled
 refresh never authenticates the request.
+
+If your identity provider issues [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) tokens and publishes matching public keys, set `--oidc-signing-algorithms=ML-DSA-65,ML-DSA-87` to refuse RSA tokens. Use a mixed list with `RS256` during a transition if you still need to accept RSA tokens. This flag is read at startup. The dashboard still trusts the issuer's HTTPS discovery and JWKS endpoints for the signing keys.
 
 Pick a role source with `--oidc-role-claim` and map it to bounded dashboard
 permissions with `--oidc-role-map`. The role claim can be `azp` (the client ID,
