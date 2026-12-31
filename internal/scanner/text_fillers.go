@@ -169,7 +169,8 @@ func htmlFillerSpans(text string) []textSection {
 		pos = end
 		switch tt {
 		case nethtml.TextToken:
-			if raw == "" {
+			// Blank text between two tags or comments doesn't end the gap.
+			if raw == "" && !blankHTMLText(text[start:end]) {
 				flush(start)
 				continue
 			}
@@ -194,6 +195,10 @@ func htmlFillerSpans(text string) []textSection {
 			conceal(start)
 		}
 	}
+}
+
+func blankHTMLText(text string) bool {
+	return !strings.ContainsFunc(html.UnescapeString(text), func(r rune) bool { return !opaqueGapRune(r) })
 }
 
 // utf7FillerSpans finds long single UTF-7 shifted runs (+...-) that decode to
