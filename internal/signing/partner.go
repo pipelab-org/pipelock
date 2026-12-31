@@ -202,7 +202,7 @@ func (k *Keystore) damagedKey(name string, cause error) error {
 	} else if lone, err := k.checkAgentFiles(name); err == nil && lone {
 		repair = fmt.Sprintf("run pipelock keygen %s --mldsa to write it again without replacing keys", name)
 	}
-	return fmt.Errorf("incomplete or damaged key for agent %q: %s; %s", name, cause, repair)
+	return fmt.Errorf("incomplete or damaged key for agent %q: %s; %s", name, cause.Error(), repair)
 }
 
 // canReplaceAgent makes the checks that keygen --force makes before it replaces
