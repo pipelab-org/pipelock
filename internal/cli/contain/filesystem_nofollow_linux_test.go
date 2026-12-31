@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOpenNoFollowDirRejectsIntermediateSymlink(t *testing.T) {
@@ -43,6 +45,57 @@ func TestOpenNoFollowDirRejectsIntermediateSymlink(t *testing.T) {
 	}
 	if _, err := openNoFollowDir(filepath.Join(relative, "child")); err == nil {
 		t.Fatal("relative intermediate symlink was followed")
+	}
+}
+
+func TestWalkNoSymlinkDir(t *testing.T) {
+	base := writableSymlinkFreeDir(t)
+	child := filepath.Join(base, "real", "child")
+	if err := os.MkdirAll(child, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "real", "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"absolute": filepath.Join(base, "real"), "relative": "real", "final": child} {
+		if err := os.Symlink(target, filepath.Join(base, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.Open(filepath.Clean(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	dirfd := int(root.Fd())
+	fd, err := walkNoSymlinkDir(dirfd, "real/child")
+	if err != nil {
+		t.Fatalf("real directory: %v", err)
+	}
+	opened := os.NewFile(uintptr(fd), child)
+	defer func() { _ = opened.Close() }()
+	got, err := opened.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Fatal("opened a different directory")
+	}
+	if _, err := opened.ReadDir(-1); err != nil {
+		t.Errorf("final directory is not readable: %v", err)
+	}
+	for _, rel := range []string{"absolute/child", "relative/child", "final", "real/file", "real/missing", "real/../real", "real//child", "/real", "."} {
+		if fd, err := walkNoSymlinkDir(dirfd, rel); err == nil {
+			_ = unix.Close(fd)
+			t.Errorf("opened %q", rel)
+		}
+	}
+	if _, err := root.Stat(); err != nil {
+		t.Errorf("closed the caller's directory: %v", err)
 	}
 }
 
