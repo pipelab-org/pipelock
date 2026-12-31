@@ -86,6 +86,11 @@ string `pipelock release manifest v1`. A file holds up to four lines, so an old,
 a new and a recovery key can sign the same release. A client needs a valid line
 from one key it trusts.
 
+Before the keys are listed, the release workflow has to publish
+`release.json.mldsa`, and both of its promotion checks have to download it. They
+fetch only `release.json` and `release.json.sig` today, so they would refuse the
+first release that needs both signatures.
+
 Turning it on takes one bridge release. It's signed with Ed25519 as usual, so
 every existing install accepts it, and its binary carries the new keyring. From
 then on that install needs both signatures. Sign the bridge release with both

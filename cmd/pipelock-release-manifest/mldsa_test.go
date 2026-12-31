@@ -21,6 +21,18 @@ import (
 
 type generatedKey struct{ private, public, id string }
 
+// Tests start with no ML-DSA keys, whatever mldsa_keys.txt lists. One that needs
+// keys sets MLDSAKeyringHex, which still goes through the real lookup.
+func init() {
+	lookup := compiledMLDSAKeys
+	compiledMLDSAKeys = func(version string) string {
+		if releasetrust.MLDSAKeyringHex == "" {
+			return ""
+		}
+		return lookup(version)
+	}
+}
+
 func genMLDSA(t *testing.T) generatedKey {
 	t.Helper()
 	var stdout, stderr bytes.Buffer

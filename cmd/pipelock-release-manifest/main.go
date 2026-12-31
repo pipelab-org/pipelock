@@ -46,6 +46,9 @@ const (
 //go:embed revoked_keys.txt
 var revokedKeysText string
 
+// compiledMLDSAKeys is a variable so tests don't depend on which keys are listed.
+var compiledMLDSAKeys = releasetrust.MLDSAKeyringFor
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "pipelock-release-manifest: %v\n", err)
@@ -165,7 +168,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return err
 	}
 	if strings.TrimSpace(*mldsaKeyringHex) == "" {
-		*mldsaKeyringHex = releasetrust.MLDSAKeyringFor(*tag)
+		*mldsaKeyringHex = compiledMLDSAKeys(*tag)
 	}
 	if err := releasetrust.CheckNotRevoked(revoked, *signerKeyID, *keyringHex, *mldsaKeyringHex); err != nil {
 		return err
@@ -264,7 +267,7 @@ func runVerify(dist, manifestPath, keyringHex, mldsaKeyringHex string, stdout io
 		if err != nil {
 			return fmt.Errorf("verify %s: %w", releasetrust.ManifestFile, err)
 		}
-		mldsaKeyringHex = releasetrust.MLDSAKeyringFor(manifest.Tag)
+		mldsaKeyringHex = compiledMLDSAKeys(manifest.Tag)
 	}
 	trust := releasetrust.Trust{
 		Ed25519Hex: keyringHex, MLDSAHex: mldsaKeyringHex,

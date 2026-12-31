@@ -400,6 +400,13 @@ class VerifyRelease(unittest.TestCase):
         self.refused("no signature from a key")
         self.publish(self.pq)
         old = (self.dir / "release.json.mldsa").read_text()
+        # The last character has unused bits. The updater wants them to be zero.
+        digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        body = old.rstrip("\n").rstrip("=")
+        padding = len(old.rstrip("\n")) - len(body)
+        self.assertGreater(padding, 0)
+        (self.dir / "release.json.mldsa").write_text(body[:-1] + digits[digits.index(body[-1]) + 1] + "=" * padding + "\n")
+        self.refused("malformed base64")
         (self.dir / "release.json.mldsa").write_text(old + old)
         self.refused("two signatures from")
         (self.dir / "release.json.mldsa").write_text(old + "junk\n")

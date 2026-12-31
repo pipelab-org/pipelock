@@ -16,6 +16,18 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/release"
 )
 
+// Tests start with no ML-DSA keys, whatever mldsa_keys.txt lists. One that needs
+// keys sets MLDSAKeyringHex, which still goes through the real lookup.
+func init() {
+	lookup := compiledMLDSAKeys
+	compiledMLDSAKeys = func(version string) string {
+		if release.MLDSAKeyringHex == "" {
+			return ""
+		}
+		return lookup(version)
+	}
+}
+
 func TestVersionCmd(t *testing.T) {
 	cmd := versionCmd()
 
