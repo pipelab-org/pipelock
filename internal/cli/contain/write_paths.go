@@ -44,7 +44,7 @@ func (p writePath) describe() string {
 }
 
 // requireContainWritePaths mirrors the writers reachable from managedServiceArgv.
-// ReadWritePaths permits only dataDir; the recursive evidence ACL additionally
+// ReadWritePaths permits only dataDir. The recursive recorder ACL also
 // requires the recorder to stay at its fixed managed location.
 func requireContainWritePaths(env *installEnv, cfg *config.Config, configPath string, dryRun bool) error {
 	var paths []writePath
@@ -138,8 +138,8 @@ func requireContainWritePaths(env *installEnv, cfg *config.Config, configPath st
 		} else if !pathWithin(root, resolved) {
 			return fmt.Errorf("contain install config preflight failed for %s: %s %s is outside the managed writable data directory %s; set %s so that it and every path the service derives from it stay inside %s, then rerun contain install; refusing install", configPath, p.field, p.describe(), env.dataDir, p.field, env.dataDir)
 		}
-		// Recursive evidence ACLs also grant read access to existing files on
-		// reinstall. Keep private state out even when its initial mode is 0600.
+		// Keep private state out of both evidence trees. An earlier
+		// installation can have granted access recursively, including logs.
 		if evidenceDir := evidenceDirContaining(env, root, resolved); evidenceDir != "" {
 			allowed := p.recorder
 			switch p.field {
@@ -149,7 +149,7 @@ func requireContainWritePaths(env *installEnv, cfg *config.Config, configPath st
 				allowed = evidenceDir == env.logsDir()
 			}
 			if !allowed {
-				return fmt.Errorf("contain install config preflight failed for %s: %s %s resolves inside operator-readable evidence directory %s; set %s so that it and every path the service derives from it stay inside %s but outside %s and %s, then rerun contain install; refusing install", configPath, p.field, p.describe(), evidenceDir, p.field, env.dataDir, env.logsDir(), env.recorderDir())
+				return fmt.Errorf("contain install config preflight failed for %s: %s %s resolves inside reserved evidence directory %s; set %s so that it and every path the service derives from it stay inside %s but outside %s and %s, then rerun contain install; refusing install", configPath, p.field, p.describe(), evidenceDir, p.field, env.dataDir, env.logsDir(), env.recorderDir())
 			}
 		}
 	}
@@ -195,7 +195,7 @@ func requirePrivateMaterialOutsideEvidence(env *installEnv, cfg *config.Config, 
 				}
 			}
 			if evidenceDir := evidenceDirContaining(env, root, resolved); evidenceDir != "" {
-				return fmt.Errorf("contain install config preflight failed for %s: %s %q resolves inside operator-readable evidence directory %s; move this private material outside %s and %s and set %s to the new location, then rerun contain install; refusing install", configPath, secret.field, secret.value, evidenceDir, env.logsDir(), env.recorderDir(), secret.field)
+				return fmt.Errorf("contain install config preflight failed for %s: %s %q resolves inside reserved evidence directory %s; move this private material outside %s and %s and set %s to the new location, then rerun contain install; refusing install", configPath, secret.field, secret.value, evidenceDir, env.logsDir(), env.recorderDir(), secret.field)
 			}
 			if err != nil {
 				return fmt.Errorf("contain install config preflight failed for %s: %s %q: resolve private material path: %w; make its ancestors inspectable by the installer or move the material outside %s and %s and set %s to the new location, then rerun contain install; refusing install", configPath, secret.field, secret.value, err, env.logsDir(), env.recorderDir(), secret.field)
@@ -205,8 +205,8 @@ func requirePrivateMaterialOutsideEvidence(env *installEnv, cfg *config.Config, 
 	return nil
 }
 
-// evidenceDirContaining names the evidence directory that receives the
-// recursive operator ACL and contains resolved, or returns "". root is the
+// evidenceDirContaining names the reserved evidence directory that
+// contains resolved, or returns "". root is the
 // resolved data directory; the configured spelling is also checked so a
 // lexical fallback path under a symlinked data directory still matches.
 func evidenceDirContaining(env *installEnv, root, resolved string) string {

@@ -1,0 +1,299 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package contain
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const testLogReader = "60120"
+
+// Use a real, private log and a numeric reader distinct from the file owner.
+// The non-root test process stands in for the service. No system users change.
+func logAccessFixture(t *testing.T) *installEnv {
+	t.Helper()
+	for _, tool := range []string{"setfacl", "getfacl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("missing %s: %v", tool, err)
+		}
+	}
+	env, _, _ := newFakeEnv(t)
+	if err := os.MkdirAll(env.logsDir(), modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	env.serviceAuditLog = filepath.Join(env.logsDir(), "requests.log")
+	if err := os.WriteFile(env.serviceAuditLog, []byte("event\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.runViewerACL = runViewerACLCommand
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		switch name {
+		case env.proxyUserName:
+			return &user.User{Username: name, Uid: strconv.Itoa(os.Getuid()), Gid: strconv.Itoa(os.Getgid())}, nil
+		case containInstallOperatorUser:
+			return &user.User{Username: name, Uid: testLogReader, Gid: testLogReader}, nil
+		default:
+			return lookup(name)
+		}
+	}
+	return env
+}
+
+func logFixtureACL(t *testing.T, path, command string, args ...string) string {
+	t.Helper()
+	f, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	out, code, err := runViewerACLCommand(t.Context(), f, command, append(args, path)...)
+	if err != nil || code != 0 {
+		t.Fatalf("%s %s: exit %d: %v: %s", command, path, code, err, out)
+	}
+	return out
+}
+
+func currentLogACL(t *testing.T, path string) string {
+	t.Helper()
+	return logFixtureACL(t, path, "getfacl", "-cpn")
+}
+
+func TestOperatorLogCurrentFileOnly(t *testing.T) {
+	env := logAccessFixture(t)
+	sibling := filepath.Join(env.logsDir(), "previous.log")
+	if err := os.WriteFile(sibling, []byte("previous\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := currentLogACL(t, sibling)
+	for range 2 {
+		if err := finishOperatorLogGrant(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		file := currentLogACL(t, env.serviceAuditLog)
+		if !strings.Contains(file, "user:"+testLogReader+":r--\n") || !strings.Contains(file, "mask::r--\n") {
+			t.Fatalf("no effective read grant: %s", file)
+		}
+		dir := currentLogACL(t, env.logsDir())
+		if !strings.Contains(dir, "user:"+testLogReader+":r-x\n") || strings.Contains(dir, "default:") {
+			t.Fatalf("the event reader needs to open the final directory without granting inherited access: %s", dir)
+		}
+		if currentLogACL(t, sibling) != before {
+			t.Fatal("granted access to another file")
+		}
+	}
+}
+
+func TestOperatorLogFailedSetupRestoresExistingACLs(t *testing.T) {
+	env := logAccessFixture(t)
+	log := env.serviceAuditLog
+	// A legacy inherited reader and another account are present but masked.
+	logFixtureACL(t, log, "setfacl", "-n", "-m", "u:"+testLogReader+":r-x,u:60121:r--,g::r-x,m::---")
+	logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+testLogReader+":r-x")
+	before, dir := currentLogACL(t, log), currentLogACL(t, env.logsDir())
+	pending := pendingServiceInstallPath(env)
+	if err := os.MkdirAll(filepath.Dir(pending), modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pending, []byte(pendingServiceInstallRecord), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.removeFile = func(path string) error {
+		if path != pending {
+			t.Fatalf("unrelated removal %s", path)
+		}
+		got := currentLogACL(t, log)
+		if !strings.Contains(got, "mask::r--") || !strings.Contains(got, "user:60121:---") || !strings.Contains(got, "group::--x") {
+			t.Fatalf("another account gained access: %s", got)
+		}
+		return os.ErrPermission
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("pending marker failure: %v", err)
+	}
+	if got := currentLogACL(t, log); got != before || currentLogACL(t, env.logsDir()) != dir {
+		t.Fatalf("log permissions changed after rollback, before %s, after %s", before, got)
+	}
+}
+
+func TestOperatorLogRotationUndoPreservesMask(t *testing.T) {
+	env := logAccessFixture(t)
+	dir, log := env.logsDir(), env.serviceAuditLog
+	logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x,d:u:"+testLogReader+":r-x")
+	logFixtureACL(t, log, "setfacl", "-n", "-m", "u:"+testLogReader+":r-x,m::---")
+	before, parent := currentLogACL(t, log), currentLogACL(t, dir)
+	runner := newFakeRunner()
+	env.runCmd = runner.run
+	priorEvidenceTraversal(env, runner)
+	prior := evidenceACLInventory{Operator: env.operatorUser, Dirs: []string{dir}}
+	if err := writeEvidenceACLInventory(env, prior); err != nil {
+		t.Fatal(err)
+	}
+	env.operatorUser = "second-operator"
+	priorLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == env.operatorUser {
+			return &user.User{Username: name, Uid: "60121", Gid: "60121"}, nil
+		}
+		return priorLookup(name)
+	}
+	grant := stepGrantEvidenceACLs()
+	if applied, err := grant.apply(t.Context(), env); err != nil || !applied {
+		t.Fatalf("change operator: applied=%t, %v", applied, err)
+	}
+	if strings.Contains(currentLogACL(t, log)+currentLogACL(t, dir), "user:"+testLogReader+":") {
+		t.Fatal("previous operator retained a log grant")
+	}
+	if !rollbackRunnerCalled(runner, testSetfaclCmd, "-x u:"+prior.Operator+" "+env.dataDir) {
+		t.Error("previous operator retained parent traversal")
+	}
+	if err := grant.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if !evidenceACLInventoryCovers(env, prior.Operator, []string{dir}) {
+		t.Error("lost previous operator's removal record")
+	}
+	if got := currentLogACL(t, log); got != before || currentLogACL(t, dir) != parent {
+		t.Fatalf("prior operator's ACL changed after undo: %s", got)
+	}
+}
+
+func TestOperatorLogFileFailureRollsBackTraversal(t *testing.T) {
+	env := logAccessFixture(t)
+	before := currentLogACL(t, env.logsDir())
+	writeErr := errors.New("cannot update log permissions")
+	env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+		if name == "setfacl" && f.Name() == env.serviceAuditLog {
+			return "", 1, writeErr
+		}
+		return runViewerACLCommand(ctx, f, name, args...)
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, writeErr) {
+		t.Fatalf("log permission failure: %v", err)
+	}
+	if got := currentLogACL(t, env.logsDir()); got != before {
+		t.Fatalf("traversal survived failure: %s", got)
+	}
+}
+
+func TestOperatorLogGrantChecksBothPaths(t *testing.T) {
+	for _, target := range []string{"file", "directory"} {
+		t.Run(target, func(t *testing.T) {
+			env := logAccessFixture(t)
+			dir, log := env.logsDir(), env.serviceAuditLog
+			before, parent := currentLogACL(t, log), currentLogACL(t, dir)
+			path := log
+			if target == "directory" {
+				path = dir
+			}
+			runner := newFakeRunner()
+			mode := "-r"
+			if target == "directory" {
+				mode = "-rx"
+			}
+			runner.on(argvFor("sudo", "-n", "-u", env.operatorUser, "--", "env", "-i", "/bin/bash", "--noprofile", "--norc", "-c", agentPathScript, "pipelock-access", mode, path), "", agentPathDenied, nil)
+			env.runCmd = runner.run
+			err := finishOperatorLogGrant(t.Context(), env)
+			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), env.operatorUser) {
+				t.Fatalf("missing reader check failure: %v", err)
+			}
+			if got := currentLogACL(t, log); got != before || currentLogACL(t, dir) != parent {
+				t.Fatal("grant not rolled back after effective access check failed")
+			}
+		})
+	}
+}
+
+func TestOperatorLogGrantRejectsAmbiguousPaths(t *testing.T) {
+	for _, tc := range []string{"missing", "symlink", "hard link", "directory"} {
+		t.Run(tc, func(t *testing.T) {
+			env := logAccessFixture(t)
+			before := currentLogACL(t, env.serviceAuditLog)
+			dir := currentLogACL(t, env.logsDir())
+			realPath := env.serviceAuditLog
+			env.serviceAuditLog = filepath.Join(env.logsDir(), "selected.log")
+			var err error
+			switch tc {
+			case "symlink":
+				err = os.Symlink(realPath, env.serviceAuditLog)
+			case "hard link":
+				err = os.Link(realPath, env.serviceAuditLog)
+			case "directory":
+				err = os.Mkdir(env.serviceAuditLog, modeDirPrivate)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = finishOperatorLogGrant(t.Context(), env); err == nil {
+				t.Fatalf("accepted %s as a single current log file", tc)
+			}
+			if currentLogACL(t, realPath) != before || currentLogACL(t, env.logsDir()) != dir {
+				t.Fatal("failed request changed log access")
+			}
+		})
+	}
+}
+
+func TestOperatorLogRevokeDoesNotUnmaskAnotherReader(t *testing.T) {
+	env := logAccessFixture(t)
+	env.runCmd = realRunCommand
+	dir, log := env.logsDir(), env.serviceAuditLog
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+testLogReader+":--x")
+	logFixtureACL(t, dir, "setfacl", "-m", "u:"+testLogReader+":r-x,d:u:"+testLogReader+":r-x")
+	logFixtureACL(t, log, "setfacl", "-n", "-m", "u:"+testLogReader+":r--,u:60121:r--,m::---")
+	inv := evidenceACLInventory{Operator: testLogReader, Dirs: []string{dir}}
+	if err := revokeEvidenceACLDirs(t.Context(), env, inv); err != nil {
+		t.Fatal(err)
+	}
+	got := currentLogACL(t, log)
+	if !strings.Contains(got, "mask::---") || !strings.Contains(got, "user:60121:r--") {
+		t.Fatalf("removing one reader changed another reader's access: %s", got)
+	}
+	if strings.Contains(got+currentLogACL(t, dir)+currentLogACL(t, env.dataDir), "user:"+testLogReader+":") {
+		t.Error("log reader remains after removal")
+	}
+}
+
+func TestOperatorLogIncompleteUndoRetainsCleanupRecord(t *testing.T) {
+	env := logAccessFixture(t)
+	env.grantOperatorLogRead = true
+	grant := stepGrantEvidenceACLs()
+	if applied, err := grant.apply(t.Context(), env); err != nil || !applied {
+		t.Fatalf("prepare: applied=%t, error=%v", applied, err)
+	}
+	setupErr := errors.New("file grant failed")
+	restoreErr := errors.New("directory restore failed")
+	changed := false
+	env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+		if name == "setfacl" {
+			if f.Name() == env.serviceAuditLog {
+				return "", 1, setupErr
+			}
+			if changed {
+				return "", 1, restoreErr
+			}
+			changed = true
+		}
+		return runViewerACLCommand(ctx, f, name, args...)
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, setupErr) || !errors.Is(err, restoreErr) {
+		t.Fatalf("expected both the original and cleanup errors: %v", err)
+	}
+	if err := grant.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if !evidenceACLInventoryCovers(env, env.operatorUser, []string{env.logsDir()}) {
+		t.Fatal("remaining log permission lost its removal record")
+	}
+}

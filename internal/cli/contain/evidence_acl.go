@@ -13,22 +13,9 @@ import (
 	"slices"
 )
 
-// Evidence ACL: durable, operator-only read access to pipelock's evidence dirs.
-//
-// The data dir (/var/lib/pipelock) is created 0o750 and chowned to
-// pipelock-proxy, so the human operator can only read the audit log and the
-// signed receipt chain with sudo. That opacity once hid a live receipt-chain
-// bug until it was dug out with sudo. This grants the resolved operator user a
-// minimal POSIX ACL so they can verify the receipt chain offline without sudo.
-//
-// SECURITY: the grant is a USER-scoped ACL for the resolved operator only.
-// It is deliberately NOT a group ACL: the contained agent (pipelock-agent,
-// uid 966) shares the operator's group (agentshare), so a group-read ACL would
-// hand the policed agent pipelock's own detection/block/receipt evidence —
-// evasion intel and a capability-separation break. The parent data dir gets
-// traverse-only (--x), never read, so siblings like captures/ are not broadly
-// exposed. If the operator cannot be resolved, the step fails CLOSED (skips
-// with a logged reason) rather than falling back to a group or world grant.
+// Keep the recorder grant separate from access to the system activity log.
+// Both are user ACLs. A shared group can include the very account whose
+// actions the proxy records. Grant traversal only on the parent directory.
 
 // evidenceReadPerms is the operator access ACL on the evidence dirs and their
 // files: read + traverse (directory execute). Mirrors workspace ACL "rX".
@@ -50,10 +37,8 @@ func (e *installEnv) recorderDir() string {
 	return filepath.Join(e.dataDir, "recorder")
 }
 
-// evidenceACLDirs returns the evidence directories that receive an operator
-// read+traverse ACL: the logs dir (audit log) and the recorder dir (receipt
-// chain). Both hold operator evidence the product pitch says operators verify
-// offline with the public key.
+// Both directories stay reserved for evidence, including on installations
+// with older log grants. Being reserved does not grant read access.
 func (e *installEnv) evidenceACLDirs() []string {
 	return []string{e.logsDir(), e.recorderDir()}
 }
@@ -70,7 +55,7 @@ type evidenceACLInventory struct {
 //   - traverse-only (--x) on the data-dir parent (no read/list),
 //   - recursive read+traverse (rX) access ACL on each evidence dir + its files,
 //   - a default ACL (d:) on each evidence dir (and its existing subdirs) so
-//     rotated logs and newly-written receipt files inherit operator-read.
+//     new files inherit the entry, subject to the writer's mode.
 //
 // Every entry is u:<operator>: scoped. No group, no other, no agent.
 func evidenceACLCommands(operator, dataDir string, dirs []string) []workspaceCommand {
@@ -85,14 +70,12 @@ func evidenceACLCommands(operator, dataDir string, dirs []string) []workspaceCom
 
 	for _, dir := range dirs {
 		// Recursive access ACL: read+traverse on the dir and every existing
-		// file/subdir within it (so the current audit.log and receipt files
-		// become readable immediately).
+		// file and subdirectory within it.
 		commands = append(commands, workspaceCommand{
 			name: "setfacl",
 			args: []string{"-R", "-m", "u:" + operator + ":" + evidenceReadPerms, dir},
 		})
-		// Default ACL on the dir so NEW files (rotated logs, new receipts)
-		// inherit operator-read automatically.
+		// An inherited entry can be masked when a writer creates a private file.
 		commands = append(commands, workspaceCommand{
 			name: "setfacl",
 			args: []string{"-m", "d:u:" + operator + ":" + evidenceReadPerms, dir},
@@ -110,47 +93,60 @@ func evidenceACLCommands(operator, dataDir string, dirs []string) []workspaceCom
 // evidenceACLRevokeCommands removes the operator ACL from the evidence dirs and
 // the traverse-only grant from the data-dir parent. Best-effort: dirs that no
 // longer exist are simply skipped by the caller.
-func evidenceACLRevokeCommands(operator, dataDir string, dirs []string) []workspaceCommand {
+func (env *installEnv) evidenceACLRevokeCommands(operator string, dirs []string) []workspaceCommand {
 	var commands []workspaceCommand
 	for _, dir := range dirs {
+		revoke := func(args ...string) []string {
+			// Recomputing the shared mask on removal can give a different
+			// reader access to a private log inherited with an empty mask.
+			if dir == env.logsDir() {
+				return append([]string{"-n"}, args...)
+			}
+			return args
+		}
 		commands = append(commands,
-			workspaceCommand{name: "setfacl", args: []string{"-R", "-x", "u:" + operator, dir}},
-			workspaceCommand{name: "setfacl", args: []string{"-x", "d:u:" + operator, dir}},
-			workspaceCommand{name: "find", args: []string{dir, "-mindepth", "1", "-type", "d", "-exec", "setfacl", "-x", "d:u:" + operator, "{}", "+"}},
+			workspaceCommand{name: "setfacl", args: revoke("-R", "-x", "u:"+operator, dir)},
+			workspaceCommand{name: "setfacl", args: revoke("-x", "d:u:"+operator, dir)},
+			workspaceCommand{name: "find", args: append([]string{dir, "-mindepth", "1", "-type", "d", "-exec", "setfacl"}, revoke("-x", "d:u:"+operator, "{}", "+")...)},
 		)
 	}
 	commands = append(commands, workspaceCommand{
 		name: "setfacl",
-		args: []string{"-x", "u:" + operator, dataDir},
+		args: []string{"-x", "u:" + operator, env.dataDir},
 	})
 	return commands
 }
 
-// stepGrantEvidenceACLs is the install step that grants the resolved operator
-// user a durable read+traverse ACL on the evidence dirs. It runs after the data
-// dir is created and chowned to pipelock-proxy. Idempotent: re-running
-// re-asserts the same ACL and preserves any existing inventory entries.
+// Prepare both directories before starting the proxy. Only the recorder
+// receives an automatic reader grant. The proxy creates its audit log with
+// mode 0600, so an explicit log grant has to wait for the running service.
 func stepGrantEvidenceACLs() step {
 	// granted is the grant this attempt started applying, kept in memory so
 	// undo can revoke it even when the on-disk inventory was never written.
 	var granted *evidenceACLInventory
 	inventoryWritten := false
 	var priorInventory evidenceACLInventory
+	var priorLogs logACLChanges
 	priorInventoryExisted := false
 	priorTraversal := false
 	return step{
 		name: "grant-evidence-acls",
-		desc: "grant operator read+traverse ACL on logs + recorder evidence dirs",
+		desc: "prepare evidence directories and apply operator permissions to the recorder",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
 			granted = nil
 			inventoryWritten = false
 			priorInventory = evidenceACLInventory{}
+			priorLogs = nil
 			priorInventoryExisted = false
 			priorTraversal = false
 			env.evidenceACLPreexisting = false
+			env.logRestoreFailed = false
 			operator, ok := resolveEvidenceOperator(env)
 			if !ok {
-				// FAIL CLOSED: never fall back to a group or world grant.
+				// Never fall back to a group or world grant.
+				if env.grantOperatorLogRead {
+					return false, errors.New("--grant-operator-log-read requires a resolvable operator account")
+				}
 				return false, nil
 			}
 			if info, err := env.lstat(env.evidenceACLInvPath); err == nil {
@@ -176,18 +172,14 @@ func stepGrantEvidenceACLs() step {
 				priorTraversal = aclHasNamedUser(acl, priorInventory.Operator)
 			}
 
-			dirs := env.evidenceACLDirs()
+			dirs := []string{env.recorderDir()}
 			uid, gid, err := uidGidFor(env, env.proxyUserName)
 			if err != nil {
 				return false, err
 			}
-			// Ensure the evidence dirs exist before applying ACLs. They are
-			// created lazily by the running proxy otherwise, which would leave
-			// the operator without read access until the first write. Because
-			// this step runs after chown-data, dirs created here must be
-			// explicitly re-owned by pipelock-proxy or the service cannot write
-			// its own evidence on a fresh install.
-			for _, dir := range dirs {
+			// A configuration can already name a managed log path. Migration
+			// won't create its parent in that case.
+			for _, dir := range env.evidenceACLDirs() {
 				if err := ensureEvidenceDir(env, dir); err != nil {
 					return false, err
 				}
@@ -208,16 +200,31 @@ func stepGrantEvidenceACLs() step {
 				return true, fmt.Errorf("apply operator evidence ACL: %w", err)
 			}
 			if priorInventory.Operator != "" && priorInventory.Operator != operator {
-				if err := revokeEvidenceACLDirs(ctx, env, priorInventory); err != nil {
+				// Only a change of operator retires earlier access. Remember the
+				// actual log permissions, not just the cleanup directory.
+				if priorTraversal && slices.Contains(priorInventory.Dirs, env.logsDir()) {
+					if err := priorLogs.remove(ctx, env, priorInventory.Operator); err != nil {
+						return true, fmt.Errorf("remove prior operator log access: %w", err)
+					}
+				}
+				rest := priorInventory
+				rest.Dirs = slices.DeleteFunc(slices.Clone(rest.Dirs), func(dir string) bool { return dir == env.logsDir() })
+				if err := revokeEvidenceACLDirs(ctx, env, rest); err != nil {
 					return true, fmt.Errorf("revoke prior operator evidence ACL: %w", err)
 				}
 			}
-			if recorded {
-				return true, nil
-			}
+			// Dirs records cleanup roots, including any older recursive or
+			// inherited permissions. It never supplies consent for a new grant.
 			inventory := *granted
-			if priorInventory.Operator == operator {
-				inventory.Dirs = append(append([]string{}, priorInventory.Dirs...), dirs...)
+			if priorTraversal && priorInventory.Operator == operator {
+				inventory.Dirs = append(slices.Clone(priorInventory.Dirs), dirs...)
+			}
+			if env.grantOperatorLogRead {
+				inventory.Dirs = append(slices.Clone(inventory.Dirs), env.logsDir())
+			}
+			inventory.Dirs = slices.Compact(slices.Sorted(slices.Values(inventory.Dirs)))
+			if priorInventory.Operator == operator && slices.Equal(priorInventory.Dirs, inventory.Dirs) {
+				return true, nil
 			}
 			if err := writeEvidenceACLInventory(env, inventory); err != nil {
 				return true, fmt.Errorf("record evidence ACL inventory: %w", err)
@@ -226,31 +233,36 @@ func stepGrantEvidenceACLs() step {
 			return true, nil
 		},
 		undo: func(ctx context.Context, env *installEnv) error {
-			if env.evidenceACLPreexisting {
-				return nil
-			}
 			if granted == nil {
 				return nil
 			}
 			// Restore the previous operator even if removing the new grant fails.
 			// Keep the current inventory on any error: a new ACL may still exist.
-			rollbackErr := revokeEvidenceACLDirs(ctx, env, *granted)
-			if priorTraversal && len(priorInventory.Dirs) > 0 {
+			rollbackErr := priorLogs.restore(ctx, env)
+			if !env.evidenceACLPreexisting {
+				rollbackErr = errors.Join(rollbackErr, revokeEvidenceACLDirs(ctx, env, *granted))
+			}
+			if !env.evidenceACLPreexisting && priorTraversal && len(priorInventory.Dirs) > 0 {
 				var existingDirs []string
 				for _, dir := range priorInventory.Dirs {
+					// Replaying a recursive log grant would make previously
+					// private files readable, including newly created logs.
+					if dir == env.logsDir() {
+						continue
+					}
 					if _, err := env.stat(dir); err == nil {
 						existingDirs = append(existingDirs, dir)
 					} else if !errors.Is(err, os.ErrNotExist) {
 						rollbackErr = errors.Join(rollbackErr, fmt.Errorf("stat prior evidence dir %s: %w", dir, err))
 					}
 				}
-				if len(existingDirs) > 0 {
-					if err := runWorkspaceCommands(ctx, env, evidenceACLCommands(priorInventory.Operator, env.dataDir, existingDirs)); err != nil {
-						rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore prior evidence ACLs: %w", err))
-					}
+				if err := runWorkspaceCommands(ctx, env, evidenceACLCommands(priorInventory.Operator, env.dataDir, existingDirs)); err != nil {
+					rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore prior evidence ACLs: %w", err))
 				}
 			}
-			if rollbackErr != nil {
+			if rollbackErr != nil || env.logRestoreFailed {
+				// The readiness step reports the original log restoration error.
+				// Keep the cleanup inventory if any part of that grant may remain.
 				return rollbackErr
 			}
 			if !inventoryWritten {
@@ -371,7 +383,7 @@ func revokeEvidenceACLs(ctx context.Context, env *installEnv, keepData bool) err
 // revokeEvidenceACLDirs removes inv's operator ACL from the dirs that still
 // exist, skipping removed ones to avoid erroring on a half-removed install.
 func revokeEvidenceACLDirs(ctx context.Context, env *installEnv, inv evidenceACLInventory) error {
-	if inv.Operator == "" || len(inv.Dirs) == 0 {
+	if inv.Operator == "" {
 		return nil
 	}
 	var dirs []string
@@ -382,13 +394,16 @@ func revokeEvidenceACLDirs(ctx context.Context, env *installEnv, inv evidenceACL
 			return fmt.Errorf("stat %s: %w", dir, statErr)
 		}
 	}
-	if len(dirs) > 0 {
-		commands := evidenceACLRevokeCommands(inv.Operator, env.dataDir, dirs)
-		if err := runWorkspaceCommands(ctx, env, commands); err != nil {
-			return err
+	// The log grant may have been the only recorded child. Even if
+	// handled separately or already gone, remove its parent traversal.
+	if len(dirs) == 0 {
+		if _, err := env.stat(env.dataDir); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("stat %s: %w", env.dataDir, err)
 		}
 	}
-	return nil
+	return runWorkspaceCommands(ctx, env, env.evidenceACLRevokeCommands(inv.Operator, dirs))
 }
 
 func loadEvidenceACLInventory(env *installEnv) (evidenceACLInventory, error) {

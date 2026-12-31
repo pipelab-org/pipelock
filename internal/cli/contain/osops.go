@@ -185,6 +185,7 @@ type installEnv struct {
 	// evidenceACLPreexisting means the inventory covered the operator
 	// and directories and the operator still had a named parent ACL.
 	evidenceACLPreexisting bool
+	logRestoreFailed       bool // retain the cleanup inventory after an incomplete grant rollback
 	guardScriptPath        string
 	guardServiceUnit       string
 	guardPathUnit          string
@@ -288,6 +289,7 @@ type installEnv struct {
 	receiptFormat            string // format selected in the proposed system configuration
 	serviceAuditLog          string
 	recorderConfigured       bool
+	grantOperatorLogRead     bool
 	deferServiceRestart      bool
 	serviceRestartPending    bool
 	previousServiceStopped   bool // set when rollback stops a service that was running
