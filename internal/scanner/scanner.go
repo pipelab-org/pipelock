@@ -4483,7 +4483,7 @@ func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult,
 	if mode.inbound {
 		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 	}
-	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, candidates: decodeCandidates(mode.ctx), compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 }
 
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk

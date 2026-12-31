@@ -258,13 +258,13 @@ func TestSectionsConfirmFindingsNearACut(t *testing.T) {
 	whole := s.ScanTextForDLPWithTypedCardView(t.Context(), body, body)
 	at := strings.Index(body, card)
 	opts := textDLPOptions{scanSecretLeak: true, typedCardView: true, section: true}
-	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32))
+	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(sectionCounts), nil)
 	if slices.Contains(sectionNames(got), "Credit Card Number") != slices.Contains(sectionNames(whole), "Credit Card Number") {
 		t.Fatalf("section says %v, the whole text %v", sectionNames(got), sectionNames(whole))
 	}
 	// One that is really there is kept.
 	kept := body[:at] + card + " end" + body[at:]
-	if got := s.scanDLPSection(t.Context(), sectionText{text: kept}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32)); !slices.Contains(sectionNames(got), "Credit Card Number") {
+	if got := s.scanDLPSection(t.Context(), sectionText{text: kept}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(sectionCounts), nil); !slices.Contains(sectionNames(got), "Credit Card Number") {
 		t.Fatalf("lost a card at a cut: %v", sectionNames(got))
 	}
 }
@@ -370,7 +370,7 @@ func TestSectionResultsNotRemembered(t *testing.T) {
 	scan := func(ctx context.Context, name, text string) {
 		t.Helper()
 		before := s.sectionResults.size()
-		s.scanDLPSection(ctx, sectionText{text: text}, textSection{0, len(text)}, true, true, opts, new(atomic.Int32))
+		s.scanDLPSection(ctx, sectionText{text: text}, textSection{0, len(text)}, true, true, opts, new(sectionCounts), nil)
 		if s.sectionResults.size() != before {
 			t.Errorf("%s was remembered", name)
 		}
@@ -381,7 +381,7 @@ func TestSectionResultsNotRemembered(t *testing.T) {
 	cancel()
 	scan(ended, "an ended scan", prose[:9000])
 	before := s.sectionResults.size()
-	s.scanDLPSection(ctx, sectionText{text: prose[:9000]}, textSection{0, 9000}, true, true, opts, new(atomic.Int32))
+	s.scanDLPSection(ctx, sectionText{text: prose[:9000]}, textSection{0, 9000}, true, true, opts, new(sectionCounts), nil)
 	if s.sectionResults.size() != before+1 {
 		t.Error("an ordinary section was not remembered")
 	}
@@ -599,7 +599,7 @@ func TestRepeatedFindingsRequiresEnforcingConfirmation(t *testing.T) {
 	body := strings.Repeat("~ ", 40<<10) + "id " + card + "9999 end" + strings.Repeat(" ~", 40<<10)
 	at := strings.Index(body, card)
 	opts := textDLPOptions{scanSecretLeak: true, typedCardView: true, section: true}
-	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(atomic.Int32))
+	got := s.scanDLPSection(t.Context(), sectionText{text: body}, textSection{at - 64<<10, at + len(card)}, true, true, opts, new(sectionCounts), nil)
 	if !got.Clean || len(got.Matches) != 0 {
 		t.Fatalf("cleared cut-edge FP left clean=%v matches=%v", got.Clean, sectionNames(got))
 	}

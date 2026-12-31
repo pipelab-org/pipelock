@@ -346,6 +346,11 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
 		lines:                lineDecodes{off: options.wholeViews},
+		candidates:           decodeCandidates(ctx),
+		levels:               responseDecodeMaxDepth,
+	}
+	if w.candidates > maxDecodeCandidates {
+		w.levels = denseDecodeLevels
 	}
 	if options.unmatched != nil {
 		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
@@ -381,6 +386,7 @@ type injectionWalk struct {
 	compression          compressionWalk
 	empty                *injectionEmptyViews // nil admits every view
 	lines                lineDecodes
+	candidates, levels   int
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -642,7 +648,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	// still inside the response cap, including after entity decoding.
 	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
 	charge := parent.depth > 0 && !htmlOfDecoded
-	if len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
+	if len(queue.views) >= w.candidates || len(view.text) > maxDecodeTotalBytes ||
 		(w.outbound && charge && w.viewWork(len(view.text), 0) > w.workLimit-w.expanded) {
 		w.drop(head, false, reported)
 		return true
@@ -676,7 +682,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			return true
 		}
 		level = nesting.level
-		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
+		if level > w.levels && parentNest.nesting.compressed {
 			if !parentNest.exactReady {
 				if parentNest.exactExhausted {
 					w.drop(head, false, reported)
@@ -697,7 +703,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				return true
 			}
 			level = exact.level
-			if level <= responseDecodeMaxDepth {
+			if level <= w.levels {
 				if len(exact.runs) == 0 {
 					nesting = exact
 				} else {
@@ -706,7 +712,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			}
 		}
 	}
-	if level > responseDecodeMaxDepth {
+	if level > w.levels {
 		if view.label == encodingCompressed {
 			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
 		}

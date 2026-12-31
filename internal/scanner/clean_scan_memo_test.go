@@ -249,6 +249,7 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 		"cleanScanCompressionObserverKey":          {"markCleanScanCompressionTouched"},
 		"cleanScanScopeKey":                        {"cleanScanContext"},
 		"compressionSourceKey":                     {"compressionSourceFrom"},
+		"denseDecodeKey":                           {"decodeCandidates"}, // set for the pieces of a section, whose result is stored as a whole
 		"dlpWarnBufferKey":                         {"bufferDLPWarning"},
 		"injectionWarnBufferKey":                   {"bufferInjectionWarning"},
 		"joinedRequestsKey":                        {"scansJoinedRequests"},

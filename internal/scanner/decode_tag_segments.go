@@ -141,7 +141,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	if w.seen.has(segment.text) {
 		return true
 	}
-	if len(w.out) >= maxDecodeCandidates || len(segment.text) > maxDecodeTotalBytes-w.consumed {
+	if len(w.out) >= decodeCandidates(w.opts.mode.ctx) || len(segment.text) > maxDecodeTotalBytes-w.consumed {
 		return false
 	}
 	w.seen.add(segment.text)

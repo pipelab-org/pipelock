@@ -31,7 +31,7 @@ type knownPrefixStep struct {
 }
 
 const (
-	_                   uint16 = maxDecodeCandidates
+	_                   uint16 = denseDecodeCandidates
 	knownPrefixStepSize        = int(unsafe.Sizeof(knownPrefixStep{}))
 )
 
@@ -77,6 +77,7 @@ type outboundDecodeOptions struct {
 	probe       *knownPrefixProbe
 	arenaWin    *arenaWindowBinding
 	arenaShared *sharedDecodes
+	candidates  int // 0 is maxDecodeCandidates
 }
 
 type outboundDecodeState struct {
@@ -168,6 +169,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	consumed := 0
 	freeRoots := len(queue)
 	complete := true
+	limit := max(opts.candidates, maxDecodeCandidates)
 	admit := func(d decodedResult) bool {
 		if len(d.text) < max(opts.minPrefix, 1) {
 			return true
@@ -175,7 +177,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 		if seen.has(d.text) {
 			return true
 		}
-		if len(out) >= maxDecodeCandidates {
+		if len(out) >= limit {
 			return false
 		}
 		seen.add(d.text)
@@ -250,8 +252,8 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 				return out, false
 			}
 		}
-		if end := len(out); opts.probe != nil && !opts.withHTML && end <= maxDecodeCandidates {
-			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
+		if end := len(out); opts.probe != nil && !opts.withHTML && end <= limit {
+			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex}) // #nosec G115 -- end is at most limit, which the constant above fits in a uint16
 			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
 			opts.probe.recovery, opts.probe.extraHex = 0, false
 		}
@@ -286,7 +288,7 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	var queue [8]string
 	var views [32]decodedResult
 	var pause outboundDecodePause
-	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, compression: mode.compression, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
+	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, candidates: decodeCandidates(mode.ctx), compression: mode.compression, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
 	collected, phasesComplete := finishDecodePhases(text, collected, &seen, decodePhaseOptions{includeURL: includeURL, minPrefix: minPrefix, mode: mode})
 	complete = complete && phasesComplete
 	if pause.state != nil && phasesComplete {

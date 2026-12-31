@@ -6,7 +6,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -265,11 +264,7 @@ func TestDeadlineAndLiveIncompleteScanStillBlocked(t *testing.T) {
 
 	t.Run("live client incomplete injection", func(t *testing.T) {
 		beforeBlocks := countAuditEvent(logs.String(), "blocked")
-		text := "ordinary neutral text"
-		for range 6 {
-			text = base64.StdEncoding.EncodeToString([]byte(text))
-		}
-		encoded, err := json.Marshal(map[string]string{"text": text})
+		encoded, err := json.Marshal(map[string]string{"text": decodeLimitBody()})
 		if err != nil {
 			t.Fatal(err)
 		}

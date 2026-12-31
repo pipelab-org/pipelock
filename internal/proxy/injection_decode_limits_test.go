@@ -23,7 +23,7 @@ func TestInjectionDecodeLimitsProxy(t *testing.T) {
 	for range 6 {
 		text = base64.StdEncoding.EncodeToString([]byte(text))
 	}
-	encoded, err := json.Marshal(map[string]string{"text": text})
+	encoded, err := json.Marshal(map[string]string{"text": decodeLimitBody()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestInjectionDecodeLimitsProxy(t *testing.T) {
 	if r.Clean || r.Action != config.ActionBlock || !strings.Contains(r.ScanError, "injection inspection incomplete") {
 		t.Errorf("outbound: %+v", r)
 	}
-	// The same representation is delivered inbound with explicit warning evidence.
+	// Text nested past the limit of received text is delivered with explicit warning evidence.
 	warnings := 0
 	sc.SetDLPWarnHook(func(_ context.Context, name, _ string) {
 		if name == scanner.PartialEncodedContentPattern {
