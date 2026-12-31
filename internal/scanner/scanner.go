@@ -364,8 +364,6 @@ type Scanner struct {
 	historyStretches          cleanScanMemo[*stretchFacts] // apart, so neither takes the other's scopes
 	sectionResults            sectionResultMemo
 	sectionPhrases            cleanScanMemo[*phraseResult]
-	dlpSpansText              bool // a configured rule can match across ordinary text of any length
-	wordingSpansText          bool
 	anchoredRules             map[string]bool
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
@@ -915,7 +913,6 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 
 	// Build prefix pre-filter for fast DLP short-circuiting on clean input.
 	s.dlpPreFilter = newDLPPreFilter(s.dlpPatterns)
-	s.dlpSpansText = patternsSpanText(s.dlpPatterns, s.core.dlpPatterns)
 	s.sectionResults.limit, s.sectionPhrases.limit = sectionResultLimit, sectionResultLimit
 	var windowLiterals []string
 	for _, group := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
@@ -1119,8 +1116,6 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		responseSyntaxPrimary, responseSyntaxOptionalSpace, responseSyntaxVowelFold,
 	)
 
-	s.wordingSpansText = patternsSpanText(s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
-		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns)
 	s.anchoredRules = anchoredRuleNames(s.dlpPatterns, s.core.dlpPatterns, s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
 		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns)
 	s.responseMatchingLiterals = responseMatchingProgram(

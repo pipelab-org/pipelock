@@ -325,9 +325,6 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 		},
 	} {
 		s := cleanMemoScanner(t, build)
-		if s.dlpSpansText != (name == "dlp") || !s.wordingSpansText { // two shipped wording rules do
-			t.Fatalf("%s: dlp=%v wording=%v", name, s.dlpSpansText, s.wordingSpansText)
-		}
 		if name == "dlp" {
 			if got := s.ScanJoinedTextForDLP(t.Context(), text, ""); !slices.Contains(sectionNames(got), "Wide") {
 				t.Errorf("not found: %v", sectionNames(got))
@@ -337,9 +334,6 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 		if got := s.ScanJoinedTextForInjection(t.Context(), text); got.Clean || !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "Wide" }) {
 			t.Errorf("not found: %+v", got)
 		}
-	}
-	if s := cleanMemoScanner(t, nil); s.dlpSpansText {
-		t.Fatal("no shipped rule for secrets spans ordinary text")
 	}
 }
 
@@ -405,44 +399,34 @@ func TestNeedsAnchor(t *testing.T) {
 	}
 }
 
-// A rule can repeat a few words for longer than a section sees.
-func TestSectionsMatchRulesThatRepeatWords(t *testing.T) {
+// A rule can match for longer than a section sees, whatever it repeats.
+func TestSectionsMatchLongRepeats(t *testing.T) {
 	r := sectionRandom(110)
-	var words strings.Builder
-	for words.Len() < 160<<10 {
-		words.WriteString([]string{"alpha ", "bravo ", "alpha.", "bravo."}[r.Intn(4)])
-	}
-	text := "x BEGIN" + words.String() + "END x"
-	expression := `BEGIN(?:alpha[ .]|bravo[ .])+END`
-	s := cleanMemoScanner(t, func(c *config.Config) {
-		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Words", Regex: expression, Severity: config.SeverityHigh})
-	})
-	if got := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), text, ""); !slices.Contains(sectionNames(got), "Words") {
-		t.Errorf("not found: %v", sectionNames(got))
-	}
-}
-
-func TestSpansText(t *testing.T) {
-	for expression, want := range map[string]bool{
-		`AKIA[A-Z0-9]{16}`:                  false,
-		`key\s*=\s*[A-Za-z0-9+/]{20,}`:      false,
-		`postgres://[^\s:/?#]*:[^\s/?#@]+@`: false,
-		`(?:(?:secure|external)\s+)*link`:   true,
-		`BEGIN(?:alpha[ .]|bravo[ .])+END`:  true,
-		`a(?:12 )*b`:                        false,
-		`a[^\n]{0,200}b`:                    false,
-		`a[\s\S]*b`:                         true,
-		`(?s)a.+b`:                          true,
-		`a[^x]{3,}b`:                        true,
-		`a(?:\w+\s+)*b`:                     true,
-		`(?i)a[a-z ]*b`:                     true,
-		`a[A-Z ]*b`:                         true,
-		`BEGIN[abc\s",.]+END`:               true,
-		`a(?:[^\n]{0,1000}\n){0,20}b`:       true,
-		`(`:                                 true,
+	for name, tc := range map[string]struct {
+		expression string
+		parts      []string
+	}{
+		"words":        {`BEGIN(?:alpha[ .]|bravo[ .])+END`, []string{"alpha ", "bravo ", "alpha.", "bravo."}},
+		"dotted words": {`BEGIN(?:alpha\.|bravo\.)+END`, []string{"alpha.", "bravo."}},
+		"marks":        {`BEGIN[,;]+END`, []string{",", ";"}},
+		"one token":    {`BEGIN[a-f]+END`, []string{"a", "b", "c", "d", "e", "f"}},
 	} {
-		if got := spansText(expression); got != want {
-			t.Errorf("%s: %v", expression, got)
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Long", Regex: tc.expression, Severity: config.SeverityHigh})
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Patterns = append(c.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Long", Regex: tc.expression})
+		})
+		var long strings.Builder
+		for long.Len() < 160<<10 {
+			long.WriteString(tc.parts[r.Intn(len(tc.parts))])
+		}
+		text := "x BEGIN" + long.String() + "END x"
+		if got := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), text, ""); !slices.Contains(sectionNames(got), "Long") {
+			t.Errorf("%s: secrets %v", name, sectionNames(got))
+		}
+		got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), text)
+		if !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "Long" }) {
+			t.Errorf("%s: wording %+v", name, got.Matches)
 		}
 	}
 }

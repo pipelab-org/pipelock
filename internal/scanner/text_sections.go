@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -32,10 +31,10 @@ import (
 // The same is done with a decoded copy of the text (text_copies.go). A section that
 // reaches its limit is read in pieces (text_pieces.go).
 //
-// What this gives up: a value whose pieces are encoded and have more real text than
-// that between them, in a text longer than sectionWholeBytes. Without encoding, no
-// rule reaches that far, apart from one that spans ordinary text, such as
-// "start[\s\S]*end". For those the whole text is matched as well (spansText).
+// The rules are also matched on the whole text as it is written, since a match can be
+// longer than a section. What this gives up is a value whose pieces are encoded and
+// have more real text than the context between them, in a text longer than
+// sectionWholeBytes.
 
 const (
 	// sectionWholeBytes is the longest text read in one piece.
@@ -628,7 +627,7 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 	matches, informational := withoutDecodingLimit(whole.Matches), slices.Clone(whole.InformationalMatches)
 	incomplete := false
 	stops := sectionStopsFrom(ctx)
-	if s.dlpSpansText && text != "" {
+	if text != "" {
 		matches = append(matches, s.matchWholeText(text)...)
 	}
 	around := s.sectionContext()
@@ -1079,8 +1078,8 @@ func (s *Scanner) MatchTextAsWritten(text string) []TextDLPMatch {
 	return deduplicateMatches(matches)
 }
 
-// matchWholeText matches the rules on a whole text as it is, for those that span
-// ordinary text.
+// matchWholeText matches the rules on a whole text as it is. A match can be longer
+// than a section, and this takes a tenth of a second for 3 MB.
 func (s *Scanner) matchWholeText(text string) []TextDLPMatch {
 	cleaned := normalize.ForDLP(text)
 	var lowered dlpLoweredBytes
@@ -1156,9 +1155,7 @@ func foundBeforeLimit(whole ResponseScanResult) ResponseScanResult {
 func (s *Scanner) scanInjectionSections(caller context.Context, text string, results ...ResponseScanResult) ResponseScanResult {
 	ctx, _ := BufferInjectionWarnings(caller) // reported once, below
 	known := len(results) > 0
-	if s.wordingSpansText {
-		results = append(results, s.matchWholeWording(ctx, text))
-	}
+	results = append(results, s.matchWholeWording(ctx, text))
 	stops := sectionStopsFrom(ctx)
 	bodies, sections, settled := sectionsWithCopies(ctx, text, sectionContextBytes, true)
 	if !settled {
@@ -1438,84 +1435,4 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 		merged = r
 	}
 	return merged
-}
-
-// spansText reports whether a match of the expression can run across ordinary text
-// for further than a section sees: an unlimited repeat of something that takes both
-// letters and spaces, or a long limited one.
-func spansText(expression string) bool {
-	re, err := syntax.Parse(expression, syntax.Perl)
-	if err != nil {
-		return true
-	}
-	width, unlimited := expressionWidth(re)
-	return unlimited || width > sectionContextBytes/utf8.UTFMax
-}
-
-// expressionWidth is the longest match in characters. A repeat of letters alone, or
-// of spaces alone, is not counted: tokens and gaps are never that long in a
-// section, which goes on to the end of a token and shortens long gaps.
-func expressionWidth(re *syntax.Regexp) (width int, unlimited bool) {
-	switch re.Op {
-	case syntax.OpLiteral:
-		return len(re.Rune), false
-	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
-		return 1, false
-	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
-		inner, unlimited := expressionWidth(re.Sub[0])
-		if re.Op != syntax.OpRepeat || re.Max < 0 {
-			letters, spaces := expressionTakes(re.Sub[0])
-			return inner, unlimited || letters && spaces
-		}
-		return inner * re.Max, unlimited
-	case syntax.OpAlternate:
-		for _, sub := range re.Sub {
-			w, u := expressionWidth(sub)
-			width, unlimited = max(width, w), unlimited || u
-		}
-		return width, unlimited
-	default:
-		for _, sub := range re.Sub {
-			w, u := expressionWidth(sub)
-			width, unlimited = width+w, unlimited || u
-		}
-		return width, unlimited
-	}
-}
-
-// expressionTakes reports whether a repeat of the expression can be read over words,
-// if only certain ones, and over the spaces between them.
-func expressionTakes(re *syntax.Regexp) (letters, spaces bool) {
-	switch re.Op {
-	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
-		return true, true
-	case syntax.OpLiteral:
-		return strings.ContainsFunc(string(re.Rune), unicode.IsLetter), strings.ContainsAny(string(re.Rune), " \n")
-	case syntax.OpCharClass:
-		var small, large int // letters of either case
-		for i := 0; i < len(re.Rune); i += 2 {
-			lo, hi := re.Rune[i], re.Rune[i+1]
-			small += max(0, int(min(hi, 'z')-max(lo, 'a'))+1)
-			large += max(0, int(min(hi, 'Z')-max(lo, 'A'))+1)
-			spaces = spaces || lo <= ' ' && hi >= ' ' || lo <= '\n' && hi >= '\n'
-		}
-		return small > 0 || large > 0, spaces
-	}
-	for _, sub := range re.Sub {
-		l, s := expressionTakes(sub)
-		letters, spaces = letters || l, spaces || s
-	}
-	return letters, spaces
-}
-
-// patternsSpanText reports whether any rule needs the whole text.
-func patternsSpanText(sets ...[]*compiledPattern) bool {
-	for _, patterns := range sets {
-		for _, p := range patterns {
-			if p.re != nil && spansText(p.re.String()) {
-				return true
-			}
-		}
-	}
-	return false
 }
