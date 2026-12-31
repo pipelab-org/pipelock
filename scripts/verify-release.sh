@@ -47,8 +47,6 @@ cannot() { echo "verify-release: $1" >&2; exit 3; }
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--tag must be a Stable release tag such as v3.9.0"
 [ -d "$dir" ] || fail "--dir must hold release.json and its signatures"
 [ -n "$file$binary$oci" ] || fail "nothing to check: pass --file, --binary or --oci"
-command -v jq >/dev/null || cannot "jq is not installed"
-command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 [ -r "$keys" ] || fail "scripts/public-keys.json is missing or unreadable"
 [ -r "$mldsa_keys" ] || fail "internal/release/mldsa_keys.txt is missing or unreadable"
 [ -r "$revoked" ] || fail "cmd/pipelock-release-manifest/revoked_keys.txt is missing or unreadable"
@@ -70,6 +68,12 @@ listed_lines() {
 	plain_text "$work/listed" || return 1
 	awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if (length($0) > 0) print }' "$work/listed"
 }
+# A missing file is an error even where the tools below are missing too. Exit 3
+# would let a caller treat it as something this machine just can't check.
+listed="$(listed_lines "$mldsa_keys")" || fail "internal/release/mldsa_keys.txt is damaged"
+[ -z "$listed" ] || [ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
+command -v jq >/dev/null || cannot "jq is not installed"
+command -v "$openssl" >/dev/null || cannot "openssl is not installed"
 revoked_ids=""
 revoked_lines="$(listed_lines "$revoked")" || fail "cmd/pipelock-release-manifest/revoked_keys.txt is damaged"
 if [ -n "$revoked_lines" ]; then
@@ -159,7 +163,6 @@ proof="ed25519"
 unchecked=false
 
 # --- ML-DSA-87, required once this checkout lists keys ---
-listed="$(listed_lines "$mldsa_keys")" || fail "internal/release/mldsa_keys.txt is damaged"
 if [ -n "$listed" ]; then
 	stable=""
 	previews=0
@@ -182,7 +185,6 @@ if [ -n "$listed" ]; then
 	stable="${stable%$'\n'}"
 	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
 	[ "$previews" -eq 1 ] || fail "internal/release/mldsa_keys.txt must list exactly one Preview key"
-	[ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
 	plain_text "$dir/release.json.mldsa" || fail "release.json.mldsa is malformed"
 	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"
 	[ "$mldsa_size" -le 32768 ] || fail "release.json.mldsa exceeds 32768 bytes"

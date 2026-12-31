@@ -407,6 +407,8 @@ class VerifyRelease(unittest.TestCase):
     def test_a_listed_key_makes_the_second_signature_mandatory(self):
         self.trust(self.pq)
         self.refused("release.json.mldsa is missing")
+        self.refused("release.json.mldsa is missing", OPENSSL="/nonexistent/openssl")
+        (self.dir / "release.json.mldsa").write_text("present\n")
         path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
         for text, why in (
             ("preview " + self.pq["public_hex"], "no usable Stable key"),
@@ -558,6 +560,12 @@ class VerifyRelease(unittest.TestCase):
         self.assertTrue(installed)
         done, _, installed = self.action(OPENSSL=missing, require="true")
         self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(installed)
+        # A missing second signature is an error, not something this runner can't check.
+        self.trust(self.pq)
+        done, _, installed = self.action(OPENSSL=missing)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("release.json.mldsa is missing", done.stderr)
         self.assertFalse(installed)
 
 
