@@ -31,18 +31,25 @@ const (
 	// does with the usual limits.
 	denseDecodeCandidates = 1 << 14
 	denseDecodeLevels     = 64
+	// sectionCandidates and pieceCandidates are the limits for a section and a piece of
+	// it. They are lower than those for a whole string, because what goes past them is
+	// read again in smaller parts, and that takes less time than to go on.
+	sectionCandidates = maxDecodeCandidates / 4
+	pieceCandidates   = maxDecodeCandidates / 8
 	// densePieces is how many of them one request may have, and sectionRetries how
 	// many sections and strings it may have read in pieces.
 	densePieces    = 4 << 10
 	sectionRetries = 256
 )
 
-type denseDecodeKey struct{}
+type decodeCandidatesKey struct{}
 
 // decodeCandidates is the number of decoded texts one walk may have.
 func decodeCandidates(ctx context.Context) int {
-	if ctx != nil && ctx.Value(denseDecodeKey{}) != nil {
-		return denseDecodeCandidates
+	if ctx != nil {
+		if limit, ok := ctx.Value(decodeCandidatesKey{}).(int); ok {
+			return limit
+		}
 	}
 	return maxDecodeCandidates
 }
@@ -104,7 +111,8 @@ func readInPieces(ctx context.Context, section string, counts *sectionCounts, re
 	}
 	body := sectionText{text: section}
 	body.places()
-	dense := context.WithValue(ctx, denseDecodeKey{}, true)
+	dense := context.WithValue(ctx, decodeCandidatesKey{}, denseDecodeCandidates)
+	ctx = context.WithValue(ctx, decodeCandidatesKey{}, pieceCandidates)
 	type pieceKey struct {
 		start, end int
 		dense      bool

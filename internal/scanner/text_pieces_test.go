@@ -358,7 +358,7 @@ func TestReadInPiecesLinearOnLongRun(t *testing.T) {
 	run := strings.Repeat("a", 64<<10)
 	counts := new(sectionCounts)
 	ok := readInPieces(t.Context(), run, counts, func(ctx context.Context, _ sectionPiece) bool {
-		return ctx.Value(denseDecodeKey{}) != nil
+		return decodeCandidates(ctx) == denseDecodeCandidates
 	})
 	if !ok {
 		t.Fatalf("readInPieces failed on 64 KiB run (dense=%d)", counts.dense.Load())

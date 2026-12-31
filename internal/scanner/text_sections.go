@@ -709,7 +709,7 @@ func (s *Scanner) scanDLPSection(ctx context.Context, whole sectionText, at text
 	if limited != nil {
 		result = *limited
 	} else {
-		result, own = scan(ctx, section, at.start, at.end)
+		result, own = scan(context.WithValue(ctx, decodeCandidatesKey{}, sectionCandidates), section, at.start, at.end)
 	}
 	inPieces := limitedByDecoding(result) && ctx.Err() == nil
 	if inPieces {
@@ -1097,7 +1097,7 @@ func (s *Scanner) scanInjectionSection(ctx context.Context, whole sectionText, a
 	}
 	result, own := ResponseScanResult{Clean: true, InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, true
 	if !limited {
-		result, own = scan(ctx, section, at.start, at.end)
+		result, own = scan(context.WithValue(ctx, decodeCandidatesKey{}, sectionCandidates), section, at.start, at.end)
 	}
 	if isInjectionDecodingLimit(result) && ctx.Err() == nil {
 		pieces := []ResponseScanResult{foundBeforeLimit(result)}

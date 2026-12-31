@@ -347,7 +347,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
 		lines:                lineDecodes{off: options.wholeViews},
-		dense:                decodeCandidates(ctx) > maxDecodeCandidates,
+		candidates:           decodeCandidates(ctx),
 	}
 	if options.unmatched != nil {
 		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
@@ -383,7 +383,7 @@ type injectionWalk struct {
 	compression          compressionWalk
 	empty                *injectionEmptyViews // nil admits every view
 	lines                lineDecodes
-	dense                bool // the text is a small piece, with the limits for those
+	candidates           int // 0 is maxDecodeCandidates
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -634,8 +634,11 @@ func (w *injectionWalk) overWork() bool {
 // visitor ended the walk.
 func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
 	candidates, levels := maxDecodeCandidates, responseDecodeMaxDepth
-	if w.dense {
-		candidates, levels = denseDecodeCandidates, denseDecodeLevels
+	if w.candidates > 0 {
+		candidates = w.candidates
+	}
+	if candidates > maxDecodeCandidates {
+		levels = denseDecodeLevels
 	}
 	queue := w.queue
 	digest, duplicate := queue.lookup(view.text)

@@ -169,7 +169,10 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	consumed := 0
 	freeRoots := len(queue)
 	complete := true
-	limit := max(opts.candidates, maxDecodeCandidates)
+	limit := opts.candidates
+	if limit == 0 {
+		limit = maxDecodeCandidates
+	}
 	admit := func(d decodedResult) bool {
 		if len(d.text) < max(opts.minPrefix, 1) {
 			return true
