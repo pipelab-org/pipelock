@@ -529,7 +529,6 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 	}
 	root, rootKey := filepath.Join(caDir, "ca.pem"), filepath.Join(caDir, "ca-key.pem")
 
-	// An intermediate signed by that root.
 	signer, err := tlsfile.LoadX509KeyPair(root, rootKey)
 	if err != nil {
 		t.Fatal(err)
@@ -538,28 +537,37 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "intermediate"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageCertSign, IsCA: true, BasicConstraintsValid: true,
-	}, parent, key.Public(), signer.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mid, midKey := filepath.Join(caDir, "mid.pem"), filepath.Join(caDir, "mid-key.pem")
-	for path, block := range map[string]*pem.Block{mid: {Type: "CERTIFICATE", Bytes: der}, midKey: {Type: "EC PRIVATE KEY", Bytes: keyDER}} {
-		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+	saveCA := func(name string, template x509.Certificate, issuer *x509.Certificate, issuerKey any) (certPath, keyPath string) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
 			t.Fatal(err)
 		}
+		template.SerialNumber, template.Subject = big.NewInt(7), pkix.Name{CommonName: name}
+		template.KeyUsage, template.IsCA, template.BasicConstraintsValid = x509.KeyUsageCertSign, true, true
+		if issuer == nil {
+			issuer, issuerKey = &template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, &template, issuer, key.Public(), issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPath, keyPath = filepath.Join(caDir, name+".pem"), filepath.Join(caDir, name+"-key.pem")
+		for path, block := range map[string]*pem.Block{certPath: {Type: "CERTIFICATE", Bytes: der}, keyPath: {Type: "EC PRIVATE KEY", Bytes: keyDER}} {
+			if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return certPath, keyPath
 	}
+	now := time.Now()
+	mid, midKey := saveCA("intermediate", x509.Certificate{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}, parent, signer.PrivateKey)
+	old, oldKey := saveCA("expired", x509.Certificate{NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)}, nil, nil)
+	early, earlyKey := saveCA("early", x509.Certificate{NotBefore: now.Add(time.Hour), NotAfter: now.Add(2 * time.Hour)}, nil, nil)
 
 	const uri = "spiffe://vendor.example/node-a"
 	for _, tc := range []struct {
@@ -575,6 +583,8 @@ func TestTLSIssueRejectsInvalidRequests(t *testing.T) {
 		{"negative validity", root, rootKey, "--validity must be", []string{"--dns", "a.example", "--validity", "-1h"}},
 		{"unknown key type", root, rootKey, "key type", []string{"--dns", "a.example", "--key-type", "rsa"}},
 		{"intermediate CA", mid, midKey, "self-signed root", []string{"--dns", "a.example"}},
+		{"expired CA", old, oldKey, "--ca is valid only", []string{"--dns", "a.example"}},
+		{"CA not valid yet", early, earlyKey, "--ca is valid only", []string{"--dns", "a.example"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "leaf")

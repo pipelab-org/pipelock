@@ -148,6 +148,9 @@ func tlsIssueCmd() *cobra.Command {
 			if caCert.CheckSignatureFrom(caCert) != nil {
 				return errors.New("--ca must be a self-signed root CA. To use an intermediate, sign with your own CA tool and put the intermediate after the certificate in cert.pem")
 			}
+			if now := time.Now(); now.Before(caCert.NotBefore) || now.After(caCert.NotAfter) {
+				return fmt.Errorf("--ca is valid only from %s to %s", caCert.NotBefore.Format(time.RFC3339), caCert.NotAfter.Format(time.RFC3339))
+			}
 			if _, ok := caCert.PublicKey.(*mldsa.PublicKey); ok && opts.KeyType != certgen.MLDSA87 {
 				return errors.New("signing with an ML-DSA CA requires --key-type ml-dsa-87")
 			}
