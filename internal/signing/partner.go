@@ -236,11 +236,13 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 	if err := k.ed25519HalvesMatch(name); err != nil {
 		return err
 	}
+	// These errors carry text only. A wrapped os.ErrNotExist would send a lookup on
+	// to the trusted keys.
 	if err := k.validateContainment(path); err != nil {
-		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be used (%v); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err, name)
+		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be used (%s); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err.Error(), name)
 	}
 	if _, err := pqsig.LoadKeyFile(path, partnerPurpose); err != nil {
-		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be read (%v); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err, name)
+		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be read (%s); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err.Error(), name)
 	}
 	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half; run pipelock keygen %s --mldsa to write it again without replacing keys", name, name)
 }
