@@ -774,7 +774,6 @@ func TestConversationCarrierPrefixDoesNotSwallowTrailingText(t *testing.T) {
 
 	// A real encrypted archive is still refused. The copy's damaged files are
 	// what must not be booked; the text's own file is.
-	locked := zipB64
 	raw, err := base64.StdEncoding.DecodeString(zipB64)
 	if err != nil {
 		t.Fatal(err)
@@ -783,7 +782,7 @@ func TestConversationCarrierPrefixDoesNotSwallowTrailingText(t *testing.T) {
 	if i := bytes.Index(raw, []byte{'P', 'K', 1, 2}); i >= 0 {
 		raw[i+8] |= 1
 	}
-	locked = base64.StdEncoding.EncodeToString(raw)
+	locked := base64.StdEncoding.EncodeToString(raw)
 	got = scan("text/plain", []byte(locked+"\n"+words))
 	if got.Clean || got.FileInspectionIncomplete == "" {
 		t.Fatalf("encrypted zip was not refused: clean=%v file=%q dlp=%v", got.Clean, got.FileInspectionIncomplete, dlpMatchNames(got.DLPMatches))
