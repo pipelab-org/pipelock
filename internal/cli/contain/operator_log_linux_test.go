@@ -755,3 +755,121 @@ func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
 		}
 	})
 }
+
+// An earlier grant doesn't extend to the file that log rotation creates. If
+// granting access to the new file fails and can't be undone, a repair without
+// the flag must not leave it readable.
+func TestOperatorLogFailedRegrantAfterRotation(t *testing.T) {
+	env := logAccessFixture(t)
+	runCmd := func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "sudo" {
+			return "", 0, nil // effective access is checked separately
+		}
+		return realRunCommand(ctx, name, args...)
+	}
+	env.runCmd = runCmd
+	env.lookupUser = numericUsers(env.lookupUser, testLogReader)
+	env.operatorUser, env.grantOperatorLogRead = testLogReader, true
+	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(env.serviceAuditLog, env.serviceAuditLog+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.serviceAuditLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	regrant := stepGrantEvidenceACLs()
+	if _, err := regrant.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	probeErr, restoreErr := errors.New("access check failed"), errors.New("log restore failed")
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "sudo" {
+			env.runViewerACL = func(context.Context, *os.File, string, ...string) (string, int, error) { return "", 1, restoreErr }
+			return "", 1, probeErr
+		}
+		return realRunCommand(ctx, name, args...)
+	}
+	if err := finishOperatorLogGrant(t.Context(), env); !errors.Is(err, probeErr) || !errors.Is(err, restoreErr) {
+		t.Fatalf("expected an incomplete grant rollback: %v", err)
+	}
+	env.runCmd, env.runViewerACL = runCmd, runViewerACLCommand
+	if err := regrant.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(currentLogACL(t, env.serviceAuditLog), "user:"+testLogReader+":") {
+		t.Fatal("expected a leftover entry on the new file")
+	}
+
+	env.grantOperatorLogRead = false
+	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if got := currentLogACL(t, env.serviceAuditLog); strings.Contains(got, "user:"+testLogReader+":") {
+		t.Errorf("repair left the rotated log readable: %s", got)
+	}
+	if got := currentLogACL(t, env.dataDir); !strings.Contains(got, "user:"+testLogReader+":--x") {
+		t.Errorf("repair removed access to the recorder: %s", got)
+	}
+}
+
+// A write can replace the inventory and still report an error. Undo must put
+// the in-flight markers back, or a retry can overlook the first operator.
+func TestOperatorLogConfirmationErrorKeepsMarkers(t *testing.T) {
+	const first, replacement = testLogReader, "60121"
+	env := logAccessFixture(t)
+	env.runCmd = realRunCommand
+	env.lookupUser = numericUsers(env.lookupUser, first, replacement)
+	logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+	logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
+	logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
+	if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
+		t.Fatal(err)
+	}
+	env.operatorUser = replacement
+	change := stepGrantEvidenceACLs()
+	if _, err := change.apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	writeFile, syncErr, revokeErr := env.writeFile, errors.New("directory sync failed"), errors.New("revoke failed")
+	env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+		return errors.Join(writeFile(path, data, mode), syncErr)
+	}
+	if err := confirmEvidenceACLInventory(env); !errors.Is(err, syncErr) {
+		t.Fatalf("confirmation: %v", err)
+	}
+	env.writeFile = writeFile
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == "setfacl" && strings.Contains(strings.Join(args, " "), "-x u:"+replacement) {
+			return "", 1, revokeErr
+		}
+		return realRunCommand(ctx, name, args...)
+	}
+	if err := change.undo(t.Context(), env); !errors.Is(err, revokeErr) {
+		t.Fatalf("undo: %v", err)
+	}
+	env.runCmd = realRunCommand
+
+	if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
+		if got := currentLogACL(t, path); strings.Contains(got, "user:"+first+":") {
+			t.Errorf("first operator kept access to %s: %s", path, got)
+		}
+	}
+}
+
+func numericUsers(lookup func(string) (*user.User, error), names ...string) func(string) (*user.User, error) {
+	return func(name string) (*user.User, error) {
+		if slices.Contains(names, name) {
+			return &user.User{Username: name, Uid: name, Gid: name}, nil
+		}
+		return lookup(name)
+	}
+}

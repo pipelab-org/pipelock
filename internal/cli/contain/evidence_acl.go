@@ -129,6 +129,8 @@ func stepGrantEvidenceACLs() step {
 	// undo can revoke it even when the on-disk inventory was never written.
 	var granted *evidenceACLInventory
 	inventoryWritten := false
+	// attempt is the inventory this run wrote, with its in-flight markers.
+	var attempt evidenceACLInventory
 	var priorInventory evidenceACLInventory
 	var priorLogs logACLChanges
 	priorInventoryExisted := false
@@ -253,10 +255,6 @@ func stepGrantEvidenceACLs() step {
 			}
 			// Dirs records cleanup roots, including any older recursive or
 			// inherited permissions. It never supplies consent for a new grant.
-			hadCommittedLogGrant := priorTraversal &&
-				priorInventory.Operator == operator &&
-				slices.Contains(priorInventory.Dirs, env.logsDir()) &&
-				!priorInventory.PendingLogGrant
 			inventory := *granted
 			if priorTraversal && priorInventory.Operator == operator {
 				inventory.Dirs = append(slices.Clone(priorInventory.Dirs), dirs...)
@@ -266,7 +264,8 @@ func stepGrantEvidenceACLs() step {
 			}
 			if env.grantOperatorLogRead {
 				inventory.Dirs = append(slices.Clone(inventory.Dirs), env.logsDir())
-				inventory.PendingLogGrant = !hadCommittedLogGrant
+				// An earlier grant doesn't cover a file created by rotation.
+				inventory.PendingLogGrant = true
 			}
 			inventory.Dirs = slices.Compact(slices.Sorted(slices.Values(inventory.Dirs)))
 			if diskInventory.Operator == inventory.Operator &&
@@ -278,6 +277,7 @@ func stepGrantEvidenceACLs() step {
 			if err := writeEvidenceACLInventory(env, inventory); err != nil {
 				return true, fmt.Errorf("record evidence ACL inventory: %w", err)
 			}
+			attempt = inventory
 			inventoryWritten = true
 			return true, nil
 		},
@@ -287,7 +287,13 @@ func stepGrantEvidenceACLs() step {
 			}
 			// Restore the previous operator even if removing the new grant fails.
 			// Keep the current inventory on any error: a new ACL may still exist.
-			rollbackErr := priorLogs.restore(ctx, env)
+			var rollbackErr error
+			if inventoryWritten {
+				// Confirmation can clear the markers and still report an error.
+				// A retry needs them if any of the cleanup below fails.
+				rollbackErr = replaceEvidenceACLInventory(env, attempt)
+			}
+			rollbackErr = errors.Join(rollbackErr, priorLogs.restore(ctx, env))
 			if !env.evidenceACLPreexisting {
 				rollbackErr = errors.Join(rollbackErr, revokeEvidenceACLDirs(ctx, env, *granted))
 			}
@@ -544,9 +550,23 @@ func writeEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error 
 	return backupAndWrite(env, env.evidenceACLInvPath, data, modePinSecret)
 }
 
-// confirmEvidenceACLInventory clears transient in-flight markers once setup
-// finishes. It rewrites the live inventory in place so the previous backup
-// stays intact if any later cleanup runs.
+// replaceEvidenceACLInventory rewrites the live inventory in place, so the
+// previous backup stays intact for any later cleanup.
+func replaceEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error {
+	if err := ensureSafeWriteTarget(env, env.evidenceACLInvPath); err != nil {
+		return fmt.Errorf("replace evidence ACL inventory: %w", err)
+	}
+	data, err := marshalEvidenceACLInventory(inv)
+	if err != nil {
+		return err
+	}
+	if err := env.writeFile(env.evidenceACLInvPath, data, modePinSecret); err != nil {
+		return fmt.Errorf("replace evidence ACL inventory: %w", err)
+	}
+	return nil
+}
+
+// confirmEvidenceACLInventory clears the in-flight markers once setup finishes.
 func confirmEvidenceACLInventory(env *installEnv) error {
 	inv, err := loadEvidenceACLInventory(env)
 	if err != nil {
@@ -557,15 +577,5 @@ func confirmEvidenceACLInventory(env *installEnv) error {
 	}
 	inv.PendingLogGrant = false
 	inv.Replacing = ""
-	if err := ensureSafeWriteTarget(env, env.evidenceACLInvPath); err != nil {
-		return fmt.Errorf("confirm evidence ACL inventory: %w", err)
-	}
-	data, err := marshalEvidenceACLInventory(inv)
-	if err != nil {
-		return err
-	}
-	if err := env.writeFile(env.evidenceACLInvPath, data, modePinSecret); err != nil {
-		return fmt.Errorf("confirm evidence ACL inventory: %w", err)
-	}
-	return nil
+	return replaceEvidenceACLInventory(env, inv)
 }
