@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -69,6 +70,39 @@ func TestSectionsCoverTheText(t *testing.T) {
 			if i > 0 && sections[i-1].end-s.start < 2*sectionContextBytes-sectionPhase-4 && name != "multibyte" {
 				t.Errorf("%s: sections %d and %d share %d bytes", name, i-1, i, sections[i-1].end-s.start)
 			}
+		}
+	}
+}
+
+// Letters that alternate with characters of several bytes make no run that is long
+// enough to be cut, and nothing between them ends one. The context of a section must
+// not reach back to the start of the text for that.
+func TestSectionsStayShortInMixedScripts(t *testing.T) {
+	r := sectionRandom(108)
+	for name, letters := range map[string][]string{
+		"accents":         {"a", "b", "7", "\u00e9"},
+		"ideographs":      {"a", "Q", "\u6f22", "\u5b57"},
+		"four-byte runes": {"x", "\U0001f600"},
+	} {
+		var b strings.Builder
+		for b.Len() < 2<<20 {
+			b.WriteString(letters[r.Intn(len(letters))])
+		}
+		text := b.String()
+		_, sections := sectionsOf(text, sectionContextBytes)
+		const longest = sectionMaxBytes + 2*(sectionContextBytes+sectionRunBytes) + 2*utf8.UTFMax
+		at := 0
+		for _, s := range sections {
+			if s.end-s.start > longest {
+				t.Fatalf("%s: a section of %d bytes, want at most %d", name, s.end-s.start, longest)
+			}
+			if s.start > at || !utf8.ValidString(text[s.start:s.end]) {
+				t.Fatalf("%s: section %+v after %d leaves a hole or cuts a character", name, s, at)
+			}
+			at = s.end
+		}
+		if at != len(text) {
+			t.Errorf("%s: sections end at %d of %d", name, at, len(text))
 		}
 	}
 }

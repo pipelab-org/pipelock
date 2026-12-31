@@ -220,7 +220,9 @@ func (t *sectionText) places() []sectionCut {
 
 // before is where the context of a section begins that starts at a cut: between two
 // runs, or in a long one at a whole number of groups from its start, so that it
-// decodes as it does in the whole text.
+// decodes as it does in the whole text. Runs that end where one of another kind
+// begins can follow each other through a whole text, so it goes back no further than
+// the longest run that is never cut.
 func (t *sectionText) before(at, around int) int {
 	start := at - around
 	if start <= 0 {
@@ -234,7 +236,10 @@ func (t *sectionText) before(at, around int) int {
 		}
 		return p
 	}
-	for start > 0 && sectionRunByte[t.text[start-1]] {
+	for limit := max(0, start-sectionRunBytes); start > limit && sectionRunByte[t.text[start-1]]; {
+		start--
+	}
+	for start > 0 && !utf8.RuneStart(t.text[start]) {
 		start--
 	}
 	return start
