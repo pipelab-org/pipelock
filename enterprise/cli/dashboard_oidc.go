@@ -406,15 +406,15 @@ type dashboardJWKS struct {
 }
 
 type dashboardJWK struct {
-	Public  string          `json:"pub"`
-	Private json.RawMessage `json:"priv"`
-	KeyType string          `json:"kty"`
-	KeyID   string          `json:"kid"`
-	Use     string          `json:"use"`
-	Alg     string          `json:"alg"`
-	KeyOps  []string        `json:"key_ops"`
-	N       string          `json:"n"`
-	E       string          `json:"e"`
+	loginjwt.PrivateKeyFields
+	Public  string   `json:"pub"`
+	KeyType string   `json:"kty"`
+	KeyID   string   `json:"kid"`
+	Use     string   `json:"use"`
+	Alg     string   `json:"alg"`
+	KeyOps  []string `json:"key_ops"`
+	N       string   `json:"n"`
+	E       string   `json:"e"`
 }
 
 func (c *dashboardJWKSCache) key(ctx context.Context, keyID string) (crypto.PublicKey, error) {
@@ -591,13 +591,16 @@ func (c *dashboardJWKSCache) parseKey(jwk dashboardJWK) (crypto.PublicKey, error
 	if jwk.KeyType == "AKP" {
 		alg := jose.SignatureAlgorithm(jwk.Alg)
 		if !slices.Contains(c.algorithms, alg) || (jwk.Use != "" && jwk.Use != "sig") ||
-			(len(jwk.KeyOps) > 0 && !containsString(jwk.KeyOps, "verify")) {
+			(jwk.KeyOps != nil && !containsString(jwk.KeyOps, "verify")) {
 			return nil, nil
 		}
 		if jwk.KeyID == "" || len(jwk.KeyID) > dashboardOIDCMaxRoleLength {
 			return nil, errors.New("OIDC JWKS has a usable AKP key with an empty or overlong kid")
 		}
-		return loginjwt.ParseMLDSAKey(alg, jwk.Public, jwk.Private)
+		if jwk.HasPrivateMaterial() {
+			return nil, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
+		}
+		return loginjwt.ParseMLDSAKey(alg, jwk.Public, jwk.Priv)
 	}
 	if !slices.Contains(c.algorithms, jose.RS256) {
 		return nil, nil
@@ -613,11 +616,14 @@ func parseDashboardRSAJWK(jwk dashboardJWK) (*rsa.PublicKey, bool, error) {
 	if jwk.KeyType != "RSA" || (jwk.Use != "" && jwk.Use != "sig") || (jwk.Alg != "" && jwk.Alg != string(jose.RS256)) {
 		return nil, false, nil
 	}
+	if jwk.KeyOps != nil && !containsString(jwk.KeyOps, "verify") {
+		return nil, false, nil
+	}
 	if jwk.KeyID == "" || len(jwk.KeyID) > dashboardOIDCMaxRoleLength {
 		return nil, false, errors.New("OIDC JWKS has a usable RSA key with an empty or overlong kid")
 	}
-	if len(jwk.KeyOps) > 0 && !containsString(jwk.KeyOps, "verify") {
-		return nil, false, nil
+	if jwk.HasPrivateMaterial() {
+		return nil, false, fmt.Errorf("OIDC JWK %q contains private key material", jwk.KeyID)
 	}
 	nBytes, err := base64.RawURLEncoding.Strict().DecodeString(jwk.N)
 	if err != nil {

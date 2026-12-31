@@ -396,24 +396,27 @@ type pinnedKey struct {
 }
 
 type pinnedJWK struct {
+	loginjwt.PrivateKeyFields
 	KeyType   string                  `json:"kty"`
 	KeyID     string                  `json:"kid"`
 	Use       string                  `json:"use"`
 	Algorithm jose.SignatureAlgorithm `json:"alg"`
 	KeyOps    []string                `json:"key_ops"`
 	Public    string                  `json:"pub"`
-	Private   json.RawMessage         `json:"priv"`
 }
 
 func parsePinnedKey(raw json.RawMessage, jwk pinnedJWK) (pinnedKey, error) {
+	if jwk.HasPrivateMaterial() {
+		return pinnedKey{}, unavailable()
+	}
 	if jwk.Use != "" && jwk.Use != "sig" {
 		return pinnedKey{}, unavailable()
 	}
+	if jwk.KeyOps != nil && !slices.Contains(jwk.KeyOps, "verify") {
+		return pinnedKey{}, unavailable()
+	}
 	if jwk.KeyType == "AKP" {
-		if len(jwk.KeyOps) > 0 && !slices.Contains(jwk.KeyOps, "verify") {
-			return pinnedKey{}, unavailable()
-		}
-		public, err := loginjwt.ParseMLDSAKey(jwk.Algorithm, jwk.Public, jwk.Private)
+		public, err := loginjwt.ParseMLDSAKey(jwk.Algorithm, jwk.Public, jwk.Priv)
 		if err != nil {
 			return pinnedKey{}, unavailable()
 		}

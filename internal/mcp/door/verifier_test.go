@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -736,4 +737,59 @@ func TestJWTSigningAlgorithms(t *testing.T) {
 	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
 	writeTestFile(t, cfg.JWKSFile, make([]byte, transport.MaxLineSize+1))
 	assertStatus(t, only, testRequest(makeJWT(alg, "pq", key)), http.StatusServiceUnavailable)
+
+	// Embedded token keys or URLs must never select a verifier key.
+	writeKeys(alg, "sig", "pq", key)
+	attacker, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	embeddedHeader, err := json.Marshal(map[string]any{
+		"alg": alg, "kid": "pq", "typ": "at+jwt",
+		"jku": "https://attacker.example/jwks.json",
+		"jwk": map[string]string{"kty": "AKP", "alg": alg, "kid": "pq", "pub": encode(attacker.PublicKey().Bytes())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadBytes, err := json.Marshal(testClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	embeddedInput := encode(embeddedHeader) + "." + encode(payloadBytes)
+	embeddedSig, err := attacker.Sign(nil, []byte(embeddedInput), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, only, testRequest(embeddedInput+"."+encode(embeddedSig)), http.StatusUnauthorized)
+
+	// Private key material and non-verify key_ops must fail closed for both RSA and AKP.
+	rsaPubN := encode(rsaKey.N.Bytes())
+	rsaPubE := encode(big.NewInt(int64(rsaKey.E)).Bytes())
+	akpPub := encode(key.PublicKey().Bytes())
+	for _, tc := range []struct {
+		name string
+		jwks string
+	}{
+		{"AKP priv seed", fmt.Sprintf(`{"keys":[{"kty":"AKP","alg":"ML-DSA-65","kid":"pq","pub":%q,"priv":%q}]}`, akpPub, encode(key.Bytes()))},
+		{"AKP priv null", fmt.Sprintf(`{"keys":[{"kty":"AKP","alg":"ML-DSA-65","kid":"pq","pub":%q,"priv":null}]}`, akpPub)},
+		{"AKP empty key_ops", fmt.Sprintf(`{"keys":[{"kty":"AKP","alg":"ML-DSA-65","kid":"pq","pub":%q,"key_ops":[]}]}`, akpPub)},
+		{"AKP sign-only key_ops", fmt.Sprintf(`{"keys":[{"kty":"AKP","alg":"ML-DSA-65","kid":"pq","pub":%q,"key_ops":["sign"]}]}`, akpPub)},
+		{"RSA partial private p", fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":"pinned","n":%q,"e":%q,"p":"AQAB"}]}`, rsaPubN, rsaPubE)},
+		{"RSA encrypt key_ops", fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":"pinned","n":%q,"e":%q,"key_ops":["encrypt"]}]}`, rsaPubN, rsaPubE)},
+		{"RSA empty key_ops", fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":"pinned","n":%q,"e":%q,"key_ops":[]}]}`, rsaPubN, rsaPubE)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeTestFile(t, cfg.JWKSFile, []byte(tc.jwks))
+			if v, err := New(Options{Config: config.MCPDoor{
+				Enabled: true, Issuer: testIssuer, Audience: testResource,
+				Mode: config.MCPDoorJWT, JWKSFile: cfg.JWKSFile,
+				SigningAlgorithms: []string{alg, "RS256"},
+				Enrollments:       cfg.Enrollments, RequiredScopes: cfg.RequiredScopes,
+			}}); err == nil {
+				v.Close()
+				t.Fatalf("accepted forbidden JWK (%s)", tc.name)
+			}
+		})
+	}
 }

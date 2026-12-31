@@ -88,6 +88,25 @@ func TestMCPDoorValidation(t *testing.T) {
 		{"duplicate enrollment", func(d *MCPDoor) { d.Enrollments = append(d.Enrollments, d.Enrollments[0]) }},
 		{"empty scope", func(d *MCPDoor) { d.RequiredScopes = []string{""} }},
 		{"invalid scope", func(d *MCPDoor) { d.RequiredScopes = []string{"read write"} }},
+		{"empty signing algorithms", func(d *MCPDoor) { d.SigningAlgorithms = []string{} }},
+		{"duplicate signing algorithms", func(d *MCPDoor) { d.SigningAlgorithms = []string{"ML-DSA-65", "ML-DSA-65"} }},
+		{"unknown signing algorithm", func(d *MCPDoor) { d.SigningAlgorithms = []string{"ML-DSA-44"} }},
+		{"introspection with signing algorithms", func(d *MCPDoor) {
+			d.Mode = MCPDoorIntrospection
+			d.JWKSFile = ""
+			d.IntrospectionURL = "https://issuer.example/introspect"
+			d.ClientID = "verifier"
+			d.ClientSecretFile = validDoor(t).JWKSFile
+			d.SigningAlgorithms = []string{"RS256"}
+		}},
+		{"introspection with empty signing algorithms", func(d *MCPDoor) {
+			d.Mode = MCPDoorIntrospection
+			d.JWKSFile = ""
+			d.IntrospectionURL = "https://issuer.example/introspect"
+			d.ClientID = "verifier"
+			d.ClientSecretFile = validDoor(t).JWKSFile
+			d.SigningAlgorithms = []string{}
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := validDoor(t)
@@ -118,16 +137,46 @@ func TestMCPDoorValidation(t *testing.T) {
 func TestMCPDoorCloneAndHash(t *testing.T) {
 	c := Defaults()
 	c.MCPDoor = validDoor(t)
+	c.MCPDoor.SigningAlgorithms = []string{"ML-DSA-65"}
 	clone := c.Clone()
 	if !c.MCPDoor.Equal(clone.MCPDoor) {
 		t.Fatal("clone changed door")
 	}
+	clone.MCPDoor.SigningAlgorithms[0] = "ML-DSA-87"
 	clone.MCPDoor.Enrollments[0].Subject = "other"
 	clone.MCPDoor.RequiredScopes[0] = "tools:write"
-	if c.MCPDoor.Enrollments[0].Subject != "subject" || c.MCPDoor.RequiredScopes[0] != "tools:read" {
+	if c.MCPDoor.SigningAlgorithms[0] != "ML-DSA-65" || c.MCPDoor.Enrollments[0].Subject != "subject" || c.MCPDoor.RequiredScopes[0] != "tools:read" {
 		t.Fatal("clone aliases door state")
 	}
 	if c.CanonicalPolicyHash() == clone.CanonicalPolicyHash() {
 		t.Fatal("door authorization omitted from policy hash")
+	}
+	algOnly := c.Clone()
+	algOnly.MCPDoor.SigningAlgorithms = []string{"ML-DSA-87"}
+	if c.CanonicalPolicyHash() == algOnly.CanonicalPolicyHash() {
+		t.Fatal("signing_algorithms omitted from policy hash")
+	}
+
+	jwks := validDoor(t).JWKSFile
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{"omitted", "", false},
+		{"null", "  signing_algorithms: null\n", false},
+		{"blank", "  signing_algorithms:\n", false},
+		{"explicit empty", "  signing_algorithms: []\n", true},
+		{"duplicate", "  signing_algorithms: [RS256, RS256]\n", true},
+		{"unknown", "  signing_algorithms: [ES256]\n", true},
+		{"valid mixed", "  signing_algorithms: [ML-DSA-65, RS256]\n", false},
+	} {
+		t.Run("yaml/"+tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf("mcp_door:\n  enabled: true\n  issuer: https://issuer.example\n  audience: https://resource.example/mcp\n  mode: jwt\n  jwks_file: %q\n%s", jwks, tc.yaml)
+			_, err := LoadBytes([]byte(raw))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("LoadBytes(%s) error = %v, wantErr %v", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }

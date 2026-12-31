@@ -75,3 +75,32 @@ func TestMLDSAJWK(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateKeyFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"public only", `{"kty":"RSA","n":"abc","e":"AQAB"}`, false},
+		{"akp priv", `{"priv":"abc"}`, true},
+		{"akp priv null", `{"priv":null}`, true},
+		{"rsa d", `{"d":"abc"}`, true},
+		{"rsa p", `{"p":"abc"}`, true},
+		{"rsa q", `{"q":"abc"}`, true},
+		{"rsa dp", `{"dp":"abc"}`, true},
+		{"rsa dq", `{"dq":"abc"}`, true},
+		{"rsa qi", `{"qi":"abc"}`, true},
+		{"rsa oth", `{"oth":[]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f PrivateKeyFields
+			if err := json.Unmarshal([]byte(tc.raw), &f); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.HasPrivateMaterial(); got != tc.want {
+				t.Fatalf("HasPrivateMaterial(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

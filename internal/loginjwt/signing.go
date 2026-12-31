@@ -40,6 +40,25 @@ func Algorithms(configured []string) ([]jose.SignatureAlgorithm, error) {
 	return allowed, nil
 }
 
+// PrivateKeyFields captures JWK private-key members (RFC 7518 RSA/EC/OKP and
+// RFC 9964 AKP) so verifiers refuse any key carrying private material.
+type PrivateKeyFields struct {
+	Priv json.RawMessage `json:"priv"`
+	D    json.RawMessage `json:"d"`
+	P    json.RawMessage `json:"p"`
+	Q    json.RawMessage `json:"q"`
+	DP   json.RawMessage `json:"dp"`
+	DQ   json.RawMessage `json:"dq"`
+	QI   json.RawMessage `json:"qi"`
+	Oth  json.RawMessage `json:"oth"`
+}
+
+// HasPrivateMaterial reports whether any private JWK member was present.
+func (f PrivateKeyFields) HasPrivateMaterial() bool {
+	return f.Priv != nil || f.D != nil || f.P != nil || f.Q != nil ||
+		f.DP != nil || f.DQ != nil || f.QI != nil || f.Oth != nil
+}
+
 // MLDSAKey verifies RFC 9964 JWS signatures on Go 1.26 and later. It
 // implements jose.OpaqueVerifier because go-jose's native ML-DSA verifier
 // requires Go 1.27.

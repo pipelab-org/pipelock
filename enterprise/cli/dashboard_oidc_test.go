@@ -1358,6 +1358,10 @@ func TestParseDashboardRSAJWK(t *testing.T) {
 		{"wrong use ignored", func(j *dashboardJWK) { j.Use = "enc" }, false, false},
 		{"wrong algorithm ignored", func(j *dashboardJWK) { j.Alg = "RS512" }, false, false},
 		{"key ops without verify ignored", func(j *dashboardJWK) { j.KeyOps = []string{"sign"} }, false, false},
+		{"empty key ops ignored", func(j *dashboardJWK) { j.KeyOps = []string{} }, false, false},
+		{"private d rejected", func(j *dashboardJWK) { j.D = json.RawMessage(`"secret"`) }, false, true},
+		{"private p rejected", func(j *dashboardJWK) { j.P = json.RawMessage(`"secret"`) }, false, true},
+		{"private d null rejected", func(j *dashboardJWK) { j.D = json.RawMessage(`null`) }, false, true},
 		{"empty key id", func(j *dashboardJWK) { j.KeyID = "" }, false, true},
 		{"bad modulus encoding", func(j *dashboardJWK) { j.N = "!" }, false, true},
 		{"bad exponent encoding", func(j *dashboardJWK) { j.E = "!" }, false, true},
@@ -1776,5 +1780,109 @@ func TestDashboardOIDCMLDSA(t *testing.T) {
 	keys.Store(strings.Repeat(" ", dashboardOIDCMaxDocumentSize+1))
 	if err := only.keys.refresh(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversized JWKS error = %v", err)
+	}
+
+	// Token-embedded keys/URLs must never select a verifier key.
+	setKeys("pq", key)
+	if err := only.keys.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	attacker, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	embHeader, err := json.Marshal(map[string]any{
+		"alg": algorithm, "kid": "pq",
+		"jku": "https://attacker.example/jwks.json",
+		"jwk": map[string]string{"kty": "AKP", "alg": algorithm, "kid": "pq", "pub": encode(attacker.PublicKey().Bytes())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	embPayload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	embInput := encode(embHeader) + "." + encode(embPayload)
+	embSig, err := attacker.Sign(nil, []byte(embInput), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := only.authenticate(requestWithBearer(t, embInput+"."+encode(embSig))); err == nil {
+		t.Fatal("accepted token signed by embedded attacker jwk")
+	}
+
+	// Private key material in JWKS must fail closed for both AKP and RSA; empty key_ops is unusable.
+	rsaID, rsaPublic := p.jwksKey()
+	n := encode(rsaPublic.N.Bytes())
+	e := encode(big.NewInt(int64(rsaPublic.E)).Bytes())
+	akpPub := encode(key.PublicKey().Bytes())
+	for _, tc := range []struct {
+		name string
+		algs []string
+		jwks string
+	}{
+		{"AKP priv seed", []string{algorithm}, fmt.Sprintf(`{"keys":[{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"priv":%q}]}`, algorithm, akpPub, encode(key.Bytes()))},
+		{"AKP priv null", []string{algorithm}, fmt.Sprintf(`{"keys":[{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"priv":null}]}`, algorithm, akpPub)},
+		{"AKP empty key_ops", []string{algorithm}, fmt.Sprintf(`{"keys":[{"kty":"AKP","kid":"pq","alg":%q,"pub":%q,"key_ops":[]}]}`, algorithm, akpPub)},
+		{"RSA private d", []string{"RS256"}, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q,"d":"AQAB"}]}`, rsaID, n, e)},
+		{"RSA partial private p", []string{"RS256"}, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":%q,"n":%q,"e":%q,"p":"AQAB"}]}`, rsaID, n, e)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys.Store(tc.jwks)
+			badOpts := opts
+			badOpts.SigningAlgorithms = tc.algs
+			if _, err := newDashboardOIDCAuthenticator(t.Context(), badOpts); err == nil {
+				t.Fatalf("accepted forbidden JWKS (%s)", tc.name)
+			}
+		})
+	}
+}
+
+func TestDashboardServeCLIOIDCSigningAlgorithms(t *testing.T) {
+	baseArgs := func(extra ...string) []string {
+		return append([]string{
+			"--receipt-dir", t.TempDir(),
+			"--oidc-issuer", "https://issuer.example",
+			"--oidc-audience", oidcTestAudience,
+			"--oidc-role-claim", "groups",
+			"--oidc-role-map", oidcTestRoleMap(),
+		}, extra...)
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"empty flag", baseArgs("--oidc-signing-algorithms="), "nonempty"},
+		{"duplicate", baseArgs("--oidc-signing-algorithms=ML-DSA-65,ML-DSA-65"), "duplicate"},
+		{"unknown", baseArgs("--oidc-signing-algorithms=ML-DSA-44"), "unsupported"},
+		{"without issuer", []string{"--receipt-dir", t.TempDir(), "--auth-token-file", "tok", "--oidc-signing-algorithms=ML-DSA-87"}, "--oidc-issuer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := dashboardServeCmd()
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags: %v", err)
+			}
+			algs, err := cmd.Flags().GetStringSlice("oidc-signing-algorithms")
+			if err != nil {
+				t.Fatalf("GetStringSlice: %v", err)
+			}
+			issuer, _ := cmd.Flags().GetString("oidc-issuer")
+			aud, _ := cmd.Flags().GetString("oidc-audience")
+			roleClaim, _ := cmd.Flags().GetString("oidc-role-claim")
+			roleMap, _ := cmd.Flags().GetString("oidc-role-map")
+			authToken, _ := cmd.Flags().GetString("auth-token-file")
+			if err := validateDashboardAuthenticatorConfig(dashboardServeOptions{
+				authTokenFile:         authToken,
+				oidcIssuer:            issuer,
+				oidcAudience:          aud,
+				oidcRoleClaim:         roleClaim,
+				oidcRoleMap:           roleMap,
+				oidcSigningAlgorithms: algs,
+			}); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validate error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
