@@ -935,8 +935,9 @@ func TestDamagedLoneMLDSAPrivateDoesNotOfferBrokenMLDSARepair(t *testing.T) {
 					t.Fatalf("%s = %v, want %q", call.name, err, forceRepair)
 				}
 			}
-			if _, err := ks.AddPartner(testSigner); err == nil {
-				t.Fatal("AddPartner unexpectedly succeeded with damaged ML-DSA private key")
+			addErr := func() error { _, err := ks.AddPartner(testSigner); return err }()
+			if addErr == nil || errors.Is(addErr, os.ErrNotExist) || strings.Contains(addErr.Error(), "--mldsa") || !strings.Contains(addErr.Error(), forceRepair) {
+				t.Fatalf("AddPartner = %v, want force repair and not os.ErrNotExist", addErr)
 			}
 			// Named repair (--force) restores a working dual-key agent.
 			if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
@@ -973,8 +974,81 @@ func TestCheckLonePartnerPrivateRejectsEscapedEd25519PubSymlink(t *testing.T) {
 	if err := os.Symlink(outside, edPub); err != nil {
 		t.Fatal(err)
 	}
-	err = func() error { _, err := ks.GenerateAgent(testSigner); return err }()
-	if err == nil || !strings.Contains(err.Error(), "outside keystore") {
-		t.Fatalf("GenerateAgent = %v, want outside-keystore containment error", err)
+	const forceRepair = "run pipelock keygen " + testSigner + " --force to replace the agent's keys"
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"GenerateAgent", func() error { _, err := ks.GenerateAgent(testSigner); return err }},
+		{"AddPartner", func() error { _, err := ks.AddPartner(testSigner); return err }},
+	} {
+		err = call.fn()
+		if err == nil || errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "--mldsa") || !strings.Contains(err.Error(), "outside keystore") || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("%s = %v, want outside-keystore containment and force repair", call.name, err)
+		}
+	}
+	outsideBefore, err := os.ReadFile(filepath.Clean(outside))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+		t.Fatalf("ForceGenerateAgent: %v", err)
+	}
+	outsideAfter, err := os.ReadFile(filepath.Clean(outside))
+	if err != nil || string(outsideAfter) != string(outsideBefore) {
+		t.Fatalf("ForceGenerateAgent wrote through the escaped public key: %v", err)
+	}
+	if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+		t.Fatalf("ForceGenerateAgent left no usable dual key: %+v, %v", key, err)
+	}
+}
+
+// A private ML-DSA file that cannot be read, while its public half is still
+// there, must name backup or --force. keygen --mldsa cannot replace it, and
+// the loader error must not match os.ErrNotExist.
+func TestUnreadablePartnerPrivateWithPublicNamesForce(t *testing.T) {
+	const forceRepair = "run pipelock keygen " + testSigner + " --force to replace the agent's keys"
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	other := partnerStore(t)
+	if err := ks.TrustKey(testSigner, other.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	signed := signedFile(t, ks)
+	privPath := ks.PartnerPrivateKeyPath(testSigner)
+	if err := os.WriteFile(privPath, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"SignFile", func() error { _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); return err }},
+		{"AddPartner", func() error { _, err := ks.AddPartner(testSigner); return err }},
+	} {
+		err := call.fn()
+		if err == nil || errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "--mldsa") || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("%s = %v, want force repair and not os.ErrNotExist", call.name, err)
+		}
+	}
+	after, err := os.ReadFile(filepath.Clean(privPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != "{bad" {
+		t.Fatalf("private key = %q, want the damaged bytes left in place", after)
+	}
+	key, err := ks.ResolveVerifyKey(testSigner)
+	if err != nil || key.Partner == nil {
+		t.Fatalf("readable public half = %+v, %v", key, err)
+	}
+	if _, err := key.LoadAndVerifyFile(signed, ""); err != nil {
+		t.Fatalf("existing dual signature failed after the private half was damaged: %v", err)
+	}
+	if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+		t.Fatalf("ForceGenerateAgent: %v", err)
+	}
+	if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+		t.Fatalf("ForceGenerateAgent left no usable dual key: %+v, %v", key, err)
 	}
 }

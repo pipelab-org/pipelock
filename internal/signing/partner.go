@@ -148,7 +148,8 @@ func (k *Keystore) LoadSigningKey(name string) (SigningKey, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				return missingKeyHalf(name, "ML-DSA", "private")
 			}
-			return err
+			// Text only. A wrapped os.ErrNotExist would send a lookup on to the trusted keys.
+			return unreadablePartnerPrivate(name, err)
 		}
 		if !public.Equal(key.Partner.PublicKey()) {
 			return mismatchedKeyHalf(name, "ML-DSA")
@@ -225,7 +226,8 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("checking ML-DSA private key: %w", err)
+		// Text only, so a lookup cannot treat a stat failure as a missing agent.
+		return fmt.Errorf("checking ML-DSA private key: %s", err.Error())
 	}
 	if !k.AgentExists(name) {
 		return missingKeyHalf(name, "Ed25519", "private")
@@ -236,15 +238,50 @@ func (k *Keystore) checkLonePartnerPrivate(name string) error {
 	if err := k.ed25519HalvesMatch(name); err != nil {
 		return err
 	}
-	// These errors carry text only. A wrapped os.ErrNotExist would send a lookup on
-	// to the trusted keys.
+	if err := k.unusableLonePartnerPrivate(name); err != nil {
+		return err
+	}
+	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half; run pipelock keygen %s --mldsa to write it again without replacing keys", name, name)
+}
+
+// unusableLonePartnerPrivate reports a private ML-DSA file that keygen --mldsa
+// cannot turn back into a public half. No private file is not an error: the
+// caller may create one. The error is plain text. writePartner's loader error
+// wraps os.ErrNotExist for a dangling symlink, and a lookup would then move
+// on to the trusted keys.
+func (k *Keystore) unusableLonePartnerPrivate(name string) error {
+	path := k.PartnerPrivateKeyPath(name)
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking ML-DSA private key: %s", err.Error())
+	}
 	if err := k.validateContainment(path); err != nil {
 		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be used (%s); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err.Error(), name)
 	}
 	if _, err := pqsig.LoadKeyFile(path, partnerPurpose); err != nil {
 		return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half and cannot be read (%s); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err.Error(), name)
 	}
-	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q has no public half; run pipelock keygen %s --mldsa to write it again without replacing keys", name, name)
+	return nil
+}
+
+// unreadablePartnerPrivate names backup or --force for a private ML-DSA file
+// that is present and not usable. It does not wrap err: a dangling symlink's
+// loader error matches os.ErrNotExist.
+func unreadablePartnerPrivate(name string, err error) error {
+	return fmt.Errorf("incomplete key: ML-DSA private key for agent %q cannot be read (%s); restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", name, err.Error(), name)
+}
+
+// ed25519ContainmentError is the repair for an Ed25519 half that is not a
+// contained file. keygen --mldsa cannot rewrite it. A dangling link matches
+// os.ErrNotExist and must not wrap that error.
+func ed25519ContainmentError(name, half string, err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return missingKeyHalf(name, "Ed25519", half)
+	}
+	return fmt.Errorf("%s key containment check: %s; restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", half, err.Error(), name)
 }
 
 // ed25519HalvesMatch reports whether the agent's Ed25519 files are one key.
@@ -339,12 +376,17 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 				if errors.Is(privErr, os.ErrNotExist) {
 					return missingKeyHalf(name, "ML-DSA", "private")
 				}
-				return privErr
+				return unreadablePartnerPrivate(name, privErr)
 			}
 			if !partner.Equal(priv.PublicKey()) {
 				return mismatchedKeyHalf(name, "ML-DSA")
 			}
 			return nil
+		}
+		// keygen --mldsa lands here. Refuse before writePartner, which reports
+		// the loader error and does not name --force.
+		if err := k.unusableLonePartnerPrivate(name); err != nil {
+			return err
 		}
 		created = true
 		return writePartner(dir)
@@ -355,10 +397,7 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 func (k *Keystore) loadLockedAgentPublic(dir, name string) (ed25519.PublicKey, error) {
 	path := filepath.Join(dir, publicKeyFile)
 	if err := k.validateContainment(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, missingKeyHalf(name, "Ed25519", "public")
-		}
-		return nil, fmt.Errorf("public key containment check: %w", err)
+		return nil, ed25519ContainmentError(name, "public", err)
 	}
 	pub, err := LoadPublicKeyFile(path)
 	if err != nil {
@@ -373,10 +412,7 @@ func (k *Keystore) loadLockedAgentPublic(dir, name string) (ed25519.PublicKey, e
 func (k *Keystore) loadLockedAgentPrivate(dir, name string) (ed25519.PrivateKey, error) {
 	path := filepath.Join(dir, privateKeyFile)
 	if err := k.validateContainment(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, missingKeyHalf(name, "Ed25519", "private")
-		}
-		return nil, fmt.Errorf("private key containment check: %w", err)
+		return nil, ed25519ContainmentError(name, "private", err)
 	}
 	priv, err := LoadPrivateKeyFile(path)
 	if err != nil {

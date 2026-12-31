@@ -13,6 +13,49 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func TestKeygenMLDSAUnreadableLonePrivateNamesForce(t *testing.T) {
+	owner := t.TempDir()
+	const agent = "signer"
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := KeygenCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := run(agent, "--mldsa", "--keystore", owner); err != nil {
+		t.Fatalf("keygen --mldsa: %v\n%s", err, out)
+	}
+	agentDir := filepath.Join(owner, "agents", agent)
+	pubPath := filepath.Join(agentDir, "id_ed25519.pub")
+	before, err := os.ReadFile(filepath.Clean(pubPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(agentDir, "id_mldsa87.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "id_mldsa87"), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(agent, "--mldsa", "--keystore", owner)
+	if err == nil || !strings.Contains(err.Error(), "--force") || strings.Contains(err.Error(), "--mldsa") {
+		t.Fatalf("keygen --mldsa on an unreadable private half: %v\n%s", err, out)
+	}
+	after, err := os.ReadFile(filepath.Clean(pubPath))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("refused keygen --mldsa replaced the Ed25519 public key: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(agentDir, "id_mldsa87.pub")); err == nil {
+		t.Fatal("refused keygen --mldsa wrote an ML-DSA public key")
+	}
+	if out, err := run(agent, "--force", "--keystore", owner); err != nil {
+		t.Fatalf("keygen --force: %v\n%s", err, out)
+	}
+}
+
 func TestKeygenMLDSARecoversInterruptedAgent(t *testing.T) {
 	owner := t.TempDir()
 	const agent = "signer"
