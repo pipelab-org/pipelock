@@ -190,11 +190,11 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 	return errors.New("the key kept changing while it was read; try again")
 }
 
-// missingEd25519Half names the keygen flag that replaces an agent key.
-// --force is the flag generateAgent consults; --mldsa alone does not
-// rewrite a missing Ed25519 half.
+// missingEd25519Half names the repair for a lost Ed25519 half. Only --force
+// writes new Ed25519 keys; --mldsa alone doesn't. The error doesn't wrap
+// os.ErrNotExist, because a lookup would then move on to the trusted keys.
 func missingEd25519Half(name, half string) error {
-	return fmt.Errorf("incomplete key: Ed25519 %s key for agent %q is missing; run pipelock keygen %s --force to write it again", half, name, name)
+	return fmt.Errorf("incomplete key: Ed25519 %s key for agent %q is missing; restore it from a backup, or run pipelock keygen %s --force to replace the agent's keys", half, name, name)
 }
 
 // lonePartnerPrivate reports a private ML-DSA key whose public half is gone.
