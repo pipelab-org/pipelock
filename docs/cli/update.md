@@ -57,6 +57,9 @@ installed binary unchanged**:
    **before** any download is trusted; a missing, malformed, or wrong-key
    signature aborts the update. The manifest's tag must also match the resolved
    release.
+
+   A build that carries post-quantum release keys needs a second signature
+   too, described in [Post-quantum release signatures](#post-quantum-release-signatures).
 3. **Integrity, anchored by the signed manifest.** Download `checksums.txt` and
    require it to agree with the digests in the verified manifest; download the
    release archive (`pipelock_<version>_<os>_<arch>.tar.gz`, or `.zip` on
@@ -140,6 +143,42 @@ Source builds without embedded release verification keys cannot authenticate an 
 > pre-3.0.0 binary running `pipelock update` follows that older path. The
 > mandatory native-manifest verification described here applies once you are
 > running 3.0.0 or later.
+
+## Post-quantum release signatures
+
+A future quantum computer could forge Ed25519 signatures. A build can carry a
+second set of keys, for ML-DSA-87 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+and then needs both signatures on every release. If either one is missing or
+wrong, the update stops and the installed binary stays as it was.
+
+`pipelock version` prints `post-quantum release signature: required (ML-DSA-87)`
+on a build that does this. A build that doesn't print that line checks only the
+Ed25519 signature. `--json` reports the check as `mldsa_signature_verified`.
+
+- The installed binary decides. A downloaded release can't turn the check off.
+- The second signature is its own file, `release.json.mldsa`. Older versions
+  ignore it, so they can still update.
+- A build that needs both signatures can't use `--version` to install a release
+  that has only one. Use `--rollback`, or install that release by hand.
+
+An install that needs both signatures keeps a small file beside the binary,
+`<binary>.pipelock-trust.json`. It holds the newest version the install has
+accepted and any release keys that were withdrawn. The file matters after a
+rollback, because the older binary may still trust a withdrawn key:
+
+- A withdrawn key stays refused.
+- `pipelock update` won't pick a release older than one already accepted. If you
+  want that release, name it with `--version`. It still needs both signatures.
+- If the file is damaged, updates stop and the message names it. Restore it, or
+  delete it to go back to the keys built into the binary. `--rollback` still
+  works.
+
+Withdrawn keys are listed in the signed `release.json`. An install learns about
+one when it verifies a Stable release that lists it, so an install that never
+updates never hears. A Preview release can't withdraw a key.
+
+Rolling back to a build that checks only Ed25519 gives up the second check until
+the next update. The command warns when that may be the case.
 
 ## Rollback
 

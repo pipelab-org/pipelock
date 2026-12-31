@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Check a downloaded or installed Pipelock against its signed release.json, with
+# nothing but openssl and jq. The public keys come from this checkout, so check
+# out a commit you trust.
+#
+#   verify-release.sh --tag v3.9.0 --dir DIR --file DIR/pipelock_3.9.0_linux_amd64.tar.gz
+#   verify-release.sh --tag v3.9.0 --dir DIR --binary "$(command -v pipelock)"
+#   verify-release.sh --tag v3.9.0 --dir DIR --oci ghcr.io/pipelab-org/pipelock@sha256:DIGEST
+#
+# DIR holds release.json, release.json.sig and, when published, release.json.mldsa
+# from that release. --file checks a release file; add checksums.txt to DIR for
+# files other than the pipelock archives. --binary checks the executable however it
+# was installed: Homebrew, an image or the GitHub Action. --oci checks an image or
+# the Helm chart by digest. Releases before those were listed say so.
+#
+# Exit 0: verified, and the last line of output names the signatures checked.
+# Exit 1: something doesn't match. Don't use the file.
+# Exit 3: this machine can't make a check that is needed. If the last line of output
+#         says "partly verified", everything but the ML-DSA-87 signature passed.
+#         Otherwise nothing is proven.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+keys="$root/scripts/public-keys.json"
+mldsa_keys="$root/internal/release/mldsa_keys.txt"
+revoked="$root/cmd/pipelock-release-manifest/revoked_keys.txt"
+openssl="${OPENSSL:-openssl}"
+tag="" dir="" file="" binary="" oci=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--tag) tag="${2:-}"; shift 2 ;;
+		--dir) dir="${2:-}"; shift 2 ;;
+		--file) file="${2:-}"; shift 2 ;;
+		--oci) oci="${2:-}"; shift 2 ;;
+		--binary) binary="${2:-}"; shift 2 ;;
+		*) echo "verify-release: unknown argument $1" >&2; exit 1 ;;
+	esac
+done
+fail() { echo "verify-release: $1" >&2; exit 1; }
+cannot() { echo "verify-release: $1" >&2; exit 3; }
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--tag must be a Stable release tag such as v3.9.0"
+[ -d "$dir" ] || fail "--dir must hold release.json and its signatures"
+[ -n "$file$binary$oci" ] || fail "nothing to check: pass --file, --binary or --oci"
+command -v jq >/dev/null || cannot "jq is not installed"
+command -v "$openssl" >/dev/null || cannot "openssl is not installed"
+[ -r "$keys" ] || fail "scripts/public-keys.json is missing or unreadable"
+[ -r "$mldsa_keys" ] || fail "internal/release/mldsa_keys.txt is missing or unreadable"
+[ -r "$revoked" ] || fail "cmd/pipelock-release-manifest/revoked_keys.txt is missing or unreadable"
+
+manifest="$dir/release.json"
+[ -s "$manifest" ] && [ -s "$dir/release.json.sig" ] || fail "release.json or release.json.sig is missing for $tag"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+sha256() { "$openssl" dgst -sha256 -r "$1" | cut -d' ' -f1; }
+unhex() { # portable hex to bytes, without xxd
+	local hex="$1" out=""
+	while [ -n "$hex" ]; do
+		out+="\\x${hex:0:2}"
+		hex="${hex:2}"
+	done
+	printf '%b' "$out"
+}
+is_revoked() {
+	sed "s/#.*//; s/[[:space:]]//g" "$revoked" | grep -Fxq -- "$1" && return 0
+	jq -e --arg id "$1" '(.revoked_keys // []) | index($id) != null' "$manifest" >/dev/null 2>&1
+}
+# pem PREFIX_HEX KEY_HEX OUT
+pem() {
+	{
+		echo "-----BEGIN PUBLIC KEY-----"
+		unhex "$1$2" | "$openssl" base64
+		echo "-----END PUBLIC KEY-----"
+	} > "$3"
+}
+
+# --- Ed25519, the signature every release has ---
+signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "release.json names no signer"
+[[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
+jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
+	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
+unhex "$signer" > "$work/raw"
+! is_revoked "ed25519:$(sha256 "$work/raw")" || fail "the Ed25519 release key was withdrawn"
+sig="$(tr -d '[:space:]' < "$dir/release.json.sig")"
+[[ "$sig" =~ ^ed25519:[0-9a-fA-F]{128}$ ]] || fail "release.json.sig is malformed"
+unhex "${sig#ed25519:}" > "$work/sig"
+{ printf 'Pipelock release manifest signature v1\n'; cat "$manifest"; } > "$work/message"
+pem 302a300506032b6570032100 "$signer" "$work/ed25519.pem"
+"$openssl" pkey -pubin -in "$work/ed25519.pem" -noout 2>/dev/null || cannot "this openssl can't use Ed25519 keys; install OpenSSL 3"
+"$openssl" pkeyutl -verify -pubin -inkey "$work/ed25519.pem" -rawin -in "$work/message" -sigfile "$work/sig" >"$work/out" 2>&1 || {
+	grep -qi 'signature verif.*fail' "$work/out" || cannot "this openssl can't check an Ed25519 signature; install OpenSSL 3"
+	fail "the Ed25519 release signature is wrong"
+}
+proof="ed25519"
+unchecked=false
+
+# --- ML-DSA-87, required once this checkout lists keys ---
+listed="$(sed 's/#.*//' "$mldsa_keys" | awk 'NF')"
+if [ -n "$listed" ]; then
+	stable=""
+	seen_keys=""
+	while IFS= read -r entry; do
+		read -r chan key extra <<<"$entry"
+		[ -n "$key" ] && [ -z "$extra" ] || fail "internal/release/mldsa_keys.txt has a malformed line"
+		case "$chan" in
+			stable|preview) ;;
+			*) fail "internal/release/mldsa_keys.txt has an unknown channel $chan" ;;
+		esac
+		key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
+		[[ "$key" =~ ^[0-9a-f]{5184}$ ]] || fail "internal/release/mldsa_keys.txt has a malformed key"
+		! grep -Fxq -- "$key" <<<"$seen_keys" || fail "internal/release/mldsa_keys.txt lists a repeated key"
+		seen_keys+="$key"$'\n'
+		[ "$chan" != "stable" ] || stable+="$key"$'\n'
+	done <<<"$listed"
+	stable="${stable%$'\n'}"
+	[ -n "$stable" ] || fail "internal/release/mldsa_keys.txt lists no usable Stable key"
+	[ -s "$dir/release.json.mldsa" ] || fail "release.json.mldsa is missing, and this checkout requires it"
+	mldsa_size="$(wc -c < "$dir/release.json.mldsa" | tr -d '[:space:]')"
+	[ "$mldsa_size" -le 32768 ] || fail "release.json.mldsa exceeds 32768 bytes"
+	# Validate every line in release.json.mldsa strictly (matching internal/pqsig)
+	# before checking OpenSSL capabilities, so a malformed file never reads as an
+	# old OpenSSL.
+	mldsa_clean="$work/mldsa.lines"
+	tr -d '\r' < "$dir/release.json.mldsa" | awk '
+		{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); lines[NR] = $0 }
+		END {
+			start = 1; while (start <= NR && lines[start] == "") start++
+			end = NR; while (end >= start && lines[end] == "") end--
+			for (i = start; i <= end; i++) print lines[i]
+		}' > "$mldsa_clean"
+	[ -s "$mldsa_clean" ] || fail "release.json.mldsa is empty"
+	line_count="$(wc -l < "$mldsa_clean" | tr -d '[:space:]')"
+	[ "$line_count" -le 4 ] || fail "release.json.mldsa has more than 4 signatures"
+	seen_ids=""
+	while IFS= read -r sigline; do
+		[[ "$sigline" =~ ^([a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}):([A-Za-z0-9+/]+=*)$ ]] || fail "release.json.mldsa has a malformed signature line"
+		sig_id="${BASH_REMATCH[1]}"
+		sig_b64="${BASH_REMATCH[2]}"
+		! grep -Fxq -- "$sig_id" <<<"$seen_ids" || fail "release.json.mldsa has two signatures from $sig_id"
+		seen_ids+="$sig_id"$'\n'
+		printf '%s' "$sig_b64" | "$openssl" base64 -d -A > "$work/sig" 2>/dev/null || fail "release.json.mldsa has malformed base64 for $sig_id"
+		sig_len="$(wc -c < "$work/sig" | tr -d '[:space:]')"
+		[ "$sig_len" -gt 0 ] || fail "release.json.mldsa has an empty signature for $sig_id"
+		case "$sig_id" in
+			ml-dsa-87:*) [ "$sig_len" -eq 4627 ] || fail "release.json.mldsa has wrong signature length for $sig_id" ;;
+		esac
+	done < "$mldsa_clean"
+	# Remember a missing capability and go on. The file still has to match the
+	# manifest, or a replaced file would look like an old openssl.
+	algorithms="$("$openssl" list -signature-algorithms 2>/dev/null || true)"
+	grep -qi 'ml-dsa-87' <<<"$algorithms" || unchecked=true
+	matched=false
+	while IFS= read -r key; do
+		unhex "$key" > "$work/raw"
+		id="ml-dsa-87:$(sha256 "$work/raw")"
+		line="$(awk -v p="$id:" 'index($0, p) == 1 { print }' "$mldsa_clean")"
+		[ -n "$line" ] || continue
+		! is_revoked "$id" || continue
+		matched=true
+		[ "$unchecked" = false ] || continue
+		printf '%s' "${line#"$id:"}" | "$openssl" base64 -d -A > "$work/sig"
+		pem 30820a32300b060960864801650304031303820a2100 "$key" "$work/mldsa.pem"
+		"$openssl" pkeyutl -verify -pubin -inkey "$work/mldsa.pem" -rawin -in "$manifest" -sigfile "$work/sig" \
+			-pkeyopt context-string:"pipelock release manifest v1" >/dev/null 2>&1 || fail "the ML-DSA-87 release signature is wrong"
+	done <<<"$stable"
+	[ "$matched" = true ] || fail "release.json.mldsa has no signature from a key this checkout trusts"
+	[ "$unchecked" = true ] || proof="ed25519 and ml-dsa-87"
+fi
+
+# --- What the signatures cover ---
+[ "$(jq -r .tag "$manifest")" = "$tag" ] || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
+if [ -n "$file" ]; then
+	name="$(basename "$file")"
+	want="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | .sha256] | if length == 1 then .[0] else "" end' "$manifest")"
+	if [ -z "$want" ]; then
+		[ -s "$dir/checksums.txt" ] || fail "$name isn't in release.json; add the release's checksums.txt to $dir"
+		[ "$(sha256 "$dir/checksums.txt")" = "$(jq -r .checksum_file_sha256 "$manifest")" ] || fail "checksums.txt isn't the one release.json names"
+		want="$(awk -v n="$name" '$2 == n { print $1 }' "$dir/checksums.txt")"
+	fi
+	[[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "$name isn't part of $tag"
+	[ "$(sha256 "$file")" = "$want" ] || fail "$name isn't the file that was released"
+fi
+if [ -n "$binary" ]; then
+	jq -e '[.assets[] | select(.binary_sha256)] | length > 0' "$manifest" >/dev/null ||
+		fail "$tag was published before release.json listed executables; check its archive with --file"
+	got="$(sha256 "$binary")"
+	jq -e --arg h "$got" 'any(.assets[]; .binary_sha256 == $h)' "$manifest" >/dev/null || fail "$binary isn't an executable from $tag"
+fi
+if [ -n "$oci" ]; then
+	jq -e '.oci | length > 0' "$manifest" >/dev/null 2>&1 || fail "$tag was published before release.json listed registry artifacts"
+	jq -e --arg n "${oci%@*}" --arg d "${oci##*@}" 'any(.oci[]; .name == $n and .digest == $d)' "$manifest" >/dev/null ||
+		fail "$oci isn't an artifact of $tag"
+fi
+if [ "$unchecked" = true ]; then
+	echo "partly verified: $tag, signatures: $proof"
+	cannot "this openssl can't check the ML-DSA-87 signature; install OpenSSL 3.5 or later"
+fi
+echo "verified: $tag, signatures: $proof"

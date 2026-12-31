@@ -101,6 +101,10 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
 		return nil, err
 	}
+	state, _, err := o.loadTrust()
+	if err != nil {
+		return nil, err
+	}
 	rel, err := o.fetchRelease(ctx)
 	if err != nil {
 		return nil, err
@@ -110,6 +114,12 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 		LatestVersion:   rel.TagName,
 		TargetPath:      o.TargetPath,
 		UpdateAvailable: isNewer(o.CurrentVersion, rel.TagName),
+	}
+	if st.UpdateAvailable {
+		if err := o.checkFloor(state, rel.TagName); err != nil {
+			st.UpdateAvailable = false
+			return st, err
+		}
 	}
 	return st, nil
 }
@@ -124,6 +134,10 @@ func (o *Options) Check(ctx context.Context) (*Status, error) {
 // calling Run; Run itself always proceeds (it is the "yes" path).
 func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err := o.fillDefaults(); err != nil {
+		return nil, err
+	}
+	state, _, err := o.loadTrust()
+	if err != nil {
 		return nil, err
 	}
 	rel, err := o.fetchRelease(ctx)
@@ -141,6 +155,10 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// Nothing to do unless pinned to a specific version or genuinely newer.
 	if !st.UpdateAvailable && o.TargetVersion == "" {
 		return st, ErrUpToDate
+	}
+	if err := o.checkFloor(state, rel.TagName); err != nil {
+		st.UpdateAvailable = false
+		return st, err
 	}
 
 	if o.confirmedVersion != "" && rel.TagName != o.confirmedVersion {
@@ -175,11 +193,20 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 		return st, fmt.Errorf("%w: resolving release manifest signature: %w", ErrSignatureVerify, err)
 	}
 
+	var manifestMLDSAURL string
+	if o.requiresMLDSA() {
+		if manifestMLDSAURL, err = assetURL(rel, releasetrust.ManifestMLDSASigFile); err != nil {
+			return st, fmt.Errorf("%w: %s doesn't carry the ML-DSA signature this build requires. "+
+				"To go back to a release from before both signatures were required, use --rollback or install it manually: %w",
+				ErrSignatureVerify, rel.TagName, err)
+		}
+	}
+
 	// Stage checksums + signature material in the target directory's tempdir so
 	// cosign can read them by path and the extracted binary lands on the same FS.
 	dir := filepath.Dir(o.TargetPath)
 
-	// --- 1. release.json native Ed25519 authenticity (mandatory fail-closed) ---
+	// --- 1. release.json native authenticity (mandatory fail-closed) ---
 	manifestData, err := o.httpGet(ctx, manifestURL)
 	if err != nil {
 		return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestFile, err)
@@ -188,7 +215,13 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err != nil {
 		return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestSigFile, err)
 	}
-	verification, err := releasetrust.VerifyManifest(manifestData, manifestSig, o.keyringFor(rel.TagName))
+	var manifestMLDSASig []byte
+	if o.requiresMLDSA() {
+		if manifestMLDSASig, err = o.httpGet(ctx, manifestMLDSAURL); err != nil {
+			return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestMLDSASigFile, err)
+		}
+	}
+	verification, err := o.trustFor(rel.TagName, state).Verify(manifestData, manifestSig, manifestMLDSASig)
 	if err != nil {
 		if errors.Is(err, releasetrust.ErrNoReleaseKey) {
 			err = fmt.Errorf("%w: this binary has no embedded release verification keys; "+
@@ -220,6 +253,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	st.SignatureSkipped = false
 	st.SignatureVerified = true
+	st.MLDSAVerified = verification.MLDSAKeyID != ""
 
 	// --- 4. download archive + exact checksum match ---
 	archive, err := o.httpGet(ctx, archiveURL)
@@ -246,13 +280,35 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// The replacement helper owns restoration if installation fails.
 
 	// --- 6. back up current + platform replacement ---
-	backup, err := installBinary(o.TargetPath, tmpPath)
+	// Hold the replacement lock across the revocation write, binary swap, and
+	// floor write so a busy lock or retained Windows recovery directory stops
+	// before mutating trust state and concurrent updates don't race here.
+	unlock, err := acquireReplacementLock(o.TargetPath)
+	if err != nil {
+		_ = removeQuiet(tmpPath)
+		return st, err
+	}
+	defer unlock()
+
+	// Save revocations before the binary changes. They hold even if installing
+	// fails, and a rollback can't lose what was never written.
+	backup, err := installBinaryLocked(o.TargetPath, tmpPath, func() error {
+		return o.learnTrust("", revocationsFrom(verification.Manifest))
+	})
 	if err != nil {
 		_ = removeQuiet(tmpPath)
 		return st, err
 	}
 	st.BackupPath = backup
 	st.Applied = true
+	// Record the higher of the current and installed release tags so an
+	// explicit --version downgrade from a fresh install still keeps the higher
+	// accepted version as the floor. A failure here is worth a warning, not a
+	// report that the update failed.
+	floor := newerTag(newerTag("", o.CurrentVersion), rel.TagName)
+	if err := o.learnTrust(floor, nil); err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: %s is installed, but its version wasn't saved for use after a rollback: %v\n", rel.TagName, err)
+	}
 
 	// Warn when the installed version predates the "update" command. The
 	// downgraded binary has no "pipelock update --rollback" so the operator
@@ -288,12 +344,34 @@ func (o *Options) Rollback(_ context.Context) (*Status, error) {
 	if err := checkWritable(o.TargetPath); err != nil {
 		return st, err
 	}
-	backup, err := rollback(o.TargetPath)
+	unlock, err := acquireReplacementLock(o.TargetPath)
+	if err != nil {
+		return st, err
+	}
+	defer unlock()
+	// Inspect saved state before restoring so we know whether a prior
+	// dual-signed install recorded a version, but only write after rollback
+	// succeeds so a failed rollback (e.g. ErrNoBackup) mutates nothing and
+	// never suppresses the downgrade-past-bridge warning on retry.
+	priorState, recorded, loadErr := o.loadTrust()
+	backup, err := rollbackLocked(o.TargetPath)
 	if err != nil {
 		return st, err
 	}
 	st.BackupPath = backup
 	st.Applied = true
+	// The restored binary may be older than this one's record. Rollback is the
+	// recovery path, so trouble with the record never blocks it.
+	if loadErr == nil {
+		loadErr = o.learnTrust(o.CurrentVersion, nil)
+	}
+	if loadErr != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "warning: rolling back without a saved record of this version: %v\n", loadErr)
+	}
+	if o.requiresMLDSA() && (!recorded || priorState.HighestVersion == "") {
+		_, _ = fmt.Fprintln(o.Stderr, "warning: the restored binary may be from before both release signatures were required. "+
+			"If so, its next update checks only the Ed25519 signature.")
+	}
 	return st, nil
 }
 

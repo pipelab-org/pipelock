@@ -38,6 +38,12 @@ When building with plain "go build", default values are shown.`,
 			default:
 				cmd.Println("  release verification: available (embedded keyring)")
 			}
+			switch count, err := release.CheckMLDSAKeyring(release.MLDSAKeyringFor(cliutil.Version)); {
+			case err != nil:
+				cmd.Println("  post-quantum release signature: unavailable (invalid embedded keyring), so updates are refused")
+			case count > 0:
+				cmd.Println("  post-quantum release signature: required (ML-DSA-87)")
+			}
 		},
 	}
 }

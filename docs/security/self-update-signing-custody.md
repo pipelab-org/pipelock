@@ -68,6 +68,107 @@ If it may have leaked:
    before switching the channel back on. Until then new Previews would still trust
    the old one.
 
+## Post-Quantum Release Signature
+
+The client can require a second release signature made with ML-DSA-87. It turns
+on when [`internal/release/mldsa_keys.txt`](../../internal/release/mldsa_keys.txt)
+lists the keys. It's empty today, because the keys haven't been made. Every build
+compiles that file in, so changing a key takes a reviewed commit, and nobody can
+switch the check off from the repository settings. The release checks read the
+same file. Once it lists keys, they refuse to publish a release without the
+second signature.
+
+`release.json` and `release.json.sig` keep their format, because installed
+clients accept nothing else. The second signature goes in `release.json.mldsa`.
+Each line is `ml-dsa-87:<SHA-256 of the raw public key>:<base64 signature>`. The
+signature covers the exact bytes of `release.json` with the FIPS 204 context
+string `pipelock release manifest v1`. A file holds up to four lines, so an old,
+a new and a recovery key can sign the same release. A client needs a valid line
+from one key it trusts.
+
+Turning it on takes one bridge release. It's signed with Ed25519 as usual, so
+every existing install accepts it, and its binary carries the new keyring. From
+then on that install needs both signatures. Sign the bridge release with both
+keys too, so the same binary can verify it. An install that skips the bridge
+still accepts later releases on the Ed25519 signature alone, and picks up the
+requirement when it installs one.
+
+Keep a recovery key pair, one Ed25519 and one ML-DSA-87, apart from the routine
+pair and list both pairs in the keyrings from the bridge release on. A client
+can't learn a key that wasn't in the build it's running.
+
+### Withdrawing A Key
+
+1. Remove the key from `internal/release/mldsa_keys.txt`, or from the Ed25519
+   keyring.
+2. Add its ID to `cmd/pipelock-release-manifest/revoked_keys.txt`. Get the ID
+   with `pipelock-release-manifest -key-id-of <public hex>`. Never remove a line.
+   The tool refuses to generate or verify a release that lists a key as withdrawn
+   and still embeds it.
+3. Sign with the recovery pair, or with a routine key that existing installs
+   already trust. A client refuses a release signed only by a key it withdraws.
+
+Installs that haven't updated keep trusting the key. If both algorithms' routine
+keys are stolen, whoever has them can sign a release those installs accept, so
+publish the recovery release quickly. If only one is stolen, it isn't enough.
+
+### Signing
+
+```bash
+pipelock-release-manifest -sign-mldsa -manifest ./release.json -private-key-stdin
+```
+
+The key is the 32-byte seed in hex, read only from standard input.
+`-gen-mldsa-key` makes a pair. Run it only where the private half will stay.
+
+If the private keys live in a hardware module or a key service, the tool can
+prepare the input and check the result:
+
+```bash
+pipelock-release-manifest -prepare-signing DIR -manifest ./release.json -mldsa-public-hex HEX
+# Sign DIR/ed25519-message.bin with pure Ed25519 into DIR/ed25519-signature.bin.
+# Sign DIR/mldsa-mu.bin with ML-DSA-87 as an external mu into DIR/mldsa-signature.bin.
+pipelock-release-manifest -attach-signatures DIR -manifest ./release.json -mldsa-public-hex HEX
+```
+
+`mldsa-mu.bin` is the 64-byte message representative from FIPS 204. It includes
+the context string, so the signer doesn't need to support one. Nothing is written
+unless both signatures verify.
+
+## Checking A Release By Hand
+
+`pipelock update` checks the release signatures itself. For other installs, use
+`scripts/verify-release.sh` from a checkout of a commit you trust:
+
+```bash
+VERSION="$(gh release view --repo pipelab-org/pipelock --json tagName --jq .tagName)"
+gh release download "$VERSION" --repo pipelab-org/pipelock --dir release \
+  --pattern 'release.json*' --pattern checksums.txt --pattern '*_linux_amd64.tar.gz'
+scripts/verify-release.sh --tag "$VERSION" --dir release \
+  --file "release/pipelock_${VERSION#v}_linux_amd64.tar.gz"
+```
+
+- `--file` checks a release file.
+- `--binary` checks an installed executable, however it got there. The Homebrew
+  formula and the container images carry the same executables as the archives.
+- `--oci` checks a container image or the Helm chart by digest. Pin that digest
+  in `image.digest` for the Helm chart.
+
+Older releases don't list executables or registry digests, so only `--file` works
+for them, and the script says so. The last line of output names the signatures that were checked.
+
+The GitHub Action runs the same script on the archive before unpacking it, with
+the keys from the action's own checkout. Pin the action to a commit to decide
+which keys it trusts. A wrong or missing signature is always an error. The action
+warns and goes on when the runner's OpenSSL can't make a check, or when the
+workflow names a version from before signed manifests or a prerelease. Set
+`require-signature: true` to make those errors too. `latest` never goes on without
+a signature.
+
+Homebrew and container clients don't run this check themselves. GitHub, Homebrew
+and Sigstore choose their own algorithms, and their signatures are separate from
+this one.
+
 ## Signing Runbook
 
 1. Download `release.json` from the draft GitHub release. If signing happens on

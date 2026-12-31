@@ -1,0 +1,328 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""scripts/verify-release.sh against releases made by the real manifest tool, and its use in action.yml."""
+
+import hashlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TAG = "v9.9.9"
+ARCHIVE = "pipelock_9.9.9_linux_amd64.tar.gz"
+IMAGE = "registry.vendor.example/team/pipelock"
+DIGEST = "sha256:" + "a" * 64
+OPENSSL = shutil.which("openssl")
+
+
+def has(algorithm):
+    listed = subprocess.run([OPENSSL, "list", "-signature-algorithms"], capture_output=True, text=True).stdout if OPENSSL else ""
+    return algorithm.lower() in listed.lower()
+
+
+@unittest.skipUnless(shutil.which("go") and shutil.which("jq") and has("ed25519"), "requires go, jq and OpenSSL 3")
+class VerifyRelease(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = pathlib.Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.tmp)
+        cls.tool = cls.tmp / "tool"
+        subprocess.run(["go", "build", "-o", cls.tool, "./cmd/pipelock-release-manifest"], cwd=ROOT, check=True)
+
+    def run_tool(self, *args, stdin=""):
+        done = subprocess.run([self.tool, *args], input=stdin, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+
+    def setUp(self):
+        self.home = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+        self.dir = self.home / "release"
+        self.dir.mkdir()
+        # A checkout with its own keys, so the shipped files stay out of it.
+        self.checkout = self.home / "checkout"
+        for name in ("scripts", "internal/release", "cmd/pipelock-release-manifest"):
+            (self.checkout / name).mkdir(parents=True)
+        shutil.copy(ROOT / "scripts" / "verify-release.sh", self.checkout / "scripts")
+        self.ed, self.pq, self.recovery = self.run_tool("-gen-key"), self.run_tool("-gen-mldsa-key"), self.run_tool("-gen-mldsa-key")
+        (self.checkout / "scripts" / "public-keys.json").write_text(json.dumps({"release": [self.ed["public_hex"]]}))
+        self.trust()
+        self.revoke()
+        self.executable = b"an executable"
+        with tarfile.open(self.dir / ARCHIVE, "w:gz") as tar:
+            info = tarfile.TarInfo("pipelock")
+            info.size = len(self.executable)
+            tar.addfile(info, io.BytesIO(self.executable))
+        (self.dir / "other.txt").write_bytes(b"other")
+        (self.dir / "checksums.txt").write_text("".join(
+            f"{hashlib.sha256((self.dir / n).read_bytes()).hexdigest()}  {n}\n" for n in (ARCHIVE, "other.txt")))
+        self.binary = self.home / "installed"
+        self.binary.write_bytes(self.executable)
+        self.publish()
+
+    def trust(self, *keys):
+        text = "".join(f"stable {k['public_hex']}  # note\n" for k in keys)
+        (self.checkout / "internal" / "release" / "mldsa_keys.txt").write_text("# keys\n" + text)
+
+    def revoke(self, *ids):
+        (self.checkout / "cmd" / "pipelock-release-manifest" / "revoked_keys.txt").write_text("# none\n" + "".join(i + " # x\n" for i in ids))
+
+    def publish(self, *signers, tag=TAG, ed=None):
+        ed = ed or self.ed
+        for name in ("release.json", "release.json.sig", "release.json.mldsa"):
+            (self.dir / name).unlink(missing_ok=True)
+        self.run_tool("-dist", self.dir, "-tag", tag, "-commit", "c", "-signer-key-id", ed["public_hex"], "-oci", f"{IMAGE}@{DIGEST}")
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=ed["private_hex"])
+        for key in signers:
+            self.run_tool("-sign-mldsa", "-dist", self.dir, "-private-key-stdin", stdin=key["private_hex"])
+
+    def check(self, *args, tag=TAG, **env):
+        return subprocess.run([self.checkout / "scripts" / "verify-release.sh", "--tag", tag, "--dir", self.dir, *args],
+                              capture_output=True, text=True, env={**os.environ, **env})
+
+    def ok(self, *args, signatures="ed25519"):
+        done = self.check(*args)
+        self.assertEqual((done.returncode, done.stdout), (0, f"verified: {TAG}, signatures: {signatures}\n"), done.stderr)
+
+    def refused(self, why, *args, code=1, **kwargs):
+        done = self.check(*(args or ("--file", self.dir / ARCHIVE)), **kwargs)
+        self.assertEqual((done.returncode, done.stdout), (code, ""), done.stderr)
+        self.assertIn(why, done.stderr)
+
+    def test_every_kind_of_artifact(self):
+        self.ok("--file", self.dir / ARCHIVE)
+        self.ok("--file", self.dir / "other.txt")
+        self.ok("--binary", self.binary)
+        self.ok("--oci", f"{IMAGE}@{DIGEST}")
+        self.binary.write_bytes(b"changed")
+        self.refused("isn't an executable from", "--binary", self.binary)
+        self.refused("isn't an artifact of", "--oci", f"{IMAGE}@sha256:{'b' * 64}")
+        self.refused("isn't an artifact of", "--oci", f"{IMAGE}-init@{DIGEST}")
+        (self.dir / "other.txt").write_bytes(b"changed")
+        self.refused("isn't the file that was released", "--file", self.dir / "other.txt")
+        self.refused("isn't part of", "--file", self.binary)
+        self.refused("nothing to check", "--file", "")
+
+    def test_what_the_signature_must_cover(self):
+        text = (self.dir / "release.json").read_text()
+        (self.dir / "release.json").write_text(text.replace("registry", "Registry", 1))
+        self.refused("Ed25519 release signature is wrong")
+        self.publish(tag="v9.9.8")
+        self.refused("is for v9.9.8")
+        self.publish()
+        (self.dir / "checksums.txt").write_text((self.dir / "checksums.txt").read_text() + "\n")
+        self.refused("checksums.txt isn't the one", "--file", self.dir / "other.txt")
+        self.publish(ed=self.run_tool("-gen-key"))
+        self.refused("doesn't trust")
+        self.publish()
+        (self.dir / "release.json.sig").write_text("x")
+        self.refused("malformed")
+        (self.dir / "release.json.sig").unlink()
+        self.refused("missing")
+        self.refused("Stable release tag", tag="v9.9.9-preview.1")
+
+    def test_a_withdrawn_ed25519_key_is_refused(self):
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
+        self.revoke(ed_id)
+        self.refused("withdrawn")
+        self.revoke()
+        # A missing revocation list must fail closed, never read as "not revoked".
+        revoked_path = self.checkout / "cmd" / "pipelock-release-manifest" / "revoked_keys.txt"
+        revoked_path.unlink()
+        self.refused("revoked_keys.txt is missing or unreadable")
+
+    def test_manifest_self_revocation_is_refused(self):
+        # Publish a manifest whose revoked_keys includes the Ed25519 signer, signed
+        # with the Ed25519 key (using openssl directly so the test does not depend on
+        # the manifest tool allowing self-revocation).
+        ed_id = "ed25519:" + hashlib.sha256(bytes.fromhex(self.ed["public_hex"])).hexdigest()
+        manifest = json.loads((self.dir / "release.json").read_text())
+        manifest["revoked_keys"] = [ed_id]
+        (self.dir / "release.json").write_text(json.dumps(manifest) + "\n")
+        pkcs8 = bytes.fromhex("302e020100300506032b657004220420" + self.ed["private_hex"])
+        der_path = self.home / "ed_priv.der"
+        der_path.write_bytes(pkcs8)
+        msg_path = self.home / "msg"
+        msg_path.write_bytes(b"Pipelock release manifest signature v1\n" + (self.dir / "release.json").read_bytes())
+        sig_path = self.home / "sig.bin"
+        subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der_path, "-keyform", "DER", "-rawin", "-in", msg_path, "-out", sig_path], check=True)
+        (self.dir / "release.json.sig").write_text("ed25519:" + sig_path.read_bytes().hex() + "\n")
+        self.refused("withdrawn")
+
+    def test_an_openssl_that_cannot_check_proves_nothing(self):
+        stub = self.home / "openssl"
+        stub.write_text(f'#!/bin/sh\n[ "$1" != pkeyutl ] || exit 1\nexec {OPENSSL} "$@"\n')
+        stub.chmod(0o755)
+        self.refused("install OpenSSL 3", code=3, OPENSSL=str(stub))
+        self.refused("openssl is not installed", code=3, OPENSSL="/nonexistent/openssl")
+        self.trust(self.pq)
+        self.publish(self.pq)
+        stub.write_text(f'#!/bin/sh\n[ "$1" != list ] || exit 0\nexec {OPENSSL} "$@"\n')
+        done = self.check("--file", self.dir / ARCHIVE, OPENSSL=str(stub))
+        self.assertEqual((done.returncode, done.stdout), (3, f"partly verified: {TAG}, signatures: ed25519\n"), done.stderr)
+        self.assertIn("OpenSSL 3.5", done.stderr)
+        # A missing capability must not hide a file that doesn't match.
+        self.binary.write_bytes(b"changed")
+        self.refused("isn't an executable from", "--binary", self.binary, OPENSSL=str(stub))
+        archive = (self.dir / ARCHIVE).read_bytes()
+        (self.dir / ARCHIVE).write_bytes(b"replaced")
+        self.refused("isn't the file that was released", OPENSSL=str(stub))
+        sums = (self.dir / "checksums.txt").read_text()
+        (self.dir / "checksums.txt").write_text(f"{hashlib.sha256(b'replaced').hexdigest()}  {ARCHIVE}\n")
+        done, _, installed = self.action(OPENSSL=str(stub))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(installed)
+        (self.dir / ARCHIVE).write_bytes(archive)
+        (self.dir / "checksums.txt").write_text(sums)
+        done, output, installed = self.action(OPENSSL=str(stub))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("signatures=ed25519\n", output)
+        done, _, installed = self.action(OPENSSL=str(stub), require="true")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(installed)
+        self.publish()
+        self.refused("release.json.mldsa is missing", OPENSSL=str(stub))
+        # A malformed or empty-signature release.json.mldsa must fail with exit 1
+        # even when OpenSSL lacks ML-DSA-87, never exit 3 "partly verified".
+        for bad in (
+            f"junk{self.pq['key_id']}:\n",
+            f"{self.pq['key_id']}:AAAA\n",
+            f"{self.pq['key_id']}:!!!\n",
+        ):
+            (self.dir / "release.json.mldsa").write_text(bad)
+            self.refused("release.json.mldsa", OPENSSL=str(stub))
+
+    def test_a_listed_key_makes_the_second_signature_mandatory(self):
+        self.trust(self.pq)
+        self.refused("release.json.mldsa is missing")
+        path = self.checkout / "internal" / "release" / "mldsa_keys.txt"
+        for text, why in (
+            ("preview " + self.pq["public_hex"], "no usable Stable key"),
+            ("junk", "malformed line"),
+            (f"stable {self.pq['public_hex']}\nstable {self.recovery['public_hex']} extra", "malformed line"),
+            (f"stable {self.pq['public_hex']}\njunk line", "unknown channel"),
+            (f"stable {self.pq['public_hex']}\nstable {self.pq['public_hex']}", "repeated key"),
+            (f"stable {self.pq['public_hex']}\nother {self.recovery['public_hex']}", "unknown channel"),
+        ):
+            path.write_text(text + "\n")
+            self.refused(why)
+        path.unlink()
+        self.refused("mldsa_keys.txt is missing or unreadable")
+
+    @unittest.skipUnless(has("ml-dsa-87"), "requires OpenSSL 3.5")
+    def test_ml_dsa(self):
+        both = "ed25519 and ml-dsa-87"
+        self.trust(self.pq, self.recovery)
+        self.publish(self.pq)
+        self.ok("--file", self.dir / ARCHIVE, signatures=both)
+        self.publish(self.recovery, self.run_tool("-gen-mldsa-key"))
+        self.ok("--binary", self.binary, signatures=both)
+        self.revoke(self.recovery["key_id"])
+        self.refused("no signature from a key")
+        self.revoke()
+        self.publish(self.run_tool("-gen-mldsa-key"))
+        self.refused("no signature from a key")
+        self.publish(self.pq)
+        old = (self.dir / "release.json.mldsa").read_text()
+        (self.dir / "release.json.mldsa").write_text(old + old)
+        self.refused("two signatures from")
+        (self.dir / "release.json.mldsa").write_text(old + "junk\n")
+        self.refused("malformed signature line")
+        text = (self.dir / "release.json").read_text()
+        (self.dir / "release.json").write_text(text + "\n")
+        self.run_tool("-sign-only", "-dist", self.dir, "-private-key-stdin", stdin=self.ed["private_hex"])
+        (self.dir / "release.json.mldsa").write_text(old)
+        self.refused("ML-DSA-87 release signature is wrong")
+        (self.checkout / "internal" / "release" / "mldsa_keys.txt").write_text("stable abcd\n")
+        self.refused("malformed key")
+
+    def test_the_action_checks_before_it_unpacks(self):
+        action = yaml.safe_load((ROOT / "action.yml").read_text())
+        step = next(s for s in action["runs"]["steps"] if s.get("id") == "download")
+        run = step["run"]
+        self.assertLess(run.index("scripts/verify-release.sh"), run.index("tar -xzf"))
+        self.assertEqual(step["env"]["ACTION_PATH"], "${{ github.action_path }}")
+        self.assertEqual(action["inputs"]["require-signature"]["default"], "false")
+        for name in ("scripts/verify-release.sh", "scripts/public-keys.json", "internal/release/mldsa_keys.txt", "cmd/pipelock-release-manifest/revoked_keys.txt"):
+            self.assertTrue((ROOT / name).is_file(), name)
+
+    def action(self, *, version="9.9.9", require="false", **env):
+        """Run the action's download step with curl serving self.dir."""
+        action = yaml.safe_load((ROOT / "action.yml").read_text())
+        run = next(s for s in action["runs"]["steps"] if s.get("id") == "download")["run"]
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "curl").write_text('#!/bin/bash\nout="" url=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done\n'
+                                      'name="${url##*/}"\n[ "$name" != latest ] || { printf \'{"tag_name":"%s"}\' "$LATEST"; exit 0; }\n[ -f "$SERVE/$name" ] || exit 22\ncp "$SERVE/$name" "$out"\n')
+        (bin_dir / "uname").write_text('#!/bin/sh\n[ "$1" = -m ] && echo x86_64 || echo Linux\n')
+        (bin_dir / "cosign").write_text("#!/bin/sh\nexit 0\n")
+        for stub in bin_dir.iterdir():
+            stub.chmod(0o755)
+        work = pathlib.Path(tempfile.mkdtemp(dir=self.home))
+        output = work / "output"
+        done = subprocess.run(["bash", "-c", run], capture_output=True, text=True, env={
+            **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SERVE": str(self.dir), "PIPELOCK_VERSION": version, "GH_TOKEN": "x",
+            "ACTION_PATH": str(self.checkout), "REQUIRE_SIGNATURE": require, "RUNNER_TEMP": str(work), "GITHUB_PATH": str(work / "path"), "GITHUB_OUTPUT": str(output), **env})
+        return done, output.read_text() if output.exists() else "", (work / "pipelock-bin" / "pipelock").exists()
+
+    def test_the_action_end_to_end(self):
+        done, output, installed = self.action()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("signatures=ed25519\n", output)
+        self.assertTrue(installed)
+        # A replaced archive with a matching checksums.txt passed before.
+        (self.dir / ARCHIVE).write_bytes(b"replaced")
+        (self.dir / "checksums.txt").write_text(f"{hashlib.sha256(b'replaced').hexdigest()}  {ARCHIVE}\n")
+        done, _, installed = self.action()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("signature check failed", done.stdout)
+        self.assertFalse(installed)
+
+    def test_the_action_never_skips_the_check_for_latest(self):
+        for tag in ("v2.8.0", "v9.9.9-preview.1", "v9.9.9-rc.1", "v09.1.1"):
+            version = tag[1:]
+            name = f"pipelock_{version}_linux_amd64.tar.gz"
+            shutil.copy(self.dir / ARCHIVE, self.dir / name)
+            (self.dir / "checksums.txt").write_text(f"{hashlib.sha256((self.dir / name).read_bytes()).hexdigest()}  {name}\n")
+            with self.subTest(tag=tag):
+                done, _, installed = self.action(version="latest", LATEST=tag)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(installed)
+                done, _, installed = self.action(version=version, require="true")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(installed)
+                done, output, installed = self.action(version=version)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("::warning::", done.stdout)
+                self.assertIn("signatures=none\n", output)
+        self.publish()
+        (self.dir / "checksums.txt").write_text(f"{hashlib.sha256((self.dir / ARCHIVE).read_bytes()).hexdigest()}  {ARCHIVE}\n")
+
+    def test_the_action_when_the_signature_is_gone_or_uncheckable(self):
+        (self.dir / "release.json.sig").unlink()
+        done, _, installed = self.action()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(installed)
+        self.publish()
+        missing = "/nonexistent/openssl"
+        done, output, installed = self.action(OPENSSL=missing)
+        if os.path.exists("/opt/homebrew/opt/openssl@3/bin/openssl") or os.path.exists("/usr/local/opt/openssl@3/bin/openssl"):
+            self.skipTest("a fallback OpenSSL is installed")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("::warning::", done.stdout)
+        self.assertIn("signatures=none", output)
+        self.assertTrue(installed)
+        done, _, installed = self.action(OPENSSL=missing, require="true")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(installed)
+
+
+if __name__ == "__main__":
+    unittest.main()

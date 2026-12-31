@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/mldsa"
+
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/release"
 )
@@ -70,6 +72,28 @@ func TestVersionCmd_ReleaseVerification(t *testing.T) {
 				t.Fatalf("version output = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestVersionCmd_MLDSARequirement(t *testing.T) {
+	original := release.MLDSAKeyringHex
+	t.Cleanup(func() { release.MLDSAKeyringHex = original })
+	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const label = "post-quantum release signature: "
+	for keyring, want := range map[string]string{
+		"": "", hex.EncodeToString(key.PublicKey().Bytes()): label + "required (ML-DSA-87)", "zz": label + "unavailable", " \t\n": label + "unavailable",
+	} {
+		release.MLDSAKeyringHex = keyring
+		cmd := versionCmd()
+		var out strings.Builder
+		cmd.SetOut(&out)
+		cmd.Run(cmd, nil)
+		if want == "" && strings.Contains(out.String(), label) || !strings.Contains(out.String(), want) {
+			t.Fatalf("output = %q, want %q", out.String(), want)
+		}
 	}
 }
 
