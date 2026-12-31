@@ -386,21 +386,30 @@ func TestScanInputSplit_OutsideWarningPlusInsideEnforcingRetainsRawSite(t *testi
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 
-	msg := `{"jsonrpc":"2.0","method":"tools/call","trace":{"b":"ABCDEF","a":"WARN_"},"params":{"name":"note","arguments":{"tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"}},"id":1}`
-	extracted := extract.AllStringsFromJSONResult(json.RawMessage(msg))
-	res, _, view, _, _ := scanInputSplit(context.Background(), sc, scanner.TextDLPResult{Clean: true}, inputSplitViews{
-		raw:       []byte(msg),
-		joined:    joinStrings(extracted.Strings),
-		atoms:     extracted.Atoms,
-		method:    methodToolsCall,
-		strs:      extracted.Strings,
-		baseCount: len(extracted.Strings),
-	})
-	if res.Clean {
-		t.Fatalf("expected enforcing split finding, got clean result: %+v", res)
-	}
-	if view != rawSite {
-		t.Fatalf("scanInputSplit view = %q, want %q when an earlier outside warning also matched", view, rawSite)
+	// The core split ends the pass early; the ordinary one runs it to the end.
+	// Both exits must report the accumulated origin.
+	for name, args := range map[string]string{
+		"ordinary split": `"tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"`,
+		"core split":     `"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg := `{"jsonrpc":"2.0","method":"tools/call","trace":{"b":"ABCDEF","a":"WARN_"},"params":{"name":"note","arguments":{` + args + `}},"id":1}`
+			extracted := extract.AllStringsFromJSONResult(json.RawMessage(msg))
+			res, _, view, _, _ := scanInputSplit(context.Background(), sc, scanner.TextDLPResult{Clean: true}, inputSplitViews{
+				raw:       []byte(msg),
+				joined:    joinStrings(extracted.Strings),
+				atoms:     extracted.Atoms,
+				method:    methodToolsCall,
+				strs:      extracted.Strings,
+				baseCount: len(extracted.Strings),
+			})
+			if res.Clean {
+				t.Fatalf("expected enforcing split finding, got clean result: %+v", res)
+			}
+			if view != rawSite {
+				t.Fatalf("scanInputSplit view = %q, want %q when an earlier outside warning also matched", view, rawSite)
+			}
+		})
 	}
 }
 
@@ -484,5 +493,43 @@ func TestSplitFieldLimitKeepsEarlierEnforcingFinding(t *testing.T) {
 	if !partial || len(result.Matches) != 2 || result.Matches[0].PatternName != "earlier-finding" ||
 		result.Matches[1].PatternName != uninspectableSplitSecretFieldsReason {
 		t.Fatalf("partial=%t matches=%+v, want the earlier finding then the field limit", partial, result.Matches)
+	}
+}
+
+// Redaction cannot scrub a credential spread over fields, so a warn-mode
+// request holds before redaction instead of deferring the core floor to it.
+func TestPreRedactionBlock_HoldsSplitCoreFinding(t *testing.T) {
+	sc := testInputScanner(t)
+	msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"store","arguments":{"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}}}`
+	verdict := ScanRequest(t.Context(), []byte(msg), sc, config.ActionWarn, config.ActionBlock)
+	if !verdict.splitCoreDLP || !preRedactionBlock(verdict, config.ActionWarn) {
+		t.Fatalf("split core finding must hold before redaction: %+v", verdict)
+	}
+	verdict.splitCoreDLP = false
+	if preRedactionBlock(verdict, config.ActionWarn) {
+		t.Fatal("a single-field core finding must still defer to redaction")
+	}
+}
+
+// Later scans read the redacted bytes in written order, so rewriting one value
+// must not move any envelope, params or argument member.
+func TestApplyMCPToolCallRedaction_KeepsMemberOrder(t *testing.T) {
+	cfg := MCPRedactionConfig{Matcher: testHTTPRedactionMatcher(), Limits: redact.DefaultLimits().ToLimits()}
+	for name, tc := range map[string]struct{ in, want string }{
+		"tools call": {
+			in:   `{"params":{"z":"<kept>","name":"store","arguments":{"z":"10.0.0.9","a":[]},"a":{"y":1,"b":{}}},"method":"tools/call","jsonrpc":"2.0","id":1}`,
+			want: `{"params":{"z":"<kept>","name":"store","arguments":{"z":"<pl:ipv4:1>","a":[]},"a":{"y":1,"b":{}}},"method":"tools/call","jsonrpc":"2.0","id":1}`,
+		},
+		"a2a": {
+			in:   `{"params":{"z":"10.0.0.9","a":1.50},"method":"SendMessage","jsonrpc":"2.0","id":1}`,
+			want: `{"params":{"z":"<pl:ipv4:1>","a":1.50},"method":"SendMessage","jsonrpc":"2.0","id":1}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, _, err := applyMCPToolCallRedactionWithConfig([]byte(tc.in+"\n"), cfg)
+			if err != nil || string(got) != tc.want+"\n" {
+				t.Fatalf("err=%v\n got %q\nwant %q", err, got, tc.want+"\n")
+			}
+		})
 	}
 }
