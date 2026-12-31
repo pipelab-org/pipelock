@@ -884,13 +884,10 @@ func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) Re
 	if stops.Load() >= sectionStops && len(text) >= sectionStopBytes {
 		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
 	}
-	fieldCtx, warn := BufferInjectionWarnings(scanCtx)
-	result := s.ScanRequestFieldForInjection(fieldCtx, text)
+	result := s.ScanRequestFieldForInjection(scanCtx, text)
 	own := done()
 	worth := touched != nil && touched.Load()
-	if !isInjectionDecodingLimit(result) || ctx.Err() != nil {
-		warn()
-	} else {
+	if isInjectionDecodingLimit(result) && ctx.Err() == nil {
 		worth = true
 		if scanCtx = ctx; reuse {
 			scanCtx, done = sectionScanContext(ctx)
