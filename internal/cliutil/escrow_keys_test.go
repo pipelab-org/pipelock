@@ -27,10 +27,10 @@ func TestReadEscrowKeysEnforcesPrivateFileBoundaries(t *testing.T) {
 		if err := os.WriteFile(hybridPath, []byte(hybridPriv+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(legacyPath, []byte(legacyPriv+"\n"), 0o640); err != nil {
+		if err := os.WriteFile(legacyPath, []byte(legacyPriv+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(legacyPath, 0o640); err != nil {
+		if err := os.Chmod(legacyPath, 0o640); err != nil { //nolint:gosec // test: a group-readable key file is allowed
 			t.Fatal(err)
 		}
 		keys, err := ReadEscrowKeys("", []string{hybridPath, legacyPath})
