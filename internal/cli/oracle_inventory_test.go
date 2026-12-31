@@ -166,6 +166,7 @@ func prepareOracleEnterprise(t *testing.T) string {
 }
 
 var oraclePathExclusions = map[string]string{
+	"evidence decrypt-escrow":                 "opens one encrypted sidecar and never reads receipts",
 	"adaptive":                                "uses the configured adaptive enforcement API",
 	"adaptive flush":                          "flushes adaptive enforcement state through the configured API",
 	"adaptive status":                         "queries adaptive enforcement state through the configured API",

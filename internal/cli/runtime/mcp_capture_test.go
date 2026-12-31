@@ -20,6 +20,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -389,6 +390,12 @@ func TestBuildCaptureWriter_RedactionGating(t *testing.T) {
 func TestParseCaptureEscrowKey(t *testing.T) {
 	t.Parallel()
 
+	const escrowPublicKeyBytes = 32
+	public, _, err := escrow.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []struct {
 		name    string
 		input   string
@@ -396,6 +403,8 @@ func TestParseCaptureEscrowKey(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "empty yields nil no error", input: ""},
+		{name: "hybrid", input: public, wantKey: true},
+		{name: "unknown prefix", input: "other:abcd", wantErr: true},
 		{name: "valid 64 hex", input: strings.Repeat("ab", escrowPublicKeyBytes), wantKey: true},
 		{name: "odd hex rejected", input: "abc", wantErr: true},
 		{name: "non-hex rejected", input: strings.Repeat("zz", escrowPublicKeyBytes), wantErr: true},

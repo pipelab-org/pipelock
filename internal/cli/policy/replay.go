@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -32,6 +33,7 @@ func replayCmd() *cobra.Command {
 		contractPath   string
 		contractKey    string
 		escrowPrivKey  string
+		escrowKeyFiles []string
 		allowUnsigned  bool
 	)
 
@@ -62,6 +64,7 @@ Examples:
 				contractPath:   contractPath,
 				contractKey:    contractKey,
 				escrowPrivKey:  escrowPrivKey,
+				escrowKeyFiles: escrowKeyFiles,
 				allowUnsigned:  allowUnsigned,
 			})
 		},
@@ -73,7 +76,8 @@ Examples:
 	cmd.Flags().StringVar(&reportJSONPath, "report-json", "", "JSON report output path")
 	cmd.Flags().StringVar(&contractPath, "contract", "", "signed candidate contract YAML for contract-aware URL replay")
 	cmd.Flags().StringVar(&contractKey, "contract-key", "", "trusted Ed25519 public key (hex or file) used to verify --contract")
-	cmd.Flags().StringVar(&escrowPrivKey, "escrow-private-key", "", "X25519 hex private key for sidecar decryption")
+	cmd.Flags().StringVar(&escrowPrivKey, "escrow-private-key", "", "inline legacy or hybrid escrow private key (prefer --escrow-private-key-file)")
+	cmd.Flags().StringArrayVar(&escrowKeyFiles, "escrow-private-key-file", nil, "read an escrow private key from a file; repeat for mixed legacy and hybrid sidecars")
 	cmd.Flags().BoolVar(&allowUnsigned, "allow-unsigned-contract-for-diagnostics", false, "allow unverified --contract input for diagnostics only (unsafe)")
 
 	return cmd
@@ -87,6 +91,7 @@ type replayOpts struct {
 	contractPath   string
 	contractKey    string
 	escrowPrivKey  string
+	escrowKeyFiles []string
 	allowUnsigned  bool
 }
 
@@ -108,9 +113,9 @@ func runReplay(cmd *cobra.Command, opts replayOpts) error {
 		return fmt.Errorf("hashing config: %w", err)
 	}
 
-	escrowKey, err := decodeReplayEscrowPrivateKey(opts.escrowPrivKey)
+	escrowKey, err := cliutil.ReadEscrowKeys(opts.escrowPrivKey, opts.escrowKeyFiles)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid --escrow-private-key or --escrow-private-key-file: %w", err)
 	}
 	replayContract, verifiedContract, err := loadReplayContract(opts.contractPath, opts.contractKey, opts.allowUnsigned)
 	if err != nil {
@@ -121,7 +126,7 @@ func runReplay(cmd *cobra.Command, opts replayOpts) error {
 	}
 
 	// Replay all captured sessions.
-	replayOpts := capture.ReplayOptions{EscrowPrivateKey: escrowKey}
+	replayOpts := capture.ReplayOptions{EscrowKeys: escrowKey}
 	if replayContract != nil {
 		replayOpts.Contract = replayContract
 	}
@@ -131,6 +136,12 @@ func runReplay(cmd *cobra.Command, opts replayOpts) error {
 	}
 
 	diff := capture.ComputeDiff(records, dropped, skipped, originalHash, candidateHash)
+
+	if err := cliutil.RefuseOutputAliases(cliutil.ExistingFileLabels("--escrow-private-key-file", opts.escrowKeyFiles), map[string]string{
+		"--report": opts.reportPath, "--report-json": opts.reportJSONPath,
+	}); err != nil {
+		return err
+	}
 
 	// Print summary to stdout.
 	w := cmd.OutOrStdout()
@@ -220,20 +231,6 @@ func verifyContractEnvelope(env contract.ContractEnvelope, pubKey ed25519.Public
 		return fmt.Errorf("signature verification failed")
 	}
 	return nil
-}
-
-func decodeReplayEscrowPrivateKey(value string) ([]byte, error) {
-	if value == "" {
-		return nil, nil
-	}
-	key, err := hex.DecodeString(value)
-	if err != nil {
-		return nil, fmt.Errorf("invalid --escrow-private-key: must be hex: %w", err)
-	}
-	if len(key) != 32 {
-		return nil, fmt.Errorf("invalid --escrow-private-key: must be 64 hex chars (32 bytes)")
-	}
-	return key, nil
 }
 
 func writeCaptureSurfaceStatus(w io.Writer, diff *capture.DiffReport) {

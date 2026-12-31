@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 
 	"golang.org/x/crypto/nacl/box"
 
-	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 )
 
 func TestWriteEscrow_ConcurrentRecordersKeepEveryPayload(t *testing.T) {
@@ -34,7 +35,7 @@ func TestWriteEscrow_ConcurrentRecordersKeepEveryPayload(t *testing.T) {
 	for range recorderCount {
 		recorders = append(recorders, &Recorder{
 			cfg:       Config{Dir: dir, FileMode: filePermissions},
-			escrowPub: publicKey,
+			escrowPub: testLegacyEscrowPublicKey(t, publicKey),
 			sessionID: "proxy",
 			seq:       42,
 		})
@@ -90,14 +91,14 @@ func TestWriteEscrow_ConcurrentRecordersKeepEveryPayload(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("read escrow sidecar %q: %v", path, readErr)
 		}
-		if len(payload) < x25519KeySize+24+box.Overhead {
+		if len(payload) < 32+24+box.Overhead {
 			t.Fatalf("escrow sidecar %q is too short", path)
 		}
-		var ephemeralPublic [x25519KeySize]byte
-		copy(ephemeralPublic[:], payload[:x25519KeySize])
+		var ephemeralPublic [32]byte
+		copy(ephemeralPublic[:], payload[:32])
 		var nonce [24]byte
-		copy(nonce[:], payload[x25519KeySize:x25519KeySize+len(nonce)])
-		got, ok := box.Open(nil, payload[x25519KeySize+len(nonce):], &nonce, &ephemeralPublic, privateKey)
+		copy(nonce[:], payload[32:32+len(nonce)])
+		got, ok := box.Open(nil, payload[32+len(nonce):], &nonce, &ephemeralPublic, privateKey)
 		if !ok {
 			t.Fatalf("decrypt escrow sidecar %q", path)
 		}
@@ -127,7 +128,7 @@ func TestWriteEscrow_AlwaysUsesOwnerOnlyPermissions(t *testing.T) {
 	}
 	rec := &Recorder{
 		cfg:       Config{Dir: dir, FileMode: 0o660},
-		escrowPub: publicKey,
+		escrowPub: testLegacyEscrowPublicKey(t, publicKey),
 		sessionID: "proxy",
 	}
 	path, err := rec.writeEscrow([]byte("sensitive raw payload"))
@@ -155,7 +156,7 @@ func TestWriteEscrowPayload_RefusesUnboundedCollisionRetries(t *testing.T) {
 		t.Fatalf("create colliding sidecar: %v", err)
 	}
 	rec := &Recorder{cfg: Config{Dir: dir, FileMode: filePermissions}, sessionID: sessionID, seq: seq}
-	_, err := rec.writeEscrowPayloadWithReader([]byte("payload"), bytes.NewReader(bytes.Repeat(token, maxEscrowNameAttempts)))
+	_, err := writeTestEscrowPayload(rec, []byte("payload"), bytes.NewReader(bytes.Repeat(token, maxEscrowNameAttempts)))
 	if !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("writeEscrowPayloadWithReader collision error = %v, want fs.ErrExist", err)
 	}
@@ -209,7 +210,7 @@ func TestWriteEscrowPayload_RemovesIncompleteSidecar(t *testing.T) {
 func TestWriteEscrowPayload_ReportsDirectoryAndEntropyFailures(t *testing.T) {
 	t.Run("missing evidence directory", func(t *testing.T) {
 		rec := &Recorder{cfg: Config{Dir: filepath.Join(t.TempDir(), "missing")}}
-		_, err := rec.writeEscrowPayloadWithReader([]byte("payload"), bytes.NewReader(make([]byte, escrowNameTokenBytes)))
+		_, err := writeTestEscrowPayload(rec, []byte("payload"), bytes.NewReader(make([]byte, escrowNameTokenBytes)))
 		if err == nil || !strings.Contains(err.Error(), "opening evidence directory") {
 			t.Fatalf("writeEscrowPayloadWithReader error = %v, want evidence directory failure", err)
 		}
@@ -217,7 +218,7 @@ func TestWriteEscrowPayload_ReportsDirectoryAndEntropyFailures(t *testing.T) {
 
 	t.Run("filename entropy failure", func(t *testing.T) {
 		rec := &Recorder{cfg: Config{Dir: t.TempDir()}}
-		_, err := rec.writeEscrowPayloadWithReader([]byte("payload"), errorReader{})
+		_, err := writeTestEscrowPayload(rec, []byte("payload"), errorReader{})
 		if err == nil || !strings.Contains(err.Error(), "generating escrow filename token") {
 			t.Fatalf("writeEscrowPayloadWithReader error = %v, want filename entropy failure", err)
 		}
@@ -234,7 +235,7 @@ func TestWriteEscrowPayload_ReportsCreateFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, dirPermissions) })
 	rec := &Recorder{cfg: Config{Dir: dir}, sessionID: "proxy"}
-	_, err := rec.writeEscrowPayloadWithReader([]byte("payload"), bytes.NewReader(make([]byte, escrowNameTokenBytes)))
+	_, err := writeTestEscrowPayload(rec, []byte("payload"), bytes.NewReader(make([]byte, escrowNameTokenBytes)))
 	if err == nil || !strings.Contains(err.Error(), "creating escrow file") {
 		t.Fatalf("writeEscrowPayloadWithReader error = %v, want create failure", err)
 	}
@@ -286,7 +287,7 @@ func TestWriteEscrowFile_ReportsWriteFailure(t *testing.T) {
 	}
 }
 
-func TestWriteEscrow_RejectsNilAndLowOrderKey(t *testing.T) {
+func TestWriteEscrow_RejectsNilKey(t *testing.T) {
 	t.Run("nil escrow public key", func(t *testing.T) {
 		dir := t.TempDir()
 		rec := &Recorder{
@@ -308,28 +309,17 @@ func TestWriteEscrow_RejectsNilAndLowOrderKey(t *testing.T) {
 			t.Fatalf("expected no sidecar files created, got %d", len(entries))
 		}
 	})
+}
 
-	t.Run("all-zero low-order escrow public key", func(t *testing.T) {
-		dir := t.TempDir()
-		var zeroKey [x25519KeySize]byte
-		rec := &Recorder{
-			cfg:       Config{Dir: dir, FileMode: filePermissions},
-			escrowPub: &zeroKey,
-			sessionID: "proxy",
-		}
-		path, err := rec.writeEscrow([]byte("payload"))
-		if path != "" {
-			t.Fatalf("writeEscrow path = %q, want empty", path)
-		}
-		if !errors.Is(err, signing.ErrLowOrderX25519PublicKey) {
-			t.Fatalf("writeEscrow error = %v, want ErrLowOrderX25519PublicKey", err)
-		}
-		entries, readErr := os.ReadDir(dir)
-		if readErr != nil {
-			t.Fatalf("ReadDir: %v", readErr)
-		}
-		if len(entries) != 0 {
-			t.Fatalf("expected no sidecar files created, got %d", len(entries))
-		}
-	})
+func testLegacyEscrowPublicKey(t *testing.T, raw *[32]byte) *escrow.PublicKey {
+	t.Helper()
+	key, err := escrow.LegacyPublicKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func writeTestEscrowPayload(rec *Recorder, payload []byte, tokenReader io.Reader) (string, error) {
+	return rec.writeEscrowPayloadWithReaderAndWriter(payload, tokenReader, writeEscrowFile)
 }

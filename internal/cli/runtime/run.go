@@ -221,7 +221,7 @@ Examples:
 	cmd.Flags().StringVar(&reverseListen, "reverse-listen", ":8890", "listen address for reverse proxy")
 	cmd.Flags().StringVar(&captureOutput, "capture-output", "", "directory to write policy capture files (enables capture mode)")
 	cmd.Flags().DurationVar(&captureDuration, "capture-duration", 0, "capture duration (0 = until interrupted)")
-	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "X25519 public key (hex) for payload sidecar encryption")
+	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "escrow public key (64-hex X25519 or mlkem1024p384:HEX) for payload sidecar encryption")
 
 	return cmd
 }
