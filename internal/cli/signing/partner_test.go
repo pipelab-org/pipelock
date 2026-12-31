@@ -83,6 +83,38 @@ func TestPartnerKeyCommands(t *testing.T) {
 		t.Fatalf("keygen --mldsa with no Ed25519 public key: %v\n%s", err, out)
 	}
 	must("--mldsa-key", KeygenCmd(), agent, "--force", "--keystore", owner)
+	// A lost ML-DSA private half must not exit 0 or report an existing ML-DSA key.
+	if err := os.Remove(filepath.Join(dir, "id_mldsa87")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(KeygenCmd(), agent, "--mldsa", "--keystore", owner); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("keygen --mldsa with no ML-DSA private key: %v\n%s", err, out)
+	}
+	if out, err := run(SignCmd(), file, "--agent", agent, "--keystore", owner); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("sign with no ML-DSA private key: %v\n%s", err, out)
+	}
+	must("--mldsa-key", KeygenCmd(), agent, "--force", "--keystore", owner)
+	// Ordinary Ed25519-only agent: losing id_ed25519 must not let keygen overwrite id_ed25519.pub without --force.
+	plainOwner := t.TempDir()
+	must("Key pair generated", KeygenCmd(), "plain", "--keystore", plainOwner)
+	plainPub := filepath.Join(plainOwner, "agents", "plain", "id_ed25519.pub")
+	plainPubBefore, err := os.ReadFile(filepath.Clean(plainPub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(plainOwner, "agents", "plain", "id_ed25519")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(KeygenCmd(), "plain", "--keystore", plainOwner); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("keygen without --force overwrote surviving Ed25519 pub: %v\n%s", err, out)
+	}
+	if out, err := run(KeygenCmd(), "plain", "--mldsa", "--keystore", plainOwner); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("keygen --mldsa without --force overwrote surviving Ed25519 pub: %v\n%s", err, out)
+	}
+	plainPubAfter, err := os.ReadFile(filepath.Clean(plainPub))
+	if err != nil || string(plainPubAfter) != string(plainPubBefore) {
+		t.Fatalf("refused keygen altered surviving Ed25519 pub: %v", err)
+	}
 	// Creating a brand-new agent with --mldsa and force-upgrading a plain agent with --force --mldsa.
 	must("--mldsa-key", KeygenCmd(), "fresh-pq", "--mldsa", "--keystore", owner)
 	must("Key pair generated", KeygenCmd(), "upgrade-pq", "--keystore", owner)

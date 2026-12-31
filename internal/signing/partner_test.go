@@ -463,3 +463,184 @@ func TestLostEd25519HalfNamesForce(t *testing.T) {
 		t.Fatalf("keygen --force left no ML-DSA partner: %v", err)
 	}
 }
+
+func TestMissingKeyHalfMatrix(t *testing.T) {
+	const (
+		forceRepair = "restore it from a backup, or run pipelock keygen " + testSigner + " --force to replace the agent's keys"
+		mldsaRepair = "run pipelock keygen " + testSigner + " --mldsa to write it again without replacing keys"
+	)
+
+	// Missing id_mldsa87 (1 1 0 1): AddPartner and SignFile must both fail
+	// closed and name backup + keygen --force, without altering existing sigs.
+	t.Run("missing ML-DSA private half", func(t *testing.T) {
+		ks := partnerStore(t)
+		addPartner(t, ks)
+		path := signedFile(t, ks)
+		second := path + SigExtension + PartnerSigExtension
+		sigBefore, err := os.ReadFile(filepath.Clean(second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(ks.PartnerPrivateKeyPath(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("AddPartner = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("GenerateAgent = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.SignFile(testSigner, path, ""); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("SignFile = %v, want %q", err, forceRepair)
+		}
+		sigAfter, err := os.ReadFile(filepath.Clean(second))
+		if err != nil || string(sigAfter) != string(sigBefore) {
+			t.Fatalf("refused sign altered existing ML-DSA signature: %v", err)
+		}
+		// Verification only needs both public keys and must keep requiring both signatures.
+		if err := check(t, ks, path); err != nil {
+			t.Fatalf("verify with both public keys failed: %v", err)
+		}
+		// Named repair restores a working dual-key agent.
+		if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+			t.Fatalf("ForceGenerateAgent: %v", err)
+		}
+		if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+			t.Fatalf("ForceGenerateAgent left no ML-DSA partner: %v", err)
+		}
+	})
+
+	// Missing id_ed25519 on an Ed25519-only agent (0 1 0 0): GenerateAgent and
+	// GenerateAgentWithPartner must refuse without --force and keep id_ed25519.pub intact.
+	t.Run("missing Ed25519 private half on plain agent", func(t *testing.T) {
+		ks := partnerStore(t)
+		pubPath := ks.PublicKeyPath(testSigner)
+		pubBefore, err := os.ReadFile(filepath.Clean(pubPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edPriv, err := ks.PrivateKeyPath(testSigner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(edPriv); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("GenerateAgent = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.GenerateAgentWithPartner(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("GenerateAgentWithPartner = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("AddPartner = %v, want %q", err, forceRepair)
+		}
+		pubAfter, err := os.ReadFile(filepath.Clean(pubPath))
+		if err != nil || string(pubAfter) != string(pubBefore) {
+			t.Fatalf("refused keygen overwrote surviving id_ed25519.pub: %v", err)
+		}
+		// ForceGenerateAgent replaces only the Ed25519 pair without adding an unexpected ML-DSA partner.
+		if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+			t.Fatalf("ForceGenerateAgent: %v", err)
+		}
+		if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner != nil {
+			t.Fatalf("ForceGenerateAgent on plain agent = %+v, %v", key, err)
+		}
+	})
+
+	// Missing id_ed25519.pub on an Ed25519-only agent (1 0 0 0): must name
+	// backup + --force and never fall through to trusted_keys.
+	t.Run("missing Ed25519 public half on plain agent", func(t *testing.T) {
+		ks := partnerStore(t)
+		other := partnerStore(t)
+		if err := ks.TrustKey(testSigner, other.PublicKeyPath(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(ks.PublicKeyPath(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("SignFile = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("ResolveVerifyKey = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("GenerateAgent = %v, want %q", err, forceRepair)
+		}
+	})
+
+	// Missing id_ed25519 and id_mldsa87.pub (0 1 1 0): verify must not suggest
+	// keygen --mldsa (which fails without id_ed25519); it must name backup + --force.
+	t.Run("missing Ed25519 private and ML-DSA public halves", func(t *testing.T) {
+		ks := partnerStore(t)
+		addPartner(t, ks)
+		edPriv, err := ks.PrivateKeyPath(testSigner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(edPriv); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("ResolveVerifyKey = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.SignFile(testSigner, filepath.Join(t.TempDir(), "unused"), ""); err == nil || !strings.Contains(err.Error(), forceRepair) {
+			t.Fatalf("SignFile = %v, want %q", err, forceRepair)
+		}
+		if _, err := ks.ForceGenerateAgent(testSigner); err != nil {
+			t.Fatalf("ForceGenerateAgent: %v", err)
+		}
+		if key, err := ks.LoadSigningKey(testSigner); err != nil || key.Partner == nil {
+			t.Fatalf("ForceGenerateAgent left no ML-DSA partner: %v", err)
+		}
+	})
+
+	// Missing id_mldsa87.pub only (1 1 1 0): names the actual agent and states
+	// keygen --mldsa rewrites the public half without replacing keys.
+	t.Run("missing ML-DSA public half only", func(t *testing.T) {
+		ks := partnerStore(t)
+		addPartner(t, ks)
+		path := signedFile(t, ks)
+		if err := os.Remove(ks.PartnerPublicKeyPath(testSigner)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.SignFile(testSigner, path, ""); err == nil || !strings.Contains(err.Error(), mldsaRepair) {
+			t.Fatalf("SignFile = %v, want %q", err, mldsaRepair)
+		}
+		if _, err := ks.ResolveVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), mldsaRepair) {
+			t.Fatalf("ResolveVerifyKey = %v, want %q", err, mldsaRepair)
+		}
+		if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), mldsaRepair) {
+			t.Fatalf("GenerateAgent = %v, want %q", err, mldsaRepair)
+		}
+		if created, err := ks.AddPartner(testSigner); err != nil || !created {
+			t.Fatalf("AddPartner repair = %v, %v", created, err)
+		}
+		if err := check(t, ks, path); err != nil {
+			t.Fatalf("existing signature failed after non-destructive repair: %v", err)
+		}
+	})
+
+	// Mismatched ML-DSA private key must also fail AddPartner instead of reporting
+	// the agent already has a working ML-DSA key.
+	t.Run("mismatched ML-DSA private half refuses AddPartner", func(t *testing.T) {
+		ks := partnerStore(t)
+		addPartner(t, ks)
+		other := partnerStore(t)
+		addPartner(t, other)
+		foreignPriv, err := os.ReadFile(filepath.Clean(other.PartnerPrivateKeyPath(testSigner)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ks.PartnerPrivateKeyPath(testSigner), foreignPriv, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ks.AddPartner(testSigner); err == nil || !strings.Contains(err.Error(), "don't match") {
+			t.Fatalf("AddPartner accepted mismatched ML-DSA private half: %v", err)
+		}
+	})
+}
