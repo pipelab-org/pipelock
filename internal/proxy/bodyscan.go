@@ -980,6 +980,10 @@ type BodyEntropyWarnRouteMatch struct {
 // BodyScanRequest groups the parameters for scanRequestBody, keeping the
 // function signature under the 6-parameter guideline (ctx is passed separately).
 type BodyScanRequest struct {
+	// responseWriter supplies the protocol-specific request body read deadline.
+	// HTTP middleware must expose Unwrap so the controller reaches the transport.
+	responseWriter http.ResponseWriter
+	http1Body      bool
 	// policy is the immutable caller snapshot used to preserve refusal policy across retries.
 	policy *config.Config
 	// AuditMode retains delivery for incomplete upload inspection.
@@ -1153,7 +1157,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
 	// compressed input and, after a supported coding, the decoded bytes.
-	raw, err := input.read(req)
+	raw, err := input.read(ctx, req)
 	if err != nil {
 		result := BodyScanResult{
 			Clean:  false,

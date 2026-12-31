@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"time"
@@ -29,6 +30,7 @@ var errRequestScanTimeout = errors.New("request body scan ran out of time")
 // Keep the original bounded input across attempts, including compressed bytes.
 // Redaction produces a separate buffer and each attempt rebuilds scan state.
 type requestBodyInput struct {
+	deadline     time.Time
 	finalize     func(*[]byte, *BodyScanResult)
 	raw          []byte
 	err          error
@@ -38,16 +40,19 @@ type requestBodyInput struct {
 	ended        bool // the request ended before its secret scan finished
 }
 
-func (in *requestBodyInput) read(req BodyScanRequest) ([]byte, error) {
+func (in *requestBodyInput) read(ctx context.Context, req BodyScanRequest) ([]byte, error) {
 	if !in.readDone {
-		in.raw, in.err = io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
+		in.raw, in.err = readRequestBody(ctx, req, in.deadline)
 		in.readDone = true
 	}
 	return in.raw, in.err
 }
 
+// requestBodyScanDuration keeps transport tests short without changing the default.
+var requestBodyScanDuration = requestBodyScanTimeout
+
 func scanRequestBody(ctx context.Context, req BodyScanRequest) ([]byte, BodyScanResult) {
-	return scanRequestBodyWithin(ctx, req, requestBodyScanTimeout)
+	return scanRequestBodyWithin(ctx, req, requestBodyScanDuration)
 }
 
 // One deadline covers both attempts and their admission waits. The duration is
@@ -57,7 +62,18 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 	timed, cancel := context.WithTimeoutCause(parent, timeout, errRequestScanTimeout)
 	defer cancel()
 	ctx = requestScanContext{Context: timed, caller: parent}
-	var input requestBodyInput
+	deadline, _ := timed.Deadline()
+	input := requestBodyInput{deadline: deadline}
+	defer func() {
+		// Refusing unread input must not trigger net/http's blocking HTTP/1.1
+		// drain. On HTTP/2 this header would send connection-wide GOAWAY.
+		if req.responseWriter != nil && req.http1Body && (!input.readDone || input.err != nil || len(input.raw) > req.MaxBytes) {
+			req.responseWriter.Header().Set("Connection", "close")
+			// finishRequest also closes (and may drain) the body after sending the
+			// response, even when the connection will close. Interrupt that read.
+			_ = http.NewResponseController(req.responseWriter).SetReadDeadline(time.Now())
+		}
+	}()
 	for {
 		attemptCtx, publishWarnings := scanner.BufferScanWarnings(ctx)
 		attemptCtx, publishInjection := scanner.BufferInjectionWarnings(attemptCtx)
@@ -79,7 +95,7 @@ func scanRequestBodyWithin(ctx context.Context, req BodyScanRequest, timeout tim
 		input.finalize = func(body *[]byte, result *BodyScanResult) {
 			// A completed finding that already blocks outlives the deadline.
 			timedOut := func() bool {
-				return errors.Is(context.Cause(ctx), errRequestScanTimeout) && !completedFindingBlocks(*result, req)
+				return (errors.Is(context.Cause(ctx), errRequestScanTimeout) || errors.Is(input.err, errRequestScanTimeout)) && !completedFindingBlocks(*result, req)
 			}
 			if timedOut() {
 				*body, *result = nil, requestScanTimeoutResult(result.BodyBytes)
@@ -180,4 +196,52 @@ func (c requestScanContext) Err() error {
 		return err
 	}
 	return c.Context.Err()
+}
+
+// Bound the actual read, rather than leaving a reader goroutine behind when the
+// scan context ends. HTTP/2 controllers interrupt only the current stream.
+func readRequestBody(ctx context.Context, req BodyScanRequest, deadline time.Time) (raw []byte, readErr error) {
+	var setDeadline func(time.Time) error
+	if req.responseWriter != nil {
+		setDeadline = http.NewResponseController(req.responseWriter).SetReadDeadline
+	} else if body, ok := req.Body.(interface{ SetReadDeadline(time.Time) error }); ok {
+		setDeadline = body.SetReadDeadline
+	}
+	if setDeadline != nil {
+		// Preserve any earlier net/http ReadTimeout. Replacing it with the scan's
+		// future deadline could extend that limit. On cancellation, interrupt the
+		// actual read; never move the reader itself to a background goroutine.
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = setDeadline(time.Now())
+			close(interrupted)
+		})
+		defer func() {
+			// Join an interrupt already in flight before clearing the deadline or
+			// returning the writer to net/http. It must not poison a later request.
+			if !stop() {
+				<-interrupted
+			}
+			// The size sentinel is not EOF: an oversized peer may still be stalled.
+			if readErr == nil && len(raw) <= req.MaxBytes {
+				if err := setDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+					raw, readErr = nil, err
+				}
+			}
+		}()
+	}
+	raw, readErr = io.ReadAll(io.LimitReader(req.Body, int64(req.MaxBytes)+1))
+	if readErr != nil {
+		var timeout net.Error
+		if !deadline.IsZero() && !time.Now().Before(deadline) && errors.As(readErr, &timeout) && timeout.Timeout() {
+			return raw, errRequestScanTimeout
+		}
+	}
+	return raw, readErr
+}
+
+// A socket deadline can cancel net/http's request context too. Preserve the
+// inspection refusal while still recognizing a client that disconnected early.
+func requestBodyClientCanceled(ctx context.Context, result BodyScanResult) bool {
+	return result.ScanError != errRequestScanTimeout.Error() && clientCanceledIncompleteBody(ctx, result)
 }

@@ -1,0 +1,593 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+)
+
+func TestScanRequestBodyBlockingDeadline(t *testing.T) {
+	t.Run("blocked read is interrupted", func(t *testing.T) {
+		reader, peer := net.Pipe()
+		defer func() { _ = reader.Close(); _ = peer.Close() }()
+		done := make(chan BodyScanResult, 1)
+		go func() {
+			body, result := scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: reader, MaxBytes: 1024}, 50*time.Millisecond)
+			if body != nil {
+				t.Error("refusal returned replay")
+			}
+			done <- result
+		}()
+		select {
+		case result := <-done:
+			if result.ScanError != errRequestScanTimeout.Error() || !result.observed.incomplete {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+		case <-time.After(testwait.Deadline(500 * time.Millisecond)):
+			_ = peer.Close()
+			<-done
+			t.Fatal("inspection deadline did not interrupt blocked body read")
+		}
+	})
+}
+
+const bodyIOTimeout = 200 * time.Millisecond
+
+// One accepted socket is one intercepted tunnel: reconnecting cannot make the
+// keep-alive and sibling-stream controls pass accidentally.
+func bodyDeadlineTunnel(t *testing.T, protocol string, controlGate <-chan struct{}, controlEntered chan<- struct{}) (*tls.Conn, *atomic.Int32, <-chan struct{}, *auditLogBuffer) {
+	t.Helper()
+	cache, roots, cfg, _, _, metrics := testInterceptSetup(t)
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.MaxBodyBytes = 1024
+	// This fixture tests transport deadlines, not opt-in language rules.
+	cfg.PromptInjectionDetection.Enabled = new(false)
+	cfg.ResponseScanning.Patterns = nil
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	logs := &auditLogBuffer{}
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	var calls atomic.Int32
+	rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		call := calls.Add(1)
+		if controlEntered != nil && call == 1 {
+			close(controlEntered)
+		}
+		if controlGate != nil && r.URL.Path == "/control" {
+			select {
+			case <-controlGate:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ordinary response")), Request: r}, nil
+	})
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTimeout := requestBodyScanDuration
+	requestBodyScanDuration = bodyIOTimeout
+	t.Cleanup(func() { requestBodyScanDuration = oldTimeout })
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = interceptTunnel(ctx, conn, &InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", ClientIP: "192.0.2.1", RequestID: "body-io-deadline", Config: cfg, Scanner: sc, CertCache: cache, Logger: logger, Metrics: metrics, UpstreamRT: rt})
+	}()
+	raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		cancel()
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	client := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: "api.vendor.example", NextProtos: []string{protocol}, MinVersion: tls.VersionTLS12})
+	t.Cleanup(func() {
+		_ = raw.Close()
+		cancel()
+		_ = ln.Close()
+		select {
+		case <-done:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Error("intercept tunnel or handler did not exit")
+		}
+	})
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if client.ConnectionState().NegotiatedProtocol != protocol {
+		t.Fatal("wrong ALPN")
+	}
+	return client, &calls, done, logs
+}
+
+func checkBodyDeadlineResponse(t *testing.T, resp *http.Response, status int) {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != status {
+		t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+	if status == http.StatusServiceUnavailable && !strings.Contains(string(body), errRequestScanTimeout.Error()) {
+		t.Fatalf("timeout reason missing: %s", body)
+	}
+}
+
+func TestInterceptBodyDeadlineSocket(t *testing.T) {
+	for _, protocol := range []string{"http/1.1", "h2"} {
+		t.Run(protocol, func(t *testing.T) {
+			gate := make(chan struct{})
+			defer func() {
+				select {
+				case <-gate:
+				default:
+					close(gate)
+				}
+			}()
+			entered := make(chan struct{})
+			conn, calls, done, _ := bodyDeadlineTunnel(t, protocol, gate, entered)
+			started := time.Now()
+			if protocol == "http/1.1" {
+				_, err := io.WriteString(conn, "POST /ordinary HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nabc")
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBodyDeadlineResponse(t, resp, http.StatusServiceUnavailable)
+				if elapsed := time.Since(started); elapsed >= time.Second {
+					t.Fatalf("refusal took %s", elapsed)
+				}
+				select {
+				case <-done:
+				case <-time.After(testwait.Deadline(time.Second)):
+					t.Fatal("HTTP/1.1 timeout left tunnel running")
+				}
+			} else {
+				cc := bodyDeadlineHTTP2Transport(conn)
+				defer cc.CloseIdleConnections()
+				// A concurrent stream must survive the stalled stream's read deadline.
+				normal, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/control", strings.NewReader("ordinary body"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				normal.Header.Set("Content-Type", "text/plain")
+				controlDone := make(chan error, 1)
+				go func() {
+					resp, requestErr := cc.RoundTrip(normal)
+					if requestErr == nil {
+						checkBodyDeadlineResponse(t, resp, http.StatusOK)
+					}
+					controlDone <- requestErr
+				}()
+				select {
+				case <-entered:
+				case <-time.After(testwait.Deadline(time.Second)):
+					t.Fatal("control stream did not reach upstream")
+				}
+				started = time.Now()
+				reader, writer := io.Pipe()
+				defer func() { _ = reader.Close(); _ = writer.Close() }()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/ordinary", reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.ContentLength = 1024
+				req.Header.Set("Content-Type", "text/plain")
+				sent := make(chan struct{})
+				go func() { _, _ = io.WriteString(writer, "abc"); close(sent) }()
+				result := make(chan struct{}, 1)
+				failures := make(chan error, 1)
+				go func() {
+					resp, requestErr := cc.RoundTrip(req)
+					if requestErr != nil {
+						failures <- requestErr
+					} else {
+						checkBodyDeadlineResponse(t, resp, http.StatusServiceUnavailable)
+						result <- struct{}{}
+					}
+				}()
+				select {
+				case <-sent:
+				case <-time.After(testwait.Deadline(time.Second)):
+					t.Fatal("partial body never sent")
+				}
+				select {
+				case <-result:
+				case err := <-failures:
+					t.Fatal(err)
+				case <-time.After(testwait.Deadline(time.Second)):
+					t.Fatal("HTTP/2 body read remained blocked")
+				}
+				if elapsed := time.Since(started); elapsed >= time.Second {
+					t.Fatalf("refusal took %s", elapsed)
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("upstream calls=%d, want active control only", calls.Load())
+				}
+				close(gate)
+				select {
+				case err := <-controlDone:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(testwait.Deadline(time.Second)):
+					t.Fatal("sibling HTTP/2 stream did not finish")
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("upstream calls=%d, want control only", calls.Load())
+				}
+				// Also prove the connection remains usable after the timeout.
+				again, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/control", strings.NewReader("ordinary body"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				again.Header.Set("Content-Type", "text/plain")
+				resp, err := cc.RoundTrip(again)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBodyDeadlineResponse(t, resp, http.StatusOK)
+			}
+			expected := int32(0)
+			if protocol == "h2" {
+				expected = 2
+			}
+			if calls.Load() != expected {
+				t.Fatalf("upstream calls=%d want=%d", calls.Load(), expected)
+			}
+		})
+	}
+}
+
+func TestInterceptBodyDeadlineKeepAlive(t *testing.T) {
+	for _, protocol := range []string{"http/1.1", "h2"} {
+		t.Run(protocol, func(t *testing.T) {
+			conn, calls, _, _ := bodyDeadlineTunnel(t, protocol, nil, nil)
+			var cc *http.Transport
+			if protocol == "h2" {
+				cc = bodyDeadlineHTTP2Transport(conn)
+				defer cc.CloseIdleConnections()
+			}
+			buffered := bufio.NewReader(conn)
+			for i := 0; i < 2; i++ {
+				if i != 0 {
+					timer := time.NewTimer(2 * bodyIOTimeout)
+					<-timer.C
+				}
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/control", strings.NewReader("ordinary body"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "text/plain")
+				var resp *http.Response
+				if cc != nil {
+					resp, err = cc.RoundTrip(req)
+					if err == nil {
+						defer func() { _ = resp.Body.Close() }()
+					}
+				} else {
+					err = req.Write(conn)
+					if err == nil {
+						resp, err = http.ReadResponse(buffered, req)
+						if err == nil {
+							defer func() { _ = resp.Body.Close() }()
+						}
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBodyDeadlineResponse(t, resp, http.StatusOK)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("upstream calls=%d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestInterceptBodyDeadlineClientCancel(t *testing.T) {
+	t.Run("disconnect before inspection timeout", func(t *testing.T) {
+		conn, calls, done, logs := bodyDeadlineTunnel(t, "http/1.1", nil, nil)
+		_, err := io.WriteString(conn, "POST /ordinary HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nabc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		select {
+		case <-done:
+		case <-time.After(testwait.Deadline(time.Second)):
+			t.Fatal("client cancellation did not stop handler")
+		}
+		if calls.Load() != 0 || strings.Contains(logs.String(), errRequestScanTimeout.Error()) || !strings.Contains(logs.String(), "request_canceled") {
+			t.Fatalf("calls=%d logs=%s", calls.Load(), logs.String())
+		}
+	})
+}
+
+func TestRequestDeadlineSocketParity(t *testing.T) {
+	for _, kind := range []string{"forward", "reverse"} {
+		t.Run(kind, func(t *testing.T) {
+			oldTimeout := requestBodyScanDuration
+			requestBodyScanDuration = bodyIOTimeout
+			t.Cleanup(func() { requestBodyScanDuration = oldTimeout })
+			cfg := testScannerConfig()
+			cfg.DLP.ScanEnv = false
+			cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+			logger, _ := newCancelAuditLogger(t)
+			var calls atomic.Int32
+			var handler http.Handler
+			if kind == "reverse" {
+				rp, _, _ := newReverseParityHarnessWithLogger(t, cfg, logger, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+				handler = rp
+			} else {
+				p := newTestProxyWithConfig(t, cfg)
+				p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(*http.Request) (*http.Response, error) { calls.Add(1); return nil, io.ErrUnexpectedEOF })}
+				handler = http.HandlerFunc(p.handleForwardHTTP)
+			}
+			exited := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(exited)
+				handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			_, err = io.WriteString(conn, "POST http://api.vendor.example/ordinary HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nabc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkBodyDeadlineResponse(t, resp, http.StatusServiceUnavailable)
+			select {
+			case <-exited:
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("handler did not exit")
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d", calls.Load())
+			}
+		})
+	}
+}
+
+type bodyDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+	failures  []error
+}
+
+func (w *bodyDeadlineWriter) SetReadDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	if len(w.failures) < len(w.deadlines) {
+		return nil
+	}
+	return w.failures[len(w.deadlines)-1]
+}
+
+type bodyDeadlineErrorReader struct{ err error }
+
+func (r bodyDeadlineErrorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestRequestDeadlineReadBoundary(t *testing.T) {
+	sentinel := errors.New("deadline hook failed")
+	for _, tc := range []struct {
+		name     string
+		reader   io.Reader
+		failures []error
+		want     error
+		calls    int
+	}{
+		{name: "success clears deadline", reader: strings.NewReader("ordinary"), calls: 1},
+		{name: "size limit retains deadline", reader: strings.NewReader(strings.Repeat("a", 1025)), calls: 0},
+		{name: "unsupported recorder", reader: strings.NewReader("ordinary"), failures: []error{http.ErrNotSupported}, calls: 1},
+		{name: "cannot clear", reader: strings.NewReader("ordinary"), failures: []error{sentinel}, want: sentinel, calls: 1},
+		{name: "deadline expired", reader: bodyDeadlineErrorReader{os.ErrDeadlineExceeded}, want: errRequestScanTimeout, calls: 0},
+		{name: "ordinary read failure", reader: bodyDeadlineErrorReader{io.ErrUnexpectedEOF}, want: io.ErrUnexpectedEOF, calls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &bodyDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), failures: tc.failures}
+			deadline := time.Now().Add(-time.Second)
+			_, err := readRequestBody(t.Context(), BodyScanRequest{Body: tc.reader, MaxBytes: 1024, responseWriter: writer, http1Body: true}, deadline)
+			if !errors.Is(err, tc.want) || len(writer.deadlines) != tc.calls {
+				t.Fatalf("err=%v deadlines=%v", err, writer.deadlines)
+			}
+			if tc.calls == 1 && !writer.deadlines[0].IsZero() {
+				t.Fatal("deadline not cleared")
+			}
+		})
+	}
+}
+
+func bodyDeadlineHTTP2Transport(conn *tls.Conn) *http.Transport {
+	var dialed atomic.Bool
+	return &http.Transport{
+		ForceAttemptHTTP2: true,
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("test must reuse the same tunnel")
+			}
+			return conn, nil
+		},
+	}
+}
+
+func TestInterceptBodyDeadlineUnreadCleanup(t *testing.T) {
+	for _, tc := range []struct{ name, headers, body string }{
+		{"size refusal", "Content-Length: 1026\r\n", strings.Repeat("a", 1025)},
+		{"encoding refusal", "Content-Length: 1024\r\nContent-Encoding: br\r\n", "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, calls, done, _ := bodyDeadlineTunnel(t, "http/1.1", nil, nil)
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := io.WriteString(conn, "POST /ordinary HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Type: text/plain\r\n"+tc.headers+"\r\n"+tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkBodyDeadlineResponse(t, resp, http.StatusForbidden)
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("unread body left tunnel running")
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestRequestDeadlinePreservesServerTimeout(t *testing.T) {
+	t.Run("native read deadline is earlier", func(t *testing.T) {
+		result := make(chan BodyScanResult, 1)
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, got := scanRequestBodyWithin(r.Context(), BodyScanRequest{Body: r.Body, MaxBytes: 1024, responseWriter: w, http1Body: true}, 500*time.Millisecond)
+			result <- got
+			w.WriteHeader(requestBodyRefusalStatus(got))
+		}))
+		server.Config.ReadTimeout = 50 * time.Millisecond
+		server.Start()
+		defer server.Close()
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: api.vendor.example\r\nContent-Length: 1024\r\n\r\nabc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		got := <-result
+		if elapsed := time.Since(started); elapsed >= 250*time.Millisecond || got.ScanError == errRequestScanTimeout.Error() {
+			t.Fatalf("native deadline extended: elapsed=%s result=%+v", elapsed, got)
+		}
+	})
+}
+
+type bodyDeadlineJoinConn struct {
+	net.Conn
+	started  chan struct{}
+	returned chan struct{}
+	release  <-chan struct{}
+}
+
+func (c *bodyDeadlineJoinConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	close(c.returned)
+	return n, err
+}
+
+func (c *bodyDeadlineJoinConn) SetReadDeadline(deadline time.Time) error {
+	err := c.Conn.SetReadDeadline(deadline)
+	if !deadline.IsZero() {
+		close(c.started)
+		<-c.release
+	}
+	return err
+}
+
+func TestRequestDeadlineJoinsInterrupt(t *testing.T) {
+	t.Run("reader returns before interrupt callback", func(t *testing.T) {
+		reader, peer := net.Pipe()
+		release := make(chan struct{})
+		body := &bodyDeadlineJoinConn{Conn: reader, started: make(chan struct{}), returned: make(chan struct{}), release: release}
+		done := make(chan struct{})
+		var result BodyScanResult
+		go func() {
+			_, result = scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: body, MaxBytes: 1024}, 50*time.Millisecond)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			_ = reader.Close()
+			_ = peer.Close()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Error("scan did not exit")
+			}
+		})
+		for _, event := range []<-chan struct{}{body.started, body.returned} {
+			select {
+			case <-event:
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("interrupt did not unblock reader")
+			}
+		}
+		select {
+		case <-done:
+			t.Fatal("scan returned with interrupt callback still running")
+		case <-time.After(20 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(testwait.Deadline(time.Second)):
+			t.Fatal("scan did not join interrupt")
+		}
+		if result.ScanError != errRequestScanTimeout.Error() {
+			t.Fatalf("unexpected result: %+v", result)
+		}
+	})
+}

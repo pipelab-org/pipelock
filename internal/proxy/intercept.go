@@ -1633,6 +1633,8 @@ func newInterceptHandler(
 			}
 			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
+				responseWriter:   w,
+				http1Body:        r.ProtoMajor == 1,
 				policy:           ic.Config,
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
@@ -1689,7 +1691,7 @@ func newInterceptHandler(
 			evidence.check(bodyCheckStatus)
 			bodyElapsed := time.Since(bodyStart)
 			requestBodyElapsed = &bodyElapsed
-			if clientCanceledIncompleteBody(r.Context(), result) {
+			if requestBodyClientCanceled(r.Context(), result) {
 				evidence.body(result, true)
 				logRequestCanceled(ic.Logger, actx, result.Reason)
 				ic.activity.cancelBeforeDecision(w)
