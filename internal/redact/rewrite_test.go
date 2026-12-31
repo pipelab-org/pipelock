@@ -481,3 +481,20 @@ func TestRewriteJSON_PreservesObjectKeyOrder(t *testing.T) {
 		t.Fatalf("RewriteJSON reordered keys:\ngot:  %s\nwant: %s", out, want)
 	}
 }
+
+func TestDecodeOrderedJSON_RejectsMalformedAndExcessDepth(t *testing.T) {
+	t.Parallel()
+	tooDeep := strings.Repeat("[", absoluteDepthCap+20) + strings.Repeat("]", absoluteDepthCap+20)
+	for _, raw := range []string{
+		"",
+		"{",
+		`{"a":1} {}`,
+		`{"a":`,
+		`[1,`,
+		tooDeep,
+	} {
+		if _, err := decodeOrderedJSON([]byte(raw)); err == nil {
+			t.Fatalf("decodeOrderedJSON(%q) succeeded, want error", raw)
+		}
+	}
+}

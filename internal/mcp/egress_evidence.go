@@ -505,11 +505,13 @@ func scanInputSplit(ctx context.Context, sc *scanner.Scanner, initial scanner.Te
 	}
 	result, partial, splitInArgs, splitCoreDLP := scanSplitSecretWithProvenance(ctx, v.raw, v.joined, v.atoms, sc, initial, valInArgs)
 	view := rawSite
-	if len(result.Matches)+len(result.InformationalMatches) > len(initial.Matches)+len(initial.InformationalMatches) {
-		if v.method == methodToolsCall && splitInArgs {
+	initialCount := len(initial.Matches) + len(initial.InformationalMatches)
+	initialInArgs := initialCount == 0 || mcpJoinedFindingsInArguments(v.strs, v.baseCount, allInArgs, initial)
+	if len(result.Matches)+len(result.InformationalMatches) > initialCount {
+		if v.method == methodToolsCall && splitInArgs && initialInArgs {
 			view = splitSite
 		}
-	} else if v.method == methodToolsCall && mcpJoinedFindingsInArguments(v.strs, v.baseCount, allInArgs, initial) {
+	} else if v.method == methodToolsCall && initialCount > 0 && initialInArgs {
 		view = argumentsSite
 	}
 	return result, partial, view, allInArgs, splitCoreDLP

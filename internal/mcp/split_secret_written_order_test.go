@@ -533,3 +533,73 @@ func TestApplyMCPToolCallRedaction_KeepsMemberOrder(t *testing.T) {
 		})
 	}
 }
+
+// An initial joined-scan finding outside params.arguments must keep rawSite
+// even when a subsequent split scan adds a finding strictly inside arguments.
+func TestScanInputSplit_InitialOutsideFindingPlusInsideSplitRetainsRawSite(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+		config.DLPPattern{
+			Name:     "outside-warn-pattern",
+			Regex:    `WARN_ABCDEF`,
+			Severity: config.SeverityMedium,
+			Action:   config.ActionWarn,
+		},
+		config.DLPPattern{
+			Name:     "custom-three-part-token",
+			Regex:    `PIPE3PART_[A-Z0-9]{12}`,
+			Severity: config.SeverityCritical,
+		},
+	)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	tests := []struct {
+		name     string
+		msg      string
+		wantView string
+	}{
+		{
+			name:     "outside initial warning plus inside ordinary split retains rawSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","trace":{"note":"WARN_ABCDEF"},"params":{"name":"note","arguments":{"tok_prefix":"PIPE3PART_","tok_middle":"ABCD12","tok_suffix":"EFGH34"}},"id":1}`,
+			wantView: rawSite,
+		},
+		{
+			name:     "outside initial warning plus inside core split retains rawSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","trace":{"note":"WARN_ABCDEF"},"params":{"name":"note","arguments":{"a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}},"id":2}`,
+			wantView: rawSite,
+		},
+		{
+			name:     "inside initial warning plus inside split keeps splitSite",
+			msg:      `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"note","arguments":{"note":"WARN_ABCDEF","a3":"AKIA","a2":"IOSFODNN7","a1":"EXAMPLE"}},"id":3}`,
+			wantView: splitSite,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			extracted := extract.AllStringsFromJSONResult(json.RawMessage(tc.msg))
+			joined := joinStrings(extracted.Strings)
+			initial := sc.ScanTextForDLPWithTypedCardView(t.Context(), joined, extract.JoinCardAtoms(extracted.Atoms, " "))
+			if len(initial.Findings()) == 0 {
+				t.Fatalf("expected initial joined scan to match WARN_ABCDEF, got %+v", initial)
+			}
+			res, _, view, _, _ := scanInputSplit(t.Context(), sc, initial, inputSplitViews{
+				raw:       []byte(tc.msg),
+				joined:    joined,
+				atoms:     extracted.Atoms,
+				method:    methodToolsCall,
+				strs:      extracted.Strings,
+				baseCount: len(extracted.Strings),
+			})
+			if res.Clean {
+				t.Fatalf("expected enforcing split finding, got clean result: %+v", res)
+			}
+			if view != tc.wantView {
+				t.Fatalf("scanInputSplit view = %q, want %q", view, tc.wantView)
+			}
+		})
+	}
+}
