@@ -1528,7 +1528,9 @@ func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVe
 	} else {
 		_, _ = fmt.Fprintf(out, "FLEET RECEIPT %s: %s\n", endProof.Status, path)
 	}
-	_, _ = fmt.Fprintf(out, "  Signatures checked: %s\n", signedexport.Checked(mldsaID))
+	if mldsaID != "" {
+		_, _ = fmt.Fprintf(out, "  Signatures checked: %s\n", signedexport.Checked(mldsaID))
+	}
 	_, _ = fmt.Fprintf(out, "  End proof:        %s\n", endProof.Status)
 	_, _ = fmt.Fprintf(out, "  Signer:           %s\n", result.SignerKeyID)
 	_, _ = fmt.Fprintf(out, "  Payload SHA-256:  %s\n", result.PayloadSHA256)

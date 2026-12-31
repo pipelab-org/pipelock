@@ -100,7 +100,9 @@ func Run(opts Options) error {
 		_, _ = fmt.Fprintln(out, "STRUCTURAL ONLY — signer NOT trusted")
 	}
 
-	_, _ = fmt.Fprintf(out, "Signatures checked: %s\n", signedexport.Checked(mldsaID))
+	if mldsaID != "" {
+		_, _ = fmt.Fprintf(out, "Signatures checked: %s\n", signedexport.Checked(mldsaID))
+	}
 	chainReport := certificateEndProof(result.Body)
 	_, _ = fmt.Fprintln(out, chainReport.Status)
 	if chainReport.Integrity == "invalid" {

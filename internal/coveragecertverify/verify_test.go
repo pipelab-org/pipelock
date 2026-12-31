@@ -472,6 +472,13 @@ func TestMLDSACoverageCertificate(t *testing.T) {
 	testsignedexport.Check(t, signedexport.CoverageCert, path, func(pin string) (string, error) {
 		var out bytes.Buffer
 		err := Run(Options{CertFile: path, TrustedSigners: []string{"inline=" + pub}, MLDSAPin: pin, Out: &out})
+		if pin == "" {
+			// Without a pin the output is what it was before ML-DSA support.
+			if strings.Contains(out.String(), "Signatures checked") {
+				t.Errorf("unexpected line:\n%s", out.String())
+			}
+			return out.String() + "Ed25519 only", err
+		}
 		return out.String(), err
 	})
 }
