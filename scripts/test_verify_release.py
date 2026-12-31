@@ -183,18 +183,7 @@ class VerifyRelease(unittest.TestCase):
         base = json.loads((self.dir / "release.json").read_text())
 
         def publish(value):
-            manifest = dict(base)
-            manifest["revoked_keys"] = value
-            raw = (json.dumps(manifest) + "\n").encode()
-            (self.dir / "release.json").write_bytes(raw)
-            pkcs8 = bytes.fromhex("302e020100300506032b657004220420" + self.ed["private_hex"])
-            der_path = self.home / "ed_priv.der"
-            der_path.write_bytes(pkcs8)
-            msg_path = self.home / "msg"
-            msg_path.write_bytes(b"Pipelock release manifest signature v1\n" + raw)
-            sig_path = self.home / "sig.bin"
-            subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der_path, "-keyform", "DER", "-rawin", "-in", msg_path, "-out", sig_path], check=True)
-            (self.dir / "release.json.sig").write_text("ed25519:" + sig_path.read_bytes().hex() + "\n")
+            self.sign_raw((json.dumps({**base, "revoked_keys": value}) + "\n").encode(), self.ed)
 
         publish([other])
         self.ok("--file", self.dir / ARCHIVE)
@@ -216,6 +205,45 @@ class VerifyRelease(unittest.TestCase):
         ):
             publish(bad)
             self.refused("malformed revoked_keys")
+
+    def sign_raw(self, raw, key):
+        """Sign bytes the manifest tool would refuse to write."""
+        (self.dir / "release.json").write_bytes(raw)
+        der, msg, sig = self.home / "ed_priv.der", self.home / "msg", self.home / "sig.bin"
+        der.write_bytes(bytes.fromhex("302e020100300506032b657004220420" + key["private_hex"]))
+        msg.write_bytes(b"Pipelock release manifest signature v1\n" + raw)
+        subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", der, "-keyform", "DER", "-rawin", "-in", msg, "-out", sig], check=True)
+        (self.dir / "release.json.sig").write_text("ed25519:" + sig.read_bytes().hex() + "\n")
+
+    def test_wrong_json_types_are_refused(self):
+        base = json.loads((self.dir / "release.json").read_text())
+        for bad in ({"assets": None}, {"assets": {"x": base["assets"][0]}}, {"assets": ["x"]}, {"oci": {"k": {}}}):
+            self.sign_raw(json.dumps({**base, **bad}).encode(), self.ed)
+            self.refused("malformed assets or oci")
+        # jq's index() also finds text inside a string.
+        self.publish()
+        (self.checkout / "scripts" / "public-keys.json").write_text(json.dumps({"release": "x" + self.ed["public_hex"] + "x"}))
+        self.refused("doesn't trust")
+
+    def test_an_untrusted_signer_gets_no_benefit_from_odd_json(self):
+        # release.json is only read as ours once a trusted key signed it, so the
+        # script doesn't repeat every rule the release tool applies to its layout.
+        stranger = self.run_tool("-gen-key")
+        text = (self.dir / "release.json").read_text().replace(self.ed["public_hex"], stranger["public_hex"])
+        body = text.rstrip().removesuffix("}")
+        ours = json.dumps(self.ed["public_hex"])
+        for raw in (
+            text,
+            body + f', "signer_key_id": {json.dumps(stranger["public_hex"])}}}',
+            text.replace('"signer_key_id"', '"Signer_Key_ID"'),
+            body + f', "Signer_Key_ID": {ours}}}',
+            text + text,
+        ):
+            self.sign_raw(raw.encode(), stranger)
+            self.refused("")
+        # Naming our key while another key signs fails the signature itself.
+        self.sign_raw((body + f', "signer_key_id": {ours}}}').encode(), stranger)
+        self.refused("signature is wrong")
 
     def test_key_rules_match_the_go_code(self):
         script = (ROOT / "scripts" / "verify-release.sh").read_text()

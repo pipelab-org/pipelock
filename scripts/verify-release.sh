@@ -95,7 +95,7 @@ pem() {
 # --- Ed25519, the signature every release has ---
 signer="$(jq -er '.signer_key_id | ascii_downcase' "$manifest")" || fail "release.json names no signer"
 [[ "$signer" =~ ^[0-9a-f]{64}$ ]] || fail "release.json names a malformed signer"
-jq -e --arg k "$signer" '.release | index($k) != null' "$keys" >/dev/null ||
+jq -e --arg k "$signer" '.release | type == "array" and index($k) != null' "$keys" >/dev/null 2>&1 ||
 	fail "release.json was signed by a key this checkout doesn't trust. Update the checkout if the release key has changed"
 # Missing and JSON null mean there is nothing to apply. Do not use // here:
 # jq treats false as empty, so a damaged list would verify as "not withdrawn".
@@ -199,6 +199,8 @@ if [ -n "$listed" ]; then
 fi
 
 # --- What the signatures cover ---
+jq -e '(.assets | type) == "array" and all(.assets[]; type == "object") and ((.oci // []) | type) == "array"' "$manifest" >/dev/null 2>&1 ||
+	fail "release.json has a malformed assets or oci list"
 [ "$(jq -r .tag "$manifest")" = "$tag" ] || fail "release.json is for $(jq -r .tag "$manifest"), not $tag"
 if [ -n "$file" ]; then
 	name="$(basename "$file")"
