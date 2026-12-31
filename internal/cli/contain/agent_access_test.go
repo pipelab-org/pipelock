@@ -25,14 +25,17 @@ func TestAgentPathAccess(t *testing.T) {
 	}
 	dir := t.TempDir()
 	file := filepath.Join(dir, "order [1] $draft 'report'")
+	mustWriteFile(t, file, "input\n")
 	tool := filepath.Join(dir, "order-report")
-	mustWriteFile(t, tool, "input")
+	mustWriteFile(t, tool, "#!/bin/sh\necho executed\nexit 99\n")
 	if err := os.Chmod(tool, 0o700); err != nil { //nolint:gosec // the fixture is executable only by its owner
 		t.Fatal(err)
 	}
-	t.Setenv("BASH_ENV", file)
-	// A body that is never loaded cannot turn a negative answer into success.
-	mustWriteFile(t, file, "exit 0\n")
+	// Bash expands $vars in BASH_ENV before opening it, so use a plain filename
+	// that would actually run and mask denials if env -i were dropped.
+	startup := filepath.Join(dir, "startup.sh")
+	mustWriteFile(t, startup, "exit 0\n")
+	t.Setenv("BASH_ENV", startup)
 	run := func(ctx context.Context, name string, args ...string) (string, int, error) {
 		if name != "sudo" || len(args) < 7 || !slices.Equal(args[:4], []string{"-n", "-u", testAgentUser, "--"}) {
 			t.Fatalf("unexpected identity switch: %s %q", name, args)
