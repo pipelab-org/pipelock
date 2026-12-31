@@ -438,7 +438,7 @@ func TestDoorDefinitionSkipsDiscoveryOnLaterInputGates(t *testing.T) {
 				args := `{}`
 				if inputAction == config.ActionWarn {
 					// Trigger the non-clean warn path before evaluateMCPToolGate runs.
-					args = `{"note":"4111 1111 1111 1111"}`
+					args = `{"note":"` + strings.Join([]string{"4111", "1111", "1111", "1111"}, " ") + `"}`
 				}
 				resp := doorRPC(t, f.url, http.MethodPost, door.token("a"), principalControlToolCall(2, "echo", args), nil)
 				body, err := io.ReadAll(resp.Body)

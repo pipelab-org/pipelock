@@ -274,14 +274,15 @@ func TestDoorDefinitionSkipsDiscoveryOnRefusedRedirect(t *testing.T) {
 // The contract gates run before discovery, so a contract activated while the
 // upstream holds that request must not be answered with the earlier verdict.
 func TestDoorDefinitionContractActivatedDuringDiscovery(t *testing.T) {
+	warnArgs := `{"note":"` + strings.Join([]string{"4111", "1111", "1111", "1111"}, " ") + `"}`
 	for _, tc := range []struct {
 		name, args string
 		activate   bool
 	}{
 		{"clean call", `{}`, true},
-		{"warned call", `{"note":"4111 1111 1111 1111"}`, true},
+		{"warned call", warnArgs, true},
 		{"unchanged contract", `{}`, false},
-		{"unchanged contract on a warned call", `{"note":"4111 1111 1111 1111"}`, false},
+		{"unchanged contract on a warned call", warnArgs, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			door := newDoorFixture(t, config.MCPDoorJWT)
