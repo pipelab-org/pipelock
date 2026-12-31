@@ -9,14 +9,22 @@ import (
 	"net/http"
 
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
 
 var errSSETransferBudget = errors.New("SSE response exceeds remaining byte budget")
+
+// maxPendingSSETransferBytes bounds the memory one unfinished event can hold.
+// It matches the event reader's own ceiling for scanned streams.
+const maxPendingSSETransferBytes = transport.MaxLineSize
 
 // sseTransferWriter admits whole wire events before writing any of their bytes.
 // Scanners serialize an event with several writes; disabled scanners can write
 // arbitrary chunks. Keeping framing here covers both without changing scanning.
 // Unlimited streams retain their existing unbuffered delivery behavior.
+// An event larger than maxPendingSSETransferBytes is released in
+// pieces, still within the allowance. If the rest does not fit, the stream
+// aborts without the blank line that would dispatch the event.
 // remaining is a transfer allowance, never a buffered response scan-size limit.
 type sseTransferWriter struct {
 	writer    io.Writer
@@ -68,13 +76,33 @@ func (w *sseTransferWriter) Write(p []byte) (int, error) {
 			w.lineBytes++
 		}
 	}
+	// A blank line ending in CR completes the event. Do not wait for a possible
+	// LF: the upstream may send nothing more until the client reacts. An LF
+	// that does follow is released on its own.
+	if w.cr && w.lineBytes == 0 {
+		if err := w.endLine(); err != nil {
+			return len(p), err
+		}
+	}
 	return len(p), nil
 }
 
 func (w *sseTransferWriter) appendByte(b byte) error {
 	if int64(len(w.pending)) >= w.remaining {
+		// An empty write commits the headers and sends no event bytes. It
+		// reports a response that was already refused, which must not be
+		// recorded as an allowed truncation.
+		if _, err := w.release(nil); err != nil {
+			return err
+		}
 		w.err = errSSETransferBudget
 		return w.err
+	}
+	if len(w.pending) >= maxPendingSSETransferBytes {
+		if _, err := w.release(w.pending); err != nil {
+			return err
+		}
+		w.pending = w.pending[:0]
 	}
 	w.pending = append(w.pending, b)
 	return nil
@@ -83,7 +111,7 @@ func (w *sseTransferWriter) appendByte(b byte) error {
 func (w *sseTransferWriter) endLine() error {
 	empty := w.lineBytes == 0
 	w.lineBytes = 0
-	if !empty {
+	if !empty || len(w.pending) == 0 {
 		return nil
 	}
 	_, err := w.release(w.pending)
@@ -103,12 +131,14 @@ func (w *sseTransferWriter) release(p []byte) (int, error) {
 
 // finish releases a final unterminated passthrough segment only on clean EOF.
 // On failure pending bytes have never left this writer and are not charged.
+// The scan error wins: it wraps a failed delivery, and it carries the reason
+// for a stop that expired the client write, such as a native capacity stop.
 func (w *sseTransferWriter) finish(scanErr error) error {
-	if w.err != nil {
-		return w.err
-	}
 	if scanErr != nil {
 		return scanErr
+	}
+	if w.err != nil {
+		return w.err
 	}
 	if len(w.pending) > 0 {
 		_, err := w.release(w.pending)

@@ -2989,6 +2989,8 @@ func newInterceptHandler(
 			}()
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, ic.Scanner, sseOpts)
 			streamErr = delivery.finish(streamErr)
+			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
+			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, errSSETransferBudget) {
 				ic.activity.finish(config.ActionAllow)
 				ic.Logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
@@ -2996,8 +2998,6 @@ func newInterceptHandler(
 				abortSSEStream(r.Context(), flusher, streamErr)
 				return
 			}
-			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
-			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {
 					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)
@@ -3073,7 +3073,7 @@ func newInterceptHandler(
 				}
 			}
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
-				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, delivery.written, "sse_stream")
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
 				abortSSEStream(r.Context(), flusher, streamErr)

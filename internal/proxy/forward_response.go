@@ -244,6 +244,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 	streamErr := DispatchSSEScan(r.Context(), resp.Body, delivery, delivery, sc, sseOpts)
 	if err := delivery.finish(streamErr); err != nil {
 		d.recordProgress(-1)
+		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
+		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, errSSETransferBudget) {
 			d.activity.finish(config.ActionAllow)
 			p.logger.LogAnomaly(actx, scanner.AuditBudgetTruncated, fmt.Sprintf("response truncated at byte budget: %d bytes written", delivery.written), 0)
@@ -252,8 +254,6 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			abortSSEStream(r.Context(), flusher, err)
 			return
 		}
-		*responseFindingKinds = finishedSSEFindingKinds(r.Context(), *responseFindingKinds, err)
-		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
 			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
