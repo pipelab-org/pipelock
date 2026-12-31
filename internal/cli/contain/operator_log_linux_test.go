@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const testLogReader = "60120"
@@ -1050,6 +1052,231 @@ func TestOperatorLogRecoversBackupWhenLiveInventoryMissing(t *testing.T) {
 			})
 		}
 	})
+}
+
+// One failed recovery step must stop setup before the selected operator gains
+// access. Once the step works again, setup must finish the same recovery.
+func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
+	const first, replacement, selected = "60121", testLogReader, "60122"
+	fault := errors.New("injected recovery failure")
+	type inventory = evidenceACLInventory
+	// Each hook installs its fault. Setup then runs until it reports it.
+	renameLive := func(env *installEnv) {
+		rename := env.rename
+		env.rename = func(from, to string) error {
+			if to == env.evidenceACLInvPath {
+				return fault
+			}
+			return rename(from, to)
+		}
+	}
+	logACL := func(when func(*installEnv) bool) func(*installEnv) {
+		return func(env *installEnv) {
+			env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+				if when(env) {
+					return "", 1, fault
+				}
+				return runViewerACLCommand(ctx, f, name, args...)
+			}
+		}
+	}
+	always := func(*installEnv) bool { return true }
+	for _, tc := range []struct {
+		name         string
+		live, backup *inventory
+		traversal    []string
+		inject       func(*installEnv)
+	}{
+		{
+			name: "restore missing inventory", backup: &inventory{Operator: first},
+			traversal: []string{first}, inject: renameLive,
+		},
+		{
+			name: "inspect backup of missing inventory", backup: &inventory{Operator: first},
+			traversal: []string{first}, inject: func(env *installEnv) {
+				lstat := env.lstat
+				env.lstat = func(path string) (os.FileInfo, error) {
+					if path == env.evidenceACLInvPath+".bak" {
+						return nil, fault
+					}
+					return lstat(path)
+				}
+			},
+		},
+		{
+			name: "read inventory", live: &inventory{Operator: first},
+			traversal: []string{first}, inject: failRead(".json", fault),
+		},
+		{
+			name: "read earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
+			traversal: []string{first, replacement}, inject: failRead(".bak", fault),
+		},
+		{
+			name: "revoke abandoned operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
+			traversal: []string{first, replacement}, inject: func(env *installEnv) {
+				env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+					if name == "setfacl" && strings.Contains(strings.Join(args, " "), "-x u:"+replacement) {
+						return "", 1, fault
+					}
+					return realRunCommand(ctx, name, args...)
+				}
+			},
+		},
+		{
+			name: "restore earlier inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
+			traversal: []string{first, replacement}, inject: renameLive,
+		},
+		{
+			name: "clear stale entries of earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
+			traversal: []string{replacement}, inject: logACL(always),
+		},
+		{
+			name: "clear unconfirmed grant in restored inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first, PendingLogGrant: true},
+			traversal: []string{first, replacement}, inject: logACL(func(env *installEnv) bool {
+				inv, err := loadEvidenceACLInventory(env)
+				return err == nil && inv.Operator == first
+			}),
+		},
+		{
+			name: "remove replaced operator", live: &inventory{Operator: first},
+			traversal: []string{first}, inject: logACL(always),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := logAccessFixture(t)
+			env.runCmd = realRunCommand
+			env.lookupUser = numericUsers(env.lookupUser, first, replacement, selected)
+			env.operatorUser = selected
+			for _, uid := range tc.traversal {
+				logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+uid+":--x")
+			}
+			logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
+			logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
+			// Written oldest first, so the second write moves the first to .bak.
+			for _, inv := range []*inventory{tc.backup, tc.live} {
+				if inv == nil {
+					continue
+				}
+				record := *inv
+				record.Dirs = env.evidenceACLDirs()
+				if err := writeEvidenceACLInventory(env, record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backup := env.evidenceACLInvPath + ".bak"
+			if tc.live == nil {
+				if err := os.Rename(env.evidenceACLInvPath, backup); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			healthy := *env
+			tc.inject(env)
+			setup := stepGrantEvidenceACLs()
+			applied, err := setup.apply(t.Context(), env)
+			if !errors.Is(err, fault) {
+				t.Fatalf("setup = (%t, %v), want the injected failure", applied, err)
+			}
+			env.runCmd, env.runViewerACL, env.lstat, env.readFile, env.rename = healthy.runCmd, healthy.runViewerACL, healthy.lstat, healthy.readFile, healthy.rename
+			if applied {
+				if err := setup.undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := currentLogACL(t, env.dataDir); strings.Contains(got, "user:"+selected+":") {
+				t.Errorf("failed setup left access for the selected operator: %s", got)
+			}
+			if tc.live == nil {
+				if inv, err := loadEvidenceACLInventoryPath(env, backup); err != nil || inv.Operator != first {
+					t.Errorf("failed recovery lost the backup: %+v, %v", inv, err)
+				}
+			}
+
+			env.restoredBackups = nil // the retry is a new process
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
+				got := currentLogACL(t, path)
+				if strings.Contains(got, "user:"+first+":") || strings.Contains(got, "user:"+replacement+":") {
+					t.Errorf("retry left earlier access to %s: %s", path, got)
+				}
+				if want := path == env.dataDir; strings.Contains(got, "user:"+selected+":") != want {
+					t.Errorf("selected operator on %s, want %t: %s", path, want, got)
+				}
+			}
+		})
+	}
+}
+
+func failRead(suffix string, fault error) func(*installEnv) {
+	return func(env *installEnv) {
+		readFile := env.readFile
+		env.readFile = func(path string) ([]byte, error) {
+			if strings.HasPrefix(path, env.evidenceACLInvPath) && strings.HasSuffix(path, suffix) {
+				return nil, fault
+			}
+			return readFile(path)
+		}
+	}
+}
+
+func TestOperatorLogGrantRequiresProxyOwnedLog(t *testing.T) {
+	env := logAccessFixture(t)
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == env.proxyUserName {
+			return &user.User{Username: name, Uid: "60125", Gid: "60125"}, nil
+		}
+		return lookup(name)
+	}
+	dir, log := currentLogACL(t, env.logsDir()), currentLogACL(t, env.serviceAuditLog)
+	if err := finishOperatorLogGrant(t.Context(), env); err == nil || !strings.Contains(err.Error(), "proxy-owned") {
+		t.Fatalf("granted access to a log the proxy doesn't own: %v", err)
+	}
+	if currentLogACL(t, env.logsDir()) != dir || currentLogACL(t, env.serviceAuditLog) != log {
+		t.Error("refused grant changed permissions")
+	}
+}
+
+// Cleanup must report a log that was swapped after the grant, and must not
+// apply the old file's permissions to its replacement.
+func TestOperatorLogRestoreRefusesReplacedFile(t *testing.T) {
+	env := logAccessFixture(t)
+	probeErr, before := errors.New("access check failed"), ""
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name != "sudo" {
+			return realRunCommand(ctx, name, args...)
+		}
+		if err := os.Rename(env.serviceAuditLog, env.serviceAuditLog+".1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(env.serviceAuditLog, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:60121:r--")
+		before = currentLogACL(t, env.serviceAuditLog)
+		return "", 1, probeErr
+	}
+	err := finishOperatorLogGrant(t.Context(), env)
+	if !errors.Is(err, probeErr) || !strings.Contains(err.Error(), "replaced or linked") || !env.logRestoreFailed {
+		t.Fatalf("cleanup of a replaced log: %v, incomplete=%t", err, env.logRestoreFailed)
+	}
+	if got := currentLogACL(t, env.serviceAuditLog); got != before {
+		t.Errorf("cleanup changed the replacement: %s", got)
+	}
+}
+
+func TestOpenLogACLTargetRefusesSpecialFiles(t *testing.T) {
+	pipe := filepath.Join(logAccessFixture(t).logsDir(), "pipe")
+	if err := unix.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openLogACLTarget(pipe)
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("opened a named pipe as a log")
+	}
 }
 
 func numericUsers(lookup func(string) (*user.User, error), names ...string) func(string) (*user.User, error) {
