@@ -236,7 +236,14 @@ func DispatchSSEScan(
 	} else {
 		err = mcp.ScanGenericSSEStreamWithOptions(ctx, body, w, flusher, sc, opts.GenericSSE, opts.Generic)
 	}
+	return classifySSEStreamError(ctx, err)
+}
+
+func classifySSEStreamError(ctx context.Context, err error) error {
 	if errors.Is(err, mcp.ErrReceiptRequired) {
+		return err
+	}
+	if ctx == nil {
 		return err
 	}
 	cause := context.Cause(ctx)
