@@ -112,6 +112,12 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 	}
 
 	dir := k.agentDir(name)
+	if err := k.checkAgentDirs(name); err != nil {
+		if !force {
+			return nil, k.damagedKey(name, err)
+		}
+		return nil, err
+	}
 
 	// Validate containment of the agents/ parent BEFORE MkdirAll.
 	// If agents/ is a symlink to an external directory, MkdirAll would
@@ -139,6 +145,12 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 			return fmt.Errorf("agent directory containment check: %w", err)
 		}
 		if err := k.recoverAgentTransaction(name); err != nil {
+			return err
+		}
+		if err := k.checkAgentDirs(name); err != nil {
+			if !force {
+				return k.damagedKey(name, err)
+			}
 			return err
 		}
 		if !force {

@@ -52,7 +52,7 @@ Examples:
 				return err
 			}
 
-			key, err := ks.ResolveVerifyKey(name)
+			key, err := ks.LoadTrustedVerifyKey(name)
 			if err != nil {
 				return err
 			}

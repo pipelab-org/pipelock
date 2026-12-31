@@ -811,6 +811,7 @@ func TestDamagedKeyEdgeStatesAndRepairs(t *testing.T) {
 			{
 				name:     "dangling agent dir symlink",
 				needLink: true,
+				checkGen: true,
 				setup: func(t *testing.T, k, _ *Keystore) {
 					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
 					mustDo(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), k.agentDir(testSigner)))
@@ -819,27 +820,61 @@ func TestDamagedKeyEdgeStatesAndRepairs(t *testing.T) {
 			{
 				name:     "outside empty agent dir symlink",
 				needLink: true,
+				checkGen: true,
 				setup: func(t *testing.T, k, _ *Keystore) {
 					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
 					mustDo(t, os.Symlink(t.TempDir(), k.agentDir(testSigner)))
 				},
 			},
 			{
+				name:     "inside empty agent dir symlink",
+				needLink: true,
+				checkGen: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					empty := filepath.Join(k.baseDir, agentsSubdir, "empty-target")
+					mustDo(t, os.MkdirAll(empty, dirPermission))
+					mustDo(t, os.Symlink(empty, k.agentDir(testSigner)))
+				},
+			},
+			{
+				name:     "inside other agent dir symlink",
+				needLink: true,
+				checkGen: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					_, err := k.GenerateAgentWithPartner("other-agent")
+					mustDo(t, err)
+					mustDo(t, os.Symlink(k.agentDir("other-agent"), k.agentDir(testSigner)))
+				},
+			},
+			{
 				name:     "outside agents dir symlink",
 				needLink: true,
+				checkGen: true,
 				setup: func(t *testing.T, k, _ *Keystore) {
 					mustDo(t, os.Symlink(t.TempDir(), filepath.Join(k.baseDir, agentsSubdir)))
 				},
 			},
 			{
+				name:     "inside agents dir symlink",
+				needLink: true,
+				checkGen: true,
+				setup: func(t *testing.T, k, _ *Keystore) {
+					realDir := filepath.Join(k.baseDir, "real-agents")
+					mustDo(t, os.MkdirAll(realDir, dirPermission))
+					mustDo(t, os.Symlink(realDir, filepath.Join(k.baseDir, agentsSubdir)))
+				},
+			},
+			{
 				name:     "dangling agents dir symlink",
 				needLink: true,
+				checkGen: true,
 				setup: func(t *testing.T, k, _ *Keystore) {
 					mustDo(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(k.baseDir, agentsSubdir)))
 				},
 			},
 			{
-				name: "regular file at agent dir",
+				name:     "regular file at agent dir",
+				checkGen: true,
 				setup: func(t *testing.T, k, _ *Keystore) {
 					mustDo(t, os.MkdirAll(filepath.Join(k.baseDir, agentsSubdir), dirPermission))
 					mustDo(t, os.WriteFile(k.agentDir(testSigner), []byte("not a dir"), 0o600))

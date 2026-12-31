@@ -107,14 +107,31 @@ func (k *Keystore) ResolveVerifyKey(name string) (VerifyKey, error) {
 		return k.noLonePartner(name)
 	})
 	if errors.Is(err, os.ErrNotExist) {
-		if key.Ed25519, err = k.LoadTrustedKey(name); err == nil {
-			key.Partner, err = k.loadPartnerPublic(k.trustedPartnerPath(name))
-		}
+		key, err = k.loadTrustedVerifyKey(name)
 	}
 	if err != nil {
 		return VerifyKey{}, fmt.Errorf("loading public keys for agent %q: %w", name, err)
 	}
 	return key, nil
+}
+
+// LoadTrustedVerifyKey loads a trusted agent's public key and optional ML-DSA
+// partner from trusted_keys without consulting the agent's own keys.
+func (k *Keystore) LoadTrustedVerifyKey(name string) (VerifyKey, error) {
+	key, err := k.loadTrustedVerifyKey(name)
+	if err != nil {
+		return VerifyKey{}, fmt.Errorf("loading trusted public keys for agent %q: %w", name, err)
+	}
+	return key, nil
+}
+
+func (k *Keystore) loadTrustedVerifyKey(name string) (VerifyKey, error) {
+	var key VerifyKey
+	var err error
+	if key.Ed25519, err = k.LoadTrustedKey(name); err == nil {
+		key.Partner, err = k.loadPartnerPublic(k.trustedPartnerPath(name))
+	}
+	return key, err
 }
 
 // SigningKey is an agent's private key with its partner, if it has one. Callers
@@ -158,6 +175,9 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 		return err
 	}
 	for range 3 {
+		if dirErr := k.checkAgentDirs(name); dirErr != nil {
+			return k.damagedKey(name, dirErr)
+		}
 		before, err := k.LoadPublicKey(name)
 		if err != nil {
 			missing := errors.Is(err, os.ErrNotExist)
@@ -225,12 +245,20 @@ func (k *Keystore) damagedKey(name string, cause error) error {
 	return fmt.Errorf("incomplete or damaged key for agent %q: %s; %s", name, cause.Error(), repair)
 }
 
-// checkAgentDirs verifies that existing agents/ and agents/<name> paths stay
-// inside the keystore (catching both outside symlinks and dangling symlinks).
+// checkAgentDirs verifies that existing agents/ and agents/<name> paths are
+// real directories inside the keystore (catching symlinks, regular files,
+// outside targets, and dangling links).
 func (k *Keystore) checkAgentDirs(name string) error {
 	dir := k.agentDir(name)
 	for _, path := range []string{filepath.Dir(dir), dir} {
-		if _, err := os.Lstat(path); err == nil {
+		info, err := os.Lstat(path)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("agent path %q is a symlink", path)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("agent path %q is not a directory", path)
+			}
 			if err := k.validateContainment(path); err != nil {
 				return err
 			}

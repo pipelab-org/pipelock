@@ -219,3 +219,35 @@ func TestPartnerKeyCommands(t *testing.T) {
 		t.Fatal("trusted a manifest without the second signature")
 	}
 }
+
+func TestTrustInspectsTrustedKeysNotOwnAgent(t *testing.T) {
+	local, remote := t.TempDir(), t.TempDir()
+	run := func(cmd *cobra.Command, args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := run(KeygenCmd(), "alice", "--mldsa", "--keystore", local); err != nil {
+		t.Fatalf("local keygen: %v\n%s", err, out)
+	}
+	if out, err := run(KeygenCmd(), "remote", "--keystore", remote); err != nil {
+		t.Fatalf("remote keygen: %v\n%s", err, out)
+	}
+	remotePub := filepath.Join(remote, "agents", "remote", "id_ed25519.pub")
+	out, err := run(TrustCmd(), "alice", remotePub, "--keystore", local)
+	if err != nil {
+		t.Fatalf("trust with own ML-DSA agent present: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "ML-DSA key is unchanged") {
+		t.Fatalf("trust falsely reported own agent's ML-DSA key as trusted key:\n%s", out)
+	}
+	if err := os.Remove(filepath.Join(local, "agents", "alice", "id_mldsa87.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(TrustCmd(), "alice", remotePub, "--keystore", local); err != nil {
+		t.Fatalf("trust failed because own agent key was damaged: %v\n%s", err, out)
+	}
+}

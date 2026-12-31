@@ -30,6 +30,9 @@ Ed25519 is broken by a quantum computer. It adds one to an existing agent withou
 changing its Ed25519 key. From then on this keystore requires both signatures
 from the agent, so sign its files again.
 
+--mldsa applies to detached file, integrity, assess, and audit bundle signatures.
+pipelock learn commands still sign contract and shadow envelopes with Ed25519 only.
+
 Examples:
   pipelock keygen claude-code
   pipelock keygen research-agent --force
