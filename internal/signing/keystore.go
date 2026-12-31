@@ -144,7 +144,7 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 		if err := rejectAgentKeyPathCollisions(dir); err != nil {
 			return err
 		}
-		if !force && k.AgentExists(name) {
+		if !force && (k.AgentExists(name) || partnerExistsIn(dir)) {
 			return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
 		}
 

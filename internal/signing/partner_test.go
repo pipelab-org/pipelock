@@ -395,3 +395,34 @@ func TestPartnerErrors(t *testing.T) {
 		t.Fatalf("leftover ML-DSA private key fell through to trusted key: %+v", key)
 	}
 }
+
+func TestGenerateRefusesToOverwriteExistingMLDSAKeyWithoutForce(t *testing.T) {
+	ks := partnerStore(t)
+	addPartner(t, ks)
+	privatePath := ks.PartnerPrivateKeyPath(testSigner)
+	before, err := os.ReadFile(filepath.Clean(privatePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove only the Ed25519 private half, leaving the ML-DSA key material behind.
+	edPrivPath, err := ks.PrivateKeyPath(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(edPrivPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.GenerateAgent(testSigner); err == nil {
+		t.Fatal("GenerateAgent overwrote existing ML-DSA key without --force")
+	}
+	if _, err := ks.GenerateAgentWithPartner(testSigner); err == nil {
+		t.Fatal("GenerateAgentWithPartner overwrote existing ML-DSA key without --force")
+	}
+	after, err := os.ReadFile(filepath.Clean(privatePath))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("refused GenerateAgent changed existing ML-DSA key: %v", err)
+	}
+	if _, err := ks.ForceGenerateAgentWithPartner(testSigner); err != nil {
+		t.Fatalf("ForceGenerateAgentWithPartner: %v", err)
+	}
+}
