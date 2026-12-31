@@ -242,6 +242,54 @@ func TestRun_ChecksTheSavedTrustAgainBeforeReplacing(t *testing.T) {
 	}
 }
 
+// A release signed by a key withdrawn while its manifest was in flight must not
+// write its own revocations (for example revoking the recovery key) into saved trust.
+func TestRun_WithdrawnKeyCannotSaveRevocations(t *testing.T) {
+	routine, routinePub, routineID := newMLDSAKey(t)
+	recovery, recoveryPub, recoveryID := newMLDSAKey(t)
+	keyring := routinePub + "," + recoveryPub
+	for name, tc := range map[string]struct {
+		saved, pinned string
+		want          error
+		wantSaved     []string
+	}{
+		"key withdrawn mid-fetch":                {`"revoked_keys":["` + routineID + `"]`, "", releasetrust.ErrKeyRevoked, []string{routineID}},
+		"key withdrawn mid-fetch, named version": {`"revoked_keys":["` + routineID + `"]`, testLatest, releasetrust.ErrKeyRevoked, []string{routineID}},
+		"newer version accepted mid-fetch":       {`"highest_version":"v99.0.0"`, "", ErrOlderThanAccepted, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := writeTargetBinary(t, "OLD")
+			opts, server := enrolledWithServer(t, target, testLatest, keyring, []string{recoveryID}, routine)
+			opts.TargetVersion = tc.pinned
+			server.onDownload = func(asset string) {
+				if asset == releasetrust.ManifestMLDSASigFile {
+					writeTrust(t, target, `{"schema":"`+trustSchema+`",`+tc.saved+`}`)
+				}
+			}
+			st, err := opts.Run(context.Background())
+			if !errors.Is(err, tc.want) || st.Applied {
+				t.Fatalf("got %+v, %v, want %v", st, err, tc.want)
+			}
+			if got := readTrust(t, target); !slices.Equal(got.RevokedKeys, tc.wantSaved) {
+				t.Fatalf("saved revocations = %v, want %v (recovery key must not be poisoned)", got.RevokedKeys, tc.wantSaved)
+			}
+			if string(readT(target)) != "OLD" {
+				t.Fatal("a refused update changed the binary")
+			}
+			if _, err := os.Lstat(target + backupSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused update left a backup: %v", err)
+			}
+			if errors.Is(tc.want, releasetrust.ErrKeyRevoked) {
+				// The recovery key must still be usable for the next update.
+				recOpts := enrolled(t, target, testLatest, keyring, []string{routineID}, recovery)
+				if recSt, recErr := recOpts.Run(context.Background()); recErr != nil || !recSt.Applied {
+					t.Fatalf("recovery update after refused poisoned release: %+v, %v", recSt, recErr)
+				}
+			}
+		})
+	}
+}
+
 func TestReplacementLockAdmitsOneUpdate(t *testing.T) {
 	key, public, _ := newMLDSAKey(t)
 	target := writeTargetBinary(t, "OLD")

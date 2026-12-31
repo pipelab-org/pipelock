@@ -235,7 +235,10 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	}
 	// Save withdrawals as soon as the release proves them. They hold even if a
 	// later step fails, and a rollback can't lose what was never written.
-	if err := o.saveRevocations(verification.Manifest); err != nil {
+	if err := o.saveRevocations(verification.Manifest, manifestData, manifestSig, manifestMLDSASig); err != nil {
+		if errors.Is(err, ErrOlderThanAccepted) {
+			st.UpdateAvailable = false
+		}
 		return st, err
 	}
 	assetMeta, err := releasetrust.FindAsset(verification.Manifest, asset, o.GOOS, o.GOARCH, archiveBinaryName(o.GOOS))
@@ -297,20 +300,13 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	backup, err := installBinaryLocked(o.TargetPath, tmpPath, func() error {
 		// Another update may have finished during the download. Its newer version
 		// or withdrawn keys apply to this one too.
-		current, _, err := o.loadTrust()
-		if err != nil {
-			return err
-		}
-		if err := o.checkFloor(current, rel.TagName); err != nil {
-			return err
-		}
-		if _, err := o.trustFor(rel.TagName, current).Verify(manifestData, manifestSig, manifestMLDSASig); err != nil {
-			return fmt.Errorf("%w: native release manifest: %w", ErrSignatureVerify, err)
-		}
-		return nil
+		return o.reverifyUnderLock(rel.TagName, manifestData, manifestSig, manifestMLDSASig)
 	})
 	if err != nil {
 		_ = removeQuiet(tmpPath)
+		if errors.Is(err, ErrOlderThanAccepted) {
+			st.UpdateAvailable = false
+		}
 		return st, err
 	}
 	st.BackupPath = backup
@@ -320,7 +316,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	// accepted version as the floor. A failure here is worth a warning, not a
 	// report that the update failed.
 	floor := newerTag(newerTag("", o.CurrentVersion), rel.TagName)
-	if err := o.learnTrust(floor, nil); err != nil {
+	if err := o.learnTrust(floor, revocationsFrom(verification.Manifest)); err != nil {
 		_, _ = fmt.Fprintf(o.Stderr, "warning: %s is installed, but its version wasn't saved for use after a rollback: %v\n", rel.TagName, err)
 	}
 
@@ -338,8 +334,25 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	return st, nil
 }
 
+// reverifyUnderLock reloads the saved trust under the replacement lock and
+// confirms the release still clears both the version floor and any newly
+// withdrawn keys before trust or the binary changes.
+func (o *Options) reverifyUnderLock(tag string, manifestData, manifestSig, manifestMLDSASig []byte) error {
+	current, _, err := o.loadTrust()
+	if err != nil {
+		return err
+	}
+	if err := o.checkFloor(current, tag); err != nil {
+		return err
+	}
+	if _, err := o.trustFor(tag, current).Verify(manifestData, manifestSig, manifestMLDSASig); err != nil {
+		return fmt.Errorf("%w: native release manifest: %w", ErrSignatureVerify, err)
+	}
+	return nil
+}
+
 // saveRevocations records the keys a verified release withdraws.
-func (o *Options) saveRevocations(m releasetrust.Manifest) error {
+func (o *Options) saveRevocations(m releasetrust.Manifest, manifestData, manifestSig, manifestMLDSASig []byte) error {
 	revoked := revocationsFrom(m)
 	if len(revoked) == 0 || !o.requiresMLDSA() {
 		return nil
@@ -349,6 +362,9 @@ func (o *Options) saveRevocations(m releasetrust.Manifest) error {
 		return err
 	}
 	defer unlock()
+	if err := o.reverifyUnderLock(m.Tag, manifestData, manifestSig, manifestMLDSASig); err != nil {
+		return err
+	}
 	return o.learnTrust("", revoked)
 }
 
