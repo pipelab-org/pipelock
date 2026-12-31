@@ -63,8 +63,8 @@ type evidenceACLInventory struct {
 	Dirs            []string `json:"dirs"`
 	PendingLogGrant bool     `json:"pending_log_grant,omitempty"`
 	Cleanup         []string `json:"cleanup,omitempty"`
-	// Replacing is a legacy field written by earlier builds during an operator
-	// change; read-only on upgrade and never emitted by new writes.
+	// Replacing names the previous operator in records from earlier builds. It
+	// is read on upgrade and never written.
 	Replacing string `json:"replacing,omitempty"`
 }
 
@@ -325,7 +325,7 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	if prior.inventory.Operator == "" {
 		return prior, nil
 	}
-	acl, err := readNumericAccessACL(ctx, env.runCmd, env.dataDir)
+	acl, err := readAccessACL(ctx, env.runCmd, env.dataDir, "-n")
 	if err != nil {
 		return prior, fmt.Errorf("read prior evidence ACL on %s: %w", env.dataDir, err)
 	}
@@ -380,20 +380,6 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 	}
 	prior.inventory.Replacing = ""
 	return prior, nil
-}
-
-func readNumericAccessACL(ctx context.Context, run runCommand, path string) (string, error) {
-	if run == nil {
-		return "", fmt.Errorf("ACL reader unavailable")
-	}
-	out, code, err := run(ctx, "getfacl", "-p", "-n", path)
-	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		return "", fmt.Errorf("getfacl exit %d: %s", code, strings.TrimSpace(out))
-	}
-	return out, nil
 }
 
 // finishEvidenceCleanup removes access that earlier attempts left behind. The
@@ -691,7 +677,7 @@ func writeEvidenceACLInventory(env *installEnv, inv evidenceACLInventory) error 
 // confirmEvidenceACLInventory clears the pending grant and the replaced operator
 // as the last act of a successful setup. A failure here must not undo that
 // setup. Entries left behind only make the next setup repeat its cleanup.
-func confirmEvidenceACLInventory(env *installEnv) {
+func confirmEvidenceACLInventory(ctx context.Context, env *installEnv) {
 	if env.operatorUser == "" {
 		return
 	}
@@ -710,16 +696,8 @@ func confirmEvidenceACLInventory(env *installEnv) {
 		err = writeEvidenceACLInventory(env, inv)
 	}
 	if err == nil {
-		// A confirmed modern inventory supersedes any regular .bak left by
-		// earlier versions. Leave non-regular paths (such as symlinks) alone
-		// so removal still refuses them explicitly.
 		if inv.UID == selected {
-			bak := env.evidenceACLInvPath + ".bak"
-			if info, lerr := env.lstat(bak); lerr == nil && info.Mode().IsRegular() {
-				if rerr := env.removeFile(bak); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-					_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but stale permission backup %s could not be removed: %v\n", bak, rerr)
-				}
-			}
+			retireEvidenceBackup(ctx, env, selected)
 		}
 		return
 	}
@@ -729,4 +707,39 @@ func confirmEvidenceACLInventory(env *installEnv) {
 	} else {
 		_, _ = fmt.Fprintln(env.out, "  A later repair may recheck the previous operator. Run contain install again to finish updating the record.")
 	}
+}
+
+// retireEvidenceBackup removes the backup an earlier version left once nobody
+// but the selected account can reach the evidence directories. The backup can
+// name an account that no longer resolves, so check for the access itself.
+// Until it is gone, the backup makes removal report incomplete cleanup.
+func retireEvidenceBackup(ctx context.Context, env *installEnv, selected string) {
+	bak := env.evidenceACLInvPath + ".bak"
+	// Removal refuses a symlink or other unexpected file by name. Leave it.
+	if info, err := env.lstat(bak); err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	acl, err := readAccessACL(ctx, env.runCmd, env.dataDir, "-n")
+	if err != nil {
+		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s was kept because access to %s could not be checked: %v\n", bak, env.dataDir, err)
+		return
+	}
+	if aclHasOtherUser(acl, selected) {
+		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but another account may still have access to %s. Old permission record %s was kept. Review the access with getfacl -n %s.\n", env.dataDir, bak, env.dataDir)
+		return
+	}
+	if err := env.removeFile(bak); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(env.out, "  [WARN] setup succeeded, but old permission record %s could not be removed: %v\n", bak, err)
+	}
+}
+
+// aclHasOtherUser reports whether a numeric access ACL names any user but uid.
+func aclHasOtherUser(acl, uid string) bool {
+	for line := range strings.Lines(acl) {
+		name, ok := strings.CutPrefix(strings.TrimSpace(line), "user:")
+		if ok && !strings.HasPrefix(name, ":") && !strings.HasPrefix(name, uid+":") {
+			return true
+		}
+	}
+	return false
 }

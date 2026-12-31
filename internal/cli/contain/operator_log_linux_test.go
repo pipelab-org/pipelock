@@ -539,7 +539,7 @@ func TestOperatorLogSameOperatorIncompleteUndoClearsPendingGrant(t *testing.T) {
 			if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
 				t.Fatalf("initial install: applied=%t err=%v", applied, err)
 			}
-			confirmEvidenceACLInventory(env)
+			confirmEvidenceACLInventory(t.Context(), env)
 
 			// Upgrade with --grant-operator-log-read.
 			env.grantOperatorLogRead = true
@@ -599,7 +599,7 @@ func TestOperatorLogSameOperatorIncompleteUndoClearsPendingGrant(t *testing.T) {
 			if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
 				t.Fatalf("no-flag retry: applied=%t err=%v", applied, err)
 			}
-			confirmEvidenceACLInventory(env)
+			confirmEvidenceACLInventory(t.Context(), env)
 			inv, err := loadEvidenceACLInventory(env)
 			if err != nil {
 				t.Fatal(err)
@@ -702,7 +702,7 @@ func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
 			if applied, err := retry.apply(t.Context(), env); err != nil || !applied {
 				t.Fatalf("retry apply: applied=%t err=%v", applied, err)
 			}
-			confirmEvidenceACLInventory(env)
+			confirmEvidenceACLInventory(t.Context(), env)
 			for _, uid := range []string{first, replacement, third} {
 				parent, logs := has(uid)
 				wantParent := uid == tc.next
@@ -740,7 +740,7 @@ func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
 		if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
 			t.Fatalf("change apply: applied=%t err=%v", applied, err)
 		}
-		confirmEvidenceACLInventory(env)
+		confirmEvidenceACLInventory(t.Context(), env)
 		// Administrator manually re-grants first after completed change.
 		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
 		if applied, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil || !applied {
@@ -931,7 +931,7 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 		}
 		writeFile, writeErr := env.writeFile, errors.New("inventory write failed")
 		env.writeFile = func(string, []byte, os.FileMode) error { return writeErr }
-		confirmEvidenceACLInventory(env)
+		confirmEvidenceACLInventory(t.Context(), env)
 		env.writeFile = writeFile
 		for _, want := range []string{"[WARN]", writeErr.Error(), "contain install"} {
 			if !strings.Contains(out.String(), want) {
@@ -943,7 +943,7 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatal(err)
 		}
-		confirmEvidenceACLInventory(env)
+		confirmEvidenceACLInventory(t.Context(), env)
 		env.lookupUser = func(name string) (*user.User, error) {
 			if name == first {
 				return nil, user.UnknownUserError(first)

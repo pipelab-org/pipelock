@@ -639,11 +639,11 @@ func diagnoseWorkspaceACLCause(ctx context.Context, env *probeEnv, path string) 
 	return fmt.Sprintf("no ACL entry for %s on this path", env.agentUserName)
 }
 
-func readAccessACL(ctx context.Context, run runCommand, path string) (string, error) {
+func readAccessACL(ctx context.Context, run runCommand, path string, opts ...string) (string, error) {
 	if run == nil {
 		return "", fmt.Errorf("ACL reader unavailable")
 	}
-	out, code, err := run(ctx, "getfacl", "-p", path)
+	out, code, err := run(ctx, "getfacl", append(append([]string{"-p"}, opts...), path)...)
 	if err != nil {
 		return "", err
 	}
