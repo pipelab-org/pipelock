@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -56,6 +57,15 @@ func defaultMCPResponseTrust(trust string, existed bool) string {
 // to off.
 func languageModeWeakened(old, updated string) bool {
 	return old == ActionBlock && updated != ActionBlock || old == ActionWarn && updated == ActionAllow
+}
+
+// EscrowKeyReloadMessage describes a key change that takes effect on restart.
+func EscrowKeyReloadMessage(prior, next string) string {
+	message := "Changing the escrow public key requires a restart"
+	if strings.HasPrefix(prior, escrow.Prefix) && next != "" && !strings.Contains(next, ":") {
+		message += "; new files will use legacy X25519 after restart"
+	}
+	return message
 }
 
 // ValidateReload compares old and new configs and returns warnings for
@@ -428,6 +438,9 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	// flight_recorder.receipt_format against the live evidence directory.
 	if prior, next := old.FlightRecorder.ReceiptFormat, updated.FlightRecorder.ReceiptFormat; prior != "" && next != "" && prior != next {
 		warnings = append(warnings, advisoryReloadWarning("flight_recorder.receipt_format", "Changing receipt format requires a restart"))
+	}
+	if prior, next := old.FlightRecorder.EscrowPublicKey, updated.FlightRecorder.EscrowPublicKey; prior != next {
+		warnings = append(warnings, advisoryReloadWarning("flight_recorder.escrow_public_key", EscrowKeyReloadMessage(prior, next)))
 	}
 	// Turning off fail-closed receipt enforcement is a security downgrade and
 	// belongs with the other "required" contracts. reloadDowngradeRejectReason

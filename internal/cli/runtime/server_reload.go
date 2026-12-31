@@ -381,6 +381,8 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			} else if oldCfg.FlightRecorder.SigningKeyPath != newCfg.FlightRecorder.SigningKeyPath {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.signing_key_path changed from %q to %q — receipt chain cannot rotate at runtime, ignoring (restart required)\n",
 					oldCfg.FlightRecorder.SigningKeyPath, newCfg.FlightRecorder.SigningKeyPath)
+			} else if oldFR.EscrowPublicKey != newFR.EscrowPublicKey {
+				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: flight_recorder.escrow_public_key:", config.EscrowKeyReloadMessage(oldFR.EscrowPublicKey, newFR.EscrowPublicKey))
 			} else if oldFR.Enabled == newFR.Enabled && evidenceHealthChanged {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.evidence_health.enabled changed — evidence health loop is built at startup and cannot rebind at runtime, ignoring (restart required)\n")
 			} else {

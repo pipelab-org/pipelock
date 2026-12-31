@@ -115,7 +115,7 @@ flight_recorder:
   signing_key_path: /etc/pipelock/keys/flight-recorder-signing.key   # `pipelock init` writes this next to your config
   max_entries_per_file: 10000    # rotate to a new file after this many entries
   raw_escrow: false              # encrypted raw sidecar (see below)
-  escrow_public_key: ""          # X25519 hex public key for raw escrow
+  escrow_public_key: ""          # legacy X25519 hex or prefixed hybrid public key
 ```
 
 | Field | Default | Description |
@@ -131,7 +131,7 @@ flight_recorder:
 | `sign_checkpoints` | true | Sign each checkpoint with the agent's Ed25519 private key. |
 | `max_entries_per_file` | 10000 | Rotate to a new JSONL file after this many entries. |
 | `raw_escrow` | false | Write an encrypted sidecar with the unredacted detail for each entry. |
-| `escrow_public_key` | "" | X25519 hex public key for escrow encryption. Required when `raw_escrow: true`. |
+| `escrow_public_key` | "" | 64-hex X25519 or `mlkem1024p384:HEX` public key. Required when `raw_escrow: true`. |
 
 The receipt-signing private key is loaded from
 `flight_recorder.signing_key_path`.
@@ -448,7 +448,7 @@ This writes `evidence-*.jsonl` for every scan verdict (DLP, injection,
 tool-policy, CEE) across all transports — including all MCP transports (stdio,
 streamable-HTTP, HTTP-reverse, WS-listener) — using the same on-disk format as
 the signed recorder, minus the signatures. Pass `--capture-escrow-public-key`
-(64 hex chars / 32 bytes) to encrypt payload sidecars. Captured payloads are
+with a 64-hex X25519 or `mlkem1024p384:HEX` public key to encrypt payload sidecars. Captured payloads are
 DLP-redacted before they reach disk unless `flight_recorder.redact` is set to
 `false`. Signed receipts (`signing_key_path`) and key-free capture
 (`--capture-output`) are independent evidence streams and can run together.
@@ -733,29 +733,49 @@ evidence-abc123-42-raw-4b6f5a8c9d0e1f23456789abcdef0123.raw.enc
 The final 32-hex-character token is generated for each payload. It keeps
 sidecars distinct when multiple recorder processes share a session and sequence.
 
-The sidecar is encrypted with X25519 NaCl box using an ephemeral key pair. The format is:
+Generate a hybrid keypair on the machine where you will recover evidence:
 
-```
-[32 bytes: ephemeral public key] [24 bytes: nonce, prepended to ciphertext] [ciphertext]
-```
-
-To decrypt, you need the private key corresponding to `escrow_public_key`. Decryption is your responsibility; pipelock only writes the sidecar.
-
-To enable raw escrow:
-
-```yaml
-flight_recorder:
-  enabled: true
-  dir: /var/lib/pipelock/evidence
-  signing_key_path: /etc/pipelock/keys/flight-recorder-signing.key   # `pipelock init` writes this next to your config
-  redact: true
-  raw_escrow: true
-  escrow_public_key: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"  # 32-byte X25519 key, 64 hex chars
+```bash
+pipelock signing key generate-escrow --out escrow.key
 ```
 
-Generate an X25519 key pair with standard Go tooling or a library of your choice. Store the private key offline (not on the pipelock host). The escrow public key is safe to include in config.
+The command prints the public key and saves the private key in a new mode-0600
+file. Keep the private key offline. Set `flight_recorder.raw_escrow: true` and
+copy the printed public key into `flight_recorder.escrow_public_key`. Restart
+Pipelock to apply the key. For policy capture, pass the same public key to
+`--capture-escrow-public-key`.
 
-Raw escrow is off by default. Enable it only if you need forensic replay capability and have a key management process for the escrow private key.
+A hybrid key protects the confidentiality of newly encrypted sidecars with
+ML-KEM-1024 and P-384. Earlier sidecars and any copies keep the protection they
+had when written. A 64-hex X25519 key still writes the legacy NaCl format.
+Retain each matching private key for as long as you retain its evidence. See
+the [escrow sidecar format](../specs/escrow-sidecars.md).
+
+To recover raw recorder detail, take the `raw_ref` from the evidence entry and
+keep its basename. Run this offline with the matching private key file:
+
+```bash
+pipelock evidence decrypt-escrow ./evidence-abc123-42-raw-4b6f5a8c9d0e1f23456789abcdef0123.raw.enc \
+  --key-file escrow.key --out recovered-detail.json
+```
+
+The command accepts sidecars up to 256 MiB and writes a new mode-0600 file.
+The output contains the original detail and may contain secrets. For legacy
+recovery, put the 64-hex private key in the key file.
+
+For mixed capture sessions, give `policy replay` both keys. Each sidecar
+selects its reader from its stored format:
+
+```bash
+pipelock policy replay --config candidate.yaml --sessions ./sessions \
+  --escrow-private-key-file legacy.key --escrow-private-key-file escrow.key
+```
+
+Use the same key-file flags with `learn shadow`. Replay accepts one key per
+format. To replay captures from multiple keys of the same format, run replay
+separately on the sessions encrypted to each key.
+
+Raw escrow is off by default.
 
 ## See where detected secrets went
 
@@ -935,7 +955,7 @@ The flight recorder is one component of a larger evidence pipeline. When pipeloc
 For compliance purposes, the combination of:
 - Hash-chained JSONL evidence (tamper detection)
 - Ed25519 signed checkpoints (tamper-evidence with point-in-time proof)
-- Optional X25519 encrypted raw escrow (forensic replay)
+- Optional encrypted raw escrow with legacy X25519 or hybrid HPKE
 
 provides a defensible evidence record for incident investigation and regulatory audits.
 
