@@ -21,7 +21,7 @@ that flag it checks Ed25519 only, even if the companion is present.
 
 | Artifact | Key purpose | Producer | Offline verifier |
 | --- | --- | --- | --- |
-| Coverage certificate | `coverage-certificate-signing` | `dashboard coverage-cert generate --out FILE --mldsa-key-file KEY` | `evidence verify-cert` or `dashboard coverage-cert verify` |
+| Coverage certificate | `coverage-cert-signing` | `dashboard coverage-cert generate --out FILE --mldsa-key-file KEY` | `evidence verify-cert` or `dashboard coverage-cert verify` |
 | Fleet Receipt Report | `fleet-report-signing` | `conductor fleet report --out FILE --mldsa-key-file KEY` | `verify-receipt FILE --fleet-report` |
 | Posture capsule | `posture-capsule-signing` | `posture emit --mldsa-key-file KEY` or managed containment | `posture verify`, or legacy `verify-receipt --posture FILE` when verifying a chain |
 | Workspace change statement | `workspace-statement-signing` | `contain run` with the setting below | `posture verify --workspace-statement FILE --workspace-mldsa-public-key HEX` |

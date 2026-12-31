@@ -450,7 +450,7 @@ func TestResetMintAndInspectWithTwoSignatures(t *testing.T) {
 	if out, err := run(resetInspectCmd(), "--file", both, "--public-key-file", public, "--mldsa-public-key-file", mldsaPublic); err != nil || !strings.Contains(out, "Ed25519 and ML-DSA-87") {
 		t.Fatalf("inspect both: %q, %v", out, err)
 	}
-	if out, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public); err != nil || strings.Contains(out, "ML-DSA") {
+	if out, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public); err != nil || strings.Contains(out, "ML-DSA") || strings.Contains(out, "checked:") {
 		t.Fatalf("inspect one: %q, %v", out, err)
 	}
 	if _, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public, "--mldsa-public-key-file", mldsaPublic); err == nil {

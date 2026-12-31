@@ -189,7 +189,7 @@ func resetInspectCmd() *cobra.Command {
 			if err := mcp.VerifyResetDelegationSignature(publicKey, d); err != nil {
 				return err
 			}
-			signatures := "Ed25519"
+			var checkedLine string
 			if mldsaPublicKeyPath != "" {
 				mldsaKey, err := pqsig.LoadPublicKeyFile(mldsaPublicKeyPath)
 				if err != nil {
@@ -198,9 +198,9 @@ func resetInspectCmd() *cobra.Command {
 				if err := mcp.VerifyResetDelegationMLDSA(mldsaKey, d); err != nil {
 					return err
 				}
-				signatures = "Ed25519 and ML-DSA-87"
+				checkedLine = "  checked:  Ed25519 and ML-DSA-87\n"
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "MCP reset delegation verified\n  issuer:   %s\n  target:   %s\n  instance: %s\n  kind:     %s\n  epoch:    %d\n  expires:  %s\n  nonce:    %s\n  checked:  %s\n", d.Issuer, d.Target, d.InstanceID, d.Kind, d.Epoch, time.Unix(d.ExpiresUnix, 0).UTC().Format(time.RFC3339), d.Nonce, signatures)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "MCP reset delegation verified\n  issuer:   %s\n  target:   %s\n  instance: %s\n  kind:     %s\n  epoch:    %d\n  expires:  %s\n  nonce:    %s\n%s", d.Issuer, d.Target, d.InstanceID, d.Kind, d.Epoch, time.Unix(d.ExpiresUnix, 0).UTC().Format(time.RFC3339), d.Nonce, checkedLine)
 			return nil
 		},
 	}

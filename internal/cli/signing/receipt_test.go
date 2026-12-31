@@ -336,6 +336,16 @@ func TestVerifyReceiptCmd_PostureMLDSA(t *testing.T) {
 		if pin == "" {
 			// Without a pin the command says nothing about the companion.
 			out, err := runVerifyReceipt(t, args...)
+			if strings.Contains(out, "Posture signatures checked") {
+				t.Errorf("unpinned text output included Posture signatures checked:\n%s", out)
+			}
+			jsonOut, jsonErr := runVerifyReceipt(t, append(append([]string(nil), args...), "--json")...)
+			if jsonErr != nil {
+				t.Errorf("unpinned JSON verify failed: %v", jsonErr)
+			}
+			if strings.Contains(jsonOut, "posture_signatures_checked") {
+				t.Errorf("unpinned JSON output included posture_signatures_checked:\n%s", jsonOut)
+			}
 			return out + "Ed25519 only", err
 		}
 		return runVerifyReceipt(t, append(args, "--mldsa-public-key", pin)...)
