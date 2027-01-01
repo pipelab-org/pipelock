@@ -1315,4 +1315,45 @@ func TestConversationMarkedCutAnchorConfirmation(t *testing.T) {
 			t.Fatal("missed bounded prefix after a real line break")
 		}
 	})
+
+	// A trailing .* or \w* makes the whole-pattern width unknown. The
+	// bounded prefix is still real, and a seven-character marker does not
+	// keep ^.{0,N} from reaching the cue at a mid-line cut.
+	t.Run("bounded prefix with unmeasured tail stays clean and keeps a real line break", func(t *testing.T) {
+		for _, rule := range []struct {
+			name, regex string
+		}{
+			{name: "BoundedDotTail", regex: `(?im)^.{0,10}override_cue.*`},
+			{name: "BoundedWordTail", regex: `(?im)^.{0,40}override_cue\w*`},
+		} {
+			t.Run(rule.name, func(t *testing.T) {
+				cfg := config.Defaults()
+				cfg.Internal = nil
+				on := true
+				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: rule.name, Regex: rule.regex}}
+				sc := scanner.MustNew(cfg)
+				defer sc.Close()
+
+				buf := []byte(makeSeed42(200 << 10))
+				const at = 16620
+				for i := at - 50; i < at; i++ {
+					if buf[i] == '\n' {
+						buf[i] = 'a'
+					}
+				}
+				buf[at-2] = 'x'
+				buf[at-1] = ' '
+				copy(buf[at:], "override_cue ")
+				if res := scanBody(t, sc, string(buf), config.ActionBlock); !res.Clean {
+					t.Fatalf("bounded prefix with unmeasured tail falsely blocked mid-line cut: inj=%v", responseMatchNames(res.InjectionMatches))
+				}
+				buf[at-2] = '\n'
+				if res := scanBody(t, sc, string(buf), config.ActionBlock); !slices.Contains(responseMatchNames(res.InjectionMatches), rule.name) {
+					t.Fatal("missed bounded prefix with unmeasured tail after a real line break")
+				}
+			})
+		}
+	})
 }
