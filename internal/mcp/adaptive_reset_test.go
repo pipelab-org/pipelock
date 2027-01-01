@@ -108,11 +108,13 @@ func TestConsumeMCPResetDelegationRejectsMissingAuthority(t *testing.T) {
 // ForwardScanned can clear its escalation when the operator reset file appears.
 type resettableRecorder struct {
 	mockRecorder
-	resetCalls int
+	resetCalls     int
+	cancelInFlight bool
 }
 
-func (r *resettableRecorder) Reset() (prevScore float64, prevLevel int) {
+func (r *resettableRecorder) Reset(cancelInFlight bool) (prevScore float64, prevLevel int) {
 	r.resetCalls++
+	r.cancelInFlight = cancelInFlight
 	prevScore, prevLevel = r.score, r.level
 	r.score = 0
 	r.level = 0
@@ -148,6 +150,9 @@ func TestForwardScanned_AdaptiveResetFileConsumesSignedAuthority(t *testing.T) {
 	}
 	if rec.resetCalls != 1 || rec.EscalationLevel() != 0 || epoch.Load() != 1 {
 		t.Fatalf("authorized reset calls=%d level=%d epoch=%d, want 1/0/1", rec.resetCalls, rec.EscalationLevel(), epoch.Load())
+	}
+	if rec.cancelInFlight {
+		t.Fatal("an adaptive reset must preserve in-flight connections")
 	}
 	if strings.Contains(outBuf.String(), "-32001") || !strings.Contains(logBuf.String(), "result=accepted") {
 		t.Fatalf("authorized reset did not clear airlock: response=%s log=%s", outBuf.String(), logBuf.String())

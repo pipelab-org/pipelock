@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Signing-key directory compatibility
+
+`agents/` and each `agents/<name>` must be real directories. Signature verification now refuses symlinks at those entries, including empty or dangling targets and names present only in `trusted_keys/`. A symlinked keystore root still works.
+
+Before upgrading, inspect these entries and restore any displaced local key directory from a known backup. Preserve the existing keys and permissions. For a name that has only trusted keys, a missing agent directory or a real empty `agents/` directory remains supported. Do not change trusted keys merely to clear the refusal.
+
+This affects `pipelock verify`, `integrity check --verify`, and MCP binary signature verification. The restriction prevents a redirected key directory from silently selecting another same-name trusted key.
+
+
 ## [3.10.0] - 2026-12-31
 
 Pipelock checks agent traffic routed through it for secret leaks, blocked destinations and tool rules you set. Linux containment adds host restrictions when configured. This release improves everyday browsing, receipt handling and how you investigate refused requests.

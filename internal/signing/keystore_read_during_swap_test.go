@@ -136,18 +136,30 @@ func TestResolveVerifyKeyDoesNotUseTrustedKeyWhileDirectoryIsRenamed(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Begin with no published agent. Between the first missing-key read and
+	// the second directory observation, another publisher leaves a recoverable
+	// backup. The reader must not use the same-name trusted key in that window.
+	unpublished := filepath.Join(ks.baseDir, "unpublished")
+	if err := os.Rename(ks.agentDir(testSigner), unpublished); err != nil {
+		t.Fatal(err)
+	}
+	paused := false
 	testPauseAgentAbsence = func(k *Keystore, name string) {
+		paused = true
 		backup := k.agentBackupDir(name)
 		if _, statErr := os.Lstat(backup); statErr == nil {
 			return
 		}
-		if renameErr := os.Rename(k.agentDir(name), backup); renameErr != nil {
+		if renameErr := os.Rename(unpublished, backup); renameErr != nil {
 			t.Errorf("move agent directory aside: %v", renameErr)
 		}
 	}
 	t.Cleanup(func() { testPauseAgentAbsence = nil })
 
 	key, err := ks.ResolveVerifyKey(testSigner)
+	if !paused {
+		t.Fatal("reader never reached the missing-key observation")
+	}
 	if err == nil && (key.Partner == nil || key.Ed25519.Equal(trusted) || !key.Ed25519.Equal(own)) {
 		t.Fatalf("verification selected a trusted or partial key during the rename: %+v", key)
 	}

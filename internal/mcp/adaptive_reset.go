@@ -15,7 +15,7 @@ const resetAuthorityCapacityMetric = "mcp_reset_authority_nonce_capacity"
 // adaptiveResetter clears one adaptive-enforcement session without importing
 // the proxy package into MCP.
 type adaptiveResetter interface {
-	Reset() (prevScore float64, prevLevel int)
+	Reset(cancelInFlight bool) (prevScore float64, prevLevel int)
 }
 
 // consumeAdaptiveResetFile and consumeToolDriftResetFile deliberately share

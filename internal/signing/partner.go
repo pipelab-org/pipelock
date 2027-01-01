@@ -689,7 +689,12 @@ func (k *Keystore) publishTrustedPair(name string, edData, partner []byte) error
 	if err := os.Mkdir(stage, dirPermission); err != nil {
 		return fmt.Errorf("creating trusted pair stage: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stage) }()
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stage)
+		}
+	}()
 	if err := k.validateContainment(stage); err != nil {
 		return fmt.Errorf("trusted pair stage containment check: %w", err)
 	}
@@ -700,6 +705,9 @@ func (k *Keystore) publishTrustedPair(name string, edData, partner []byte) error
 	if err := write(stage, edData, partner); err != nil {
 		return err
 	}
+	// Once published files can move, preserve transaction intent if rollback
+	// itself fails. A later locked reader must recover it before using pins.
+	cleanupStage = false
 	edPath := k.trustedKeyPath(name)
 	partnerPath := k.trustedPartnerPath(name)
 	// Move both published pins aside before either new pin is installed. A
@@ -720,16 +728,22 @@ func (k *Keystore) publishTrustedPair(name string, edData, partner []byte) error
 		}
 		return fmt.Errorf("publishing trusted Ed25519 key: %w", err)
 	}
+	syncDirectory(dir)
+	syncDirectory(stage)
 	if err := os.Rename(filepath.Join(stage, partnerPublicFile), partnerPath); err != nil {
 		if restoreErr := k.recoverTrustedFiles(name); restoreErr != nil {
 			return fmt.Errorf("publishing trusted ML-DSA key: %w", errors.Join(err, restoreErr))
 		}
 		return fmt.Errorf("publishing trusted ML-DSA key: %w", err)
 	}
+	syncDirectory(dir)
+	syncDirectory(stage)
 	// Both pins are already the new pair. Removing the backups can fail without
 	// changing that; the next locked read drops a coherent pair's backups.
 	_ = os.Remove(k.trustedBackupPath(name, trustedPubSuffix))
 	_ = os.Remove(k.trustedBackupPath(name, trustedPartnerSuffix))
+	_ = os.RemoveAll(stage)
+	syncDirectory(dir)
 	return nil
 }
 
@@ -758,6 +772,7 @@ func (k *Keystore) moveTrustedAside(path, backup string) error {
 	if err := os.Rename(path, backup); err != nil {
 		return fmt.Errorf("backing up trusted key: %w", err)
 	}
+	syncDirectory(filepath.Dir(path))
 	return nil
 }
 
@@ -815,9 +830,20 @@ func (k *Keystore) recoverTrustedFiles(name string) error {
 	if err := restoreTrustedFile(partnerBackup, partnerPath); err != nil {
 		return err
 	}
+	// Restoration copies the backups without consuming them. Keep those
+	// backups until the stage is gone, so a second interruption cannot make
+	// restored pins look like a first, incomplete publication.
 	if err := os.RemoveAll(stage); err != nil {
 		return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
 	}
+	syncDirectory(filepath.Dir(stage))
+	if err := removeTrustedPin(edBackup); err != nil {
+		return err
+	}
+	if err := removeTrustedPin(partnerBackup); err != nil {
+		return err
+	}
+	syncDirectory(filepath.Dir(stage))
 	return nil
 }
 
@@ -893,10 +919,11 @@ func restoreTrustedFile(backup, final string) error {
 	} else if err != nil {
 		return err
 	}
-	if err := os.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("removing partial trusted key: %w", err)
+	data, err := securefile.Read(backup, securefile.Options{MaxBytes: pqsig.MaxFileBytes})
+	if err != nil {
+		return fmt.Errorf("reading trusted key backup: %w", err)
 	}
-	if err := os.Rename(backup, final); err != nil {
+	if err := atomicWrite(final, data, 0o600); err != nil {
 		return fmt.Errorf("restoring trusted key: %w", err)
 	}
 	return nil

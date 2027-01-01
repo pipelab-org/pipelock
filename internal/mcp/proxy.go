@@ -814,7 +814,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				auditResetAuthorityDecision(opts.AuditLogger, opts.AdaptiveResetAuthority.Target(), decision)
 				recordResetAuthorityCapacity(m, decision)
 				if decision.Result == ResetAuthorityAccepted {
-					prevScore, prevLevel := r.Reset()
+					prevScore, prevLevel := r.Reset(false)
 					blockAll = false
 					_, _ = fmt.Fprintf(logW,
 						"pipelock: adaptive enforcement reset by operator (score %.1f to 0, level %s to normal)\n",
