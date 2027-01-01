@@ -819,8 +819,16 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			if p.start >= 0 {
 				pStart, pEnd = at.start+p.start, at.start+p.end
 			}
-			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
-			own = own && pieceOwn
+			// A file the piece cuts is scanned whole, on its own. Its findings
+			// are not matches of this piece, so the piece-edge check must not
+			// see them. They are merged back after that check.
+			part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
+			scanStart, scanEnd := pStart, pEnd
+			if len(cut) > 0 {
+				scanStart, scanEnd = -1, -1
+			}
+			r, pieceOwn := scan(ctx, part, scanStart, scanEnd)
+			own = own && pieceOwn && len(cut) == 0
 			result.Incomplete = result.Incomplete || r.Incomplete
 			r = s.dropCutDLPAnchors(r, nil, nil, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
@@ -851,6 +859,11 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				confirmed, wideOwn := scan(ctx, p.wide, wStart, wEnd)
 				own = own && wideOwn
 				r.Matches, r.InformationalMatches = confirmFindings(r, confirmed)
+			}
+			if len(cut) > 0 {
+				r = mergeCutCarrierDLP(r, whole.text, cut, func(c *textCarrier, full string) TextDLPResult {
+					return c.scanDLP(ctx, s, full, asText, asCards, opts)
+				})
 			}
 			result.Matches = append(result.Matches, withoutDecodingLimit(r.Matches)...)
 			result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
@@ -1606,8 +1619,15 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			if p.start >= 0 {
 				pStart, pEnd = at.start+p.start, at.start+p.end
 			}
-			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
-			own = own && pieceOwn
+			// Same as the DLP piece loop: a file this piece cuts is scanned whole.
+			// Piece-edge filtering applies only to the piece text.
+			part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
+			scanStart, scanEnd := pStart, pEnd
+			if len(cut) > 0 {
+				scanStart, scanEnd = -1, -1
+			}
+			r, pieceOwn := scan(ctx, part, scanStart, scanEnd)
+			own = own && pieceOwn && len(cut) == 0
 			r = s.dropCutWordingAnchors(r, nil, nil, func(marker string) ResponseScanResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
@@ -1616,6 +1636,14 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
 			})
 			r = s.dropDisplacedAbsoluteWording(r, p.start, p.end, len(section))
+			if len(cut) > 0 {
+				parts := make([]ResponseScanResult, 0, len(cut)+1)
+				for _, c := range cut {
+					parts = append(parts, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+				}
+				parts = append(parts, r)
+				r = mergeInjectionSections(parts)
+			}
 			limited := isInjectionDecodingLimit(r)
 			if limited {
 				r = foundBeforeLimit(r)

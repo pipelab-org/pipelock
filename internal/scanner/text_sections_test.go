@@ -1481,6 +1481,24 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 			t.Fatalf("readInPieces dropped AnchorStartSecret inside cut 14 KiB ZIP: matches=%v", sectionNames(gotDLP))
 		}
 
+		// The same archive, read for wording. This phrase's view names the file,
+		// so the piece-edge check does not apply to it; the scan must still report it.
+		ws := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Patterns = []config.ResponseScanPattern{{
+				Name: "FileEdge", Regex: `^ANCHOR_START_[0-9]{8}`,
+			}}
+		})
+		fileBody := sectionText{text: dlpText, carriers: new(textCarriers)}
+		fileBody.places()
+		gotFile := ws.scanInjectionSection(WithSectionStops(t.Context()), fileBody, textSection{0, len(dlpText)}, new(sectionCounts), true)
+		keptFile := slices.ContainsFunc(gotFile.Matches, func(m ResponseMatch) bool { return m.PatternName == "FileEdge" })
+		if gotFile.Failed() || gotFile.InspectionIncomplete || !keptFile {
+			t.Fatalf("readInPieces dropped FileEdge inside cut ZIP: err=%q incomplete=%v matches=%+v", gotFile.ScanError, gotFile.InspectionIncomplete, gotFile.Matches)
+		}
+
 		// Wording piece cut-edge beside a clean 14 KiB stored ZIP.
 		var cleanBuf bytes.Buffer
 		czw := zip.NewWriter(&cleanBuf)
