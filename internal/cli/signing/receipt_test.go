@@ -2511,3 +2511,53 @@ func testHexSHA256(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
 	return hex.EncodeToString(sum[:])
 }
+
+func TestVerifyReceiptCmd_ExpiredPostureMLDSA(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsule.GeneratedAt = time.Now().UTC().Add(-48 * time.Hour)
+	capsule.ExpiresAt = capsule.GeneratedAt.Add(24 * time.Hour)
+	// Form the public canonical payload independently of posture's private helper.
+	raw, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	delete(payload, "signature")
+	delete(payload, "signer_key_id")
+	canonical, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsule.Signature = hex.EncodeToString(ed25519.Sign(priv, canonical))
+	if err := posturepkg.VerifyAt(capsule, pub, capsule.GeneratedAt); err != nil {
+		t.Fatalf("invalid fixture: %v", err)
+	}
+	if err := posturepkg.Verify(capsule, pub); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("fixture is not expired: %v", err)
+	}
+	_, pin, partner := testsignedexport.Key(t, signedexport.Posture)
+	path, _, err := posturepkg.WriteProofJSONWithCompanion(t.TempDir(), capsule, partner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--chain", dir, "--key", hex.EncodeToString(pub), "--posture", path, "--posture-key", hex.EncodeToString(pub), "--mldsa-public-key", pin}
+	out, err := runVerifyReceipt(t, args...)
+	if err != nil {
+		t.Fatalf("archived chain rejected: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Ed25519 and ML-DSA-87") || !strings.Contains(out, "Containment: UNKNOWN") {
+		t.Fatalf("missing signature/freshness distinction:\n%s", out)
+	}
+}

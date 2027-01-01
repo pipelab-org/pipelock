@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,6 +116,48 @@ func TestMLDSAFleetReportVerification(t *testing.T) {
 				}
 				return out.String(), err
 			})
+		})
+	}
+}
+
+func TestFleetReportJSONFailures(t *testing.T) {
+	pub, path := writeFleetReportStatement(t, fleetReportStatementWithLimits([]string{fleetLimitL1NoReplay}))
+	wrong, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pin, _ := testsignedexport.Key(t, signedexport.FleetReport)
+	for _, tc := range []struct{ name, path, key, pin string }{
+		{"wrong signer", path, hex.EncodeToString(wrong), ""},
+		{"missing companion", path, hex.EncodeToString(pub), pin},
+		{"missing report", filepath.Join(t.TempDir(), "missing.json"), hex.EncodeToString(pub), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{tc.path, "--fleet-report", "--json", "--key", tc.key}
+			if tc.pin != "" {
+				args = append(args, "--mldsa-public-key", tc.pin)
+			}
+			cmd := VerifyReceiptCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			out := output.String()
+			if err == nil {
+				t.Fatal("invalid report accepted")
+			}
+			var report struct {
+				Valid     bool   `json:"valid"`
+				Error     string `json:"error"`
+				Integrity string `json:"integrity"`
+			}
+			if decodeErr := json.Unmarshal([]byte(out), &report); decodeErr != nil {
+				t.Fatalf("failure is not JSON: %v; output=%q", decodeErr, out)
+			}
+			if report.Valid || report.Error == "" || report.Integrity != "invalid" {
+				t.Fatalf("failure report=%+v", report)
+			}
 		})
 	}
 }

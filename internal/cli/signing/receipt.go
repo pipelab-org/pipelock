@@ -333,7 +333,7 @@ Examples:
 				if err != nil {
 					return err
 				}
-				if err := posture.VerifyAt(pinned.capsule, pinned.key, time.Now().UTC()); err != nil {
+				if err := posture.VerifyAt(pinned.capsule, pinned.key, pinned.capsule.GeneratedAt); err != nil {
 					return err
 				}
 				verifyOpts.Posture.pinned = pinned
@@ -1480,7 +1480,21 @@ type fleetReportVerifyOptions struct {
 	mldsaPin                               string
 }
 
-func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVerifyOptions) error {
+func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVerifyOptions) (retErr error) {
+	reportWritten := false
+	defer func() {
+		if !opts.jsonOutput || retErr == nil || reportWritten {
+			return
+		}
+		report := struct {
+			endproof.Report
+			Valid bool   `json:"valid"`
+			Error string `json:"error"`
+		}{Report: endproof.New(false, "fleet-report"), Error: retErr.Error()}
+		if err := json.NewEncoder(out).Encode(report); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("write JSON report: %w", err))
+		}
+	}()
 	data, err := readOperatorFile(path)
 	if err != nil {
 		return fmt.Errorf("reading fleet receipt: %w", err)
@@ -1521,6 +1535,7 @@ func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVe
 			PayloadSHA256     string `json:"payload_sha256"`
 			ReportID          string `json:"report_id"`
 		}{endProof, result.SignerKeyID, !result.Unpinned, signaturesChecked, result.PayloadSHA256, result.Statement.Predicate.ReportID}
+		reportWritten = true
 		if err := json.NewEncoder(out).Encode(report); err != nil {
 			return err
 		}

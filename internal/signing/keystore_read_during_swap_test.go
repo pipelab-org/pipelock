@@ -119,9 +119,9 @@ func TestReadDuringDirectoryRenameDoesNotReportDamage(t *testing.T) {
 }
 
 func TestKeystoreRootSymlinkStillGenerates(t *testing.T) {
-	real := t.TempDir()
+	realDir := t.TempDir()
 	link := filepath.Join(t.TempDir(), "pipelock")
-	if err := os.Symlink(real, link); err != nil {
+	if err := os.Symlink(realDir, link); err != nil {
 		t.Fatal(err)
 	}
 	ks := NewKeystore(link)

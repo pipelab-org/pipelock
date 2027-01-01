@@ -525,8 +525,12 @@ func isSignatureFile(path string) bool {
 }
 
 func isPartnerSignatureFile(path string) bool {
-	data, err := securefile.Read(path, securefile.Options{MaxBytes: pqsig.MaxFileBytes, RejectSymlink: true})
-	return err == nil && pqsig.ValidateFile(data) == nil
+	data, err := securefile.Read(path, securefile.Options{MaxBytes: int64(pqsig.SignatureLineSize + 1), RejectSymlink: true})
+	if err != nil {
+		return false
+	}
+	line := strings.TrimSuffix(string(data), "\n")
+	return len(line) == pqsig.SignatureLineSize && pqsig.ValidateLine(line) == nil
 }
 
 func pluralFile(n int) string {

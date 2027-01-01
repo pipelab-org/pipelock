@@ -338,6 +338,9 @@ func TestIntegrity_PartnerSidecarBoundaries(t *testing.T) {
 		{"valid", good, true},
 		{"empty", nil, false},
 		{"malformed", []byte("not a signature"), false},
+		{"foreign algorithm", []byte("x:" + strings.Repeat("0", 64) + ":" + base64.StdEncoding.EncodeToString([]byte("unmonitored content")) + "\n"), false},
+		{"leading padding", append([]byte("\v"), good...), false},
+		{"trailing padding", append(slices.Clone(good), '\f'), false},
 		{"oversize", append(bytes.Repeat([]byte(" "), pqsig.MaxFileBytes), good...), false},
 		{"duplicate", append(slices.Clone(good), good...), false},
 	} {
