@@ -251,6 +251,9 @@ func BenchmarkSectionsWithCopies(b *testing.B) {
 // section cuts are decoded just like main, without false-positively refusing clean
 // 17-layer percent fillers.
 func TestSectionsSeeAcrossDeepPercentAndDotGaps(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, nil)
 	r := sectionRandom(606)
 	left, right := sectionProse(r, 80<<10), sectionProse(r, 80<<10)
@@ -326,6 +329,9 @@ func TestSectionsSeeWordingTheHTMLViewJoins(t *testing.T) {
 // Long single HTML comments, concealed script elements, and long UTF-7 shifted runs
 // across section cuts still find split wording phrases.
 func TestSectionsSeeWordingAcrossLongCommentAndUTF7(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
@@ -362,6 +368,9 @@ func TestSectionsSeeWordingAcrossLongCommentAndUTF7(t *testing.T) {
 // constructs misaligned to block boundaries, closing-tag lookalikes, encoded HTML
 // comments/scripts, and non-repeating base64/hex space fillers match whole-text scan.
 func TestSectionsSeeAcrossDeepEntitiesClusteredMarkupAndEncodedSpaces(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
 		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
@@ -383,10 +392,6 @@ func TestSectionsSeeAcrossDeepEntitiesClusteredMarkupAndEncodedSpaces(t *testing
 			t.Fatalf("injection missed wording across 12-layer &amp; filler")
 		}
 	})
-
-	if raceEnabled {
-		return // one case shows what runs side by side
-	}
 
 	t.Run("valid 16-pass HTML entity filler stays clean", func(t *testing.T) {
 		u1 := "&" + strings.Repeat("amp;", 15) + "#32;"

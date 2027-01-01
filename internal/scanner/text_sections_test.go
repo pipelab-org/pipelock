@@ -342,6 +342,9 @@ func TestSectionsMatchRulesThatSpanText(t *testing.T) {
 
 // The cut of a section is not the start or the end of the text, nor of a line.
 func TestSectionsKeepAnchors(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	r := sectionRandom(109)
 	var words strings.Builder // so that a rule matches beside every cut
 	for words.Len() < 140<<10 {
@@ -371,9 +374,6 @@ func TestSectionsKeepAnchors(t *testing.T) {
 		"start of a line":   {"z " + words.String() + "\n  j " + words.String() + " z", nil, []string{line}},
 		"beside dense text": {"z " + words.String()[:3<<10] + sectionDense() + words.String()[:3<<10] + " z", nil, []string{line}}, // which ends a line
 	} {
-		if raceEnabled && (name == "beside dense text" || name == "end of text") {
-			continue
-		}
 		if whole := s.ScanTextForDLP(t.Context(), tc.text); !limitedByDecoding(whole) && !slices.Equal(sectionNames(whole), tc.secrets) {
 			t.Fatalf("%s: the whole text gives %v", name, sectionNames(whole))
 		}
@@ -406,6 +406,9 @@ func TestNeedsAnchor(t *testing.T) {
 
 // A rule can match for longer than a section sees, whatever it repeats.
 func TestSectionsMatchLongRepeats(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	r := sectionRandom(110)
 	for name, tc := range map[string]struct {
 		expression string
