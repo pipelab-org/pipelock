@@ -92,20 +92,22 @@ func TestRatifyReceiptFailurePreservesCandidate(t *testing.T) {
 	dir := t.TempDir()
 	candidate := writeCandidateEnvelope(t, dir, testRatifyContract())
 	before := mustReadTestFile(t, candidate)
-	receiptPath := unwritableReceiptPath(t)
+	receiptPath := filepath.Join(dir, "receipts.jsonl")
 
 	err := runRatify(learnTestCommand("e\nc\n"), ratifyFlags{
 		candidatePath: candidate,
 		outPath:       candidate,
 		receiptOut:    receiptPath,
+		receiptSync:   denyReceiptOpen(t, receiptPath),
 		interactive:   true,
 		deterministic: true,
 	})
-	if err == nil || !strings.Contains(err.Error(), "open lifecycle receipts") {
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "open lifecycle receipts") {
 		t.Fatalf("runRatify err = %v, want receipt open failure", err)
 	}
 	assertFileBytes(t, candidate, before)
 	assertNoStagingFiles(t, dir, filepath.Base(candidate))
+	assertPathAbsent(t, receiptPath)
 }
 
 func TestRatifyMissingSigningKeysDoesNotPublishCandidate(t *testing.T) {
@@ -263,7 +265,7 @@ func TestForgetReceiptFailureDoesNotPublishReducedCandidate(t *testing.T) {
 	dir := t.TempDir()
 	candidate := writeCandidateEnvelope(t, dir, testRatifyContract())
 	before := mustReadTestFile(t, candidate)
-	receiptPath := unwritableReceiptPath(t)
+	receiptPath := filepath.Join(dir, "receipts.jsonl")
 
 	out := filepath.Join(dir, "forgotten.yaml")
 	err := runForget(learnTestCommand(""), forgetFlags{
@@ -273,14 +275,17 @@ func TestForgetReceiptFailureDoesNotPublishReducedCandidate(t *testing.T) {
 		outPath:       out,
 		tombstoneDir:  filepath.Join(dir, "tombstones"),
 		receiptOut:    receiptPath,
+		receiptSync:   denyReceiptOpen(t, receiptPath),
 		deterministic: true,
 	})
-	if err == nil || !strings.Contains(err.Error(), "open lifecycle receipts") {
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "open lifecycle receipts") {
 		t.Fatalf("runForget err = %v, want receipt open failure", err)
 	}
 	assertFileBytes(t, candidate, before)
 	assertPathAbsent(t, out)
 	assertNoStagingFiles(t, dir, filepath.Base(candidate))
+	assertNoStagingFiles(t, dir, filepath.Base(out))
+	assertPathAbsent(t, receiptPath)
 }
 
 func TestLifecycleTrustFailuresDoNotCreateActiveState(t *testing.T) {
@@ -560,14 +565,15 @@ func assertRejectedTerminalReceipt(t *testing.T, path string, kind contractrecei
 	}
 }
 
-func unwritableReceiptPath(t *testing.T) string {
+func denyReceiptOpen(t *testing.T, wantPath string) lifecycleReceiptSync {
 	t.Helper()
-	const path = "/proc/self/status"
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		t.Skipf("kernel status file unavailable: %v", err)
-	}
-	return path
+	return lifecycleReceiptSync{open: func(path string, flag int, mode os.FileMode) (*os.File, error) {
+		t.Helper()
+		if path != wantPath || flag != os.O_CREATE|os.O_APPEND|os.O_RDWR || mode != 0o600 {
+			t.Fatalf("open receipt (%q, %#x, %#o), want append on %q", path, flag, mode, wantPath)
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+	}}
 }
 
 func assertNoStagingFiles(t *testing.T, dir, base string) {

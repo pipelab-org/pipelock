@@ -653,6 +653,7 @@ func prepareLifecycleReceiptPath(path string, syncDir func(string) error) (strin
 }
 
 type lifecycleReceiptSync struct {
+	open func(string, int, os.FileMode) (*os.File, error)
 	file func(*os.File) error
 	dir  func(string) error
 }
@@ -672,7 +673,11 @@ func appendLifecycleReceiptsWithSync(path string, syncReceipt lifecycleReceiptSy
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Clean(clean), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	open := syncReceipt.open
+	if open == nil {
+		open = os.OpenFile
+	}
+	f, err := open(filepath.Clean(clean), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open lifecycle receipts: %w", err)
 	}

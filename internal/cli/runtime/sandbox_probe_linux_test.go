@@ -10,13 +10,12 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -37,13 +36,7 @@ func skipChildWithoutSandboxLaunch(t *testing.T) {
 	if caps := sandbox.Detect(); !caps.UserNamespaces {
 		reason = "user namespaces unavailable"
 	} else {
-		// Unix socket paths are short; t.TempDir can exceed the limit.
-		sockDir, err := os.MkdirTemp("", "plprobe")
-		if err != nil {
-			t.Fatalf("probe socket dir: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath := filepath.Join(sockDir, "bridge.sock")
+		sockPath := testsocket.Path(t, "bridge.sock")
 		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
 		if err != nil {
 			t.Fatalf("probe bridge listener: %v", err)

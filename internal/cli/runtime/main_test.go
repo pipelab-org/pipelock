@@ -9,6 +9,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/testposture"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // TestMain isolates this package's tests from the host's containment posture
@@ -26,13 +27,21 @@ func TestMain(m *testing.M) {
 		return
 	}
 
+	shortTmpCleanup, err := testsocket.EnsureShortTempDir()
+	if err != nil {
+		shortTmpCleanup()
+		panic(err)
+	}
+
 	cleanup, err := testposture.PinAbsent()
 	if err != nil {
 		cleanup()
+		shortTmpCleanup()
 		panic(err)
 	}
 
 	code := m.Run()
 	cleanup()
+	shortTmpCleanup()
 	os.Exit(code)
 }

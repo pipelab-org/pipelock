@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 const (
@@ -456,7 +457,7 @@ func TestDoorwaySocketPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix socket pathname inspection requires a Unix host")
 	}
-	path := filepath.Join(t.TempDir(), "doorway.sock")
+	path := testsocket.Path(t, "doorway.sock")
 	var lc net.ListenConfig
 	listener, err := lc.Listen(context.Background(), "unix", path)
 	if err != nil {

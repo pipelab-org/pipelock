@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // ---------------------------------------------------------------------------
@@ -584,8 +585,7 @@ func TestCovPubProbePublishedSocketAccess(t *testing.T) {
 	})
 
 	t.Run("lookupUser error", func(t *testing.T) {
-		dir := shortSocketDir(t, "sock.sock")
-		path := filepath.Join(dir, "sock.sock")
+		path := testsocket.Path(t, "sock.sock")
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
