@@ -1509,14 +1509,18 @@ func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVe
 	}
 	endProof := result.EndProof
 	if opts.jsonOutput {
+		var signaturesChecked string
+		if mldsaID != "" {
+			signaturesChecked = signedexport.Checked(mldsaID)
+		}
 		report := struct {
 			endproof.Report
 			SignerKeyID       string `json:"signer_key_id"`
 			SignerPinned      bool   `json:"signer_pinned"`
-			SignaturesChecked string `json:"signatures_checked"`
+			SignaturesChecked string `json:"signatures_checked,omitempty"`
 			PayloadSHA256     string `json:"payload_sha256"`
 			ReportID          string `json:"report_id"`
-		}{endProof, result.SignerKeyID, !result.Unpinned, signedexport.Checked(mldsaID), result.PayloadSHA256, result.Statement.Predicate.ReportID}
+		}{endProof, result.SignerKeyID, !result.Unpinned, signaturesChecked, result.PayloadSHA256, result.Statement.Predicate.ReportID}
 		if err := json.NewEncoder(out).Encode(report); err != nil {
 			return err
 		}

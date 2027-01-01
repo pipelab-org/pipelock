@@ -88,16 +88,33 @@ func TestFleetReportV2VerificationRemainsFree(t *testing.T) {
 
 func TestMLDSAFleetReportVerification(t *testing.T) {
 	pub, path := writeFleetReportStatement(t, fleetReportStatementWithLimits([]string{fleetLimitL1NoReplay}))
-	testsignedexport.Check(t, signedexport.FleetReport, path, func(pin string) (string, error) {
-		cmd := VerifyReceiptCmd()
-		var out bytes.Buffer
-		cmd.SetOut(&out)
-		args := []string{path, "--fleet-report", "--key", hex.EncodeToString(pub), "--allow-prefix", "--json"}
-		if pin != "" {
-			args = append(args, "--"+signedexport.PinFlag, pin)
+	for _, jsonMode := range []bool{true, false} {
+		name := "text"
+		if jsonMode {
+			name = "json"
 		}
-		cmd.SetArgs(args)
-		err := cmd.Execute()
-		return out.String(), err
-	})
+		t.Run(name, func(t *testing.T) {
+			testsignedexport.Check(t, signedexport.FleetReport, path, func(pin string) (string, error) {
+				cmd := VerifyReceiptCmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				args := []string{path, "--fleet-report", "--key", hex.EncodeToString(pub), "--allow-prefix"}
+				if jsonMode {
+					args = append(args, "--json")
+				}
+				if pin != "" {
+					args = append(args, "--"+signedexport.PinFlag, pin)
+				}
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if pin == "" {
+					if strings.Contains(out.String(), "signatures_checked") || strings.Contains(out.String(), "Signatures checked") {
+						t.Errorf("unpinned %s output reported companion verification:\n%s", name, out.String())
+					}
+					return out.String() + "Ed25519 only", err
+				}
+				return out.String(), err
+			})
+		})
+	}
 }

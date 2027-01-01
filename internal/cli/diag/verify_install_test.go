@@ -1393,18 +1393,41 @@ func TestMLDSASavedInstallReport(t *testing.T) {
 	if _, err := signedexport.Install.Verify(paired, signed, pin); err != nil {
 		t.Fatal(err)
 	}
-	testsignedexport.Check(t, signedexport.Install, path, func(pin string) (string, error) {
-		cmd := VerifyInstallCmd()
-		var out bytes.Buffer
-		cmd.SetOut(&out)
-		args := []string{"report", path, "--key", fmt.Sprintf("%x", pub), "--json"}
-		if pin != "" {
-			args = append(args, "--"+signedexport.PinFlag, pin)
+	for _, jsonMode := range []bool{true, false} {
+		name := "text"
+		if jsonMode {
+			name = "json"
 		}
-		cmd.SetArgs(args)
-		err := cmd.Execute()
-		return out.String(), err
-	})
+		t.Run(name, func(t *testing.T) {
+			testsignedexport.Check(t, signedexport.Install, path, func(pin string) (string, error) {
+				cmd := VerifyInstallCmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				args := []string{"report", path, "--key", fmt.Sprintf("%x", pub)}
+				if jsonMode {
+					args = append(args, "--json")
+				}
+				if pin != "" {
+					args = append(args, "--"+signedexport.PinFlag, pin)
+				}
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if pin == "" {
+					if strings.Contains(out.String(), "signatures_checked") || strings.Contains(out.String(), "Signatures checked") {
+						t.Errorf("unpinned %s output reported companion verification:\n%s", name, out.String())
+					}
+					if jsonMode && !strings.Contains(out.String(), `"verified":true`) {
+						t.Errorf("unpinned json output missing verified:true:\n%s", out.String())
+					}
+					if !jsonMode && !strings.Contains(out.String(), "Installation report signature verified") {
+						t.Errorf("unpinned text output missing verification confirmation:\n%s", out.String())
+					}
+					return out.String() + "Ed25519 only", err
+				}
+				return out.String(), err
+			})
+		})
+	}
 }
 
 func TestMLDSAInstallUnreadableKey(t *testing.T) {

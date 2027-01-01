@@ -46,14 +46,24 @@ func verifyInstallReportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			checked := signedexport.Checked(mldsaID)
+			var checked string
+			if mldsaID != "" {
+				checked = signedexport.Checked(mldsaID)
+			}
 			if jsonOutput {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
-					SignaturesChecked string `json:"signatures_checked"`
-				}{SignaturesChecked: checked})
+					Verified          bool   `json:"verified"`
+					SignaturesChecked string `json:"signatures_checked,omitempty"`
+				}{Verified: true, SignaturesChecked: checked})
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Signatures checked: %s\n", checked)
-			return err
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Installation report signature verified"); err != nil {
+				return err
+			}
+			if checked != "" {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Signatures checked: %s\n", checked)
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&key, "key", "", "trusted Ed25519 public key in hex or a public key file")
