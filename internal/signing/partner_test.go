@@ -448,10 +448,10 @@ func TestPrivateKeyOnlyDoesNotUseTrustedKey(t *testing.T) {
 }
 
 // An interrupted replacement leaves the coherent pair in the backup directory
-// and a partial active directory. The next read, keygen, or partner add
+// and an empty active directory. The next read, keygen, or partner add
 // recovers that pair before a missing-half error can apply.
 func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
-	plantPartial := func(t *testing.T, ks *Keystore) []byte {
+	plantInterrupted := func(t *testing.T, ks *Keystore) []byte {
 		t.Helper()
 		pubBefore, err := os.ReadFile(filepath.Clean(ks.PublicKeyPath(testSigner)))
 		if err != nil {
@@ -461,13 +461,6 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := os.Mkdir(ks.agentDir(testSigner), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		partial, err := os.ReadFile(filepath.Clean(filepath.Join(ks.agentBackupDir(testSigner), publicKeyFile)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(ks.PublicKeyPath(testSigner), partial, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return pubBefore
@@ -485,7 +478,7 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 
 	t.Run("read", func(t *testing.T) {
 		ks := partnerStore(t)
-		pubBefore := plantPartial(t, ks)
+		pubBefore := plantInterrupted(t, ks)
 		if _, err := ks.LoadPublicKey(testSigner); err != nil {
 			t.Fatalf("LoadPublicKey during pending backup: %v", err)
 		}
@@ -497,7 +490,7 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 
 	t.Run("add partner", func(t *testing.T) {
 		ks := partnerStore(t)
-		pubBefore := plantPartial(t, ks)
+		pubBefore := plantInterrupted(t, ks)
 		created, err := ks.AddPartner(testSigner)
 		if err != nil || !created {
 			t.Fatalf("AddPartner during pending backup = %v, %v", created, err)
@@ -526,7 +519,7 @@ func TestPendingBackupRecoversBeforeHalfErrors(t *testing.T) {
 
 	t.Run("generate", func(t *testing.T) {
 		ks := partnerStore(t)
-		pubBefore := plantPartial(t, ks)
+		pubBefore := plantInterrupted(t, ks)
 		if _, err := ks.GenerateAgentWithPartner(testSigner); err == nil || !strings.Contains(err.Error(), "use --force to overwrite") {
 			t.Fatalf("GenerateAgentWithPartner during pending backup = %v", err)
 		}

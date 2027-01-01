@@ -21,8 +21,18 @@ import (
 )
 
 func withAgentLock(path string, fn func() error) error {
+	return withFlock(path, unix.O_RDWR|unix.O_CREAT, unix.LOCK_EX, fn)
+}
+
+// withAgentReadLock excludes publishers without writing. It needs an existing
+// lock file that the caller can read, and works on a read-only mount.
+func withAgentReadLock(path string, fn func() error) error {
+	return withFlock(path, unix.O_RDONLY|unix.O_NONBLOCK, unix.LOCK_SH, fn)
+}
+
+func withFlock(path string, flags, how int, fn func() error) error {
 	clean := filepath.Clean(path)
-	fd, err := unix.Open(clean, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	fd, err := unix.Open(clean, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("opening agent key lock: %w", err)
 	}
@@ -36,10 +46,12 @@ func withAgentLock(path string, fn func() error) error {
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fmt.Errorf("agent key lock is not a regular file")
 	}
-	if err := unix.Fchmod(fd, 0o600); err != nil {
-		return fmt.Errorf("securing agent key lock: %w", err)
+	if how == unix.LOCK_EX {
+		if err := unix.Fchmod(fd, 0o600); err != nil {
+			return fmt.Errorf("securing agent key lock: %w", err)
+		}
 	}
-	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+	if err := unix.Flock(fd, how); err != nil {
 		return fmt.Errorf("acquiring agent key lock: %w", err)
 	}
 	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()

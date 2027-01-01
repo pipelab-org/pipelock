@@ -199,6 +199,33 @@ func TestForwardScanned_AdaptiveResetAuthorityFailuresKeepAirlock(t *testing.T) 
 	})
 }
 
+// A recorder that can't be reset must say so. Ignoring the operator's file
+// without a word makes a wiring mistake look like a rejected delegation.
+func TestForwardScanned_AdaptiveResetReportsUnsupportedRecorder(t *testing.T) {
+	sc := newAdaptiveTestScanner()
+	defer sc.Close()
+	authority, privateKey := newAdaptiveResetAuthority(t)
+	resetPath := filepath.Join(t.TempDir(), "reset")
+	writeAdaptiveResetDelegation(t, resetPath, privateKey, authority, ResetKindAdaptive, 0, strings.Repeat("a", 32))
+	var epoch atomic.Uint64
+	opts := buildTestOpts(sc, withRec(&mockRecorder{level: 3}), withAdaptive(blockAllCriticalCfg()), withResetFile(resetPath))
+	opts.AdaptiveResetAuthority, opts.AdaptiveResetEpoch = authority, &epoch
+	input := makeResponse(1, "clean safe content") + "\n" + makeResponse(2, "clean safe content") + "\n"
+	var outBuf, logBuf bytes.Buffer
+	if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(input)), transport.NewStdioWriter(&outBuf), &logBuf, nil, opts); err != nil {
+		t.Fatalf("ForwardScanned: %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "adaptive reset file ignored"); got != 1 {
+		t.Fatalf("unsupported reset was reported %d times, want once: %s", got, logBuf.String())
+	}
+	if epoch.Load() != 0 || strings.Count(outBuf.String(), "-32001") != 2 {
+		t.Fatalf("unsupported reset changed enforcement: epoch=%d response=%s", epoch.Load(), outBuf.String())
+	}
+	if _, err := os.Stat(resetPath); err != nil {
+		t.Fatalf("unsupported reset consumed the operator's file: %v", err)
+	}
+}
+
 func TestForwardScanned_AdaptiveResetNonceCapacityFailsClosedAndCounts(t *testing.T) {
 	sc := newAdaptiveTestScanner()
 	defer sc.Close()

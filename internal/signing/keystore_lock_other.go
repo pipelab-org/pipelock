@@ -25,3 +25,8 @@ var ErrUnsupportedAgentLock = errors.New("agent key locking is unsupported on th
 func withAgentLock(_ string, _ func() error) error {
 	return ErrUnsupportedAgentLock
 }
+
+// withAgentReadLock fails closed for the same reason.
+func withAgentReadLock(_ string, _ func() error) error {
+	return ErrUnsupportedAgentLock
+}

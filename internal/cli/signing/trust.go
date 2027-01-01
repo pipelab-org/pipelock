@@ -22,7 +22,8 @@ func TrustCmd() *cobra.Command {
 		Long: `Copies an agent's Ed25519 public key into the trusted keystore
 (~/.pipelock/trusted_keys/<name>.pub). The key is validated before storing.
 
-With --mldsa-key, both signatures are required from that agent from then on.
+With --mldsa-key, both keys are stored in that file, and both signatures are
+required from that agent from then on.
 
 After trusting, you can verify that agent's signatures with 'pipelock verify'.
 

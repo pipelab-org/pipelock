@@ -564,6 +564,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	provenanceCfg := opts.provenanceCfg()
 	respScanOpts := opts.responseScanOptions()
 	resetFile := opts.AdaptiveResetFile
+	resetter, canReset := rec.(adaptiveResetter)
+	if resetFile != "" && rec != nil && !canReset {
+		_, _ = fmt.Fprintln(logW, "pipelock: adaptive reset file ignored: this session's enforcement state can't be reset")
+	}
 	taintOpts := opts
 	taintOpts.TaintCfg = opts.taintCfg()
 	taintOpts.TaintCfgFn = nil
@@ -808,18 +812,16 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// A signed operator delegation is the only path that clears a stdio
 		// airlock. A malformed, expired, replayed, or absent authority leaves
 		// the existing escalation in place.
-		if resetFile != "" && rec != nil && opts.AdaptiveResetAuthority != nil && opts.AdaptiveResetEpoch != nil {
-			if r, ok := rec.(adaptiveResetter); ok {
-				decision := consumeAdaptiveResetFile(resetFile, opts.AdaptiveResetAuthority, opts.AdaptiveResetEpoch, logW)
-				auditResetAuthorityDecision(opts.AuditLogger, opts.AdaptiveResetAuthority.Target(), decision)
-				recordResetAuthorityCapacity(m, decision)
-				if decision.Result == ResetAuthorityAccepted {
-					prevScore, prevLevel := r.Reset(false)
-					blockAll = false
-					_, _ = fmt.Fprintf(logW,
-						"pipelock: adaptive enforcement reset by operator (score %.1f to 0, level %s to normal)\n",
-						prevScore, session.EscalationLabel(prevLevel))
-				}
+		if resetFile != "" && canReset && opts.AdaptiveResetAuthority != nil && opts.AdaptiveResetEpoch != nil {
+			decision := consumeAdaptiveResetFile(resetFile, opts.AdaptiveResetAuthority, opts.AdaptiveResetEpoch, logW)
+			auditResetAuthorityDecision(opts.AuditLogger, opts.AdaptiveResetAuthority.Target(), decision)
+			recordResetAuthorityCapacity(m, decision)
+			if decision.Result == ResetAuthorityAccepted {
+				prevScore, prevLevel := resetter.Reset(false)
+				blockAll = false
+				_, _ = fmt.Fprintf(logW,
+					"pipelock: adaptive enforcement reset by operator (score %.1f to 0, level %s to normal)\n",
+					prevScore, session.EscalationLabel(prevLevel))
 			}
 		}
 
