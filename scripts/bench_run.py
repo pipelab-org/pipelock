@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+SampleCounts = dict[tuple[str, str], Counter[int]]
 
 
 class RunError(ValueError):
@@ -61,11 +65,149 @@ def validate_inputs(baseline: dict, current: dict) -> None:
             raise RunError(f"missing Go environment input: {key}")
 
 
-def output_metadata(path: Path) -> dict:
+_PROCS_SUFFIX = re.compile(r"(.+)-([2-9][0-9]*|1[0-9]+)")
+
+
+def _split_goflags(raw: str) -> list[str] | None:
+    """Split GOFLAGS matching Go's cmd/internal/quoted.Split rules."""
+    args: list[str] = []
+    idx, length = 0, len(raw)
+    space = " \t\n\r"
+    while idx < length:
+        while idx < length and raw[idx] in space:
+            idx += 1
+        if idx >= length:
+            break
+        if raw[idx] in ("'", '"'):
+            quote = raw[idx]
+            idx += 1
+            start = idx
+            while idx < length and raw[idx] != quote:
+                idx += 1
+            if idx >= length:
+                return None
+            args.append(raw[start:idx])
+            idx += 1
+            continue
+        start = idx
+        while idx < length and raw[idx] not in space:
+            idx += 1
+        args.append(raw[start:idx])
+    return args
+
+
+def _parse_flag_token(arg: str) -> tuple[str, bool, str]:
+    """Parse a Go flag token (-name, --name, -name=val, --name=val)."""
+    if not arg.startswith("-") or arg in ("-", "--"):
+        return "", False, ""
+    stripped = arg[2:] if arg.startswith("--") else arg[1:]
+    if not stripped or stripped.startswith("-"):
+        return "", False, ""
+    if "=" in stripped:
+        name, _, val = stripped.partition("=")
+        return name, True, val
+    return stripped, False, ""
+
+
+def _extract_cpu_list(args: list[str] | None) -> list[int] | None:
+    """Return the last valid -cpu / --cpu / -test.cpu / --test.cpu list from Go args."""
+    if not args:
+        return None
+    cpu_values: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            break
+        name, has_eq, val = _parse_flag_token(arg)
+        if name in ("cpu", "test.cpu"):
+            if has_eq:
+                cpu_values.append(val)
+            elif idx + 1 < len(args):
+                cpu_values.append(args[idx + 1])
+                idx += 1
+        idx += 1
+    if not cpu_values:
+        return None
+    procs: list[int] = []
+    for raw in cpu_values[-1].split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if not re.fullmatch(r"[+-]?[0-9]+", raw):
+            return None
+        val_int = int(raw)
+        if val_int <= 0:
+            return None
+        procs.append(val_int)
+    return procs or None
+
+
+def _command_cpu_list(command: list[str] | None, goflags: str = "") -> list[int] | None:
+    """Resolve effective CPU list: CLI -cpu overrides GOFLAGS -cpu, then single-CPU defaults."""
+    cli_cpus = _extract_cpu_list(command)
+    if cli_cpus is not None:
+        return cli_cpus
+    if goflags:
+        goflag_cpus = _extract_cpu_list(_split_goflags(goflags))
+        if goflag_cpus is not None:
+            return goflag_cpus
+    env_procs = os.environ.get("GOMAXPROCS", "").strip()
+    if env_procs:
+        return [1] if env_procs.isdecimal() and int(env_procs) == 1 else None
+    try:
+        if len(os.sched_getaffinity(0)) == 1:
+            return [1]
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _deconvolve_cpu_samples(raw_names: list[str], cpu_list: list[int]) -> tuple[dict[str, Counter[int]], list[str]]:
+    """Recover exact (benchmark, procs) counts under multi-CPU -cpu=... lists.
+
+    Go runs every benchmark once per entry in cpu_list, appending "" for procs==1
+    and f"-{p}" for procs>=2. Peeling from the lexicographically greatest longest
+    remaining string uniquely inverts this even when names collide (e.g. v and v-2
+    under -cpu=1,2). Any leftover rows are returned so validation fails closed.
+    """
+    rem = Counter(raw_names)
+    cpu_counts = Counter(cpu_list)
+    suffix = {p: ("" if p == 1 else f"-{p}") for p in cpu_counts}
+    top_p = max(cpu_counts, key=lambda p: (len(suffix[p]), suffix[p]))
+    top_suf = suffix[top_p]
+    recovered: dict[str, Counter[int]] = {}
+    while rem:
+        x_top = max(rem, key=lambda s: (len(s), s))
+        if top_suf and not x_top.endswith(top_suf):
+            break
+        base_name = x_top[:-len(top_suf)] if top_suf else x_top
+        if not base_name or rem[x_top] % cpu_counts[top_p] != 0:
+            break
+        k = rem[x_top] // cpu_counts[top_p]
+        if k <= 0 or any(rem[base_name + suffix[p]] < k * mult for p, mult in cpu_counts.items()):
+            break
+        entry = recovered.setdefault(base_name, Counter())
+        for p, mult in cpu_counts.items():
+            key = base_name + suffix[p]
+            rem[key] -= k * mult
+            if rem[key] == 0:
+                del rem[key]
+            entry[p] += k * mult
+    leftovers = [name for name, n in rem.items() for _ in range(n)]
+    return recovered, leftovers
+
+
+def _benchmark_path_pattern(names) -> str:
+    """Build a Go -bench/-skip pattern alternating exact whole sub-benchmark paths."""
+    return "|".join("/".join(f"^{re.escape(part)}$" for part in name.split("/")) for name in names)
+
+
+def output_metadata(path: Path, *, cpu_list: list[int] | None = None) -> dict:
     # Go's benchmark format repeats these headers for each package. Only complete
     # ns/op rows count; progress lines and benchmark log output aren't samples.
     headers: dict[str, set[str]] = {key: set() for key in ("goos", "goarch", "cpu")}
-    processors: dict[tuple[str, str], set[int]] = {}
+    raw_samples: list[tuple[str, str]] = []
     package = ""
     for line in path.read_text().splitlines():
         key, separator, value = line.partition(": ")
@@ -86,10 +228,7 @@ def output_metadata(path: Path) -> dict:
             raise RunError("invalid benchmark ns/op sample")
         if not package:
             raise RunError("benchmark sample has no package header")
-        match = re.fullmatch(r"(.+)-([0-9]+)", fields[0])
-        # testing prints no suffix for GOMAXPROCS=1; otherwise it appends -N.
-        name, procs = (match[1], int(match[2])) if match else (fields[0], 1)
-        processors.setdefault((package, name), set()).add(procs)
+        raw_samples.append((package, fields[0]))
     for key, values in headers.items():
         # testing/benchmark.go omits cpu when sysinfo.CPUName() is empty.
         # An explicitly empty header is still invalid, unlike an absent one.
@@ -97,24 +236,83 @@ def output_metadata(path: Path) -> dict:
             continue
         if len(values) != 1 or not next(iter(values)):
             raise RunError(f"missing or inconsistent benchmark header: {key}")
-    if not processors:
+    if not raw_samples:
         raise RunError("no benchmark samples captured")
-    return {**{key: next(iter(value), "") for key, value in headers.items()}, "processors": processors}
+    # Go's testing.benchmarkName omits -<procs> when procs == 1 and otherwise
+    # appends -N for N >= 2 (never -0, -1, or leading-zero -0N). In a uniform
+    # invocation without -cpu=, if any sample lacks a >=2 suffix then procs == 1.
+    allowed_procs = set(cpu_list) if cpu_list is not None else None
+    counts: SampleCounts = {}
+    if cpu_list is not None and len(cpu_list) > 1:
+        by_pkg: dict[str, list[str]] = {}
+        for pkg, raw_name in raw_samples:
+            by_pkg.setdefault(pkg, []).append(raw_name)
+        for pkg, pkg_rows in by_pkg.items():
+            recovered, leftovers = _deconvolve_cpu_samples(pkg_rows, cpu_list)
+            if leftovers:
+                raise RunError(f"incomplete or unexpected multi-CPU benchmark sample count in {pkg}: {leftovers[0]}")
+            for name, procs_counts in recovered.items():
+                counts.setdefault((pkg, name), Counter()).update(procs_counts)
+    else:
+        strip_ge2 = (
+            any(p >= 2 for p in allowed_procs)
+            if allowed_procs is not None
+            else all(_PROCS_SUFFIX.fullmatch(raw_name) for _, raw_name in raw_samples)
+        )
+        for pkg, raw_name in raw_samples:
+            match = _PROCS_SUFFIX.fullmatch(raw_name) if strip_ge2 else None
+            if match and (allowed_procs is None or int(match[2]) in allowed_procs):
+                name, procs = match[1], int(match[2])
+            else:
+                name, procs = raw_name, 1
+            counts.setdefault((pkg, name), Counter())[procs] += 1
+    return {**{key: next(iter(value), "") for key, value in headers.items()}, "counts": counts}
 
 
-def validate_outputs(baseline: Path, current: Path, inputs: dict) -> None:
-    base, cur = output_metadata(baseline), output_metadata(current)
+def validate_outputs(
+    baseline: Path, current: Path, inputs: dict, *, count: int = 1,
+    candidate_exact: bool = False, require_all_baseline: bool = True,
+    expected_candidate: SampleCounts | None = None,
+    cpu_list: list[int] | None = None,
+) -> tuple[SampleCounts, SampleCounts]:
+    if cpu_list is None:
+        cpu_list = _command_cpu_list(inputs.get("command"), inputs.get("go_env", {}).get("GOFLAGS", ""))
+    base = output_metadata(baseline, cpu_list=cpu_list)
+    cur = output_metadata(current, cpu_list=cpu_list)
     for key in ("goos", "goarch", "cpu"):
         if base[key] != cur[key]:
             raise RunError(f"benchmark header mismatch: {key}")
     for key, env_key in (("goos", "GOOS"), ("goarch", "GOARCH")):
         if base[key] != inputs["go_env"][env_key]:
             raise RunError(f"benchmark header differs from resolved Go environment: {key}")
-    # Leave missing names/no overlap to the existing comparator. For shared
-    # benchmarks, preserve CPU suffixes until comparability has been checked.
-    for key in base["processors"].keys() & cur["processors"].keys():
-        if base["processors"][key] != cur["processors"][key]:
-            raise RunError(f"effective GOMAXPROCS mismatch: {key[0]} {key[1]}")
+    base_counts, cur_counts = base["counts"], cur["counts"]
+    cpu_mult = Counter(cpu_list) if cpu_list else None
+    required_keys = set(base_counts) if require_all_baseline else (
+        set(expected_candidate) if expected_candidate is not None else set()
+    )
+    for package, name in sorted(base_counts):
+        key = package, name
+        label = f"{package} {name}"
+        if key not in cur_counts:
+            if key in required_keys:
+                raise RunError(f"missing baseline benchmark: {label} in {current.name}")
+            continue
+        if base_counts[key].keys() != cur_counts[key].keys():
+            raise RunError(f"effective GOMAXPROCS mismatch: {label}")
+        for filename, counts in ((baseline.name, base_counts[key]), (current.name, cur_counts[key])):
+            expected_procs = set(cpu_mult) if cpu_mult else set(counts)
+            for procs in sorted(expected_procs | set(counts)):
+                expected_n = count * (cpu_mult[procs] if cpu_mult else 1)
+                actual = counts.get(procs, 0)
+                if actual != expected_n:
+                    raise RunError(f"benchmark sample count in {filename}: {label} "
+                                   f"(GOMAXPROCS={procs}, expected {expected_n}, got {actual})")
+    if candidate_exact:
+        allowed_keys = set(expected_candidate) if expected_candidate is not None else set(base_counts)
+        if extra := cur_counts.keys() - allowed_keys:
+            package, name = min(extra)
+            raise RunError(f"unexpected benchmark in narrowed candidate round: {package} {name}")
+    return base_counts, cur_counts
 
 
 def exclusive_file(path: Path):
@@ -154,7 +352,71 @@ def single_sample_command(command: list[str]) -> tuple[int, list[str]]:
     return count, sample
 
 
-def capture_pair(baseline: Path, current: Path, output: Path, command: list[str]) -> None:
+def common_candidate_commands(
+    command: list[str], baseline: SampleCounts, *,
+    candidate_only: set[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+    goflags: str = "",
+) -> list[list[str]]:
+    # Rewrite the regression gate's Go command. Other CLI shapes may use flags
+    # with separate values, explicit -cpu= scaling lists, direct Go source files,
+    # or an explicit test binary.
+    if (os.environ.get("BENCH_FULL_CANDIDATE_ROUNDS") == "1"
+            or not baseline
+            or command[:2] != ["go", "test"]
+            or [arg for arg in command if arg.startswith("-bench=")] != ["-bench=."]):
+        return [command]
+    flags = [arg for arg in command[2:] if arg.startswith("-")]
+    if (any(arg != "-benchmem" and not arg.startswith(
+            ("-bench=", "-count=", "-benchtime=", "-run=", "-tags=")) for arg in flags)
+            or any(arg.endswith(".go") for arg in command[2:] if not arg.startswith("-"))):
+        return [command]
+    goflag_tokens = _split_goflags(goflags) if goflags else []
+    if goflag_tokens is None:
+        return [command]
+    goflag_cpus = _extract_cpu_list(goflag_tokens)
+    if goflag_cpus is not None and len(goflag_cpus) > 1:
+        return [command]
+    if any(_parse_flag_token(tok)[0] in ("skip", "test.skip") for tok in goflag_tokens):
+        return [command]
+
+    # Preserve the order in which Go ran the baseline packages.
+    names_by_package: dict[str, list[str]] = {}
+    for package, name in baseline:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./~+-]*", package) or "..." in package:
+            raise RunError(f"invalid benchmark package: {package!r}")
+        names_by_package.setdefault(package, []).append(name)
+
+    commands = []
+    for package, names in names_by_package.items():
+        # Go's testing matcher splits top-level | into alternatives and /
+        # into name components. Alternate whole paths to avoid cross-products,
+        # and skip any candidate-only slash descendants under a selected leaf.
+        pattern = _benchmark_path_pattern(sorted(names))
+        cmd = ["go", "test", *(f"-bench={pattern}" if arg == "-bench=." else arg for arg in flags)]
+        descendant_skips = sorted({
+            cand_name
+            for cand_pkg, cand_name in candidate_only
+            if cand_pkg == package and any(cand_name.startswith(base_name + "/") for base_name in names)
+        })
+        if descendant_skips:
+            cmd.append(f"-skip={_benchmark_path_pattern(descendant_skips)}")
+        cmd.append(package)
+        commands.append(cmd)
+    return commands
+
+
+def concatenate_samples(output: Path, samples: list[Path]) -> None:
+    for suffix in (".txt", ".stderr"):
+        with exclusive_file(output.with_suffix(suffix)) as aggregate:
+            for sample in samples:
+                with sample.with_suffix(suffix).open() as stream:
+                    shutil.copyfileobj(stream, aggregate)
+
+
+def capture_pair(
+    baseline: Path, current: Path, output: Path, command: list[str],
+    *, allow_missing_baseline: bool = False,
+) -> None:
     baseline, current, output = baseline.resolve(strict=True), current.resolve(strict=True), output.resolve(strict=True)
     if any(output.is_relative_to(path) for path in (baseline, current)):
         raise RunError("measurement output must be outside both checkouts")
@@ -172,34 +434,67 @@ def capture_pair(baseline: Path, current: Path, output: Path, command: list[str]
         stream.write("\n")
     validate_inputs(base_inputs, cur_inputs)
     sides = {"baseline": (baseline, base_source, base_inputs), "candidate": (current, cur_source, cur_inputs)}
+    goflags = base_inputs["go_env"]["GOFLAGS"]
+    cpu_list = _command_cpu_list(sample_command, goflags)
+    broad_bench = [arg for arg in sample_command if arg.startswith("-bench=")] == ["-bench=."]
+    require_all_baseline = (not allow_missing_baseline) and broad_bench
+    candidate_commands = [sample_command]
+    first_baseline = None
+    common_baseline = None
     with exclusive_file(output / "execution.jsonl") as execution:
         for number in range(1, count + 1):
             order = ("baseline", "candidate") if number % 2 else ("candidate", "baseline")
             for side in order:
                 path, source, metadata = sides[side]
                 sample = output / f"{side}-{number}.txt"
+                commands = candidate_commands if side == "candidate" else [sample_command]
+                parts = []
+                for index, invocation in enumerate(commands, 1):
+                    part = sample if len(commands) == 1 else output / f"{side}-{number}-part-{index}.txt"
 
-                def started():
-                    # Record only admitted invocations, immediately before running
-                    # Go. Flush so a failed command still leaves its actual order.
-                    json.dump({"round": number, "side": side, "command": sample_command,
-                               "stdout": sample.name, "stderr": sample.with_suffix(".stderr").name}, execution)
-                    execution.write("\n")
-                    execution.flush()
+                    def started():
+                        # Record the actual admitted command before running Go.
+                        json.dump({"round": number, "side": side, "command": invocation,
+                                   "stdout": part.name, "stderr": part.with_suffix(".stderr").name}, execution)
+                        execution.write("\n")
+                        execution.flush()
 
-                measure(path, source, metadata, sample, sample_command, on_start=started)
-            validate_outputs(output / f"baseline-{number}.txt", output / f"candidate-{number}.txt", base_inputs)
-    # Keep the comparator's aggregate inputs without discarding any invocation's
-    # raw stdout/stderr. Exclusive creation retains the no-overwrite contract.
+                    measure(path, source, {**metadata, "command": invocation}, part, invocation, on_start=started)
+                    parts.append(part)
+                if len(parts) > 1:
+                    concatenate_samples(sample, parts)
+
+            narrowed = candidate_commands != [sample_command]
+            round_baseline, round_candidate = validate_outputs(
+                output / f"baseline-{number}.txt", output / f"candidate-{number}.txt", base_inputs,
+                candidate_exact=narrowed,
+                require_all_baseline=require_all_baseline,
+                expected_candidate=common_baseline if narrowed else None,
+                cpu_list=cpu_list,
+            )
+            if number == 1:
+                first_baseline = round_baseline
+                common_baseline = {k: round_baseline[k] for k in round_baseline if k in round_candidate}
+                candidate_only = round_candidate.keys() - round_baseline.keys()
+                if count > 1:
+                    candidate_commands = common_candidate_commands(
+                        sample_command, common_baseline, candidate_only=candidate_only, goflags=goflags,
+                    )
+            elif round_baseline != first_baseline:
+                raise RunError(f"baseline benchmark set or GOMAXPROCS changed in round {number}")
+
+    # Keep the comparator's aggregate inputs and all raw invocation output.
     for side, name in (("baseline", "baseline"), ("candidate", "current")):
-        for suffix in (".txt", ".stderr"):
-            with exclusive_file(output / (name + suffix)) as aggregate:
-                for number in range(1, count + 1):
-                    with (output / f"{side}-{number}{suffix}").open() as sample:
-                        shutil.copyfileobj(sample, aggregate)
+        concatenate_samples(output / f"{name}.txt", [output / f"{side}-{n}.txt" for n in range(1, count + 1)])
     if checkout_state(baseline) != base_source or checkout_state(current) != cur_source:
         raise RunError("source changed during paired measurement")
-    validate_outputs(output / "baseline.txt", output / "current.txt", base_inputs)
+    validate_outputs(
+        output / "baseline.txt", output / "current.txt", base_inputs,
+        count=count,
+        require_all_baseline=require_all_baseline,
+        expected_candidate=common_baseline if candidate_commands != [sample_command] else None,
+        cpu_list=cpu_list,
+    )
 
 
 def smoke_benchmarks() -> int:
@@ -331,7 +626,7 @@ ALLOCATION_SKIPPED = tuple(sorted({name for _, name in ALLOCATION_EXCLUSIONS}))
 
 
 def allocation_skip_pattern(names: tuple[str, ...]) -> str:
-    return "|".join("/".join(f"^{re.escape(part)}$" for part in name.split("/")) for name in names)
+    return _benchmark_path_pattern(names)
 
 
 # Go applies -skip in every listed package, so a test keeps each skipped
@@ -466,6 +761,10 @@ def main() -> int:
         parser.parse_args()
         return smoke_benchmarks()
     parser.add_argument("--alloc-report", action="store_true", help="report allocations with in-process warm-up")
+    parser.add_argument(
+        "--allow-missing-baseline", action="store_true",
+        help="allow baseline benchmarks omitted from candidate in narrowed runs",
+    )
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -478,7 +777,10 @@ def main() -> int:
         if args.alloc_report:
             capture_allocations(args.baseline, args.candidate, args.output)
         else:
-            capture_pair(args.baseline, args.candidate, args.output, command)
+            capture_pair(
+                args.baseline, args.candidate, args.output, command,
+                allow_missing_baseline=args.allow_missing_baseline,
+            )
     except (RunError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         print(f"bench-regression: measurement refused: {exc}", file=sys.stderr)
         return 2
