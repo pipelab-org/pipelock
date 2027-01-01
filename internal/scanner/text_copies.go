@@ -7,6 +7,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
@@ -31,14 +32,15 @@ const copyRounds = 64
 type decodedCopy struct {
 	text      string
 	synthetic bool
+	cut       bool // gaps were shortened
 }
 
 func newDecodedCopy(text string, synthetic, wording bool) decodedCopy {
-	text = shortenSectionGaps(text)
+	short := shortenSectionGaps(text)
 	if !wording {
-		text = shortenMixedGaps(text, '.')
+		short = shortenMixedGaps(short, '.')
 	}
-	return decodedCopy{text, synthetic}
+	return decodedCopy{short, synthetic, short != text}
 }
 
 // decodeText takes every layer of escapes off a text. settled is false when some are
@@ -192,14 +194,21 @@ func shortenMixedGaps(text string, mark rune) string {
 // sectionsWithCopies divides a text and its decoded copy. Every section comes with the
 // text it is part of. settled is false when the copy has escapes left.
 func sectionsWithCopies(ctx context.Context, text string, around int, wording bool) (bodies []sectionText, sections []textSection, settled bool) {
+	original := text
 	text = shortenSectionGaps(text)
+	cut := text != original
+	asWritten := func() (string, bool) { return original, true }
 	body, sections := sectionsOf(text, around)
+	if cut {
+		body.uncut = asWritten
+	}
 	bodies = slices.Repeat([]sectionText{body}, len(sections))
 	if len(sections) == 1 {
 		return bodies, sections, true // it holds every gap whole
 	}
+	own := len(sections)
 	var known map[string]struct{}
-	addCopy := func(copied decodedCopy) {
+	addCopy := func(copied decodedCopy, uncut func() (string, bool)) {
 		if copied.text == text {
 			return
 		}
@@ -211,6 +220,9 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 		}
 		body, parts := sectionsOf(copied.text, around)
 		body.syntheticDecoded = copied.synthetic
+		if cut || copied.cut {
+			body.uncut = uncut
+		}
 		for _, at := range parts {
 			sec := copied.text[at.start:at.end]
 			if _, ok := known[sec]; !ok {
@@ -219,21 +231,37 @@ func sectionsWithCopies(ctx context.Context, text string, around int, wording bo
 			}
 		}
 	}
+	decodedAgain := func(form bool) func() (string, bool) {
+		return sync.OnceValues(func() (string, bool) {
+			whole, settled, _ := decodeText(ctx, original, form, true, wording)
+			return whole, settled
+		})
+	}
 	decoded, settled, synthetic := decodeText(ctx, text, false, true, wording)
-	addCopy(newDecodedCopy(decoded, synthetic, wording))
+	decodedText := newDecodedCopy(decoded, synthetic, wording)
+	copyCut := decodedText.cut
+	addCopy(decodedText, decodedAgain(false))
 	if wording {
 		if (strings.Contains(text, "%") || strings.Contains(decoded, "%")) && (strings.Contains(text, "+") || strings.Contains(decoded, "+")) {
 			formDecoded, formSettled, _ := decodeText(ctx, text, true, true, true)
 			settled = settled && formSettled
-			addCopy(newDecodedCopy(formDecoded, true, true))
+			formText := newDecodedCopy(formDecoded, true, true)
+			copyCut = copyCut || formText.cut
+			addCopy(formText, decodedAgain(true))
 		}
 		for _, candidate := range []string{text, decoded} {
 			if wholeResponseCarrierPossible(candidate) && strings.ContainsAny(candidate, " \t\r\n") {
 				for _, peeled := range peelWholeWordingCarrier(candidate) {
-					addCopy(decodedCopy{text: peeled, synthetic: synthetic && candidate != text})
+					addCopy(decodedCopy{text: peeled, synthetic: synthetic && candidate != text}, asWritten)
 				}
 				break
 			}
+		}
+	}
+	if copyCut && !cut {
+		// A section that is read in pieces shortens copies of its own.
+		for i := range own {
+			bodies[i].uncut = asWritten
 		}
 	}
 	return bodies, sections, settled

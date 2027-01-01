@@ -786,3 +786,34 @@ func TestConfirmationReadsAreBounded(t *testing.T) {
 		t.Errorf("files beyond the allowance are not reported as over the limit: %+v", walk.issue)
 	}
 }
+
+func TestSectionsShareUploadAllowance(t *testing.T) {
+	const size = 64 << 10
+	for _, nested := range []bool{false, true} {
+		ctx, _ := WithHTTPUploadCompression(t.Context(), size+size/2)
+		if nested { // the sections of one field
+			ctx, _ = sectionScanContext(ctx)
+		}
+		// Both sections start before either books a read.
+		start := make(chan struct{})
+		results := make(chan fileinspect.Result, 2)
+		for _, b := range []byte{'a', 'b'} {
+			raw := gzipSectionTestBytes(t, bytes.Repeat([]byte{b}, size))
+			key := uploadCompressionRead{digest: sum256String(string(raw))}
+			scan, done := sectionScanContext(ctx)
+			go func() {
+				<-start
+				res, _ := httpUploadCompressionFrom(scan).read(scan, key, raw, fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}, maxDecodeCandidates)
+				if done() {
+					t.Error("file-dependent section was cacheable")
+				}
+				results <- res
+			}()
+		}
+		close(start)
+		a, b := <-results, <-results
+		if !a.Recognized || !b.Recognized || a.Complete == b.Complete || a.Limited == b.Limited || a.Complete == a.Limited || b.Complete == b.Limited {
+			t.Fatalf("nested %v: want one complete and one limited read, got complete %v/%v, limited %v/%v", nested, a.Complete, b.Complete, a.Limited, b.Limited)
+		}
+	}
+}

@@ -35,6 +35,8 @@ func (r uploadRead) replaces(known uploadRead) bool {
 type uploadCompression struct {
 	mu        sync.Mutex
 	parent    *uploadCompression
+	isolated  bool       // reads here are not the request's
+	reading   sync.Mutex // held while a section of this request reads a file
 	reads     map[uploadCompressionRead]uploadRead
 	remaining int
 	unread    compressionIssue
@@ -80,8 +82,11 @@ func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (uploadRead,
 }
 
 func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
+	left, book, done := u.draw()
+	defer done()
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.remaining = min(u.remaining, left)
 	read, ok := u.reads[key]
 	if !ok {
 		if inherited, found := u.lookupLocked(key); found {
@@ -144,6 +149,9 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 			u.reads = make(map[uploadCompressionRead]uploadRead)
 		}
 		u.reads[key] = read
+	}
+	if read.Recognized {
+		book(key, read)
 	}
 	return read.Result, zipLimit
 }

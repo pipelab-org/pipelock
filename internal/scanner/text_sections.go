@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"math"
 	"regexp/syntax"
 	"runtime"
 	"slices"
@@ -98,6 +99,9 @@ type sectionText struct {
 	copied int
 	// confirms marks a text that is scanned a second time. Its results aren't kept.
 	confirms bool
+	// uncut returns this text with its gaps as long as they were, and whether it
+	// could be decoded to the end. It is nil when no gap was shortened.
+	uncut func() (string, bool)
 }
 
 // sectionCut is a place where a text may be divided.
@@ -340,6 +344,55 @@ const (
 
 type sectionStopsKey struct{}
 
+// dropShortenedDLP drops findings that only a shortened gap made: a rule can allow
+// fewer repeats than the text has. A match that holds a gap is at least as long as
+// what stays of one, so nothing shorter is read again. A view that can't be finished
+// keeps its findings.
+func dropShortenedDLP(r TextDLPResult, held map[string]bool, uncut func() (string, bool), view func(string) TextDLPResult) TextDLPResult {
+	drop := func(m TextDLPMatch) bool {
+		if held[m.PatternName] || !holdsShortenedGap(m.span) {
+			return false
+		}
+		text, settled := uncut()
+		if !settled {
+			return false
+		}
+		full := view(text)
+		return !full.Incomplete && !HasInspectionLimit(full.Matches) && len(repeatedFindings([]TextDLPMatch{m}, full)) == 0
+	}
+	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
+	r.InformationalMatches = slices.DeleteFunc(slices.Clone(r.InformationalMatches), drop)
+	r.Clean = len(r.Matches) == 0 && !r.Incomplete
+	return r
+}
+
+// dropShortenedWording is dropShortenedDLP for wording rules.
+func dropShortenedWording(r ResponseScanResult, held map[string]bool, uncut func() (string, bool), view func(string) ResponseScanResult) ResponseScanResult {
+	drop := func(m ResponseMatch) bool {
+		if held[m.PatternName] || !holdsShortenedGap(m.span) {
+			return false
+		}
+		text, settled := uncut()
+		if !settled {
+			return false
+		}
+		full := view(text)
+		same := func(w ResponseMatch) bool { return w.PatternName == m.PatternName }
+		return !full.Failed() && !full.InspectionIncomplete && !slices.ContainsFunc(full.Matches, same) && !slices.ContainsFunc(full.WarnedMatches, same)
+	}
+	found := len(r.Matches)
+	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
+	r.WarnedMatches = slices.DeleteFunc(slices.Clone(r.WarnedMatches), drop)
+	if found > 0 && len(r.Matches) == 0 && !r.Failed() && !r.InspectionIncomplete {
+		r.Clean = true
+	}
+	return r
+}
+
+func holdsShortenedGap(span MatchSpan) bool {
+	return span.ByteEnd-span.ByteStart >= min(2*opaqueFieldGap, 2*sectionGapKeep/sectionGapUnit)
+}
+
 // WithSectionStops makes the scans of one request share the limit on sections that
 // can't be finished.
 func WithSectionStops(ctx context.Context) context.Context {
@@ -379,7 +432,8 @@ func (r *sectionResult) retainable() bool {
 }
 
 // sectionScanContext gives the scan of one section its own compression records, so
-// its result does not depend on the rest of the body. done books what the caller
+// its result does not depend on the rest of the body. Files are still read against what
+// the whole request has left (see uploadCompression.draw). done books what the caller
 // must know about, and reports whether the result may be remembered: not when the
 // section holds a compressed file, whose reading the whole body answers for.
 func sectionScanContext(ctx context.Context) (scan context.Context, done func() bool) {
@@ -408,7 +462,7 @@ func syntheticSectionScanContext(ctx context.Context) (scan context.Context, don
 		return touchCtx, func() bool { return !touched.Load() }
 	}
 	parent.mu.Lock()
-	own := &uploadCompression{parent: parent, remaining: parent.remaining}
+	own := &uploadCompression{parent: parent, remaining: parent.remaining, isolated: true}
 	parent.mu.Unlock()
 	return context.WithValue(ctx, uploadCompressionKey{}, own), own.hasNoReads
 }
@@ -439,19 +493,52 @@ func (u *uploadCompression) include(section *uploadCompression) bool {
 		u.unread.record(section.unread)
 	}
 	for key, read := range section.reads {
-		if !read.Recognized {
-			continue
-		}
-		none = false
-		if known, ok := u.reads[key]; !ok || read.replaces(known) {
-			if u.reads == nil {
-				u.reads = make(map[uploadCompressionRead]uploadRead)
-			}
-			u.reads[key] = read
-			u.remaining = max(0, u.remaining+known.ReadBytes-read.ReadBytes)
+		if read.Recognized {
+			none = false
+			u.bookLocked(key, read)
 		}
 	}
 	return none
+}
+
+// bookLocked takes a section's reading of a file out of what is left. A file is paid
+// for once.
+func (u *uploadCompression) bookLocked(key uploadCompressionRead, read uploadRead) {
+	known, ok := u.reads[key]
+	if ok && !read.replaces(known) {
+		return
+	}
+	if u.reads == nil {
+		u.reads = make(map[uploadCompressionRead]uploadRead)
+	}
+	u.reads[key] = read
+	u.remaining = max(0, u.remaining+known.ReadBytes-read.ReadBytes)
+}
+
+// draw lets one section of a request read a file at a time and returns what the
+// request has left. book passes the reading on before the next one starts, so
+// sections side by side can't each spend the same bytes. It comes before u.mu,
+// because book takes the locks of the texts around the section.
+func (u *uploadCompression) draw() (left int, book func(uploadCompressionRead, uploadRead), done func()) {
+	owner := u
+	for owner.parent != nil && !owner.isolated {
+		owner = owner.parent
+	}
+	if owner == u {
+		return math.MaxInt, func(uploadCompressionRead, uploadRead) {}, func() {}
+	}
+	owner.reading.Lock()
+	owner.mu.Lock()
+	left = owner.remaining
+	owner.mu.Unlock()
+	return left, func(key uploadCompressionRead, read uploadRead) {
+		for p := u; p != owner; {
+			p = p.parent
+			p.mu.Lock()
+			p.bookLocked(key, read)
+			p.mu.Unlock()
+		}
+	}, owner.reading.Unlock
 }
 
 // runSections reads the sections side by side, a few at a time in the whole
@@ -657,7 +744,7 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 		})
 		var found, noted []TextDLPMatch
 		confirms := new(sectionCounts)
-		confirmView := viewConfirmation(func(body string) TextDLPResult {
+		scanView := func(body string) TextDLPResult {
 			confirmCtx, _ := syntheticSectionScanContext(ctx)
 			text, cards := "", ""
 			if p.text {
@@ -667,9 +754,13 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 				cards = body
 			}
 			return s.scanTextDLPViews(confirmCtx, text, cards, scan)
-		})
+		}
+		confirmView, uncutView := viewConfirmation(scanView), viewConfirmation(scanView)
 		for i, r := range results {
 			incomplete = incomplete || r.Incomplete || !done[i]
+			if bodies[i].uncut != nil {
+				r = dropShortenedDLP(r, held, bodies[i].uncut, uncutView)
+			}
 			if sections[i] == (textSection{0, len(bodies[i].text)}) {
 				found, noted = append(found, r.Matches...), append(noted, r.InformationalMatches...)
 				continue // nothing was cut
@@ -1432,11 +1523,15 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 		results[first+i] = s.scanInjectionSection(ctx, bodies[i], sections[i], stops, limited)
 	})
 	confirms := new(sectionCounts)
-	confirmView := viewConfirmation(func(body string) ResponseScanResult {
+	scanView := func(body string) ResponseScanResult {
 		confirmCtx, _ := syntheticSectionScanContext(ctx)
 		return s.ScanResponseOutbound(confirmCtx, body)
-	})
+	}
+	confirmView, uncutView := viewConfirmation(scanView), viewConfirmation(scanView)
 	for i, at := range sections {
+		if bodies[i].uncut != nil {
+			results[first+i] = dropShortenedWording(results[first+i], held, bodies[i].uncut, uncutView)
+		}
 		if at == (textSection{0, len(bodies[i].text)}) {
 			continue // nothing was cut
 		}

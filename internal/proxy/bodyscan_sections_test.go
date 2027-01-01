@@ -1173,6 +1173,9 @@ func TestConversationWholeTextAndAnchoredDecodes(t *testing.T) {
 // compressed archives, avoid false-blocking benign cut-edge wording beside cut
 // or un-cut unreadable archives, and defeat non-word anchored wording rules.
 func TestConversationMarkedCutAnchorConfirmation(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestRequestSectionsKeepBlockingFinding shows what runs side by side")
+	}
 	makeWords := func(seed int64, n int) string {
 		r := rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic synthetic text.
 		words := strings.Fields(`alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu`)

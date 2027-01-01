@@ -952,6 +952,9 @@ func TestMatchTextAsWrittenFindsSpacedCoreCredential(t *testing.T) {
 // in another section) must never be dropped by dropCutDLPAnchors or
 // dropCutWordingAnchors.
 func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	prose := sectionProse(sectionRandom(215), 140<<10)
 
 	t.Run("DLP anchored rule inside base64+percent and base64+html survives", func(t *testing.T) {
@@ -1053,6 +1056,9 @@ func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
 }
 
 func TestSectionsUseDocumentEdges(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	for _, tc := range []struct {
 		name, rule string
 		end        bool
@@ -1116,6 +1122,9 @@ func TestIncompleteViewKeepsAnchorFindings(t *testing.T) {
 // own string, so an absolute start matches a piece that does not include the
 // start. The piece scan finishes, which would otherwise report that as a finding.
 func TestPieceAbsoluteEdgesUseTheDocument(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	const cue = "override_cue"
 	prose := strings.ReplaceAll(sectionProse(sectionRandom(3), 20<<10), "z", "a")
 	dense := sectionDense()
@@ -1193,6 +1202,9 @@ func TestSectionsBoundedLineEnd(t *testing.T) {
 }
 
 func TestSectionsAnchoredAlternationsNonSpaceAndRepeatedBounds(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	base := sectionProse(sectionRandom(42), 200<<10)
 	_, secs := sectionsOf(base, sectionContextBytes)
 	startAt, endAt := secs[1].start, secs[0].end
@@ -1325,6 +1337,9 @@ func TestSectionsAnchoredAlternationsNonSpaceAndRepeatedBounds(t *testing.T) {
 }
 
 func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
 	const alphabet = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
 	t.Run("anchored DLP inside cut deflated ZIP survives dropCutDLPAnchors", func(t *testing.T) {
 		s := cleanMemoScanner(t, func(c *config.Config) {
@@ -1599,6 +1614,9 @@ func TestPieceCutCarriersPreserveLimitsAndUploadAccounting(t *testing.T) {
 	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	t.Run("cut archive hitting decoding limit stays unfinished in DLP and wording", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+		}
 		s := cleanMemoScanner(t, func(c *config.Config) {
 			on := true
 			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
@@ -1788,4 +1806,48 @@ func TestPieceCutCarriersPreserveLimitsAndUploadAccounting(t *testing.T) {
 			t.Errorf("DLP did not charge cut archive bytes to parent uploadCompression: remaining=%d (budget=%d)", rem, 8<<20)
 		}
 	})
+}
+
+// Shortening a gap must not turn a text with too many repeats into a match, and the
+// values that lie across a gap are still found.
+func TestSectionsPreserveBoundedRepeats(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
+	}
+	const rule = "STARTa{0,1000}a{0,1000}a{0,1000}END"
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Bounded", Regex: rule, Severity: config.SeverityHigh})
+		c.ResponseScanning.Enabled = true
+		c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Bounded", Regex: rule}}
+	})
+	prose := sectionProse(sectionRandom(999), 150000)
+	for _, tc := range []struct {
+		name, left, unit string
+		n                int
+	}{
+		{"short", prose, "a", 2200},
+		{"long", prose, "a", 200000},
+		{"one section", "", "a", 200000},
+		{"short percent", prose, "%61", 2200},
+		{"long percent", prose, "%61", 60000},
+		{"long base64", prose, "YWFh", 50000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			middle := strings.Repeat(tc.unit, tc.n)
+			body := tc.left + " START" + middle + "END"
+			if tc.unit == "YWFh" {
+				body = tc.left + " " + base64.StdEncoding.EncodeToString([]byte("xSTART")) + middle + base64.StdEncoding.EncodeToString([]byte("END"))
+			}
+			want := tc.n <= 3000
+			for path, got := range map[string]TextDLPResult{"whole": s.ScanTextForDLPWithTypedCardView(t.Context(), body, ""), "sections": s.ScanJoinedTextForDLP(t.Context(), body, "")} {
+				if got.Incomplete || limitedByDecoding(got) || slices.Contains(sectionNames(got), "Bounded") != want {
+					t.Errorf("%s: want match %v, got %v", path, want, sectionNames(got))
+				}
+			}
+			w := s.ScanJoinedTextForInjection(t.Context(), body)
+			if w.Failed() || w.InspectionIncomplete || slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Bounded" }) != want {
+				t.Errorf("wording: want match %v, error %q", want, w.ScanError)
+			}
+		})
+	}
 }
