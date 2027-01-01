@@ -163,7 +163,11 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	if err := cfg.ValidateReservedDoWLimits(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
-	if err := validateExplicitEntropyThreshold(data, cfg); err != nil {
+	raw, err := parseRawConfigMap(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if err := validateExplicitEntropyThreshold(raw, cfg); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
@@ -181,7 +185,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 
 	// Reconcile the deprecated mcp_tool_scanning.new_tool_action alias into
 	// new_tool_admission before defaults or hashing see the field.
-	if err := reconcileNewToolAdmissionAlias(data, cfg); err != nil {
+	if err := reconcileNewToolAdmissionAlias(raw, cfg); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
