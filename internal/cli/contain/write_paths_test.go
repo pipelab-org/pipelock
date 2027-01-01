@@ -496,7 +496,7 @@ func TestInstallWritePathsEvidenceAlias(t *testing.T) {
 	cfg.BehavioralBaseline.Enabled = true
 	cfg.BehavioralBaseline.ProfileDir = filepath.Join(alias, "profiles")
 	err := requireContainWritePaths(env, cfg, managedPipelockConfigPath(env), false)
-	if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+	if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") {
 		t.Fatalf("want evidence refusal, got %v", err)
 	}
 }
@@ -527,7 +527,7 @@ func TestInstallWritePathsExistingBaselineEvidence(t *testing.T) {
 	mustWriteFile(t, src, fmt.Sprintf("forward_proxy: {enabled: true}\nflight_recorder: {enabled: true, dir: %q}\nbehavioral_baseline: {enabled: true, profile_dir: %q}\n", env.recorderDir(), profiles))
 	for _, dryRun := range []bool{true, false} {
 		err := runInstall(context.Background(), env, installOpts{dryRun: dryRun})
-		if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+		if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") {
 			t.Fatalf("dryRun=%v: want evidence refusal, got %v", dryRun, err)
 		}
 	}

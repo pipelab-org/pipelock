@@ -294,7 +294,9 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		// Distinguish scanning findings from internal/IO errors. In warn
 		// mode, A2A findings are logged without an additional receipt.
 		// Generic SSE warn-mode findings are handled inline by
-		// GenericSSEScanOptions.OnFinding and return nil.
+		// GenericSSEScanOptions.OnFinding and return nil. A finding
+		// error means the scanner already stopped, so the body must
+		// not end as a finished stream.
 		if IsSSEStreamScanError(err) {
 			reason := "response scan failed: " + err.Error()
 			v3Delivery(w).logStreamScanError(p.logger, actx, reason)
@@ -316,6 +318,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			d.activity.finish(config.ActionAllow)
 			p.logger.LogAnomaly(actx, sseLayer, err.Error(), 0)
 			*outcomeReason = sseLayer
+			abortSSEStream(r.Context(), flusher, err)
 		} else {
 			p.logger.LogBlocked(actx, sseLayer, err.Error())
 			p.metrics.RecordBlocked(r.URL.Hostname(), sseLayer, time.Since(start), agentLabel)
