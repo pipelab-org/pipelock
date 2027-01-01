@@ -69,52 +69,77 @@ _PROCS_SUFFIX = re.compile(r"(.+)-([2-9][0-9]*|1[0-9]+)")
 
 
 def _split_goflags(raw: str) -> list[str] | None:
-    """Split GOFLAGS using Go's internal/quoted word-splitting rules."""
+    """Split GOFLAGS matching Go's cmd/internal/quoted.Split rules."""
     args: list[str] = []
     idx, length = 0, len(raw)
+    space = " \t\n\r"
     while idx < length:
-        while idx < length and raw[idx].isspace():
+        while idx < length and raw[idx] in space:
             idx += 1
         if idx >= length:
             break
-        buf: list[str] = []
-        while idx < length and not raw[idx].isspace():
-            ch = raw[idx]
-            if ch in ("'", '"'):
-                quote = ch
+        if raw[idx] in ("'", '"'):
+            quote = raw[idx]
+            idx += 1
+            start = idx
+            while idx < length and raw[idx] != quote:
                 idx += 1
-                start = idx
-                while idx < length and raw[idx] != quote:
-                    idx += 1
-                if idx >= length:
-                    return None
-                buf.append(raw[start:idx])
-                idx += 1
-            else:
-                buf.append(ch)
-                idx += 1
-        args.append("".join(buf))
+            if idx >= length:
+                return None
+            args.append(raw[start:idx])
+            idx += 1
+            continue
+        start = idx
+        while idx < length and raw[idx] not in space:
+            idx += 1
+        args.append(raw[start:idx])
     return args
 
 
+def _parse_flag_token(arg: str) -> tuple[str, bool, str]:
+    """Parse a Go flag token (-name, --name, -name=val, --name=val)."""
+    if not arg.startswith("-") or arg in ("-", "--"):
+        return "", False, ""
+    stripped = arg[2:] if arg.startswith("--") else arg[1:]
+    if not stripped or stripped.startswith("-"):
+        return "", False, ""
+    if "=" in stripped:
+        name, _, val = stripped.partition("=")
+        return name, True, val
+    return stripped, False, ""
+
+
 def _extract_cpu_list(args: list[str] | None) -> list[int] | None:
-    """Return the last valid -cpu=... / -cpu VAL list from Go test args."""
+    """Return the last valid -cpu / --cpu / -test.cpu / --test.cpu list from Go args."""
     if not args:
         return None
     cpu_values: list[str] = []
-    for idx, arg in enumerate(args):
-        if arg.startswith("-cpu="):
-            cpu_values.append(arg.partition("=")[2])
-        elif arg == "-cpu" and idx + 1 < len(args):
-            cpu_values.append(args[idx + 1])
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            break
+        name, has_eq, val = _parse_flag_token(arg)
+        if name in ("cpu", "test.cpu"):
+            if has_eq:
+                cpu_values.append(val)
+            elif idx + 1 < len(args):
+                cpu_values.append(args[idx + 1])
+                idx += 1
+        idx += 1
     if not cpu_values:
         return None
     procs: list[int] = []
     for raw in cpu_values[-1].split(","):
         raw = raw.strip()
-        if not raw.isdecimal() or int(raw) <= 0:
+        if not raw:
+            continue
+        if not re.fullmatch(r"[+-]?[0-9]+", raw):
             return None
-        procs.append(int(raw))
+        val_int = int(raw)
+        if val_int <= 0:
+            return None
+        procs.append(val_int)
     return procs or None
 
 
@@ -224,15 +249,10 @@ def output_metadata(path: Path, *, cpu_list: list[int] | None = None) -> dict:
             by_pkg.setdefault(pkg, []).append(raw_name)
         for pkg, pkg_rows in by_pkg.items():
             recovered, leftovers = _deconvolve_cpu_samples(pkg_rows, cpu_list)
+            if leftovers:
+                raise RunError(f"incomplete or unexpected multi-CPU benchmark sample count in {pkg}: {leftovers[0]}")
             for name, procs_counts in recovered.items():
                 counts.setdefault((pkg, name), Counter()).update(procs_counts)
-            for raw_name in leftovers:
-                match = _PROCS_SUFFIX.fullmatch(raw_name)
-                if match and int(match[2]) in allowed_procs:
-                    name, procs = match[1], int(match[2])
-                else:
-                    name, procs = raw_name, 1
-                counts.setdefault((pkg, name), Counter())[procs] += 1
     else:
         strip_ge2 = (
             any(p >= 2 for p in allowed_procs)
@@ -280,8 +300,10 @@ def validate_outputs(
         if base_counts[key].keys() != cur_counts[key].keys():
             raise RunError(f"effective GOMAXPROCS mismatch: {label}")
         for filename, counts in ((baseline.name, base_counts[key]), (current.name, cur_counts[key])):
-            for procs, actual in sorted(counts.items()):
-                expected_n = count * (cpu_mult[procs] if cpu_mult and procs in cpu_mult else 1)
+            expected_procs = set(cpu_mult) if cpu_mult else set(counts)
+            for procs in sorted(expected_procs | set(counts)):
+                expected_n = count * (cpu_mult[procs] if cpu_mult else 1)
+                actual = counts.get(procs, 0)
                 if actual != expected_n:
                     raise RunError(f"benchmark sample count in {filename}: {label} "
                                    f"(GOMAXPROCS={procs}, expected {expected_n}, got {actual})")
@@ -354,7 +376,7 @@ def common_candidate_commands(
     goflag_cpus = _extract_cpu_list(goflag_tokens)
     if goflag_cpus is not None and len(goflag_cpus) > 1:
         return [command]
-    if any(tok == "-skip" or tok.startswith("-skip=") for tok in goflag_tokens):
+    if any(_parse_flag_token(tok)[0] in ("skip", "test.skip") for tok in goflag_tokens):
         return [command]
 
     # Preserve the order in which Go ran the baseline packages.

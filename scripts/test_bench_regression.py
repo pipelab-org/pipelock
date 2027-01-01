@@ -345,7 +345,7 @@ class PairTest(unittest.TestCase):
 
     def test_opt_out_and_targeted_commands_keep_full_candidate_rounds(self):
         targeted = [arg.replace("-bench=.", "-bench=BenchmarkExample") for arg in COMMAND]
-        with_cpu = [*COMMAND[:-1], "-cpu=1,2", COMMAND[-1]]
+        with_cpu = [*COMMAND[:-1], "-cpu=4", COMMAND[-1]]
         with_separate_flag = ["go", "test", "-tags", "enterprise", *COMMAND[2:]]
         with_skip = [*COMMAND[:-1], "-skip=BenchmarkOther", COMMAND[-1]]
         with_go_file = [*COMMAND[:-1], "bench_test.go"]
@@ -728,20 +728,25 @@ class RealGoProducerTest(unittest.TestCase):
         env_patch = patch.dict(os.environ, {
             "BENCH_FULL_CANDIDATE_ROUNDS": "0",
             "GOFLAGS": "",
+            "GOMAXPROCS": "4",
         })
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
     def _init_repo(self, path: Path, bench_code: str) -> None:
         path.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-        subprocess.run(["git", "config", "user.name", "Example"], cwd=path, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=path, check=True)
+        git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        subprocess.run(["git", "init", "-q"], cwd=path, env=git_env, check=True)
+        subprocess.run(["git", "config", "user.name", "Example"], cwd=path, env=git_env, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=path, env=git_env, check=True)
         (path / "go.mod").write_text("module example.com/benchprobe\n\ngo 1.24\n")
         (path / "p").mkdir()
         (path / "p/bench_test.go").write_text(bench_code)
-        subprocess.run(["git", "add", "."], cwd=path, check=True)
-        subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True)
+        subprocess.run(["git", "add", "."], cwd=path, env=git_env, check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgSign=false", "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "init"],
+            cwd=path, env=git_env, check=True,
+        )
 
     def test_real_go_test_narrowing_and_cpu1_hyphen_names(self):
         go_bin = shutil.which("go")
@@ -878,6 +883,32 @@ class RealGoProducerTest(unittest.TestCase):
                     dup, out_c12 / "candidate-1.txt",
                     json.loads((out_c12 / "inputs.json").read_text())["baseline"],
                     count=1, cpu_list=[1, 2],
+                )
+
+            # Symmetric incomplete -cpu=1,2 output (CPU 2 missing ns/op on both sides) must fail closed.
+            base_header = "\n".join(
+                line for line in (out_c12 / "baseline-1.txt").read_text().splitlines()
+                if not line.startswith("Benchmark")
+            )
+            only_cpu1 = base_header + "\nBenchmarkAlpha 1000 100 ns/op\n"
+            inc_base, inc_cand = tmp_root / "inc-base.txt", tmp_root / "inc-cand.txt"
+            inc_base.write_text(only_cpu1)
+            inc_cand.write_text(only_cpu1)
+            with self.assertRaisesRegex(RUN.RunError, "sample count"):
+                RUN.validate_outputs(
+                    inc_base, inc_cand,
+                    json.loads((out_c12 / "inputs.json").read_text())["baseline"],
+                    count=1, cpu_list=[1, 2],
+                )
+
+            # 5. Go flag aliases (-test.skip, --cpu=1, -test.cpu=1, -cpu=+1, -cpu=1,, interior quote).
+            for gf in ("-test.cpu=1", "--cpu=1", "-cpu=+1", "-cpu=1,", "-tags=bench'probe -cpu=1"):
+                self.assertEqual(RUN._command_cpu_list(cmd, gf), [1], gf)
+            for skip_gf in ("-skip=^BenchmarkX$", "--skip=^BenchmarkX$", "-test.skip=^BenchmarkX$", "--test.skip=^BenchmarkX$"):
+                self.assertEqual(
+                    RUN.common_candidate_commands(cmd, {("./p", "BenchmarkX/a"): Counter({4: 1})}, goflags=skip_gf),
+                    [cmd],
+                    skip_gf,
                 )
 
 
