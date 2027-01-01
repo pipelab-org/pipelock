@@ -1764,3 +1764,108 @@ func TestEvidenceSelectedUIDInCleanupRetiresHistoricalRoots(t *testing.T) {
 		})
 	}
 }
+
+// Revoking evidence access across recorder and historical non-log roots must
+// preserve both access and default ACL masks on roots, nested subdirectories,
+// and files during full removal and setup cleanup.
+func TestEvidenceRevokePreservesAccessAndDefaultMasks(t *testing.T) {
+	const selected, unrelated, next = "60121", "60122", "60123"
+
+	seedMaskedRoot := func(t *testing.T, root string) (sub, child string) {
+		t.Helper()
+		sub = filepath.Join(root, "nested")
+		if err := os.MkdirAll(sub, modeDirPrivate); err != nil {
+			t.Fatal(err)
+		}
+		child = filepath.Join(root, "private.jsonl")
+		if err := os.WriteFile(child, []byte("private\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirACL := "u:" + selected + ":r-x,u:" + unrelated + ":r--,m::---,d:u::rwx,d:u:" + selected + ":r-x,d:u:" + unrelated + ":r--,d:g::---,d:m::---,d:o::---"
+		logFixtureACL(t, root, "setfacl", "-n", "-m", dirACL)
+		logFixtureACL(t, sub, "setfacl", "-n", "-m", dirACL)
+		logFixtureACL(t, child, "setfacl", "-n", "-m", "u:"+selected+":r--,u:"+unrelated+":r--,m::---")
+		return sub, child
+	}
+
+	assertMasksPreserved := func(t *testing.T, removed string, dirs, files []string) {
+		t.Helper()
+		for _, path := range append(slices.Clone(dirs), files...) {
+			acl := currentLogACL(t, path)
+			if hasEvidenceEntry(t, path, removed) {
+				t.Errorf("revoked user %s still present on %s:\n%s", removed, path, acl)
+			}
+			if !strings.Contains(acl, "mask::---") || !strings.Contains(acl, "user:"+unrelated+":r--\t#effective:---") {
+				t.Errorf("access mask widened for unrelated reader on %s:\n%s", path, acl)
+			}
+		}
+		for _, dir := range dirs {
+			acl := currentLogACL(t, dir)
+			if !strings.Contains(acl, "default:mask::---") || !strings.Contains(acl, "default:user:"+unrelated+":r--\t#effective:---") {
+				t.Errorf("default mask widened for unrelated reader on %s:\n%s", dir, acl)
+			}
+		}
+	}
+
+	t.Run("full removal across recorder and historical non-log root", func(t *testing.T) {
+		env := evidenceCleanupFixture(t)
+		grantEverything(t, env, selected)
+		olderDir := filepath.Join(env.dataDir, "older-evidence")
+		recSub, recChild := seedMaskedRoot(t, env.recorderDir())
+		olderSub, olderChild := seedMaskedRoot(t, olderDir)
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{
+			Operator: selected,
+			UID:      selected,
+			Dirs:     []string{olderDir, env.recorderDir()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := revokeEvidenceACLs(t.Context(), env, false); err != nil {
+			t.Fatalf("revokeEvidenceACLs: %v", err)
+		}
+		assertMasksPreserved(t, selected,
+			[]string{env.recorderDir(), recSub, olderDir, olderSub},
+			[]string{recChild, olderChild},
+		)
+	})
+
+	t.Run("setup cleanup across recorder and historical non-log root", func(t *testing.T) {
+		env := evidenceCleanupFixture(t)
+		olderDir := filepath.Join(env.dataDir, "older-evidence")
+		recSub, recChild := seedMaskedRoot(t, env.recorderDir())
+		olderSub, olderChild := seedMaskedRoot(t, olderDir)
+		if err := writeEvidenceACLInventory(env, evidenceACLInventory{
+			Dirs:    []string{olderDir, env.recorderDir()},
+			Cleanup: []string{selected},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Fail the new grant on dataDir right after finishEvidenceCleanup so we
+		// observe the exact post-cleanup ACLs on both recorderDir and olderDir
+		// without the new operator's -m grant mutating recorderDir.
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if name == testSetfaclCmd && slices.Contains(args, "-m") && slices.Contains(args, env.dataDir) {
+				return "", 1, errEvidenceFault
+			}
+			return realRunCommand(ctx, name, args...)
+		}
+		env.operatorUser = next
+		step := stepGrantEvidenceACLs()
+		if applied, err := step.apply(t.Context(), env); !applied || !errors.Is(err, errEvidenceFault) {
+			t.Fatalf("apply = (%t, %v), want injected dataDir grant failure", applied, err)
+		}
+		env.runCmd = realRunCommand
+		assertMasksPreserved(t, selected,
+			[]string{env.recorderDir(), recSub, olderDir, olderSub},
+			[]string{recChild, olderChild},
+		)
+		// Undoing the failed attempt must also preserve masks on recorderDir.
+		if err := step.undo(t.Context(), env); err != nil {
+			t.Fatalf("undo: %v", err)
+		}
+		assertMasksPreserved(t, selected,
+			[]string{env.recorderDir(), recSub, olderDir, olderSub},
+			[]string{recChild, olderChild},
+		)
+	})
+}

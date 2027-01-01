@@ -107,23 +107,17 @@ func evidenceACLCommands(operator, dataDir string, dirs []string) []workspaceCom
 }
 
 // evidenceACLRevokeCommands removes the operator ACL from the evidence dirs and
-// the traverse-only grant from the data-dir parent. Best-effort: dirs that no
-// longer exist are simply skipped by the caller.
+// the traverse-only grant from the data-dir parent. Every setfacl invocation
+// passes -n so removing an entry never recalculates an access or default mask
+// and unmasks an unrelated reader. Best-effort: dirs that no longer exist are
+// simply skipped by the caller.
 func (env *installEnv) evidenceACLRevokeCommands(operator string, dirs []string) []workspaceCommand {
 	var commands []workspaceCommand
 	for _, dir := range dirs {
-		revoke := func(args ...string) []string {
-			// Recomputing the shared mask on removal can give a different
-			// reader access to a private log inherited with an empty mask.
-			if dir == env.logsDir() {
-				return append([]string{"-n"}, args...)
-			}
-			return args
-		}
 		commands = append(commands,
-			workspaceCommand{name: "setfacl", args: revoke("-R", "-x", "u:"+operator, dir)},
-			workspaceCommand{name: "setfacl", args: revoke("-x", "d:u:"+operator, dir)},
-			workspaceCommand{name: "find", args: append([]string{dir, "-mindepth", "1", "-type", "d", "-exec", "setfacl"}, revoke("-x", "d:u:"+operator, "{}", "+")...)},
+			workspaceCommand{name: "setfacl", args: []string{"-n", "-R", "-x", "u:" + operator, dir}},
+			workspaceCommand{name: "setfacl", args: []string{"-n", "-x", "d:u:" + operator, dir}},
+			workspaceCommand{name: "find", args: []string{dir, "-mindepth", "1", "-type", "d", "-exec", "setfacl", "-n", "-x", "d:u:" + operator, "{}", "+"}},
 		)
 	}
 	commands = append(commands, workspaceCommand{

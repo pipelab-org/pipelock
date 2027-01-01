@@ -447,7 +447,7 @@ func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *te
 		t.Fatalf("apply = (%t, %v)", applied, err)
 	}
 	runner.calls = nil
-	revoke := argvFor("setfacl", "-R", "-x", "u:1001", env.recorderDir())
+	revoke := argvFor("setfacl", "-n", "-R", "-x", "u:1001", env.recorderDir())
 	runner.on(revoke, "injected revoke failure", 1, nil)
 	if err := step.undo(context.Background(), env); err == nil || !strings.Contains(err.Error(), "injected revoke failure") {
 		t.Fatalf("undo error = %v; want revocation failure", err)
@@ -465,7 +465,7 @@ func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *te
 		t.Fatalf("later full rollback: %v", err)
 	}
 	for _, operator := range []string{"1001", containInstallOperatorUser} {
-		if !rollbackRunnerCalled(runner, "setfacl", "-R -x u:"+operator+" "+env.recorderDir()) {
+		if !rollbackRunnerCalled(runner, "setfacl", "-n -R -x u:"+operator+" "+env.recorderDir()) {
 			t.Fatalf("full rollback did not revoke %s: %+v", operator, runner.calls)
 		}
 	}
@@ -498,7 +498,7 @@ func TestStepGrantEvidenceACLs_JoinsRevokeAndRestoreFailures(t *testing.T) {
 	if applied, err := step.apply(context.Background(), env); err != nil || !applied {
 		t.Fatalf("apply = (%t, %v)", applied, err)
 	}
-	runner.on(argvFor("setfacl", "-R", "-x", "u:1001", env.recorderDir()), "revoke denied", 1, nil)
+	runner.on(argvFor("setfacl", "-n", "-R", "-x", "u:1001", env.recorderDir()), "revoke denied", 1, nil)
 	runner.on(argvFor("setfacl", "-k", "-n", "--set=user::rwx,user:1000:r-x,group::---,mask::r-x,other::---", env.recorderDir()), "restore denied", 1, nil)
 	err := step.undo(context.Background(), env)
 	if err == nil || !strings.Contains(err.Error(), "revoke denied") || !strings.Contains(err.Error(), "restore denied") {
@@ -791,7 +791,7 @@ func TestStepGrantEvidenceACLs_PropagatesSetfaclFailure(t *testing.T) {
 	if !rollbackRunnerCalled(runner, "setfacl", "-n -x u:1000 "+env.dataDir) {
 		t.Fatalf("undo did not revoke the operator grant: %+v", runner.calls)
 	}
-	if !rollbackRunnerCalled(runner, "setfacl", "-R -x u:1000 "+dirs[0]) {
+	if !rollbackRunnerCalled(runner, "setfacl", "-n -R -x u:1000 "+dirs[0]) {
 		t.Fatalf("undo did not revoke the directory grant after the later failure: %+v", runner.calls)
 	}
 	if _, err := os.Stat(env.evidenceACLInvPath); !errors.Is(err, os.ErrNotExist) {
