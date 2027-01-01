@@ -657,13 +657,24 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 		})
 		var found, noted []TextDLPMatch
 		confirms := new(sectionCounts)
+		confirmView := viewConfirmation(func(body string) TextDLPResult {
+			confirmCtx, _ := syntheticSectionScanContext(ctx)
+			text, cards := "", ""
+			if p.text {
+				text = body
+			}
+			if p.cards {
+				cards = body
+			}
+			return s.scanTextDLPViews(confirmCtx, text, cards, scan)
+		})
 		for i, r := range results {
 			incomplete = incomplete || r.Incomplete || !done[i]
 			if sections[i] == (textSection{0, len(bodies[i].text)}) {
 				found, noted = append(found, r.Matches...), append(noted, r.InformationalMatches...)
 				continue // nothing was cut
 			}
-			r = s.dropCutDLPAnchors(r, held, func(marker string) TextDLPResult {
+			r = s.dropCutDLPAnchors(r, held, func() TextDLPResult { return confirmView(bodies[i].text) }, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := bodies[i].splitCutCarriers(bodies[i].text[sections[i].start:sections[i].end], sections[i].start, sections[i].end)
 				body := bodies[i].marked(sections[i], part, marker)
@@ -811,7 +822,7 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
 			result.Incomplete = result.Incomplete || r.Incomplete
-			r = s.dropCutDLPAnchors(r, nil, func(marker string) TextDLPResult {
+			r = s.dropCutDLPAnchors(r, nil, nil, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
 				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)
@@ -913,13 +924,30 @@ func (s *Scanner) maybeCut(rule string, span MatchSpan) bool {
 	return anchored && !slices.ContainsFunc(tokenViews, func(view string) bool { return strings.Contains(span.ViewLabel, view) })
 }
 
+// An unbounded expression can consume any finite cut marker. Confirm surviving
+// anchor matches against the complete view before accepting them. Sections of
+// each view are consecutive, so only the most recent result needs to be kept.
+// Pieces are checked by their enclosing section, outside the section cache.
+func viewConfirmation[T any](scan func(string) T) func(string) T {
+	var last string
+	var valid bool
+	var result T
+	return func(text string) T {
+		if !valid || last != text {
+			result = scan(text)
+			last, valid = text, true
+		}
+		return result
+	}
+}
+
 // A part of a text is scanned again with its cut ends marked if it names a rule that
 // uses an anchor. What matches only without the marks owes it to the cut. A match at
 // a true start or end lies inside a part around it as well, and is found there. The
 // second scan only confirms: it is not remembered, and what it says of files that the
 // marks or the cut damaged is ignored.
 
-func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, again func(string) TextDLPResult) TextDLPResult {
+func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, complete func() TextDLPResult, again func(string) TextDLPResult) TextDLPResult {
 	suspect := func(m TextDLPMatch) bool { return !held[m.PatternName] && s.maybeCut(m.PatternName, m.span) }
 	width := -1
 	for _, m := range r.Matches {
@@ -940,14 +968,26 @@ func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, again
 	if marked.Incomplete || limitedByDecoding(marked) && !limitedByDecoding(r) {
 		return r
 	}
-	drop := func(m TextDLPMatch) bool { return suspect(m) && len(repeatedFindings([]TextDLPMatch{m}, marked)) == 0 }
+	drop := func(m TextDLPMatch) bool {
+		if !suspect(m) {
+			return false
+		}
+		if len(repeatedFindings([]TextDLPMatch{m}, marked)) == 0 {
+			return true
+		}
+		if complete == nil {
+			return false
+		}
+		view := complete()
+		return !view.Incomplete && !HasInspectionLimit(view.Matches) && len(repeatedFindings([]TextDLPMatch{m}, view)) == 0
+	}
 	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
 	r.InformationalMatches = slices.DeleteFunc(slices.Clone(r.InformationalMatches), drop)
 	r.Clean = len(r.Matches) == 0 && !r.Incomplete
 	return r
 }
 
-func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bool, again func(string) ResponseScanResult) ResponseScanResult {
+func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bool, complete func() ResponseScanResult, again func(string) ResponseScanResult) ResponseScanResult {
 	suspect := func(m ResponseMatch) bool { return !held[m.PatternName] && s.maybeCut(m.PatternName, m.span) }
 	width := -1
 	for _, m := range r.Matches {
@@ -968,7 +1008,18 @@ func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bo
 		return r
 	}
 	drop := func(m ResponseMatch) bool {
-		return suspect(m) && !slices.ContainsFunc(slices.Concat(marked.Matches, marked.WarnedMatches), func(w ResponseMatch) bool { return w.PatternName == m.PatternName })
+		if !suspect(m) {
+			return false
+		}
+		same := func(w ResponseMatch) bool { return w.PatternName == m.PatternName }
+		if !slices.ContainsFunc(marked.Matches, same) && !slices.ContainsFunc(marked.WarnedMatches, same) {
+			return true
+		}
+		if complete == nil {
+			return false
+		}
+		view := complete()
+		return !view.Failed() && !view.InspectionIncomplete && !slices.ContainsFunc(view.Matches, same) && !slices.ContainsFunc(view.WarnedMatches, same)
 	}
 	found := len(r.Matches)
 	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
@@ -1268,11 +1319,15 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 		results[first+i] = s.scanInjectionSection(ctx, bodies[i], sections[i], stops, limited)
 	})
 	confirms := new(sectionCounts)
+	confirmView := viewConfirmation(func(body string) ResponseScanResult {
+		confirmCtx, _ := syntheticSectionScanContext(ctx)
+		return s.ScanResponseOutbound(confirmCtx, body)
+	})
 	for i, at := range sections {
 		if at == (textSection{0, len(bodies[i].text)}) {
 			continue // nothing was cut
 		}
-		results[first+i] = s.dropCutWordingAnchors(results[first+i], held, func(marker string) ResponseScanResult {
+		results[first+i] = s.dropCutWordingAnchors(results[first+i], held, func() ResponseScanResult { return confirmView(bodies[i].text) }, func(marker string) ResponseScanResult {
 			confirmCtx, _ := syntheticSectionScanContext(ctx)
 			part, cut := bodies[i].splitCutCarriers(bodies[i].text[at.start:at.end], at.start, at.end)
 			body := bodies[i].marked(at, part, marker)
@@ -1464,7 +1519,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			}
 			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
-			r = s.dropCutWordingAnchors(r, nil, func(marker string) ResponseScanResult {
+			r = s.dropCutWordingAnchors(r, nil, nil, func(marker string) ResponseScanResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
 				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)

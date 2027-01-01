@@ -1051,6 +1051,66 @@ func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
 	})
 }
 
+func TestSectionsUseDocumentEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name, rule string
+		end        bool
+	}{
+		{"start", `\A[^z]*override_cue`, false},
+		{"end", `override_cue[^z]*\z`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := cleanMemoScanner(t, func(c *config.Config) {
+				on := true
+				c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+				c.ResponseScanning.Enabled = true
+				c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Document", Regex: tc.rule}}
+				c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Document", Regex: tc.rule, Severity: config.SeverityHigh})
+			})
+			b := []byte(strings.ReplaceAll(sectionProse(sectionRandom(42), 250<<10), "z", "a"))
+			copy(b[len(b)/2:], "override_cue")
+			edge := 0
+			if tc.end {
+				edge = len(b) - 1
+			}
+			ctx := WithCleanScanScope(t.Context(), "reader")
+			for _, ch := range []byte{'z', 'a'} {
+				b[edge] = ch
+				text := string(b)
+				want := ch == 'a'
+				w := s.ScanJoinedTextForInjection(WithSectionStops(ctx), text)
+				if w.Failed() || w.InspectionIncomplete || slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Document" }) != want {
+					t.Errorf("wording: edge %c, want match %v, error %q", ch, want, w.ScanError)
+				}
+				d := s.ScanJoinedTextForDLP(WithSectionStops(ctx), text, "")
+				if d.Incomplete || limitedByDecoding(d) || slices.Contains(sectionNames(d), "Document") != want {
+					t.Errorf("DLP: edge %c, want match %v, got %v", ch, want, sectionNames(d))
+				}
+			}
+		})
+	}
+}
+
+func TestIncompleteViewKeepsAnchorFindings(t *testing.T) {
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Document", Regex: `\A[^z]*override_cue`, Severity: config.SeverityHigh})
+	})
+	d := TextDLPResult{Matches: []TextDLPMatch{{PatternName: "Document"}}}
+	for _, view := range []TextDLPResult{{Incomplete: true}, {Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}} {
+		got := s.dropCutDLPAnchors(d, nil, func() TextDLPResult { return view }, func(string) TextDLPResult { return d })
+		if got.Clean || !slices.Contains(sectionNames(got), "Document") {
+			t.Fatal("incomplete confirmation discarded the DLP finding")
+		}
+	}
+	w := ResponseScanResult{Matches: []ResponseMatch{{PatternName: "Document"}}}
+	for _, view := range []ResponseScanResult{{InspectionIncomplete: true}, {ScanError: injectionDecodeLimitReason}} {
+		got := s.dropCutWordingAnchors(w, nil, func() ResponseScanResult { return view }, func(string) ResponseScanResult { return w })
+		if got.Clean || len(got.Matches) != 1 {
+			t.Fatal("incomplete confirmation discarded the wording finding")
+		}
+	}
+}
+
 func TestSectionsBoundedLineEnd(t *testing.T) {
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
