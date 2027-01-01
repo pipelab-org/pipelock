@@ -83,13 +83,14 @@ type keyFile struct {
 func keyGenerateGroupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "key",
-		Short: "Generate deployment-level signing keys",
+		Short: "Generate deployment-level signing and escrow keys",
 		Long: `Generate deployment-level Ed25519 keys with explicit purpose
 binding. Subcommands:
   generate      Generate one keypair bound to a recognised wire purpose
-  export-public Export the public half of a generated key`,
+  export-public Export the public half of a generated signing key
+  generate-escrow Generate a hybrid escrow keypair`,
 	}
-	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd())
+	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), generateEscrowKeyCmd())
 	return cmd
 }
 

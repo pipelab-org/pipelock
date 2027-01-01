@@ -54,6 +54,7 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 		posixOnly           bool
 		redundantPath       bool
 		externalLink        bool
+		algorithms          string
 	}{
 		{name: "disabled", content: marker, perm: 0o600},
 		{name: "jwt usable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600},
@@ -63,6 +64,7 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 		{name: "jwt not a key set", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable},
 		{name: "jwt unusable with redundant path segment", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable, redundantPath: true},
 		{name: "introspection link outside directory", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600, advisory: unusable, externalLink: true, posixOnly: true},
+		{name: "jwt RSA key on an ML-DSA-only door", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600, advisory: unusable, algorithms: "[ML-DSA-87]"},
 		{name: "jwt group-writable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o660, advisory: unusable, posixOnly: true},
 		{name: "introspection usable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600},
 		{name: "introspection usable with redundant path segment", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600, redundantPath: true},
@@ -103,6 +105,9 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 			switch tc.mode {
 			case config.MCPDoorJWT:
 				raw += fmt.Sprintf("  jwks_file: %q\n", file)
+				if tc.algorithms != "" {
+					raw += "  signing_algorithms: " + tc.algorithms + "\n"
+				}
 			case config.MCPDoorIntrospection:
 				label, otherLabel = introspectionLabel, jwtLabel
 				raw += fmt.Sprintf("  introspection_url: %s/introspect\n  client_id: verifier\n  client_secret_file: %q\n", issuer.URL, file)
@@ -149,7 +154,13 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 			if tc.advisory == unusable {
 				hints := []string{"non-empty", "one-line", "8192 bytes", "owner-only"}
 				if tc.mode == config.MCPDoorJWT {
-					hints = []string{"2048 bits", "distinct key IDs", "alg must be RS256", "use must be sig", "public RSA"}
+					hints = []string{"public key for RS256", "2048 bits", "distinct key IDs", "alg must be RS256", "use must be sig", "private key field"}
+				}
+				if tc.algorithms != "" {
+					hints = []string{"public key for ML-DSA-87", "kty AKP", "alg ML-DSA-87", "private key field"}
+					if strings.Contains(got, "RS256") {
+						t.Errorf("an ML-DSA-only door was told to use RS256: %s", got)
+					}
 				}
 				for _, hint := range append(hints, "symlink", "within its directory") {
 					if !strings.Contains(got, hint) {

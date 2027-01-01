@@ -591,7 +591,7 @@ Enables TLS MITM on CONNECT tunnels, allowing pipelock to decrypt, scan, and re-
 
 Pipelock checks the CONNECT destination before accepting an intercepted tunnel, including every resolved address and the protected metrics listener. It opens the upstream connection when an inner request needs it and repeats the destination checks then. A browser preconnect therefore needs no upstream socket. Encrypted passthrough still connects upstream before accepting CONNECT.
 
-Requires a CA certificate trusted by the agent. Generate one with `pipelock tls init` and install it with `pipelock tls install-ca`.
+Requires a CA certificate trusted by the agent. Generate one with `pipelock tls init` and install it with `pipelock tls install-ca`. TLS interception uses an ECDSA P-256 CA and leaves for downstream client compatibility. ML-DSA issuance is for [private TLS between compatible peers](guides/conductor.md#ml-dsa-certificates-for-private-tls).
 
 For `pipelock contain`, `contain install` also establishes the interception CA in the contained user's NSS database because Chromium-family browsers on Linux do not consume `SSL_CERT_FILE` or the other CA environment variables used by command-line tools. The install requires `certutil` and fails closed if the exact CA cannot be confirmed with SSL CA trust; `contain verify` reports the same browser-consulted control. This trust step does not by itself configure or guarantee a browser automation runtime.
 
@@ -2119,7 +2119,7 @@ Limits worth knowing:
 
 ### OAuth caller verification (`mcp_door`)
 
-`mcp_door` authenticates callers of `pipelock mcp proxy --listen ADDR --upstream URL --config FILE` with an access token issued by an external authorization server. It supports RFC 7662 introspection and RS256 JWT access tokens following RFC 9068. Pipelock doesn't issue tokens or implement client registration. This setting applies to the HTTP MCP listener, including POST, GET streaming/reconnect and DELETE requests. The liveness endpoint and protected-resource metadata remain public. `pipelock run` refuses an enabled door; use the command above.
+`mcp_door` authenticates callers of `pipelock mcp proxy --listen ADDR --upstream URL --config FILE` with an access token issued by an external authorization server. It supports RFC 7662 introspection and signed JWT access tokens following RFC 9068. Pipelock doesn't issue tokens or implement client registration. This setting applies to the HTTP MCP listener, including POST, GET streaming/reconnect and DELETE requests. The liveness endpoint and protected-resource metadata remain public. `pipelock run` refuses an enabled door. Use the command above.
 
 See the [MCP door setup guide](guides/mcp-door-recipe.md) for a complete config and Keycloak JWT and introspection examples.
 
@@ -2141,7 +2141,9 @@ mcp_door:
     - tools:read
 ```
 
-`jwks_file` is an absolute path to an operator-pinned JSON Web Key Set (JWKS). It must contain only valid RSA public signing keys of at least 2048 bits, with distinct key IDs. Private keys, encryption keys and keys declaring another algorithm are refused. The supported signature algorithm is RS256. Token type must be `at+jwt` or `application/at+jwt`; issuer, audience, subject, client ID, expiry, issued-at time and token ID are required. Expired and not-yet-valid tokens, future issued-at times, wrong signatures and mismatched issuer or audience are refused. There's no clock-skew allowance. Duplicate JSON member names are refused. Token-supplied key URLs and embedded keys never select verifier keys. An unknown key ID is a verifier-availability failure, not permission to discover or fetch another key.
+`jwks_file` is an absolute path to an operator-pinned JSON Web Key Set (JWKS). Use public signing keys with distinct key IDs. RS256 keys need at least 2048 bits. ML-DSA keys use the [RFC 9964 AKP format](https://www.rfc-editor.org/rfc/rfc9964.html) with a matching `alg` and public `pub` value. Pipelock refuses private keys, encryption keys, and unsupported key types or algorithms. If a key declares `use`, it must be `sig`. Token type must be `at+jwt` or `application/at+jwt`. Issuer, audience, subject, client ID, expiry, issued-at time and token ID are required. Expired and not-yet-valid tokens, future issued-at times, wrong signatures and mismatched issuer or audience are refused. There's no clock-skew allowance. Duplicate JSON member names are refused. Token-supplied key URLs and embedded keys never select verifier keys. An unknown key ID returns a verifier-availability failure without looking up another key.
+
+For JWT mode, `signing_algorithms` defaults to `[RS256]` when omitted. An RS256-only profile requires a JWKS containing only RSA signing keys. Set an explicit nonempty list of `RS256`, `ML-DSA-65`, or `ML-DSA-87` to replace that default. For example, `signing_algorithms: [ML-DSA-65, ML-DSA-87]` refuses RS256. A mixed list accepts both kinds of signature during issuer migration. The identity provider must issue tokens with the chosen algorithm and supply matching public keys. Restart the listener to change the list. Adding RS256 back is a downgrade from an ML-DSA-only policy. Introspection mode doesn't use this setting.
 
 For introspection, replace the JWT mode and key file with these fields; keep the issuer, audience and enrollment settings:
 
@@ -4380,7 +4382,7 @@ dashboard_snapshot:
 | `receipt_group_prior_signer_keys` | `[]` | Lowercase hex Ed25519 public keys of explicitly trusted predecessor receipt groups after signing-key rotation. Set the retiring group's public key before starting a successor with a new signing key. An untrusted opening is rejected at startup. Applies to multi-chain receipt groups. |
 | `max_entries_per_file` | `10000` | Rotate to a new file after this many entries |
 | `raw_escrow` | `false` | Encrypt raw (pre-redaction) detail to sidecar files |
-| `escrow_public_key` | (required if raw_escrow) | X25519 public key (hex) for escrow encryption |
+| `escrow_public_key` | (required if raw_escrow) | 64-hex X25519 public key or `mlkem1024p384:HEX` hybrid public key. Key changes require a restart. See [raw escrow](guides/flight-recorder.md#raw-escrow). |
 | `completeness.heartbeat_interval` | `60s` | Restart-only interval for signed session heartbeat records. Must parse as a positive duration and be no more than 24h. |
 | `evidence_health.enabled` | `true` | Enable process-local evidence health monitoring and `/stats` evidence-health output. This does not grade an AEL artifact or gate traffic. |
 | `evidence_health.self_audit_interval` | `30s` | Evidence self-audit interval. Must be between 5s and 10m. |

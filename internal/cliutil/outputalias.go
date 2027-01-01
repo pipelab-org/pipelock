@@ -33,8 +33,10 @@ func ExistingFileLabels(flag string, paths []string) map[string]string {
 		if path == "" {
 			continue
 		}
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
+		if !slices.ContainsFunc(pathSpellings(path), func(spelling string) bool {
+			info, err := os.Stat(spelling)
+			return err == nil && info.Mode().IsRegular()
+		}) {
 			continue
 		}
 		label := flag
@@ -95,17 +97,31 @@ func RefuseOutputAliases(protectedPaths map[string]string, outputs map[string]st
 			if protectedPath == "" {
 				continue
 			}
-			same, err := SamePathIdentity(protectedPath, outputPath)
-			if err != nil {
-				return fmt.Errorf("resolve %s against %s: %w", outputFlag, protectedLabel, err)
-			}
-			if same {
-				return fmt.Errorf("%s must not name %s (%s): writing it would destroy that file",
-					outputFlag, protectedLabel, filepath.Clean(protectedPath))
+			for _, protected := range pathSpellings(protectedPath) {
+				for _, output := range pathSpellings(outputPath) {
+					same, err := SamePathIdentity(protected, output)
+					if err != nil {
+						return fmt.Errorf("resolve %s against %s: %w", outputFlag, protectedLabel, err)
+					}
+					if same {
+						return fmt.Errorf("%s must not name %s (%s): writing it would destroy that file",
+							outputFlag, protectedLabel, filepath.Clean(protectedPath))
+					}
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// pathSpellings returns the path as given and as filepath.Clean writes it. The
+// two can name different files when a directory symlink comes before "..", and
+// readers and writers differ in which one they open, so both are protected.
+func pathSpellings(path string) []string {
+	if cleaned := filepath.Clean(path); cleaned != path {
+		return []string{path, cleaned}
+	}
+	return []string{path}
 }
 
 // SamePathIdentity reports whether two paths name the same file. It resolves
@@ -185,12 +201,22 @@ func RefuseOpenedFileAliases(opened *os.File, protected map[string]string) error
 		if protectedPath == "" {
 			continue
 		}
-		protectedInfo, statErr := os.Stat(protectedPath)
-		if statErr != nil {
-			return fmt.Errorf("verify the opened output file is not %s: %w", label, statErr)
-		}
-		if os.SameFile(openedInfo, protectedInfo) {
-			return fmt.Errorf("the output file resolved to %s: refusing to write over it", label)
+		// A cleaned writer opens filepath.Clean(protectedPath), which can be a
+		// different inode from the path as spelled. Check both. The spelled
+		// path still fails closed when it cannot be stat'd, because that is
+		// the path the caller already read. A cleaned spelling that is simply
+		// absent is not that file.
+		for _, spelling := range pathSpellings(protectedPath) {
+			protectedInfo, statErr := os.Stat(spelling)
+			if statErr != nil {
+				if spelling == protectedPath || !errors.Is(statErr, os.ErrNotExist) {
+					return fmt.Errorf("verify the opened output file is not %s: %w", label, statErr)
+				}
+				continue
+			}
+			if os.SameFile(openedInfo, protectedInfo) {
+				return fmt.Errorf("the output file resolved to %s: refusing to write over it", label)
+			}
 		}
 	}
 	return nil

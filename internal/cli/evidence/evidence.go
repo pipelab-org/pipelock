@@ -41,7 +41,7 @@ func Cmd() *cobra.Command {
 		Use:   "evidence",
 		Short: "Offline evidence viewer for a single agent (Free)",
 	}
-	cmd.AddCommand(viewCmd())
+	cmd.AddCommand(viewCmd(), decryptEscrowCmd())
 	cmd.AddCommand(serveCmd())
 	cmd.AddCommand(egressCmd())
 	cmd.AddCommand(expireCmd())

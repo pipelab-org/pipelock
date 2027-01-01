@@ -9,7 +9,6 @@ package conductor
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -499,8 +498,8 @@ func serveTLSConfig(clientCAPath string) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read client CA bundle: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
+	pool, err := tlsfile.PeerCAPool(pemBytes)
+	if err != nil {
 		return nil, errors.New("client CA bundle contains no PEM certificates")
 	}
 	return &tls.Config{

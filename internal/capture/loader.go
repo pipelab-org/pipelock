@@ -15,11 +15,10 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/nacl/box"
 )
 
 // ErrSidecarDecrypt is returned when replay was asked to use encrypted
@@ -36,6 +35,8 @@ type ReplayOptions struct {
 	// EscrowPrivateKey is the X25519 private key used to decrypt payload
 	// sidecars written by Writer when capture escrow is enabled.
 	EscrowPrivateKey []byte
+	// EscrowKeys provides the format-specific private keys for sidecar replay.
+	EscrowKeys escrow.Keys
 	// Contract enables contract-aware replay for supported surfaces.
 	Contract *contract.Contract
 	// SessionFilter optionally limits replay to matching session directories.
@@ -44,11 +45,6 @@ type ReplayOptions struct {
 	// embedded agent matches the requested agent) rather than trusting the
 	// directory name alone.
 	SessionFilter func(name, sessionDir string) bool
-}
-
-type replayEscrowKey struct {
-	pub  [32]byte
-	priv [32]byte
 }
 
 // LoadAndReplay reads all capture sessions from sessionsDir, replays each
@@ -76,9 +72,13 @@ func LoadAndReplay(cfg *config.Config, sessionsDir string) ([]ReplayedRecord, in
 // decryption enabled.
 func LoadAndReplayWithOptions(cfg *config.Config, sessionsDir string, opts ReplayOptions) ([]ReplayedRecord, int, int, string, error) {
 	sessionsDir = filepath.Clean(sessionsDir)
-	escrowPriv, err := decodeReplayEscrowPrivateKey(opts.EscrowPrivateKey)
-	if err != nil {
-		return nil, 0, 0, "", err
+	escrowKeys := opts.EscrowKeys
+	if len(opts.EscrowPrivateKey) != 0 {
+		var err error
+		escrowKeys, err = escrowKeys.WithLegacy(opts.EscrowPrivateKey)
+		if err != nil {
+			return nil, 0, 0, "", fmt.Errorf("%w: %w", ErrSidecarDecrypt, err)
+		}
 	}
 
 	if err := receiptinput.RefuseTree(sessionsDir, "policy replay", "capture replay"); err != nil {
@@ -160,7 +160,7 @@ func LoadAndReplayWithOptions(cfg *config.Config, sessionsDir string, opts Repla
 					return nil
 				}
 
-				summary, scannerInput, sidecarDecrypted, err := extractCaptureSummaryWithOptions(entry, sessionDir, escrowPriv)
+				summary, scannerInput, sidecarDecrypted, err := extractCaptureSummaryWithOptions(entry, sessionDir, escrowKeys)
 				if err != nil {
 					if errors.Is(err, ErrSidecarDecrypt) {
 						return err
@@ -207,7 +207,7 @@ func LoadAndReplayWithOptions(cfg *config.Config, sessionsDir string, opts Repla
 // CEE) return empty scanner input, producing summary-only replay results.
 // This avoids false diffs from truncated ScannerSample (256 bytes). Full
 // payload replay requires sidecar decryption through ReplayOptions.
-func extractCaptureSummaryWithOptions(entry recorder.Entry, sessionDir string, escrowKey *replayEscrowKey) (CaptureSummary, string, bool, error) {
+func extractCaptureSummaryWithOptions(entry recorder.Entry, sessionDir string, escrowKeys escrow.Keys) (CaptureSummary, string, bool, error) {
 	if entry.Type != EntryTypeCapture {
 		return CaptureSummary{}, "", false, fmt.Errorf("skipping entry type %q", entry.Type)
 	}
@@ -252,8 +252,8 @@ func extractCaptureSummaryWithOptions(entry recorder.Entry, sessionDir string, e
 		// Tool policy replays via ToolName + ToolArgsJSON, no scanner input.
 		scannerInput = ""
 	default:
-		if escrowKey != nil && summary.PayloadRef != "" {
-			input, err := decryptPayloadSidecar(sessionDir, summary, escrowKey)
+		if !escrowKeys.Empty() && summary.PayloadRef != "" {
+			input, err := decryptPayloadSidecar(sessionDir, entry.SessionID, summary, escrowKeys)
 			if err != nil {
 				return CaptureSummary{}, "", false, err
 			}
@@ -268,24 +268,7 @@ func extractCaptureSummaryWithOptions(entry recorder.Entry, sessionDir string, e
 	return summary, scannerInput, false, nil
 }
 
-func decodeReplayEscrowPrivateKey(key []byte) (*replayEscrowKey, error) {
-	if len(key) == 0 {
-		return nil, nil
-	}
-	if len(key) != 32 {
-		return nil, fmt.Errorf("%w: escrow private key must be 32 bytes", ErrSidecarDecrypt)
-	}
-	pub, err := curve25519.X25519(key, curve25519.Basepoint)
-	if err != nil {
-		return nil, fmt.Errorf("%w: derive public key: %w", ErrSidecarDecrypt, err)
-	}
-	var out replayEscrowKey
-	copy(out.priv[:], key)
-	copy(out.pub[:], pub)
-	return &out, nil
-}
-
-func decryptPayloadSidecar(sessionDir string, summary CaptureSummary, escrowKey *replayEscrowKey) (string, error) {
+func decryptPayloadSidecar(sessionDir, sessionID string, summary CaptureSummary, escrowKeys escrow.Keys) (string, error) {
 	if sessionDir == "" {
 		return "", fmt.Errorf("%w: session directory is required", ErrSidecarDecrypt)
 	}
@@ -296,9 +279,10 @@ func decryptPayloadSidecar(sessionDir string, summary CaptureSummary, escrowKey 
 	if err != nil {
 		return "", fmt.Errorf("%w: read %s: %w", ErrSidecarDecrypt, summary.PayloadRef, err)
 	}
-	plaintext, ok := box.OpenAnonymous(nil, ciphertext, &escrowKey.pub, &escrowKey.priv)
-	if !ok {
-		return "", fmt.Errorf("%w: decrypt %s", ErrSidecarDecrypt, summary.PayloadRef)
+	binding := escrow.Binding{Kind: escrow.CapturePayload, Session: sessionID, Ref: summary.PayloadRef}
+	plaintext, err := escrowKeys.Open(binding, ciphertext)
+	if err != nil {
+		return "", fmt.Errorf("%w: decrypt %s: %w", ErrSidecarDecrypt, summary.PayloadRef, err)
 	}
 	if summary.PayloadSHA256 == "" {
 		return "", fmt.Errorf("%w: missing payload_sha256 for %s", ErrSidecarDecrypt, summary.PayloadRef)

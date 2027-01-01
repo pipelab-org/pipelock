@@ -880,8 +880,8 @@ func loadConductorServerCAs(path string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading conductor server CA bundle: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
+	pool, err := tlsfile.PeerCAPool(pem)
+	if err != nil {
 		return nil, errors.New("conductor server CA bundle did not contain any PEM-encoded certificates")
 	}
 	return pool, nil
