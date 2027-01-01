@@ -148,7 +148,7 @@ func runSSEWarnStream(t *testing.T, transport, stream, requestType string, confi
 	t.Helper()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
-	logger, err := audit.New("json", "file", auditPath, false, false)
+	logger, err := audit.New("json", "file", auditPath, false, true)
 	if err != nil {
 		t.Fatalf("audit.New: %v", err)
 	}
