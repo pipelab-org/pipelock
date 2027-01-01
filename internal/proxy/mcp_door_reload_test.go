@@ -19,6 +19,7 @@ func TestMCPDoorReload(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.Internal = nil
 			cfg.MCPDoor = config.MCPDoor{Enabled: enabled, Issuer: "https://issuer.example", Audience: "https://resource.example/mcp", Mode: config.MCPDoorJWT, JWKSFile: filepath.Join(t.TempDir(), "keys.json")}
+			cfg.MCPDoor.SigningAlgorithms = []string{"ML-DSA-87"}
 			p, err := New(cfg, audit.NewNop(), scanner.MustNew(cfg), metrics.New())
 			if err != nil {
 				t.Fatal(err)
@@ -28,6 +29,9 @@ func TestMCPDoorReload(t *testing.T) {
 				name   string
 				modify func(*config.MCPDoor)
 			}{
+				{"remove ML-DSA-only policy", func(d *config.MCPDoor) { d.SigningAlgorithms = nil }},
+				{"add RS256 downgrade", func(d *config.MCPDoor) { d.SigningAlgorithms = []string{"ML-DSA-87", "RS256"} }},
+				{"switch ML-DSA parameter set", func(d *config.MCPDoor) { d.SigningAlgorithms = []string{"ML-DSA-65"} }},
 				{"enabled", func(d *config.MCPDoor) { d.Enabled = !d.Enabled }},
 				{"issuer", func(d *config.MCPDoor) { d.Issuer = "https://other.example" }},
 				{"audience", func(d *config.MCPDoor) { d.Audience = "https://other.example/mcp" }},

@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/fleet/sink"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -453,4 +454,8 @@ func writeTestCA(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerHandshakes(t, listenerTLSConfig)
 }

@@ -283,6 +283,26 @@ refused one. Keep the clocks synchronized. A large clock difference
 can cause even new batches to fall outside the freshness window.
 Network errors and retryable responses still back off.
 
+## ML-DSA certificates for private TLS
+
+Use a Pipelock binary built with Go 1.27 or later on both sides of the connection. Issue the CA and both peer certificates with ML-DSA-87. For example, on the machine that holds the private CA key, run:
+
+```bash
+pipelock tls init --key-type ml-dsa-87 --out ./fleet-ca
+pipelock tls issue --key-type ml-dsa-87 --ca ./fleet-ca/ca.pem --ca-key ./fleet-ca/ca-key.pem \
+  --out ./conductor --dns conductor.vendor.example --validity 24h
+pipelock tls issue --key-type ml-dsa-87 --ca ./fleet-ca/ca.pem --ca-key ./fleet-ca/ca-key.pem \
+  --out ./follower --client-uri spiffe://pipelock.local/orgs/example/fleets/fleet-a/instances/node-a/environments/prod --validity 24h
+```
+
+The trust domain in `--client-uri` has to match `conductor serve --follower-trust-domain`, which defaults to `pipelock.local`. `--ca` has to be a self-signed root.
+
+Install each peer's `cert.pem` and `key.pem` on that peer. Pin only the dedicated ML-DSA CA certificate in the Conductor and fleet sink client trust bundles and in the Conductor server trust bundles on clients. Pipelock refuses classical keys in a chain verified against an ML-DSA anchor on these connections. A bundle that still contains a classical trust anchor can accept a classical chain. Keep the CA private key on the issuing machine.
+
+Go 1.26 builds refuse ML-DSA certificate issuance before writing files. TLS key exchange and certificate authentication are separate. The hybrid TLS key exchange doesn't turn ECDSA certificates into ML-DSA identities.
+
+TLS interception uses ECDSA P-256. Chrome documents ML-DSA support for private hierarchies starting in Chrome 150, and Firefox documents private-PKI support. Interception has to work with the actual browsers and agent runtimes connecting to it. [Go TLS release notes](https://go.dev/doc/go1.27#crypto/tls) · [Chrome private PKI testing](https://googlechrome.github.io/chromerootprogram/cqrp/testing/) · [Firefox deployment update](https://blog.mozilla.org/en/mozilla/post-quantum-transition/)
+
 ## Trying it locally (`pipelock conductor bootstrap`)
 
 `conductor bootstrap` stands up a complete local dev fleet end to end: it

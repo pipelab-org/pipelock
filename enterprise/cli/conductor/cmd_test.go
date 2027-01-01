@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -1000,4 +1001,8 @@ func TestEnvOnlyCommand_RequireIntermediateHonored(t *testing.T) {
 			t.Fatalf("expected post-gate --org-id error, got %v", err)
 		}
 	})
+}
+
+func TestMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerHandshakes(t, serveTLSConfig)
 }
