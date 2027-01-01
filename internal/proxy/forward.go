@@ -1565,6 +1565,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	forwardReceiptVerdict := config.ActionAllow
 	forwardReceiptLayer := ""
 	forwardReceiptPattern := ""
+	forwardBodyIncomplete := "" // set when audit mode sends a body without a finished scan
 	withForwardRedaction := func(opts receipt.EmitOpts) receipt.EmitOpts {
 		opts.RedactionProfile = cfg.Redaction.DefaultProfile
 		opts.RedactionReport = forwardRedactionReport
@@ -2189,7 +2190,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		applyBodyScanRedaction(&bodyReq, p.currentRedactionRuntimeFor(cfg))
 		bodyCheck := p.metrics.BeginEgressCheck()
-		buf, bodyResult := scanRequestBody(requestFieldContext(r.Context(), agent, clientIP, id.Auth), bodyReq)
+		buf, bodyResult := scanRequestBody(requestFieldContext(r.Context(), agent, clientIP, id.Auth, bodyReq.Host, r.Header), bodyReq)
 		evidence.exemptions(httpBodyOriginal, bodyResult.exemptions(droppedBody))
 		bodyCheckStatus := egressBodyResult(bodyResult)
 		bodyCheck.Finish(bodyCheckStatus)
@@ -2447,11 +2448,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					"blocked: "+reason+" (escalated)", http.StatusForbidden)
 				return
 			}
-			if action == config.ActionWarn {
-				recordIncompleteFileObservation(p.metrics, p.logger, actx, action, agentLabel, bodyResult)
+			if action == config.ActionWarn || bodyResult.InspectionIncomplete != "" {
+				recordIncompleteFileObservation(p.metrics, p.logger, actx, config.ActionWarn, agentLabel, bodyResult)
 				forwardReceiptVerdict = config.ActionWarn
 				forwardReceiptLayer = scannerLabel
 				forwardReceiptPattern = receiptPattern
+				if bodyResult.InspectionIncomplete != "" {
+					forwardBodyIncomplete = bodyResult.incompleteNote()
+				}
 			}
 		}
 
@@ -2534,6 +2538,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			forwardReceiptVerdict = config.ActionWarn
 			forwardReceiptLayer = "dlp_header"
 			forwardReceiptPattern = "request_header_secret"
+			if forwardBodyIncomplete != "" {
+				forwardReceiptPattern += "; " + forwardBodyIncomplete
+			}
 		}
 	}
 	if forwardHeaderHadFinding && cfg.AdaptiveEnforcement.Enabled && !isAdaptiveExempt(r.URL.Hostname(), cfg.AdaptiveEnforcement.ExemptDomains) {

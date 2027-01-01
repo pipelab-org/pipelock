@@ -4,8 +4,6 @@
 package scanner
 
 import (
-	"context"
-	"math"
 	"slices"
 	"strings"
 	"unsafe"
@@ -33,7 +31,7 @@ type knownPrefixStep struct {
 }
 
 const (
-	_                   uint16 = maxDecodeCandidates
+	_                   uint16 = denseDecodeCandidates
 	knownPrefixStepSize        = int(unsafe.Sizeof(knownPrefixStep{}))
 )
 
@@ -70,7 +68,6 @@ func (p *knownPrefixProbe) noteRecovery(value string, kind encodedTokenKind, wid
 type outboundDecodePause struct{ state *outboundDecodeState }
 
 type outboundDecodeOptions struct {
-	ctx         context.Context
 	compression *compressionWalk
 	includeURL  bool
 	minPrefix   int
@@ -80,6 +77,7 @@ type outboundDecodeOptions struct {
 	probe       *knownPrefixProbe
 	arenaWin    *arenaWindowBinding
 	arenaShared *sharedDecodes
+	candidates  int // 0 is maxDecodeCandidates
 }
 
 type outboundDecodeState struct {
@@ -96,13 +94,10 @@ type outboundDecodeState struct {
 }
 
 func newOutboundDecodeState(out []decodedResult, queue []string, seen *decodeSeen, opts outboundDecodeOptions) outboundDecodeState {
-	return outboundDecodeState{out: out, queue: queue, seen: seen, opts: opts, limit: decodeLimitsFor(opts.ctx).candidates, freeRoots: len(queue), complete: true}
+	return outboundDecodeState{out: out, queue: queue, seen: seen, opts: opts, limit: maxDecodeCandidates, freeRoots: len(queue), complete: true}
 }
 
 func (s *outboundDecodeState) admit(d decodedResult) bool {
-	if requestDecodeStopped(s.opts.ctx) {
-		return false
-	}
 	if len(d.text) < max(s.opts.minPrefix, 1) || s.seen.has(d.text) {
 		return true
 	}
@@ -119,16 +114,12 @@ func (s *outboundDecodeState) admit(d decodedResult) bool {
 // Byte exhaustion cannot be resumed and never receives another allowance.
 func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 	for s.head < len(s.queue) {
-		if requestDecodeStopped(s.opts.ctx) {
-			return s.out, false, false
-		}
 		if !s.loaded {
 			if s.views == nil {
 				s.views = s.scratch[:0]
 			}
 			var stepComplete bool
 			s.views, stepComplete = decodeEncodingsOnceInto(s.views[:0], s.queue[s.head], decodeStepOptions{
-				ctx:         s.opts.ctx,
 				includeURL:  s.opts.includeURL,
 				minPrefix:   s.opts.minPrefix,
 				withHTML:    s.opts.withHTML,
@@ -149,7 +140,7 @@ func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 				continue
 			}
 			if !s.charged {
-				if len(s.queue[s.head]) > decodeLimitsFor(s.opts.ctx).bytes-s.consumed {
+				if len(s.queue[s.head]) > maxDecodeTotalBytes-s.consumed {
 					return s.out, false, false
 				}
 				s.consumed += len(s.queue[s.head])
@@ -168,7 +159,7 @@ func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 
 func (s *outboundDecodeState) resume(prefix []decodedResult, credit int) ([]decodedResult, bool) {
 	s.out = prefix
-	s.limit = len(prefix) + max(0, min(credit, decodeLimitsFor(s.opts.ctx).candidates))
+	s.limit = len(prefix) + max(0, min(credit, maxDecodeCandidates))
 	out, complete, _ := s.run()
 	return out, complete
 }
@@ -178,17 +169,18 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	consumed := 0
 	freeRoots := len(queue)
 	complete := true
+	limit := opts.candidates
+	if limit == 0 {
+		limit = maxDecodeCandidates
+	}
 	admit := func(d decodedResult) bool {
-		if requestDecodeStopped(opts.ctx) {
-			return false
-		}
 		if len(d.text) < max(opts.minPrefix, 1) {
 			return true
 		}
 		if seen.has(d.text) {
 			return true
 		}
-		if len(out) >= decodeLimitsFor(opts.ctx).candidates {
+		if len(out) >= limit {
 			return false
 		}
 		seen.add(d.text)
@@ -204,9 +196,6 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	var scratch [16]decodedResult
 	views := scratch[:0]
 	for head := 0; head < len(queue); head++ {
-		if requestDecodeStopped(opts.ctx) {
-			return out, false
-		}
 		var stepComplete bool
 		var stepArena *arenaWindowBinding
 		if head == 0 {
@@ -217,7 +206,6 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 			}
 		}
 		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], decodeStepOptions{
-			ctx:         opts.ctx,
 			includeURL:  opts.includeURL,
 			minPrefix:   opts.minPrefix,
 			withHTML:    opts.withHTML,
@@ -246,7 +234,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 				continue
 			}
 			if !charged {
-				if len(queue[head]) > decodeLimitsFor(opts.ctx).bytes-consumed {
+				if len(queue[head]) > maxDecodeTotalBytes-consumed {
 					return out, false
 				}
 				consumed += len(queue[head])
@@ -259,16 +247,16 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 					// HTML/tag phases may extend the original graph before resume.
 					opts.pause.state = &outboundDecodeState{
 						out: slices.Clone(out), queue: slices.Clone(queue), seen: &seenCopy,
-						opts:     outboundDecodeOptions{ctx: opts.ctx, includeURL: opts.includeURL, minPrefix: opts.minPrefix, withHTML: opts.withHTML, sources: opts.sources, compression: opts.compression},
-						consumed: consumed, limit: decodeLimitsFor(opts.ctx).candidates, freeRoots: freeRoots, complete: complete,
+						opts:     outboundDecodeOptions{includeURL: opts.includeURL, minPrefix: opts.minPrefix, withHTML: opts.withHTML, sources: opts.sources, compression: opts.compression},
+						consumed: consumed, limit: maxDecodeCandidates, freeRoots: freeRoots, complete: complete,
 						views: slices.Clone(views), head: head, next: next, loaded: true, charged: charged,
 					}
 				}
 				return out, false
 			}
 		}
-		if end := len(out); opts.probe != nil && !opts.withHTML && end <= decodeLimitsFor(opts.ctx).candidates && end <= math.MaxUint16 {
-			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
+		if end := len(out); opts.probe != nil && !opts.withHTML && end <= limit {
+			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex}) // #nosec G115 -- end is at most limit, which the constant above fits in a uint16
 			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
 			opts.probe.recovery, opts.probe.extraHex = 0, false
 		}
@@ -279,11 +267,8 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 // The original HTML/tag phases have already spent their own allowances. A
 // resumed first walk may complete only when those phases are still closed;
 // discovering work they did not inspect remains an incomplete scan.
-func resumedDecodePhasesClosed(ctx context.Context, tail []decodedResult, seen *decodeSeen) bool {
+func resumedDecodePhasesClosed(tail []decodedResult, seen *decodeSeen) bool {
 	for _, view := range tail {
-		if requestDecodeStopped(ctx) {
-			return false
-		}
 		if view.encoding == encodingUnicodeTags {
 			return false
 		}
@@ -306,17 +291,17 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	var queue [8]string
 	var views [32]decodedResult
 	var pause outboundDecodePause
-	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{ctx: mode.ctx, includeURL: includeURL, minPrefix: minPrefix, pause: &pause, compression: mode.compression, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
+	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, candidates: decodeCandidates(mode.ctx), compression: mode.compression, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
 	collected, phasesComplete := finishDecodePhases(text, collected, &seen, decodePhaseOptions{includeURL: includeURL, minPrefix: minPrefix, mode: mode})
 	complete = complete && phasesComplete
 	if pause.state != nil && phasesComplete {
 		*pause.state.seen = seen
 		before := len(collected)
-		collected, complete = pause.state.resume(collected, min(mode.knownCredit, decodeLimitsFor(mode.ctx).candidates))
+		collected, complete = pause.state.resume(collected, min(mode.knownCredit, maxDecodeCandidates))
 		if mode.knownResumed != nil {
 			*mode.knownResumed = true
 		}
-		complete = complete && resumedDecodePhasesClosed(mode.ctx, collected[before:], &seen)
+		complete = complete && resumedDecodePhasesClosed(collected[before:], &seen)
 	}
 	if len(collected) == 0 {
 		return nil, complete

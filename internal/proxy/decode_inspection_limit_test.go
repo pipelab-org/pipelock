@@ -90,7 +90,7 @@ func TestDecodeInspectionLimitForwardAndFetch(t *testing.T) {
 		{"forward query rounds", http.MethodGet, upstream.URL + "/p?k=" + deepPercent, "", "text/plain", http.StatusForbidden, ""},
 		{"forward path rounds", http.MethodGet, upstream.URL + "/" + deepPercent, "", "text/plain", http.StatusForbidden, ""},
 		{"forward split past twenty values", http.MethodGet, upstream.URL + "/p?" + strings.Join(gapQuery, "&"), "", "text/plain", http.StatusForbidden, ""},
-		{"forward body entity chain", http.MethodPost, upstream.URL + "/upload", deepEntityChain(), "text/plain", http.StatusForbidden, blockreason.ParseError},
+		{"forward body nested escapes", http.MethodPost, upstream.URL + "/upload", deepChainBody(), "text/plain", http.StatusForbidden, blockreason.ParseError},
 		{"forward body JSON number limit", http.MethodPost, upstream.URL + "/upload", `[1e10001]`, "application/json", http.StatusForbidden, blockreason.RequestBodyInspectionLimit},
 		{"forward body control", http.MethodPost, upstream.URL + "/upload", "Tom &amp;amp; Jerry", "text/plain", http.StatusOK, ""},
 		{"forward query control", http.MethodGet, upstream.URL + "/p?q=a%2520b", "", "text/plain", http.StatusOK, ""},
@@ -147,9 +147,9 @@ func TestRequestBodyInspectionLimitReason(t *testing.T) {
 			name, body string
 			reason     blockreason.Reason
 		}{
-			{"limits in DLP and injection scans", deepEntityChain(), blockreason.ParseError},
+			{"limits in DLP and injection scans", deepChainBody(), blockreason.ParseError},
 			{"credential", fakeAPIKey(), blockreason.DLPMatch},
-			{"credential and unfinished scan", fakeAPIKey() + "\n" + deepEntityChain(), blockreason.ParseError},
+			{"credential and unfinished scan", fakeAPIKey() + "\n" + deepChainBody(), blockreason.ParseError},
 		} {
 			t.Run(surface.name+"/"+tc.name, func(t *testing.T) {
 				got := surface.observe(t, []byte(tc.body), "", nil)
@@ -183,7 +183,7 @@ func TestRequestBodyMixedInspectionKeepsUploadHint(t *testing.T) {
 	zipped := uploadArchive(t, map[string][]byte{"unknown.bin": {0xff, 0xfe, 'x'}})
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	if err := writer.WriteField("note", deepEntityChain()); err != nil {
+	if err := writer.WriteField("note", deepChainBody()); err != nil {
 		t.Fatal(err)
 	}
 	part, err := writer.CreateFormFile("file", "a.zip")

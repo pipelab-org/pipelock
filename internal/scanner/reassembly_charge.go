@@ -170,7 +170,7 @@ func (b *assembledBudget) registerCharges(text string, replay *assembledPayload,
 func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) bool {
 	if c == nil {
 		// A caller without a source registry still pays for each decoded byte.
-		if b.used >= b.bytesLimit() {
+		if b.used >= maxDecodeTotalBytes {
 			b.incomplete = true
 			return false
 		}
@@ -184,7 +184,7 @@ func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) 
 	// Complete lanes advance sequentially. Extending the last interval needs
 	// no search or merge; holes and revisits keep the general interval path.
 	if n := len(*lane); n > 0 && (*lane)[n-1].end == offset {
-		if b.used >= b.bytesLimit() {
+		if b.used >= maxDecodeTotalBytes {
 			b.incomplete = true
 			return false
 		}
@@ -197,7 +197,7 @@ func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) 
 	if i < len(*lane) && (*lane)[i].start <= offset && offset < (*lane)[i].end {
 		return true
 	}
-	if b.used >= b.bytesLimit() {
+	if b.used >= maxDecodeTotalBytes {
 		b.incomplete = true
 		return false
 	}
@@ -219,7 +219,7 @@ func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) 
 }
 
 // chargeHexPhases charges offsets [0, count0) on hex phase 0 and [0, count1) on
-// hex phase 1. Callers ensure b.used+count0+count1 <= b.bytesLimit(); when
+// hex phase 1. Callers ensure b.used+count0+count1 <= maxDecodeTotalBytes; when
 // both lanes are empty on a registered source, it records both intervals directly
 // and otherwise falls back to exact interleaved per-byte charging.
 func (b *assembledBudget) chargeHexPhases(c *assembledCharges, count0, count1 int) bool {
@@ -229,7 +229,7 @@ func (b *assembledBudget) chargeHexPhases(c *assembledCharges, count0, count1 in
 		}
 		lane0 := &c.lanes[0][0]
 		lane1 := &c.lanes[0][1]
-		if len(*lane0) == 0 && len(*lane1) == 0 && b.used+count0+count1 <= b.bytesLimit() {
+		if len(*lane0) == 0 && len(*lane1) == 0 && b.used+count0+count1 <= maxDecodeTotalBytes {
 			if count0 > 0 {
 				c.inlineHex[0] = assembledInterval{0, count0}
 				*lane0 = c.inlineHex[0:1:1]

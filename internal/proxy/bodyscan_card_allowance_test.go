@@ -108,22 +108,24 @@ func TestScanRequestBodySortedAndCardViewsDoNotDoubleChargeAllowance(t *testing.
 		}
 	})
 
-	t.Run("over_budget_card_view_still_refuses", func(t *testing.T) {
-		over := strings.Repeat("12345678 ", 1_000_000)
-		for _, sigV4 := range []bool{false, true} {
-			if raceEnabled && sigV4 {
-				continue
-			}
-			matches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
-				texts: []string{"z short", "a short"},
-				cards: []string{"z short", "a short"},
-				atoms: []extract.DLPAtom{
-					{Text: "z short", Card: over},
-					{Text: "a short", Card: "a short"},
-				},
-			}, "", nil, nil, sigV4, nil, "body", nil)
-			if !scanner.HasInspectionLimit(matches) {
-				t.Errorf("SigV4=%v: over-budget card view must refuse, got %+v", sigV4, matches)
+	t.Run("long_card_view_is_read_in_sections", func(t *testing.T) {
+		long := strings.Repeat("12345678 ", 200_000)
+		for _, card := range []string{"", "4532" + "0151" + "1283" + "0366 "} {
+			for _, sigV4 := range []bool{false, true} {
+				if raceEnabled && sigV4 {
+					continue
+				}
+				matches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
+					texts: []string{"z short", "a short"},
+					cards: []string{"z short", "a short"},
+					atoms: []extract.DLPAtom{
+						{Text: "z short", Card: long + "end " + card + "end " + long},
+						{Text: "a short", Card: "a short"},
+					},
+				}, "", nil, nil, sigV4, nil, "body", nil)
+				if scanner.HasInspectionLimit(matches) || (len(matches) > 0) != (card != "") {
+					t.Errorf("SigV4=%v card=%v: %+v", sigV4, card != "", matches)
+				}
 			}
 		}
 	})

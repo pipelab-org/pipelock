@@ -19,7 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// longConversationMessages needs the expanded request limits. The clean and
+// longConversationMessages reaches the decoding limit when it is read in one piece. The clean and
 // split-credential checks are separate top-level tests because each scan of it
 // takes most of a minute under the race detector.
 func longConversationMessages() []map[string]string {
@@ -50,7 +50,7 @@ func longConversationMessages() []map[string]string {
 	return append(messages, map[string]string{"role": "tool", "content": strings.Repeat("!", 128<<10) + `\u005cu0021!%2521!&amp;#33;!=3D21!+ACs-ACE-!`})
 }
 
-func scanLongConversation(t *testing.T, input map[string]any, expanded bool) (result BodyScanResult, stopped bool) {
+func scanLongConversation(t *testing.T, input map[string]any) (result BodyScanResult, stopped bool) {
 	t.Helper()
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
@@ -60,19 +60,16 @@ func scanLongConversation(t *testing.T, input map[string]any, expanded bool) (re
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, result = scanRequestBodyAttempt(t.Context(), BodyScanRequest{
+	_, result = scanRequestBody(t.Context(), BodyScanRequest{
 		Body: bytes.NewReader(body), ContentType: "application/json", MaxBytes: 5 << 20,
 		Scanner: sc, Action: config.ActionBlock,
-	}, &requestBodyInput{expanded: expanded})
+	})
 	return result, scanner.HasInspectionLimit(result.DLPMatches) || result.ScanError != ""
 }
 
-func TestRequestLongConversationDecodeBudget(t *testing.T) {
+func TestRequestLongConversationFinishes(t *testing.T) {
 	input := map[string]any{"messages": longConversationMessages()}
-	if r, stopped := scanLongConversation(t, input, false); r.Clean || !stopped {
-		t.Fatalf("fixture must exhaust the ordinary limits: clean=%v", r.Clean)
-	}
-	if r, _ := scanLongConversation(t, input, true); !r.Clean {
+	if r, _ := scanLongConversation(t, input); !r.Clean {
 		t.Fatalf("ordinary conversation refused: reason=%q scan_error=%q patterns=%v", r.Reason, r.ScanError, dlpMatchNames(r.DLPMatches))
 	}
 }
@@ -87,7 +84,7 @@ func TestRequestLongConversationSplitCredential(t *testing.T) {
 			}
 			split := len(value) / 2
 			// Keep the encoded pieces adjacent, as in the raw JSON reassembly contract.
-			r, stopped := scanLongConversation(t, map[string]any{"messages": messages, "attachment": []string{value[:split], value[split:]}}, true)
+			r, stopped := scanLongConversation(t, map[string]any{"messages": messages, "attachment": []string{value[:split], value[split:]}})
 			if r.Clean || !strings.Contains(strings.Join(dlpMatchNames(r.DLPMatches), ","), "GitHub") || stopped {
 				t.Fatalf("split credential not fully inspected: clean=%v scan_error=%q patterns=%v", r.Clean, r.ScanError, dlpMatchNames(r.DLPMatches))
 			}
@@ -95,7 +92,10 @@ func TestRequestLongConversationSplitCredential(t *testing.T) {
 	}
 }
 
-func TestRequestExpandedDecodeExhaustion(t *testing.T) {
+func TestRequestDecodeExhaustionRefuses(t *testing.T) {
+	if raceEnabled {
+		t.Skip("compares texts; TestLongConversationTurns shows what runs side by side")
+	}
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)

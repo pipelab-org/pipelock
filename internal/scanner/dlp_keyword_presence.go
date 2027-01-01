@@ -42,7 +42,7 @@ func (m *decodingMemo) keywordPresent(gate *config.DLPKeywordMatcher, text strin
 	// Keep both keys: DLP normalization is not generally idempotent.
 	if !normalized {
 		prior, known := m.keywordPresence[keywordPresenceKey{text, gate, true}]
-		if known && keywordPresenceBytes <= m.limits().bytes-work.budget.used && config.DLPKeywordContext(text) == text {
+		if known && keywordPresenceBytes <= maxDecodeTotalBytes-work.budget.used && config.DLPKeywordContext(text) == text {
 			if !work.charge(keywordPresenceBytes) {
 				m.markIncomplete()
 				return true
@@ -54,7 +54,7 @@ func (m *decodingMemo) keywordPresent(gate *config.DLPKeywordMatcher, text strin
 	cost := keywordPresenceBytes + len(text)
 	// This optional shortcut must not consume unavailable work. The exact
 	// predicate can still complete using its existing proximity and maps.
-	if cost > m.limits().bytes-work.budget.used || !work.charge(cost) {
+	if cost > maxDecodeTotalBytes-work.budget.used || !work.charge(cost) {
 		return true
 	}
 	if !normalized {

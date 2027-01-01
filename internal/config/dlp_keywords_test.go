@@ -244,9 +244,9 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// forwarded-header ignore defaults.
 	// Balanced mode with default DLP patterns rebaselined for Extended Private Key validator: xprv.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "af29fbf0ee708799d7a79ab5907c83f58893ff8ebc7521bef5475763ba33af78"},
-		{"mode: balanced\n", "be799c5568018afedf39d2ad4e7baa788b985e139e8b22b6c8bd534fca55f668"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "8563fb7e87a7112bab1e869d932ace1f96ffb4a4484e762644fa992cceda6744"},
+		{keywordConfigYAML(""), "1a58518c20f70c6343baab43e499ec911e5726521b9d5354bcc29dca8a2fce4d"},
+		{"mode: balanced\n", "484944c200c7c25197f2e9d1efd38fd2f29c2ebd765e47eae4fbc3b730f5c994"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "0493cef917eb549c78b05f4438e097b7e48662136bb4109d0aadd1907c15c8d3"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

@@ -165,9 +165,9 @@ const (
 	DefaultSizeExemptScanMaxInflightBytes = 256 * 1024 * 1024
 	// DefaultReverseProxyMaxInflightScanBytes limits the buffered request
 	// bodies a single reverse-proxy instance can hold while inspecting them.
-	// It permits twelve default-sized (5 MiB) uploads at once while keeping the
+	// It permits twelve default-sized (16 MiB) uploads at once while keeping the
 	// process-wide admission cost bounded.
-	DefaultReverseProxyMaxInflightScanBytes = 64 * 1024 * 1024
+	DefaultReverseProxyMaxInflightScanBytes = 12 * DefaultRequestBodyBytes
 
 	// DefaultMaxGap is the default maximum number of non-matching tool calls
 	// allowed between consecutive steps in a chain pattern.
@@ -2495,6 +2495,15 @@ const (
 	ShieldOversizeScanHead = "scan_head"
 	ShieldOversizeWarn     = "warn"
 )
+
+// DefaultRequestBodyBytes is the largest request body that is scanned unless the
+// configuration says otherwise. A conversation of a million tokens is 4 to 8 MB of
+// JSON before any image, and the agent sends all of it with every call.
+const DefaultRequestBodyBytes = 16 * 1024 * 1024
+
+// smallBudgetRequestBodyBytes is the limit for a file that states none, next to a
+// reverse-proxy budget below the default.
+const smallBudgetRequestBodyBytes = 5 * 1024 * 1024
 
 // DefaultMaxImageBytes is the default cap on inbound image response size.
 // Images larger than this are rejected before any parsing so decompression

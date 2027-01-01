@@ -114,7 +114,7 @@ func (s *Scanner) scanAdditionalInjectionViews(ctx context.Context, content, tar
 }
 
 func (s *Scanner) scanAdditionalInjectionViewsWithProof(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, proof responseDeltaProof) ResponseScanResult {
-	return s.walkAdditionalInjectionViews(ctx, content, target, suppress, result, injectionWalkOptions{outboundWorkLimit: 4 * decodeLimitsFor(ctx).bytes, rootProof: proof})
+	return s.walkAdditionalInjectionViews(ctx, content, target, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof})
 }
 
 type injectionWalkOptions struct {
@@ -166,6 +166,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			if outbound {
 				out.Clean = false
 				out.ScanError = injectionInspectionPrefix + issue.reason()
+				out.compressionStarved = issue.limited && issue.starved
 			} else {
 				s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch(issue)})
 			}
@@ -338,7 +339,6 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 	queue.views[0].proof = options.rootProof
 	queue.onNestingDerive = options.onNestingDerive
 	w := injectionWalk{
-		ctx:                  ctx,
 		queue:                &queue,
 		compression:          compressionWalk{ctx: ctx, source: &compressionSourceRef{text: content}},
 		outbound:             outbound,
@@ -347,6 +347,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
 		lines:                lineDecodes{off: options.wholeViews},
+		candidates:           decodeCandidates(ctx),
 	}
 	if options.unmatched != nil {
 		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
@@ -379,10 +380,10 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 }
 
 type injectionWalk struct {
-	ctx                  context.Context
 	compression          compressionWalk
 	empty                *injectionEmptyViews // nil admits every view
 	lines                lineDecodes
+	candidates           int // 0 is maxDecodeCandidates
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -413,7 +414,7 @@ type injectionWalk struct {
 func (w *injectionWalk) nestingLimit() int {
 	limit := w.nestingWorkLimit
 	if limit <= 0 {
-		limit = 4 * decodeLimitsFor(w.ctx).bytes
+		limit = injectionNestingWorkBytes
 	}
 	if w.outbound && w.workLimit > 0 && w.workLimit < limit {
 		return w.workLimit
@@ -473,7 +474,7 @@ func (w *injectionWalk) cacheNesting(index int, nesting injectionNesting) {
 		stored.nesting, stored.nestReady = nesting, true
 		return
 	}
-	if !w.extended || nestCost > decodeLimitsFor(w.ctx).bytes-w.extendedUsed {
+	if !w.extended || nestCost > maxDecodeTotalBytes-w.extendedUsed {
 		return
 	}
 	stored.nesting, stored.nestReady = nesting, true
@@ -498,7 +499,7 @@ func (w *injectionWalk) cachePendingNesting(parentNest *injectionParentNesting) 
 // reclaimNestingCache evicts previously cached nesting maps (oldest first)
 // until needed bytes fit within the phase-2 retained allowance.
 func (w *injectionWalk) reclaimNestingCache(needed int) {
-	for w.extendedUsed+needed > decodeLimitsFor(w.ctx).bytes && len(w.nestCached) > 0 {
+	for w.extendedUsed+needed > maxDecodeTotalBytes && len(w.nestCached) > 0 {
 		idx := w.nestCached[0]
 		w.nestCached = w.nestCached[1:]
 		stored := &w.queue.views[idx]
@@ -526,7 +527,7 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	}
 	parent := w.queue.decodeView(head)
 	w.compression.ctx = ctx
-	if len(parent.text) > decodeLimitsFor(w.ctx).bytes {
+	if len(parent.text) > maxDecodeTotalBytes {
 		// The caller already scanned this text. A larger plain payload is
 		// not a decoding limit; only a transform we will not open is.
 		if additionalInjectionTransformApplies(parent.text) || normalize.ContainsTags(parent.text) || hasTextEncoding(parent.text) {
@@ -555,11 +556,7 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	if w.empty != nil {
 		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
 	}
-	stepCtx := context.Background()
-	if requestBodyDecode(w.ctx) {
-		stepCtx = WithRequestBodyDecodeBudget(stepCtx)
-	}
-	views, outcome := expandResponseDecodeStep(stepCtx, parent.text, options)
+	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, options)
 	w.incomplete = w.incomplete || outcome.Truncated
 	parentNest := injectionParentNesting{lines: options.lines}
 	for i, view := range views {
@@ -636,6 +633,13 @@ func (w *injectionWalk) overWork() bool {
 // admit adds one decoded view and visits it. It reports false when the
 // visitor ended the walk.
 func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
+	candidates, levels := maxDecodeCandidates, responseDecodeMaxDepth
+	if w.candidates > 0 {
+		candidates = w.candidates
+	}
+	if candidates > maxDecodeCandidates {
+		levels = denseDecodeLevels
+	}
 	queue := w.queue
 	digest, duplicate := queue.lookup(view.text)
 	if duplicate {
@@ -648,7 +652,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	// still inside the response cap, including after entity decoding.
 	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
 	charge := parent.depth > 0 && !htmlOfDecoded
-	if len(queue.views) >= decodeLimitsFor(w.ctx).candidates || len(view.text) > decodeLimitsFor(w.ctx).bytes ||
+	if len(queue.views) >= candidates || len(view.text) > maxDecodeTotalBytes ||
 		(w.outbound && charge && w.viewWork(len(view.text), 0) > w.workLimit-w.expanded) {
 		w.drop(head, false, reported)
 		return true
@@ -682,7 +686,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			return true
 		}
 		level = nesting.level
-		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
+		if level > levels && parentNest.nesting.compressed {
 			if !parentNest.exactReady {
 				if parentNest.exactExhausted {
 					w.drop(head, false, reported)
@@ -703,7 +707,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				return true
 			}
 			level = exact.level
-			if level <= responseDecodeMaxDepth {
+			if level <= levels {
 				if len(exact.runs) == 0 {
 					nesting = exact
 				} else {
@@ -712,14 +716,14 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			}
 		}
 	}
-	if level > responseDecodeMaxDepth {
+	if level > levels {
 		if view.label == encodingCompressed {
 			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
 		}
 		w.drop(head, view.label != encodingCompressed, reported)
 		return true
 	}
-	remaining := decodeLimitsFor(w.ctx).bytes
+	remaining := maxDecodeTotalBytes
 	if charge {
 		remaining -= *used
 	}
@@ -735,7 +739,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	}
 	// Edits cost less memory than lines and more time. They are worth it where
 	// the lines hold much that is new.
-	sparse := charge && (!useLines || cost > len(view.text)/injectionLinesCheap) && len(view.text) <= 4*decodeLimitsFor(w.ctx).bytes-w.sparseExpanded
+	sparse := charge && (!useLines || cost > len(view.text)/injectionLinesCheap) && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
 	// In the second phase, a legacy transform of the whole view, such as
 	// quoted-printable decoding, aligns and packs like a labeled one. A
 	// decoded payload is new text, and its alignment fails on the length
@@ -754,7 +758,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	}
 	if cost > budget {
 		if view.label == encodingCompressed {
-			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
+			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true, starved: cost <= maxDecodeTotalBytes})
 		}
 		w.drop(head, view.label != encodingCompressed, reported)
 		return true

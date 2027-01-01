@@ -29,6 +29,7 @@ type compressionIssue struct {
 	kind           string
 	limited        bool
 	uploadZIPLimit bool
+	starved        bool // limited only because surrounding decoders spent the shared walk budget
 }
 
 func (i compressionIssue) reason() string {
@@ -53,7 +54,7 @@ func compressionIssueFor(result fileinspect.Result) compressionIssue {
 }
 
 func (i *compressionIssue) record(other compressionIssue) {
-	if i.kind == "" || other.limited && (!i.limited || !other.uploadZIPLimit) {
+	if i.kind == "" || other.limited && (!i.limited || !other.uploadZIPLimit && (i.uploadZIPLimit || i.starved && !other.starved)) {
 		*i = other
 	}
 }
@@ -74,13 +75,14 @@ type compressionWalk struct {
 	parents      map[[32]byte]compressionParent
 	shortParents map[string]compressionParent // of at most compressionShortView bytes
 	attempted    map[[32]byte]int             // compressed texts opened, numbered in order
+	confirmed    int                          // bytes read to tell a file over the limit from one that came too late
 }
 
 // compressionShortView bounds what one key of shortParents can pin.
 const compressionShortView = 1 << 10
 
 func (w *compressionWalk) candidatesExhausted() bool {
-	return w != nil && (len(w.attempted) >= decodeLimitsFor(w.ctx).candidates || w.boundaryScans >= decodeLimitsFor(w.ctx).candidates) && w.issue.limited
+	return w != nil && (len(w.attempted) >= maxDecodeCandidates || w.boundaryScans >= maxDecodeCandidates) && w.issue.limited
 }
 
 func (w *compressionWalk) attempts() int {
@@ -122,7 +124,7 @@ func (w *compressionWalk) parent(text string) compressionParent {
 
 func (w *compressionWalk) remember(text string, p compressionParent) {
 	if len(text) <= compressionShortView {
-		if _, ok := w.shortParents[text]; ok || len(w.shortParents) < decodeLimitsFor(w.ctx).candidates {
+		if _, ok := w.shortParents[text]; ok || len(w.shortParents) < maxDecodeCandidates {
 			if w.shortParents == nil {
 				w.shortParents = make(map[string]compressionParent)
 			}
@@ -165,13 +167,13 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 	// Past the candidate limit every carrier is uninspected, zlib included:
 	// skipping zlib here let a stream placed after enough decoy candidates
 	// pass as completely inspected. Ordinary text does not reach the limit.
-	if len(w.attempted) >= decodeLimitsFor(w.ctx).candidates {
+	if len(w.attempted) >= maxDecodeCandidates {
 		w.issue.record(compressionIssue{kind: kind, limited: true})
 		return fileinspect.Result{}
 	}
 	// An oversized view can carry a two-byte zlib header by coincidence, so
 	// zlib gets a bounded confirmation read before it is refused.
-	if len(raw) > decodeLimitsFor(w.ctx).bytes {
+	if len(raw) > maxDecodeTotalBytes {
 		if kind != "zlib" || zlibStreamPastSizeLimit(w.ctx, raw) {
 			w.issue.record(compressionIssue{kind: kind, limited: true})
 		}
@@ -182,12 +184,16 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 	}
 	w.attempted[key] = len(w.attempted)
 	limits := fileinspect.Limits{
-		MaxBytes: max(0, decodeLimitsFor(w.ctx).bytes-w.used-spent),
+		MaxBytes: max(0, maxDecodeTotalBytes-w.used-spent),
 		MaxDepth: responseDecodeMaxDepth - depth,
 	}
 	var result fileinspect.Result
 	uploadZIPLimit := false
+	uploadBudget := maxDecodeTotalBytes
 	if upload := httpUploadCompressionFrom(w.ctx); upload != nil {
+		upload.mu.Lock()
+		uploadBudget = min(uploadBudget, max(0, upload.remaining))
+		upload.mu.Unlock()
 		result, uploadZIPLimit = upload.read(w.ctx, uploadCompressionRead{digest: key, depth: depth}, raw, limits, max(0, slots))
 	} else {
 		result = fileinspect.InspectPrefix(w.ctx, raw, limits, max(0, slots), extract.MaxExtractDepth)
@@ -196,6 +202,21 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 	if !scanContextDone(w.ctx) && result.Recognized && !result.Complete {
 		issue := compressionIssueFor(result)
 		issue.uploadZIPLimit = uploadZIPLimit
+		byteStarved := spent > 0 && limits.MaxBytes < uploadBudget
+		slotStarved := result.EntryLimited && slots < maxDecodeCandidates
+		if issue.limited && !uploadZIPLimit && (byteStarved || slotStarved) && (!w.issue.limited || w.issue.starved) {
+			// These readings share an allowance of their own. A file that it doesn't
+			// cover counts as over the limit, so the scan stays unfinished.
+			soloLimits := fileinspect.Limits{
+				MaxBytes: min(uploadBudget, maxDecodeTotalBytes-w.confirmed),
+				MaxDepth: responseDecodeMaxDepth - depth,
+			}
+			if soloLimits.MaxBytes > 0 {
+				solo := fileinspect.InspectPrefix(w.ctx, raw, soloLimits, maxDecodeCandidates, extract.MaxExtractDepth)
+				w.confirmed += solo.ReadBytes
+				issue.starved = solo.Recognized && solo.Complete
+			}
+		}
 		w.issue.record(issue)
 	}
 	return result
@@ -246,7 +267,7 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		}
 	}()
 	admit := func(raw []byte, padded bool) {
-		room := decodeLimitsFor(w.ctx).candidates - usedSlots - len(out)
+		room := maxDecodeCandidates - usedSlots - len(out)
 		result := w.inspect(raw, parent.depth, spent, room)
 		paddedCarrier = paddedCarrier || result.Recognized && padded
 		for _, decoded := range result.Texts {
@@ -254,7 +275,7 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 				continue
 			}
 			if room <= 0 {
-				w.issue.record(compressionIssue{kind: result.Type, limited: true})
+				w.issue.record(compressionIssue{kind: result.Type, limited: true, starved: usedSlots > 0})
 				return
 			}
 			w.remember(decoded, compressionParent{depth: parent.depth + 1, raw: true})
@@ -602,7 +623,7 @@ func (w *compressionWalk) atCarrierBoundary(carrier, kind string) bool {
 	if text := source.sourceText(); text == "" || text == carrier || source.hasIsolatedRun(carrier) {
 		return true
 	}
-	if w.boundaryScans >= decodeLimitsFor(w.ctx).candidates {
+	if w.boundaryScans >= maxDecodeCandidates {
 		if kind == "" {
 			kind = "compressed"
 		}

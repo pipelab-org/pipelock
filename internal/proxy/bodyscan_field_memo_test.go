@@ -33,7 +33,7 @@ func fieldMemoBody(t *testing.T, fields ...string) []byte {
 }
 
 func fieldMemoScan(sc *scanner.Scanner, body []byte) BodyScanResult {
-	_, result := scanRequestBody(requestFieldContext(context.Background(), "report-agent", "192.0.2.10", envelope.ActorAuthBound), BodyScanRequest{
+	_, result := scanRequestBody(requestFieldContext(context.Background(), "report-agent", "192.0.2.10", envelope.ActorAuthBound, "", nil), BodyScanRequest{
 		Body: bytes.NewReader(body), ContentType: "application/json",
 		MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
 	})
@@ -92,7 +92,7 @@ func TestScanRequestBody_FieldReuseIsPerRequester(t *testing.T) {
 	body := fieldMemoBody(t, "Entry 1: report totals reconciled.", "Entry 2: status pending review.")
 	scan := func(agent, clientIP string) int {
 		ctx := scanner.WithDLPWarnContext(context.Background(), scanner.DLPWarnContext{Agent: agent, ClientIP: clientIP})
-		_, result := scanRequestBody(requestFieldContext(ctx, agent, clientIP, envelope.ActorAuthBound), BodyScanRequest{
+		_, result := scanRequestBody(requestFieldContext(ctx, agent, clientIP, envelope.ActorAuthBound, "", nil), BodyScanRequest{
 			Body: bytes.NewReader(body), ContentType: "application/json",
 			MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock, AgentID: agent,
 		})
@@ -178,7 +178,7 @@ func TestScanRequestBody_UnboundCallerScansInFull(t *testing.T) {
 	} {
 		agent := tc.agent
 		ctx := scanner.WithDLPWarnContext(t.Context(), scanner.DLPWarnContext{Agent: agent, ClientIP: "192.0.2.10"})
-		_, result := scanRequestBody(requestFieldContext(ctx, agent, tc.client, tc.auth), BodyScanRequest{
+		_, result := scanRequestBody(requestFieldContext(ctx, agent, tc.client, tc.auth, "", nil), BodyScanRequest{
 			Body: bytes.NewReader(body), ContentType: "application/json",
 			MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock, AgentID: agent,
 		})

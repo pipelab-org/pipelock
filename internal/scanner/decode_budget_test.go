@@ -127,8 +127,8 @@ func TestDecodeBudgetProductionDefaults(t *testing.T) {
 		t.Fatalf("recursive decode budget = %d, want 8 MiB", maxDecodeTotalBytes)
 	}
 	cfg := config.Defaults()
-	if cfg.RequestBodyScanning.MaxBodyBytes != 5*1024*1024 {
-		t.Fatalf("default body cap = %d, want 5 MiB", cfg.RequestBodyScanning.MaxBodyBytes)
+	if cfg.RequestBodyScanning.MaxBodyBytes != 16*1024*1024 {
+		t.Fatalf("default body cap = %d, want 16 MiB", cfg.RequestBodyScanning.MaxBodyBytes)
 	}
 	if cfg.WebSocketProxy.MaxMessageBytes != 1024*1024 {
 		t.Fatalf("default frame cap = %d, want 1 MiB", cfg.WebSocketProxy.MaxMessageBytes)
