@@ -24,6 +24,7 @@ import (
 
 	guardruntime "github.com/luckyPipewrench/pipelock/internal/guard"
 	"github.com/luckyPipewrench/pipelock/internal/testposture"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // Landlock tests use subprocess execution because Landlock restrictions are
@@ -82,12 +83,20 @@ func TestMain(m *testing.M) {
 	// a clean runner and unreadable once `pipelock contain install` has created
 	// it 0o750 owned by pipelock-proxy. The child then fails to start and the
 	// test reports a sandbox failure that has nothing to do with sandboxing.
+	shortTmpCleanup, err := testsocket.EnsureShortTempDir()
+	if err != nil {
+		shortTmpCleanup()
+		fmt.Fprintf(os.Stderr, "pinning short test TMPDIR: %v\n", err)
+		os.Exit(1)
+	}
+
 	posturePin, err := testposture.PinAbsent()
 	if err != nil {
 		// PinAbsent creates its temporary directory before it pins, and returns
 		// the cleanup either way, so exiting without calling it leaks that
 		// directory and can leave a partial environment override behind.
 		posturePin()
+		shortTmpCleanup()
 		fmt.Fprintf(os.Stderr, "pinning posture proof: %v\n", err)
 		os.Exit(1)
 	}
@@ -112,6 +121,7 @@ func TestMain(m *testing.M) {
 	if proofBuildDir != "" {
 		_ = os.RemoveAll(proofBuildDir)
 	}
+	shortTmpCleanup()
 	os.Exit(code)
 }
 

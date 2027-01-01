@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/contain/viewer"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -34,7 +35,7 @@ func TestViewerControlProtocolAndPeer(t *testing.T) {
 		{"wrong peer", "view\n", "denied\n", currentViewerUID() + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "control.sock")
+			path := testsocket.Path(t, "control.sock")
 			ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 			if err != nil {
 				t.Fatal(err)
@@ -72,8 +73,8 @@ func TestViewerControlProtocolAndPeer(t *testing.T) {
 }
 
 func TestViewerServeDependencies(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, "control.sock")
+	path := testsocket.Path(t, "control.sock")
+	root := filepath.Dir(path)
 	opts := serveOptions{display: ":99", rfbSocket: filepath.Join(root, "rfb.sock"), operator: "operator", agentUser: "agent"}
 	base := realServeDeps()
 	base.path = path
@@ -141,7 +142,7 @@ func TestViewerServeRejectsInvalidAgentIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := realServeDeps()
-			deps.path = filepath.Join(t.TempDir(), "control.sock")
+			deps.path = testsocket.Path(t, "control.sock")
 			deps.lookup = func(name string) (*user.User, error) {
 				if name == "operator" {
 					return &user.User{Uid: fakeOperatorUID()}, nil
@@ -164,7 +165,7 @@ func TestViewerServeRejectsInvalidAgentIdentity(t *testing.T) {
 
 func TestViewerServeRejectsServiceAgentIdentity(t *testing.T) {
 	deps := realServeDeps()
-	deps.path = filepath.Join(t.TempDir(), "control.sock")
+	deps.path = testsocket.Path(t, "control.sock")
 	deps.lookup = func(name string) (*user.User, error) {
 		if name == "agent" {
 			return &user.User{Uid: strconv.FormatUint(uint64(currentViewerUID()), 10)}, nil
@@ -209,8 +210,8 @@ func TestReadViewerModeDoesNotConsumeRFB(t *testing.T) {
 }
 
 func TestViewerServeReplacesOnlyStaleOwnedSocket(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, "control.sock")
+	path := testsocket.Path(t, "control.sock")
+	root := filepath.Dir(path)
 	opts := serveOptions{display: ":99", rfbSocket: filepath.Join(root, "rfb.sock"), operator: "operator", agentUser: "agent"}
 	deps := realServeDeps()
 	deps.path = path

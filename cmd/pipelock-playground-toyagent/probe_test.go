@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/testport"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 
 	"github.com/luckyPipewrench/pipelock/internal/playground"
 )
@@ -113,7 +114,7 @@ func TestRunProbe_EmptyTargets(t *testing.T) {
 func TestRunLocalProbe_UnavailableUnixSocket(t *testing.T) {
 	t.Parallel()
 
-	const target = "unix:/tmp/pipelock-definitely-not-present.sock"
+	target := "unix:" + testsocket.Path(t, "missing.sock")
 	var out, errOut bytes.Buffer
 	if err := runLocalProbe(t.Context(), &out, &errOut, target); err != nil {
 		t.Fatalf("runLocalProbe: %v", err)

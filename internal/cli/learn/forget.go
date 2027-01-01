@@ -37,6 +37,7 @@ type forgetFlags struct {
 	compileKeyAgent string
 	activationKey   string
 	deterministic   bool
+	receiptSync     lifecycleReceiptSync
 }
 
 func forgetCmd() *cobra.Command {
@@ -192,7 +193,7 @@ func runForgetLegacy(cmd *cobra.Command, flags forgetFlags) error {
 	defer func() {
 		_ = os.Remove(stagedCandidate)
 	}()
-	if err := appendLifecycleReceipts(receiptOut, receipt); err != nil {
+	if err := appendLifecycleReceiptsWithSync(receiptOut, flags.receiptSync, receipt); err != nil {
 		return err
 	}
 	if err := commitStagedContract(stagedCandidate, dest); err != nil {
