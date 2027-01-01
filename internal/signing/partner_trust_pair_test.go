@@ -167,3 +167,37 @@ func coherentTrustedPair(got, a, b VerifyKey) bool {
 	}
 	return match(a) || match(b)
 }
+
+func TestInterruptedFirstTrustedPairPublicationRefusesClassicalOnly(t *testing.T) {
+	owner := partnerStore(t)
+	addPartner(t, owner)
+	verifier := NewKeystore(t.TempDir())
+	dir := filepath.Join(verifier.baseDir, trustedSubdir)
+	if err := verifier.prepareTrustedDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(dir, agentStagePrefix+testSigner)
+	if err := os.Mkdir(stage, dirPermission); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := os.ReadFile(owner.PublicKeyPath(testSigner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	companion, err := os.ReadFile(owner.PartnerPublicKeyPath(testSigner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A first publication has no backups. The Ed25519 rename landed; the
+	// companion rename has not happened, and its file remains in the stage.
+	if err := atomicWrite(verifier.trustedKeyPath(testSigner), ed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(filepath.Join(stage, partnerPublicFile), companion, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := verifier.LoadTrustedVerifyKey(testSigner)
+	if err == nil {
+		t.Fatalf("interrupted paired trust accepted: companion present=%v", key.Partner != nil)
+	}
+}

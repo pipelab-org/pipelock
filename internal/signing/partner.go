@@ -626,21 +626,28 @@ func (k *Keystore) TrustKeys(name, publicKeyPath, partnerPath string) error {
 	})
 }
 
-// prepareTrustedDir creates trusted_keys and refuses a symlink. A symlinked
-// directory would let a later rename publish pins outside the keystore.
+// prepareTrustedDir creates trusted_keys. A symlink is followed only when its
+// target stays inside the keystore, which is the containment check TrustKey
+// already used. agents/ is a separate rule and is still refused when linked.
 func (k *Keystore) prepareTrustedDir(dir string) error {
 	if err := os.MkdirAll(dir, dirPermission); err != nil {
 		return fmt.Errorf("creating trusted keys directory: %w", err)
 	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("creating trusted keys directory: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("trusted keys directory %q is not a real directory", dir)
-	}
+	return k.readyTrustedDir(dir)
+}
+
+// readyTrustedDir checks an existing trusted_keys directory. Containment is
+// what stops a link from publishing pins outside the keystore.
+func (k *Keystore) readyTrustedDir(dir string) error {
 	if err := k.validateContainment(dir); err != nil {
 		return fmt.Errorf("trusted keys directory containment check: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("trusted keys directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("trusted keys directory %q is not a directory", dir)
 	}
 	return nil
 }
@@ -653,15 +660,11 @@ func (k *Keystore) withTrustedRecord(name string, fn func() error) error {
 		return err
 	}
 	dir := filepath.Join(k.baseDir, trustedSubdir)
-	info, err := os.Lstat(dir)
-	if err != nil {
+	if _, err := os.Lstat(dir); err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("trusted keys directory %q is not a real directory", dir)
-	}
-	if err := k.validateContainment(dir); err != nil {
-		return fmt.Errorf("trusted keys directory containment check: %w", err)
+	if err := k.readyTrustedDir(dir); err != nil {
+		return err
 	}
 	return withAgentLock(filepath.Join(dir, agentLockPrefix+name), func() error {
 		if err := k.recoverTrustedFiles(name); err != nil {
@@ -758,40 +761,115 @@ func (k *Keystore) moveTrustedAside(path, backup string) error {
 	return nil
 }
 
-// recoverTrustedFiles finishes or undoes a pair publication. A coherent pair
-// of final files means the publication landed, so the backups are dropped.
-// Anything else is restored from the backups.
+// recoverTrustedFiles finishes or undoes a pair publication. The stage
+// directory is the transaction. While it still holds a pin, the files in
+// trusted_keys are not a committed pair, even when one of them parses.
+// Backups hold the previous pair. A first publication has none, so an
+// interrupted publish is removed instead of being read as Ed25519 alone.
 func (k *Keystore) recoverTrustedFiles(name string) error {
 	edPath := k.trustedKeyPath(name)
 	partnerPath := k.trustedPartnerPath(name)
 	edBackup := k.trustedBackupPath(name, trustedPubSuffix)
 	partnerBackup := k.trustedBackupPath(name, trustedPartnerSuffix)
-	_, edErr := os.Lstat(edBackup)
-	_, partnerErr := os.Lstat(partnerBackup)
-	edBackupExists := edErr == nil
-	partnerBackupExists := partnerErr == nil
+	stage := filepath.Join(k.baseDir, trustedSubdir, agentStagePrefix+name)
+	stageEd, stagePartner, err := trustedStagePins(stage)
+	if err != nil {
+		return err
+	}
+	edBackupExists, edErr := regularFileExists(edBackup)
+	if edErr != nil {
+		return edErr
+	}
+	partnerBackupExists, partnerErr := regularFileExists(partnerBackup)
+	if partnerErr != nil {
+		return partnerErr
+	}
+	pending := stageEd || stagePartner
 	if !edBackupExists && !partnerBackupExists {
-		if edErr != nil && !errors.Is(edErr, os.ErrNotExist) {
-			return edErr
+		// The Ed25519 pin is renamed out of the stage before the partner pin.
+		// That is the only no-backup state in which a final Ed25519 file belongs
+		// to the unfinished publish. A stage that still holds its Ed25519 pin
+		// has not replaced the previous record.
+		if stagePartner && !stageEd {
+			if err := removeTrustedPin(edPath); err != nil {
+				return err
+			}
 		}
-		if partnerErr != nil && !errors.Is(partnerErr, os.ErrNotExist) {
-			return partnerErr
+		if err := os.RemoveAll(stage); err != nil {
+			return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
 		}
 		return nil
 	}
-	if trustedFilesCoherent(edPath, partnerPath) {
+	if trustedFilesCoherent(edPath, partnerPath) && !pending {
 		if err := os.Remove(edBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing committed trusted Ed25519 backup: %w", err)
 		}
 		if err := os.Remove(partnerBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing committed trusted ML-DSA backup: %w", err)
 		}
-		return nil
+		return os.RemoveAll(stage)
 	}
 	if err := restoreTrustedFile(edBackup, edPath); err != nil {
 		return err
 	}
-	return restoreTrustedFile(partnerBackup, partnerPath)
+	if err := restoreTrustedFile(partnerBackup, partnerPath); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(stage); err != nil {
+		return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
+	}
+	return nil
+}
+
+func trustedStagePins(stage string) (ed, partner bool, err error) {
+	info, statErr := os.Lstat(stage)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if statErr != nil {
+		return false, false, statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, false, fmt.Errorf("trusted pair stage %q is not a directory", stage)
+	}
+	ed, err = stagePin(stage, publicKeyFile)
+	if err != nil {
+		return false, false, err
+	}
+	partner, err = stagePin(stage, partnerPublicFile)
+	return ed, partner, err
+}
+
+func stagePin(stage, name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(stage, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func regularFileExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("trusted pair backup %q is not a regular file", path)
+	}
+	return true, nil
+}
+
+func removeTrustedPin(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing partial trusted key: %w", err)
+	}
+	return nil
 }
 
 func trustedFilesCoherent(edPath, partnerPath string) bool {

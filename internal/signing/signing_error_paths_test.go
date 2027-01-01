@@ -215,6 +215,33 @@ func TestKeystoreRejectsContainmentBoundaryFailures(t *testing.T) {
 			},
 		},
 		{
+			name: "trusted directory symlink stays inside",
+			run: func(t *testing.T) {
+				t.Helper()
+				if runtime.GOOS == "windows" {
+					t.Skip("os.Symlink on Windows requires SeCreateSymbolicLinkPrivilege")
+				}
+				base := t.TempDir()
+				inside := filepath.Join(base, "inside-trusted")
+				if err := os.Mkdir(inside, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				ks := NewKeystore(base)
+				if _, err := ks.GenerateAgent("source"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(inside, filepath.Join(base, trustedSubdir)); err != nil {
+					t.Fatal(err)
+				}
+				if err := ks.TrustKey("peer", ks.PublicKeyPath("source")); err != nil {
+					t.Fatalf("contained trusted_keys symlink: %v", err)
+				}
+				if _, err := ks.LoadTrustedKey("peer"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
 			name: "missing base directory",
 			run: func(t *testing.T) {
 				t.Helper()
