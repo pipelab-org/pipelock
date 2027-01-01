@@ -176,6 +176,9 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 	}
 	for range 3 {
 		if dirErr := k.checkAgentDirs(name); dirErr != nil {
+			if absentUnderfoot(dirErr) {
+				continue
+			}
 			return k.damagedKey(name, dirErr)
 		}
 		before, err := k.LoadPublicKey(name)
@@ -186,6 +189,9 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 			}
 			if missing {
 				if dirErr := k.checkAgentDirs(name); dirErr != nil {
+					if absentUnderfoot(dirErr) {
+						continue
+					}
 					return k.damagedKey(name, dirErr)
 				}
 				hasKey, keyErr := anyKeyFileIn(k.agentDir(name))
@@ -252,21 +258,35 @@ func (k *Keystore) checkAgentDirs(name string) error {
 	dir := k.agentDir(name)
 	for _, path := range []string{filepath.Dir(dir), dir} {
 		info, err := os.Lstat(path)
-		if err == nil {
-			if err := k.validateContainment(path); err != nil {
-				return err
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("agent directory containment check: %q is a symlink", path)
-			}
-			if !info.IsDir() {
-				return fmt.Errorf("agent path %q is not a directory", path)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// Classify the directory entry before resolving it. A symlink, including
+		// one whose target is missing or stays inside the keystore, is damage.
+		// A real directory that disappears during the walk is a rename, and
+		// that error still carries os.ErrNotExist so readers can retry.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("agent directory containment check: %q is a symlink", path)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("agent path %q is not a directory", path)
+		}
+		if err := k.validateContainment(path); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// absentUnderfoot reports a directory that vanished between the stat and the
+// containment walk. Callers retry that. They must not report it as damage or
+// as a missing agent: a wrapped os.ErrNotExist would fall through to a trusted
+// key of the same name.
+func absentUnderfoot(err error) bool {
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // canReplaceAgent makes the checks that keygen --force makes before it replaces
@@ -385,7 +405,7 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	if err := ValidateAgentName(name); err != nil {
 		return false, err
 	}
-	if err := k.checkAgentDirs(name); err != nil {
+	if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 		return false, k.damagedKey(name, err)
 	}
 	dir := k.agentDir(name)
@@ -405,13 +425,13 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 		return false, k.damagedKey(name, err)
 	}
 	err = withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
-		if err := k.checkAgentDirs(name); err != nil {
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 			return k.damagedKey(name, err)
 		}
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
 		}
-		if err := k.checkAgentDirs(name); err != nil {
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 			return k.damagedKey(name, err)
 		}
 		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {

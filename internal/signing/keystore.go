@@ -113,7 +113,7 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 
 	dir := k.agentDir(name)
 	if !force {
-		if err := k.checkAgentDirs(name); err != nil {
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 			return nil, k.damagedKey(name, err)
 		}
 	}
@@ -138,7 +138,7 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 	if err := k.validateContainment(dir); err != nil {
 		return nil, fmt.Errorf("agent directory containment check: %w", err)
 	}
-	if err := k.checkAgentDirs(name); err != nil {
+	if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 		return nil, err
 	}
 
@@ -152,7 +152,7 @@ func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.
 		if err := k.recoverAgentTransaction(name); err != nil {
 			return err
 		}
-		if err := k.checkAgentDirs(name); err != nil {
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
 			if !force {
 				return k.damagedKey(name, err)
 			}
