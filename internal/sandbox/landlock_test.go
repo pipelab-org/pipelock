@@ -83,15 +83,11 @@ func TestMain(m *testing.M) {
 	// a clean runner and unreadable once `pipelock contain install` has created
 	// it 0o750 owned by pipelock-proxy. The child then fails to start and the
 	// test reports a sandbox failure that has nothing to do with sandboxing.
-	shortTmpCleanup := func() {}
-	if os.Getenv(guardConformanceHelperEnv) == "" && os.Getenv(mcpEnvironProofHelperEnv) == "" {
-		var err error
-		shortTmpCleanup, err = testsocket.EnsureShortTempDir()
-		if err != nil {
-			shortTmpCleanup()
-			fmt.Fprintf(os.Stderr, "pinning short test TMPDIR: %v\n", err)
-			os.Exit(1)
-		}
+	shortTmpCleanup, err := testsocket.EnsureShortTempDir()
+	if err != nil {
+		shortTmpCleanup()
+		fmt.Fprintf(os.Stderr, "pinning short test TMPDIR: %v\n", err)
+		os.Exit(1)
 	}
 
 	posturePin, err := testposture.PinAbsent()

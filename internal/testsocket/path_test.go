@@ -70,25 +70,28 @@ func TestDirAndPathHonorThresholdBoundary(t *testing.T) {
 		t.Skip("POSIX TMPDIR threshold test")
 	}
 
-	// Build a unique directory whose exact path length equals maxTempDirLen (24 bytes).
+	// Pin literal 24-byte limit (24 kept, 25 and 40 shortened) so mutating
+	// maxTempDirLen up or down cannot pass vacuously.
+	const literalLimit = 24
 	root, err := os.MkdirTemp("/tmp", "ts")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	padLen := maxTempDirLen - len(root) - 1
+	padLen := literalLimit - len(root) - 1
 	if padLen < 1 {
 		t.Fatalf("unexpected temp root length %d for %q", len(root), root)
 	}
 	atLimit := filepath.Join(root, strings.Repeat("a", padLen))
 	overLimit := filepath.Join(root, strings.Repeat("b", padLen+1))
-	for _, d := range []string{atLimit, overLimit} {
+	fortyBytes := filepath.Join(root, strings.Repeat("c", 40-len(root)-1))
+	for _, d := range []string{atLimit, overLimit, fortyBytes} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(atLimit) != maxTempDirLen || len(overLimit) != maxTempDirLen+1 {
-		t.Fatalf("lengths = %d/%d, want %d/%d", len(atLimit), len(overLimit), maxTempDirLen, maxTempDirLen+1)
+	if len(atLimit) != 24 || len(overLimit) != 25 || len(fortyBytes) != 40 {
+		t.Fatalf("lengths = %d/%d/%d, want 24/25/40", len(atLimit), len(overLimit), len(fortyBytes))
 	}
 
 	// Exactly at maxTempDirLen: honor TMPDIR and verify cleanup removes it.
@@ -112,14 +115,16 @@ func TestDirAndPathHonorThresholdBoundary(t *testing.T) {
 		t.Fatalf("cleanup did not remove %q: %v", createdDir, err)
 	}
 
-	// One byte above maxTempDirLen: fall back to /tmp.
-	t.Setenv("TMPDIR", overLimit)
-	p := Path(t, "over.sock")
-	if strings.HasPrefix(p, overLimit) {
-		t.Fatalf("path %q unexpectedly stayed under over-limit TMPDIR %q", p, overLimit)
-	}
-	if len(p) > pathBudget {
-		t.Fatalf("path length %d exceeds budget %d: %q", len(p), pathBudget, p)
+	// One byte above 24 and a literal 40-byte TMPDIR: both fall back to /tmp.
+	for _, over := range []string{overLimit, fortyBytes} {
+		t.Setenv("TMPDIR", over)
+		p := Path(t, "over.sock")
+		if strings.HasPrefix(p, over) {
+			t.Fatalf("path %q unexpectedly stayed under over-limit TMPDIR %q", p, over)
+		}
+		if len(p) > pathBudget {
+			t.Fatalf("path length %d exceeds budget %d: %q", len(p), pathBudget, p)
+		}
 	}
 }
 
@@ -176,6 +181,7 @@ func TestEnsureShortTempDirShortensLongTMPDIRAndRestores(t *testing.T) {
 	if err := os.MkdirAll(longBase, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(shortTempDirMarkerEnv, "")
 	t.Setenv("TMPDIR", longBase)
 	t.Setenv("GOTMPDIR", longBase)
 
@@ -184,14 +190,42 @@ func TestEnsureShortTempDirShortensLongTMPDIRAndRestores(t *testing.T) {
 		t.Fatalf("EnsureShortTempDir: %v", err)
 	}
 	shortDir := os.Getenv("TMPDIR")
-	if len(shortDir) > maxTempDirLen {
+	if len(shortDir) > 24 {
 		cleanup()
-		t.Fatalf("shortened TMPDIR %q length %d > %d", shortDir, len(shortDir), maxTempDirLen)
+		t.Fatalf("shortened TMPDIR %q length %d > 24", shortDir, len(shortDir))
+	}
+	if got := os.Getenv(shortTempDirMarkerEnv); got != "1" {
+		cleanup()
+		t.Fatalf("%s = %q, want 1", shortTempDirMarkerEnv, got)
 	}
 	if _, ok := os.LookupEnv("GOTMPDIR"); ok {
 		cleanup()
 		t.Fatal("expected GOTMPDIR to be unset while short TMPDIR is active")
 	}
+
+	// Re-exec'd children inherit shortTempDirMarkerEnv and must keep whatever
+	// TMPDIR their parent test explicitly assigned (e.g. Landlock workspace).
+	childDir := filepath.Join(root, strings.Repeat("c", 60))
+	if err := os.MkdirAll(childDir, 0o700); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	if err := os.Setenv("TMPDIR", childDir); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	childCleanup, err := EnsureShortTempDir()
+	if err != nil {
+		cleanup()
+		t.Fatalf("nested EnsureShortTempDir: %v", err)
+	}
+	if got := os.Getenv("TMPDIR"); got != childDir {
+		childCleanup()
+		cleanup()
+		t.Fatalf("nested EnsureShortTempDir overrode child TMPDIR: got %q, want %q", got, childDir)
+	}
+	childCleanup()
+
 	cleanup()
 	if got := os.Getenv("TMPDIR"); got != longBase {
 		t.Fatalf("TMPDIR after cleanup = %q, want %q", got, longBase)
@@ -199,8 +233,53 @@ func TestEnsureShortTempDirShortensLongTMPDIRAndRestores(t *testing.T) {
 	if got := os.Getenv("GOTMPDIR"); got != longBase {
 		t.Fatalf("GOTMPDIR after cleanup = %q, want %q", got, longBase)
 	}
+	if got := os.Getenv(shortTempDirMarkerEnv); got != "" {
+		t.Fatalf("%s after cleanup = %q, want empty", shortTempDirMarkerEnv, got)
+	}
 	if _, err := os.Stat(shortDir); !os.IsNotExist(err) {
 		t.Fatalf("short TMPDIR %q not removed on cleanup: %v", shortDir, err)
+	}
+}
+
+func TestEnsureShortTempDirSetsMarkerOnShortTMPDIRAndUnsetsLongGOTMPDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX TMPDIR test")
+	}
+	root, err := os.MkdirTemp("/tmp", "plk-gt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	longGoTmp := filepath.Join(root, strings.Repeat("g", 60))
+	if err := os.MkdirAll(longGoTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(shortTempDirMarkerEnv, "")
+	t.Setenv("TMPDIR", "/tmp")
+	t.Setenv("GOTMPDIR", longGoTmp)
+
+	cleanup, err := EnsureShortTempDir()
+	if err != nil {
+		t.Fatalf("EnsureShortTempDir: %v", err)
+	}
+	if got := os.Getenv("TMPDIR"); got != "/tmp" {
+		cleanup()
+		t.Fatalf("TMPDIR = %q, want /tmp", got)
+	}
+	if got := os.Getenv(shortTempDirMarkerEnv); got != "1" {
+		cleanup()
+		t.Fatalf("%s = %q, want 1", shortTempDirMarkerEnv, got)
+	}
+	if _, ok := os.LookupEnv("GOTMPDIR"); ok {
+		cleanup()
+		t.Fatal("expected long GOTMPDIR to be unset even when TMPDIR is short")
+	}
+	cleanup()
+	if got := os.Getenv("GOTMPDIR"); got != longGoTmp {
+		t.Fatalf("GOTMPDIR after cleanup = %q, want %q", got, longGoTmp)
+	}
+	if got := os.Getenv(shortTempDirMarkerEnv); got != "" {
+		t.Fatalf("%s after cleanup = %q, want empty", shortTempDirMarkerEnv, got)
 	}
 }
 

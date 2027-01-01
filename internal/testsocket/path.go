@@ -24,27 +24,44 @@ const pathBudget = 100
 // pathBudget (including production-created control sockets under os.TempDir()).
 const maxTempDirLen = 24
 
+// shortTempDirMarkerEnv is set by EnsureShortTempDir in the parent test process
+// so re-executed helper subprocesses inherit it and keep whatever TMPDIR their
+// parent test configured (such as a Landlock-writable workspace).
+const shortTempDirMarkerEnv = "PIPELOCK_TESTSOCKET_SHORT_TMPDIR"
+
 // EnsureShortTempDir pins TMPDIR to a private 0700 directory under /tmp when
 // the process's current os.TempDir() exceeds maxTempDirLen on Unix, and unsets
-// GOTMPDIR so re-executed test helpers inherit the short temporary root.
+// GOTMPDIR when either TMPDIR or GOTMPDIR exceeds maxTempDirLen. It sets an
+// inherited environment marker so re-executed test helper children do not
+// override a TMPDIR chosen for them by a parent test.
 //
 // Callers invoke this from TestMain before m.Run() and always invoke cleanup()
 // before os.Exit.
 func EnsureShortTempDir() (cleanup func(), err error) {
-	if runtime.GOOS == "windows" || len(os.TempDir()) <= maxTempDirLen {
+	if runtime.GOOS == "windows" || os.Getenv(shortTempDirMarkerEnv) != "" {
 		return func() {}, nil
 	}
-	dir, err := os.MkdirTemp("/tmp", "plk-t-")
-	if err != nil {
-		return func() {}, fmt.Errorf("create short test TMPDIR: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		_ = os.RemoveAll(dir)
-		return func() {}, fmt.Errorf("chmod short test TMPDIR: %w", err)
-	}
+	priorMarker, hadMarker := os.LookupEnv(shortTempDirMarkerEnv)
 	priorTmp, hadTmp := os.LookupEnv("TMPDIR")
 	priorGoTmp, hadGoTmp := os.LookupEnv("GOTMPDIR")
+
+	needShortTmp := len(os.TempDir()) > maxTempDirLen
+	needUnsetGoTmp := needShortTmp || len(priorGoTmp) > maxTempDirLen
+
+	var dir string
+	if needShortTmp {
+		dir, err = os.MkdirTemp("/tmp", "plk-t-")
+		if err != nil {
+			return func() {}, fmt.Errorf("create short test TMPDIR: %w", err)
+		}
+	}
+
 	restore := func() {
+		if hadMarker {
+			_ = os.Setenv(shortTempDirMarkerEnv, priorMarker)
+		} else {
+			_ = os.Unsetenv(shortTempDirMarkerEnv)
+		}
 		if hadTmp {
 			_ = os.Setenv("TMPDIR", priorTmp)
 		} else {
@@ -55,15 +72,26 @@ func EnsureShortTempDir() (cleanup func(), err error) {
 		} else {
 			_ = os.Unsetenv("GOTMPDIR")
 		}
-		_ = os.RemoveAll(dir)
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
 	}
-	if err := os.Setenv("TMPDIR", dir); err != nil {
+
+	if err := os.Setenv(shortTempDirMarkerEnv, "1"); err != nil {
 		restore()
-		return func() {}, fmt.Errorf("set short test TMPDIR: %w", err)
+		return func() {}, fmt.Errorf("set short test TMPDIR marker: %w", err)
 	}
-	if err := os.Unsetenv("GOTMPDIR"); err != nil {
-		restore()
-		return func() {}, fmt.Errorf("unset GOTMPDIR: %w", err)
+	if needShortTmp {
+		if err := os.Setenv("TMPDIR", dir); err != nil {
+			restore()
+			return func() {}, fmt.Errorf("set short test TMPDIR: %w", err)
+		}
+	}
+	if needUnsetGoTmp {
+		if err := os.Unsetenv("GOTMPDIR"); err != nil {
+			restore()
+			return func() {}, fmt.Errorf("unset GOTMPDIR: %w", err)
+		}
 	}
 	return restore, nil
 }
