@@ -814,6 +814,7 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 	if inPieces {
 		result.Matches, result.InformationalMatches = withoutDecodingLimit(result.Matches), slices.Clip(result.InformationalMatches)
 		cutPiece := sectionText{text: section}
+		mergedFiles := make(map[*textCarrier]bool)
 		finished := readInPieces(ctx, section, stops, func(ctx context.Context, p sectionPiece) bool {
 			pStart, pEnd := -1, -1
 			if p.start >= 0 {
@@ -829,7 +830,6 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			}
 			r, pieceOwn := scan(ctx, part, scanStart, scanEnd)
 			own = own && pieceOwn && len(cut) == 0
-			result.Incomplete = result.Incomplete || r.Incomplete
 			r = s.dropCutDLPAnchors(r, nil, nil, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
@@ -860,11 +860,13 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				own = own && wideOwn
 				r.Matches, r.InformationalMatches = confirmFindings(r, confirmed)
 			}
+			cut = unmergedFiles(cut, mergedFiles)
 			if len(cut) > 0 {
 				r = mergeCutCarrierDLP(r, whole.text, cut, func(c *textCarrier, full string) TextDLPResult {
 					return c.scanDLP(ctx, s, full, asText, asCards, opts)
 				})
 			}
+			result.Incomplete = result.Incomplete || r.Incomplete
 			result.Matches = append(result.Matches, withoutDecodingLimit(r.Matches)...)
 			result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
 			return ctx.Err() == nil && !limitedByDecoding(r)
@@ -878,7 +880,7 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
 					sectionForDecode = rest
 					own = false
-					for _, c := range cut {
+					for _, c := range unmergedFiles(cut, mergedFiles) {
 						cr := c.scanDLP(ctx, s, whole.text[c.start:c.end], asText, asCards, opts)
 						result.Incomplete = result.Incomplete || cr.Incomplete
 						result.Matches = append(result.Matches, cr.Matches...)
@@ -1061,6 +1063,19 @@ func (t *sectionText) marked(at textSection, part, marker string) sectionText {
 	body := sectionText{text: part, carriers: new(textCarriers), syntheticDecoded: t.syntheticDecoded, copied: t.copied, confirms: true}
 	body.places()
 	return body
+}
+
+// A single file can span many pieces. Merge its whole-file result once
+// per section without changing the shared carrier index.
+func unmergedFiles(files []*textCarrier, merged map[*textCarrier]bool) []*textCarrier {
+	var fresh []*textCarrier
+	for _, file := range files {
+		if !merged[file] {
+			merged[file] = true
+			fresh = append(fresh, file)
+		}
+	}
+	return fresh
 }
 
 // splitCutCarriers returns part with any cut compressed carriers from t replaced
@@ -1614,6 +1629,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 	if isInjectionDecodingLimit(result) && ctx.Err() == nil {
 		pieces := []ResponseScanResult{foundBeforeLimit(result)}
 		cutPiece := sectionText{text: section}
+		mergedFiles := make(map[*textCarrier]bool)
 		finished := readInPieces(ctx, section, stops, func(ctx context.Context, p sectionPiece) bool {
 			pStart, pEnd := -1, -1
 			if p.start >= 0 {
@@ -1636,6 +1652,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
 			})
 			r = s.dropDisplacedAbsoluteWording(r, p.start, p.end, len(section))
+			cut = unmergedFiles(cut, mergedFiles)
 			if len(cut) > 0 {
 				parts := make([]ResponseScanResult, 0, len(cut)+1)
 				for _, c := range cut {
@@ -1660,7 +1677,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 				if rest, cut := whole.cutCarriersIn(at.start, at.end); len(cut) > 0 {
 					sectionForDecode = rest
 					own = false
-					for _, c := range cut {
+					for _, c := range unmergedFiles(cut, mergedFiles) {
 						pieces = append(pieces, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
 					}
 				}

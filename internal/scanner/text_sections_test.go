@@ -1481,6 +1481,21 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 			t.Fatalf("readInPieces dropped AnchorStartSecret inside cut 14 KiB ZIP: matches=%v", sectionNames(gotDLP))
 		}
 
+		files := dlpBody.carrierRuns()
+		if len(files) != 1 {
+			t.Fatalf("expected one archive, got %d", len(files))
+		}
+		file := files[0]
+		if len(gotDLP.Matches) != len(file.dlpRes[3].Matches) {
+			t.Errorf("one archive produced %d findings, whole file had %d", len(gotDLP.Matches), len(file.dlpRes[3].Matches))
+		}
+		// A cached whole-file scan can finish with only an incomplete flag.
+		file.dlpRes[3] = TextDLPResult{Incomplete: true}
+		unfinished := s.scanDLPSection(WithSectionStops(t.Context()), dlpBody, textSection{0, len(dlpText)}, true, true, textDLPOptions{section: true}, new(sectionCounts), &limited)
+		if !unfinished.Incomplete || unfinished.Clean {
+			t.Errorf("lost incomplete file scan: incomplete %v, clean %v", unfinished.Incomplete, unfinished.Clean)
+		}
+
 		// The same archive, read for wording. This phrase's view names the file,
 		// so the piece-edge check does not apply to it; the scan must still report it.
 		ws := cleanMemoScanner(t, func(c *config.Config) {
