@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // TestMain isolates the rules directory for the cli package's tests so they
@@ -27,19 +29,29 @@ func TestMain(m *testing.M) {
 	// rather than running the suite. See stdout_routing_test.go.
 	runCLIHelper()
 
+	shortTmpCleanup, err := testsocket.EnsureShortTempDir()
+	if err != nil {
+		shortTmpCleanup()
+		_, _ = fmt.Fprintf(os.Stderr, "TestMain: pin short TMPDIR: %v\n", err)
+		os.Exit(1)
+	}
+
 	tmp, err := os.MkdirTemp("", "pipelock-cli-test-xdg-*")
 	if err != nil {
+		shortTmpCleanup()
 		_, _ = fmt.Fprintf(os.Stderr, "TestMain: create temp dir: %v\n", err)
 		os.Exit(1)
 	}
 	dataHome, err := filepath.Abs(tmp)
 	if err != nil {
 		_ = os.RemoveAll(tmp)
+		shortTmpCleanup()
 		_, _ = fmt.Fprintf(os.Stderr, "TestMain: resolve absolute path: %v\n", err)
 		os.Exit(1)
 	}
 	if err := os.Setenv("XDG_DATA_HOME", dataHome); err != nil {
 		_ = os.RemoveAll(tmp)
+		shortTmpCleanup()
 		_, _ = fmt.Fprintf(os.Stderr, "TestMain: set XDG_DATA_HOME: %v\n", err)
 		os.Exit(1)
 	}
@@ -48,5 +60,6 @@ func TestMain(m *testing.M) {
 	resolveInspectionConfig = func(path string) (string, error) { return path, nil }
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
+	shortTmpCleanup()
 	os.Exit(code)
 }

@@ -70,7 +70,7 @@ func TestGitMonitorSocketIsIgnoredOnlyInItsPlace(t *testing.T) {
 	listen := func(rel string) {
 		l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", filepath.Join(dir, rel))
 		if err != nil {
-			t.Skipf("unix socket unavailable: %v", err)
+			t.Fatalf("unix socket unavailable: %v", err)
 		}
 		t.Cleanup(func() { _ = l.Close() })
 	}

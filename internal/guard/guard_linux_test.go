@@ -419,7 +419,7 @@ func TestPrepare_RefusesNonRegularObjects(t *testing.T) {
 	sockPath := testsocket.Path(t, "agent.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
 	if err != nil {
-		t.Skipf("cannot create unix socket: %v", err)
+		t.Fatalf("cannot create unix socket: %v", err)
 	}
 	defer func() { _ = ln.Close() }()
 
