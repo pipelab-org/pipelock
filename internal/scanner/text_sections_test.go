@@ -930,6 +930,28 @@ func TestSectionsAnchorMemoAndAssessment(t *testing.T) {
 				r.Clean, r.Failed(), r.InspectionIncomplete, r.Assessment, r.RecoveryAssessment())
 		}
 	})
+
+	// Clean parts come before the one that is not read.
+	t.Run("unfinished scan is not benign", func(t *testing.T) {
+		text := sectionProse(sectionRandom(74), 140<<10)
+		spent := WithSectionStops(t.Context())
+		sectionStopsFrom(spent).Add(sectionStops)
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for name, r := range map[string]ResponseScanResult{
+			"joined, limit spent": s.ScanJoinedTextForInjection(spent, text),
+			"field, limit spent":  s.ScanBodyFieldForInjection(spent, text),
+			"joined, canceled":    s.ScanJoinedTextForInjection(canceled, text),
+			"merged": mergeInjectionSections([]ResponseScanResult{
+				{Clean: true, Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentBenign}},
+				{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason},
+			}),
+		} {
+			if !r.Failed() || r.Assessment != unfinishedAssessment || r.RecoveryAssessment().IsBenign() {
+				t.Errorf("%s: error %q, assessment %+v, want incomplete", name, r.ScanError, r.Assessment)
+			}
+		}
+	})
 }
 
 // MatchTextAsWritten runs on audit-mode deadline expiry and must still find

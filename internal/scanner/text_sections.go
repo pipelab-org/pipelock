@@ -1467,7 +1467,7 @@ func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) Re
 	}
 	stops := sectionStopsFrom(ctx)
 	if stops.Load() >= sectionStops && len(text) >= sectionStopBytes {
-		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}
+		return ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason, Assessment: unfinishedAssessment}
 	}
 	result := s.ScanRequestFieldForInjection(scanCtx, text)
 	own := done()
@@ -1548,7 +1548,7 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 	}
 	result := mergeInjectionSections(results)
 	if err := ctx.Err(); err != nil && !result.Failed() {
-		result.Clean, result.ScanError = false, err.Error()
+		result.Clean, result.ScanError, result.Assessment = false, err.Error(), unfinishedAssessment
 	}
 	if !result.Failed() {
 		s.reportWarnedPhrases(caller, result)
@@ -1836,5 +1836,11 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 		}
 		merged = r
 	}
+	// A part that was read says nothing about one that was not.
+	if merged.Failed() || merged.InspectionIncomplete {
+		merged.Assessment = unfinishedAssessment
+	}
 	return merged
 }
+
+var unfinishedAssessment = InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentIncomplete}
