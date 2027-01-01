@@ -583,10 +583,58 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 ),
             ),
             (
+                "stale-pipelock-version-double-quoted-key",
+                original.replace(
+                    "@<release-tag>\n",
+                    '@<release-tag>\n#       with:\n#         "pipelock-version": "3.5.0"\n',
+                    1,
+                ),
+            ),
+            (
+                "stale-pipelock-version-single-quoted-key",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         'pipelock-version': '3.5.0'\n",
+                    1,
+                ),
+            ),
+            (
+                "stale-pipelock-version-spaced-colon",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version : '3.5.0'\n",
+                    1,
+                ),
+            ),
+            (
                 "prefixed-pipelock-version",
                 original.replace(
                     "@<release-tag>\n",
                     "@<release-tag>\n#       with:\n#         pipelock-version: 'v9.9.9'\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-word",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: broken\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-latest-extra",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: 'latest invalid'\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-unterminated",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: 'latest\n",
                     1,
                 ),
             ),

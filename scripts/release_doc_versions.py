@@ -79,11 +79,52 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"[0-9a-fA-F]{40}['\"]?\s+#\s*(?P<version>v?[^\s]+)"
         ),
     ),
-    (
-        "reusable workflow pipelock-version",
-        re.compile(r"(?<![A-Za-z0-9_-])pipelock-version:[ \t]*['\"]?(?P<version>[^\s#'\"]+)"),
-    ),
 )
+
+PIPELOCK_VERSION_KEY = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<kq>['\"]?)pipelock-version(?P=kq)[ \t]*:[ \t]*(?P<rest>.*)$"
+)
+
+
+def _parse_pipelock_version_value(rest: str) -> tuple[str | None, str | None]:
+    stripped = rest.strip()
+    if not stripped or stripped.startswith("#"):
+        return None, None
+    quote = stripped[0]
+    if quote in ("'", '"'):
+        chars: list[str] = []
+        index = 1
+        closed = False
+        while index < len(stripped):
+            ch = stripped[index]
+            if quote == "'":
+                if ch == "'":
+                    if index + 1 < len(stripped) and stripped[index + 1] == "'":
+                        chars.append("'")
+                        index += 2
+                        continue
+                    closed = True
+                    index += 1
+                    break
+            else:
+                if ch == "\\" and index + 1 < len(stripped):
+                    chars.append(stripped[index + 1])
+                    index += 2
+                    continue
+                if ch == '"':
+                    closed = True
+                    index += 1
+                    break
+            chars.append(ch)
+            index += 1
+        if not closed:
+            return None, f"unterminated quoted value {stripped!r}"
+        trailing = stripped[index:]
+        if trailing and (trailing[0] not in (" ", "\t") or (trailing.strip() and not trailing.lstrip().startswith("#"))):
+            return None, f"malformed value {stripped!r}"
+        return "".join(chars), None
+    value = re.split(r"[ \t]+#", stripped, maxsplit=1)[0].rstrip()
+    return value, None
 
 HEALTH_VERSION = re.compile(
     r'"version"\s*:\s*"(?P<version>[^"\s]+)"'
@@ -216,6 +257,35 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
             if relative == "docs/guides/health.md":
                 for match in HEALTH_VERSION.finditer(line):
                     references.append(("health response version", match.group("version"), None))
+
+            pv_match = PIPELOCK_VERSION_KEY.search(line)
+            if pv_match is not None:
+                pv_value, pv_error = _parse_pipelock_version_value(pv_match.group("rest"))
+                if pv_error is not None:
+                    issues.append(
+                        f"{relative}:{number}: reusable workflow pipelock-version has {pv_error}; "
+                        f"expected {expected_bare}"
+                    )
+                elif pv_value is not None and not (
+                    pv_value == "latest"
+                    or (pv_value.startswith("${{") and pv_value.endswith("}}"))
+                    or (pv_value.startswith("<") and pv_value.endswith(">"))
+                ):
+                    if not VERSION_RE.fullmatch(pv_value):
+                        issues.append(
+                            f"{relative}:{number}: reusable workflow pipelock-version has malformed version "
+                            f"{pv_value!r}; expected {expected_bare}"
+                        )
+                    elif pv_value.startswith("v"):
+                        issues.append(
+                            f"{relative}:{number}: reusable workflow pipelock-version has incorrect v prefix "
+                            f"{pv_value!r}; expected {expected_bare}"
+                        )
+                    elif pv_value != expected_bare:
+                        issues.append(
+                            f"{relative}:{number}: reusable workflow pipelock-version pins {pv_value!r}, "
+                            f"expected {expected_bare}"
+                        )
 
             for surface, reference, prefixed in references:
                 reference = reference.strip("\"'`").removesuffix(".")
