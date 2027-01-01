@@ -252,3 +252,26 @@ func TestUnlistableAgentDirectoryStillVerifies(t *testing.T) {
 		}
 	}
 }
+
+// GenerateAgent and AddPartner hold the exclusive publication lock. On a
+// searchable+writable but unlistable (0300) Ed25519-only directory, they must
+// not re-acquire the lock shared and deadlock.
+func TestUnlistableAgentDirectoryDoesNotDeadlockWriters(t *testing.T) {
+	skipIfChmodCannotDeny(t)
+	ks := partnerStore(t)
+	dir := ks.agentDir(testSigner)
+	mustDo(t, os.Chmod(dir, 0o300)) // #nosec G302 -- the mode under test
+	t.Cleanup(func() { _ = os.Chmod(dir, ownerDir) })
+
+	if _, err := ks.GenerateAgent(testSigner); err == nil || !strings.Contains(err.Error(), "keys already exist") {
+		t.Fatalf("GenerateAgent on 0300 dir = %v, want keys already exist", err)
+	}
+	created, err := ks.AddPartner(testSigner)
+	if err != nil || !created {
+		t.Fatalf("AddPartner on 0300 dir = %v, %v; want created=true, nil", created, err)
+	}
+	key, err := ks.ResolveVerifyKey(testSigner)
+	if err != nil || key.Partner == nil {
+		t.Fatalf("ResolveVerifyKey after AddPartner on 0300 dir = partner:%v, %v", key.Partner != nil, err)
+	}
+}

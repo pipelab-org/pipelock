@@ -276,8 +276,16 @@ func noAgentKeyPair(name string) error {
 // os.ErrNotExist would look like an unknown agent, and a lookup would move on to
 // a trusted key with the same name.
 func (k *Keystore) damagedKey(name string, cause error) error {
+	return k.damagedKeyWithLockState(name, cause, false)
+}
+
+func (k *Keystore) damagedKeyLocked(name string, cause error) error {
+	return k.damagedKeyWithLockState(name, cause, true)
+}
+
+func (k *Keystore) damagedKeyWithLockState(name string, cause error, holdsLock bool) error {
 	replaceErr := k.canReplaceAgent(name)
-	lone, filesErr := k.checkAgentFiles(name)
+	lone, filesErr := k.checkAgentFilesWithLockState(name, holdsLock)
 	var repair string
 	switch {
 	case errors.Is(errors.Join(cause, replaceErr, filesErr), os.ErrPermission):
@@ -408,7 +416,11 @@ func (k *Keystore) canReplaceAgent(name string) error {
 // checkAgentFiles checks everything in an agent's folder as one key. lone means
 // that only the ML-DSA public half is missing, which keygen --mldsa can write
 // again from the private half.
-func (k *Keystore) checkAgentFiles(name string) (lone bool, err error) {
+func (k *Keystore) checkAgentFilesLocked(name string) (lone bool, err error) {
+	return k.checkAgentFilesWithLockState(name, true)
+}
+
+func (k *Keystore) checkAgentFilesWithLockState(name string, holdsLock bool) (lone bool, err error) {
 	dir := k.agentDir(name)
 	load := func(file string, read func(path string) error) error {
 		path := filepath.Join(dir, file)
@@ -432,7 +444,7 @@ func (k *Keystore) checkAgentFiles(name string) (lone bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if partner == nil && k.noLonePartner(name) == nil {
+	if partner == nil && k.noLonePartnerWithLockState(name, holdsLock) == nil {
 		return false, nil
 	}
 	_, err = k.loadPartnerPrivate(k.PartnerPrivateKeyPath(name), partner)
@@ -466,6 +478,10 @@ func (k *Keystore) loadAgentPartnerPublic(name string) (*pqsig.PublicKey, error)
 // Ed25519 key. A publication that fails puts the same directory back, so finding
 // the same key before and after doesn't show that the directory was there.
 func (k *Keystore) noLonePartner(name string) error {
+	return k.noLonePartnerWithLockState(name, false)
+}
+
+func (k *Keystore) noLonePartnerWithLockState(name string, holdsLock bool) error {
 	dir := k.agentDir(name)
 	root, err := os.OpenRoot(dir)
 	switch {
@@ -473,12 +489,18 @@ func (k *Keystore) noLonePartner(name string) error {
 		return errConcurrentPublication
 	case errors.Is(err, os.ErrPermission):
 		// A directory that can be searched but not listed can't be held open.
-		return k.withoutAgentPublication(name, func() error {
+		// If the caller already holds the exclusive publication lock, re-taking
+		// a shared lock on a new descriptor would deadlock on Unix.
+		check := func() error {
 			return checkNoPartner(func(file string) error {
 				_, err := os.Lstat(filepath.Join(dir, file))
 				return err
 			})
-		})
+		}
+		if holdsLock {
+			return check()
+		}
+		return k.withoutAgentPublication(name, check)
 	case err != nil:
 		return err
 	}
@@ -567,28 +589,28 @@ func (k *Keystore) AddPartner(name string) (created bool, err error) {
 	}
 	err = withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
 		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
-			return k.damagedKey(name, err)
+			return k.damagedKeyLocked(name, err)
 		}
 		if err := k.recoverAgentTransaction(name); errors.Is(err, errDamagedPublication) {
-			return k.damagedKey(name, err)
+			return k.damagedKeyLocked(name, err)
 		} else if err != nil {
 			return err
 		}
 		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
-			return k.damagedKey(name, err)
+			return k.damagedKeyLocked(name, err)
 		}
 		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 			return noAgentKeyPair(name)
 		}
 		hasKey, err := anyKeyFileIn(dir)
 		if err != nil {
-			return k.damagedKey(name, err)
+			return k.damagedKeyLocked(name, err)
 		}
 		if !hasKey {
 			return noAgentKeyPair(name)
 		}
-		if _, err := k.checkAgentFiles(name); err != nil {
-			return k.damagedKey(name, err)
+		if _, err := k.checkAgentFilesLocked(name); err != nil {
+			return k.damagedKeyLocked(name, err)
 		}
 		if keyPathPresent(k.PartnerPublicKeyPath(name)) {
 			return nil

@@ -87,10 +87,14 @@ func TestReadDuringDirectoryRenameDoesNotReportDamage(t *testing.T) {
 			}
 		}
 	}()
-	defer func() {
-		close(stop)
-		wg.Wait()
-	}()
+	var stopOnce sync.Once
+	stopWriter := func() {
+		stopOnce.Do(func() {
+			close(stop)
+			wg.Wait()
+		})
+	}
+	defer stopWriter()
 
 	deadline := time.Now().Add(2 * time.Second)
 	var calls, stable int
@@ -112,6 +116,14 @@ func TestReadDuringDirectoryRenameDoesNotReportDamage(t *testing.T) {
 		if key.Partner == nil || key.Ed25519.Equal(trusted) {
 			t.Fatalf("dropped partner or used trusted key during swap: %+v", key)
 		}
+	}
+	stopWriter()
+	select {
+	case err := <-swapErr:
+		if err != nil {
+			t.Fatalf("portable swap: %v", err)
+		}
+	default:
 	}
 	if stable < 1 {
 		t.Fatalf("no stable read in %d calls", calls)

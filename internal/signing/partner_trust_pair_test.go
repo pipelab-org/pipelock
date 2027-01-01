@@ -56,6 +56,11 @@ func TestTrustKeysConcurrentPublicationKeepsPairs(t *testing.T) {
 		case err := <-publishErr:
 			t.Fatalf("TrustKeys: %v", err)
 		case <-done:
+			select {
+			case err := <-publishErr:
+				t.Fatalf("TrustKeys: %v", err)
+			default:
+			}
 			key, err := verifier.LoadTrustedVerifyKey(testSigner)
 			if err != nil {
 				t.Fatal(err)
