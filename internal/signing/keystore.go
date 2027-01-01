@@ -432,17 +432,15 @@ func (k *Keystore) TrustKey(name, pubKeyPath string) error {
 
 // LoadTrustedKey loads a trusted agent's public key.
 func (k *Keystore) LoadTrustedKey(name string) (ed25519.PublicKey, error) {
-	var pub ed25519.PublicKey
-	err := k.withTrustedRecord(name, func() error {
-		var loadErr error
-		pub, loadErr = k.loadTrustedEd25519(name)
-		return loadErr
+	key, err := k.readTrustedRecord(name, func() (VerifyKey, error) {
+		pub, err := k.loadTrustedEd25519(name)
+		return VerifyKey{Ed25519: pub}, err
 	})
-	return pub, err
+	return key.Ed25519, err
 }
 
-// loadTrustedEd25519 reads trusted_keys/<name>.pub. The caller holds the
-// per-name lock and has already recovered an unfinished pair publication.
+// loadTrustedEd25519 reads trusted_keys/<name>.pub. The caller goes through
+// readTrustedRecord, which keeps an unfinished pair publication out of view.
 func (k *Keystore) loadTrustedEd25519(name string) (ed25519.PublicKey, error) {
 	path := k.trustedKeyPath(name)
 	if err := k.validateContainment(path); err != nil {

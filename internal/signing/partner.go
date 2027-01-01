@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -126,16 +127,104 @@ func (k *Keystore) LoadTrustedVerifyKey(name string) (VerifyKey, error) {
 }
 
 func (k *Keystore) loadTrustedVerifyKey(name string) (VerifyKey, error) {
-	var key VerifyKey
-	err := k.withTrustedRecord(name, func() error {
-		var loadErr error
-		if key.Ed25519, loadErr = k.loadTrustedEd25519(name); loadErr != nil {
-			return loadErr
-		}
-		key.Partner, loadErr = k.loadPartnerPublic(k.trustedPartnerPath(name))
-		return loadErr
+	return k.readTrustedRecord(name, func() (VerifyKey, error) { return k.loadTrustedPins(name) })
+}
+
+func (k *Keystore) loadTrustedPins(name string) (VerifyKey, error) {
+	pub, err := k.loadTrustedEd25519(name)
+	if err != nil {
+		return VerifyKey{}, err
+	}
+	partner, err := k.loadPartnerPublic(k.trustedPartnerPath(name))
+	if err != nil {
+		return VerifyKey{}, err
+	}
+	return VerifyKey{Ed25519: pub, Partner: partner}, nil
+}
+
+// equal reports whether both keys require the same signatures.
+func (v VerifyKey) equal(other VerifyKey) bool {
+	if !v.Ed25519.Equal(other.Ed25519) || (v.Partner == nil) != (other.Partner == nil) {
+		return false
+	}
+	return v.Partner == nil || v.Partner.Equal(other.Partner)
+}
+
+// errLockNotWritable marks a lock this process can't open for writing, as on a
+// read-only mount or in a keystore that another user owns. Writers fail on it.
+// Readers, which only need a consistent view, can check for one without it.
+var errLockNotWritable = errors.New("the key lock is not writable")
+
+func withKeystoreLock(path string, fn func() error) error {
+	entered := false
+	err := withAgentLock(path, func() error {
+		entered = true
+		return fn()
 	})
-	return key, err
+	if err != nil && !entered && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+		return fmt.Errorf("%w: %w", errLockNotWritable, err)
+	}
+	return err
+}
+
+// readTrustedRecord reads one trusted record under its lock. Without write
+// access it can't lock or recover, so it accepts only a record that reads the
+// same twice with no publication under way before, between or after. One
+// publication can't fit in both reads, because it would show in between.
+func (k *Keystore) readTrustedRecord(name string, read func() (VerifyKey, error)) (VerifyKey, error) {
+	var key VerifyKey
+	err := k.withTrustedRecord(name, func() (readErr error) {
+		key, readErr = read()
+		return readErr
+	})
+	if !errors.Is(err, errLockNotWritable) {
+		return key, err
+	}
+	for range 3 {
+		if pending, pendingErr := k.trustedPublicationPending(name); pendingErr != nil {
+			return VerifyKey{}, pendingErr
+		} else if pending {
+			continue
+		}
+		first, firstErr := read()
+		if pending, pendingErr := k.trustedPublicationPending(name); pendingErr != nil {
+			return VerifyKey{}, pendingErr
+		} else if pending {
+			continue
+		}
+		second, secondErr := read()
+		if pending, pendingErr := k.trustedPublicationPending(name); pendingErr != nil {
+			return VerifyKey{}, pendingErr
+		} else if pending {
+			continue
+		}
+		if firstErr != nil && secondErr != nil {
+			return VerifyKey{}, secondErr
+		}
+		if firstErr == nil && secondErr == nil && first.equal(second) {
+			return second, nil
+		}
+	}
+	return VerifyKey{}, fmt.Errorf("an update to the trusted keys for %q is in progress or unfinished; try again, or run pipelock trust again as a user who can write to the keystore", name)
+}
+
+// trustedPublicationPending reports anything a pair publication leaves until it
+// is committed and cleaned up.
+func (k *Keystore) trustedPublicationPending(name string) (bool, error) {
+	for _, path := range []string{
+		k.trustedStageDir(name),
+		k.trustedBackupPath(name, trustedPubSuffix),
+		k.trustedBackupPath(name, trustedPartnerSuffix),
+	} {
+		_, err := os.Lstat(path)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // SigningKey is an agent's private key with its partner, if it has one. Callers
@@ -326,7 +415,7 @@ func (k *Keystore) confirmNoAgentKey(name string) (bool, error) {
 		return false, fmt.Errorf("agent directory containment check: %q is not a real directory", parent)
 	}
 	var absent bool
-	lockErr := withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
+	look := func() error {
 		if k.agentBackupPending(name) {
 			return errConcurrentPublication
 		}
@@ -339,8 +428,22 @@ func (k *Keystore) confirmNoAgentKey(name string) (bool, error) {
 		}
 		absent = !has
 		return nil
-	})
-	return absent, lockErr
+	}
+	err = withKeystoreLock(filepath.Join(parent, agentLockPrefix+name), look)
+	if !errors.Is(err, errLockNotWritable) {
+		return absent, err
+	}
+	// Without the lock, one swap could hide the directory from one look. It
+	// can't hide it from two, because its backup would show in between.
+	for range 2 {
+		if err := look(); err != nil || !absent {
+			return false, err
+		}
+	}
+	if k.agentBackupPending(name) {
+		return false, errConcurrentPublication
+	}
+	return true, nil
 }
 
 // absentUnderfoot reports a directory that vanished between the stat and the
@@ -592,8 +695,9 @@ func (k *Keystore) trustedPartnerPath(name string) string {
 // TrustKeys trusts an agent's Ed25519 key together with its ML-DSA-87 partner.
 // From then on, both signatures are required from that agent. Both files are
 // checked before anything is written. The two pins are published as one
-// transaction: readers take the same per-name lock, and a failed publication
-// leaves the previous pair in place.
+// transaction: readers that can write to the keystore take the same per-name
+// lock, others refuse an unfinished one, and a failed publication leaves the
+// previous pair in place.
 func (k *Keystore) TrustKeys(name, publicKeyPath, partnerPath string) error {
 	if err := ValidateAgentName(name); err != nil {
 		return err
@@ -666,7 +770,7 @@ func (k *Keystore) withTrustedRecord(name string, fn func() error) error {
 	if err := k.readyTrustedDir(dir); err != nil {
 		return err
 	}
-	return withAgentLock(filepath.Join(dir, agentLockPrefix+name), func() error {
+	return withKeystoreLock(filepath.Join(dir, agentLockPrefix+name), func() error {
 		if err := k.recoverTrustedFiles(name); err != nil {
 			return err
 		}
@@ -680,19 +784,44 @@ func (k *Keystore) trustedBackupPath(name, suffix string) string {
 	return filepath.Join(k.baseDir, trustedSubdir, agentBackupPrefix+name+suffix+".bak")
 }
 
+func (k *Keystore) trustedStageDir(name string) string {
+	return filepath.Join(k.baseDir, trustedSubdir, agentStagePrefix+name)
+}
+
+// testPauseStageRemoval runs only from tests, between the two removals below.
+var testPauseStageRemoval func() error
+
+// removeTrustedStage removes the ML-DSA pin first. A stage that holds only that
+// pin means the new Ed25519 pin was already published, so recovery removes it.
+// os.RemoveAll alone could stop in that state for a stage that published
+// nothing, and recovery would then remove the previous Ed25519 pin.
+func removeTrustedStage(stage string) error {
+	if err := removeTrustedPin(filepath.Join(stage, partnerPublicFile)); err != nil {
+		return err
+	}
+	syncDirectory(stage)
+	if testPauseStageRemoval != nil {
+		if err := testPauseStageRemoval(); err != nil {
+			return err
+		}
+	}
+	if err := os.RemoveAll(stage); err != nil {
+		return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
+	}
+	return nil
+}
+
 func (k *Keystore) publishTrustedPair(name string, edData, partner []byte) error {
 	dir := filepath.Join(k.baseDir, trustedSubdir)
-	stage := filepath.Join(dir, agentStagePrefix+name)
-	if err := os.RemoveAll(stage); err != nil {
-		return fmt.Errorf("removing stale trusted pair stage: %w", err)
-	}
+	// withTrustedRecord has already recovered and removed an earlier stage.
+	stage := k.trustedStageDir(name)
 	if err := os.Mkdir(stage, dirPermission); err != nil {
 		return fmt.Errorf("creating trusted pair stage: %w", err)
 	}
 	cleanupStage := true
 	defer func() {
 		if cleanupStage {
-			_ = os.RemoveAll(stage)
+			_ = removeTrustedStage(stage)
 		}
 	}()
 	if err := k.validateContainment(stage); err != nil {
@@ -786,7 +915,7 @@ func (k *Keystore) recoverTrustedFiles(name string) error {
 	partnerPath := k.trustedPartnerPath(name)
 	edBackup := k.trustedBackupPath(name, trustedPubSuffix)
 	partnerBackup := k.trustedBackupPath(name, trustedPartnerSuffix)
-	stage := filepath.Join(k.baseDir, trustedSubdir, agentStagePrefix+name)
+	stage := k.trustedStageDir(name)
 	stageEd, stagePartner, err := trustedStagePins(stage)
 	if err != nil {
 		return err
@@ -800,22 +929,25 @@ func (k *Keystore) recoverTrustedFiles(name string) error {
 		return partnerErr
 	}
 	pending := stageEd || stagePartner
-	if !edBackupExists && !partnerBackupExists {
-		// The Ed25519 pin is renamed out of the stage before the partner pin.
-		// That is the only no-backup state in which a final Ed25519 file belongs
-		// to the unfinished publish. A stage that still holds its Ed25519 pin
-		// has not replaced the previous record.
-		if stagePartner && !stageEd {
-			if err := removeTrustedPin(edPath); err != nil {
-				return err
-			}
+	// The Ed25519 pin is renamed out of the stage before the partner pin. With
+	// no backup of an earlier one, a final Ed25519 file belongs to that
+	// unfinished publish. A stage that still holds its Ed25519 pin has not
+	// replaced the previous record.
+	if stagePartner && !stageEd && !edBackupExists {
+		if err := removeTrustedPin(edPath); err != nil {
+			return err
 		}
-		if err := os.RemoveAll(stage); err != nil {
-			return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
-		}
-		return nil
 	}
-	if trustedFilesCoherent(edPath, partnerPath) && !pending {
+	if !edBackupExists && !partnerBackupExists {
+		return removeTrustedStage(stage)
+	}
+	committed := false
+	if !pending {
+		if committed, err = trustedFilesCoherent(edPath, partnerPath); err != nil {
+			return fmt.Errorf("checking the trusted pair before removing its backups: %w", err)
+		}
+	}
+	if committed {
 		if err := os.Remove(edBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing committed trusted Ed25519 backup: %w", err)
 		}
@@ -833,8 +965,8 @@ func (k *Keystore) recoverTrustedFiles(name string) error {
 	// Restoration copies the backups without consuming them. Keep those
 	// backups until the stage is gone, so a second interruption cannot make
 	// restored pins look like a first, incomplete publication.
-	if err := os.RemoveAll(stage); err != nil {
-		return fmt.Errorf("removing uncommitted trusted pair stage: %w", err)
+	if err := removeTrustedStage(stage); err != nil {
+		return err
 	}
 	syncDirectory(filepath.Dir(stage))
 	if err := removeTrustedPin(edBackup); err != nil {
@@ -898,19 +1030,30 @@ func removeTrustedPin(path string) error {
 	return nil
 }
 
-func trustedFilesCoherent(edPath, partnerPath string) bool {
-	if _, err := LoadPublicKeyFile(edPath); err != nil {
-		return false
+// trustedFilesCoherent reports whether both published pins are complete keys. A
+// pin that exists but can't be read is an error, not an incomplete pair: the
+// backups may be older than a publication that succeeded.
+func trustedFilesCoherent(edPath, partnerPath string) (bool, error) {
+	edData, err := os.ReadFile(filepath.Clean(edPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	data, err := securefile.Read(partnerPath, securefile.Options{
+	if err != nil {
+		return false, err
+	}
+	partnerData, err := securefile.Read(partnerPath, securefile.Options{
 		MaxBytes:        pqsig.MaxFileBytes,
 		DisallowedPerms: securefile.DisallowGroupOrWorldWrite,
 	})
-	if err != nil {
-		return false
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	_, err = pqsig.ParsePublicKey(string(data))
-	return err == nil
+	if err != nil {
+		return false, err
+	}
+	_, edErr := DecodePublicKey(string(edData))
+	_, partnerErr := pqsig.ParsePublicKey(string(partnerData))
+	return edErr == nil && partnerErr == nil, nil
 }
 
 func restoreTrustedFile(backup, final string) error {
