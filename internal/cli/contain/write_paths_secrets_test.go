@@ -42,7 +42,7 @@ func TestInstallWritePathsPrivateMaterialOutsideEvidence(t *testing.T) {
 				cfg := config.Defaults()
 				tc.set(cfg, filepath.Join(env.dataDir, evidence, "private"))
 				err := requireContainWritePaths(env, cfg, managedPipelockConfigPath(env), false)
-				if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") || !strings.Contains(err.Error(), tc.field) {
+				if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") || !strings.Contains(err.Error(), tc.field) {
 					t.Fatalf("want evidence refusal naming %s, got %v", tc.field, err)
 				}
 			})
@@ -65,7 +65,7 @@ func TestInstallWritePathsPrivateMaterialEvidenceAlias(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.FlightRecorder.SigningKeyPath = link
 	err := requireContainWritePaths(env, cfg, managedPipelockConfigPath(env), false)
-	if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+	if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") {
 		t.Fatalf("want evidence refusal, got %v", err)
 	}
 }
@@ -134,7 +134,7 @@ func TestInstallWritePathsPrivateMaterialPermissionDeferred(t *testing.T) {
 			mustWriteFile(t, src, fmt.Sprintf("forward_proxy: {enabled: true}\nflight_recorder: {enabled: false, signing_key_path: %q}\n", key))
 			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
 			if tc.refuse {
-				if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+				if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") {
 					t.Fatalf("want evidence refusal, got %v", err)
 				}
 			} else {
@@ -172,7 +172,7 @@ func TestInstallWritePathsPrivateMaterialSymlinkedDataDirFallback(t *testing.T) 
 	cfg := config.Defaults()
 	cfg.FlightRecorder.SigningKeyPath = filepath.Join(env.dataDir, "recorder", "signing.key")
 	err := requireContainWritePaths(env, cfg, managedPipelockConfigPath(env), true)
-	if err == nil || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+	if err == nil || !strings.Contains(err.Error(), "reserved evidence directory") {
 		t.Fatalf("want evidence refusal, got %v", err)
 	}
 }
@@ -197,7 +197,7 @@ func TestInstallWritePathsPrivateMaterialRelativeToServiceRoot(t *testing.T) {
 	rel := strings.TrimPrefix(filepath.Join(env.recorderDir(), "rekor-entry.key"), string(os.PathSeparator))
 	cfg.FlightRecorder.Anchor.RekorKeyPath = rel
 	err := requireContainWritePaths(env, cfg, managedPipelockConfigPath(env), false)
-	if err == nil || !strings.Contains(err.Error(), "flight_recorder.anchor.rekor_key_path") || !strings.Contains(err.Error(), "operator-readable evidence directory") {
+	if err == nil || !strings.Contains(err.Error(), "flight_recorder.anchor.rekor_key_path") || !strings.Contains(err.Error(), "reserved evidence directory") {
 		t.Fatalf("want evidence refusal for service-root relative path, got %v", err)
 	}
 }

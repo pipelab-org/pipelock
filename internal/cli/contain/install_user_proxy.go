@@ -59,6 +59,7 @@ func checkUserProxyChange(ctx context.Context, env *installEnv, opts installOpts
 	} else if proxy.enabled && address != "" {
 		if announce {
 			_, _ = fmt.Fprintf(env.out, "  The user service for %s is set to start at login on %s. The system service would take that address. Login settings stay unchanged.\n", env.operatorUser, address)
+			_, _ = fmt.Fprintln(env.out, "  After a restart, either service can take the address first. Clients may use the other service's policy and activity log. Use separate ports to keep both services available.")
 		}
 		if opts.takeUserProxyAddress != address {
 			required = fmt.Errorf("choose a different fetch_proxy.listen and matching --proxy-port or pass --take-user-proxy-address %s", address)

@@ -43,6 +43,7 @@ type installOpts struct {
 	takeUserProxyAddress string
 	dryRun               bool
 	operatorUser         string
+	grantOperatorLogRead bool
 	proxyPort            int
 	pipelockBinary       string
 	configSource         string
@@ -92,8 +93,9 @@ also runs Pipelock as a user service (systemctl --user), setup leaves it
 running unless you pass --stop-user-proxy. To use its saved login address,
 pass --take-user-proxy-address with the address shown in the preview.
 Stopping the service and using its address need separate permissions.
-Login settings stay in place, so the user service can fail at the next
-login. To keep both services, give the system service a different listen
+Login settings stay in place. After a restart, either service can take
+the address first. Clients may use the other service's policy and activity
+log. To keep both services, give the system service a different listen
 port and set --proxy-port to match.
 
 If --config points the recorder into the operator's home, earlier receipts
@@ -101,6 +103,11 @@ stay there. Check /var/lib/pipelock/recorder separately for decisions
 made by the system service, including during a failed setup. On first
 setup, an empty system recorder keeps v3 if the original recorder uses it
 and flight_recorder.receipt_format is unset.
+
+Use --grant-operator-log-read only if the operator should see requests from
+every user of the system proxy. It lets the operator list filenames in the
+managed logs directory and read the current activity log. A repair without
+this flag leaves existing grants for the same operator in place.
 
 Run as root. If a step fails, install runs the undo steps in reverse order.
 Check the output for files that still belong to a removed account and for
@@ -149,6 +156,7 @@ Exit codes:
 	}
 
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "print the planned steps without mutating state")
+	cmd.Flags().BoolVar(&opts.grantOperatorLogRead, "grant-operator-log-read", false, "let the selected operator read the system proxy's current activity log for all users")
 	cmd.Flags().StringVar(&opts.operatorUser, "operator-user", "", "operator user the pipelock-agent wrappers run from (default: $SUDO_USER)")
 	cmd.Flags().IntVar(&opts.proxyPort, "proxy-port", defaultProxyPort, "proxy port for the agent namespace and wrappers (must match fetch_proxy.listen)")
 	cmd.Flags().StringVar(&opts.pipelockBinary, "pipelock-binary", "", "file to install and pin (defaults to this binary). The installer you start controls service changes")
@@ -198,6 +206,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.receiptFormat = ""
 	env.serviceAuditLog = ""
 	env.recorderConfigured = false
+	env.grantOperatorLogRead = opts.grantOperatorLogRead
 	env.serviceReadOnlyPaths = nil
 	if opts.operatorUser != "" {
 		env.operatorUser = opts.operatorUser
@@ -290,6 +299,11 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 		}
 		printPlan(env.out, "pipelock contain install — planned steps:", steps)
 		printInstallEvidence(env)
+		if opts.grantOperatorLogRead {
+			_, _ = fmt.Fprintf(env.out, "After startup, grant %q permission to list %q and read all users' activity in %q.\n", env.operatorUser, env.logsDir(), env.serviceAuditLog)
+		} else {
+			_, _ = fmt.Fprintf(env.out, "No new activity log access for %q. Existing grants for the same operator stay in place.\n", env.operatorUser)
+		}
 		return nil
 	}
 
@@ -572,11 +586,8 @@ func installSteps(opts installOpts) []step {
 		stepRepairManagedConfigMode(),
 		stepChownToProxy("config", func(e *installEnv) string { return e.configDir }),
 		stepChownToProxy("data", func(e *installEnv) string { return e.dataDir }),
-		// Grant the human operator a user-scoped read+traverse ACL on the
-		// evidence dirs (logs + recorder) so they can verify the audit log and
-		// signed receipt chain offline without sudo. Runs after the data dir is
-		// created and proxy-owned. Fail-closed (skips) if the operator cannot
-		// be resolved; never grants a group/world ACL.
+		// Prepare the log directory even when the operator won't read it.
+		// The service creates the log file later during startup.
 		stepGrantEvidenceACLs(),
 		stepInstallPipelockBinary(),
 		stepWriteIntegrityPin(),
@@ -792,7 +803,14 @@ func stepWaitPipelockReady() step {
 			if status != statusPass {
 				return false, fmt.Errorf("installed proxy doorway failed readiness: %s", detail)
 			}
-			return false, clearPendingServiceInstall(env)
+			if env.grantOperatorLogRead {
+				return false, finishOperatorLogGrant(ctx, env)
+			}
+			if err := clearPendingServiceInstall(env); err != nil {
+				return false, err
+			}
+			confirmEvidenceACLInventory(env)
+			return false, nil
 		},
 	}
 }
@@ -1604,11 +1622,16 @@ func hostPreflightChecks(ctx context.Context, env *installEnv, opts installOpts)
 			return nil
 		},
 	}
-	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
+	required := []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"}
+	// A repair reads the previous permissions even without a new log grant.
+	if _, err := env.lstat(env.evidenceACLInvPath); err == nil || opts.grantOperatorLogRead {
+		required = append(required, "getfacl")
+	}
+	for _, b := range required {
 		checks = append(checks, func() error {
 			if err := expectExec(b); err != nil {
-				if b == "setfacl" {
-					return fmt.Errorf("setfacl missing; install acl: %w", err)
+				if b == "setfacl" || b == "getfacl" {
+					return fmt.Errorf("%s missing; install acl: %w", b, err)
 				}
 				return err
 			}
@@ -2402,7 +2425,10 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	if target.missingManaged {
 		return missingManagedPipelockConfigError(target.unitPath)
 	}
-	pathCheckOpts := installOpts{dryRun: dryRun}
+	pathCheckOpts := installOpts{
+		dryRun:               dryRun,
+		grantOperatorLogRead: opts.grantOperatorLogRead && !dryRun,
+	}
 	if target.drySource {
 		pathCheckOpts.configSource = opts.configSource
 		_, _ = fmt.Fprintf(env.out,
@@ -2530,6 +2556,11 @@ func requireContainForwardProxy(env *installEnv, checkPath, displayPath string, 
 	// even though the private network uses 127.0.0.1.
 	env.plannedProxyListen = cfg.FetchProxy.Listen
 	env.serviceAuditLog = env.auditLogPath(cfg.Logging)
+	if opts.grantOperatorLogRead {
+		if err := checkOperatorLogPath(env, opts.dryRun); err != nil {
+			return fmt.Errorf("contain install config preflight failed for %s: %w", displayPath, err)
+		}
+	}
 	env.recorderConfigured = cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != ""
 	env.receiptFormat = cfg.FlightRecorder.ReceiptFormat
 	return nil
