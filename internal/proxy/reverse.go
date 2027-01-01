@@ -1563,6 +1563,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	r = settleUnknownLengthBody(r, unknownLengthBodyWait)
 	// Scan request body for DLP patterns (secret exfiltration).
 	forwardedVerdict := config.ActionAllow
+	reverseIncomplete := "" // set when audit mode sends a body without a finished scan
 	var reverseBodyBytes []byte
 	var reverseInspected []byte
 	reverseDecoded := false
@@ -1616,10 +1617,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 		redaction := currentRedactionRuntimeForConfig(cfg, rp.redactionRuntimePtr, sc)
 		blocked, verdict, bodyBytes, bodyFinding, inspectedBody := rp.scanRequest(w, r, cfg, sc, redaction, reverseBlockReceiptInput{
-			RequestID: requestID,
-			Agent:     agent,
-			Target:    targetURL,
-			ActorAuth: resolvedIdentity.Auth,
+			RequestID:  requestID,
+			Agent:      agent,
+			Target:     targetURL,
+			ActorAuth:  resolvedIdentity.Auth,
+			Incomplete: &reverseIncomplete,
 		})
 		if blocked {
 			return
@@ -2109,6 +2111,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		RequestID: requestID,
 		Agent:     agent,
 	}
+	if reverseIncomplete != "" {
+		reverseAllowOpts.Verdict = config.ActionWarn
+		reverseAllowOpts.Layer = scanner.ScannerContext
+		reverseAllowOpts.Pattern = reverseIncomplete
+	}
 	if denyReverseTaint != nil {
 		reverseAllowOpts.SessionTaintLevel = reverseTaint.Risk.Level.String()
 		reverseAllowOpts.SessionContaminated = reverseTaint.Risk.Contaminated
@@ -2167,7 +2174,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
 	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
-		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
+		if reverseIncomplete != "" {
+			// Legacy best-effort mode emits no receipt for an ordinary send, so an
+			// unfinished scan records its warning here once every policy check passes.
+			_ = rp.emitReceipt(withReceiptConfig(reverseAllowReceipt, cfg))
+		} else {
+			ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
+		}
 	}
 	if outcomeTracker != nil {
 		ctx = context.WithValue(ctx, ctxKeyReverseOutcome, outcomeTracker)
@@ -2446,6 +2459,9 @@ type reverseBlockReceiptInput struct {
 	// It keys the adaptive session a body-scan block is scored against; the
 	// zero value is the unknown grade, which is what direct test callers get.
 	ActorAuth envelope.ActorAuth
+	// Incomplete receives the reason when audit mode sends a body without a
+	// finished scan, for the receipt that covers the send.
+	Incomplete *string
 }
 
 type reverseOutcomeTracker struct {
@@ -2683,7 +2699,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
 	bodyCheck := rp.metrics.BeginEgressCheck()
-	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
+	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth, bodyReq.Host, r.Header), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
 	if err := reverseEgressTrackerFromContext(r.Context()).recordExemptions(SiteReverseBodyOriginal, result.exemptions(droppedBody)); err != nil {
 		blockedErr := newReceiptEmissionBlockedRequest(err)
@@ -2960,8 +2976,14 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			return true, config.ActionBlock, nil, true, nil
 		}
 	}
-	if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+	if result.InspectionIncomplete != "" || result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
 		reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+	}
+	if result.InspectionIncomplete != "" {
+		if receiptInput.Incomplete != nil {
+			*receiptInput.Incomplete = receiptPattern
+		}
+		actx = newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
 	}
 	recordIncompleteFileObservation(rp.metrics, rp.logger, actx, action, "", result)
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))

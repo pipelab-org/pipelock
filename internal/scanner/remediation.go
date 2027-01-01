@@ -652,6 +652,9 @@ func isQueryEntropyReason(reason string) bool {
 // caller has them, without interpreting display text as a pattern identifier.
 func GuidanceForResultWithPatterns(label, reason string, patterns []string) (RemediationGuidance, bool) {
 	stripped := stripNestedURLReasonPrefix(reason)
+	if guidance, ok := incompleteBodyGuidance(label, stripped); ok {
+		return guidance, true
+	}
 	structured := false
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
@@ -875,6 +878,20 @@ func jsonInspectionLimitInNames(names string) bool {
 // whose DLP findings are all inspection limits.
 const RequestBodyInspectionLimitPrefix = "request body inspection limit reached: "
 
+// IncompleteBodyPrefix starts the note on a request body that audit mode sent
+// although its scan reached a decoding limit or the scan deadline.
+const IncompleteBodyPrefix = "request body inspection incomplete: "
+
+func incompleteBodyGuidance(label, reason string) (RemediationGuidance, bool) {
+	if (label != ScannerBodyDLP && label != ScannerContext) || !strings.HasPrefix(reason, IncompleteBodyPrefix) {
+		return RemediationGuidance{}, false
+	}
+	return RemediationGuidance{
+		OperatorKnob: "Part of this request body was not checked. `enforce` false sent it anyway, and `enforce` true refuses it. Send smaller requests or fewer stacked encoding layers so the check can finish. The decoding limits and the scan deadline are fixed.",
+		AgentReason:  "Request blocked: the request body could not be fully checked.",
+	}, true
+}
+
 // inspectionLimitUnreadFinding keeps the source-reviewed name priority:
 // a JSON inspection limit outranks a decoder limit in the same name list.
 func inspectionLimitUnreadFinding(names string) (findingAndUnread, bool) {
@@ -927,6 +944,9 @@ func GuidanceForResult(label, reason string) (RemediationGuidance, bool) {
 	// A reason that also names an unread upload is routed by
 	// findingBeforeUnread, whatever order its pattern names take.
 	stripped := stripNestedURLReasonPrefix(reason)
+	if guidance, ok := incompleteBodyGuidance(label, stripped); ok {
+		return guidance, true
+	}
 	if isCompressionReasonEnvelope(stripped) {
 		if guidance, ok := compressionInspectionGuidance(stripped); ok {
 			return guidance, true

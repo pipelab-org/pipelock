@@ -1573,7 +1573,7 @@ func newInterceptHandler(
 		var interceptBodyBytes []byte
 		var interceptInspected []byte
 		interceptDecoded := false
-		var interceptEntropyWarningPattern string
+		var interceptEntropyWarningPattern, interceptIncompletePattern string
 		if !ic.Config.RequestBodyScanning.Enabled && isA2A && ic.Config.A2AScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
 			wire, inspected, decoded, err := readForwardBodyForProtocolScan(r.Body, strings.Join(r.Header.Values("Content-Encoding"), ","), ic.Config.RequestBodyScanning.MaxBodyBytes, r.Trailer)
 			if err != nil {
@@ -1674,6 +1674,7 @@ func newInterceptHandler(
 				http1Body:        r.ProtoMajor == 1,
 				policy:           ic.Config,
 				AuditMode:        !ic.Config.EnforceEnabled(),
+				RefuseIncomplete: !ic.Proxy.stillAudits(ic.Profile),
 				Body:             r.Body,
 				Trailer:          r.Trailer,
 				Scheme:           "https",
@@ -1721,8 +1722,8 @@ func newInterceptHandler(
 			applyBodyScanRedaction(&bodyReq, redaction)
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
-			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
-			if result.ScanError == errRequestScanTimeout.Error() || result.bodyCleanupCanceled {
+			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth, bodyReq.Host, r.Header), bodyReq)
+			if result.interruptedRequest() {
 				requestBodyCanceledRead = true
 			}
 			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
@@ -1976,6 +1977,9 @@ func newInterceptHandler(
 				}
 				if action == config.ActionWarn && result.EntropyWarnRoute != nil {
 					interceptEntropyWarningPattern = bodyEntropyReason(result)
+				}
+				if result.InspectionIncomplete != "" {
+					interceptIncompletePattern = receiptPattern
 				}
 				observeMetrics := ic.Metrics
 				if observeMetrics == nil && ic.Proxy != nil {
@@ -2596,7 +2600,11 @@ func newInterceptHandler(
 		receiptVerdict := config.ActionAllow
 		receiptLayer := ""
 		receiptPattern := ""
-		if interceptEntropyWarningPattern != "" {
+		if interceptIncompletePattern != "" {
+			receiptVerdict = config.ActionWarn
+			receiptLayer = scanner.ScannerContext
+			receiptPattern = interceptIncompletePattern
+		} else if interceptEntropyWarningPattern != "" {
 			receiptVerdict = config.ActionWarn
 			receiptLayer = scannerLabelBodyEntropy
 			receiptPattern = interceptEntropyWarningPattern

@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,105 +19,54 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
-func smallDecodeRetryBody() string {
-	return strings.Repeat("!", 275<<10) + `\u005cu0021!%2521!&amp;#33;!=3D21!+ACs-ACE-! retry-warning! retry-drop!`
+// denseDecodeBody has one text that reaches the decoding limit when it is read in
+// one piece.
+func denseDecodeBody() string {
+	return strings.Repeat("!", 275<<10) + `\u005cu0021!%2521!&amp;#33;!=3D21!+ACs-ACE-! section-warning! section-drop!`
 }
 
-func TestRequestDecodeRetryPublishesOnce(t *testing.T) {
+func TestRequestSectionsPublishFindingsOnce(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
-		config.DLPPattern{Name: "Retry warning", Regex: `retry-warning`, Severity: config.SeverityLow, Action: config.ActionWarn},
-		config.DLPPattern{Name: "Retry drop", Regex: `retry-drop`, Severity: config.SeverityHigh})
+		config.DLPPattern{Name: "Section warning", Regex: `section-warning`, Severity: config.SeverityLow, Action: config.ActionWarn},
+		config.DLPPattern{Name: "Section drop", Regex: `section-drop`, Severity: config.SeverityHigh})
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	body := smallDecodeRetryBody()
-	req := BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionWarn, DisablePatterns: []string{"Retry drop"}}
-	_, first := scanRequestBodyAttempt(t.Context(), req, &requestBodyInput{})
-	if !retryBodyDecode(first, req) {
-		t.Fatalf("fixture did not exhaust ordinary decoding: error=%q patterns=%v", first.ScanError, dlpMatchNames(first.DLPMatches))
+	if !sc.ScanResponseOutbound(t.Context(), denseDecodeBody()).InspectionIncomplete {
+		t.Fatal("fixture must reach the limit in one piece")
 	}
-	var warnings, drops int
-	sc.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
-	req.OnDroppedDLP = func(scanner.TextDLPMatch, string) { drops++ }
-	req.Body = strings.NewReader(body)
-	expandedBody, expanded := scanRequestBodyAttempt(t.Context(), req, &requestBodyInput{expanded: true})
-	if isFailClosedBodyResult(expanded, expandedBody) || expanded.ScanError != "" || drops == 0 || warnings == 0 {
-		t.Fatalf("expanded control: clean=%v error=%q drops=%d warnings=%d", expanded.Clean, expanded.ScanError, drops, warnings)
-	}
-	wantWarnings, wantDrops := warnings, drops
-	warnings, drops = 0, 0
-	req.Body = strings.NewReader(body)
-	gotBody, got := scanRequestBody(t.Context(), req)
-	if isFailClosedBodyResult(got, gotBody) || got.ScanError != "" || warnings != wantWarnings || drops != wantDrops {
-		t.Fatalf("retry: clean=%v error=%q warnings=%d/%d drops=%d/%d", got.Clean, got.ScanError, warnings, wantWarnings, drops, wantDrops)
-	}
-}
-
-func TestRequestDecodeRetryKeepsBlockingFinding(t *testing.T) {
-	cfg := testScannerConfig()
-	cfg.DLP.ScanEnv = false
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	body := smallDecodeRetryBody() + " " + fakeGitHubToken()
-	req := BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionBlock}
-	_, first := scanRequestBodyAttempt(t.Context(), req, &requestBodyInput{})
-	if retryBodyDecode(first, req) || !scanner.HasInspectionLimit(first.DLPMatches) && first.ScanError != "injection inspection incomplete: decoding limit reached" || len(first.DLPMatches) == 0 {
-		t.Fatal("fixture must keep its blocking finding and exhaustion")
-	}
-	req.Body = strings.NewReader(body)
-	_, got := scanRequestBody(t.Context(), req)
-	if got.Reason != first.Reason || got.ScanError != first.ScanError || !reflect.DeepEqual(dlpMatchNames(got.DLPMatches), dlpMatchNames(first.DLPMatches)) {
-		t.Fatal("retry changed the existing block reason")
-	}
-}
-
-func TestRequestDecodeRetrySkipsWebSocketMessages(t *testing.T) {
-	cfg := testScannerConfig()
-	cfg.DLP.ScanEnv = false
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	for surface, incomplete := range map[string]bool{"": false, "websocket_frame": true, "websocket_binary": true} {
-		req := BodyScanRequest{Body: strings.NewReader(smallDecodeRetryBody()), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionWarn, AudienceSurface: surface}
-		_, got := scanRequestBody(t.Context(), req)
-		if stopped := got.ScanError != "" || scanner.HasInspectionLimit(got.DLPMatches); stopped != incomplete {
-			t.Errorf("surface=%q stopped at the ordinary limit=%v, want %v", surface, stopped, incomplete)
+	for _, surface := range []string{"", "websocket_frame", "websocket_binary"} {
+		if raceEnabled && surface != "" {
+			break
+		}
+		var warnings, drops int
+		sc.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
+		scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader("plain words section-warning"), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: surface, Action: config.ActionBlock,
+		})
+		single := warnings
+		warnings = 0
+		body, got := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(denseDecodeBody()), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: surface,
+			Action: config.ActionBlock, DisablePatterns: []string{"Section drop"}, OnDroppedDLP: func(scanner.TextDLPMatch, string) { drops++ },
+		})
+		if isFailClosedBodyResult(got, body) || got.ScanError != "" || drops != 1 || single == 0 || warnings != single || scanner.HasInspectionLimit(got.DLPMatches) {
+			t.Errorf("surface=%q error=%q patterns=%v drops=%d warnings=%d, want %d", surface, got.ScanError, dlpMatchNames(got.DLPMatches), drops, warnings, single)
 		}
 	}
 }
 
-func TestRequestDecodeRetryReleasesFirstAdmission(t *testing.T) {
+func TestRequestSectionsKeepBlockingFinding(t *testing.T) {
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	q := newRequestScans(1<<30, 0)
-	q.live = quietMemory
-	useRequestScans(t, q)
-	_, release, err := q.admit(scanner.WithRequestBodyDecodeBudget(t.Context()), 5<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	results := make(chan BodyScanResult, 1)
-	go func() {
-		_, result := scanRequestBody(ctx, BodyScanRequest{Body: strings.NewReader(smallDecodeRetryBody()), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionWarn})
-		results <- result
-	}()
-	waitQueued(t, q, &q.large, 1)
-	q.mu.Lock()
-	ordinary := q.ordinary.used
-	charge := q.large.waiting[0].charge
-	q.mu.Unlock()
-	if ordinary != 0 || charge != q.large.size {
-		t.Errorf("retry held ordinary charge %d or missed expanded charge %d", ordinary, charge)
-	}
-	cancel()
-	result := <-results
-	if result.Clean || result.ScanError != context.Canceled.Error() {
-		t.Fatalf("queued retry did not cancel: clean=%v error=%q", result.Clean, result.ScanError)
+	for _, body := range []string{denseDecodeBody() + " " + fakeGitHubToken(), fakeGitHubToken() + " " + denseDecodeBody()} {
+		_, got := scanRequestBody(t.Context(), BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: config.ActionBlock})
+		if got.Clean || got.Action != config.ActionBlock || scanner.HasInspectionLimit(got.DLPMatches) || !strings.Contains(strings.Join(dlpMatchNames(got.DLPMatches), ","), "GitHub") {
+			t.Fatalf("clean=%v error=%q patterns=%v", got.Clean, got.ScanError, dlpMatchNames(got.DLPMatches))
+		}
 	}
 }
 
@@ -176,7 +124,7 @@ func TestRequestScanDeadlineAllModes(t *testing.T) {
 	q := newRequestScans(1<<30, 0)
 	q.live = quietMemory
 	useRequestScans(t, q)
-	_, release, err := q.admit(scanner.WithRequestBodyDecodeBudget(t.Context()), 5<<20)
+	_, release, err := q.admit(t.Context(), 32<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +133,7 @@ func TestRequestScanDeadlineAllModes(t *testing.T) {
 		for _, action := range []string{config.ActionBlock, config.ActionWarn, config.ActionAsk, config.ActionStrip} {
 			t.Run(fmt.Sprintf("audit_%v/%s", auditMode, action), func(t *testing.T) {
 				callbacks := 0
-				body, r := scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: strings.NewReader(strings.Repeat("!", expandedRequestMinBytes+1)), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: action, AuditMode: auditMode, OnCredentialAudienceAllows: func([]scanner.CredentialAudienceAllow) error { callbacks++; return nil }}, 10*time.Millisecond)
+				body, r := scanRequestBodyWithin(t.Context(), BodyScanRequest{Body: strings.NewReader(strings.Repeat("!", 3<<20)), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, Action: action, AuditMode: auditMode, OnCredentialAudienceAllows: func([]scanner.CredentialAudienceAllow) error { callbacks++; return nil }}, 10*time.Millisecond)
 				if body != nil || r.Clean || r.Reason != errRequestScanTimeout.Error() || r.ScanError != r.Reason || bodyResultHasFinding(r) || !r.observed.incomplete || callbacks != 0 {
 					t.Fatalf("deadline result: clean=%v reason=%q error=%q", r.Clean, r.Reason, r.ScanError)
 				}
@@ -251,44 +199,8 @@ func TestRequestScanDeadlineKeepsBlockingFinding(t *testing.T) {
 	}
 }
 
-func TestRequestExpandedBodyThreshold(t *testing.T) {
-	cfg := testScannerConfig()
-	cfg.DLP.ScanEnv = false
-	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Threshold marker", Regex: `threshold-marker`, Severity: config.SeverityHigh})
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	q := newRequestScans(1<<30, 0)
-	q.live = quietMemory
-	useRequestScans(t, q)
-	for _, tc := range []struct {
-		size             int
-		surface          string
-		ordinary, charge int64
-	}{
-		{size: expandedRequestMinBytes, ordinary: expandedRequestMinBytes * requestScanCost},
-		{size: expandedRequestMinBytes + 1, charge: q.large.size},
-		// WebSocket messages keep the ordinary decoding limits at any size.
-		{size: expandedRequestMinBytes + 1, surface: "websocket_frame", ordinary: (expandedRequestMinBytes + 1) * requestScanCost},
-		{size: expandedRequestMinBytes + 1, surface: "websocket_binary", ordinary: (expandedRequestMinBytes + 1) * requestScanCost},
-	} {
-		size := tc.size
-		body := strings.Repeat("!", size-len("threshold-marker")) + "threshold-marker"
-		called := false
-		_, r := scanRequestBody(t.Context(), BodyScanRequest{Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 5 << 20, Scanner: sc, AudienceSurface: tc.surface, Action: config.ActionBlock, DisablePatterns: []string{"Threshold marker"}, OnDroppedDLP: func(scanner.TextDLPMatch, string) {
-			called = true
-			q.mu.Lock()
-			defer q.mu.Unlock()
-			if q.ordinary.used != tc.ordinary || q.large.used != tc.charge {
-				t.Errorf("size=%d surface=%q charged ordinary=%d large=%d", size, tc.surface, q.ordinary.used, q.large.used)
-			}
-		}})
-		if !r.Clean || !called {
-			t.Fatal("threshold control was not fully scanned")
-		}
-	}
-}
-
-func TestRequestDecodeRetryPreservesCallerPolicy(t *testing.T) {
+// A completed finding settles a request whatever else could not be read.
+func TestRequestCompletedFindingFollowsCallerPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name                                     string
 		redacted, trusted, audit, override, core bool
@@ -327,17 +239,17 @@ func TestRequestDecodeRetryPreservesCallerPolicy(t *testing.T) {
 				result.RedactionReport = &redact.Report{Applied: true, TotalRedactions: 1}
 			}
 			req := BodyScanRequest{policy: cfg, AuditMode: tc.audit, Host: "api.vendor.example", Action: tc.action, PatternActions: cfg.RequestBodyScanning.PatternActions}
-			if got := retryBodyDecode(result, req); got != tc.want {
-				t.Fatalf("retry=%v, want %v", got, tc.want)
+			if got := !completedFindingBlocks(result, req); got != tc.want {
+				t.Fatalf("passes=%v, want %v", got, tc.want)
 			}
 			if result.Reason != "original refusal" || len(result.DLPMatches) != 1 {
-				t.Fatal("retry decision mutated the original finding")
+				t.Fatal("the decision mutated the original finding")
 			}
 		})
 	}
 }
 
-func TestRequestDecodeRetryWordingPolicy(t *testing.T) {
+func TestRequestCompletedWordingFollowsCallerPolicy(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionWarn} {
 		for _, enforce := range []bool{false, true} {
 			cfg := config.Defaults()
@@ -346,9 +258,9 @@ func TestRequestDecodeRetryWordingPolicy(t *testing.T) {
 			cfg.RequestBodyScanning.TrustedHosts = []string{"api.vendor.example"}
 			result := BodyScanResult{ScanError: "injection inspection incomplete: decoding limit reached", InjectionMatches: []scanner.ResponseMatch{{PatternName: "Synthetic wording"}}}
 			req := BodyScanRequest{policy: cfg, Action: action, AuditMode: !enforce, Host: "api.vendor.example"}
-			want := !shouldHardBlockBodyPromptInjection(result, req.Host, cfg)
-			if got := retryBodyDecode(result, req); got != want {
-				t.Fatalf("action=%s enforce=%v retry=%v want=%v", action, enforce, got, want)
+			want := shouldHardBlockBodyPromptInjection(result, req.Host, cfg)
+			if got := completedFindingBlocks(result, req); got != want {
+				t.Fatalf("action=%s enforce=%v blocks=%v want=%v", action, enforce, got, want)
 			}
 		}
 	}

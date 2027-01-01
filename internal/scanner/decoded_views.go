@@ -217,7 +217,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		if _, exists := seen[view.text]; view.text == "" || exists {
 			return
 		}
-		full := len(views)-firstLegacy >= decodeLimitsFor(ctx).candidates || len(view.text) > decodeLimitsFor(ctx).bytes-used
+		full := len(views)-firstLegacy >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes-used
 		if full && legacyTruncated || options.addsNothing != nil && options.addsNothing(view) {
 			return
 		}
@@ -242,7 +242,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 	var paddedCarriers []int
 	addCompressed := func(carrier responseDecodedCarrier) bool {
 		w := options.compression
-		room := decodeLimitsFor(ctx).candidates - options.usedSlots - len(views)
+		room := maxDecodeCandidates - options.usedSlots - len(views)
 		result := w.inspect([]byte(carrier.text), parent.depth, options.workSpent, room)
 		if result.Recognized && strings.HasSuffix(carrier.source.text, "=") {
 			paddedCarriers = append(paddedCarriers, carrier.source.end-1)

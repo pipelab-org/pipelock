@@ -73,7 +73,7 @@ request_body_scanning:
   content_entropy_threshold: 3.0
   content_entropy_min_length: 32
   content_entropy_exclusions: []
-  max_body_bytes: 5242880
+  max_body_bytes: 16777216
   scan_headers: true
   header_mode: all
   sensitive_headers:

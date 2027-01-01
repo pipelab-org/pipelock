@@ -779,12 +779,17 @@ func (c *Config) ApplyDefaults() {
 		}
 	}
 
-	// Request body scanning defaults
-	if c.RequestBodyScanning.MaxBodyBytes == 0 {
-		c.RequestBodyScanning.MaxBodyBytes = 5 * 1024 * 1024 // 5MB default
-	}
+	// Request body scanning defaults. The reverse proxy reserves the whole body
+	// limit for each request, so a file that states a budget from before the limit
+	// rose keeps the limit that the budget was chosen for.
 	if c.ReverseProxy.MaxInflightScanBytes == 0 {
 		c.ReverseProxy.MaxInflightScanBytes = DefaultReverseProxyMaxInflightScanBytes
+	}
+	if c.RequestBodyScanning.MaxBodyBytes == 0 {
+		c.RequestBodyScanning.MaxBodyBytes = DefaultRequestBodyBytes
+		if c.ReverseProxy.Enabled && c.ReverseProxy.MaxInflightScanBytes < DefaultReverseProxyMaxInflightScanBytes {
+			c.RequestBodyScanning.MaxBodyBytes = smallBudgetRequestBodyBytes
+		}
 	}
 	if c.RequestBodyScanning.Enabled || c.RequestBodyScanning.ContentEntropyEnabled {
 		if c.RequestBodyScanning.ContentEntropyAction == "" {

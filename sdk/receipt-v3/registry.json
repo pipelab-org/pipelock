@@ -1670,7 +1670,9 @@
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/ff77609bd917fbc4": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/8b4fe82254ed7d60": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/8b4fe82254ed7d60-2": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).errorHandler/emitReceipt/2b009837206889c7": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate."
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).errorHandler/emitReceipt/2b009837206889c7": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).ServeHTTP/emitReceipt/e66689ab061f96d5": "Writes a legacy best-effort unfinished-scan warning receipt only when v3 receipts are disabled and legacy receipts are not required; v3 records the upstream send through the effect gate.",
+    "internal/proxy/websocket.go/(*wsRelay).writeClientEgressFrame/emitReceipt/a9a11af8d3cdaceb": "Writes a legacy best-effort unfinished-scan warning receipt for a client WebSocket message only when v3 receipts are disabled; v3 records the upstream frame send through the effect gate."
   },
   "emit_forwarders": {
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3Effect/Admit/08f2bf06b46e00c1": "The shared receipt adapter forwards the boundary and decision attribution supplied by the producer to the v3 effect gate.",

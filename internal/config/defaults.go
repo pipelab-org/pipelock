@@ -505,7 +505,7 @@ func Defaults() *Config {
 		RequestBodyScanning: RequestBodyScanning{
 			Enabled:                   true,
 			Action:                    ActionWarn,
-			MaxBodyBytes:              5 * 1024 * 1024, // 5MB
+			MaxBodyBytes:              DefaultRequestBodyBytes,
 			ScanHeaders:               true,
 			IssuerBoundSessionCookies: true, // takes effect only with tls_interception.enabled
 			HeaderMode:                HeaderModeSensitive,

@@ -42,8 +42,12 @@ type ResponseScanResult struct {
 	// ScanError records why scanning could not complete. It is deliberately
 	// separate from Matches: an incomplete scan must fail closed, but it is not
 	// evidence that response content matched a prompt-injection pattern.
-	ScanError         string
-	SuppressedMatches []ResponseMatch `json:"-"`
+	ScanError string
+	// compressionStarved records that a compression limit was reached only
+	// because surrounding decoders spent the shared walk budget, not because
+	// the compressed file exceeded the limit on its own.
+	compressionStarved bool
+	SuppressedMatches  []ResponseMatch `json:"-"`
 	// ObservedCoreMatches carries core-floor findings that an operator's
 	// declared exception downgraded from block to observe. They are findings,
 	// not misses: the scan ran and matched, and every one of these is emitted
@@ -527,7 +531,7 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
 			proof = memo.deltaProof
 		}
-		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: 4 * decodeLimitsFor(ctx).bytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
+		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
 	if result.Clean || result.Failed() || s.responseAction != config.ActionStrip {

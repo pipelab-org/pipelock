@@ -469,6 +469,8 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, _ string, cfg *co
 // core exfiltration findings and must fail closed even when request-body
 // scanning is otherwise in warn mode. Audit mode observes every other finding
 // but still refuses incomplete inspection and blocks the core credential floor.
+// A body it sends without a finished scan no longer carries the limit as a
+// finding; see deliverIncompleteBody.
 func shouldHardBlockCriticalDLP(matches []scanner.TextDLPMatch, enforceEnabled bool) bool {
 	if scanner.HasInspectionLimit(matches) {
 		return true
@@ -786,9 +788,22 @@ func recordHeaderDLPObservation(m *metrics.Metrics, action, agent string, matche
 }
 
 // recordIncompleteFileObservation emits the body-DLP audit event and counter
-// an inspection-limit warning already emits. An enforced hold is a block
+// an inspection-limit warning already emits, for an unread upload or for a body
+// audit mode delivers without a finished scan. An enforced hold is a block
 // record, and a credential match has already emitted this counter.
 func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, ctx audit.LogContext, action, agent string, result BodyScanResult) {
+	if result.InspectionIncomplete != "" {
+		// Delivered audit-mode incomplete bodies are always observed as warnings,
+		// even when request_body_scanning.action is "block" alongside another finding.
+		// A finding in the same body is an observation of its own.
+		if m != nil {
+			m.RecordIncompleteBodyInspection(config.ActionWarn, agent)
+		}
+		if logger != nil {
+			logger.LogIncompleteBodyInspection(ctx, config.ActionWarn, 1, []string{appendUnreadUpload(result.incompleteNote(), result.FileInspectionIncomplete)})
+		}
+		return
+	}
 	if result.FileInspectionIncomplete == "" || result.FileInspectionBlock || len(result.DLPMatches) > 0 {
 		return
 	}
@@ -816,7 +831,7 @@ func shouldHardBlockBodyCriticalDLP(result BodyScanResult, hostname string, cfg 
 }
 
 func isBodyAdaptiveExempt(scannerLabel string, result BodyScanResult, hostname string, cfg *config.Config) bool {
-	if result.IsEntropyOnly() || result.IsInformationalCardRuns() || result.IsIncompleteFileWarningOnly() {
+	if result.IsEntropyOnly() || result.IsInformationalCardRuns() || result.IsIncompleteFileWarningOnly() || result.IsIncompleteScanOnly() {
 		return true
 	}
 	return scannerLabel == scannerLabelBodyDLP && len(result.DLPMatches) > 0 && cfg != nil &&
@@ -886,6 +901,15 @@ type BodyScanResult struct {
 	neverScanned bool
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
+	// InspectionIncomplete names the limit that stopped the scan of a body that
+	// audit mode still delivers. It is empty for a refused body.
+	InspectionIncomplete string
+	// continuedPastLimit marks an audit-mode scan that went on after ScanError
+	// so its other checks could finish. The body still needs a decision.
+	continuedPastLimit bool
+	// beforeRedaction holds the findings from before redaction when the secret
+	// scan of the redacted body did not finish.
+	beforeRedaction []scanner.TextDLPMatch
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
 	FileInspectionIncomplete string
 	// FileInspectionBlock is set only for enforced request-body block policy.
@@ -958,12 +982,6 @@ func (r BodyScanRequest) audienceSurface() string {
 	return "body"
 }
 
-// websocketMessage reports a client text or binary message, which keeps the
-// ordinary decoding limits at any size.
-func (r BodyScanRequest) websocketMessage() bool {
-	return r.AudienceSurface == "websocket_frame" || r.AudienceSurface == "websocket_binary"
-}
-
 // ContentEntropyFinding describes an opaque high-entropy body/frame value.
 type ContentEntropyFinding = contententropy.Finding
 
@@ -990,7 +1008,10 @@ type BodyScanRequest struct {
 	policy *config.Config
 	// AuditMode retains delivery for incomplete upload inspection.
 	AuditMode bool
-	Body      io.Reader
+	// RefuseIncomplete refuses an unfinished scan even in AuditMode. A tunnel or
+	// socket admitted in audit mode sets it once a reload turns enforcement on.
+	RefuseIncomplete bool
+	Body             io.Reader
 	// Trailer is populated by net/http only after Body reaches EOF. Request
 	// scanning does not yet inspect trailer fields, so a populated map must
 	// fail closed rather than let values bypass the scanned body and headers.
@@ -1079,13 +1100,36 @@ type BodyScanRequest struct {
 // be updated in place, and this path does not re-encode.
 const compressedRequestRewriteReason = "compressed request body would be rewritten and cannot be forwarded unchanged"
 
-// Only infrastructure-bound identities can reuse scans. A caller-supplied
-// label or a shared default cannot distinguish clients behind one address.
-func requestFieldContext(ctx context.Context, agent, clientIP string, auth envelope.ActorAuth) context.Context {
-	if auth != envelope.ActorAuthBound || agent == "" || clientIP == "" || strings.ContainsRune(agent, 0) {
+// scanReuseCredentialHeaders carry the credential a client authenticates to the
+// upstream with.
+var scanReuseCredentialHeaders = []string{headerNameAuthorization, "X-Api-Key", "X-Goog-Api-Key", "Api-Key"}
+
+// requestFieldContext names the requester whose earlier scans this one may reuse.
+// An infrastructure-bound identity is one. A caller-supplied label or a shared
+// default cannot distinguish clients behind one address, but the credential they
+// present to the upstream does: whoever holds it can already act as its owner
+// there. The scanner keeps a salted digest of the name and nothing else. A client
+// with neither gets no reuse.
+func requestFieldContext(ctx context.Context, agent, clientIP string, auth envelope.ActorAuth, host string, headers http.Header) context.Context {
+	if clientIP == "" || strings.ContainsRune(agent, 0) {
 		return ctx
 	}
-	return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
+	if auth == envelope.ActorAuthBound && agent != "" {
+		return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
+	}
+	var credential strings.Builder
+	for _, name := range scanReuseCredentialHeaders {
+		for _, value := range headers.Values(name) {
+			if strings.TrimSpace(value) == "" {
+				continue
+			}
+			fmt.Fprintf(&credential, "%s\x00%d\x00%s", name, len(value), value)
+		}
+	}
+	if credential.Len() == 0 || host == "" {
+		return ctx
+	}
+	return scanner.WithCleanScanScope(ctx, strings.Join([]string{"credential", agent, clientIP, strings.ToLower(host), credential.String()}, "\x00"))
 }
 
 // scanRequestBodyAttempt reads, buffers, and scans an HTTP request body for
@@ -1264,11 +1308,6 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		return finish(scanned, BodyScanResult{Clean: true})
 	}
 
-	// A retry releases the preceding admission before reaching this point.
-	input.decodedBytes = len(buf)
-	if !req.websocketMessage() && (input.expanded || len(buf) > expandedRequestMinBytes) {
-		ctx = scanner.WithRequestBodyDecodeBudget(ctx)
-	}
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
 	if err != nil {
 		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error(), neverScanned: true}
@@ -1477,6 +1516,18 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 
 	var result BodyScanResult
 	var action string
+	// Audit mode reports an unfinished check instead of refusing the body, so
+	// the checks after it still run and can't be hidden by it.
+	continuePast := func(scanErr string, limited bool) bool {
+		if !req.deliversIncomplete() || !limited && !requestScanExpired(ctx) {
+			return false
+		}
+		if result.ScanError == "" {
+			result.ScanError = scanErr
+		}
+		result.continuedPastLimit = true
+		return true
+	}
 	applyUnreadUpload := func() {
 		if result.FileInspectionIncomplete != "" {
 			return
@@ -1523,18 +1574,19 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 	parallelInjection := len(joined) >= parallelBodyInjectionMinBytes
 	type bodyInjectionOutcome struct {
 		perFieldMatches []scanner.ResponseMatch
-		perFieldErr     string
+		perFieldErr     bodyInjectionStop
 		replayPerField  func()
 		inOrderMatches  []scanner.ResponseMatch
-		inOrderErr      string
+		inOrderErr      bodyInjectionStop
 		replayInOrder   func()
 		sortedMatches   []scanner.ResponseMatch
-		sortedErr       string
+		sortedErr       bodyInjectionStop
 		replaySorted    func()
 		fieldMatches    []scanner.ResponseMatch
-		fieldErr        string
+		fieldErr        bodyInjectionStop
 		replayField     func()
 	}
+	pastLimits := req.deliversIncomplete()
 	var injOutcome bodyInjectionOutcome
 	var injPanic any
 	var injWG sync.WaitGroup
@@ -1549,13 +1601,12 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			perFieldCtx, replayPerField := scanner.BufferInjectionWarnings(injectionCtx)
 			injOutcome.replayPerField = replayPerField
 			for _, text := range texts {
-				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
+				injectionResult := req.Scanner.ScanBodyFieldForInjection(perFieldCtx, text)
 				// A failed scan can hold findings too; they name the refusal.
 				if !injectionResult.Clean {
 					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
 				}
-				if injectionResult.Failed() {
-					injOutcome.perFieldErr = injectionResult.ScanError
+				if injOutcome.perFieldErr.stops(injectionResult, pastLimits) {
 					return
 				}
 			}
@@ -1577,9 +1628,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 				if ctx.Err() != nil {
 					return
 				}
-				res := req.Scanner.ScanResponseOutbound(sortedCtx, joinEdges(sortedTexts))
-				if res.Failed() {
-					injOutcome.sortedErr = res.ScanError
+				res := req.Scanner.ScanJoinedTextForInjection(sortedCtx, joinEdges(sortedTexts))
+				if injOutcome.sortedErr.stops(res, pastLimits) {
 					return
 				}
 				if !res.Clean {
@@ -1595,9 +1645,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 						return
 					}
 					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
-						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
-						if fieldResult.Failed() {
-							injOutcome.fieldErr = fieldResult.ScanError
+						fieldResult := req.Scanner.ScanJoinedTextForInjection(fieldCtx, jf)
+						if injOutcome.fieldErr.stops(fieldResult, pastLimits) {
 							return
 						}
 						injOutcome.fieldMatches = mergeJoinedInjectionMatches(injOutcome.fieldMatches, fieldResult.Matches)
@@ -1605,10 +1654,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 				})
 			}
 			if ctx.Err() == nil {
-				res := req.Scanner.ScanResponseOutbound(inOrderCtx, joinedInOrder)
-				if res.Failed() {
-					injOutcome.inOrderErr = res.ScanError
-				} else if !res.Clean {
+				res := req.Scanner.ScanJoinedTextForInjection(inOrderCtx, joinedInOrder)
+				if !injOutcome.inOrderErr.stops(res, pastLimits) && !res.Clean {
 					injOutcome.inOrderMatches = res.Matches
 				}
 			}
@@ -1643,13 +1690,22 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		action = config.StrongestAction(action, requestBodyDLPAction(matches, req.Action, req.PatternActions))
 	}
 	if len(preRedactionDLP) > 0 {
+		postIncomplete := ctx.Err() != nil || slices.ContainsFunc(matches, isEncodedContentLimit)
+		if postIncomplete {
+			result.beforeRedaction = preRedactionDLP
+		}
 		if len(result.DLPMatches) == 0 {
 			result.DLPMatches = preRedactionDLP
-			result.RedactedDLPOnly = redactReport != nil && redactReport.Applied
+			result.RedactedDLPOnly = !postIncomplete && redactReport != nil && redactReport.Applied
 			action = config.StrongestAction(action, requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions))
 		}
 	}
+	injectionJoined := false
 	joinParallelInjection := func() {
+		if injectionJoined {
+			return
+		}
+		injectionJoined = true
 		injWG.Wait()
 		if injPanic != nil {
 			panic(injPanic)
@@ -1666,15 +1722,27 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			)
 		}
 	}
+	dlpCut := false
 	if err := ctx.Err(); err != nil {
 		joinParallelInjection()
-		return stopIncompleteBodyScan(result, err.Error())
+		if !continuePast(err.Error(), false) {
+			return stopIncompleteBodyScan(result, err.Error())
+		}
+		dlpCut = true
+		// Audit mode sends this body. Read all of it once as it is first, which
+		// takes a moment, so a credential in plain sight still stops it.
+		written := req.Scanner.MatchTextAsWritten(dlpExtracted.RawDocument + "\n" + strings.Join(dlpExtracted.Texts, "\n"))
+		written, _ = req.Scanner.FilterTextDLPMatchesForDestination(written, req.suppressTarget(), audienceSurface)
+		written = filterBodyDLPMatches(written, req.suppressTarget(), req.Suppress, disabledDLP, postRedactionOnDropped)
+		if result.DLPMatches = uniqueBodyDLPMatches(append(result.DLPMatches, written...)); len(written) > 0 {
+			action = config.StrongestAction(action, requestBodyDLPAction(written, req.Action, req.PatternActions))
+		}
 	}
 	if fileInspection.limit != "" {
 		joinParallelInjection()
 		return stopIncompleteBodyScan(result, fileInspection.limit)
 	}
-	dlpFinished = true
+	dlpFinished = !dlpCut
 	if dnsInspection.Parsed {
 		entropyTexts = dnsInspection.EntropyTexts
 	}
@@ -1703,12 +1771,12 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 	}
 	if parallelInjection {
 		joinParallelInjection()
-		if err := ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil && !continuePast(err.Error(), false) {
 			return stopIncompleteBodyScan(result, err.Error())
 		}
 		for _, stage := range []struct {
 			replay func()
-			err    string
+			stop   bodyInjectionStop
 		}{
 			{injOutcome.replayPerField, injOutcome.perFieldErr},
 			{injOutcome.replayInOrder, injOutcome.inOrderErr},
@@ -1718,21 +1786,21 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			if stage.replay != nil {
 				stage.replay()
 			}
-			if stage.err != "" {
-				return stopIncompleteBodyScan(result, stage.err)
+			if stage.stop.err != "" && !continuePast(stage.stop.err, stage.stop.limited) {
+				return stopIncompleteBodyScan(result, stage.stop.err)
 			}
-			if err := ctx.Err(); err != nil {
+			if err := ctx.Err(); err != nil && !continuePast(err.Error(), false) {
 				return stopIncompleteBodyScan(result, err.Error())
 			}
 		}
 	} else {
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
-			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
+			injectionResult := req.Scanner.ScanBodyFieldForInjection(injectionCtx, text)
 			if !injectionResult.Clean {
 				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
 			}
-			if injectionResult.Failed() {
+			if injectionResult.Failed() && !continuePast(injectionResult.ScanError, injectionResult.InspectionIncomplete) {
 				return stopIncompleteBodyScan(result, injectionResult.ScanError)
 			}
 		}
@@ -1742,15 +1810,15 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 			return stopIncompleteBodyScan(result, scanErr)
 		}
 		joinedInOrder := joinEdges(texts)
-		joinedInOrderResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
-		if joinedInOrderResult.Failed() {
+		joinedInOrderResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, joinedInOrder)
+		if joinedInOrderResult.Failed() && !continuePast(joinedInOrderResult.ScanError, joinedInOrderResult.InspectionIncomplete) {
 			return stopIncompleteBodyScan(result, joinedInOrderResult.ScanError)
 		}
 		if !joinedInOrderResult.Clean {
 			inOrderInjection = joinedInOrderResult.Matches
 		}
-		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinEdges(sortedTexts))
-		if joinedResult.Failed() {
+		joinedResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, joinEdges(sortedTexts))
+		if joinedResult.Failed() && !continuePast(joinedResult.ScanError, joinedResult.InspectionIncomplete) {
 			return stopJoinedScan(joinedResult.ScanError)
 		}
 		if !joinedResult.Clean {
@@ -1758,8 +1826,8 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		}
 		if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
 			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
-				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
-				if fieldResult.Failed() {
+				fieldResult := req.Scanner.ScanJoinedTextForInjection(injectionCtx, jf)
+				if fieldResult.Failed() && !continuePast(fieldResult.ScanError, fieldResult.InspectionIncomplete) {
 					return stopJoinedScan(fieldResult.ScanError)
 				}
 				fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches)
@@ -1778,7 +1846,7 @@ func scanRequestBodyAttempt(ctx context.Context, req BodyScanRequest, input *req
 		}
 	}
 
-	if result.FileInspectionIncomplete != "" || len(result.DLPMatches) > 0 || len(result.InjectionMatches) > 0 || len(result.AddressFindings) > 0 || result.EntropyFinding != nil {
+	if result.continuedPastLimit || result.FileInspectionIncomplete != "" || len(result.DLPMatches) > 0 || len(result.InjectionMatches) > 0 || len(result.AddressFindings) > 0 || result.EntropyFinding != nil {
 		result.Clean = false
 		result.Action = action
 		result.RedactionReport = redactReport
@@ -2495,7 +2563,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		if allowEmbeddedSigV4 {
 			result = sc.ScanRequestBodyTextPartsWithCardViews(ctx, []string{text}, []string{cards[i]}, "")
 		} else {
-			result = sc.ScanRequestFieldForDLP(ctx, text, cards[i])
+			result = sc.ScanBodyFieldForDLP(ctx, text, cards[i])
 		}
 		noteSigV4(result)
 		if len(result.Findings()) > 0 {
@@ -2534,7 +2602,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			if allowEmbeddedSigV4 {
 				raw = sc.ScanRequestBodyTextPartsWithCardViews(rawCtx, []string{views.rawDocument}, []string{""}, "")
 			} else {
-				raw = sc.ScanTextForDLPWithCardView(rawCtx, views.rawDocument, "")
+				raw = sc.ScanRequestDocumentForDLP(rawCtx, views.rawDocument)
 			}
 		}
 	}
@@ -2562,7 +2630,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			if allowEmbeddedSigV4 {
 				cardsResult = sc.ScanRequestBodyTextPartsWithCardAtoms(cardsCtx, nil, atoms, bodyDLPJoinSeparator)
 			} else {
-				cardsResult = sc.ScanTextForDLPWithTypedCardView(cardsCtx, "", cardView)
+				cardsResult = sc.ScanJoinedTextForDLP(cardsCtx, "", cardView)
 			}
 		}
 	}
@@ -2585,7 +2653,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				} else {
 					// The card or sorted view scans extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
 					// in the same parallel batch; avoid duplicating that card pass here.
-					ordered = sc.ScanTextForDLPWithTypedCardView(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
+					ordered = sc.ScanJoinedTextForDLP(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
 				}
 			}
 		}
@@ -2603,9 +2671,9 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				result = sc.ScanRequestBodyTextPartsWithCardAtoms(sortedCtx, sorted, atoms, bodyDLPJoinSeparator)
 			}
 		} else if splitCardView {
-			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, "")
+			result = sc.ScanJoinedTextForDLP(sortedCtx, sortedText, "")
 		} else {
-			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, cardView)
+			result = sc.ScanJoinedTextForDLP(sortedCtx, sortedText, cardView)
 		}
 	})
 	noteSigV4(ordered)
@@ -4309,6 +4377,7 @@ func refuseTextDLPScanErrorForContext(ctx context.Context, w http.ResponseWriter
 // the unfinished scan.
 func stopIncompleteBodyScan(result BodyScanResult, scanErr string) ([]byte, BodyScanResult) {
 	result.Clean = false
+	result.continuedPastLimit = false
 	result.Action = config.ActionBlock
 	result.ScanError = scanErr
 	// An entropy finding that only warns did not stop this request.

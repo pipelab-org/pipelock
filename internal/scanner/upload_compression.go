@@ -19,9 +19,25 @@ type uploadCompressionRead struct {
 	depth  int
 }
 
+// uploadRead is the reading of one file. entries is set if it ran out of them, to
+// how many it could have.
+type uploadRead struct {
+	fileinspect.Result
+	entries int
+}
+
+// replaces reports whether r got further than a reading that ran out of entries.
+// One that read fewer bytes did not: it ran into a smaller limit.
+func (r uploadRead) replaces(known uploadRead) bool {
+	return known.EntryLimited && r.ReadBytes >= known.ReadBytes && (!r.EntryLimited || r.entries > known.entries)
+}
+
 type uploadCompression struct {
 	mu        sync.Mutex
-	reads     map[uploadCompressionRead]fileinspect.Result
+	parent    *uploadCompression
+	isolated  bool       // reads here are not the request's
+	reading   sync.Mutex // held while a section of this request reads a file
+	reads     map[uploadCompressionRead]uploadRead
 	remaining int
 	unread    compressionIssue
 }
@@ -50,10 +66,47 @@ func isUploadZIPLimit(r fileinspect.Result) bool {
 	return r.Recognized && !r.Complete && r.Limited && !r.EntryLimited && strings.HasSuffix(r.Type, "ZIP")
 }
 
+func (u *uploadCompression) lookupLocked(key uploadCompressionRead) (uploadRead, bool) {
+	if read, ok := u.reads[key]; ok {
+		return read, true
+	}
+	for p := u.parent; p != nil; p = p.parent {
+		p.mu.Lock()
+		read, ok := p.reads[key]
+		p.mu.Unlock()
+		if ok {
+			return read, true
+		}
+	}
+	return uploadRead{}, false
+}
+
 func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
+	left, book, done := u.draw()
+	defer done()
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if read, ok := u.reads[key]; ok {
+	u.remaining = min(u.remaining, left)
+	read, ok := u.reads[key]
+	if !ok {
+		if inherited, found := u.lookupLocked(key); found {
+			read, ok = inherited, true
+			if len(u.reads) < maxDecodeCandidates {
+				if u.reads == nil {
+					u.reads = make(map[uploadCompressionRead]uploadRead)
+				}
+				u.reads[key] = read
+			}
+		}
+	}
+	spent := 0
+	if ok && read.EntryLimited && entries > read.entries && limits.MaxBytes >= read.ReadBytes {
+		// Read it again with the room there is now. The file is paid for once. A
+		// smaller byte limit would only give a shorter reading, and hand back
+		// bytes that were spent.
+		ok, spent = false, read.ReadBytes
+	}
+	if ok {
 		if read.ReadBytes > limits.MaxBytes {
 			kind := read.Type
 			if kind == "" {
@@ -72,29 +125,35 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 			}
 			return limited, zipLimit
 		}
-		return read, isUploadZIPLimit(read)
+		return read.Result, isUploadZIPLimit(read.Result)
 	}
 	kind := fileinspect.PrefixKind(raw)
-	if len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
+	if _, known := u.reads[key]; !known && len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
 		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}, false
 	}
-	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining))
-	read := fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)
-	u.remaining -= read.ReadBytes
+	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining+spent))
+	read = uploadRead{Result: fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)}
+	if read.EntryLimited {
+		read.entries = entries
+	}
+	u.remaining -= max(0, read.ReadBytes-spent)
 	if ctx.Err() != nil {
-		return read, false
+		return read.Result, false
 	}
-	zipLimit := isUploadZIPLimit(read)
+	zipLimit := isUploadZIPLimit(read.Result)
 	if read.Recognized && !read.Complete && (!read.Limited || zipLimit) {
-		u.unread.record(compressionIssueFor(read))
+		u.unread.record(compressionIssueFor(read.Result))
 	}
-	if len(u.reads) < maxDecodeCandidates {
+	if _, known := u.reads[key]; known || len(u.reads) < maxDecodeCandidates {
 		if u.reads == nil {
-			u.reads = make(map[uploadCompressionRead]fileinspect.Result)
+			u.reads = make(map[uploadCompressionRead]uploadRead)
 		}
 		u.reads[key] = read
 	}
-	return read, zipLimit
+	if read.Recognized {
+		book(key, read)
+	}
+	return read.Result, zipLimit
 }
 
 // adopt books the reads of a finished proof, as if the scan had made them: a later
@@ -112,7 +171,7 @@ func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 		if read.Recognized {
 			return false
 		}
-		booked, known := u.reads[key]
+		booked, known := u.lookupLocked(key)
 		if known && (booked.Recognized || booked.Limited) {
 			return false // the scan would refuse by that read
 		}
@@ -129,7 +188,7 @@ func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 	}
 	u.remaining -= spent
 	if u.reads == nil {
-		u.reads = make(map[uploadCompressionRead]fileinspect.Result, added)
+		u.reads = make(map[uploadCompressionRead]uploadRead, added)
 	}
 	for key, read := range proof.reads {
 		if _, known := u.reads[key]; !known {

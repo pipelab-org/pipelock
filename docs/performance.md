@@ -301,7 +301,7 @@ Measured December 24, 2026 on a build of this change, on a shared 12-thread work
 | Three 4.9 MB videos at once, twelve runs | 256 MiB | refused | 243 MiB |
 | One 4.9 MB video | 512 MiB | delivered | 446 MiB |
 
-While uploads were in progress, 100 KB requests kept being answered, the slowest in 1.4 seconds. This is a safety net and not a guarantee: Go's limit is soft, and a stopped scan can still grow for a moment. Bodies are also read into memory before they wait for a turn: twenty 4.9 MB videos at once left the proxy running at 256 MiB, but 45 at once, about 220 MB of uploads, got it killed with or without this change. To scan bodies near the default 5 MB `request_body_scanning.max_body_bytes`, give the proxy at least 512 MiB. Large scans are also slow: a 2 MB video took 15 to 20 seconds on the test machine, so several at once can outlast a client's timeout.
+While uploads were in progress, 100 KB requests kept being answered, the slowest in 1.4 seconds. This is a safety net and not a guarantee: Go's limit is soft, and a stopped scan can still grow for a moment. Bodies are also read into memory before they wait for a turn: twenty 4.9 MB videos at once left the proxy running at 256 MiB, but 45 at once, about 220 MB of uploads, got it killed with or without this change. For uploads around 5 MB, the size tested here, allow at least 512 MiB. These measurements don't establish how much memory you need for requests near the current 16 MiB limit. Large scans are also slow: a 2 MB video took 15 to 20 seconds on the test machine, so several at once can outlast a client's timeout.
 
 ## Design Decisions That Affect Performance
 

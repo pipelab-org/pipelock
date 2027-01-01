@@ -14,14 +14,20 @@ import (
 	"time"
 )
 
-// Two generations for each of eight requesters retain up to 32,768 fields
-// per memo. Only a requester's own activity and idle time age its fields.
+// Two generations for each of sixteen requesters retain up to 524,288 fields
+// per memo, in some 40 MB. A long conversation has thousands of fields, read in
+// the same order every time, so a generation that is too small finds none of them.
+// Only a requester's own activity and idle time age its fields.
 const (
-	cleanScanScopes     = 8
-	cleanScanGeneration = 1 << 11
+	cleanScanScopes     = 16
+	cleanScanGeneration = 1 << 14
 	// Twenty minutes allows a conversation to pause while freeing slots
 	// left by short-lived clients without waiting for a Scanner reload.
 	cleanScanIdle = 20 * time.Minute
+	// cleanScanYield is how long a requester must have been quiet to make room
+	// for a new one when all slots are taken. A burst of invented requesters
+	// then holds the slots for a minute, not for as long as a conversation may pause.
+	cleanScanYield = time.Minute
 )
 
 const (
@@ -29,6 +35,8 @@ const (
 	cleanScanFieldDLPInbound
 	cleanScanFieldInjection
 	cleanScanStretch
+	cleanScanSection
+	cleanScanBodyField
 )
 
 // Bits recording which result slices were nil, so a remembered result is
@@ -175,10 +183,17 @@ func (m *cleanScanMemo[V]) remember(key cleanScanKey, value V) {
 	store := m.touchLocked(key.scope, now)
 	if store == nil {
 		if len(m.scopes) >= cleanScanScopes {
+			var quietest cleanScanDigest
+			quiet := cleanScanYield
 			for scope, candidate := range m.scopes {
 				if candidate.expired(now) {
 					delete(m.scopes, scope)
+				} else if idle := now.Sub(candidate.lastUsed); idle >= quiet {
+					quietest, quiet = scope, idle
 				}
+			}
+			if len(m.scopes) >= cleanScanScopes {
+				delete(m.scopes, quietest) // nothing when none was quiet long enough
 			}
 		}
 		if len(m.scopes) >= cleanScanScopes {
@@ -324,8 +339,6 @@ func (m *cleanScanMemo[V]) size() int {
 // compression sources are carried on every proxied HTTP request; fields that
 // trigger compression inspection or carrier-boundary checks are never stored
 // in the memo, so cached entries are independent of those values.
-// The request decode budget only decides whether a scan can finish, and only a
-// finished clean scan is stored, so an entry holds under either budget.
 // TestCleanScanMemo_ContextReaders pins which functions read each value.
 func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 	if ctx == nil || ctx.Err() != nil {
@@ -385,6 +398,9 @@ func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView str
 	}
 	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
 	result := s.ScanTextForDLPWithCardView(scanCtx, text, cardView)
+	if compressionTouched.Load() {
+		markCleanScanCompressionTouched(ctx)
+	}
 	if result.Clean && !result.Incomplete && !compressionTouched.Load() && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && ctx.Err() == nil {
 		var nilSlices uint8
 		if result.Matches == nil {
@@ -415,6 +431,56 @@ type cleanInjectionField struct {
 	nilSlices     uint8
 }
 
+func (field cleanInjectionField) result() ResponseScanResult {
+	result := ResponseScanResult{
+		Clean:         true,
+		Assessment:    field.assessment,
+		StegoDetected: field.stegoDetected,
+		StegoDensity:  field.stegoDensity,
+	}
+	if field.nilSlices&cleanScanNilMatches == 0 {
+		result.Matches = []ResponseMatch{}
+	}
+	if field.nilSlices&cleanScanNilSecondary == 0 {
+		result.WarnedMatches = []ResponseMatch{}
+	}
+	if field.nilSlices&cleanScanNilSuppressed == 0 {
+		result.SuppressedMatches = []ResponseMatch{}
+	}
+	if field.nilSlices&cleanScanNilObserved == 0 {
+		result.ObservedCoreMatches = []ObservedCoreMatch{}
+	}
+	return result
+}
+
+// cleanInjectionResult is what the memo keeps of a complete result without a
+// finding of any kind. clean is false for any other result.
+func cleanInjectionResult(result ResponseScanResult) (field cleanInjectionField, clean bool) {
+	if !result.Clean || result.Failed() || result.InspectionIncomplete || result.TransformedContent != "" ||
+		len(result.Matches) != 0 || len(result.WarnedMatches) != 0 ||
+		len(result.SuppressedMatches) != 0 || len(result.ObservedCoreMatches) != 0 {
+		return field, false
+	}
+	field = cleanInjectionField{
+		assessment:    result.Assessment,
+		stegoDensity:  result.StegoDensity,
+		stegoDetected: result.StegoDetected,
+	}
+	if result.Matches == nil {
+		field.nilSlices |= cleanScanNilMatches
+	}
+	if result.WarnedMatches == nil {
+		field.nilSlices |= cleanScanNilSecondary
+	}
+	if result.SuppressedMatches == nil {
+		field.nilSlices |= cleanScanNilSuppressed
+	}
+	if result.ObservedCoreMatches == nil {
+		field.nilSlices |= cleanScanNilObserved
+	}
+	return field, true
+}
+
 // ScanRequestFieldForInjection scans one extracted request field with the
 // same semantics as ScanResponseOutbound. A field this Scanner already
 // scanned completely for the same scope, with no finding of any kind, is
@@ -438,48 +504,14 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 		field, ok = s.cleanFieldInjection.lookup(key)
 	}
 	if ok && ctx.Err() == nil {
-		result := ResponseScanResult{
-			Clean:         true,
-			Assessment:    field.assessment,
-			StegoDetected: field.stegoDetected,
-			StegoDensity:  field.stegoDensity,
-		}
-		if field.nilSlices&cleanScanNilMatches == 0 {
-			result.Matches = []ResponseMatch{}
-		}
-		if field.nilSlices&cleanScanNilSecondary == 0 {
-			result.WarnedMatches = []ResponseMatch{}
-		}
-		if field.nilSlices&cleanScanNilSuppressed == 0 {
-			result.SuppressedMatches = []ResponseMatch{}
-		}
-		if field.nilSlices&cleanScanNilObserved == 0 {
-			result.ObservedCoreMatches = []ObservedCoreMatch{}
-		}
-		return result
+		return field.result()
 	}
 	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
 	result := s.ScanResponseOutbound(scanCtx, text)
-	if result.Clean && !result.Failed() && !result.InspectionIncomplete && !compressionTouched.Load() && result.TransformedContent == "" &&
-		len(result.Matches) == 0 && len(result.WarnedMatches) == 0 &&
-		len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && ctx.Err() == nil {
-		field := cleanInjectionField{
-			assessment:    result.Assessment,
-			stegoDensity:  result.StegoDensity,
-			stegoDetected: result.StegoDetected,
-		}
-		if result.Matches == nil {
-			field.nilSlices |= cleanScanNilMatches
-		}
-		if result.WarnedMatches == nil {
-			field.nilSlices |= cleanScanNilSecondary
-		}
-		if result.SuppressedMatches == nil {
-			field.nilSlices |= cleanScanNilSuppressed
-		}
-		if result.ObservedCoreMatches == nil {
-			field.nilSlices |= cleanScanNilObserved
-		}
+	if compressionTouched.Load() {
+		markCleanScanCompressionTouched(ctx)
+	}
+	if field, clean := cleanInjectionResult(result); clean && !compressionTouched.Load() && ctx.Err() == nil {
 		if body := scope.body; body != nil {
 			body.mu.Lock()
 			if len(body.injection) < bodyFieldLimit {
