@@ -208,12 +208,15 @@ func TestStepGrantEvidenceACLs_Idempotent(t *testing.T) {
 	}
 }
 
-func priorEvidenceTraversal(env *installEnv, runner *fakeRunner) {
+func priorEvidenceTraversal(env *installEnv, runner *fakeRunner, dirs ...string) {
 	uid := "1000"
 	if u, err := env.lookupUser(containInstallOperatorUser); err == nil {
 		uid = u.Uid
 	}
 	runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), "user::rwx\nuser:"+uid+":--x\ngroup::---\nmask::--x\nother::---\n", 0, nil)
+	for _, dir := range dirs {
+		runner.on(argvFor("getfacl", "-p", "-n", dir), "user::rwx\nuser:"+uid+":r-x\ngroup::---\nmask::r-x\nother::---\n", 0, nil)
+	}
 }
 
 func TestStepGrantEvidenceACLs_RetainedInventory(t *testing.T) {
@@ -329,12 +332,12 @@ func TestStepGrantEvidenceACLs_UndoKeepsPreexistingGrant(t *testing.T) {
 
 func TestStepGrantEvidenceACLs_RollbackRestoresPartialPriorInventory(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	priorEvidenceTraversal(env, runner)
 	priorDir := filepath.Join(env.dataDir, "older-evidence")
 	missingPriorDir := filepath.Join(env.dataDir, "removed-evidence")
 	if err := os.MkdirAll(priorDir, modeDirPrivate); err != nil {
 		t.Fatal(err)
 	}
+	priorEvidenceTraversal(env, runner, priorDir)
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: []string{env.logsDir(), priorDir, missingPriorDir}}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
@@ -366,11 +369,13 @@ func TestStepGrantEvidenceACLs_RollbackRestoresPartialPriorInventory(t *testing.
 
 func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	priorEvidenceTraversal(env, runner)
 	older := filepath.Join(env.dataDir, "older-evidence")
-	if err := os.MkdirAll(older, modeDirPrivate); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{older, env.recorderDir()} {
+		if err := os.MkdirAll(dir, modeDirPrivate); err != nil {
+			t.Fatal(err)
+		}
 	}
+	priorEvidenceTraversal(env, runner, older, env.recorderDir())
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: []string{older, env.recorderDir()}}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
@@ -410,7 +415,10 @@ func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testin
 
 func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	priorEvidenceTraversal(env, runner)
+	if err := os.MkdirAll(env.recorderDir(), modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	priorEvidenceTraversal(env, runner, env.recorderDir())
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: []string{env.recorderDir()}}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)
@@ -459,7 +467,10 @@ func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *te
 
 func TestStepGrantEvidenceACLs_JoinsRevokeAndRestoreFailures(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
-	priorEvidenceTraversal(env, runner)
+	if err := os.MkdirAll(env.recorderDir(), modeDirPrivate); err != nil {
+		t.Fatal(err)
+	}
+	priorEvidenceTraversal(env, runner, env.recorderDir())
 	prior := evidenceACLInventory{Operator: containInstallOperatorUser, Dirs: []string{env.recorderDir()}}
 	if err := writeEvidenceACLInventory(env, prior); err != nil {
 		t.Fatal(err)

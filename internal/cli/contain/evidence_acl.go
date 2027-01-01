@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Keep the recorder grant separate from access to the system activity log.
@@ -55,13 +56,16 @@ func (e *installEnv) evidenceACLDirs() []string {
 //
 // Accounts are also kept by number. A name can't be resolved once its account
 // is deleted, which would leave every later setup refusing to continue. Records
-// from earlier versions have no UID.
+// from earlier versions have no UID. CleanupNames retains unresolvable legacy
+// names until their account resolves again or an operator cleans residual
+// numeric-UID entries manually.
 type evidenceACLInventory struct {
 	Operator        string   `json:"operator"`
 	UID             string   `json:"uid,omitempty"`
 	Dirs            []string `json:"dirs"`
 	PendingLogGrant bool     `json:"pending_log_grant,omitempty"`
 	Cleanup         []string `json:"cleanup,omitempty"`
+	CleanupNames    []string `json:"cleanup_names,omitempty"`
 }
 
 // evidenceACLCommands builds the operator-only setfacl plan:
@@ -135,14 +139,15 @@ func (env *installEnv) evidenceACLRevokeCommands(operator string, dirs []string)
 // mode 0600, so an explicit log grant has to wait for the running service.
 func stepGrantEvidenceACLs() step {
 	var (
-		granted  bool
-		operator string                // account this attempt sets up
-		selected string                // its UID
-		previous string                // UID of the operator on record, if any
-		prior    priorEvidenceAccess   // access held before this attempt
-		logs     logACLChanges         // the prior operator's log entries
-		dirs     []string              // directories granted by this attempt
-		current  *evidenceACLInventory // last inventory written by this attempt
+		granted     bool
+		operator    string                // account this attempt sets up
+		selected    string                // its UID
+		previous    string                // UID of the operator on record, if any
+		prior       priorEvidenceAccess   // access held before this attempt
+		restoreDirs []string              // prior non-log dirs previous actually held
+		logs        logACLChanges         // the prior operator's log entries
+		dirs        []string              // directories granted by this attempt
+		current     *evidenceACLInventory // last inventory written by this attempt
 	)
 	record := func(env *installEnv, inv evidenceACLInventory) error {
 		if current != nil && sameEvidenceACLInventory(*current, inv) {
@@ -160,7 +165,7 @@ func stepGrantEvidenceACLs() step {
 		name: "grant-evidence-acls",
 		desc: "prepare evidence directories and apply operator permissions to the recorder",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			granted, current, logs, previous = false, nil, nil, ""
+			granted, current, logs, previous, restoreDirs = false, nil, nil, "", nil
 			env.evidenceACLPreexisting = false
 			env.evidenceBackupSpent = false
 			env.logRestoreFailed = false
@@ -185,6 +190,11 @@ func stepGrantEvidenceACLs() step {
 			if prior.inventory.Operator != "" {
 				if previous, err = prior.inventory.account(env); err != nil {
 					return false, err
+				}
+				if prior.traversal {
+					if restoreDirs, err = heldRecorderDirs(ctx, env, prior.inventory, previous); err != nil {
+						return false, err
+					}
 				}
 			}
 
@@ -228,7 +238,12 @@ func stepGrantEvidenceACLs() step {
 			// Dirs records cleanup roots, including any older directories and
 			// inherited permissions. It never supplies consent for a new grant.
 			roots := prior.inventory.recorderDirs(env)
-			inventory := evidenceACLInventory{Operator: operator, UID: selected, Dirs: slices.Clone(roots)}
+			inventory := evidenceACLInventory{
+				Operator:     operator,
+				UID:          selected,
+				Dirs:         slices.Clone(roots),
+				CleanupNames: slices.Clone(prior.inventory.CleanupNames),
+			}
 			switch previous {
 			case "":
 			case selected:
@@ -251,9 +266,14 @@ func stepGrantEvidenceACLs() step {
 				// An earlier grant doesn't cover a file created by rotation.
 				inventory.PendingLogGrant = true
 			}
-			return true, record(env, inventory)
+			if err := record(env, inventory); err != nil {
+				return true, err
+			}
+			env.evidenceBackupSpent = prior.backupMerged
+			return true, nil
 		},
 		undo: func(ctx context.Context, env *installEnv) error {
+			env.evidenceBackupSpent = false
 			if !granted {
 				return nil
 			}
@@ -263,7 +283,7 @@ func stepGrantEvidenceACLs() step {
 			if !env.evidenceACLPreexisting {
 				undoErr = errors.Join(undoErr, revokeRecorderAccess(ctx, env, selected, dirs))
 				if prior.traversal {
-					undoErr = errors.Join(undoErr, restoreRecorderAccess(ctx, env, prior.inventory))
+					undoErr = errors.Join(undoErr, restoreRecorderAccess(ctx, env, prior.inventory, restoreDirs))
 				}
 			}
 			if undoErr != nil || env.logRestoreFailed {
@@ -290,10 +310,11 @@ func stepGrantEvidenceACLs() step {
 
 // priorEvidenceAccess is the managed access that exists before a setup.
 type priorEvidenceAccess struct {
-	inventory evidenceACLInventory
-	live      *evidenceACLInventory // the inventory on disk, nil if missing
-	existed   bool                  // live or backup inventory was present
-	traversal bool                  // the operator can reach the directories
+	inventory    evidenceACLInventory
+	live         *evidenceACLInventory // the inventory on disk, nil if missing
+	existed      bool                  // live or backup inventory was present
+	traversal    bool                  // the operator can reach the directories
+	backupMerged bool                  // all backup obligations are carried by inventory
 }
 
 // loadPriorEvidenceAccess reads the live inventory. Earlier versions moved it to
@@ -320,6 +341,11 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		prior.inventory, prior.existed = *backup, true
 	}
 	if prior.inventory.Operator == "" {
+		if len(prior.inventory.CleanupNames) > 0 {
+			uids, unresolved := resolveCleanupNames(env, prior.inventory.CleanupNames)
+			prior.inventory.Cleanup = append(slices.Clone(prior.inventory.Cleanup), uids...)
+			prior.inventory.CleanupNames = unresolved
+		}
 		return prior, nil
 	}
 	acl, err := readAccessACL(ctx, env.runCmd, env.dataDir, "-n")
@@ -337,35 +363,94 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		}
 	}
 	if backup == nil || backup.Operator == "" {
+		uids, unresolved := resolveCleanupNames(env, prior.inventory.CleanupNames)
+		if uid, err := prior.inventory.account(env); err == nil {
+			uids = slices.DeleteFunc(uids, func(u string) bool { return u == uid })
+		}
+		prior.inventory.Cleanup = append(slices.Clone(prior.inventory.Cleanup), uids...)
+		prior.inventory.CleanupNames = unresolved
 		return prior, nil
 	}
 	old, err := backup.account(env)
 	if err != nil {
 		// Without the account's number its access can't be removed. Keep the
-		// backup, so removal reports incomplete cleanup.
+		// backup, so removal reports incomplete cleanup. Still resolve live
+		// cleanup names and any already-known backup cleanup UIDs/dirs.
+		if live != nil {
+			liveUIDs, liveUnresolved := resolveCleanupNames(env, live.CleanupNames)
+			backupUIDs, _ := resolveCleanupNames(env, backup.CleanupNames)
+			cleanup := slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
+			if cur, curErr := live.account(env); curErr == nil {
+				cleanup = slices.DeleteFunc(cleanup, func(u string) bool { return u == cur })
+			}
+			prior.inventory.Cleanup = cleanup
+			prior.inventory.CleanupNames = liveUnresolved
+			prior.inventory.Dirs = mergeRecorderDirs(env, prior.inventory.Dirs, backup.Dirs)
+		}
 		return prior, nil
 	}
-	env.evidenceBackupSpent = true
 	if live == nil {
+		uids, unresolved := resolveCleanupNames(env, backup.CleanupNames)
+		uids = slices.DeleteFunc(uids, func(u string) bool { return u == old })
+		prior.inventory.Cleanup = append(slices.Clone(backup.Cleanup), uids...)
+		prior.inventory.CleanupNames = unresolved
+		prior.backupMerged = true
 		return prior, nil
 	}
 	current, err := live.account(env)
 	if err != nil {
 		return prior, err
 	}
-	cleanup := slices.Concat(live.Cleanup, backup.Cleanup)
+	liveUIDs, liveUnresolved := resolveCleanupNames(env, live.CleanupNames)
+	backupUIDs, backupUnresolved := resolveCleanupNames(env, backup.CleanupNames)
+	liveCleanup := slices.Concat(live.Cleanup, liveUIDs)
+	cleanup := slices.Concat(liveCleanup, backup.Cleanup, backupUIDs)
+	otherDirs := backup.Dirs
+	// Promote backup over live only when there is evidence of an unfinished
+	// operator change: live lacks traversal, or a legacy (pre-UID) live record
+	// still carries an unconfirmed log grant or replacing marker for backup.
+	liveReplacesBackup := slices.Contains(liveCleanup, old) || slices.Contains(liveUnresolved, backup.Operator)
+	unfinished := !prior.traversal || (live.UID == "" && (live.PendingLogGrant || liveReplacesBackup))
 	switch {
 	case old == current:
-	case reaches(old) && (live.UID == "" || !prior.traversal):
+	case reaches(old) && unfinished:
 		// An undone change of operator. The backup names the rightful one.
 		prior.inventory, prior.traversal = *backup, true
+		otherDirs = live.Dirs
 		old, current = current, old
 		fallthrough
 	default:
 		cleanup = append(cleanup, old)
 	}
+	prior.inventory.Dirs = mergeRecorderDirs(env, prior.inventory.Dirs, otherDirs)
 	prior.inventory.Cleanup = slices.DeleteFunc(cleanup, func(uid string) bool { return uid == current })
+	prior.inventory.CleanupNames = slices.Concat(liveUnresolved, backupUnresolved)
+	prior.backupMerged = true
 	return prior, nil
+}
+
+func resolveCleanupNames(env *installEnv, names []string) (uids, unresolved []string) {
+	for _, name := range names {
+		if uid, err := evidenceAccountUID(env, name); err == nil {
+			uids = append(uids, uid)
+		} else {
+			unresolved = append(unresolved, name)
+		}
+	}
+	return uids, unresolved
+}
+
+// mergeRecorderDirs appends non-log directories from extra to a clone of base,
+// preserving cleanup roots from both inventories without transferring log grant
+// membership to an operator that did not hold logs.
+func mergeRecorderDirs(env *installEnv, base, extra []string) []string {
+	dirs := slices.Clone(base)
+	for _, dir := range extra {
+		if dir != env.logsDir() && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
 }
 
 // finishEvidenceCleanup removes access that earlier attempts left behind. The
@@ -441,12 +526,62 @@ func (inv evidenceACLInventory) recorderDirs(env *installEnv) []string {
 	return dirs
 }
 
-// restoreRecorderAccess gives a replaced operator its recorder access back.
-// Replaying a recursive log grant would expose files that were never readable,
-// so log entries are restored from their recorded state instead.
-func restoreRecorderAccess(ctx context.Context, env *installEnv, inv evidenceACLInventory) error {
-	var dirs []string
+// heldRecorderDirs returns the existing non-log directories in inv.Dirs on
+// which uid currently holds effective read access. Rollback restores only these
+// directories so historical cleanup-only roots are never newly granted.
+func heldRecorderDirs(ctx context.Context, env *installEnv, inv evidenceACLInventory, uid string) ([]string, error) {
+	var held []string
 	for _, dir := range inv.Dirs {
+		if dir == env.logsDir() || slices.Contains(held, dir) {
+			continue
+		}
+		if _, err := env.stat(dir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("stat prior evidence dir %s: %w", dir, err)
+		}
+		acl, err := readAccessACL(ctx, env.runCmd, dir, "-n")
+		if err != nil {
+			return nil, fmt.Errorf("read prior evidence ACL on %s: %w", dir, err)
+		}
+		if aclHasNamedUserRead(acl, uid) {
+			held = append(held, dir)
+		}
+	}
+	return held, nil
+}
+
+// aclHasNamedUserRead reports whether getfacl output grants name effective
+// read access (an access entry user:<name>:... with 'r' not masked out).
+func aclHasNamedUserRead(acl, name string) bool {
+	prefix := "user:" + name + ":"
+	for _, raw := range strings.Split(acl, "\n") {
+		entry, comment, hasComment := strings.Cut(raw, "#")
+		entry = strings.TrimSpace(entry)
+		perms, ok := strings.CutPrefix(entry, prefix)
+		if !ok {
+			continue
+		}
+		if hasComment {
+			if _, eff, ok := strings.Cut(comment, "effective:"); ok {
+				perms = strings.TrimSpace(eff)
+			}
+		}
+		if strings.ContainsRune(perms, 'r') {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreRecorderAccess gives a replaced operator back only the recorder dirs
+// it actually held before setup (plus parent traversal). Replaying a recursive
+// log grant would expose files that were never readable, so log entries are
+// restored from their recorded state instead.
+func restoreRecorderAccess(ctx context.Context, env *installEnv, inv evidenceACLInventory, heldDirs []string) error {
+	var dirs []string
+	for _, dir := range heldDirs {
 		if dir == env.logsDir() {
 			continue
 		}
@@ -530,10 +665,16 @@ func revokeEvidenceACLs(ctx context.Context, env *installEnv, keepData bool) err
 			}
 			revokeErr = errors.Join(revokeErr, fmt.Errorf("revoke evidence ACLs from %s: %w", path, err))
 		}
-		for _, uid := range inv.Cleanup {
-			if err := revokeEvidenceACLDirs(ctx, env, evidenceACLInventory{Operator: uid, Dirs: append(inv.recorderDirs(env), env.logsDir())}); err != nil {
+		cleanupUIDs, unresolvedNames := resolveCleanupNames(env, inv.CleanupNames)
+		cleanup := slices.Compact(slices.Sorted(slices.Values(slices.Concat(inv.Cleanup, cleanupUIDs))))
+		cleanupDirs := append(inv.recorderDirs(env), env.logsDir())
+		for _, uid := range cleanup {
+			if err := revokeEvidenceACLDirs(ctx, env, evidenceACLInventory{Operator: uid, Dirs: cleanupDirs}); err != nil {
 				revokeErr = errors.Join(revokeErr, fmt.Errorf("revoke evidence ACLs of account %s from %s: %w", uid, path, err))
 			}
+		}
+		for _, name := range unresolvedNames {
+			revokeErr = errors.Join(revokeErr, fmt.Errorf("revoke evidence ACLs from %s: account %q was not found. If it was deleted, find entries for unknown user IDs with getfacl -R -n %s, remove them with setfacl, then delete %s", path, name, env.dataDir, path))
 		}
 	}
 	if revokeErr != nil {
@@ -613,11 +754,7 @@ func readEvidenceACLInventory(env *installEnv, path string) (*evidenceACLInvento
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if earlier.Replacing != "" && earlier.Replacing != inv.Operator {
-		uid, err := evidenceAccountUID(env, earlier.Replacing)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", path, err)
-		}
-		inv.Cleanup = append(inv.Cleanup, uid)
+		inv.CleanupNames = append(inv.CleanupNames, earlier.Replacing)
 	}
 	accounts := slices.Clone(inv.Cleanup)
 	if inv.UID != "" {
@@ -626,6 +763,11 @@ func readEvidenceACLInventory(env *installEnv, path string) (*evidenceACLInvento
 	for _, uid := range accounts {
 		if _, err := strconv.ParseUint(uid, 10, 32); err != nil {
 			return nil, fmt.Errorf("parse %s: account %q is not a numeric user ID", path, uid)
+		}
+	}
+	for _, name := range inv.CleanupNames {
+		if name == "" {
+			return nil, fmt.Errorf("parse %s: unresolved account name is empty", path)
 		}
 	}
 	return &inv, nil
@@ -641,6 +783,7 @@ func marshalEvidenceACLInventory(inv evidenceACLInventory) ([]byte, error) {
 	// De-dupe and sort so a re-run produces stable, non-duplicated output.
 	inv.Dirs = slices.Compact(slices.Sorted(slices.Values(inv.Dirs)))
 	inv.Cleanup = slices.Compact(slices.Sorted(slices.Values(inv.Cleanup)))
+	inv.CleanupNames = slices.Compact(slices.Sorted(slices.Values(inv.CleanupNames)))
 	data, err := json.MarshalIndent(inv, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal evidence ACL inventory: %w", err)
