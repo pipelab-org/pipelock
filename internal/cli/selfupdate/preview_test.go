@@ -5,6 +5,7 @@ package selfupdate
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -294,7 +295,7 @@ func TestStableInstallCannotBeSwitchedToAPreview(t *testing.T) {
 	// The key is the real lock: even without the message, a Preview key signs nothing for Stable.
 	keyring := strings.Repeat("ab", 32)
 	opts.ReleaseKeyringHex = keyring
-	if got := opts.keyringFor(preview); got != keyring {
+	if got := opts.channelKeys(opts.ReleaseKeyringHex, ed25519.PublicKeySize, preview); got != keyring {
 		t.Fatalf("a Stable install trusts %q for a Preview", got)
 	}
 	if _, err := releasetrust.VerifyManifest(assets[releasetrust.ManifestFile], assets[releasetrust.ManifestSigFile], keyring); err == nil {
