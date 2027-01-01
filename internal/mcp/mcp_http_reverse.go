@@ -981,9 +981,34 @@ func RunHTTPListenerProxy(
 		// intent is read only on refusal so a held best-effort receipt becomes an
 		// intent only for a call that is actually refused.
 		// It returns the reason the contract refused the request, or "".
-		upstreamContractRefusal := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) string {
+		var (
+			upstreamGateRefused     bool
+			cachedUpstreamGate      mcpContractGateOutput
+			cachedUpstreamGateErr   error
+			upstreamRateReservation *scanner.RateReservation
+		)
+		evalUpstreamGate := func(gateOpts MCPProxyOpts, mintReservation bool) (mcpContractGateOutput, error) {
+			if upstreamGateRefused {
+				return cachedUpstreamGate, cachedUpstreamGateErr
+			}
 			gateOpts.egress = evidence
-			if gate, gateErr := evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts); gateErr != nil {
+			res := upstreamRateReservation
+			upstreamRateReservation = nil
+			gate, minted, gateErr := evaluateMCPUpstreamGateWithRate(r.Context(), upstreamURL, r.Method, gateOpts, mcpUpstreamRateCheck{
+				reservation:     res,
+				mintReservation: mintReservation,
+			})
+			if gateErr != nil || gate.Verdict == config.ActionBlock {
+				upstreamGateRefused = true
+				cachedUpstreamGate = gate
+				cachedUpstreamGateErr = gateErr
+				return gate, gateErr
+			}
+			upstreamRateReservation = minted
+			return gate, nil
+		}
+		upstreamContractRefusal := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) string {
+			if gate, gateErr := evalUpstreamGate(gateOpts, false); gateErr != nil {
 				denialAudit = mcpListenerContractEvalDenialAudit()
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
 				emitListenerBlockDecision(mcpListenerBlockDecision{
@@ -1986,35 +2011,44 @@ func RunHTTPListenerProxy(
 			}
 		}
 
+		writeKillSwitchRefusal := func(d killswitch.Decision, intent TrackedRequestOutcome) {
+			denialAudit = mcpInputGateBlockAudit(scanner.AuditKillSwitch, mcpKillSwitchReason, audit.BlockClassProtective)
+			hasIntent := intent.Receipt.ActionID != "" || intent.handle != nil
+			var batchResp []byte
+			if !hasIntent {
+				batchResp = refuseKillSwitchRequest(requestBaseOpts, safeLogW, frame, d)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if batchResp != nil {
+				_, _ = w.Write(batchResp)
+				return
+			}
+			if !frame.IsBatch {
+				emitListenerBlockDecision(mcpListenerBlockDecision{
+					reason:            blockreason.KillSwitchActive,
+					headerSeverity:    blockreason.SeverityCritical,
+					retry:             blockreason.RetryTransient,
+					layer:             mcpReceiptLayerKillSwitch,
+					pattern:           firstNonEmpty(d.Source, "kill_switch"),
+					target:            "mcp:kill-switch",
+					receiptSeverity:   config.SeverityCritical,
+					skipLegacyReceipt: !hasIntent,
+					intent:            intent,
+					outcomeReason:     mcpKillSwitchReason,
+				})
+			}
+			if d.IsNotification {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprintf(safeLogW, "pipelock: kill switch dropped notification (source=%s)\n", d.Source)
+				return
+			}
+			_, _ = w.Write(killswitch.ErrorResponse(frame.ID, d.Message))
+		}
+
 		// Kill switch: deny all requests when active.
 		if opts.KillSwitch != nil {
 			if d := opts.KillSwitch.IsActiveMCP(body); d.Active {
-				denialAudit = mcpInputGateBlockAudit(scanner.AuditKillSwitch, mcpKillSwitchReason, audit.BlockClassProtective)
-				batchResp := refuseKillSwitchRequest(requestBaseOpts, safeLogW, frame, d)
-				w.Header().Set("Content-Type", "application/json")
-				if batchResp != nil {
-					_, _ = w.Write(batchResp)
-					return
-				}
-				if !frame.IsBatch {
-					emitListenerBlockDecision(mcpListenerBlockDecision{
-						reason:            blockreason.KillSwitchActive,
-						headerSeverity:    blockreason.SeverityCritical,
-						retry:             blockreason.RetryTransient,
-						layer:             "kill_switch",
-						pattern:           firstNonEmpty(d.Source, "kill_switch"),
-						target:            "mcp:kill-switch",
-						receiptSeverity:   config.SeverityCritical,
-						skipLegacyReceipt: true,
-					})
-				}
-				if d.IsNotification {
-					w.WriteHeader(http.StatusAccepted)
-					_, _ = fmt.Fprintf(safeLogW, "pipelock: kill switch dropped notification (source=%s)\n", d.Source)
-					return
-				}
-				rpcID := frame.ID
-				_, _ = w.Write(killswitch.ErrorResponse(rpcID, d.Message))
+				writeKillSwitchRefusal(d, TrackedRequestOutcome{})
 				return
 			}
 		}
@@ -2174,6 +2208,37 @@ func RunHTTPListenerProxy(
 		if listenerPrincipal.actor != "" {
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
+		var postDiscoveryKill killswitch.Decision
+		if opts.ApprovedDefinitions != nil && frame.IsToolsCall() {
+			contractAtScan := scanOpts.contractLoader().Current()
+			scanOpts.verifyDefinition = func() definitionVerifyOutcome {
+				if !stateBound || opts.ListenerDoor == nil || clientState.transient || headerVersion == "" || frame.ToolCallName == "" {
+					return definitionVerifyMismatch
+				}
+				if gate, gateErr := evalUpstreamGate(scanOpts, true); gateErr != nil || gate.Verdict == config.ActionBlock {
+					return definitionVerifyUpstreamDenied
+				}
+				discoveryOpts := scanOpts
+				discoveryOpts.UpstreamHeaders = opts.UpstreamHeaders
+				discoveryOpts.verifyDefinition = nil
+				outcome := (mcpContractDiscoveryRequest{
+					request: r, client: upstreamClient, upstream: upstreamURL, opts: discoveryOpts,
+					state: clientState, log: safeLogW, tool: frame.ToolCallName,
+				}).verifyApproved(opts.ApprovedDefinitions[frame.ToolCallName])
+				if opts.KillSwitch != nil {
+					if d := opts.KillSwitch.IsActiveMCP(body); d.Active {
+						postDiscoveryKill = d
+						return definitionVerifyKillSwitch
+					}
+				}
+				// The contract gates ran before this wait and their verdicts are
+				// reused. A contract activated meanwhile may refuse the call.
+				if outcome == definitionVerifyMatched && scanOpts.contractLoader().Current() != contractAtScan {
+					return definitionVerifyUnavailable
+				}
+				return outcome
+			}
+		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
 		w.inputActions = decision.actions
 		refusalIntent := func() TrackedRequestOutcome { return decision.Outcome }
@@ -2202,6 +2267,29 @@ func RunHTTPListenerProxy(
 			return
 		}
 
+		if decision.killSwitchDenied {
+			d := postDiscoveryKill
+			if !d.Active && opts.KillSwitch != nil {
+				d = opts.KillSwitch.IsActiveMCP(body)
+			}
+			if !d.Active {
+				d = killswitch.Decision{
+					Active:         true,
+					Message:        mcpKillSwitchReason,
+					IsNotification: frame.Method != "" && isRPCNotification(frame.ID),
+				}
+			}
+			writeKillSwitchRefusal(d, TrackedRequestOutcome{})
+			return
+		}
+
+		if decision.upstreamGateDenied {
+			if reason := upstreamContractRefusal(frame.ID, scanOpts, refusalIntent); reason != "" {
+				warnTransportAdmission(safeLogW, scanOpts, decision.admission, reason)
+				return
+			}
+		}
+
 		if blocked := decision.Blocked; blocked != nil {
 			w.inputRefusal = blocked.terminal
 			if scanOpts.receiptEffects.enabled && !blocked.v3RefusalSigned && scanOpts.receiptEffects.gate.RequiresReceipts() {
@@ -2219,6 +2307,22 @@ func RunHTTPListenerProxy(
 		if !stateBound && (requireStateToken || (principalControls && listenerPrincipal.key == "")) && listenerMethodRequiresPrincipal(frame.Method) {
 			warnTransportAdmission(safeLogW, scanOpts, decision.admission, listenerSessionRequiredPattern)
 			rejectMissingListenerState(frame.ID, refusalIntent())
+			return
+		}
+
+		checkPostScanKillSwitch := func() bool {
+			if opts.KillSwitch == nil {
+				return false
+			}
+			d := opts.KillSwitch.IsActiveMCP(body)
+			if !d.Active {
+				return false
+			}
+			warnTransportAdmission(safeLogW, scanOpts, decision.admission, mcpKillSwitchReason)
+			writeKillSwitchRefusal(d, refusalIntent())
+			return true
+		}
+		if checkPostScanKillSwitch() {
 			return
 		}
 
@@ -2326,6 +2430,9 @@ func RunHTTPListenerProxy(
 			writeMCPHTTPInputResult(scanOpts, *blocked, w)
 			return
 		}
+		if checkPostScanKillSwitch() {
+			return
+		}
 		effect.opts = scanOpts
 		// Every list on this principal records header contracts into the same
 		// registry, ordered by reservation. A legacy list reserving inside a
@@ -2346,6 +2453,7 @@ func RunHTTPListenerProxy(
 				refuseContractWait(lockErr)
 				return
 			}
+			clientState.inventoryVersion.Add(1)
 			releaseContract = sync.OnceFunc(clientState.contractMu.Unlock)
 			defer releaseContract()
 		}

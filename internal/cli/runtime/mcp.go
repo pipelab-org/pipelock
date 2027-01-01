@@ -1152,6 +1152,9 @@ Key-free evidence capture:
 			if cfg.UsesManagedMetrics() {
 				return errors.New("standalone MCP proxies cannot enforce containment.metrics_exposure. Keep the managed config unchanged. Use --metrics-listen= to run this proxy without a metrics listener or select a separate config without metrics_listen")
 			}
+			if pins := cfg.MCPToolScanning.ApprovedDefinitions; pins != nil && len(pins[serverName]) == 0 {
+				return errors.New("approved_definitions requires a matching explicit --server-name")
+			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
 					return errors.New("mcp_door requires mcp proxy --listen")
@@ -1213,6 +1216,9 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if err := cfg.ValidateApprovedDefinitions(); err != nil {
+				return err
+			}
 			if !childProxy {
 				// Only the child proxy uses the edition's scanners and budgets. Holding
 				// them would keep a second set of scanner tables for the whole run.
@@ -1974,6 +1980,7 @@ Key-free evidence capture:
 						TaskOperatorAPI:              taskOperatorAPI,
 						ListenerDoor:                 doorVerifier,
 						ListenerBearerToken:          listenerAuthToken,
+						ApprovedDefinitions:          cfg.MCPToolScanning.ApprovedDefinitions[serverName],
 						ListenerAllowedOrigins:       listenerAllowedOrigins,
 						ListenerAllowUnauthenticated: listenerAllowUnauthenticated,
 						ListenerStateTokenRequiredFn: func() *bool {
