@@ -183,6 +183,8 @@ gh attestation verify oci://ghcr.io/pipelab-org/pipelock:3.10.0 --repo pipelab-o
 gh attestation verify oci://ghcr.io/pipelab-org/charts/pipelock:3.10.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
 ```
 
+To check Pipelock's own release signature instead, use [`scripts/verify-release.sh`](scripts/verify-release.sh) from a checkout you trust. It needs `openssl` 3 and `jq`, and takes the public keys from that checkout. See [checking a release by hand](docs/security/self-update-signing-custody.md#checking-a-release-by-hand).
+
 Release workflows publish SLSA provenance, CycloneDX SBOMs, checksums, and signed container images, and (from 3.6.0) an attested Helm chart. Source builds made with `make build` or `make install` produce a Community-only binary; pre-built release artifacts include paid-tier code that activates with a valid license key.
 
 ---

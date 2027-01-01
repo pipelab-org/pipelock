@@ -183,6 +183,10 @@ type Options struct {
 	// ReleaseKeyringHex is the comma-separated Ed25519 public-key keyring used
 	// to verify release.json. Default: internal/release.PublicKeyringHex.
 	ReleaseKeyringHex string
+	// ReleaseMLDSAKeyringHex is the comma-separated ML-DSA-87 keyring. When set,
+	// release.json.mldsa is required too. Default: the keys compiled
+	// in from internal/release/mldsa_keys.txt.
+	ReleaseMLDSAKeyringHex string
 
 	// CosignAvailable reports whether a cosign binary is usable. Default: PATH lookup.
 	CosignAvailable func() bool
@@ -191,7 +195,14 @@ type Options struct {
 
 	// Stdout / Stderr for human messaging. Default: os.Stdout / os.Stderr.
 	Stdout, Stderr io.Writer
+
+	// trustWrite, when set, replaces the trust-file write. Tests use it to
+	// make that write fail after the saved record has already been read.
+	trustWrite func(path string, data []byte, perm os.FileMode) error
 }
+
+// compiledMLDSAKeys is a variable so tests don't depend on which keys are listed.
+var compiledMLDSAKeys = releasetrust.MLDSAKeyringFor
 
 // fillDefaults populates unset fields with real-world defaults. Returns an
 // error if the target binary cannot be resolved.
@@ -220,6 +231,9 @@ func (o *Options) fillDefaults() error {
 	}
 	if o.ReleaseKeyringHex == "" {
 		o.ReleaseKeyringHex = releasetrust.PublicKeyringHex
+	}
+	if o.ReleaseMLDSAKeyringHex == "" {
+		o.ReleaseMLDSAKeyringHex = compiledMLDSAKeys(o.CurrentVersion)
 	}
 	// NOTE: the keyring preflight deliberately does NOT run here.
 	//
@@ -282,8 +296,11 @@ type Status struct {
 	TargetPath        string `json:"target_path"`
 	BackupPath        string `json:"backup_path,omitempty"`
 	SignatureVerified bool   `json:"signature_verified"`
-	SignatureSkipped  bool   `json:"signature_skipped"`
-	Asset             string `json:"asset,omitempty"`
+	// MLDSAVerified is false when this binary doesn't require an ML-DSA
+	// signature, even if the release carries one.
+	MLDSAVerified    bool   `json:"mldsa_signature_verified"`
+	SignatureSkipped bool   `json:"signature_skipped"`
+	Asset            string `json:"asset,omitempty"`
 }
 
 // assetName returns the GoReleaser archive name for the given version/os/arch.

@@ -11,6 +11,10 @@ inputs:
     description: 'Pipelock version to use. Defaults to latest release.'
     required: false
     default: 'latest'
+  require-signature:
+    description: 'Fail if any release signature is left unchecked, because of the OpenSSL on the runner or because the named version predates signing. A signature that is wrong or missing always fails.'
+    required: false
+    default: 'false'
   config:
     description: 'Path to pipelock config file. If not set, runs audit to generate one.'
     required: false
@@ -37,6 +41,9 @@ inputs:
     default: ''
 
 outputs:
+  release-signatures:
+    description: 'Release signatures that were checked: "ed25519 and ml-dsa-87", "ed25519" or "none".'
+    value: ${{ steps.download.outputs.signatures }}
   score:
     description: 'Risk score (0-100) based on pattern-matched findings. Higher means more issues detected. Not an absolute security rating.'
     value: ${{ steps.audit.outputs.score }}
@@ -62,6 +69,8 @@ runs:
       env:
         PIPELOCK_VERSION: ${{ inputs.version }}
         GH_TOKEN: ${{ github.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        REQUIRE_SIGNATURE: ${{ inputs.require-signature }}
       run: |
         set -euo pipefail
 
@@ -128,6 +137,59 @@ runs:
           exit 1
         fi
         echo "Checksum verified."
+
+        # The checksum above came from the same place as the archive, so by itself
+        # it only catches a damaged download. This checks the release signature
+        # against the public keys in the action's own checkout. The commit or tag
+        # the workflow pins decides which keys are trusted.
+        SIGNATURES="none"
+        UNSIGNED=""
+        if [[ "$VERSION" =~ ^[012]\.[0-9]+\.[0-9]+$ ]]; then
+          UNSIGNED="v${VERSION} was published before signed release manifests"
+        elif [[ ! "$VERSION" =~ ^[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
+          UNSIGNED="v${VERSION} isn't a Stable release, and its signing key isn't one this action trusts"
+        fi
+        if [ -n "$UNSIGNED" ]; then
+          # GitHub's answer for "latest" must not be able to choose a release
+          # that skips the check. Only the workflow's author can, by naming one.
+          if [ "$PIPELOCK_VERSION" = "latest" ] || [ "$REQUIRE_SIGNATURE" = "true" ]; then
+            echo "::error::${UNSIGNED}, so its signature can't be checked"
+            exit 1
+          fi
+          echo "::warning::${UNSIGNED}. Only its checksum was verified"
+        else
+            for name in release.json release.json.sig; do
+              curl -fsSL --connect-timeout 10 --max-time 30 --retry 8 --retry-max-time 120 --retry-all-errors \
+                "${BASE_URL}/${name}" -o "${INSTALL_DIR}/${name}"
+            done
+            # Releases before post-quantum signing have no such file. If this
+            # checkout requires it, verify-release.sh refuses its absence.
+            curl -fsSL --connect-timeout 10 --max-time 30 --retry 5 --retry-max-time 60 \
+              "${BASE_URL}/release.json.mldsa" -o "${INSTALL_DIR}/release.json.mldsa" 2>/dev/null || rm -f "${INSTALL_DIR}/release.json.mldsa"
+            mv "${INSTALL_DIR}/pipelock.tar.gz" "${INSTALL_DIR}/${ASSET}"
+            VERIFIED=""
+            for candidate in "${OPENSSL:-openssl}" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+              VERIFY_RC=0
+              RESULT="$(OPENSSL="$candidate" "$ACTION_PATH/scripts/verify-release.sh" --tag "v${VERSION}" --dir "$INSTALL_DIR" --file "${INSTALL_DIR}/${ASSET}")" || VERIFY_RC=$?
+              # Keep what one OpenSSL proved if the next one can't be used.
+              VERIFIED="${RESULT:-$VERIFIED}"
+              [ "$VERIFY_RC" -eq 3 ] || break
+            done
+            mv "${INSTALL_DIR}/${ASSET}" "${INSTALL_DIR}/pipelock.tar.gz"
+            case "$VERIFIED" in *"signatures: "*) SIGNATURES="${VERIFIED##*signatures: }" ;; esac
+            case "$VERIFY_RC" in
+              0) echo "Release signature verified (${SIGNATURES})." ;;
+              3)
+                if [ "$REQUIRE_SIGNATURE" = "true" ]; then
+                  echo "::error::This runner can't check every release signature, and require-signature is true. Install jq and OpenSSL 3.5 or later"
+                  exit 1
+                fi
+                echo "::warning::This runner can't check every release signature. Checked: ${SIGNATURES}. Install jq and OpenSSL 3.5 or later, and set require-signature to true to make this an error"
+                ;;
+              *) echo "::error::The release signature check failed for v${VERSION}"; exit 1 ;;
+            esac
+        fi
+        echo "signatures=${SIGNATURES}" >> "$GITHUB_OUTPUT"
 
         # Cosign signature verification (defense-in-depth).
         # GoReleaser signs checksums.txt with Sigstore keyless signing during

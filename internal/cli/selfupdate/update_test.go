@@ -119,10 +119,11 @@ func readT(path string) []byte {
 
 // releaseServer is a configurable fake GitHub release API + asset host.
 type releaseServer struct {
-	tag      string
-	assets   map[string][]byte // filename -> bytes
-	srv      *httptest.Server
-	failBody bool // serve 500 on asset download
+	onDownload func(name string) // runs before an asset is served
+	tag        string
+	assets     map[string][]byte // filename -> bytes
+	srv        *httptest.Server
+	failBody   bool // serve 500 on asset download
 }
 
 func newReleaseServer(t *testing.T, tag string, assets map[string][]byte) *releaseServer {
@@ -155,6 +156,9 @@ func newReleaseServer(t *testing.T, tag string, assets map[string][]byte) *relea
 			return
 		}
 		name := strings.TrimPrefix(r.URL.Path, "/dl/")
+		if rs.onDownload != nil {
+			rs.onDownload(name)
+		}
 		data, ok := rs.assets[name]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)

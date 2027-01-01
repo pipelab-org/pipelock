@@ -127,7 +127,7 @@ func TestRollbackFailsClosedWithBackupIntact(t *testing.T) {
 				t.Fatalf("probe read-only directory: %v", err)
 			}
 			return target
-		}, want: "creating temp file", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
+		}, want: "creating self-update lock", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,10 +153,8 @@ func TestRollbackFailsClosedWithBackupIntact(t *testing.T) {
 					if err := cleanupReplacement(target, replacementOps{}); err != nil {
 						t.Fatalf("cleanup after rollback: %v", err)
 					}
-					assertDirEntries(t, filepath.Dir(target), "pipelock", "pipelock.bak", "pipelock"+replacementSuffix+".lock")
-				} else {
-					assertDirEntries(t, filepath.Dir(target), "pipelock", "pipelock.bak")
 				}
+				assertDirEntries(t, filepath.Dir(target), "pipelock", "pipelock.bak", "pipelock"+replacementSuffix+".lock")
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
@@ -170,10 +168,7 @@ func TestRollbackFailsClosedWithBackupIntact(t *testing.T) {
 			}
 			want := []string{"pipelock.bak"}
 			if tt.want == "restoring backup" {
-				want = []string{"pipelock", "pipelock.bak"}
-			}
-			if runtime.GOOS == "windows" {
-				want = append(want, "pipelock"+replacementSuffix+".lock")
+				want = []string{"pipelock", "pipelock.bak", "pipelock" + replacementSuffix + ".lock"}
 			}
 			assertDirEntries(t, filepath.Dir(target), want...)
 		})

@@ -20,7 +20,7 @@ import (
 func TestRunGenerateUnsignedThenOfflineSign(t *testing.T) {
 	dist := t.TempDir()
 	archiveName := "pipelock_2.8.0_linux_amd64.tar.gz"
-	archive := []byte("fake archive bytes")
+	archive := releaseArchive(t, archiveName, "fake executable")
 	if err := os.WriteFile(filepath.Join(dist, archiveName), archive, 0o600); err != nil {
 		t.Fatalf("write archive: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestRunRejectsMissingInputs(t *testing.T) {
 func TestRunUsesReleaseKeyringEnvForSignerDefault(t *testing.T) {
 	dist := t.TempDir()
 	archiveName := "pipelock_2.8.0_windows_amd64.zip"
-	archive := []byte("fake windows archive")
+	archive := releaseArchive(t, archiveName, "fake executable")
 	if err := os.WriteFile(filepath.Join(dist, archiveName), archive, 0o600); err != nil {
 		t.Fatalf("write archive: %v", err)
 	}
