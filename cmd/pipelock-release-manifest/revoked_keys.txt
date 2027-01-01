@@ -1,0 +1,5 @@
+# Release signing keys that must never verify a Pipelock release again.
+#
+# One key ID per line, from: pipelock-release-manifest -key-id-of PUBLIC_HEX
+# Never remove a line. An install that skips releases learns about older
+# revocations only because every later release repeats them.
