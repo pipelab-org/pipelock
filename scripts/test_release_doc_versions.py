@@ -530,7 +530,7 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                     (self.root / "release/version.txt").write_text(version, encoding="utf-8")
                     self.assertEqual(check_inventory(self.root), [])
 
-        # Clean quoted Pipelock action scalar stays allowed.
+        # Clean quoted Pipelock action scalar and `pipelock-version: 'latest'` stay allowed.
         pipelock_uses_re = re.compile(
             r"(uses:\s*)['\"]?(pipelab-org/pipelock@[0-9a-fA-F]{40})['\"]?(\s+#\s*).*"
         )
@@ -540,11 +540,18 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             count=1,
         )
         self.assertEqual(count, 1)
-        workflow.write_text(quoted_clean, encoding="utf-8")
+        workflow.write_text(
+            quoted_clean.replace(
+                "@<release-tag>\n",
+                "@<release-tag>\n#       with:\n#         pipelock-version: 'latest'\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
         self.assertEqual(check_inventory(self.root), [])
 
-        # Re-introducing a stale Pipelock tag or action version comment (unquoted or
-        # YAML-quoted) still fails closed.
+        # Re-introducing a stale Pipelock tag, action version comment, or
+        # `pipelock-version` pin (unquoted or YAML-quoted) still fails closed.
         stale_cases = (
             ("unquoted-tag", original.replace("@<release-tag>", "@v3.5.0")),
             (
@@ -559,6 +566,30 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             ("unquoted-comment", pipelock_uses_re.sub(r"\g<1>\g<2>\g<3>v3.5.0", original, count=1)),
             ("single-quoted-comment", pipelock_uses_re.sub(r"\g<1>'\g<2>'\g<3>v3.5.0", original, count=1)),
             ("double-quoted-comment", pipelock_uses_re.sub(r'\g<1>"\g<2>"\g<3>v3.5.0', original, count=1)),
+            (
+                "stale-pipelock-version-single",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: '3.5.0'\n",
+                    1,
+                ),
+            ),
+            (
+                "stale-pipelock-version-bare",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: 3.5.0\n",
+                    1,
+                ),
+            ),
+            (
+                "prefixed-pipelock-version",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: 'v9.9.9'\n",
+                    1,
+                ),
+            ),
         )
         for case, snippet in stale_cases:
             with self.subTest(case=case):
