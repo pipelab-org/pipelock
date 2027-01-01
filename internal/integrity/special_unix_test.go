@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -63,17 +64,13 @@ func TestNamedPipeIsReportedWithoutOpening(t *testing.T) {
 
 func TestGitMonitorSocketIsIgnoredOnlyInItsPlace(t *testing.T) {
 	// A short path, because socket addresses are limited to about 100 bytes.
-	dir, err := os.MkdirTemp("", "in")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testsocket.Dir(t)
 	fakeGitDir(t, dir, ".git")
 	m := mustGenerate(t, dir)
 	listen := func(rel string) {
 		l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", filepath.Join(dir, rel))
 		if err != nil {
-			t.Skipf("unix socket unavailable: %v", err)
+			t.Fatalf("unix socket unavailable: %v", err)
 		}
 		t.Cleanup(func() { _ = l.Close() })
 	}

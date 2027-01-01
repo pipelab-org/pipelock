@@ -39,12 +39,16 @@ CI_RETRY="$ROOT_DIR/scripts/ci-retry.sh"
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/release-verifier-install-gate.sh --tag vX.Y.Z [--inventory-only]
+Usage: scripts/release-verifier-install-gate.sh --tag vX.Y.Z [--inventory-only | --preflight-only]
        scripts/release-verifier-install-gate.sh --source-drift-only --base <git-rev>
 
 Builds a signed receipt with the checked-out candidate, installs each public
 verifier into an empty directory, and proves every verifier accepts the
 candidate receipt while rejecting its tampered copy.
+
+--preflight-only runs all offline release-readiness checks on the verifier
+inventory, local verifier tag provenance, post-tag source drift, and pinned
+digest formats without contacting package registries or installing packages.
 
 --source-drift-only does not talk to a package registry and does not need the
 verifier tag. It fails when committed verifier package source differs from
@@ -59,6 +63,7 @@ EOF
 
 tag=""
 inventory_only=0
+preflight_only=0
 source_drift_only=0
 base_rev=""
 while (($#)); do
@@ -70,6 +75,10 @@ while (($#)); do
 			;;
 		--inventory-only)
 			inventory_only=1
+			shift
+			;;
+		--preflight-only)
+			preflight_only=1
 			shift
 			;;
 		--source-drift-only)
@@ -93,8 +102,8 @@ while (($#)); do
 	esac
 done
 
-if ((source_drift_only && inventory_only)); then
-	printf 'release verifier install gate: --source-drift-only and --inventory-only are different checks\n' >&2
+if ((source_drift_only + inventory_only + preflight_only > 1)); then
+	printf 'release verifier install gate: --source-drift-only, --inventory-only, and --preflight-only are mutually exclusive\n' >&2
 	failure_code=64; exit 64
 fi
 if ((source_drift_only)) && [[ -z "$base_rev" ]]; then
@@ -274,7 +283,10 @@ if ! inventory_output="$(inventory_rows)"; then
 	printf 'release verifier install gate: verifier inventory validation failed\n' >&2
 	exit 2
 fi
-mapfile -t rows <<<"$inventory_output"
+rows=()
+while IFS= read -r row; do
+	rows+=("$row")
+done <<<"$inventory_output"
 if ((${#rows[@]} != 4)); then
 	printf 'release verifier install gate: expected four verifier inventory entries\n' >&2
 	exit 2
@@ -460,7 +472,10 @@ if ! git -C "$ROOT_DIR" merge-base --is-ancestor "$verifier_commit" HEAD; then
 	printf 'release verifier install gate: verifier tag %s (%s) is not part of this product candidate\n' "$ts_ref" "$verifier_commit" >&2
 	exit 2
 fi
-mapfile -t tagged_versions < <(
+tagged_versions=()
+while IFS= read -r tagged_version; do
+	tagged_versions+=("$tagged_version")
+done < <(
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/ts/package.json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/ts/package-lock.json" | python3 -c 'import json, sys; lock=json.load(sys.stdin); print(lock["version"]); lock["packages"][""]["version"] == lock["version"] or sys.exit("package-lock root version mismatch")'
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/rust/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n 1
@@ -510,6 +525,41 @@ if [[ "$python_ref" != "v$python_version" || ! "$python_source_commit" =~ ^[0-9a
 	printf 'release verifier install gate: Python source ref or commit does not match version %s\n' "$python_version" >&2
 	exit 2
 fi
+if ! python3 - "$ts_artifact_digest" <<'PY'
+import base64
+import binascii
+import sys
+
+digest = sys.argv[1]
+if not digest.startswith("sha512-"):
+    raise SystemExit(1)
+payload = digest.removeprefix("sha512-")
+if len(payload) != 88 or not payload.endswith("=="):
+    raise SystemExit(1)
+try:
+    raw = base64.b64decode(payload, validate=True)
+except (binascii.Error, ValueError):
+    raise SystemExit(1)
+if len(raw) != 64 or base64.b64encode(raw).decode("ascii") != payload:
+    raise SystemExit(1)
+PY
+then
+	printf 'release verifier install gate: inventory must pin a 64-byte sha512 npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
+	exit 2
+fi
+if [[ ! "$rust_artifact_digest" =~ ^[0-9a-f]{64}$ ]]; then
+	printf 'release verifier install gate: inventory must pin the crates.io checksum for pipelock-verifier-rs@%s\n' "$rust_version" >&2
+	exit 2
+fi
+if [[ ! "$python_artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+	printf 'release verifier install gate: inventory must pin the PyPI wheel SHA-256 for pipelock-verify@%s\n' "$python_version" >&2
+	exit 2
+fi
+
+if ((preflight_only)); then
+	exit 0
+fi
+
 if ! python_tag_refs="$("$CI_RETRY" git ls-remote --tags "https://github.com/$python_repository.git" \
 	"refs/tags/$python_ref" "refs/tags/$python_ref^{}")"; then
 	printf 'release verifier install gate: could not resolve Python source tag %s from %s\n' "$python_ref" "$python_repository" >&2
@@ -526,10 +576,6 @@ require_command npm
 require_npm_attestations
 require_command curl
 
-if [[ ! "$ts_artifact_digest" =~ ^sha512-[A-Za-z0-9+/]+={0,2}$ ]]; then
-	printf 'release verifier install gate: inventory must pin npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
-	exit 2
-fi
 if published_ts_digest="$(registry_read npm view "@pipelock/verifier-ts@$ts_version" dist.integrity --json)"; then
 	:
 else
@@ -544,10 +590,6 @@ if [[ "$published_ts_digest" != "$ts_artifact_digest" ]]; then
 	exit 2
 fi
 
-if [[ ! "$rust_artifact_digest" =~ ^[0-9a-f]{64}$ ]]; then
-	printf 'release verifier install gate: inventory must pin the crates.io checksum for pipelock-verifier-rs@%s\n' "$rust_version" >&2
-	exit 2
-fi
 if rust_index="$(registry_read curl -fsSL --max-time 10 https://index.crates.io/pi/pe/pipelock-verifier-rs)"; then
 	:
 else
@@ -573,10 +615,6 @@ if [[ "$published_rust_digest" != "$rust_artifact_digest" ]]; then
 	exit 2
 fi
 
-if [[ ! "$python_artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-	printf 'release verifier install gate: inventory must pin the PyPI wheel SHA-256 for pipelock-verify@%s\n' "$python_version" >&2
-	exit 2
-fi
 if python_release_metadata="$(registry_read curl -fsSL --max-time 10 \
 	"https://pypi.org/pypi/pipelock-verify/$python_version/json")"; then
 	:
@@ -696,7 +734,10 @@ if ! "$CI_RETRY" env PIP_DISABLE_PIP_VERSION_CHECK=1 \
 	printf 'release verifier install gate: could not download the Python verifier after retries\n' >&2
 	exit 2
 fi
-mapfile -t python_wheels < <(find "$scratch_dir/python-dist" -maxdepth 1 -type f -name '*.whl')
+python_wheels=()
+while IFS= read -r wheel_path; do
+	python_wheels+=("$wheel_path")
+done < <(find "$scratch_dir/python-dist" -maxdepth 1 -type f -name '*.whl')
 if ((${#python_wheels[@]} != 1)); then
 	printf 'release verifier install gate: expected one Python wheel, found %d\n' "${#python_wheels[@]}" >&2
 	exit 2
@@ -725,7 +766,10 @@ if ! "$CI_RETRY" env PIP_DISABLE_PIP_VERSION_CHECK=1 \
 	printf 'release verifier install gate: could not rebuild the Python verifier after retries\n' >&2
 	exit 2
 fi
-mapfile -t rebuilt_python_wheels < <(find "$scratch_dir/python-rebuilt" -maxdepth 1 -type f -name '*.whl')
+rebuilt_python_wheels=()
+while IFS= read -r wheel_path; do
+	rebuilt_python_wheels+=("$wheel_path")
+done < <(find "$scratch_dir/python-rebuilt" -maxdepth 1 -type f -name '*.whl')
 if ((${#rebuilt_python_wheels[@]} != 1)); then
 	printf 'release verifier install gate: expected one rebuilt Python wheel, found %d\n' "${#rebuilt_python_wheels[@]}" >&2
 	exit 2
@@ -761,7 +805,10 @@ if [[ "$ts_installed_version" != "$ts_version" ]]; then
 	printf 'release verifier install gate: installed TypeScript verifier reports %s, expected %s\n' "$ts_installed_version" "$ts_version" >&2
 	exit 2
 fi
-mapfile -t rust_manifests < <(find "$scratch_dir/cargo-home/registry/src" -type f -path "*/pipelock-verifier-rs-$rust_version/Cargo.toml")
+rust_manifests=()
+while IFS= read -r manifest_path; do
+	rust_manifests+=("$manifest_path")
+done < <(find "$scratch_dir/cargo-home/registry/src" -type f -path "*/pipelock-verifier-rs-$rust_version/Cargo.toml")
 if ((${#rust_manifests[@]} != 1)); then
 	printf 'release verifier install gate: expected one installed Rust manifest, found %d\n' "${#rust_manifests[@]}" >&2
 	exit 2

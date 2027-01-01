@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -42,7 +43,7 @@ func TestMCPSandboxMetricsDialUsesBoundAddress(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Minute))
 		defer cancel()
 		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPSandboxMetricsDialUsesBoundAddress$", "-test.timeout=50s") // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
-		child.Env = append(os.Environ(), helperEnv+"=1")
+		child.Env = append(os.Environ(), helperEnv+"=1", "TMPDIR="+testsocket.Dir(t))
 		output, err := child.CombinedOutput()
 		skipParentIfChildLacksSandbox(t, output)
 		if err != nil {

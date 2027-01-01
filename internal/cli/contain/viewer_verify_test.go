@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 type viewerModeInfo struct {
@@ -52,7 +53,7 @@ func TestProbeViewerServiceFallsBackToStatWhenLstatIsNil(t *testing.T) {
 func TestViewerServiceProbe(t *testing.T) {
 	root := t.TempDir()
 	configuredSocket := viewerControlSocket
-	actualSocket := filepath.Join(root, "viewer.sock")
+	actualSocket := testsocket.Path(t, "viewer.sock")
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", actualSocket)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +279,7 @@ func TestProbeViewerServiceGroupAndProxyIsolationFailures(t *testing.T) {
 	if err := os.WriteFile(service, []byte(renderViewerServiceUnit(install)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	actual := filepath.Join(root, "control.sock")
+	actual := testsocket.Path(t, "control.sock")
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", actual)
 	if err != nil {
 		t.Fatal(err)
@@ -352,7 +353,7 @@ func TestViewerServiceProbeControlSocketFailureDirections(t *testing.T) {
 	if err := os.WriteFile(service, []byte(renderViewerServiceUnit(install)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	actual := filepath.Join(root, "control.sock")
+	actual := testsocket.Path(t, "control.sock")
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", actual)
 	if err != nil {
 		t.Fatal(err)

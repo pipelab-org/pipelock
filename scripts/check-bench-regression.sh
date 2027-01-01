@@ -175,10 +175,14 @@ main() {
 		return 2
 	fi
 	local capture_dir benchstat_bin
+	local capture_args=()
+	if [[ "$BENCH_PATTERN" != "$DEFAULT_BENCH_PATTERN" || "$BENCH_PACKAGES" != "$DEFAULT_BENCH_PACKAGES" ]]; then
+		capture_args+=(--allow-missing-baseline)
+	fi
 	capture_dir="$(mktemp -d "$TMPDIR/pipelock-bench-pair.XXXXXX")"
 	printf 'bench-regression: paired measurements retained in %s\n' "$capture_dir"
 	printf 'bench-regression: threshold=+%s%% count=%s benchtime=%s order=alternating\n' "${BENCH_REGRESSION_THRESHOLD_PCT%\%}" "$BENCH_COUNT" "$BENCH_TIME"
-	capture_measurements --baseline "$BENCH_BASELINE_DIR" \
+	capture_measurements "${capture_args[@]}" --baseline "$BENCH_BASELINE_DIR" \
 		--candidate "$ROOT_DIR" --output "$capture_dir" -- "${bench_cmd[@]}" || return $?
 
 	# benchstat is display-only; raw measurements still decide without it.

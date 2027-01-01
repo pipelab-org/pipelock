@@ -58,6 +58,7 @@ type ratifyFlags struct {
 	interactive         bool
 	acceptLowConfidence bool
 	deterministic       bool
+	receiptSync         lifecycleReceiptSync
 }
 
 type ratifyDecision struct {
@@ -206,7 +207,7 @@ func runRatifyLegacy(cmd *cobra.Command, flags ratifyFlags) error {
 	defer func() {
 		_ = os.Remove(stagedCandidate)
 	}()
-	if err := appendLifecycleReceipts(receiptOut, receipt); err != nil {
+	if err := appendLifecycleReceiptsWithSync(receiptOut, flags.receiptSync, receipt); err != nil {
 		return err
 	}
 	if err := commitStagedContract(stagedCandidate, dest); err != nil {

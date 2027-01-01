@@ -1627,34 +1627,6 @@ func TestCovNSReconcileNamespaceDoorwaysPublishedFailureIsReported(t *testing.T)
 }
 
 // ---------------------------------------------------------------------------
-// evidence_acl.go
-// ---------------------------------------------------------------------------
-
-func TestCovNSEvidenceACLInventoryCoversPartialGrant(t *testing.T) {
-	env, _, _ := newFakeEnv(t)
-	if err := os.MkdirAll(filepath.Dir(env.evidenceACLInvPath), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeEvidenceACLInventory(env, evidenceACLInventory{
-		Operator: "operator",
-		Dirs:     []string{"/var/lib/pipelock/logs"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// The recorded inventory covers the logs dir but not the recorder dir:
-	// evidenceACLInventoryCovers must report false, forcing a re-grant.
-	covers := evidenceACLInventoryCovers(env, "operator", []string{"/var/lib/pipelock/logs", "/var/lib/pipelock/recorder"})
-	if covers {
-		t.Fatal("evidenceACLInventoryCovers() = true, want false when a declared dir is missing from the recorded grant")
-	}
-	// Positive control: a request for only the already-recorded dir is
-	// covered.
-	if !evidenceACLInventoryCovers(env, "operator", []string{"/var/lib/pipelock/logs"}) {
-		t.Fatal("evidenceACLInventoryCovers() = false for a subset of the recorded grant, want true")
-	}
-}
-
-// ---------------------------------------------------------------------------
 // rollback.go
 // ---------------------------------------------------------------------------
 

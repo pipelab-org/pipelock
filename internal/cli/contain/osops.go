@@ -185,22 +185,25 @@ type installEnv struct {
 	// evidenceACLPreexisting means the inventory covered the operator
 	// and directories and the operator still had a named parent ACL.
 	evidenceACLPreexisting bool
-	logRestoreFailed       bool // retain the cleanup inventory after an incomplete grant rollback
-	guardScriptPath        string
-	guardServiceUnit       string
-	guardPathUnit          string
-	undiciShimPath         string // node undici proxy shim loaded via NODE_OPTIONS
-	profileScriptPath      string // /etc/profile.d login-shell runtime contract
-	agentHome              string // contained agent home (per-tool config destination)
-	pipelockBinary         string // source binary path passed to --pipelock-binary
-	pipelockTarget         string // destination, default /usr/local/bin/pipelock
-	bashPath               string
-	nologinPath            string
-	nftPath                string
-	curlPath               string
-	proxyPort              int
-	plannedProxyListen     string // configured host listener, which may cover more than the namespace address
-	lookPath               func(string) (string, error)
+	// evidenceBackupSpent means this setup removed or took over all access an
+	// earlier version's inventory backup recorded.
+	evidenceBackupSpent bool
+	logRestoreFailed    bool // retain the cleanup inventory after an incomplete grant rollback
+	guardScriptPath     string
+	guardServiceUnit    string
+	guardPathUnit       string
+	undiciShimPath      string // node undici proxy shim loaded via NODE_OPTIONS
+	profileScriptPath   string // /etc/profile.d login-shell runtime contract
+	agentHome           string // contained agent home (per-tool config destination)
+	pipelockBinary      string // source binary path passed to --pipelock-binary
+	pipelockTarget      string // destination, default /usr/local/bin/pipelock
+	bashPath            string
+	nologinPath         string
+	nftPath             string
+	curlPath            string
+	proxyPort           int
+	plannedProxyListen  string // configured host listener, which may cover more than the namespace address
+	lookPath            func(string) (string, error)
 	// toolCanExecute overrides agent-context tool eligibility in isolated tests.
 	// Nil checks existing accounts as the agent during privileged setup.
 	toolCanExecute func(string) bool
@@ -835,9 +838,8 @@ func restoreBackup(env *installEnv, path string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("backup %s is a symlink; refusing restore", bak)
 		}
-		// Best-effort cleanup of any non-bak file first; rename below
-		// then atomically promotes the backup.
-		_ = env.removeFile(clean)
+		// Rename replaces the live file atomically. Removing it first would
+		// leave neither file in place if the rename failed.
 		if err := env.rename(bak, clean); err != nil {
 			return fmt.Errorf("restore %s from %s: %w", clean, bak, err)
 		}
@@ -872,7 +874,8 @@ func restoreBackupIfPresent(env *installEnv, path string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("backup %s is a symlink; refusing restore", bak)
 	}
-	_ = env.removeFile(clean)
+	// Rename replaces the live file atomically. Removing it first would
+	// leave neither file in place if the rename failed.
 	if err := env.rename(bak, clean); err != nil {
 		return fmt.Errorf("restore %s from %s: %w", clean, bak, err)
 	}

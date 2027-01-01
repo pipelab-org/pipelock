@@ -10,12 +10,12 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -23,14 +23,7 @@ import (
 // for the host-side doorway socket. It returns the socket path.
 func newDoorwayEcho(t *testing.T) string {
 	t.Helper()
-	// A unix socket path has a hard length limit well below PATH_MAX, so keep
-	// it short rather than nesting under a long temp dir name.
-	dir, err := os.MkdirTemp("", "plnf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "d.sock")
+	path := testsocket.Path(t, "d.sock")
 
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
@@ -89,8 +82,7 @@ func TestProxyOneNetnsConnForwardsBothDirections(t *testing.T) {
 }
 
 func TestProxyOneNetnsConnPreservesHalfClosedResponse(t *testing.T) {
-	dir := t.TempDir()
-	socketPath := filepath.Join(dir, "reply.sock")
+	socketPath := testsocket.Path(t, "reply.sock")
 	upstreamListener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", socketPath)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +149,7 @@ func TestProxyOneNetnsConnFailsWhenDoorwayIsAbsent(t *testing.T) {
 	agent, forwarded := net.Pipe()
 	t.Cleanup(func() { _ = agent.Close() })
 
-	err := proxyOneNetnsConn(context.Background(), forwarded, "unix", filepath.Join(t.TempDir(), "missing.sock"))
+	err := proxyOneNetnsConn(context.Background(), forwarded, "unix", testsocket.Path(t, "missing.sock"))
 	if err == nil || !strings.Contains(err.Error(), "dial host doorway") {
 		t.Fatalf("err = %v, want a dial failure naming the doorway", err)
 	}
@@ -218,12 +210,7 @@ func (c *cancelOnCloseConn) Close() error {
 }
 
 func TestProxyOneNetnsConnKeepsCopyErrorAcrossCancel(t *testing.T) {
-	dir, err := os.MkdirTemp("", "plnf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	target := filepath.Join(dir, "w.sock")
+	target := testsocket.Path(t, "w.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", target)
 	if err != nil {
 		t.Fatal(err)
@@ -404,7 +391,7 @@ func TestRunNetnsForwardFailsClosedWithoutDoorway(t *testing.T) {
 	var out bytes.Buffer
 	err := runNetnsForward(context.Background(), netnsForwardOpts{
 		listen: "127.0.0.1:0",
-		target: filepath.Join(t.TempDir(), "missing.sock"),
+		target: testsocket.Path(t, "missing.sock"),
 	}, &out)
 	if err == nil || !strings.Contains(err.Error(), "is not usable") {
 		t.Fatalf("err = %v, want a refusal naming the unusable doorway", err)

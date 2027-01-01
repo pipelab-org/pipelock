@@ -14,16 +14,13 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cli"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"golang.org/x/sys/unix"
 )
 
 func TestProbeUnixSocketLiveness(t *testing.T) {
-	dir, err := os.MkdirTemp("", "plock-sock-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testsocket.Dir(t)
 
 	// Missing path must fail.
 	if err := probeUnixSocketLiveness(filepath.Join(dir, "missing.sock")); err == nil {

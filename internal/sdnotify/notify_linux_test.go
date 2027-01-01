@@ -7,11 +7,11 @@ package sdnotify
 
 import (
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 func TestSend(t *testing.T) {
@@ -22,7 +22,7 @@ func TestSend(t *testing.T) {
 		}
 	})
 	t.Run("missing socket", func(t *testing.T) {
-		t.Setenv("NOTIFY_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+		t.Setenv("NOTIFY_SOCKET", testsocket.Path(t, "missing.sock"))
 		if sent, err := Send("READY=1"); sent || err == nil || !strings.Contains(err.Error(), "dial NOTIFY_SOCKET") {
 			t.Fatalf("Send = %t, %v", sent, err)
 		}
@@ -33,12 +33,7 @@ func TestSend(t *testing.T) {
 			name = "abstract"
 		}
 		t.Run(name, func(t *testing.T) {
-			dir, err := os.MkdirTemp("", "plk-notify-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = os.RemoveAll(dir) }()
-			address := filepath.Join(dir, "notify.sock")
+			address := testsocket.Path(t, "notify.sock")
 			if abstract {
 				address = "@" + address
 			}

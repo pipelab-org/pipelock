@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -107,12 +108,7 @@ func covDispStaleUnixSocket(t *testing.T) string {
 // far the forwarder's own goroutine has progressed.
 func covDispHoldOpenDoorway(t *testing.T) (path string, received <-chan byte, closed <-chan error) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "cvho")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path = filepath.Join(dir, "h.sock")
+	path = testsocket.Path(t, "h.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", path, err)
@@ -974,12 +970,7 @@ func TestCovDispIsManagedDisplayUnitFile(t *testing.T) {
 // its path, so fileOwnerUID sees a genuine *syscall.Stat_t.
 func covDispProbeSocket(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "cvsk")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "X99")
+	path := testsocket.Path(t, "X99")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", path, err)
@@ -1425,7 +1416,7 @@ func TestCovDispNetnsForwardCmdWrapsForwarderFailure(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--listen", "127.0.0.1:0", "--target", filepath.Join(t.TempDir(), "missing.sock")})
+	cmd.SetArgs([]string{"--listen", "127.0.0.1:0", "--target", testsocket.Path(t, "missing.sock")})
 	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "is not usable") {
 		t.Fatalf("err = %v, want the forwarder's doorway refusal wrapped by the command", err)
