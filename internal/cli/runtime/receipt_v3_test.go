@@ -514,6 +514,9 @@ func TestRuntimeReceiptV3CoverageReloadLimits(t *testing.T) {
 		{"posture", "containment posture changed", func(c *config.Config) {
 			c.FlightRecorder.RequireContainmentEvidence = !c.FlightRecorder.RequireContainmentEvidence
 		}},
+		{"posture ML-DSA pin", "containment posture changed", func(c *config.Config) {
+			c.FlightRecorder.PostureSignerMLDSAKey = "deadbeef"
+		}},
 		{"surface", "coverage surfaces changed", func(c *config.Config) { c.WebSocketProxy.Enabled = !c.WebSocketProxy.Enabled }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

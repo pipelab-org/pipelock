@@ -71,7 +71,7 @@ It returns nonzero on differences, an unproven local end or invalid inputs.`,
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// An empty pin, as from an unset shell variable, must not turn the check off.
-			if cmd.Flags().Changed(signedexport.PinFlag) && opts.reportMLDSAPin == "" {
+			if cmd.Flags().Changed(signedexport.PinFlag) && strings.TrimSpace(opts.reportMLDSAPin) == "" {
 				return fmt.Errorf("--%s requires a public key", signedexport.PinFlag)
 			}
 			if _, err := license.VerifyFleetWithOptions(license.FleetVerifyInputs{CRLFile: effectiveLicenseCRLFile(opts.licenseCRLFile)}); err != nil {

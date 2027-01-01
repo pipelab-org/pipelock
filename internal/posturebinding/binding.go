@@ -131,6 +131,9 @@ func loadRuntime(pinnedSignerKey ed25519.PublicKey, mldsaPin string) (Result, er
 // actionable warning for an unreadable proof in ordinary operation. Required
 // containment refuses both absent and unreadable outcomes.
 func LoadRuntimeForReceipts(opts RuntimeReceiptOptions) (Result, error) {
+	if !opts.RequireContainmentEvidence && opts.PinnedPostureMLDSAKey != "" {
+		return Result{}, errors.New("containment posture ML-DSA key requires flight_recorder.require_containment_evidence")
+	}
 	if !opts.ReceiptSigningEnabled {
 		if opts.RequireContainmentEvidence {
 			return Result{}, errors.New("containment evidence requires signed receipts")

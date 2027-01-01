@@ -38,3 +38,17 @@ func TestLoadRuntimeForReceiptsRequiresThePinnedMLDSASignature(t *testing.T) {
 		return signedexport.Checked(pin), nil
 	})
 }
+
+func TestLoadRuntimeForReceiptsRejectsMLDSAPinWithoutRequireContainment(t *testing.T) {
+	_, pin, _ := testsignedexport.Key(t, signedexport.Posture)
+	t.Setenv(RuntimeProofEnv, filepath.Join(t.TempDir(), "absent-proof.json"))
+	for _, signingOn := range []bool{false, true} {
+		if _, err := LoadRuntimeForReceipts(RuntimeReceiptOptions{
+			ReceiptSigningEnabled:      signingOn,
+			RequireContainmentEvidence: false,
+			PinnedPostureMLDSAKey:      pin,
+		}); err == nil {
+			t.Fatalf("signing=%v: LoadRuntimeForReceipts accepted PinnedPostureMLDSAKey without RequireContainmentEvidence", signingOn)
+		}
+	}
+}

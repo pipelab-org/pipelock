@@ -243,11 +243,13 @@ func TestFleetCompareChecksTheReportCompanion(t *testing.T) {
 		return signedexport.Checked(pin), nil
 	})
 
-	cmd := fleetCompareCmd()
-	cmd.SetArgs([]string{"--" + signedexport.PinFlag + "="})
-	cmd.SilenceErrors = true
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--"+signedexport.PinFlag+" requires") {
-		t.Errorf("an empty pin was accepted: %v", err)
+	for _, blank := range []string{"", "   "} {
+		cmd := fleetCompareCmd()
+		cmd.SetArgs([]string{"--" + signedexport.PinFlag + "=" + blank})
+		cmd.SilenceErrors = true
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--"+signedexport.PinFlag+" requires") {
+			t.Errorf("blank pin %q was accepted: %v", blank, err)
+		}
 	}
 }
 
