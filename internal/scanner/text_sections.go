@@ -1718,7 +1718,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 		}
 		return r, own
 	}
-	result, own := ResponseScanResult{Clean: true, InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, true
+	result, own := ResponseScanResult{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason}, true
 	if !limited {
 		result, own = scan(context.WithValue(ctx, decodeCandidatesKey{}, sectionCandidates), section, at.start, at.end)
 	}
@@ -1828,10 +1828,11 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 			r.compressionStarved = merged.compressionStarved
 		}
 		if i > 0 {
-			if r.Assessment.Checker == "" {
+			switch {
+			case r.Assessment.Checker == "":
 				r.Assessment = merged.Assessment
-			} else if merged.Assessment.Checker != "" && !merged.Assessment.IsBenign() && r.Assessment.InspectionCompleted() {
-				r.Assessment = merged.Assessment
+			case merged.Assessment.Checker != "":
+				r.Assessment = merged.Assessment.Merge(r.Assessment)
 			}
 		}
 		merged = r
@@ -1839,6 +1840,9 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 	// A part that was read says nothing about one that was not.
 	if merged.Failed() || merged.InspectionIncomplete {
 		merged.Assessment = unfinishedAssessment
+		if merged.Failed() {
+			merged.Clean = false
+		}
 	}
 	return merged
 }

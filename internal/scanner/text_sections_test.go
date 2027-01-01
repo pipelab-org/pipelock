@@ -669,6 +669,16 @@ func TestSectionsStopDecodingHostileText(t *testing.T) {
 	}
 }
 
+type cancelOnDoneContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnDoneContext) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
 type cancelOnSectionContext struct {
 	context.Context
 	cancel context.CancelFunc
@@ -941,18 +951,57 @@ func TestSectionsAnchorMemoAndAssessment(t *testing.T) {
 		sectionStopsFrom(spent).Add(sectionStops)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
+
+		// Cancel right as the single limited section enters piece fallback so
+		// scanInjectionSectionOwn cannot report Clean=true beside ScanError.
+		midBase, midCancel := context.WithCancel(WithCleanScanScope(t.Context(), "cancel-wording-limited"))
+		defer midCancel()
+		midCtx := &cancelOnSectionContext{Context: midBase, cancel: midCancel}
+		limitedMidCancel := s.ScanBodyFieldForInjection(midCtx, sectionDeepEscape())
+		if midCtx.Err() == nil {
+			t.Fatal("cancel trigger did not fire during limited section scan")
+		}
+
+		// Cancel as runSections acquires slots so matchWholeWording is benign
+		// and scanInjectionSections's post-merge ctx.Err() guard must stamp
+		// unfinishedAssessment.
+		postMergeCancel := func() ResponseScanResult {
+			for range cap(sectionSlots) {
+				sectionSlots <- struct{}{}
+			}
+			defer func() {
+				for range cap(sectionSlots) {
+					<-sectionSlots
+				}
+			}()
+			postBase, postCancel := context.WithCancel(t.Context())
+			defer postCancel()
+			return s.ScanJoinedTextForInjection(&cancelOnDoneContext{Context: postBase, cancel: postCancel}, text)
+		}()
+
 		for name, r := range map[string]ResponseScanResult{
-			"joined, limit spent": s.ScanJoinedTextForInjection(spent, text),
-			"field, limit spent":  s.ScanBodyFieldForInjection(spent, text),
-			"joined, canceled":    s.ScanJoinedTextForInjection(canceled, text),
+			"joined, limit spent":       s.ScanJoinedTextForInjection(spent, text),
+			"field, limit spent":        s.ScanBodyFieldForInjection(spent, text),
+			"joined, canceled":          s.ScanJoinedTextForInjection(canceled, text),
+			"joined, post-merge cancel": postMergeCancel,
+			"field, limited cancel":     limitedMidCancel,
 			"merged": mergeInjectionSections([]ResponseScanResult{
 				{Clean: true, Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentBenign}},
 				{InspectionIncomplete: true, ScanError: injectionDecodeLimitReason},
 			}),
 		} {
-			if !r.Failed() || r.Assessment != unfinishedAssessment || r.RecoveryAssessment().IsBenign() {
-				t.Errorf("%s: error %q, assessment %+v, want incomplete", name, r.ScanError, r.Assessment)
+			if r.Clean || !r.Failed() || r.Assessment != unfinishedAssessment || r.RecoveryAssessment().IsBenign() {
+				t.Errorf("%s: clean=%v error=%q assessment=%+v, want clean=false and incomplete", name, r.Clean, r.ScanError, r.Assessment)
 			}
+		}
+
+		// A blank/unassessed section after a finding must not erase AssessmentFinding.
+		findingMerged := mergeInjectionSections([]ResponseScanResult{
+			{Clean: false, Matches: []ResponseMatch{{PatternName: "System Override"}}, Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentFinding}},
+			{Clean: true, Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentNotAssessed}},
+		})
+		if findingMerged.Clean || findingMerged.Assessment.Status != AssessmentFinding {
+			t.Errorf("finding then not_assessed: clean=%v assessment=%+v, want clean=false and finding", findingMerged.Clean, findingMerged.Assessment)
 		}
 	})
 }
