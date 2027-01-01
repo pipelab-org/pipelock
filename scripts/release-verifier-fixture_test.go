@@ -1499,7 +1499,7 @@ func TestReleaseVerifierRegistryExitCodes(t *testing.T) {
 					v := entry.(map[string]interface{})
 					switch v["language"] {
 					case "TypeScript":
-						v["artifact_digest"] = "sha512-YWJj"
+						v["artifact_digest"] = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 					case "Rust":
 						v["artifact_digest"] = strings.Repeat("a", 64)
 					case "Python":
@@ -1556,10 +1556,10 @@ if [[ $TARGET == npm ]]; then
     timeout) echo '{"error":{"code":"ETIMEDOUT"}}'; exit 1 ;;
     server) echo '{"error":{"code":"E503"}}'; exit 1 ;;
     unknown) echo '{"error":{"code":"E401"}}'; exit 1 ;;
-    mismatch) if [[ "$*" == *--json* ]]; then echo '"sha512-ZGVm"'; else echo sha512-ZGVm; fi; exit 0 ;;
+    mismatch) if [[ "$*" == *--json* ]]; then echo '"sha512-/////////////////////////////////////////////////////////////////////////////////////w=="'; else echo sha512-/////////////////////////////////////////////////////////////////////////////////////w==; fi; exit 0 ;;
   esac
 fi
-if [[ "$*" == *--json* ]]; then echo '"sha512-YWJj"'; else echo sha512-YWJj; fi
+if [[ "$*" == *--json* ]]; then echo '"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="'; else echo sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==; fi
 `,
 				"curl": `http_code() { [[ "$*" == *--write-out* ]] && printf '\n%s' "$HTTP_CODE"; return 0; }
 args="$*"
@@ -1728,4 +1728,200 @@ exit 0
 			})
 		}
 	}
+}
+
+func stageReleaseVerifierPreflightFixture(t *testing.T) string {
+	t.Helper()
+	root := stageReleaseVerifierInventoryTest(t)
+	if err := os.Chmod(filepath.Join(root, "scripts", "ci-retry.sh"), 0o700); err != nil { // #nosec G302 -- executable checked-in script fixture.
+		t.Fatal(err)
+	}
+	workflow := filepath.Join(root, ".github", "workflows", "publish-verifiers.yaml")
+	if err := os.MkdirAll(filepath.Dir(workflow), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workflow, []byte("environment: verifier-release\nid-token: write\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commitReleaseVerifierFixture(t, root, ".github/workflows/publish-verifiers.yaml")
+	commit := releaseVerifierFixtureHEAD(t, root)
+	runReleaseVerifierGit(t, root, "tag", stagedVerifierSourceRef(t, root, "TypeScript"))
+	rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+		inventory["release_blocked"] = false
+		setStagedVerifierSourceCommits(t, inventory, commit, "TypeScript", "Rust")
+		for _, entry := range inventory["verifiers"].([]interface{}) {
+			v := entry.(map[string]interface{})
+			switch v["language"] {
+			case "TypeScript":
+				v["artifact_digest"] = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+			case "Rust":
+				v["artifact_digest"] = strings.Repeat("a", 64)
+			case "Python":
+				v["version"] = "0.4.1"
+				v["artifact_digest"] = "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707"
+				pub := v["publisher"].(map[string]interface{})
+				pub["repository"] = "luckyPipewrench/pipelock-verify-python"
+				pub["source_ref"] = "v0.4.1"
+				pub["source_commit"] = "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
+			}
+		}
+	})
+	return root
+}
+
+func TestReleaseVerifierPreflightOnlyRunsOfflineAndEnforcesReadiness(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires bash")
+	}
+
+	t.Run("passes-offline-without-network-or-registries", func(t *testing.T) {
+		root := stageReleaseVerifierPreflightFixture(t)
+		bin := t.TempDir()
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Refuse any network git ls-remote or npm/curl call; --preflight-only must stay offline.
+		testexec.WriteExecutable(t, filepath.Join(bin, "git"), []byte("#!/usr/bin/env bash\nif [[ $1 == ls-remote ]]; then echo 'unexpected ls-remote' >&2; exit 99; fi\nexec "+strconv.Quote(gitPath)+" \"$@\"\n"), 0o700)
+		testexec.WriteExecutable(t, filepath.Join(bin, "npm"), []byte("#!/usr/bin/env bash\necho 'unexpected npm' >&2; exit 99\n"), 0o700)
+		testexec.WriteExecutable(t, filepath.Join(bin, "curl"), []byte("#!/usr/bin/env bash\necho 'unexpected curl' >&2; exit 99\n"), 0o700)
+
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(root, "scripts", "release-verifier-install-gate.sh"), "--tag", "v3.10.0", "--preflight-only") // #nosec G204 -- checked-in script in isolated fixture.
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("--preflight-only failed on valid fixture: %v\n%s", err, out)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		mutate   func(t *testing.T, root string)
+		wantText string
+	}{
+		{
+			name: "rejects-release-blocked",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					inventory["release_blocked"] = true
+				})
+			},
+			wantText: "release is explicitly blocked",
+		},
+		{
+			name: "rejects-placeholder-npm-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "TypeScript" {
+							v["artifact_digest"] = "pending publication"
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
+		},
+		{
+			name: "rejects-truncated-npm-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "TypeScript" {
+							v["artifact_digest"] = "sha512-YWJj"
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
+		},
+		{
+			name: "rejects-noncanonical-npm-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "TypeScript" {
+							v["artifact_digest"] = "sha512-" + strings.Repeat("A", 85) + "B=="
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
+		},
+		{
+			name: "rejects-placeholder-crates-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "Rust" {
+							v["artifact_digest"] = "pending publication"
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin the crates.io checksum",
+		},
+		{
+			name: "rejects-placeholder-pypi-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "Python" {
+							v["version"] = "0.5.0"
+							v["artifact_digest"] = "pending publication"
+							pub := v["publisher"].(map[string]interface{})
+							pub["repository"] = "pipelab-org/pipelock-verify-python"
+							pub["source_ref"] = "v0.5.0"
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin the PyPI wheel SHA-256",
+		},
+		{
+			name: "rejects-missing-verifier-tag",
+			mutate: func(t *testing.T, root string) {
+				runReleaseVerifierGit(t, root, "tag", "-d", stagedVerifierSourceRef(t, root, "TypeScript"))
+			},
+			wantText: "required verifier release tag is missing",
+		},
+		{
+			name: "rejects-post-tag-source-drift",
+			mutate: func(t *testing.T, root string) {
+				appendStagedVerifierSource(t, root, "\n// preflight drift\n")
+				commitReleaseVerifierFixture(t, root, "sdk/verifiers/ts/src/types.ts")
+			},
+			wantText: "verifier package source differs from immutable tag",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := stageReleaseVerifierPreflightFixture(t)
+			tc.mutate(t, root)
+			cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(root, "scripts", "release-verifier-install-gate.sh"), "--tag", "v3.10.0", "--preflight-only") // #nosec G204 -- checked-in script in isolated fixture.
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(string(out), tc.wantText) {
+				t.Fatalf("got err=%v, want exit 2 containing %q; output:\n%s", err, tc.wantText, out)
+			}
+		})
+	}
+
+	t.Run("rejects-mutually-exclusive-mode-flags", func(t *testing.T) {
+		root := stageReleaseVerifierPreflightFixture(t)
+		for _, args := range [][]string{
+			{"--tag", "v3.10.0", "--preflight-only", "--inventory-only"},
+			{"--tag", "v3.10.0", "--preflight-only", "--source-drift-only", "--base", "HEAD"},
+		} {
+			cmd := exec.CommandContext(t.Context(), "bash", append([]string{filepath.Join(root, "scripts", "release-verifier-install-gate.sh")}, args...)...) // #nosec G204 -- checked-in script in isolated fixture.
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 64 || !strings.Contains(string(out), "mutually exclusive") {
+				t.Fatalf("args=%v got err=%v, want exit 64 containing 'mutually exclusive'; output:\n%s", args, err, out)
+			}
+		}
+	})
 }

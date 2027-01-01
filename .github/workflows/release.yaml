@@ -43,9 +43,12 @@ jobs:
       image_namespace: ${{ steps.release-identity.outputs.image_namespace }}
       version: ${{ steps.release-identity.outputs.version }}
     steps:
+      # Full history and tags are required so check-release-ready.sh can verify
+      # local verifier tag ancestry and post-tag source parity before fan-out.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       # Images, SBOMs, attestations and the chart publish under the namespace of
       # the repository running the release, so a repository move needs no edit
       # here. Only the two repositories installed binaries accept signatures
