@@ -16,7 +16,9 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -557,6 +559,56 @@ class TestReleaseArtifacts(unittest.TestCase):
             "needs: [release-preflight, release-tests, release-verifier-install, release-freeze]",
             self.workflow[release_build:],
         )
+
+    @unittest.skipIf(os.name == "nt", "check-release-ready.sh requires bash")
+    def test_check_release_ready_propagates_verifier_preflight_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / "scripts").mkdir()
+            (stage / "charts" / "pipelock").mkdir(parents=True)
+            (stage / "release").mkdir()
+            (stage / "CHANGELOG.md").write_text("## [3.10.0] - 2026-12-31\n", encoding="utf-8")
+            (stage / "charts" / "pipelock" / "Chart.yaml").write_text(
+                "version: 3.10.0\nappVersion: \"3.10.0\"\n", encoding="utf-8",
+            )
+            shutil.copy2(ROOT / "scripts/check-release-ready.sh", stage / "scripts/check-release-ready.sh")
+            shutil.copy2(ROOT / "scripts/release-verifier-install-gate.sh", stage / "scripts/release-verifier-install-gate.sh")
+            shutil.copy2(ROOT / "scripts/release-verifier-install-gate-lib.sh", stage / "scripts/release-verifier-install-gate-lib.sh")
+            for rel in (
+                "sdk/verifiers/ts/package.json",
+                "sdk/verifiers/ts/package-lock.json",
+                "sdk/verifiers/rust/Cargo.toml",
+                "sdk/verifiers/rust/Cargo.lock",
+            ):
+                dst = stage / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+            inventory = json.loads((ROOT / "release/verifier-installers.json").read_text(encoding="utf-8"))
+            inventory["release_blocked"] = True
+            (stage / "release/verifier-installers.json").write_text(json.dumps(inventory), encoding="utf-8")
+            (stage / "scripts/__init__.py").write_text("", encoding="utf-8")
+            for mod in ("test_ci_test_packages", "test_release_test_plan", "test_release_artifacts", "test_release_doc_versions"):
+                (stage / "scripts" / f"{mod}.py").write_text(
+                    "import unittest\nclass Stub(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
+                    encoding="utf-8",
+                )
+            (stage / "scripts/chart_changes_version.py").write_text("print('3.10.0')\n", encoding="utf-8")
+            (stage / "scripts/release_doc_versions.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=stage, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=stage, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=stage, check=True)
+            subprocess.run(["git", "add", "."], cwd=stage, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=stage, check=True)
+
+            env = dict(os.environ)
+            env["PIPELOCK_ALLOW_EMPTY_KEYRING"] = "1"
+            result = subprocess.run(
+                ["bash", str(stage / "scripts/check-release-ready.sh"), "v3.10.0"],
+                cwd=stage, env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("release is explicitly blocked", result.stderr)
+            self.assertIn("release-ready gate: FAILED", result.stderr)
 
     def test_other_release_tools_are_exactly_pinned_and_verified(self) -> None:
         expected_tools = (

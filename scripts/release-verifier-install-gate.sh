@@ -519,8 +519,26 @@ if [[ "$python_ref" != "v$python_version" || ! "$python_source_commit" =~ ^[0-9a
 	printf 'release verifier install gate: Python source ref or commit does not match version %s\n' "$python_version" >&2
 	exit 2
 fi
-if [[ ! "$ts_artifact_digest" =~ ^sha512-[A-Za-z0-9+/]+={0,2}$ ]]; then
-	printf 'release verifier install gate: inventory must pin npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
+if ! python3 - "$ts_artifact_digest" <<'PY'
+import base64
+import binascii
+import sys
+
+digest = sys.argv[1]
+if not digest.startswith("sha512-"):
+    raise SystemExit(1)
+payload = digest.removeprefix("sha512-")
+if len(payload) != 88 or not payload.endswith("=="):
+    raise SystemExit(1)
+try:
+    raw = base64.b64decode(payload, validate=True)
+except (binascii.Error, ValueError):
+    raise SystemExit(1)
+if len(raw) != 64 or base64.b64encode(raw).decode("ascii") != payload:
+    raise SystemExit(1)
+PY
+then
+	printf 'release verifier install gate: inventory must pin a 64-byte sha512 npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
 	exit 2
 fi
 if [[ ! "$rust_artifact_digest" =~ ^[0-9a-f]{64}$ ]]; then

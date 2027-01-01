@@ -1499,7 +1499,7 @@ func TestReleaseVerifierRegistryExitCodes(t *testing.T) {
 					v := entry.(map[string]interface{})
 					switch v["language"] {
 					case "TypeScript":
-						v["artifact_digest"] = "sha512-YWJj"
+						v["artifact_digest"] = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 					case "Rust":
 						v["artifact_digest"] = strings.Repeat("a", 64)
 					case "Python":
@@ -1556,10 +1556,10 @@ if [[ $TARGET == npm ]]; then
     timeout) echo '{"error":{"code":"ETIMEDOUT"}}'; exit 1 ;;
     server) echo '{"error":{"code":"E503"}}'; exit 1 ;;
     unknown) echo '{"error":{"code":"E401"}}'; exit 1 ;;
-    mismatch) if [[ "$*" == *--json* ]]; then echo '"sha512-ZGVm"'; else echo sha512-ZGVm; fi; exit 0 ;;
+    mismatch) if [[ "$*" == *--json* ]]; then echo '"sha512-/////////////////////////////////////////////////////////////////////////////////////w=="'; else echo sha512-/////////////////////////////////////////////////////////////////////////////////////w==; fi; exit 0 ;;
   esac
 fi
-if [[ "$*" == *--json* ]]; then echo '"sha512-YWJj"'; else echo sha512-YWJj; fi
+if [[ "$*" == *--json* ]]; then echo '"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="'; else echo sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==; fi
 `,
 				"curl": `http_code() { [[ "$*" == *--write-out* ]] && printf '\n%s' "$HTTP_CODE"; return 0; }
 args="$*"
@@ -1733,6 +1733,9 @@ exit 0
 func stageReleaseVerifierPreflightFixture(t *testing.T) string {
 	t.Helper()
 	root := stageReleaseVerifierInventoryTest(t)
+	if err := os.Chmod(filepath.Join(root, "scripts", "ci-retry.sh"), 0o700); err != nil { // #nosec G302 -- executable checked-in script fixture.
+		t.Fatal(err)
+	}
 	workflow := filepath.Join(root, ".github", "workflows", "publish-verifiers.yaml")
 	if err := os.MkdirAll(filepath.Dir(workflow), 0o750); err != nil {
 		t.Fatal(err)
@@ -1750,7 +1753,7 @@ func stageReleaseVerifierPreflightFixture(t *testing.T) string {
 			v := entry.(map[string]interface{})
 			switch v["language"] {
 			case "TypeScript":
-				v["artifact_digest"] = "sha512-YWJj"
+				v["artifact_digest"] = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 			case "Rust":
 				v["artifact_digest"] = strings.Repeat("a", 64)
 			case "Python":
@@ -1817,7 +1820,35 @@ func TestReleaseVerifierPreflightOnlyRunsOfflineAndEnforcesReadiness(t *testing.
 					}
 				})
 			},
-			wantText: "inventory must pin npm dist.integrity",
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
+		},
+		{
+			name: "rejects-truncated-npm-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "TypeScript" {
+							v["artifact_digest"] = "sha512-YWJj"
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
+		},
+		{
+			name: "rejects-noncanonical-npm-digest",
+			mutate: func(t *testing.T, root string) {
+				rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+					for _, entry := range inventory["verifiers"].([]interface{}) {
+						v := entry.(map[string]interface{})
+						if v["language"] == "TypeScript" {
+							v["artifact_digest"] = "sha512-" + strings.Repeat("A", 85) + "B=="
+						}
+					}
+				})
+			},
+			wantText: "inventory must pin a 64-byte sha512 npm dist.integrity",
 		},
 		{
 			name: "rejects-placeholder-crates-digest",
