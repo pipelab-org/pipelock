@@ -301,7 +301,7 @@ func TestWriterRecordsURLVerdictWithEscrow(t *testing.T) {
 			Dir:                dir,
 			CheckpointInterval: 1000,
 		},
-		EscrowPublicKey: recipientPub,
+		EscrowPublicKey: hex.EncodeToString(recipientPub[:]),
 		QueueSize:       testQueueSize,
 		BuildVersion:    testVersion,
 		BuildSHA:        testSHA,
@@ -382,7 +382,7 @@ func TestWriterRejectsLowOrderEscrowKey(t *testing.T) {
 			Dir:                t.TempDir(),
 			CheckpointInterval: 1000,
 		},
-		EscrowPublicKey: &zeroKey,
+		EscrowPublicKey: hex.EncodeToString(zeroKey[:]),
 		BuildVersion:    testVersion,
 		BuildSHA:        testSHA,
 	})

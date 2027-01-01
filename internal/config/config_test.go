@@ -16353,7 +16353,7 @@ func TestValidate_FlightRecorder(t *testing.T) {
 				c.FlightRecorder.EscrowPublicKey = "abcd"
 				return c
 			},
-			wantErr: "escrow_public_key must be exactly 64 hex characters",
+			wantErr: "legacy X25519 escrow key must be 64 hex characters",
 		},
 		{
 			name: "raw_escrow_key_not_hex",
@@ -16365,7 +16365,7 @@ func TestValidate_FlightRecorder(t *testing.T) {
 				c.FlightRecorder.EscrowPublicKey = strings.Repeat("z", 64)
 				return c
 			},
-			wantErr: "escrow_public_key must be hex",
+			wantErr: "escrow key contains an invalid hex character",
 		},
 		{
 			name: "raw_escrow_key_all_zero_low_order",

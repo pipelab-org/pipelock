@@ -4,15 +4,14 @@
 package runtime
 
 import (
-	"encoding/hex"
 	"fmt"
 	"os"
 
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
@@ -21,25 +20,14 @@ const (
 	// captureQueueSize is the bounded async channel capacity for the capture
 	// writer. Matches capture.defaultQueueSize; overflow drops + counts.
 	captureQueueSize = 4096
-	// escrowPublicKeyBytes is the X25519 public-key length for payload-sidecar
-	// encryption (64 hex chars).
-	escrowPublicKeyBytes = 32
 )
 
-// parseCaptureEscrowKey decodes the --capture-escrow-public-key hex string into
-// an X25519 public key. Empty input yields (nil, nil): no escrow, no error.
-func parseCaptureEscrowKey(escrowHex string) (*[escrowPublicKeyBytes]byte, error) {
-	if escrowHex == "" {
-		return nil, nil
-	}
-	keyBytes, err := hex.DecodeString(escrowHex)
-	if err != nil || len(keyBytes) != escrowPublicKeyBytes {
-		return nil, fmt.Errorf("invalid --capture-escrow-public-key: must be 64 hex chars (32 bytes)")
-	}
-	if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+func parseCaptureEscrowKey(value string) (*escrow.PublicKey, error) {
+	key, err := escrow.ParsePublicKey(value)
+	if err != nil {
 		return nil, fmt.Errorf("invalid --capture-escrow-public-key: %w", err)
 	}
-	return (*[escrowPublicKeyBytes]byte)(keyBytes), nil
+	return key, nil
 }
 
 // buildCaptureWriter constructs a key-free evidence capture.Writer for the
@@ -50,8 +38,7 @@ func parseCaptureEscrowKey(escrowHex string) (*[escrowPublicKeyBytes]byte, error
 // and capture-observability counters without tripping the typed-nil interface
 // trap (the sinks stay nil interfaces, not interfaces wrapping a nil pointer).
 func buildCaptureWriter(dir, escrowHex string, fileMode os.FileMode, redactFn recorder.RedactFunc, m *metrics.Metrics) (*capture.Writer, error) {
-	escrowPub, err := parseCaptureEscrowKey(escrowHex)
-	if err != nil {
+	if _, err := parseCaptureEscrowKey(escrowHex); err != nil {
 		return nil, err
 	}
 
@@ -75,7 +62,7 @@ func buildCaptureWriter(dir, escrowHex string, fileMode os.FileMode, redactFn re
 			Redact: redactFn != nil,
 		},
 		RedactFn:        redactFn,
-		EscrowPublicKey: escrowPub,
+		EscrowPublicKey: escrowHex,
 		DropSink:        dropSink,
 		MetricsSink:     metricsSink,
 		QueueSize:       captureQueueSize,
