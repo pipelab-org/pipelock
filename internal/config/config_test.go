@@ -5839,9 +5839,13 @@ func TestValidate_MCPToolScanningListenerDriftResetAuthority(t *testing.T) {
 
 	for name, mutate := range map[string]func(*Config){
 		"missing control file": func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetFile = "" },
-		"missing public key":   func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "" },
-		"missing target":       func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "" },
-		"blank target":         func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "   " },
+		"ML-DSA key alone": func(cfg *Config) {
+			*cfg = *Defaults()
+			cfg.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = mldsaPath
+		},
+		"missing public key": func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "" },
+		"missing target":     func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "" },
+		"blank target":       func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "   " },
 		"missing public key file": func(cfg *Config) {
 			cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "/missing/reset-authority.pub"
 		},

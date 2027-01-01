@@ -1430,6 +1430,134 @@ func TestMLDSASavedInstallReport(t *testing.T) {
 	}
 }
 
+func TestInstallReportRejectsPrimarySignatureFailures(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "report.key")
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	report := VerifyReport{Version: "test"}
+	if err := signVerifyReport(&report, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "report.json")
+	if err := writeVerifyReportFile(report, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(path) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(file string, key ed25519.PublicKey) (string, error) {
+		cmd := verifyInstallReportCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{file, "--key", fmt.Sprintf("%x", key)})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := verify(path, pub); err != nil || !strings.Contains(out, "Installation report signature verified") {
+		t.Fatalf("control: %v\n%s", err, out)
+	}
+	changed := report
+	changed.Version = "changed"
+	changedPath := filepath.Join(dir, "changed.json")
+	if err := writeVerifyReportFile(changed, changedPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing-sig.json")
+	unsigned := report
+	unsigned.Signature = ""
+	if err := writeVerifyReportFile(unsigned, missing, nil); err != nil {
+		t.Fatal(err)
+	}
+	malformed := filepath.Join(dir, "malformed-sig.json")
+	bad := report
+	bad.Signature = "!!!!"
+	if err := writeVerifyReportFile(bad, malformed, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		file string
+		key  ed25519.PublicKey
+	}{
+		{name: "wrong key", file: path, key: other},
+		{name: "changed field", file: changedPath, key: pub},
+		{name: "missing signature", file: missing, key: pub},
+		{name: "malformed signature", file: malformed, key: pub},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := verify(tc.file, tc.key)
+			if err == nil || strings.Contains(out, "Installation report signature verified") || strings.Contains(out, `"verified":true`) {
+				t.Fatalf("accepted bad report: %v\n%s", err, out)
+			}
+		})
+	}
+	cmd := verifyInstallReportCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{path, "--key", fmt.Sprintf("%x", pub), "--" + signedexport.PinFlag + "="})
+	if err := cmd.Execute(); err == nil || strings.Contains(out.String(), "verified") {
+		t.Fatalf("empty pin: %v\n%s", err, out.String())
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) { // #nosec G304 -- test-owned file
+		t.Fatal("reader changed the report")
+	}
+}
+
+func TestVerifyInstallWriterRefusalsLeaveKeys(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "sign.key")
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pub
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(keyPath) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "report.json")
+	for _, tc := range []struct {
+		name string
+		args []string
+		out  string
+	}{
+		{name: "empty key", args: []string{"--sign", keyPath, "--output", out, "--" + signedexport.KeyFlag + "="}, out: out},
+		{name: "output aliases key", args: []string{"--sign", keyPath, "--output", keyPath, "--" + signedexport.KeyFlag, filepath.Join(dir, "companion.key")}, out: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := VerifyInstallCmd()
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("writer accepted the refusal case")
+			}
+			got, err := os.ReadFile(keyPath) // #nosec G304 -- test-owned file
+			if err != nil || !bytes.Equal(got, before) {
+				t.Fatal("writer changed the signing key")
+			}
+			if tc.out != "" {
+				if _, err := os.Lstat(tc.out); !os.IsNotExist(err) {
+					t.Fatalf("writer created %s: %v", tc.out, err)
+				}
+			}
+		})
+	}
+}
+
 func TestMLDSAInstallUnreadableKey(t *testing.T) {
 	cmd := VerifyInstallCmd()
 	missing := filepath.Join(t.TempDir(), "missing.key")

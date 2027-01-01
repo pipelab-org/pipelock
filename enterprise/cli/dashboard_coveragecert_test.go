@@ -1212,3 +1212,19 @@ func TestRunCoverageCertGenerate_RefusesOutputAliasingReceiptFile(t *testing.T) 
 		t.Fatal("receipt input was overwritten")
 	}
 }
+
+func TestCoverageCertCommandsRejectExplicitEmptyMLDSAFlag(t *testing.T) {
+	dir := t.TempDir()
+	verify := coverageCertVerifyCmd()
+	verify.SetArgs([]string{"--cert", filepath.Join(dir, "cert.json"), "--" + signedexport.PinFlag + "="})
+	if err := verify.Execute(); err == nil || !strings.Contains(err.Error(), "requires a nonempty pin") {
+		t.Fatalf("verify empty pin: %v", err)
+	}
+	generate := coverageCertGenerateCmd()
+	if err := generate.ParseFlags([]string{"--" + signedexport.KeyFlag + "="}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCoverageCertGenerate(generate, coverageCertGenerateOptions{}); err == nil || !strings.Contains(err.Error(), "requires a key file") {
+		t.Fatalf("generate empty key: %v", err)
+	}
+}

@@ -170,6 +170,11 @@ func (k *Keystore) LoadSigningKey(name string) (SigningKey, error) {
 	return key, nil
 }
 
+// testPauseAgentAbsence runs only from tests, after a missing public key was
+// not yet explained by a publication and before that absence is trusted.
+// It lets a test move the agent directory between those two observations.
+var testPauseAgentAbsence func(*Keystore, string)
+
 // readAgentKey reads an agent's own key and its partner as one. Regenerating a
 // key swaps the whole directory, so a partner looked up during the swap could
 // seem not to exist. A result counts only if the agent's Ed25519 key was there
@@ -192,6 +197,9 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 				continue
 			}
 			if missing {
+				if testPauseAgentAbsence != nil {
+					testPauseAgentAbsence(k, name)
+				}
 				if dirErr := k.checkAgentDirs(name); dirErr != nil {
 					if absentUnderfoot(dirErr) {
 						continue
@@ -203,6 +211,20 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 					return k.damagedKey(name, keyErr)
 				}
 				if !hasKey {
+					// The two looks above can straddle a directory rename. Absence
+					// is decided again under the publication lock, which the
+					// renamer holds for the whole swap. A symlink is still damage
+					// from checkAgentDirs and never reaches this branch.
+					absent, absentErr := k.confirmNoAgentKey(name)
+					if errors.Is(absentErr, errConcurrentPublication) || absentUnderfoot(absentErr) {
+						continue
+					}
+					if absentErr != nil {
+						return k.damagedKey(name, absentErr)
+					}
+					if !absent {
+						continue
+					}
 					return err // no such agent here, so the trusted keys may have it
 				}
 				if k.agentBackupPending(name) {
@@ -283,6 +305,42 @@ func (k *Keystore) checkAgentDirs(name string) error {
 		}
 	}
 	return nil
+}
+
+// confirmNoAgentKey reports whether name has no key files of its own. It holds
+// the same lock as publication, so a rename cannot hide the directory between
+// the caller's earlier look and this one.
+func (k *Keystore) confirmNoAgentKey(name string) (bool, error) {
+	if k.agentBackupPending(name) {
+		return false, errConcurrentPublication
+	}
+	parent := filepath.Dir(k.agentDir(name))
+	info, err := os.Lstat(parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("agent directory containment check: %q is not a real directory", parent)
+	}
+	var absent bool
+	lockErr := withAgentLock(filepath.Join(parent, agentLockPrefix+name), func() error {
+		if k.agentBackupPending(name) {
+			return errConcurrentPublication
+		}
+		if dirErr := k.checkAgentDirs(name); dirErr != nil && !absentUnderfoot(dirErr) {
+			return dirErr
+		}
+		has, err := anyKeyFileIn(k.agentDir(name))
+		if err != nil {
+			return err
+		}
+		absent = !has
+		return nil
+	})
+	return absent, lockErr
 }
 
 // absentUnderfoot reports a directory that vanished between the stat and the

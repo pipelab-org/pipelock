@@ -5,6 +5,9 @@ package assess
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -346,5 +349,55 @@ func TestAssessVerify_RequiresTheMLDSASignatureOfASignerThatHasOne(t *testing.T)
 	}
 	if code, err := runAssessVerifyAttestation(runDir, agentName, keystoreDir); code == 0 || err == nil {
 		t.Fatalf("exit %d, %v; want a failure", code, err)
+	}
+}
+
+func TestAssessVerifyAttestationRejectsCompanionAfterBundleVerifies(t *testing.T) {
+	runDir := setupCompletedRun(t)
+	keystoreDir, agentName := generateTestKeys(t)
+	ks := signing.NewKeystore(keystoreDir)
+	if _, err := ks.AddPartner(agentName); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAssessFinalize(runDir, assessFinalizeOpts{HasAssess: true, Attestation: true, Agent: agentName, KeystoreDir: keystoreDir}); err != nil {
+		t.Fatal(err)
+	}
+	companion := filepath.Join(runDir, "attestation.json"+signing.SigExtension+signing.PartnerSigExtension)
+	original, err := os.ReadFile(companion) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := append([]byte(nil), original...)
+	damaged[0] ^= 0x01
+	if err := os.WriteFile(companion, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(runDir, "manifest.json")
+	manifestBytes, err := os.ReadFile(manifestPath) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest AssessManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(damaged)
+	manifest.Artifacts["attestation.json"+signing.SigExtension+signing.PartnerSigExtension] = hex.EncodeToString(sum[:])
+	rewritten, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, append(rewritten, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.SignFile(agentName, manifestPath, ""); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runAssessVerify(runDir, agentName, keystoreDir); code != 0 || err != nil {
+		t.Fatalf("bundle verify exit %d, %v; the manifest companion was re-signed", code, err)
+	}
+	code, err := runAssessVerifyAttestation(runDir, agentName, keystoreDir)
+	if code != verifyExitBadSignature || err == nil {
+		t.Fatalf("attestation exit %d, %v; want %d", code, err, verifyExitBadSignature)
 	}
 }

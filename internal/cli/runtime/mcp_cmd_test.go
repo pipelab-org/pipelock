@@ -20,6 +20,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -380,6 +381,68 @@ func TestMCPProxyCmdBuildsAdaptiveResetAuthority(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "MCP reset authority target=") {
 		t.Fatalf("adaptive reset binding was not reported:\n%s", output.String())
+	}
+
+	mldsaPath := filepath.Join(dir, "authority.mldsa.pub")
+	pin, err := pqsig.GenerateKeyFile(filepath.Join(dir, "authority.mldsa.json"), "mcp-reset-authority")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mldsaPath, []byte(pin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinned := mcpProxyCmd()
+	pinned.SilenceUsage = true
+	pinned.SetArgs([]string{
+		"--adaptive-reset-file", filepath.Join(dir, "reset-pinned"),
+		"--adaptive-reset-authority-public-key-file", keyPath,
+		"--adaptive-reset-authority-mldsa-public-key-file", mldsaPath,
+		"--adaptive-reset-target", "mcp://api.vendor.example",
+		"--", "true",
+	})
+	output.Reset()
+	pinned.SetOut(&output)
+	pinned.SetErr(&output)
+	if err := pinned.Execute(); err != nil {
+		t.Fatalf("valid ML-DSA pin: %v\n%s", err, output.String())
+	}
+	if !strings.Contains(output.String(), "MCP reset authority target=") {
+		t.Fatalf("pinned adaptive reset was not reported:\n%s", output.String())
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "unreadable", path: filepath.Join(dir, "missing-mldsa.pub")},
+		{name: "malformed", path: filepath.Join(dir, "bad-mldsa.pub")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "malformed" {
+				if err := os.WriteFile(tc.path, []byte("not-a-key\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := mcpProxyCmd()
+			cmd.SilenceUsage = true
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetErr(&buf)
+			cmd.SetArgs([]string{
+				"--adaptive-reset-file", filepath.Join(dir, "reset-bad"),
+				"--adaptive-reset-authority-public-key-file", keyPath,
+				"--adaptive-reset-authority-mldsa-public-key-file", tc.path,
+				"--adaptive-reset-target", "mcp://api.vendor.example",
+				"--", "true",
+			})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), "load adaptive reset authority ML-DSA public key") {
+				t.Fatalf("err = %v, want the ML-DSA load error", err)
+			}
+			if strings.Contains(buf.String(), "MCP reset authority target=") {
+				t.Fatalf("startup continued after the key error:\n%s", buf.String())
+			}
+		})
 	}
 }
 

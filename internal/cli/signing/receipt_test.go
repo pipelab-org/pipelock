@@ -352,6 +352,54 @@ func TestVerifyReceiptCmd_PostureMLDSA(t *testing.T) {
 	})
 }
 
+func TestVerifyReceiptPinFlagRejections(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	posturePath := filepath.Join(t.TempDir(), "posture.json")
+	if err := os.WriteFile(posturePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := hex.EncodeToString(pub)
+	standalone := filepath.Join(t.TempDir(), "receipt.json")
+	if err := os.WriteFile(standalone, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "explicit empty pin", args: []string{standalone, "--mldsa-public-key="}},
+		{name: "pin without supported mode", args: []string{standalone, "--mldsa-public-key", "00"}},
+		{name: "posture on standalone input", args: []string{standalone, "--posture", posturePath, "--mldsa-public-key", "00"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runVerifyReceipt(t, tc.args...)
+			if cliutil.ExitCodeOf(err) != cliutil.ExitConfig {
+				t.Fatalf("exit %d, err %v, want configuration error\n%s", cliutil.ExitCodeOf(err), err, out)
+			}
+			if strings.Contains(out, "Chain integrity") || strings.Contains(out, "VALID PREFIX") {
+				t.Fatalf("rejection printed a verification result:\n%s", out)
+			}
+		})
+	}
+	out, err := runVerifyReceipt(t, "--chain", dir, "--key", key, "--posture", posturePath, "--posture-key", key)
+	if err != nil {
+		t.Fatalf("pinned-mode control without an ML-DSA pin failed: %v\n%s", err, out)
+	}
+}
+
 func TestVerifyReceiptCmd_AllowUnpinnedValidReceipt(t *testing.T) {
 	t.Parallel()
 

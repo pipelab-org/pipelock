@@ -119,6 +119,43 @@ func TestReadDuringDirectoryRenameDoesNotReportDamage(t *testing.T) {
 	t.Logf("ResolveVerifyKey calls during portable swap: %d stable %d", calls, stable)
 }
 
+func TestResolveVerifyKeyDoesNotUseTrustedKeyWhileDirectoryIsRenamed(t *testing.T) {
+	ks := NewKeystore(t.TempDir())
+	own, err := ks.GenerateAgentWithPartner(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spare := NewKeystore(t.TempDir())
+	if _, err := spare.GenerateAgent(testSigner); err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.TrustKey(testSigner, spare.PublicKeyPath(testSigner)); err != nil {
+		t.Fatal(err)
+	}
+	trusted, err := spare.LoadPublicKey(testSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPauseAgentAbsence = func(k *Keystore, name string) {
+		backup := k.agentBackupDir(name)
+		if _, statErr := os.Lstat(backup); statErr == nil {
+			return
+		}
+		if renameErr := os.Rename(k.agentDir(name), backup); renameErr != nil {
+			t.Errorf("move agent directory aside: %v", renameErr)
+		}
+	}
+	t.Cleanup(func() { testPauseAgentAbsence = nil })
+
+	key, err := ks.ResolveVerifyKey(testSigner)
+	if err == nil && (key.Partner == nil || key.Ed25519.Equal(trusted) || !key.Ed25519.Equal(own)) {
+		t.Fatalf("verification selected a trusted or partial key during the rename: %+v", key)
+	}
+	if err != nil && !strings.Contains(err.Error(), "kept changing") {
+		t.Fatal(err)
+	}
+}
+
 func TestKeystoreRootSymlinkStillGenerates(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("os.Symlink on Windows requires SeCreateSymbolicLinkPrivilege which non-admin shells lack")

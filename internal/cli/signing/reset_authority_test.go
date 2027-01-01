@@ -459,6 +459,28 @@ func TestResetMintAndInspectWithTwoSignatures(t *testing.T) {
 	if _, err := run(resetInspectCmd(), "--file", one, "--public-key-file", public, "--mldsa-public-key-file", ""); err == nil {
 		t.Fatal("an empty ML-DSA key flag skipped the check it asked for")
 	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "missing", path: filepath.Join(dir, "missing-mldsa.pub")},
+		{name: "malformed", path: filepath.Join(dir, "malformed-mldsa.pub")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "malformed" {
+				if err := os.WriteFile(tc.path, []byte("not-a-key\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := run(resetInspectCmd(), "--file", both, "--public-key-file", public, "--mldsa-public-key-file", tc.path)
+			if err == nil || !strings.Contains(err.Error(), "load --mldsa-public-key-file") {
+				t.Fatalf("inspect %s: %v", tc.name, err)
+			}
+			if strings.Contains(out, "MCP reset delegation verified") {
+				t.Fatalf("inspect %s printed success:\n%s", tc.name, out)
+			}
+		})
+	}
 	if _, err := mint("empty", "--mldsa-key", ""); err == nil {
 		t.Fatal("an empty ML-DSA key flag minted with one signature")
 	}
