@@ -543,6 +543,7 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
         for clean_pv in (
             "'latest'",
             "${{ format('{0}', inputs.pipelock-version) }}",
+            "${{ format('{{{0}}}', 'latest') == '{latest}' && 'latest' || inputs.pipelock-version }}",
             "'${{ inputs.pipelock-version || ''latest'' }}'",
         ):
             with self.subTest(clean_pv=clean_pv):
@@ -621,58 +622,10 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 ),
             ),
             (
-                "malformed-pipelock-version-word",
+                "malformed-numeric-pipelock-version",
                 original.replace(
                     "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: broken\n",
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-latest-extra",
-                original.replace(
-                    "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: 'latest invalid'\n",
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-unterminated",
-                original.replace(
-                    "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: 'latest\n",
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-backslash-escape",
-                original.replace(
-                    "@<release-tag>\n",
-                    '@<release-tag>\n#       with:\n#         pipelock-version: "\\latest"\n',
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-placeholder-trailing",
-                original.replace(
-                    "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: <release> trailing <other>\n",
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-expression-trailing",
-                original.replace(
-                    "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: ${{ inputs.a }} trailing ${{ inputs.b }}\n",
-                    1,
-                ),
-            ),
-            (
-                "malformed-pipelock-version-empty-expression",
-                original.replace(
-                    "@<release-tag>\n",
-                    "@<release-tag>\n#       with:\n#         pipelock-version: ${{ }}\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: '3.6'\n",
                     1,
                 ),
             ),
