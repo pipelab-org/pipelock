@@ -127,10 +127,14 @@ func (k *Keystore) LoadTrustedVerifyKey(name string) (VerifyKey, error) {
 
 func (k *Keystore) loadTrustedVerifyKey(name string) (VerifyKey, error) {
 	var key VerifyKey
-	var err error
-	if key.Ed25519, err = k.LoadTrustedKey(name); err == nil {
-		key.Partner, err = k.loadPartnerPublic(k.trustedPartnerPath(name))
-	}
+	err := k.withTrustedRecord(name, func() error {
+		var loadErr error
+		if key.Ed25519, loadErr = k.loadTrustedEd25519(name); loadErr != nil {
+			return loadErr
+		}
+		key.Partner, loadErr = k.loadPartnerPublic(k.trustedPartnerPath(name))
+		return loadErr
+	})
 	return key, err
 }
 
@@ -529,8 +533,9 @@ func (k *Keystore) trustedPartnerPath(name string) string {
 
 // TrustKeys trusts an agent's Ed25519 key together with its ML-DSA-87 partner.
 // From then on, both signatures are required from that agent. Both files are
-// checked before anything is written, and the partner is written first, so a
-// failure can never leave the agent trusted on its Ed25519 key alone.
+// checked before anything is written. The two pins are published as one
+// transaction: readers take the same per-name lock, and a failed publication
+// leaves the previous pair in place.
 func (k *Keystore) TrustKeys(name, publicKeyPath, partnerPath string) error {
 	if err := ValidateAgentName(name); err != nil {
 		return err
@@ -554,16 +559,211 @@ func (k *Keystore) TrustKeys(name, publicKeyPath, partnerPath string) error {
 		return fmt.Errorf("invalid ML-DSA public key file: %w", err)
 	}
 	dir := filepath.Join(k.baseDir, trustedSubdir)
+	if err := k.prepareTrustedDir(dir); err != nil {
+		return err
+	}
+	encoded := []byte(pqsig.EncodePublicKey(partner) + "\n")
+	return k.withTrustedRecord(name, func() error {
+		return k.publishTrustedPair(name, edData, encoded)
+	})
+}
+
+// prepareTrustedDir creates trusted_keys and refuses a symlink. A symlinked
+// directory would let a later rename publish pins outside the keystore.
+func (k *Keystore) prepareTrustedDir(dir string) error {
 	if err := os.MkdirAll(dir, dirPermission); err != nil {
 		return fmt.Errorf("creating trusted keys directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("creating trusted keys directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("trusted keys directory %q is not a real directory", dir)
 	}
 	if err := k.validateContainment(dir); err != nil {
 		return fmt.Errorf("trusted keys directory containment check: %w", err)
 	}
-	if err := atomicWrite(k.trustedPartnerPath(name), []byte(pqsig.EncodePublicKey(partner)+"\n"), 0o600); err != nil {
+	return nil
+}
+
+// withTrustedRecord serializes readers and writers of one trusted name. The
+// lock is the same advisory lock agent publication uses. An unfinished pair
+// publication is recovered before the critical section sees the files.
+func (k *Keystore) withTrustedRecord(name string, fn func() error) error {
+	if err := ValidateAgentName(name); err != nil {
+		return err
+	}
+	dir := filepath.Join(k.baseDir, trustedSubdir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("trusted keys directory %q is not a real directory", dir)
+	}
+	if err := k.validateContainment(dir); err != nil {
+		return fmt.Errorf("trusted keys directory containment check: %w", err)
+	}
+	return withAgentLock(filepath.Join(dir, agentLockPrefix+name), func() error {
+		if err := k.recoverTrustedFiles(name); err != nil {
+			return err
+		}
+		return fn()
+	})
+}
+
+func (k *Keystore) trustedBackupPath(name, suffix string) string {
+	// The extra suffix keeps the backup from ending in ".pub". ListTrusted
+	// treats every such file as a trusted agent.
+	return filepath.Join(k.baseDir, trustedSubdir, agentBackupPrefix+name+suffix+".bak")
+}
+
+func (k *Keystore) publishTrustedPair(name string, edData, partner []byte) error {
+	dir := filepath.Join(k.baseDir, trustedSubdir)
+	stage := filepath.Join(dir, agentStagePrefix+name)
+	if err := os.RemoveAll(stage); err != nil {
+		return fmt.Errorf("removing stale trusted pair stage: %w", err)
+	}
+	if err := os.Mkdir(stage, dirPermission); err != nil {
+		return fmt.Errorf("creating trusted pair stage: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	if err := k.validateContainment(stage); err != nil {
+		return fmt.Errorf("trusted pair stage containment check: %w", err)
+	}
+	write := k.writeTrustedPair
+	if write == nil {
+		write = writeTrustedPairFiles
+	}
+	if err := write(stage, edData, partner); err != nil {
+		return err
+	}
+	edPath := k.trustedKeyPath(name)
+	partnerPath := k.trustedPartnerPath(name)
+	// Move both published pins aside before either new pin is installed. A
+	// crash then recovers the previous pair instead of one new pin beside one
+	// old pin.
+	if err := k.moveTrustedAside(edPath, k.trustedBackupPath(name, trustedPubSuffix)); err != nil {
+		return err
+	}
+	if err := k.moveTrustedAside(partnerPath, k.trustedBackupPath(name, trustedPartnerSuffix)); err != nil {
+		if restoreErr := k.recoverTrustedFiles(name); restoreErr != nil {
+			return fmt.Errorf("saving previous trusted pair: %w", errors.Join(err, restoreErr))
+		}
+		return err
+	}
+	if err := os.Rename(filepath.Join(stage, publicKeyFile), edPath); err != nil {
+		if restoreErr := k.recoverTrustedFiles(name); restoreErr != nil {
+			return fmt.Errorf("publishing trusted Ed25519 key: %w", errors.Join(err, restoreErr))
+		}
+		return fmt.Errorf("publishing trusted Ed25519 key: %w", err)
+	}
+	if err := os.Rename(filepath.Join(stage, partnerPublicFile), partnerPath); err != nil {
+		if restoreErr := k.recoverTrustedFiles(name); restoreErr != nil {
+			return fmt.Errorf("publishing trusted ML-DSA key: %w", errors.Join(err, restoreErr))
+		}
+		return fmt.Errorf("publishing trusted ML-DSA key: %w", err)
+	}
+	// Both pins are already the new pair. Removing the backups can fail without
+	// changing that; the next locked read drops a coherent pair's backups.
+	_ = os.Remove(k.trustedBackupPath(name, trustedPubSuffix))
+	_ = os.Remove(k.trustedBackupPath(name, trustedPartnerSuffix))
+	return nil
+}
+
+func writeTrustedPairFiles(dir string, ed25519Public, partnerPublic []byte) error {
+	if err := atomicWrite(filepath.Join(dir, publicKeyFile), ed25519Public, 0o600); err != nil {
+		return fmt.Errorf("saving Ed25519 public key: %w", err)
+	}
+	if err := atomicWrite(filepath.Join(dir, partnerPublicFile), partnerPublic, 0o600); err != nil {
 		return fmt.Errorf("saving ML-DSA public key: %w", err)
 	}
-	return atomicWrite(k.trustedKeyPath(name), edData, 0o600)
+	return nil
+}
+
+func (k *Keystore) moveTrustedAside(path, backup string) error {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := k.validateContainment(path); err != nil {
+		return err
+	}
+	if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing stale trusted pair backup: %w", err)
+	}
+	if err := os.Rename(path, backup); err != nil {
+		return fmt.Errorf("backing up trusted key: %w", err)
+	}
+	return nil
+}
+
+// recoverTrustedFiles finishes or undoes a pair publication. A coherent pair
+// of final files means the publication landed, so the backups are dropped.
+// Anything else is restored from the backups.
+func (k *Keystore) recoverTrustedFiles(name string) error {
+	edPath := k.trustedKeyPath(name)
+	partnerPath := k.trustedPartnerPath(name)
+	edBackup := k.trustedBackupPath(name, trustedPubSuffix)
+	partnerBackup := k.trustedBackupPath(name, trustedPartnerSuffix)
+	_, edErr := os.Lstat(edBackup)
+	_, partnerErr := os.Lstat(partnerBackup)
+	edBackupExists := edErr == nil
+	partnerBackupExists := partnerErr == nil
+	if !edBackupExists && !partnerBackupExists {
+		if edErr != nil && !errors.Is(edErr, os.ErrNotExist) {
+			return edErr
+		}
+		if partnerErr != nil && !errors.Is(partnerErr, os.ErrNotExist) {
+			return partnerErr
+		}
+		return nil
+	}
+	if trustedFilesCoherent(edPath, partnerPath) {
+		if err := os.Remove(edBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing committed trusted Ed25519 backup: %w", err)
+		}
+		if err := os.Remove(partnerBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing committed trusted ML-DSA backup: %w", err)
+		}
+		return nil
+	}
+	if err := restoreTrustedFile(edBackup, edPath); err != nil {
+		return err
+	}
+	return restoreTrustedFile(partnerBackup, partnerPath)
+}
+
+func trustedFilesCoherent(edPath, partnerPath string) bool {
+	if _, err := LoadPublicKeyFile(edPath); err != nil {
+		return false
+	}
+	data, err := securefile.Read(partnerPath, securefile.Options{
+		MaxBytes:        pqsig.MaxFileBytes,
+		DisallowedPerms: securefile.DisallowGroupOrWorldWrite,
+	})
+	if err != nil {
+		return false
+	}
+	_, err = pqsig.ParsePublicKey(string(data))
+	return err == nil
+}
+
+func restoreTrustedFile(backup, final string) error {
+	if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := os.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing partial trusted key: %w", err)
+	}
+	if err := os.Rename(backup, final); err != nil {
+		return fmt.Errorf("restoring trusted key: %w", err)
+	}
+	return nil
 }
 
 // SignFile signs a file as an agent. See [SigningKey.SignFile].

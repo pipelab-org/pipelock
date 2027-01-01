@@ -37,8 +37,9 @@ var agentNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 
 // Keystore manages Ed25519 keys on disk under a base directory.
 type Keystore struct {
-	baseDir        string
-	writeAgentPair func(string, ed25519.PublicKey, ed25519.PrivateKey) error
+	baseDir          string
+	writeAgentPair   func(string, ed25519.PublicKey, ed25519.PrivateKey) error
+	writeTrustedPair func(dir string, ed25519Public, partnerPublic []byte) error
 }
 
 // NewKeystore creates a Keystore rooted at baseDir.
@@ -421,22 +422,28 @@ func (k *Keystore) TrustKey(name, pubKeyPath string) error {
 	}
 
 	dir := filepath.Join(k.baseDir, trustedSubdir)
-	if err := os.MkdirAll(dir, dirPermission); err != nil {
-		return fmt.Errorf("creating trusted keys directory: %w", err)
+	if err := k.prepareTrustedDir(dir); err != nil {
+		return err
 	}
-	if err := k.validateContainment(dir); err != nil {
-		return fmt.Errorf("trusted keys directory containment check: %w", err)
-	}
-
-	dest := k.trustedKeyPath(name)
-	return atomicWrite(dest, data, 0o600)
+	return k.withTrustedRecord(name, func() error {
+		return atomicWrite(k.trustedKeyPath(name), data, 0o600)
+	})
 }
 
 // LoadTrustedKey loads a trusted agent's public key.
 func (k *Keystore) LoadTrustedKey(name string) (ed25519.PublicKey, error) {
-	if err := ValidateAgentName(name); err != nil {
-		return nil, err
-	}
+	var pub ed25519.PublicKey
+	err := k.withTrustedRecord(name, func() error {
+		var loadErr error
+		pub, loadErr = k.loadTrustedEd25519(name)
+		return loadErr
+	})
+	return pub, err
+}
+
+// loadTrustedEd25519 reads trusted_keys/<name>.pub. The caller holds the
+// per-name lock and has already recovered an unfinished pair publication.
+func (k *Keystore) loadTrustedEd25519(name string) (ed25519.PublicKey, error) {
 	path := k.trustedKeyPath(name)
 	if err := k.validateContainment(path); err != nil {
 		return nil, fmt.Errorf("trusted key containment check: %w", err)

@@ -6,6 +6,7 @@ package signing
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -119,6 +120,9 @@ func TestReadDuringDirectoryRenameDoesNotReportDamage(t *testing.T) {
 }
 
 func TestKeystoreRootSymlinkStillGenerates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Symlink on Windows requires SeCreateSymbolicLinkPrivilege which non-admin shells lack")
+	}
 	realDir := t.TempDir()
 	link := filepath.Join(t.TempDir(), "pipelock")
 	if err := os.Symlink(realDir, link); err != nil {

@@ -6,6 +6,7 @@ package signedexport
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
@@ -56,7 +57,10 @@ func (k Kind) LoadSigner(path string) (*pqsig.PrivateKey, error) {
 // Write signs the exact data before publishing it. Each file is published
 // atomically. A reader racing a replacement can see a mismatched pair and must
 // reject it. Writers should use distinct paths for exports they want to retain.
+// The companion path is the cleaned export path plus the extension, the same
+// path OutputPaths reports to alias checks.
 func (k Kind) Write(path string, data []byte, key *pqsig.PrivateKey) error {
+	path = normalizedExportPath(path)
 	if key != nil {
 		if err := k.writeCompanion(path, data, key); err != nil {
 			return err
@@ -81,12 +85,34 @@ func (k Kind) writeCompanion(path string, data []byte, key *pqsig.PrivateKey) er
 }
 
 // OutputPaths lists files a command may overwrite for its output alias check.
+// A trailing separator is cleaned before the companion extension is added, so
+// the path checked here is the path Write publishes.
 func OutputPaths(path string, companion bool) map[string]string {
-	paths := map[string]string{"export": path}
+	paths := map[string]string{"export": normalizedExportPath(path)}
 	if companion {
-		paths["ML-DSA companion"] = path + pqsig.Extension
+		paths["ML-DSA companion"] = companionExportPath(path)
 	}
 	return paths
+}
+
+// normalizedExportPath is the path writers open. Empty stays empty so an
+// optional output is still ignored by alias checks.
+func normalizedExportPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+// companionExportPath is the detached signature path for path. Callers that
+// clean the export and then append the extension, and callers that append
+// first, otherwise name different files.
+func companionExportPath(path string) string {
+	path = normalizedExportPath(path)
+	if path == "" {
+		return ""
+	}
+	return path + pqsig.Extension
 }
 
 // Verify checks the companion against bytes already read by the classical
@@ -99,7 +125,7 @@ func (k Kind) Verify(path string, data []byte, pin string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid ML-DSA pin: %w", err)
 	}
-	companion, err := securefile.Read(path+pqsig.Extension, securefile.Options{MaxBytes: pqsig.MaxFileBytes})
+	companion, err := securefile.Read(companionExportPath(path), securefile.Options{MaxBytes: pqsig.MaxFileBytes})
 	if err != nil {
 		return "", fmt.Errorf("read required ML-DSA companion: %w", err)
 	}
