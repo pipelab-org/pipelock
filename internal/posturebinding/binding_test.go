@@ -180,7 +180,7 @@ func TestLoadFileValidContainmentCapsuleStillBinds(t *testing.T) {
 	if result.HasAnchoredContainmentAttestation() {
 		t.Fatal("ordinary LoadFile result reported an anchored containment attestation")
 	}
-	anchored, err := loadFile(path, capsuleSignerKey(t, capsule))
+	anchored, err := loadFile(path, capsuleSignerKey(t, capsule), "")
 	if err != nil {
 		t.Fatalf("loadFile with pinned signer: %v", err)
 	}

@@ -1612,6 +1612,7 @@ Key-free evidence capture:
 					ReceiptSigningEnabled:      cfg.FlightRecorder.SigningKeyPath != "",
 					RequireContainmentEvidence: cfg.FlightRecorder.RequireContainmentEvidence,
 					PinnedPostureSignerKey:     cfg.FlightRecorder.PostureSignerPublicKey,
+					PinnedPostureMLDSAKey:      cfg.FlightRecorder.PostureSignerMLDSAKey,
 					Stderr:                     cmd.ErrOrStderr(),
 				})
 				if bindErr != nil {

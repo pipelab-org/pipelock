@@ -56,8 +56,11 @@ during an overwrite and will refuse it when a pin is supplied. Use a distinct
 output path for each export you want to keep, or copy both files after the
 producer returns successfully.
 
-The companion check is available in the Pipelock commands above. Conductor
-fleet comparison and the runtime receipt posture binding still check
-Ed25519. The standalone `pipelock-verifier` and the Python, Rust, TypeScript
+`pipelock conductor fleet compare` takes the same `--mldsa-public-key` for its
+report. At startup, the receipt recorder checks its containment proof against
+`flight_recorder.posture_signer_mldsa_public_key` when that is set. It needs
+`require_containment_evidence: true`.
+
+The companion check is available in the Pipelock commands above. The standalone `pipelock-verifier` and the Python, Rust, TypeScript
 and WASM receipt readers do not check these export companions. A receipt's
 signed reference to a posture capsule does not check the capsule's companion.
