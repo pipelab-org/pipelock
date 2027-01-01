@@ -3880,7 +3880,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	sentOnly, _ := ctx.Value(headerDLPSentOnlyKey{}).(bool)
 	sent := sentRequestHeaders(headers, sentMethod, reverse)
 	matchedHeaders := map[string]struct{}{}
-	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
+	// source is the name reported for a finding. It differs from headerName,
+	// which decides credential audience, when the name itself is matched text.
+	addMatchesFrom := func(source, headerName, value string, matches []scanner.TextDLPMatch) {
 		matches, allows := sc.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, requestMethod)
 		audienceAllows = append(audienceAllows, allows...)
 		filtered := filterBodyDLPMatches(matches, target, suppress, disabled, func(match scanner.TextDLPMatch, reason string) {
@@ -3890,7 +3892,10 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			return
 		}
 		allMatches = append(allMatches, filtered...)
-		matchedHeaders[headerName] = struct{}{}
+		matchedHeaders[source] = struct{}{}
+	}
+	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
+		addMatchesFrom(headerName, headerName, value, matches)
 	}
 
 	// Select full scans by operator policy. Other forwarded values retain core DLP.
@@ -3943,8 +3948,10 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		}
 	}
 
-	// Unselected headers receive per-value core inspection only: no header-name,
-	// name+value, or joined representations enter the full pipeline here.
+	// Unselected headers receive core inspection only: no name+value or joined
+	// representations enter the full pipeline here. The name is inspected too
+	// when the client chose it. In "all" mode an unselected name is one the
+	// operator listed in ignore_headers.
 	unselectedNames := make([]string, 0, len(headers))
 	unselectedHeaders := make(map[string][]string, len(headers))
 	for name, values := range headers {
@@ -3962,6 +3969,15 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	}
 	sort.Strings(unselectedNames)
 	for _, canonical := range unselectedNames {
+		source := canonical
+		if _, fixed := commonRequestHeaderNames[canonical]; !fixed && bodyCfg.HeaderMode != config.HeaderModeAll {
+			nameResult := sc.ScanTextForCoreDLP(ctx, scanner.HeaderNameForDLP(canonical))
+			observed.text(nameResult)
+			addMatchesFrom(matchedHeaderName, canonical, canonical, nameResult.Matches)
+			if !nameResult.Clean {
+				source = matchedHeaderName
+			}
+		}
 		values := unselectedHeaders[canonical]
 		for _, value := range values {
 			scanVal := headerValueForDLP(canonical, value, target, len(values))
@@ -3971,7 +3987,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			}
 			coreResult := sc.ScanTextForCoreDLP(ctx, scanVal)
 			observed.text(coreResult)
-			addMatches(canonical, scanVal, coreResult.Matches)
+			addMatchesFrom(source, canonical, scanVal, coreResult.Matches)
 		}
 	}
 
@@ -3993,6 +4009,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	scrubbed := false
 	for _, name := range headerNames {
 		values := headersToScan[name]
+		source := name
 		// In "all" mode, scan header names too (catches exfil via custom
 		// header names like X-AKIA1234). No noisy prefix skip: agents
 		// (unlike browsers) control all header names, including Sec-*.
@@ -4000,7 +4017,12 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			readName := scanner.HeaderNameForDLP(name)
 			result := sc.ScanTextForDLP(ctx, readName)
 			observed.text(result)
-			addMatches(name, readName, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
+			// A value finding can also report this name. Withhold it
+			// even when the name's own match is informational.
+			if !result.Clean || len(result.InformationalMatches) > 0 {
+				source = matchedHeaderName
+			}
+			addMatchesFrom(matchedHeaderName, name, readName, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
 			// Include header name in joined scan to catch secrets split
 			// across the name:value boundary (e.g., X-AKIA1234: EXAMPLE).
 			joinedValues = append(joinedValues, joinedHeaderValue{readName, readName})
@@ -4021,14 +4043,21 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			scrubbed = scrubbed || joinedVal != scanVal
 			result := sc.ScanTextForDLP(ctx, scanVal)
 			observed.text(result)
-			addMatches(name, scanVal, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
+			addMatchesFrom(source, name, scanVal, requestPolicyDLPMatches(result, bodyCfg.PatternActions))
 			// In "all" mode, scan name+value concatenation to catch secrets
 			// split across the header name:value boundary.
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
 				pairName, pairValue := scanner.HeaderPairForDLP(name, scanVal)
 				combinedResult := sc.ScanTextForDLP(ctx, pairName+pairValue)
 				observed.text(combinedResult)
-				addMatches(name, scanVal, requestPolicyDLPMatches(combinedResult, bodyCfg.PatternActions))
+				if matches := requestPolicyDLPMatches(combinedResult, bodyCfg.PatternActions); len(matches) > 0 {
+					// A clean value means the name supplied part of the match.
+					combinedSource := source
+					if len(requestPolicyDLPMatches(result, bodyCfg.PatternActions)) == 0 {
+						combinedSource = matchedHeaderName
+					}
+					addMatchesFrom(combinedSource, name, scanVal, matches)
+				}
 			}
 		}
 	}
@@ -4091,6 +4120,23 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(allMatches, target, "header"),
 	}
 }
+
+// commonRequestHeaderNames are fixed names ordinary clients send. A fixed name
+// carries no client-chosen text, so scanning it on every request finds nothing.
+// Leaving a name out costs one short scan and never skips a check.
+var commonRequestHeaderNames = map[string]struct{}{
+	"Accept": {}, "Accept-Language": {}, "Authorization": {}, "Cache-Control": {}, "Content-Encoding": {},
+	"Content-Type": {}, "Cookie": {}, "Dnt": {}, "Idempotency-Key": {}, "If-Match": {},
+	"If-Modified-Since": {}, "If-None-Match": {}, "Origin": {}, "Pragma": {}, "Priority": {},
+	"Range": {}, "Referer": {}, "Sec-Ch-Ua": {}, "Sec-Ch-Ua-Mobile": {}, "Sec-Ch-Ua-Platform": {},
+	"Sec-Fetch-Dest": {}, "Sec-Fetch-Mode": {}, "Sec-Fetch-Site": {}, "Sec-Fetch-User": {},
+	"Traceparent": {}, "Tracestate": {}, "Upgrade": {}, "Upgrade-Insecure-Requests": {}, "User-Agent": {},
+	"X-Request-Id": {}, "X-Requested-With": {},
+}
+
+// matchedHeaderName reports a finding in a header's name without repeating the
+// name, which is the matched text.
+const matchedHeaderName = "(header name)"
 
 func headerDLPMatchSource(headers map[string]struct{}) string {
 	switch len(headers) {

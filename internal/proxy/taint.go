@@ -668,7 +668,7 @@ func forwardRequestTaskAction(req *http.Request, body []byte) session.TaskAction
 	}
 	_, _ = h.Write([]byte("\r\n"))
 	_, _ = h.Write(body)
-	return session.TaskAction{Method: req.Method, Destination: req.URL.String(), Digest: hex.EncodeToString(h.Sum(nil))}
+	return session.TaskAction{Method: outboundRequestMethod(req), Destination: req.URL.String(), Digest: hex.EncodeToString(h.Sum(nil))}
 }
 
 func (p *Proxy) resolveForwardTaskApproval(task forwardTaskAction) (string, string) {
@@ -726,6 +726,15 @@ func httpAfterHostileActionRef(action session.ActionClass, method string, parsed
 		host,
 		requestURI,
 	)
+}
+
+// recordedHTTPAuthorityRef omits the optional envelope reference when its
+// method was withheld. The signature still covers the exact wire method.
+func recordedHTTPAuthorityRef(r *http.Request, decision taintDecision) string {
+	if held := heldMethod(r); held != nil && !held.cleared {
+		return ""
+	}
+	return decision.ActionRef
 }
 
 func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {

@@ -296,9 +296,15 @@ func TestHeaderCoreOnlyRepresentations(t *testing.T) {
 		name := http.CanonicalHeaderKey("X-" + key)
 		cfg.RequestBodyScanning.IgnoreHeaders = []string{"X-Part-A", "X-Part-B", name}
 		sc := scanner.MustNew(cfg)
-		h := http.Header{"X-Part-A": {key[:10]}, "X-Part-B": {key[10:]}, name: {"ordinary"}}
+		h := http.Header{"X-Part-A": {key[:10]}, "X-Part-B": {key[10:]}}
 		if got := scanRequestHeaders(t.Context(), h, cfg, sc); got != nil {
-			t.Fatalf("%s core-only selection scanned names or joined values: %+v", mode, got)
+			t.Fatalf("%s core-only selection scanned joined values: %+v", mode, got)
+		}
+		// ignore_headers names are operator text, so "all" mode does not scan
+		// them. "sensitive" mode has no ignore list and the client chose the name.
+		got := scanRequestHeaders(t.Context(), http.Header{name: {"ordinary"}}, cfg, sc)
+		if found := got != nil; found != (mode == config.HeaderModeSensitive) {
+			t.Fatalf("%s header name finding = %+v", mode, got)
 		}
 		sc.Close()
 	}

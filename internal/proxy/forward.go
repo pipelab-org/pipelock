@@ -1436,7 +1436,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	activity := beginDecision(r.Context(), TransportForward)
 	defer activity.finishResponse(w.Header())
 	taintIngress := captureHTTPTaintIngress(r)
-	r = p.withReceiptEvidence(r)
+	r = withholdRequestMethod(p.withReceiptEvidence(r))
 	// Registered first so it runs last; see responseExposureHolds.
 	exposureHolds := &responseExposureHolds{}
 	defer exposureHolds.finish()
@@ -1501,34 +1501,45 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return ""
 	}
-	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
-		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected forward: %w", err))
-		pattern := inboundEnvelopeFailurePattern(err)
-		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportForward, requestID)
-		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
-		emitForwardReceipt(receipt.EmitOpts{
-			ActionID:  actionID,
-			Verdict:   config.ActionBlock,
-			Layer:     blockLayerMediationEnvelope,
-			Pattern:   pattern,
-			Transport: TransportForward,
-			Method:    r.Method,
-			Target:    r.URL.String(),
-			RequestID: requestID,
-			Agent:     agent,
-		})
-		writeBlockedError(w,
-			blockInfoFor(blockreason.EnvelopeVerifyFailed, blockLayerMediationEnvelope).WithRequestID(requestID),
-			"inbound mediation envelope verification failed", http.StatusForbidden)
-		return
+	// Clear the method before envelope verification, which covers it, and
+	// before any record of this request can name it.
+	sc, releaseScanner, scOK := p.pinResolvedScanner(resolved)
+	defer releaseScanner()
+	var methodFinding *requestMethodFinding
+	if scOK {
+		r, methodFinding = admitRequestMethod(r, cfg, sc, scanner.DLPWarnContext{
+			URL: r.URL.String(), ClientIP: clientIP, RequestID: requestID,
+			Agent: agent, Transport: TransportForward, PolicyHash: cfg.CanonicalPolicyHash(),
+		}, p.metrics)
+	}
+	if scOK && !methodFinding.refused() {
+		if err := withOutboundRequestMethod(r, func() error { return p.verifyInboundEnvelope(r, cfg) }); err != nil {
+			p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected forward: %w", err))
+			pattern := inboundEnvelopeFailurePattern(err)
+			p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportForward, requestID)
+			logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
+			emitForwardReceipt(receipt.EmitOpts{
+				ActionID:  actionID,
+				Verdict:   config.ActionBlock,
+				Layer:     blockLayerMediationEnvelope,
+				Pattern:   pattern,
+				Transport: TransportForward,
+				Method:    r.Method,
+				Target:    r.URL.String(),
+				RequestID: requestID,
+				Agent:     agent,
+			})
+			writeBlockedError(w,
+				blockInfoFor(blockreason.EnvelopeVerifyFailed, blockLayerMediationEnvelope).WithRequestID(requestID),
+				"inbound mediation envelope verification failed", http.StatusForbidden)
+			return
+		}
 	}
 	// Strip inbound mediation envelope headers after optional trust
 	// verification so forged mediation metadata cannot survive to upstreams.
 	envelope.StripInbound(r.Header)
 	authorityRef, authorityCarrierErr := consumeAuthorityHeader(r)
 	agentLabel := id.Profile // bounded cardinality for Prometheus labels
-	sc, releaseScanner, scOK := p.pinResolvedScanner(resolved)
-	defer releaseScanner()
 	r, _ = attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportForward, requestID)
@@ -1608,6 +1619,37 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	var replayUsed bool
 	evidence := p.newHTTPEgress(r.Context(), cfg, sc, r.URL, egressevidence.TransportForward)
 	defer evidence.close()
+	if methodFinding.refused() {
+		if methodFinding.err != nil {
+			defer evidence.incomplete()
+		}
+		if len(methodFinding.matches) == 0 {
+			refuseTextDLPScanErrorForContext(r.Context(), w, p.logger, actx, requestID, methodFinding.err)
+			return
+		}
+		result := methodFinding.result()
+		evidence.matches(httpMethod, methodFinding.matches, true, egressevidence.ByteFormOriginal)
+		p.recordSessionActivityWithUserAgent(sessionActivityOptions{
+			ClientIP: clientIP, Agent: agent, Hostname: r.URL.Hostname(), RequestID: requestID,
+			UserAgent: r.UserAgent(), ActorAuth: id.Auth, Result: result, Config: cfg, Logger: p.logger, DeferClean: true,
+		})
+		recordedID := emitForwardReceipt(receipt.EmitOpts{
+			ActionID: actionID, Verdict: config.ActionBlock, Layer: result.Scanner, Pattern: result.Reason,
+			Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent,
+		})
+		p.logger.LogBlocked(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason)
+		p.metrics.RecordBlocked(r.URL.Hostname(), result.Scanner, time.Since(start), agentLabel)
+		writeBlockedError(w, blockInfoFor(blockreason.DLPMatch, result.Scanner).WithRequestID(requestID),
+			"blocked: "+result.Reason, http.StatusForbidden)
+		return
+	}
+	if methodFinding != nil {
+		evidence.matches(httpMethod, methodFinding.matches, false, egressevidence.ByteFormOriginal)
+		evidence.matches(httpMethod, methodFinding.informational, false, egressevidence.ByteFormOriginal)
+	}
+	if methodFinding.observed() {
+		p.logger.LogAnomaly(actx, scanner.ScannerDLP, methodFinding.reason(), 1)
+	}
 	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(replay.scanContext(fwdScanCtx, r.URL, &replayUsed), targetURL)
 	urlCheckStatus := egressobserve.URL(result)
@@ -1763,7 +1805,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Settle an empty unknown-length HTTP/2 body before taint classifies it.
 	r = settleUnknownLengthBody(r, unknownLengthBodyWait)
-	forwardTaint := evaluateHTTPTaskTaint(cfg, forwardRec, r.Method, r.URL, requestHasBody(r), &forwardTask)
+	forwardTaint := evaluateHTTPTaskTaint(cfg, forwardRec, outboundRequestMethod(r), r.URL, requestHasBody(r), &forwardTask)
 	forwardTaintDeferred := shouldBufferBodyForMCPHTTPTaint(cfg, r)
 
 	// Airlock action classification for forward proxy. Admission reads the same
@@ -1798,7 +1840,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hasFinding := !result.Allowed && (!result.IsAdaptiveNeutral() || result.IsEntropyOnly())
+	hasFinding := methodFinding.observed() || (!result.Allowed && (!result.IsAdaptiveNeutral() || result.IsEntropyOnly()))
 
 	if !result.Allowed {
 		status := http.StatusForbidden
@@ -2113,7 +2155,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			Body:             r.Body,
 			Trailer:          r.Trailer,
 			Scheme:           r.URL.Scheme,
-			Method:           r.Method,
+			Method:           outboundRequestMethod(r),
 			ContentType:      r.Header.Get("Content-Type"),
 			ContentEncoding:  strings.Join(r.Header.Values("Content-Encoding"), ","),
 			MaxBytes:         cfg.RequestBodyScanning.MaxBodyBytes,
@@ -2440,7 +2482,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Request header DLP scanning.
 	// hadFinding is true even in audit/warn mode so near-miss signals are recorded.
-	forwardHeaderBlocked, forwardHeaderHadFinding, forwardHeaderReason, forwardHeaderReceiptErr := p.evalHeaderDLP(context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), headerDLPParams{
+	forwardHeaderBlocked, forwardHeaderHadFinding, forwardHeaderReason, forwardHeaderReceiptErr := p.evalHeaderDLP(context.WithValue(r.Context(), headerDLPMethodKey{}, outboundRequestMethod(r)), headerDLPParams{
 		forwardHeaders: true, egress: evidence,
 		headers: r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: actx,
 		hostname: r.URL.Hostname(), target: targetURL, metricAgent: agentLabel, start: start,
@@ -2665,7 +2707,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// never suppress an operation-policy block.
 	rpInput := requestPolicyInput{
 		Host:        r.URL.Hostname(),
-		Method:      r.Method,
+		Method:      outboundRequestMethod(r),
+		AuditMethod: r.Method,
 		Config:      cfg,
 		Path:        r.URL.EscapedPath(),
 		Query:       r.URL.RawQuery,
@@ -2707,7 +2750,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		Loader:           snapshotContractLoader,
 		Agent:            policyAgent(r.Context(), agent),
 		URL:              targetURL,
-		Method:           r.Method,
+		Method:           outboundRequestMethod(r),
 		EffectiveAction:  scannerVerdictForGate(hasFinding),
 		ScannerVerdict:   scannerVerdictForGate(hasFinding),
 		ScannerMatched:   hasFinding,
@@ -2869,7 +2912,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTaskDenialResponse(reason, detail)
 	}
 	forwardTaintBodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
-	taskTaint := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
+	taskTaint := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outboundRequestMethod(outReq), outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	if forwardTaint.Result.Reason == session.TaskPermissionRequired && forwardTaint.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 		writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
 		return
@@ -2879,7 +2922,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef, taskTaint.LegacyActionRef) {
 		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
 		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
-		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
+		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outboundRequestMethod(outReq), outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	}
 	if taskTaint.Result.Reason == session.TaskPermissionRequired {
 		// Exposure recorded after admission can make the live decision the
@@ -2887,7 +2930,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		bufferBodyForTaskAction()
 		forwardTask.action = forwardRequestTaskAction(outReq, forwardBodyBytes)
 		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
-		matchedTask := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
+		matchedTask := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outboundRequestMethod(outReq), outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 		if matchedTask.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 			writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
 			return
@@ -2968,6 +3011,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// is enabled, InjectAndSign drains outReq.Body itself, bounded by
 	// mediation_envelope.max_body_bytes, and restores it with a fresh
 	// reader + GetBody for redirect replay.
+	outReq.Method = outboundRequestMethod(r)
 	if envEmitter != nil {
 		forwardTask.snapshotPreSendHeader(outReq)
 		policyHash := envelope.PolicyHashFromHex(cfg.CanonicalPolicyHash())
@@ -2981,7 +3025,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			SessionTaint:  forwardTaint.Risk.Level.String(),
 			TaskID:        forwardTaint.Task.CurrentTaskID,
 			AuthorityKind: forwardTaint.Authority.String(),
-			AuthorityRef:  forwardTaint.ActionRef,
+			AuthorityRef:  recordedHTTPAuthorityRef(r, forwardTaint),
 			PolicyHash:    policyHash,
 		}); envErr != nil {
 			blockedErr := newEnvelopeBlockedRequest(envErr)

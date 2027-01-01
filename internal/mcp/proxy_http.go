@@ -108,15 +108,29 @@ func scanMCPListenerHeadersForTarget(
 	type namedHeaderValue struct{ name, value string }
 	decodedParamValues := make([]namedHeaderValue, 0)
 	for name, values := range headersToScan {
+		source := name
 		if mcpListenerShouldScanHeaderNames(cfg) {
 			headerCheck := egressMetrics(ctx).BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, scanner.HeaderNameForDLP(name))
 			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 			headerCheck.Finish(egressobserve.Text(result))
 			if !result.Clean {
-				return mcpListenerHeaderDLPFinding(name, result)
+				return mcpListenerHeaderDLPFinding(mcpListenerMatchedHeaderName, result)
+			}
+			if len(result.InformationalMatches) > 0 {
+				source = mcpListenerMatchedHeaderName
 			}
 			allValues = append(allValues, scanner.HeaderNameForDLP(name))
+		} else if strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix) {
+			// The only forwarded listener headers whose names the client
+			// chooses. Like their values, the names are never exempt.
+			headerCheck := egressMetrics(ctx).BeginEgressCheck()
+			result := sc.ScanTextForCoreDLP(ctx, scanner.HeaderNameForDLP(name))
+			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+			headerCheck.Finish(egressobserve.Text(result))
+			if !result.Clean {
+				return mcpListenerHeaderDLPFinding(mcpListenerMatchedHeaderName, result)
+			}
 		}
 
 		for _, value := range values {
@@ -140,7 +154,7 @@ func scanMCPListenerHeadersForTarget(
 			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 			if !result.Clean {
 				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
-				return mcpListenerHeaderDLPFinding(name, result)
+				return mcpListenerHeaderDLPFinding(source, result)
 			}
 			if strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix) {
 				decoded, ok := decodeMCPHeaderValue(value)
@@ -148,16 +162,16 @@ func scanMCPListenerHeadersForTarget(
 					obs := egressobserve.Header(result, false, true)
 					egressTracker(ctx).observe(headersSite, obs, nil)
 					headerCheck.Finish(obs)
-					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.BadRequest}
+					return &mcpListenerHeaderDLPResult{header: source, reason: blockreason.BadRequest}
 				}
 				if response := sc.ScanResponse(ctx, decoded); !response.Clean {
 					obs := egressobserve.Header(result, false, true)
 					egressTracker(ctx).observe(headersSite, obs, nil)
 					headerCheck.Finish(obs)
 					if response.Failed() {
-						return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.ParseError}
+						return &mcpListenerHeaderDLPResult{header: source, reason: blockreason.ParseError}
 					}
-					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.PromptInjection}
+					return &mcpListenerHeaderDLPResult{header: source, reason: blockreason.PromptInjection}
 				}
 				headerCheck.Finish(egressobserve.Text(result))
 				decodedParamValues = append(decodedParamValues, namedHeaderValue{name: strings.ToLower(name), value: decoded})
@@ -167,7 +181,7 @@ func scanMCPListenerHeadersForTarget(
 					egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 					extraCheck.Finish(egressobserve.Text(result))
 					if !result.Clean {
-						return mcpListenerHeaderDLPFinding(name, result)
+						return mcpListenerHeaderDLPFinding(source, result)
 					}
 				}
 			} else {
@@ -180,7 +194,8 @@ func scanMCPListenerHeadersForTarget(
 				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 				extraCheck.Finish(egressobserve.Text(result))
 				if !result.Clean {
-					return mcpListenerHeaderDLPFinding(name, result)
+					// The value alone was clean, so the name is part of the match.
+					return mcpListenerHeaderDLPFinding(mcpListenerMatchedHeaderName, result)
 				}
 			}
 		}
@@ -217,6 +232,10 @@ func scanMCPListenerHeadersForTarget(
 	}
 	return nil
 }
+
+// mcpListenerMatchedHeaderName reports a finding in a header's name without
+// repeating the name, which is the matched text.
+const mcpListenerMatchedHeaderName = "(header name)"
 
 // mcpListenerHeaderDLPFinding reports an unclean header scan. A scan that
 // ended before it finished carries no match; it is reported as a parse error,

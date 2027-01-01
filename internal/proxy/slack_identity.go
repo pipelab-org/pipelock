@@ -116,5 +116,5 @@ func (ic *InterceptContext) evaluateInterceptRequestTaint(r *http.Request) taint
 }
 
 func (ic *InterceptContext) evaluateInterceptRequestTaintWithBody(r *http.Request, bodyCtx *httpTaintBodyContext) taintDecision {
-	return classifyHTTPTaskTaintWithBody(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask, ic.confirmedSlackQuery(r), bodyCtx)
+	return classifyHTTPTaskTaintWithBody(ic.taintConfig, ic.taintRecorder, outboundRequestMethod(r), r.URL, requestHasBody(r), &ic.taintTask, ic.confirmedSlackQuery(r), bodyCtx)
 }
