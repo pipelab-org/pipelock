@@ -58,6 +58,24 @@ func freePort(ctx context.Context) (int, error) {
 	return tcp.Port, l.Close()
 }
 
+func proxyExitedErr(addr string, exitErr error) error {
+	if exitErr == nil {
+		return fmt.Errorf("proxy exited before listening on %s", addr)
+	}
+	return fmt.Errorf("proxy exited before listening on %s: %w", addr, exitErr)
+}
+
+func checkProxyStillStarting(ctx context.Context, addr string, p *proxyProc) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.exited:
+		return proxyExitedErr(addr, p.exitErr)
+	default:
+		return nil
+	}
+}
+
 func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Duration) error {
 	// A different listener can briefly own the port between selection and
 	// startup. A successful TCP dial alone must not start the workload.
@@ -71,11 +89,17 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if err := checkProxyStillStarting(ctx, addr, p); err != nil {
+			return err
+		}
 		resp, err := proxyhealth.Get(ready, client, "http://"+addr)
 		if err == nil {
 			_, stateErr := proxyhealth.ReadState(resp)
 			_ = resp.Body.Close()
 			if stateErr == nil && resp.StatusCode == http.StatusOK {
+				if err := checkProxyStillStarting(ctx, addr, p); err != nil {
+					return err
+				}
 				return nil
 			}
 		}
@@ -83,10 +107,7 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-p.exited:
-			if p.exitErr == nil {
-				return fmt.Errorf("proxy exited before listening on %s", addr)
-			}
-			return fmt.Errorf("proxy exited before listening on %s: %w", addr, p.exitErr)
+			return proxyExitedErr(addr, p.exitErr)
 		case <-ready.Done():
 			if ctx.Err() != nil {
 				return ctx.Err()

@@ -16,13 +16,56 @@ import (
 )
 
 func TestAwaitProxyIgnoresUnrelatedListener(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("ok"))
-	}))
+	healthy := httptest.NewServer(http.HandlerFunc(serveFakeHealth))
+	defer healthy.Close()
+
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{
+			name: "plain-ok",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("ok"))
+			},
+		},
+		{
+			name: "unhealthy-503-json",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"status":"unhealthy","forward_proxy_enabled":true,"tls_interception_enabled":false,"kill_switch_active":false}`))
+			},
+		},
+		{
+			name: "redirect-to-healthy",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, healthy.URL+"/health", http.StatusFound)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(tc.handler)
+			defer server.Close()
+			p := &proxyProc{exited: make(chan struct{})}
+			if err := awaitProxy(t.Context(), server.Listener.Addr().String(), p, 200*time.Millisecond); err == nil || !strings.Contains(err.Error(), "proxy did not listen") {
+				t.Fatalf("%s: got %v, want readiness timeout", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestAwaitProxyExitBeforeListenOnOccupiedHealthPort(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(serveFakeHealth))
 	defer server.Close()
-	p := &proxyProc{exited: make(chan struct{})}
-	if err := awaitProxy(t.Context(), server.Listener.Addr().String(), p, 200*time.Millisecond); err == nil || !strings.Contains(err.Error(), "proxy did not listen") {
-		t.Fatalf("unrelated listener: got %v, want readiness timeout", err)
+	exitErr := errors.New("listen tcp: bind: address already in use")
+	p := &proxyProc{exited: make(chan struct{}), exitErr: exitErr}
+	close(p.exited)
+	err := awaitProxy(t.Context(), server.Listener.Addr().String(), p, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "proxy exited before listening") || !errors.Is(err, exitErr) {
+		t.Fatalf("occupied health port with exited child: got %v, want exited error (%v)", err, exitErr)
 	}
 }
 
