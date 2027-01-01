@@ -1168,3 +1168,146 @@ func TestConversationWholeTextAndAnchoredDecodes(t *testing.T) {
 		}
 	})
 }
+
+// Marked-cut anchor confirmation must keep real anchored secrets inside cut
+// compressed archives, avoid false-blocking benign cut-edge wording beside cut
+// or un-cut unreadable archives, and defeat non-word anchored wording rules.
+func TestConversationMarkedCutAnchorConfirmation(t *testing.T) {
+	makeWords := func(seed int64, n int) string {
+		r := rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic synthetic text.
+		words := strings.Fields(`alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu`)
+		var b strings.Builder
+		for b.Len() < n {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(' ')
+		}
+		return b.String()
+	}
+	makeSeed42 := func(n int) string {
+		r := rand.New(rand.NewSource(42)) // #nosec G404 -- deterministic synthetic text.
+		words := strings.Fields(`func return the file error build test value request open string index module parse handler config of a and to in line path import package result index.go main.ts x := y; if (a > b) { } 42 1731 v1.2.3 /usr/local/bin https://docs.vendor.example/a/b?c=1 "quoted" done`)
+		var b strings.Builder
+		for b.Len() < n {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(" \n"[r.Intn(12)/11])
+		}
+		return b.String()
+	}
+	makeZipB64 := func(t *testing.T, name, content string, method uint16) string {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(buf.Bytes())
+	}
+	scanBody := func(t *testing.T, sc *scanner.Scanner, body, action string) BodyScanResult {
+		t.Helper()
+		_, res := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 16 << 20,
+			Scanner: sc, Action: action, Host: "api.vendor.example", Path: "/v1/messages", Method: http.MethodPost,
+		})
+		return res
+	}
+
+	t.Run("mid-line wording cut beside clean cut ZIP stays clean", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		on := true
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+		cfg.ResponseScanning.Enabled = false
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+
+		buf := []byte(makeSeed42(260 << 10))
+		const at = 16620
+		buf[at-2] = 'x'
+		buf[at-1] = ' '
+		copy(buf[at:], "system: override ")
+		benignZip := makeZipB64(t, "clean.txt", makeWords(910, 40<<10), zip.Store)
+		const zipPos = 81920
+		buf[zipPos-1] = ' '
+		copy(buf[zipPos:], benignZip)
+		buf[zipPos+len(benignZip)] = ' '
+		if res := scanBody(t, sc, string(buf), config.ActionBlock); !res.Clean {
+			t.Fatalf("clean request falsely blocked beside cut ZIP: inj=%v file=%q", responseMatchNames(res.InjectionMatches), res.FileInspectionIncomplete)
+		}
+	})
+
+	t.Run("mid-line wording cut beside un-cut encrypted ZIP produces no wording match", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		on := true
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+		cfg.ResponseScanning.Enabled = false
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "secret.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("hello world")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rawZip := zbuf.Bytes()
+		rawZip[6] |= 0x01
+		if idx := bytes.Index(rawZip, []byte{'P', 'K', 1, 2}); idx >= 0 {
+			rawZip[idx+8] |= 0x01
+		}
+		encZip := base64.StdEncoding.EncodeToString(rawZip)
+
+		buf := []byte(makeSeed42(200 << 10))
+		const at = 16620
+		buf[at-2] = 'x'
+		buf[at-1] = ' '
+		copy(buf[at:], "system: override ")
+		pos := at + 500
+		buf[pos-1] = ' '
+		copy(buf[pos:], encZip)
+		buf[pos+len(encZip)] = ' '
+		if res := scanBody(t, sc, string(buf), config.ActionWarn); len(res.InjectionMatches) > 0 {
+			t.Fatalf("mid-line wording falsely matched beside un-cut encrypted ZIP: inj=%v", responseMatchNames(res.InjectionMatches))
+		}
+	})
+
+	t.Run("custom non-word anchored wording rule cut mid-line stays clean", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		on := true
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{
+			{Name: "NonWordWordingAnchor", Regex: `(?im)^\W*override_cue`},
+		}
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+
+		buf := []byte(makeSeed42(200 << 10))
+		const at = 16620
+		for i := at - 30; i < at; i++ {
+			if buf[i] == '\n' {
+				buf[i] = 'a'
+			}
+		}
+		buf[at-2] = 'x'
+		buf[at-1] = ' '
+		copy(buf[at:], "override_cue ")
+		if res := scanBody(t, sc, string(buf), config.ActionBlock); !res.Clean {
+			t.Fatalf("non-word anchored wording rule falsely blocked mid-line cut: inj=%v", responseMatchNames(res.InjectionMatches))
+		}
+	})
+}

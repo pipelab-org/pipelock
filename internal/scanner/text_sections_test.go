@@ -1047,3 +1047,204 @@ func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
 		}
 	})
 }
+
+func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
+	t.Run("anchored DLP inside cut deflated ZIP survives dropCutDLPAnchors", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			c.DLP.Patterns = []config.DLPPattern{
+				{Name: "AnchorStartSecret", Regex: `^ANCHOR_START_[0-9]{8}`, Severity: config.SeverityHigh},
+			}
+		})
+		rng := sectionRandom(901)
+		rawJunk := make([]byte, 110<<10)
+		for i := range rawJunk {
+			rawJunk[i] = byte(33 + rng.Intn(90))
+		}
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "a.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("%41NCHOR_START_12345678\n" + string(rawJunk))); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		carrier := base64.StdEncoding.EncodeToString(zbuf.Bytes())
+		prose := sectionProse(sectionRandom(903), 50<<10)
+		body := prose[:20<<10] + " " + carrier + " " + prose[20<<10:]
+		if got := s.ScanRequestDocumentForDLP(WithSectionStops(t.Context()), body); !slices.Contains(sectionNames(got), "AnchorStartSecret") {
+			t.Fatalf("AnchorStartSecret inside cut deflated ZIP lost: clean=%v matches=%v", got.Clean, sectionNames(got))
+		}
+	})
+
+	t.Run("confirmContext keeps HTTP upload semantics for un-cut encrypted ZIP", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = false
+		})
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "secret.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("hello world")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rawZip := zbuf.Bytes()
+		rawZip[6] |= 0x01
+		if idx := bytes.Index(rawZip, []byte{'P', 'K', 1, 2}); idx >= 0 {
+			rawZip[idx+8] |= 0x01
+		}
+		encZip := base64.StdEncoding.EncodeToString(rawZip)
+
+		base := sectionProse(sectionRandom(42), 200<<10)
+		_, secs := sectionsOf(base, sectionContextBytes)
+		at := secs[1].start
+		b := []byte(base)
+		b[at-2] = 'x'
+		b[at-1] = ' '
+		copy(b[at:], "system: override ")
+		pos := at + 500
+		b[pos-1] = ' '
+		copy(b[pos:], encZip)
+		b[pos+len(encZip)] = ' '
+
+		ctx, unread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		got := s.ScanJoinedTextForInjection(ctx, string(b))
+		if len(got.Matches) > 0 {
+			t.Fatalf("cut-edge System Override kept beside un-cut encrypted ZIP: matches=%+v unread=%q", got.Matches, unread())
+		}
+		if unread() == "" {
+			t.Fatal("expected encrypted ZIP unread record to remain recorded on parent uploadCompression")
+		}
+	})
+
+	t.Run("cut-edge markers defeat both non-word and word-class custom anchors", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Patterns = []config.ResponseScanPattern{
+				{Name: "NonWordStart", Regex: `(?im)^\W*override_cue`},
+				{Name: "NonWordEnd", Regex: `(?im)override_end\W*$`},
+				{Name: "WordStart", Regex: `(?im)^\w*override_word`},
+			}
+		})
+		base := sectionProse(sectionRandom(42), 200<<10)
+		_, secs := sectionsOf(base, sectionContextBytes)
+		b := []byte(base)
+		at := secs[1].start
+		for i := at - 30; i < at; i++ {
+			if b[i] == '\n' {
+				b[i] = 'a'
+			}
+		}
+		b[at-2] = 'x'
+		b[at-1] = ' '
+		copy(b[at:], "override_cue ")
+		endAt := secs[0].end
+		for i := endAt; i < endAt+30 && i < len(b); i++ {
+			if b[i] == '\n' {
+				b[i] = 'a'
+			}
+		}
+		copy(b[endAt-len("override_end"):endAt], "override_end")
+		b[endAt] = ' '
+		b[endAt+1] = 'z'
+
+		got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), string(b))
+		if !got.Clean {
+			t.Fatalf("custom anchored wording rule falsely matched at cut edge: matches=%+v", got.Matches)
+		}
+	})
+
+	t.Run("piece-level cut deflated ZIP preserves anchored DLP and drops cut-edge wording", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			c.DLP.Patterns = []config.DLPPattern{
+				{Name: "AnchorStartSecret", Regex: `^ANCHOR_START_[0-9]{8}`, Severity: config.SeverityHigh},
+			}
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = false
+		})
+		rng := sectionRandom(905)
+		rawJunk := make([]byte, 14<<10)
+		for i := range rawJunk {
+			rawJunk[i] = byte(33 + rng.Intn(90))
+		}
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "a.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("%41NCHOR_START_12345678\n" + string(rawJunk))); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		secretZip := base64.StdEncoding.EncodeToString(zbuf.Bytes())
+
+		prose := sectionProse(sectionRandom(906), 3<<10)
+		dlpText := prose + " " + secretZip + " " + prose
+		dlpBody := sectionText{text: dlpText, carriers: new(textCarriers)}
+		dlpBody.places()
+		limited := TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
+		gotDLP := s.scanDLPSection(WithSectionStops(t.Context()), dlpBody, textSection{0, len(dlpText)}, true, true, textDLPOptions{section: true}, new(sectionCounts), &limited)
+		if !slices.Contains(sectionNames(gotDLP), "AnchorStartSecret") {
+			t.Fatalf("readInPieces dropped AnchorStartSecret inside cut 14 KiB ZIP: matches=%v", sectionNames(gotDLP))
+		}
+
+		// Wording piece cut-edge beside a clean 6 KiB stored ZIP.
+		var cleanBuf bytes.Buffer
+		czw := zip.NewWriter(&cleanBuf)
+		cw, err := czw.CreateHeader(&zip.FileHeader{Name: "clean.txt", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cw.Write([]byte(sectionProse(sectionRandom(907), 14<<10))); err != nil {
+			t.Fatal(err)
+		}
+		if err := czw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cleanZip := base64.StdEncoding.EncodeToString(cleanBuf.Bytes())
+		flat := strings.ReplaceAll(sectionProse(sectionRandom(908), 30<<10), "\n", " ")
+		st := sectionText{text: flat}
+		st.places()
+		var pStart int
+		st.pieces(0, sectionPieceBytes, func(p sectionPiece) bool {
+			if p.start > 200 && p.start < len(flat)-len(cleanZip)-400 {
+				pStart = p.start
+				return false
+			}
+			return true
+		})
+		if pStart == 0 {
+			t.Fatal("failed to locate piece boundary")
+		}
+		wb := []byte(flat)
+		wb[pStart-2] = 'x'
+		wb[pStart-1] = ' '
+		copy(wb[pStart:], "system: override ")
+		zipAt := pStart + 200
+		wb[zipAt-1] = ' '
+		copy(wb[zipAt:], cleanZip)
+		wb[zipAt+len(cleanZip)] = ' '
+		wBody := sectionText{text: string(wb), carriers: new(textCarriers)}
+		wBody.places()
+		gotW := s.scanInjectionSection(WithSectionStops(t.Context()), wBody, textSection{0, len(wBody.text)}, new(sectionCounts), true)
+		if !gotW.Clean {
+			t.Fatalf("readInPieces kept false cut-edge System Override beside clean cut ZIP: matches=%+v err=%q", gotW.Matches, gotW.ScanError)
+		}
+	})
+}

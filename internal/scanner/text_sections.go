@@ -664,8 +664,13 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 				continue // nothing was cut
 			}
 			r = s.dropCutDLPAnchors(r, held, func() TextDLPResult {
-				body := bodies[i].marked(sections[i], bodies[i].text[sections[i].start:sections[i].end])
-				return s.scanDLPSection(confirmContext(ctx), body, textSection{0, len(body.text)}, p.text, p.cards, scan, confirms, nil)
+				confirmCtx := confirmContext(ctx)
+				part, cut := bodies[i].splitCutCarriers(bodies[i].text[sections[i].start:sections[i].end], sections[i].start, sections[i].end)
+				body := bodies[i].marked(sections[i], part)
+				res := s.scanDLPSection(confirmCtx, body, textSection{0, len(body.text)}, p.text, p.cards, scan, confirms, nil)
+				return mergeCutCarrierDLP(res, bodies[i].text, cut, func(c *textCarrier, full string) TextDLPResult {
+					return c.scanDLP(confirmCtx, s, full, p.text, p.cards, scan)
+				})
 			})
 			found = append(found, r.Matches...)
 			noted = append(noted, r.InformationalMatches...)
@@ -807,7 +812,9 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			own = own && pieceOwn
 			result.Incomplete = result.Incomplete || r.Incomplete
 			r = s.dropCutDLPAnchors(r, nil, func() TextDLPResult {
-				marked := cutPiece.marked(textSection{p.start, p.end}, p.text)
+				confirmCtx := confirmContext(ctx)
+				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
+				marked := cutPiece.marked(textSection{p.start, p.end}, part)
 				text, cards := "", ""
 				if asText {
 					text = marked.text
@@ -815,7 +822,10 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				if asCards {
 					cards = marked.text
 				}
-				return s.scanTextDLPViews(confirmContext(ctx), text, cards, opts)
+				res := s.scanTextDLPViews(confirmCtx, text, cards, opts)
+				return mergeCutCarrierDLP(res, whole.text, cut, func(c *textCarrier, full string) TextDLPResult {
+					return c.scanDLP(confirmCtx, s, full, asText, asCards, opts)
+				})
 			})
 			if !limitedByDecoding(r) && len(p.wide) > len(p.text) && len(r.Matches)+len(r.InformationalMatches) > 0 {
 				wStart, wEnd := -1, -1
@@ -897,10 +907,15 @@ var tokenViews = []string{
 	encodingBase64, encodingBase32, encodingHex, encodingCompressed, encodingUnicodeTags, encodingDecimal, encodingOctal, encodingBinary,
 }
 
-// cutEdge stands for the text beside a cut. A rule that needs the start or the end of
-// a text or of a line does not match next to it. No view drops it, as one does with
-// dots.
-const cutEdge = "~"
+// cutEdgeStart and cutEdgeEnd stand for the text beside a cut. Each pairs a word
+// character with "~" on the inner side so it cannot merge into an encoded run or word
+// at the boundary, while defeating anchored rules that accept leading or trailing
+// whitespace, word characters, or non-word punctuation (such as ^\W* or \W*$).
+// No view drops either character, as one does with dots.
+const (
+	cutEdgeStart = "x~"
+	cutEdgeEnd   = "~x"
+)
 
 // maybeCut reports whether a match can owe its anchor to a cut in the text.
 func (s *Scanner) maybeCut(rule string, span MatchSpan) bool {
@@ -956,19 +971,70 @@ func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bo
 // of its own. Places below zero are cuts.
 func (t *sectionText) marked(at textSection, part string) sectionText {
 	if at.start != 0 {
-		part = cutEdge + part
+		part = cutEdgeStart + part
 	}
 	if at.end != len(t.text) {
-		part += cutEdge
+		part += cutEdgeEnd
 	}
 	body := sectionText{text: part, carriers: new(textCarriers), syntheticDecoded: t.syntheticDecoded, copied: t.copied, confirms: true}
 	body.places()
 	return body
 }
 
-// confirmContext keeps a second scan away from the upload's budget and record.
+// splitCutCarriers returns part with any cut compressed carriers from t replaced
+// by spaces, along with those full carriers. Intact carrier findings never owe an
+// anchor to a section or piece boundary, and leaving a truncated carrier slice in
+// a marked rescan both drops real anchored DLP findings and fails wording rescans.
+func (t *sectionText) splitCutCarriers(part string, start, end int) (string, []*textCarrier) {
+	if !t.syntheticDecoded && t.mayHaveCutCarrier(start, end) {
+		if rest, cut := t.cutCarriersIn(start, end); len(cut) > 0 {
+			return rest, cut
+		}
+	}
+	return part, nil
+}
+
+func mergeCutCarrierDLP(res TextDLPResult, fullText string, cut []*textCarrier, scan func(*textCarrier, string) TextDLPResult) TextDLPResult {
+	if len(cut) == 0 {
+		return res
+	}
+	res.Matches = slices.Clip(res.Matches)
+	res.InformationalMatches = slices.Clip(res.InformationalMatches)
+	for _, c := range cut {
+		cr := scan(c, fullText[c.start:c.end])
+		res.Incomplete = res.Incomplete || cr.Incomplete
+		res.Matches = append(res.Matches, cr.Matches...)
+		res.InformationalMatches = append(res.InformationalMatches, cr.InformationalMatches...)
+	}
+	res.Clean = len(res.Matches) == 0 && !res.Incomplete
+	return res
+}
+
+func (s *Scanner) mergeCutCarrierInjection(ctx context.Context, res ResponseScanResult, fullText string, cut []*textCarrier) ResponseScanResult {
+	if len(cut) == 0 {
+		return res
+	}
+	parts := make([]ResponseScanResult, 0, len(cut)+1)
+	for _, c := range cut {
+		parts = append(parts, c.scanInjection(ctx, s, fullText[c.start:c.end]))
+	}
+	parts = append(parts, res)
+	return mergeInjectionSections(parts)
+}
+
+// confirmContext keeps a second scan away from the upload's budget and record,
+// while preserving HTTP upload semantics (such as non-fatal unread attachments
+// and cached reads from parent).
 func confirmContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, uploadCompressionKey{}, (*uploadCompression)(nil))
+	ctx = context.WithValue(ctx, compressionSourceKey{}, (*compressionSourceRef)(nil))
+	parent := httpUploadCompressionFrom(ctx)
+	if parent == nil {
+		return ctx
+	}
+	parent.mu.Lock()
+	own := &uploadCompression{parent: parent, remaining: parent.remaining}
+	parent.mu.Unlock()
+	return context.WithValue(ctx, uploadCompressionKey{}, own)
 }
 
 // matchWholeWording matches the wording rules on a whole text as it is.
@@ -1188,8 +1254,11 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 			continue // nothing was cut
 		}
 		results[first+i] = s.dropCutWordingAnchors(results[first+i], held, func() ResponseScanResult {
-			body := bodies[i].marked(at, bodies[i].text[at.start:at.end])
-			return s.scanInjectionSection(confirmContext(ctx), body, textSection{0, len(body.text)}, confirms, false)
+			confirmCtx := confirmContext(ctx)
+			part, cut := bodies[i].splitCutCarriers(bodies[i].text[at.start:at.end], at.start, at.end)
+			body := bodies[i].marked(at, part)
+			res := s.scanInjectionSection(confirmCtx, body, textSection{0, len(body.text)}, confirms, false)
+			return s.mergeCutCarrierInjection(confirmCtx, res, bodies[i].text, cut)
 		})
 	}
 	result := mergeInjectionSections(results)
@@ -1377,8 +1446,11 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
 			r = s.dropCutWordingAnchors(r, nil, func() ResponseScanResult {
-				marked := cutPiece.marked(textSection{p.start, p.end}, p.text)
-				return s.ScanResponseOutbound(confirmContext(ctx), marked.text)
+				confirmCtx := confirmContext(ctx)
+				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
+				marked := cutPiece.marked(textSection{p.start, p.end}, part)
+				res := s.ScanResponseOutbound(confirmCtx, marked.text)
+				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
 			})
 			limited := isInjectionDecodingLimit(r)
 			if limited {
