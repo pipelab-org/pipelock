@@ -39,12 +39,16 @@ CI_RETRY="$ROOT_DIR/scripts/ci-retry.sh"
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/release-verifier-install-gate.sh --tag vX.Y.Z [--inventory-only]
+Usage: scripts/release-verifier-install-gate.sh --tag vX.Y.Z [--inventory-only | --preflight-only]
        scripts/release-verifier-install-gate.sh --source-drift-only --base <git-rev>
 
 Builds a signed receipt with the checked-out candidate, installs each public
 verifier into an empty directory, and proves every verifier accepts the
 candidate receipt while rejecting its tampered copy.
+
+--preflight-only runs all offline release-readiness checks on the verifier
+inventory, local verifier tag provenance, post-tag source drift, and pinned
+digest formats without contacting package registries or installing packages.
 
 --source-drift-only does not talk to a package registry and does not need the
 verifier tag. It fails when committed verifier package source differs from
@@ -59,6 +63,7 @@ EOF
 
 tag=""
 inventory_only=0
+preflight_only=0
 source_drift_only=0
 base_rev=""
 while (($#)); do
@@ -70,6 +75,10 @@ while (($#)); do
 			;;
 		--inventory-only)
 			inventory_only=1
+			shift
+			;;
+		--preflight-only)
+			preflight_only=1
 			shift
 			;;
 		--source-drift-only)
@@ -93,8 +102,8 @@ while (($#)); do
 	esac
 done
 
-if ((source_drift_only && inventory_only)); then
-	printf 'release verifier install gate: --source-drift-only and --inventory-only are different checks\n' >&2
+if ((source_drift_only + inventory_only + preflight_only > 1)); then
+	printf 'release verifier install gate: --source-drift-only, --inventory-only, and --preflight-only are mutually exclusive\n' >&2
 	failure_code=64; exit 64
 fi
 if ((source_drift_only)) && [[ -z "$base_rev" ]]; then
@@ -510,6 +519,23 @@ if [[ "$python_ref" != "v$python_version" || ! "$python_source_commit" =~ ^[0-9a
 	printf 'release verifier install gate: Python source ref or commit does not match version %s\n' "$python_version" >&2
 	exit 2
 fi
+if [[ ! "$ts_artifact_digest" =~ ^sha512-[A-Za-z0-9+/]+={0,2}$ ]]; then
+	printf 'release verifier install gate: inventory must pin npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
+	exit 2
+fi
+if [[ ! "$rust_artifact_digest" =~ ^[0-9a-f]{64}$ ]]; then
+	printf 'release verifier install gate: inventory must pin the crates.io checksum for pipelock-verifier-rs@%s\n' "$rust_version" >&2
+	exit 2
+fi
+if [[ ! "$python_artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+	printf 'release verifier install gate: inventory must pin the PyPI wheel SHA-256 for pipelock-verify@%s\n' "$python_version" >&2
+	exit 2
+fi
+
+if ((preflight_only)); then
+	exit 0
+fi
+
 if ! python_tag_refs="$("$CI_RETRY" git ls-remote --tags "https://github.com/$python_repository.git" \
 	"refs/tags/$python_ref" "refs/tags/$python_ref^{}")"; then
 	printf 'release verifier install gate: could not resolve Python source tag %s from %s\n' "$python_ref" "$python_repository" >&2
@@ -526,10 +552,6 @@ require_command npm
 require_npm_attestations
 require_command curl
 
-if [[ ! "$ts_artifact_digest" =~ ^sha512-[A-Za-z0-9+/]+={0,2}$ ]]; then
-	printf 'release verifier install gate: inventory must pin npm dist.integrity for @pipelock/verifier-ts@%s\n' "$ts_version" >&2
-	exit 2
-fi
 if published_ts_digest="$(registry_read npm view "@pipelock/verifier-ts@$ts_version" dist.integrity --json)"; then
 	:
 else
@@ -544,10 +566,6 @@ if [[ "$published_ts_digest" != "$ts_artifact_digest" ]]; then
 	exit 2
 fi
 
-if [[ ! "$rust_artifact_digest" =~ ^[0-9a-f]{64}$ ]]; then
-	printf 'release verifier install gate: inventory must pin the crates.io checksum for pipelock-verifier-rs@%s\n' "$rust_version" >&2
-	exit 2
-fi
 if rust_index="$(registry_read curl -fsSL --max-time 10 https://index.crates.io/pi/pe/pipelock-verifier-rs)"; then
 	:
 else
@@ -573,10 +591,6 @@ if [[ "$published_rust_digest" != "$rust_artifact_digest" ]]; then
 	exit 2
 fi
 
-if [[ ! "$python_artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-	printf 'release verifier install gate: inventory must pin the PyPI wheel SHA-256 for pipelock-verify@%s\n' "$python_version" >&2
-	exit 2
-fi
 if python_release_metadata="$(registry_read curl -fsSL --max-time 10 \
 	"https://pypi.org/pypi/pipelock-verify/$python_version/json")"; then
 	:

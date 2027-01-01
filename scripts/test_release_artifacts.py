@@ -531,6 +531,18 @@ class TestReleaseArtifacts(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_release_waits_for_customer_verifier_install_gate(self) -> None:
+        preflight = yaml.load(self.workflow, Loader=WorkflowLoader)["jobs"]["release-preflight"]
+        checkout = next(
+            step for step in preflight["steps"]
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        )
+        self.assertEqual(checkout["with"].get("fetch-depth"), 0)
+        preflight_script = (ROOT / "scripts/check-release-ready.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            '"$REPO_ROOT/scripts/release-verifier-install-gate.sh" --tag "$VERSION" --preflight-only',
+            preflight_script,
+        )
+
         gate = self.workflow.index("  release-verifier-install:")
         release_build = self.workflow.index("\n  release-build:\n", gate)
         gate_block = self.workflow[gate:release_build]

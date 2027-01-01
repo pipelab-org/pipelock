@@ -142,6 +142,16 @@ if ! python3 "$REPO_ROOT/scripts/release_doc_versions.py" "$REPO_ROOT" "$VERSION
   fail=1
 fi
 
+# 2e. Customer verifier pins, local verifier tag provenance, and post-tag
+# source parity must be ready BEFORE tagging. Running only the offline subset
+# here catches release_blocked=true, placeholder digests, missing verifier tags,
+# and post-tag verifier drift locally and in release-preflight without calling
+# package registries; release-verifier-install still verifies live registries
+# and customer installation.
+if ! "$REPO_ROOT/scripts/release-verifier-install-gate.sh" --tag "$VERSION" --preflight-only; then
+  fail=1
+fi
+
 # 3. The release keyring must be present BEFORE anything is built.
 #
 # GoReleaser embeds the public release keyring via
