@@ -26,6 +26,7 @@ const (
 	// whole-proxy or multi-transport completeness.
 	SiteReverseURLTarget         egressevidence.SiteID = "reverse.upstream_request.url.original.target"
 	SiteReverseURLPath           egressevidence.SiteID = "reverse.upstream_request.url.original.path"
+	SiteReverseMethod            egressevidence.SiteID = "reverse.upstream_request.envelope.original.method"
 	SiteReverseHeader            egressevidence.SiteID = "reverse.upstream_request.header.original.headers"
 	SiteReverseBodyOriginal      egressevidence.SiteID = "reverse.upstream_request.body.original.content"
 	SiteReverseBodyPostTransform egressevidence.SiteID = "reverse.upstream_request.body.post_transform.content"
@@ -48,6 +49,14 @@ var reverseProxyWiredSites = []egressevidence.Site{
 		Plane:     egressevidence.PlaneProxy,
 		Transport: egressevidence.TransportReverse,
 		Location:  egressevidence.LocationURL,
+		View:      egressevidence.ViewOriginal,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+	{
+		ID:        SiteReverseMethod,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationEnvelope,
 		View:      egressevidence.ViewOriginal,
 		Boundary:  egressevidence.BoundaryUpstreamRequest,
 	},

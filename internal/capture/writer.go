@@ -9,7 +9,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,11 +19,9 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"golang.org/x/crypto/nacl/box"
-
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 // dropSentinelInterval controls how many drops occur between sentinel entries
@@ -59,9 +59,8 @@ type WriterConfig struct {
 	RedactFn recorder.RedactFunc
 	// PrivKey is the Ed25519 key for signing checkpoints.
 	PrivKey ed25519.PrivateKey
-	// EscrowPublicKey is the X25519 public key for encrypting payload sidecars.
-	// When nil, no sidecars are written.
-	EscrowPublicKey *[32]byte
+	// EscrowPublicKey is the encoded recipient key. An empty string disables sidecars.
+	EscrowPublicKey string
 	// DropSink receives notifications when captures are dropped.
 	DropSink DropSink
 	// MetricsSink receives broader capture observability events for soak
@@ -84,19 +83,22 @@ type Writer struct {
 	baseCfg      recorder.Config
 	redactFn     recorder.RedactFunc
 	privKey      ed25519.PrivateKey
-	escrowPub    *[32]byte
-	dropSink     DropSink
-	metricsSink  MetricsSink
-	recorders    map[string]*recorder.Recorder
-	payloadSeq   map[string]uint64
-	metaRec      *recorder.Recorder
-	ch           chan captureEntry
-	buildVersion string
-	buildSHA     string
-	dropped      atomic.Int64
-	closed       atomic.Bool
-	closeOnce    sync.Once
-	done         chan struct{}
+	escrowPub    *escrow.PublicKey
+	writeSidecar func(path string, data []byte, mode os.FileMode) error
+	// sidecarFailures belongs to the worker goroutine.
+	sidecarFailures int
+	dropSink        DropSink
+	metricsSink     MetricsSink
+	recorders       map[string]*recorder.Recorder
+	payloadSeq      map[string]uint64
+	metaRec         *recorder.Recorder
+	ch              chan captureEntry
+	buildVersion    string
+	buildSHA        string
+	dropped         atomic.Int64
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	done            chan struct{}
 }
 
 // captureEntry is the internal message passed through the async channel from
@@ -117,10 +119,9 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		queueSize = defaultQueueSize
 	}
 
-	if cfg.EscrowPublicKey != nil {
-		if err := signing.ValidateX25519PublicKey(cfg.EscrowPublicKey[:]); err != nil {
-			return nil, fmt.Errorf("invalid capture escrow public key: %w", err)
-		}
+	escrowPub, err := escrow.ParsePublicKey(cfg.EscrowPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid capture escrow public key: %w", err)
 	}
 
 	// Create the meta recorder for drop sentinels. It lives in a
@@ -137,7 +138,8 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		baseCfg:      cfg.RecorderConfig,
 		redactFn:     cfg.RedactFn,
 		privKey:      cfg.PrivKey,
-		escrowPub:    cfg.EscrowPublicKey,
+		escrowPub:    escrowPub,
+		writeSidecar: writeNewSidecar,
 		dropSink:     cfg.DropSink,
 		metricsSink:  cfg.MetricsSink,
 		recorders:    make(map[string]*recorder.Recorder),
@@ -197,24 +199,63 @@ func (w *Writer) getRecorder(sessionID string) (*recorder.Recorder, error) {
 // writePayloadSidecar encrypts scannerInput to a sidecar file and returns
 // the filename. seq is the per-session sidecar ordinal, not recorder seq.
 // Returns ("", nil) if no escrow key is configured or payload is empty.
-func (w *Writer) writePayloadSidecar(sessionDir string, seq uint64, payload string) (string, error) {
+func (w *Writer) writePayloadSidecar(sessionDir, sessionID string, seq uint64, payload string) (string, error) {
 	if w.escrowPub == nil || payload == "" {
 		return "", nil
 	}
 
 	filename := fmt.Sprintf("%06d.payload.enc", seq)
+	if w.escrowPub.IsHybrid() {
+		// A writer restart may reuse the ordinal. Hybrid sidecars need a
+		// unique reference across writers for the record binding.
+		var token [16]byte
+		rand.Read(token[:])
+		filename = fmt.Sprintf("%06d-%x.payload.enc", seq, token)
+	}
 	path := filepath.Join(filepath.Clean(sessionDir), filename)
 
-	encrypted, err := box.SealAnonymous(nil, []byte(payload), w.escrowPub, rand.Reader)
+	binding := escrow.Binding{Kind: escrow.CapturePayload, Session: sessionID, Ref: filename}
+	encrypted, err := w.escrowPub.Seal(binding, []byte(payload))
 	if err != nil {
 		return "", fmt.Errorf("encrypt payload: %w", err)
 	}
 
-	if err := os.WriteFile(path, encrypted, 0o600); err != nil {
+	write := os.WriteFile
+	if w.escrowPub.IsHybrid() {
+		write = w.writeSidecar
+	}
+	if err := write(path, encrypted, 0o600); err != nil {
 		return "", fmt.Errorf("write payload sidecar: %w", err)
 	}
 
 	return filename, nil
+}
+
+// writeNewSidecar creates a file that must not exist and removes that same file
+// if the write fails. It needs no hard links, so it works on network and FUSE
+// mounts. Open and remove both use the cleaned path: a directory symlink before
+// ".." makes the path as spelled a different file, and removing that spelling
+// would delete the wrong one and leave the partial sidecar behind.
+func writeNewSidecar(path string, data []byte, mode os.FileMode) error {
+	clean := filepath.Clean(path)
+	file, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return errors.Join(err, os.Remove(clean))
+	}
+	return nil
+}
+
+// reportSidecarFailure logs the first lost payload and every 100th after it.
+// The summary is still recorded, so nothing else tells the operator.
+func (w *Writer) reportSidecarFailure(err error) {
+	w.sidecarFailures++
+	if w.sidecarFailures%dropSentinelInterval == 1 {
+		slog.Error("captured payload wasn't saved; only its summary was recorded", "failures", w.sidecarFailures, "error", err)
+	}
 }
 
 // worker reads entries from the channel and persists them. It runs in a
@@ -244,9 +285,10 @@ func (w *Writer) worker() {
 		payloadSeq := w.payloadSeq[ce.entry.SessionID]
 		w.payloadSeq[ce.entry.SessionID] = payloadSeq + 1
 
-		payloadRef, sidecarErr := w.writePayloadSidecar(sessionDir, payloadSeq, sidecarPayload)
+		payloadRef, sidecarErr := w.writePayloadSidecar(sessionDir, ce.entry.SessionID, payloadSeq, sidecarPayload)
 		if sidecarErr != nil {
 			// Sidecar failed -- keep the summary with PayloadComplete: false.
+			w.reportSidecarFailure(sidecarErr)
 			ce.summary.PayloadComplete = false
 			ce.summary.PayloadRef = ""
 		} else if payloadRef != "" {

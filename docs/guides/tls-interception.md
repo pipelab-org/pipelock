@@ -232,6 +232,12 @@ HTTPS_PROXY=http://127.0.0.1:8888 \
 
 Check the pipelock logs (stderr) for scan results.
 
+## Post-Quantum Key Exchange
+
+An inspected connection is two TLS connections, one from the client to Pipelock and one from Pipelock to the site. Each negotiates its own keys. Pipelock offers the hybrid X25519MLKEM768 exchange on both, and uses it when the other end supports it too. That protects recorded traffic from being decrypted later by a quantum computer.
+
+If the client or the site doesn't support it, that connection uses a classical exchange. Pipelock doesn't refuse it. A site that only supports TLS 1.2 always gets a classical exchange. Certificates, including the ones Pipelock generates, still use classical signatures.
+
 ## Troubleshooting
 
 ### "certificate signed by unknown authority"

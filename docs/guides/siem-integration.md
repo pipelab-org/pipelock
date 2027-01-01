@@ -95,6 +95,8 @@ on a sink to receive the info events as well.
 | `adaptive_escalation`* | Session threat score escalated. Adaptive enforcement v2 upgrades actions at all enforcement points (elevated, high, critical levels). | `session`, `from`, `to`, `client_ip`, `request_id`, `score` |
 | `chain_detection`† | Tool-call chain pattern matched | `pattern`, `pattern_severity`, `action`, `tool`, `session`, `mitre_technique` |
 
+For `kill_switch_deny` at request arrival, `endpoint` is a local route such as `/fetch`, `unmatched` for other local requests, or `egress` for traffic bound for another destination. A later CONNECT check can leave the endpoint empty.
+
 \* Critical when `to` is `block`. Otherwise warn. In v1, escalation is scoring and event emission only.
 
 † Critical when the configured action is `block`. Otherwise warn. The severity comes from the action, not from the pattern's own `pattern_severity` field.

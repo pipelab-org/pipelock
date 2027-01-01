@@ -1,0 +1,9 @@
+# ML-DSA-87 public keys that sign Pipelock releases, one per line:
+#
+#   stable  PUBLIC_HEX   signs Stable releases and is trusted by every build
+#   preview PUBLIC_HEX   signs Preview builds and is trusted only by them
+#
+# Every binary compiles this file in, so a change goes through code review.
+# Listing keys here makes the build require a second signature on each release it
+# installs, and makes the release checks require one before publishing. List both
+# channels or neither. No keys are listed yet, so nothing requires one.

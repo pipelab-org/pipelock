@@ -3,6 +3,7 @@ module github.com/luckyPipewrench/pipelock
 go 1.26.0
 
 require (
+	filippo.io/mldsa v1.0.0
 	github.com/BurntSushi/toml v1.6.0
 	github.com/common-fate/httpsig v0.2.1
 	github.com/dunglas/httpsfv v1.1.2

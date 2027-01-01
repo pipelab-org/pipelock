@@ -13,6 +13,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/gitlayout"
 )
 
 // ControlSurfaceBudget sets per-workspace limits for a control-path snapshot.
@@ -836,7 +838,7 @@ func (w *controlWalker) scanTreeChild(tree controlTree, path string, listed fs.D
 	if tree.gitDir != "" {
 		rel, _ := filepath.Rel(tree.gitDir, path)
 		rel = filepath.ToSlash(rel)
-		if !tree.fixed && volatileGitEntry(rel, info.Mode()) {
+		if !tree.fixed && gitlayout.Volatile(rel, info.Mode()) {
 			return
 		}
 		if info.IsDir() && w.gitMetadataChild(path, rel) {
@@ -1034,41 +1036,6 @@ func (p controlPass) discovered(path string) bool {
 
 func examinedBeforeListing(name string) bool {
 	return name == ".git" || slices.Contains(fixedControlPaths[:], name)
-}
-
-func volatileGitEntry(path string, mode fs.FileMode) bool {
-	if mode.IsDir() {
-		switch path {
-		// Git LFS stores content by object ID under lfs/objects.
-		// https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
-		case "lfs/objects", "objects/pack", "objects/info/commit-graphs", "refs", "logs", "reftable", "rr-cache":
-			return true
-		}
-		digits, objectShard := strings.CutPrefix(path, "objects/")
-		return objectShard && len(digits) == 2 && lowercaseHex(digits)
-	}
-	if mode.IsRegular() {
-		switch path {
-		// Git holds objects/maintenance.lock while background maintenance runs,
-		// which a commit can start (builtin/gc.c, maintenance_run_tasks).
-		case "objects/maintenance.lock":
-			return true
-		case "HEAD", "index", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "COMMIT_EDITMSG",
-			"MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG", "AUTO_MERGE",
-			"CHERRY_PICK_HEAD", "REVERT_HEAD", "TAG_EDITMSG", "NOTES_EDITMSG", "gc.log", "gc.pid",
-			"objects/info/packs", "objects/info/commit-graph", "info/refs":
-			return true
-		}
-		digits, sharedIndex := strings.CutPrefix(path, "sharedindex.")
-		return sharedIndex && (len(digits) == 40 || len(digits) == 64) && lowercaseHex(digits)
-	}
-	return false
-}
-
-func lowercaseHex(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-	}) == -1
 }
 
 // DiffControlSurface compares each pass even when another pass was truncated.

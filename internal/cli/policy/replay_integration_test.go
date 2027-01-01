@@ -20,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"golang.org/x/crypto/nacl/box"
 )
@@ -194,37 +195,55 @@ func TestReplayCmd_EscrowSidecarRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
-	w, err := capture.NewWriter(capture.WriterConfig{
-		RecorderConfig: recorder.Config{
-			Enabled:           true,
-			Dir:               sessionsDir,
-			MaxEntriesPerFile: 100,
-		},
-		QueueSize:       64,
-		BuildVersion:    testBuildVersion,
-		BuildSHA:        testBuildSHA,
-		EscrowPublicKey: pub,
-	})
+	hybridPublic, hybridPrivate, err := escrow.Generate()
 	if err != nil {
-		t.Fatalf("NewWriter: %v", err)
+		t.Fatal(err)
 	}
-	w.ObserveDLPVerdict(context.Background(), &capture.DLPVerdictRecord{
-		Subsurface:      "forward",
-		Transport:       "forward",
-		SessionID:       testCaptureSession,
-		RequestID:       "req-sidecar",
-		ConfigHash:      "original-hash",
-		TransformKind:   capture.TransformRaw,
-		ScannerInput:    replayFakeAWSKey,
-		EffectiveAction: config.ActionAllow,
-		Outcome:         capture.OutcomeClean,
-		Request: capture.CaptureRequest{
-			Method: "POST",
-			URL:    "https://api.example.com/upload",
-		},
-	})
-	if err := w.Close(); err != nil {
-		t.Fatalf("Writer.Close: %v", err)
+	legacyPrivate := hex.EncodeToString(priv[:])
+	for _, tc := range []struct{ session, key string }{
+		{testCaptureSession, hex.EncodeToString(pub[:])},
+		{"hybrid-capture-session", hybridPublic},
+	} {
+		w, err := capture.NewWriter(capture.WriterConfig{
+			RecorderConfig: recorder.Config{
+				Enabled:           true,
+				Dir:               sessionsDir,
+				MaxEntriesPerFile: 100,
+			},
+			QueueSize:       64,
+			BuildVersion:    testBuildVersion,
+			BuildSHA:        testBuildSHA,
+			EscrowPublicKey: tc.key,
+		})
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.ObserveDLPVerdict(context.Background(), &capture.DLPVerdictRecord{
+			Subsurface:      "forward",
+			Transport:       "forward",
+			SessionID:       tc.session,
+			RequestID:       "req-sidecar",
+			ConfigHash:      "original-hash",
+			TransformKind:   capture.TransformRaw,
+			ScannerInput:    replayFakeAWSKey,
+			EffectiveAction: config.ActionAllow,
+			Outcome:         capture.OutcomeClean,
+			Request: capture.CaptureRequest{
+				Method: "POST",
+				URL:    "https://api.example.com/upload",
+			},
+		})
+		if err := w.Close(); err != nil {
+			t.Fatalf("Writer.Close: %v", err)
+		}
+
+	}
+	keysDir := t.TempDir()
+	legacyPath, hybridPath := filepath.Join(keysDir, "legacy.key"), filepath.Join(keysDir, "hybrid.key")
+	for path, key := range map[string]string{legacyPath: legacyPrivate, hybridPath: hybridPrivate} {
+		if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	configFile := writeCandidateConfig(t)
@@ -234,7 +253,8 @@ func TestReplayCmd_EscrowSidecarRoundTrip(t *testing.T) {
 		"replay",
 		"--config", configFile,
 		"--sessions", sessionsDir,
-		"--escrow-private-key", hex.EncodeToString(priv[:]),
+		"--escrow-private-key-file", legacyPath,
+		"--escrow-private-key-file", hybridPath,
 		"--report-json", jsonPath,
 	})
 	var buf bytes.Buffer
@@ -261,8 +281,8 @@ func TestReplayCmd_EscrowSidecarRoundTrip(t *testing.T) {
 	if status.Grade != capture.CaptureGradeFull || !status.Sidecar {
 		t.Fatalf("dlp status = %#v, want full sidecar", status)
 	}
-	if report.NewBlocks != 1 {
-		t.Fatalf("NewBlocks = %d, want 1", report.NewBlocks)
+	if report.NewBlocks != 2 {
+		t.Fatalf("NewBlocks = %d, want 2", report.NewBlocks)
 	}
 }
 

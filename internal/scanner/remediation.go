@@ -354,6 +354,10 @@ type RemediationGuidance struct {
 	AgentReason     string // terse WHY, NO knob/path/how-to-unblock
 }
 
+// RequestMethodDLPPrefix opens the reason of a request refused for a DLP
+// finding in its HTTP method.
+const RequestMethodDLPPrefix = "request method DLP: "
+
 // remediationGuidance is the canonical per-label block-remediation table. Each
 // entry pairs the operator's exact allow-path with the terse, non-procedural
 // reason shown to the agent. Consumers read it via GuidanceFor; the parity and
@@ -1102,6 +1106,12 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		return RemediationGuidance{
 			OperatorKnob: "The tools/list inventory cannot be safely inspected or admitted into the current baseline. Correct or reduce the upstream inventory and retry; `mcp_tool_scanning.action` does not override this refusal.",
 			AgentReason:  auditRuntimeAgentReason,
+		}, true
+	}
+	if label == ScannerDLP && strings.HasPrefix(reason, RequestMethodDLPPrefix) {
+		return RemediationGuidance{
+			OperatorKnob: "The HTTP request method matched a DLP pattern and was withheld from records. Check that the client is sending the intended HTTP method. If a legitimate custom method matches a pattern you configured, narrow that entry in `dlp.patterns` or set its `action: warn`; `request_body_scanning.action`, `suppress` and `exempt_domains` do not govern this check.",
+			AgentReason:  secretAgentReason,
 		}, true
 	}
 	if label == ScannerDLP && hasQueryGrantValidityNote(reason) {

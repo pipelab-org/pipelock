@@ -36,6 +36,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/emitformat"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -3372,6 +3373,10 @@ func ValidateRequestPolicyExactRequest(r RequestPolicyExactRequest) error {
 	return nil
 }
 
+// KnownHTTPMethod reports whether m is one of the fixed method names Pipelock
+// recognizes in policy. Any other method is text the client chose.
+func KnownHTTPMethod(m string) bool { return validHTTPMethod(m) }
+
 func validHTTPMethod(m string) bool {
 	switch m {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
@@ -5743,21 +5748,16 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 	default:
 		return fmt.Errorf("flight_recorder.file_mode must be 0600, 0640, or 0660 when set")
 	}
+	// An unused key is not checked, so a config with raw_escrow off keeps loading.
 	if c.FlightRecorder.RawEscrow {
 		if c.FlightRecorder.EscrowPublicKey == "" {
 			return fmt.Errorf("flight_recorder.escrow_public_key is required when raw_escrow is enabled")
 		}
-		if len(c.FlightRecorder.EscrowPublicKey) != 64 {
-			return fmt.Errorf("flight_recorder.escrow_public_key must be exactly 64 hex characters")
-		}
-		keyBytes, err := hex.DecodeString(c.FlightRecorder.EscrowPublicKey)
-		if err != nil {
-			return fmt.Errorf("flight_recorder.escrow_public_key must be hex: %w", err)
-		}
-		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
-			return fmt.Errorf("flight_recorder.escrow_public_key is invalid: %w", err)
+		if _, err := escrow.ParsePublicKey(c.FlightRecorder.EscrowPublicKey); err != nil {
+			return fmt.Errorf("flight_recorder.escrow_public_key: %w", err)
 		}
 	}
+
 	return nil
 }
 

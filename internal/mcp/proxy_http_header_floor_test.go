@@ -175,3 +175,56 @@ func TestMCPListenerForwardedHeaderCoreEgressCollection(t *testing.T) {
 		assertMCPCollection(t, m, 1, 1, 0)
 	})
 }
+
+func TestMCPListenerParamHeaderNameCoreDLP(t *testing.T) {
+	name := "Mcp-Param-" + "AKIA" + "IOSFODNN7EXAMPLE"
+	for label, mod := range map[string]func(*config.RequestBodyScanning){
+		"sensitive":       func(c *config.RequestBodyScanning) { c.HeaderMode = config.HeaderModeSensitive },
+		"all":             func(c *config.RequestBodyScanning) { c.HeaderMode = config.HeaderModeAll },
+		"scanning is off": func(c *config.RequestBodyScanning) { c.ScanHeaders = false },
+	} {
+		t.Run(label, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.ApplyDefaults()
+			mod(&cfg.RequestBodyScanning)
+			sc := scanner.MustNew(cfg)
+			defer sc.Close()
+			got := scanMCPListenerHeadersForDLP(t.Context(), http.Header{name: {"ordinary"}}, sc, &cfg.RequestBodyScanning)
+			if got == nil || len(got.matches) == 0 {
+				t.Fatalf("missing finding: %+v", got)
+			}
+			if got.header != mcpListenerMatchedHeaderName {
+				t.Fatalf("finding repeats the matched name: %q", got.header)
+			}
+			if got := scanMCPListenerHeadersForDLP(t.Context(), http.Header{"Mcp-Param-Region": {"us-east-1"}}, sc, &cfg.RequestBodyScanning); got != nil {
+				t.Fatalf("ordinary parameter flagged: %+v", got)
+			}
+		})
+	}
+}
+
+func TestMCPListenerInformationalHeaderNameWithheldFromValueFinding(t *testing.T) {
+	t.Parallel()
+	const name = "Mcp-Param-Sample"
+	const value = "SAMPLE-VALUE"
+	cfg := config.Defaults()
+	cfg.ApplyDefaults()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+		config.DLPPattern{Name: "Sample Header", Regex: "^" + name + "$", Severity: config.SeverityMedium, Action: config.ActionWarn},
+		config.DLPPattern{Name: "Sample Value", Regex: "^" + value + "$", Severity: config.SeverityMedium},
+	)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	for _, tc := range []struct{ name, want string }{
+		{"Mcp-Param-Region", "Mcp-Param-Region"},
+		{name, mcpListenerMatchedHeaderName},
+	} {
+		got := scanMCPListenerHeadersForDLP(t.Context(), http.Header{tc.name: {value}}, sc, &cfg.RequestBodyScanning)
+		if got == nil || got.header != tc.want {
+			t.Errorf("finding for %q = %+v, want source %q", tc.name, got, tc.want)
+		}
+	}
+}

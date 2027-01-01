@@ -26,17 +26,71 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"filippo.io/mldsa"
 )
 
 // serialBits is the number of random bits used for certificate serial numbers.
 const serialBits = 128
 
+// KeyType selects the signing key used by an issued certificate.
+type KeyType string
+
+const (
+	ECDSAP256 KeyType = "ecdsa-p256"
+	MLDSA87   KeyType = "ml-dsa-87"
+)
+
+// ErrMLDSATLSUnsupported indicates that the Go runtime lacks native ML-DSA
+// certificate support. Generators return it before writing any material.
+var ErrMLDSATLSUnsupported = errors.New("ML-DSA-87 certificates require a Go runtime with native ML-DSA X.509 and TLS support (Go 1.27 or later)")
+
+// CheckKeyType checks whether this runtime can issue certificates with keyType.
+func CheckKeyType(keyType KeyType) error {
+	switch keyType {
+	case "", ECDSAP256:
+		return nil
+	case MLDSA87:
+		// A syntactically valid public key is sufficient to exercise the
+		// native X.509 marshaler without generating a private key.
+		public, err := mldsa.NewPublicKey(mldsa.MLDSA87(), make([]byte, mldsa.MLDSA87PublicKeySize))
+		if err != nil {
+			return fmt.Errorf("construct ML-DSA support probe: %w", err)
+		}
+		if _, err := x509.MarshalPKIXPublicKey(public); err != nil {
+			return fmt.Errorf("%w: %w", ErrMLDSATLSUnsupported, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported certificate key type %q", keyType)
+	}
+}
+
+func generateKey(keyType KeyType) (crypto.Signer, error) {
+	if err := CheckKeyType(keyType); err != nil {
+		return nil, err
+	}
+	if keyType == MLDSA87 {
+		return mldsa.GenerateKey(mldsa.MLDSA87())
+	}
+	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+}
+
 // GenerateCA creates a self-signed ECDSA P-256 CA certificate.
 func GenerateCA(org string, validity time.Duration) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	cert, key, certPEM, err := GenerateCAWithKeyType(org, validity, ECDSAP256)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return cert, key.(*ecdsa.PrivateKey), certPEM, nil
+}
+
+// GenerateCAWithKeyType creates a self-signed CA for private TLS.
+func GenerateCAWithKeyType(org string, validity time.Duration, keyType KeyType) (*x509.Certificate, crypto.Signer, []byte, error) {
 	if validity <= 0 {
 		return nil, nil, nil, errors.New("CA validity must be positive")
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := generateKey(keyType)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("generate CA key: %w", err)
 	}
@@ -62,7 +116,7 @@ func GenerateCA(org string, validity time.Duration) (*x509.Certificate, *ecdsa.P
 		MaxPathLenZero:        true, // explicitly encode MaxPathLen=0 in the certificate
 	}
 
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create CA cert: %w", err)
 	}
@@ -80,9 +134,10 @@ func GenerateCA(org string, validity time.Duration) (*x509.Certificate, *ecdsa.P
 // LeafOptions describes a leaf certificate to issue from a CA. It generalizes
 // GenerateLeaf so callers can mint mTLS client identities (SPIFFE URI SANs,
 // client-auth EKU) in addition to plain server certs. KeyUsage is fixed to
-// DigitalSignature because the leaf key is always ECDSA P-256 (RFC 5480
-// Section 3); ExtKeyUsage defaults to server-auth when left empty.
+// DigitalSignature. ExtKeyUsage defaults to server-auth and KeyType
+// defaults to ECDSA P-256.
 type LeafOptions struct {
+	KeyType               KeyType
 	CommonName            string
 	DNSNames              []string
 	IPAddresses           []net.IP
@@ -128,7 +183,7 @@ func GenerateLeafCert(ca *x509.Certificate, caKey crypto.PrivateKey, opts LeafOp
 	if len(opts.DNSNames) == 0 && len(opts.IPAddresses) == 0 && len(opts.URIs) == 0 {
 		return nil, errors.New("leaf certificate requires at least one SAN (DNS, IP, or URI)")
 	}
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, err := generateKey(opts.KeyType)
 	if err != nil {
 		return nil, fmt.Errorf("generate leaf key: %w", err)
 	}
@@ -149,7 +204,7 @@ func GenerateLeafCert(ca *x509.Certificate, caKey crypto.PrivateKey, opts LeafOp
 		Subject:               pkix.Name{CommonName: opts.CommonName},
 		NotBefore:             time.Now().Add(-1 * time.Hour), // backdate 1h for clock skew tolerance
 		NotAfter:              time.Now().Add(opts.TTL),
-		KeyUsage:              x509.KeyUsageDigitalSignature, // ECDSA: DigitalSignature only (RFC 5480 Section 3)
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           extKeyUsage,
 		DNSNames:              opts.DNSNames,
 		IPAddresses:           opts.IPAddresses,
@@ -157,7 +212,7 @@ func GenerateLeafCert(ca *x509.Certificate, caKey crypto.PrivateKey, opts LeafOp
 		CRLDistributionPoints: opts.CRLDistributionPoints,
 	}
 
-	certDER, err := x509.CreateCertificate(rand.Reader, template, ca, &leafKey.PublicKey, caKey)
+	certDER, err := x509.CreateCertificate(rand.Reader, template, ca, leafKey.Public(), caKey)
 	if err != nil {
 		return nil, fmt.Errorf("create leaf cert: %w", err)
 	}
@@ -169,7 +224,7 @@ func GenerateLeafCert(ca *x509.Certificate, caKey crypto.PrivateKey, opts LeafOp
 }
 
 // SaveCA writes the CA cert and key to PEM files. Returns error if files exist.
-func SaveCA(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.PrivateKey) error {
+func SaveCA(certPath, keyPath string, cert *x509.Certificate, key crypto.Signer) error {
 	certPath = filepath.Clean(certPath)
 	keyPath = filepath.Clean(keyPath)
 
@@ -179,31 +234,66 @@ func SaveCA(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.Private
 	if _, err := os.Stat(keyPath); err == nil {
 		return fmt.Errorf("CA key already exists at %s (use --force to overwrite)", keyPath)
 	}
-	return writeCAFiles(certPath, keyPath, cert, key)
-}
-
-// SaveCAForce writes the CA cert and key, overwriting existing files.
-func SaveCAForce(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.PrivateKey) error {
-	return writeCAFiles(filepath.Clean(certPath), filepath.Clean(keyPath), cert, key)
-}
-
-// EncodeCA returns the PEM forms of a CA certificate and key, as LoadCA reads
-// them, for a caller that publishes the files itself.
-func EncodeCA(cert *x509.Certificate, key *ecdsa.PrivateKey) (certPEM, keyPEM []byte, err error) {
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal CA key: %w", err)
-	}
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	return certPEM, keyPEM, nil
-}
-
-func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.PrivateKey) error {
 	certPEM, keyPEM, err := EncodeCA(cert, key)
 	if err != nil {
 		return err
 	}
+	return writePair(certPath, keyPath, certPEM, keyPEM, os.O_EXCL, "CA")
+}
+
+// SaveCAForce writes the CA cert and key, overwriting existing files.
+func SaveCAForce(certPath, keyPath string, cert *x509.Certificate, key crypto.Signer) error {
+	return writeCAFiles(filepath.Clean(certPath), filepath.Clean(keyPath), cert, key)
+}
+
+// EncodeCA returns the PEM forms of a CA certificate and its private key.
+// TLS interception reads the ECDSA form through LoadCA.
+func EncodeCA(cert *x509.Certificate, key crypto.Signer) (certPEM, keyPEM []byte, err error) {
+	return encodePair(cert.Raw, key)
+}
+
+func encodePair(certDER []byte, key any) ([]byte, []byte, error) {
+	var keyDER []byte
+	var err error
+	keyType := "PRIVATE KEY"
+	if ecKey, ok := key.(*ecdsa.PrivateKey); ok {
+		keyDER, err = x509.MarshalECPrivateKey(ecKey)
+		keyType = "EC PRIVATE KEY"
+	} else {
+		keyDER, err = x509.MarshalPKCS8PrivateKey(key)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal certificate key: %w", err)
+	}
+	defer clear(keyDER)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	return certPEM, pem.EncodeToMemory(&pem.Block{Type: keyType, Bytes: keyDER}), nil
+}
+
+// SaveLeaf writes a newly issued leaf certificate and private key. Existing
+// files are refused.
+func SaveLeaf(certPath, keyPath string, cert *tls.Certificate) error {
+	if cert == nil || len(cert.Certificate) != 1 {
+		return errors.New("save leaf requires exactly one certificate")
+	}
+	certPath, keyPath = filepath.Clean(certPath), filepath.Clean(keyPath)
+	certPEM, keyPEM, err := encodePair(cert.Certificate[0], cert.PrivateKey)
+	if err != nil {
+		return err
+	}
+	return writePair(certPath, keyPath, certPEM, keyPEM, os.O_EXCL, "leaf")
+}
+
+func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key crypto.Signer) error {
+	certPEM, keyPEM, err := EncodeCA(cert, key)
+	if err != nil {
+		return err
+	}
+	return writePair(certPath, keyPath, certPEM, keyPEM, os.O_TRUNC, "CA")
+}
+
+func writePair(certPath, keyPath string, certPEM, keyPEM []byte, mode int, kind string) error {
+	defer clear(keyPEM)
 	if err := os.MkdirAll(filepath.Dir(certPath), 0o750); err != nil {
 		return fmt.Errorf("create cert directory: %w", err)
 	}
@@ -211,16 +301,29 @@ func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.P
 		return fmt.Errorf("create key directory: %w", err)
 	}
 
-	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
-		return fmt.Errorf("write CA cert: %w", err)
+	if err := writePEM(certPath, certPEM, mode); err != nil {
+		return fmt.Errorf("write %s cert: %w", kind, err)
 	}
 
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writePEM(keyPath, keyPEM, mode); err != nil {
 		_ = os.Remove(certPath) // clean up cert if key write fails
-		return fmt.Errorf("write CA key: %w", err)
+		return fmt.Errorf("write %s key: %w", kind, err)
 	}
 
 	return nil
+}
+
+func writePEM(path string, data []byte, mode int) error {
+	f, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|mode, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	err = errors.Join(writeErr, f.Close())
+	if err != nil && mode == os.O_EXCL {
+		_ = os.Remove(path)
+	}
+	return err
 }
 
 // LoadCA reads a CA certificate and private key from PEM files.

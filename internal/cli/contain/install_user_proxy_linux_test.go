@@ -278,6 +278,11 @@ func TestUserProxyConflictUsesPlannedHostListener(t *testing.T) {
 	if err := runInstall(t.Context(), env, opts); err != nil || !strings.Contains(out.String(), want) {
 		t.Fatalf("preview missed %s: %v, %s", want, err, out.String())
 	}
+	for _, part := range []string{"either service", "policy and activity log", "separate ports"} {
+		if !strings.Contains(out.String(), part) {
+			t.Fatalf("shared address preview missing %q: %s", part, out.String())
+		}
+	}
 	opts.dryRun = false
 	opts.takeUserProxyAddress = "127.0.0.1:8888"
 	if err := runInstall(t.Context(), env, opts); err == nil || !strings.Contains(err.Error(), want) {

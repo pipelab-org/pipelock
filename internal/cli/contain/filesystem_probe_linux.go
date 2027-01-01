@@ -255,8 +255,9 @@ func openNoFollowDir(path string) (*noFollowDir, error) {
 }
 
 // openatNoSymlinkDir opens rel under dirfd. openat2 refuses a symlink in any
-// component and refuses a walk that leaves dirfd. A kernel that cannot do
-// that open fails closed; a path open would follow the intermediate link.
+// component and refuses a walk that leaves dirfd. Linux before 5.6 lacks it,
+// so walk the components there. Any other refusal fails closed. A path open
+// would follow the intermediate link.
 func openatNoSymlinkDir(dirfd int, rel string) (int, error) {
 	how := &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
@@ -266,10 +267,40 @@ func openatNoSymlinkDir(dirfd int, rel string) (int, error) {
 	if err == nil {
 		return fd, nil
 	}
-	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
+	if errors.Is(err, unix.ENOSYS) {
+		return walkNoSymlinkDir(dirfd, rel)
+	}
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
 		return -1, fmt.Errorf("openat2 symlink-safe open is unavailable: %w", err)
 	}
 	return -1, err
+}
+
+// walkNoSymlinkDir opens rel one component at a time. Each open is relative to
+// the directory already held, so replacing a component cannot redirect it.
+func walkNoSymlinkDir(dirfd int, rel string) (int, error) {
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return -1, unix.EINVAL
+		}
+	}
+	current := dirfd
+	for i, part := range parts {
+		access := unix.O_PATH
+		if i == len(parts)-1 {
+			access = unix.O_RDONLY
+		}
+		next, err := unix.Openat(current, part, access|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if current != dirfd {
+			_ = unix.Close(current)
+		}
+		if err != nil {
+			return -1, err
+		}
+		current = next
+	}
+	return current, nil
 }
 
 func (d *noFollowDir) close() {

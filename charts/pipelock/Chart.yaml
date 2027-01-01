@@ -6,8 +6,8 @@ type: application
 # gate enforces that both equal the release tag. The chart publishes to an
 # OCI registry under this version as the tag, so a version that did not move
 # every release would overwrite the previously published chart in place.
-version: 3.9.0
-appVersion: "3.9.0"
+version: 3.10.0
+appVersion: "3.10.0"
 home: https://pipelab.org
 sources:
   - https://github.com/pipelab-org/pipelock
@@ -40,12 +40,8 @@ annotations:
       url: https://github.com/luckyPipewrench/pipelock-verify-python
   artifacthub.io/changes: |
     - kind: changed
-      description: Pipelock appVersion 3.9.0. Upgrade notes cover built-in response pattern removals, outbound wording and balanced taint changes, default daemon taint retention, chart memory defaults and receipt v3 readers.
+      description: Pipelock appVersion 3.10.0. Review workspace integrity manifest migration, built-in wording rules, image handling and MCP scanning settings before upgrading.
     - kind: added
-      description: Opt-in v3 receipt format and offline verifiers, agent control-file tool-policy rules, MCP external OAuth and door-mode guards, containment control-path auditing, and CONNECT port allowlists.
-    - kind: changed
-      description: Default proxy memory raised to a 160Mi request and 256Mi limit; incremental stream scanning and reduced scanner CPU and allocation overhead.
-    - kind: security
-      description: Inspect decoded gzip, zlib, bzip2, ZIP, and tar text within bounded limits; enforce core DLP floor on forwarded request headers; scan gzip and deflate request bodies; enforce request-body and trailer taint checks across read and extension HTTP methods.
+      description: Look up refused requests by the reference shown in the response.
     - kind: fixed
-      description: TLS interception in sandbox and guard, session task rotation exposure preservation, MCP stdio and HTTP receipt settlement, and cross-request and encoded DLP coverage.
+      description: Improve receipt handling on busy pages and recover from incomplete receipt logs at startup.

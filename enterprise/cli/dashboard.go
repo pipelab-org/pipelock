@@ -95,6 +95,8 @@ type dashboardServeOptions struct {
 	conductorServerCA   string
 	conductorOrg        string
 	conductorFleet      string
+
+	oidcSigningAlgorithms []string
 }
 
 func dashboardServeCmd() *cobra.Command {
@@ -165,6 +167,8 @@ because credentials would transit in cleartext.`,
 	cmd.Flags().StringVar(&opts.clientCAFile, "client-ca-file", "", "PEM trust anchor bundle for dashboard client certificates")
 	cmd.Flags().BoolVar(&opts.requireClientCert, "require-client-cert", false, "require and verify a mapped dashboard client certificate")
 	cmd.Flags().StringVar(&opts.clientCertRoleMap, "client-cert-role-map", "", "YAML file mapping client certificate SPKI SHA-256 fingerprints to permission roles")
+	cmd.Flags().StringSliceVar(&opts.oidcSigningAlgorithms, "oidc-signing-algorithms", nil,
+		"allowed OIDC token signature algorithms: RS256, ML-DSA-65, ML-DSA-87 (default: RS256)")
 	cmd.Flags().StringVar(&opts.oidcIssuer, "oidc-issuer", "",
 		"OIDC issuer URL used for discovery and exact iss validation")
 	cmd.Flags().StringVar(&opts.oidcAudience, "oidc-audience", "",
@@ -353,10 +357,11 @@ func (prepared *dashboardPreparedRuntime) prepare(cmd *cobra.Command, opts dashb
 	var oidcAuthenticator *dashboardOIDCAuthenticator
 	if strings.TrimSpace(opts.oidcIssuer) != "" {
 		oidcAuthenticator, err = newDashboardOIDCAuthenticator(ctx, dashboardOIDCOptions{
-			Issuer:      opts.oidcIssuer,
-			Audience:    dashboardOIDCAudience(opts),
-			RoleClaim:   opts.oidcRoleClaim,
-			RoleMapJSON: opts.oidcRoleMap,
+			SigningAlgorithms: opts.oidcSigningAlgorithms,
+			Issuer:            opts.oidcIssuer,
+			Audience:          dashboardOIDCAudience(opts),
+			RoleClaim:         opts.oidcRoleClaim,
+			RoleMapJSON:       opts.oidcRoleMap,
 		})
 		if err != nil {
 			return err

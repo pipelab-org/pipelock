@@ -86,7 +86,7 @@ response_scanning:
 
 **Pipelock coverage:**
 
-- **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised skill that modifies config files is detected.
+- **Workspace integrity monitoring:** `pipelock integrity check` compares the workspace with a SHA256 manifest and reports files added, changed or removed, such as a config file a compromised skill modified. It covers Git hooks and configuration, but not the data Git rewrites during ordinary use, paths you exclude or a Git directory outside the workspace. Each check lists what it left out.
 - **MCP response scanning:** optional phrase rules can flag known wording in tool results.
 - **MCP tool scanning:** optional phrase rules can flag known wording in tool descriptions, including some file exfiltration and cross-tool directives. SHA256 baseline detects rug-pull changes to tool definitions mid-session.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification. Unsigned or re-signed files are flagged.
