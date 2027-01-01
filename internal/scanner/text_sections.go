@@ -663,10 +663,10 @@ func (s *Scanner) scanDLPSections(ctx context.Context, text, cardView string, op
 				found, noted = append(found, r.Matches...), append(noted, r.InformationalMatches...)
 				continue // nothing was cut
 			}
-			r = s.dropCutDLPAnchors(r, held, func() TextDLPResult {
+			r = s.dropCutDLPAnchors(r, held, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := bodies[i].splitCutCarriers(bodies[i].text[sections[i].start:sections[i].end], sections[i].start, sections[i].end)
-				body := bodies[i].marked(sections[i], part, s.cutMarker)
+				body := bodies[i].marked(sections[i], part, marker)
 				res := s.scanDLPSection(confirmCtx, body, textSection{0, len(body.text)}, p.text, p.cards, scan, confirms, nil)
 				return mergeCutCarrierDLP(res, bodies[i].text, cut, func(c *textCarrier, full string) TextDLPResult {
 					return c.scanDLP(confirmCtx, s, full, p.text, p.cards, scan)
@@ -811,10 +811,10 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
 			result.Incomplete = result.Incomplete || r.Incomplete
-			r = s.dropCutDLPAnchors(r, nil, func() TextDLPResult {
+			r = s.dropCutDLPAnchors(r, nil, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
-				marked := cutPiece.marked(textSection{p.start, p.end}, part, s.cutMarker)
+				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)
 				text, cards := "", ""
 				if asText {
 					text = marked.text
@@ -909,21 +909,33 @@ var tokenViews = []string{
 
 // maybeCut reports whether a match can owe its anchor to a cut in the text.
 func (s *Scanner) maybeCut(rule string, span MatchSpan) bool {
-	return s.anchoredRules[rule] && !slices.ContainsFunc(tokenViews, func(view string) bool { return strings.Contains(span.ViewLabel, view) })
+	_, anchored := s.anchoredRules[rule]
+	return anchored && !slices.ContainsFunc(tokenViews, func(view string) bool { return strings.Contains(span.ViewLabel, view) })
 }
 
 // A part of a text is scanned again with its cut ends marked if it names a rule that
-// needs an anchor. What matches only without the marks owes it to the cut. A match at
+// uses an anchor. What matches only without the marks owes it to the cut. A match at
 // a true start or end lies inside a part around it as well, and is found there. The
 // second scan only confirms: it is not remembered, and what it says of files that the
 // marks or the cut damaged is ignored.
 
-func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, again func() TextDLPResult) TextDLPResult {
+func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, again func(string) TextDLPResult) TextDLPResult {
 	suspect := func(m TextDLPMatch) bool { return !held[m.PatternName] && s.maybeCut(m.PatternName, m.span) }
-	if !slices.ContainsFunc(r.Matches, suspect) && !slices.ContainsFunc(r.InformationalMatches, suspect) {
+	width := -1
+	for _, m := range r.Matches {
+		if suspect(m) {
+			width = max(width, s.anchoredRules[m.PatternName])
+		}
+	}
+	for _, m := range r.InformationalMatches {
+		if suspect(m) {
+			width = max(width, s.anchoredRules[m.PatternName])
+		}
+	}
+	if width < 0 {
 		return r
 	}
-	marked := again()
+	marked := again(cutMarker(width))
 	// A part that reached the limit both times is divided further.
 	if marked.Incomplete || limitedByDecoding(marked) && !limitedByDecoding(r) {
 		return r
@@ -935,12 +947,23 @@ func (s *Scanner) dropCutDLPAnchors(r TextDLPResult, held map[string]bool, again
 	return r
 }
 
-func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bool, again func() ResponseScanResult) ResponseScanResult {
+func (s *Scanner) dropCutWordingAnchors(r ResponseScanResult, held map[string]bool, again func(string) ResponseScanResult) ResponseScanResult {
 	suspect := func(m ResponseMatch) bool { return !held[m.PatternName] && s.maybeCut(m.PatternName, m.span) }
-	if !slices.ContainsFunc(r.Matches, suspect) && !slices.ContainsFunc(r.WarnedMatches, suspect) {
+	width := -1
+	for _, m := range r.Matches {
+		if suspect(m) {
+			width = max(width, s.anchoredRules[m.PatternName])
+		}
+	}
+	for _, m := range r.WarnedMatches {
+		if suspect(m) {
+			width = max(width, s.anchoredRules[m.PatternName])
+		}
+	}
+	if width < 0 {
 		return r
 	}
-	marked := again()
+	marked := again(cutMarker(width))
 	if marked.Failed() && (!isInjectionDecodingLimit(marked) || !isInjectionDecodingLimit(r)) {
 		return r
 	}
@@ -1018,54 +1041,60 @@ func (s *Scanner) matchWholeWording(ctx context.Context, text string) ResponseSc
 	return s.scanResponseMatchesWithOptions(outbound, text, "", nil, responseScanOptions{skipEncodedDecode: true}, newResponseMatchMemo(len(text)))
 }
 
-// expressionNeedsAnchor reports whether every match touches the start or
-// end of the text or of a line.
-func expressionNeedsAnchor(re *syntax.Regexp) bool {
+// expressionUsesAnchor reports whether any branch of re matches the start or
+// end of the text or of a line. Even when another branch matches without an
+// anchor (such as `(?:^|[.!?:]\s+)`), a section or piece cut can still supply
+// a synthetic boundary that triggers the anchored branch.
+func expressionUsesAnchor(re *syntax.Regexp) bool {
 	switch re.Op {
 	case syntax.OpBeginText, syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine:
 		return true
-	case syntax.OpStar, syntax.OpQuest:
-		return false
-	case syntax.OpRepeat:
-		return re.Min > 0 && expressionNeedsAnchor(re.Sub[0])
-	case syntax.OpAlternate:
-		return !slices.ContainsFunc(re.Sub, func(sub *syntax.Regexp) bool { return !expressionNeedsAnchor(sub) })
 	}
-	return slices.ContainsFunc(re.Sub, expressionNeedsAnchor)
+	return slices.ContainsFunc(re.Sub, expressionUsesAnchor)
 }
 
-// anchoredRuleNames also sizes the marker for rescans. A bounded rule must
-// not be able to consume the marker and reach the section from a false line
-// boundary. Alternate word and non-word characters for unbounded runs of
-// either class. The tilde next to the section keeps encoded runs separate.
-func anchoredRuleNames(sets ...[]*compiledPattern) (map[string]bool, string) {
-	var names map[string]bool
-	var width int
+// anchoredRuleWidths maps each rule that uses a start/end anchor to the bounded
+// ASCII width needed for its cut marker. Sizing per rule keeps unrelated wide
+// rules from bloating rescans for narrow ones.
+func anchoredRuleWidths(sets ...[]*compiledPattern) map[string]int {
+	var widths map[string]int
+	var unbounded func(*syntax.Regexp) (responseWindowWidth, bool)
+	unbounded = func(sub *syntax.Regexp) (responseWindowWidth, bool) {
+		return responseRegexpWidthWith(sub, 1, unbounded)
+	}
 	for _, p := range slices.Concat(sets...) {
 		if p.re == nil {
 			continue
 		}
 		tree, err := syntax.Parse(p.re.String(), syntax.Perl)
-		if err != nil || !expressionNeedsAnchor(tree) {
+		if err != nil || !expressionUsesAnchor(tree) {
 			continue
 		}
-		if names == nil {
-			names = make(map[string]bool)
+		if widths == nil {
+			widths = make(map[string]int)
 		}
-		names[p.name] = true
-		// Count only bounded parts, on either side of an unbounded run.
-		// A trailing .* must not discard a bounded prefix, or vice versa.
-		// The marker is ASCII, so each character costs one byte.
-		w, ok := responseRegexpWidthWith(tree, 1, func(*syntax.Regexp) (responseWindowWidth, bool) {
-			return responseWindowWidth{}, true
-		})
+		// Count bounded parts on either side of, and inside, unbounded repeats.
+		// A trailing .*, leading .*, or +/{min,} wrapper must not discard a
+		// bounded prefix or suffix. The marker is ASCII, so each character costs
+		// one byte.
+		w, ok := responseRegexpWidthWith(tree, 1, unbounded)
+		ruleWidth := w.fixed
 		if !ok {
-			width = responseWindowMaxWidth
-		} else {
-			width = max(width, w.fixed)
+			ruleWidth = responseWindowMaxWidth
+		}
+		if prev, exists := widths[p.name]; !exists || ruleWidth > prev {
+			widths[p.name] = ruleWidth
 		}
 	}
-	return names, strings.Repeat("x~", width/2) + "x"
+	return widths
+}
+
+// cutMarker builds a marker that bounded rules up to width characters cannot
+// cross from a false line boundary. Alternating word, space, and non-word
+// punctuation defeats unbounded \w, \W, \s, and \S runs; each "x ~" unit
+// contributes two non-space bytes, and marked places "~" adjacent to the part.
+func cutMarker(width int) string {
+	return strings.Repeat("x ~", max(1, width/2)) + "x"
 }
 
 // noFindings is shared by all results without one.
@@ -1243,10 +1272,10 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 		if at == (textSection{0, len(bodies[i].text)}) {
 			continue // nothing was cut
 		}
-		results[first+i] = s.dropCutWordingAnchors(results[first+i], held, func() ResponseScanResult {
+		results[first+i] = s.dropCutWordingAnchors(results[first+i], held, func(marker string) ResponseScanResult {
 			confirmCtx, _ := syntheticSectionScanContext(ctx)
 			part, cut := bodies[i].splitCutCarriers(bodies[i].text[at.start:at.end], at.start, at.end)
-			body := bodies[i].marked(at, part, s.cutMarker)
+			body := bodies[i].marked(at, part, marker)
 			res := s.scanInjectionSection(confirmCtx, body, textSection{0, len(body.text)}, confirms, false)
 			return s.mergeCutCarrierInjection(confirmCtx, res, bodies[i].text, cut)
 		})
@@ -1435,10 +1464,10 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			}
 			r, pieceOwn := scan(ctx, p.text, pStart, pEnd)
 			own = own && pieceOwn
-			r = s.dropCutWordingAnchors(r, nil, func() ResponseScanResult {
+			r = s.dropCutWordingAnchors(r, nil, func(marker string) ResponseScanResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
 				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
-				marked := cutPiece.marked(textSection{p.start, p.end}, part, s.cutMarker)
+				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)
 				res := s.ScanResponseOutbound(confirmCtx, marked.text)
 				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
 			})

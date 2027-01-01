@@ -364,8 +364,7 @@ type Scanner struct {
 	historyStretches          cleanScanMemo[*stretchFacts] // apart, so neither takes the other's scopes
 	sectionResults            sectionResultMemo
 	sectionPhrases            cleanScanMemo[*phraseResult]
-	anchoredRules             map[string]bool
-	cutMarker                 string
+	anchoredRules             map[string]int
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
@@ -1117,7 +1116,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		responseSyntaxPrimary, responseSyntaxOptionalSpace, responseSyntaxVowelFold,
 	)
 
-	s.anchoredRules, s.cutMarker = anchoredRuleNames(s.dlpPatterns, s.core.dlpPatterns, s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+	s.anchoredRules = anchoredRuleWidths(s.dlpPatterns, s.core.dlpPatterns, s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
 		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns)
 	s.responseMatchingLiterals = responseMatchingProgram(
 		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,
