@@ -30,6 +30,8 @@ func (e discoveryRefusalError) Error() string { return string(e) }
 
 const errDiscoveryToolAbsent = discoveryRefusalError("tool absent from complete discovery inventory")
 
+var errDiscoveryInventoryMismatch = errors.New("discovery inventory mismatch")
+
 // discoveryClientReason returns the part of a discovery failure that is safe to
 // show the listener's client, or "" when no part of it is Pipelock's own text.
 func discoveryClientReason(err error) string {
@@ -138,14 +140,16 @@ func (state *mcpListenerClientState) acquireToolContractWithDiscovery(ctx contex
 }
 
 type mcpContractDiscoveryRequest struct {
-	request  *http.Request
-	client   *http.Client
-	upstream string
-	opts     MCPProxyOpts
-	state    *mcpListenerClientState
-	log      io.Writer
-	tool     string
-	bridge   *transport.HTTPClient
+	request         *http.Request
+	client          *http.Client
+	upstream        string
+	opts            MCPProxyOpts
+	state           *mcpListenerClientState
+	log             io.Writer
+	tool            string
+	bridge          *transport.HTTPClient
+	requireOriginal bool
+	onFollowerWait  func()
 }
 
 func discoverMCPToolContract(d mcpContractDiscoveryRequest) error {
@@ -415,11 +419,15 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			return nil, fmt.Errorf("read discovery response: %w", err)
 		}
 		var buf bytes.Buffer
-		_, err = ForwardScanned(&transport.SingleMessageReader{Body: io.NopCloser(bytes.NewReader(line))}, transport.NewStdioWriter(&buf), d.log, tracker, opts)
+		responseBlocked := false
+		msgOpts := opts
+		msgOpts.responseDenial = func(*mcpTerminalDecision) { responseBlocked = true }
+		_, err = ForwardScanned(&transport.SingleMessageReader{Body: io.NopCloser(bytes.NewReader(line))}, transport.NewStdioWriter(&buf), d.log, tracker, msgOpts)
 		if err != nil {
 			return nil, fmt.Errorf("inspect discovery response: %w", err)
 		}
-		if ParseMCPFrame(line).Method != "" {
+		frame := ParseMCPFrame(line)
+		if frame.Method != "" {
 			// Server notifications are inspected but never delivered as client
 			// inventory, nor used to resolve held inventory approval.
 			continue
@@ -428,8 +436,10 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			Result json.RawMessage `json:"result"`
 			Error  json.RawMessage `json:"error"`
 		}
+		raw := bytes.TrimSpace(line)
 		inspected := bytes.TrimSpace(buf.Bytes())
-		if json.Unmarshal(inspected, &response) != nil || len(response.Error) != 0 || tools.ClassifyToolsListResult(response.Result) != tools.ToolsListValid {
+		unmarshalErr := json.Unmarshal(inspected, &response)
+		if unmarshalErr != nil || len(response.Error) != 0 || tools.ClassifyToolsListResult(response.Result) != tools.ToolsListValid {
 			// An ended acquisition budget starves the inspection of the
 			// response and would otherwise read as a refused inventory.
 			if err := ctx.Err(); err != nil {
@@ -438,8 +448,26 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			if authRefusal != "" {
 				return nil, fmt.Errorf("upstream discovery request: %w", transport.AuthRefusalError(authRefusal))
 			}
-			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
+			if unmarshalErr == nil && !responseBlocked && frame.KeyValidationErr == nil && bytes.Equal(raw, inspected) && isJSONRPCErrorObject(response.Result, response.Error) {
+				return nil, discoveryRefusalError("upstream discovery returned a JSON-RPC error")
+			}
+			return nil, fmt.Errorf("%w: %w", errDiscoveryInventoryMismatch, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result"))
+		}
+		if d.requireOriginal && !bytes.Equal(raw, inspected) {
+			return nil, fmt.Errorf("%w: %w", errDiscoveryInventoryMismatch, discoveryRefusalError("definition discovery response was rewritten"))
 		}
 		return inspected, nil
 	}
+}
+
+func isJSONRPCErrorObject(result, rpcErr json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(rpcErr)
+	if len(result) != 0 || len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj struct {
+		Code    *int    `json:"code"`
+		Message *string `json:"message"`
+	}
+	return json.Unmarshal(trimmed, &obj) == nil && obj.Code != nil && obj.Message != nil
 }

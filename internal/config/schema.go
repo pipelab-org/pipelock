@@ -737,9 +737,11 @@ type MCPInputScanning struct {
 // prompt_injection_detection asks for them. An operator's response rules and
 // other publishers' tool rules read tool text without that.
 type MCPToolScanning struct {
-	Enabled     bool   `yaml:"enabled"`
-	Action      string `yaml:"action"`       // warn, block
-	DetectDrift bool   `yaml:"detect_drift"` // rug pull detection
+	// ApprovedDefinitions maps explicit listener server names to tool names and full definition digests.
+	ApprovedDefinitions map[string]map[string]string `yaml:"approved_definitions,omitempty" json:"ApprovedDefinitions,omitempty"`
+	Enabled             bool                         `yaml:"enabled"`
+	Action              string                       `yaml:"action"`       // warn, block
+	DetectDrift         bool                         `yaml:"detect_drift"` // rug pull detection
 	// NewToolAdmission governs baseline ADMISSION of a tool NAME that was
 	// absent from an already-established drift baseline, as distinct from
 	// the response VERDICT on a changed definition of an already-known name,

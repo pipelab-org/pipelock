@@ -160,7 +160,7 @@ func TestOperatorLogRotationUndoPreservesMask(t *testing.T) {
 	if strings.Contains(currentLogACL(t, log)+currentLogACL(t, dir), "user:"+testLogReader+":") {
 		t.Fatal("previous operator retained a log grant")
 	}
-	if !rollbackRunnerCalled(runner, testSetfaclCmd, "-n -x u:"+prior.Operator+" "+env.dataDir) {
+	if !rollbackRunnerCalled(runner, testSetfaclCmd, "-n -x u:"+testLogReader+" "+env.dataDir) {
 		t.Error("previous operator retained parent traversal")
 	}
 	if err := grant.undo(t.Context(), env); err != nil {
@@ -232,7 +232,7 @@ func TestOperatorLogRetryLeavesUnrelatedBackupsAlone(t *testing.T) {
 	}
 	before := currentLogACL(t, backup)
 	var changes logACLChanges
-	if err := changes.remove(t.Context(), env, env.operatorUser); err != nil {
+	if err := changes.remove(t.Context(), env, testLogReader); err != nil {
 		t.Fatalf("unrelated backup blocked cleanup: %v", err)
 	}
 	if got := currentLogACL(t, backup); got != before || len(changes) != 0 {
@@ -240,7 +240,7 @@ func TestOperatorLogRetryLeavesUnrelatedBackupsAlone(t *testing.T) {
 	}
 	logFixtureACL(t, backup, "setfacl", "-m", "u:"+testLogReader+":r--")
 	before = currentLogACL(t, backup)
-	if err := changes.remove(t.Context(), env, env.operatorUser); err == nil {
+	if err := changes.remove(t.Context(), env, testLogReader); err == nil {
 		t.Fatal("attempted to change permissions on a linked file")
 	}
 	if got := currentLogACL(t, backup); got != before {
@@ -334,8 +334,8 @@ func TestOperatorLogIncompleteUndoRetainsCleanupRecord(t *testing.T) {
 	if err := grant.undo(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
-	if !evidenceACLInventoryCovers(env, env.operatorUser, []string{env.logsDir()}) {
-		t.Fatal("remaining log permission lost its removal record")
+	if inv, err := loadEvidenceACLInventory(env); err != nil || !slices.Contains(inv.Cleanup, testLogReader) {
+		t.Fatalf("remaining log permission lost its removal record: %+v, %v", inv, err)
 	}
 }
 
@@ -604,7 +604,7 @@ func TestOperatorLogSameOperatorIncompleteUndoClearsPendingGrant(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if inv.PendingLogGrant || inv.Replacing != "" {
+			if inv.PendingLogGrant || len(inv.Cleanup) != 0 {
 				t.Errorf("confirmed inventory retained transient markers: %+v", inv)
 			}
 			if gotLogs := hasLogs(); gotLogs != tc.confirmed {
@@ -686,15 +686,20 @@ func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
 				if name == "setfacl" && strings.Contains(joined, "-x u:"+replacement) {
 					return "injected", 1, revokeErr
 				}
-				if tc.failFirstParent && name == "setfacl" && strings.Contains(joined, "-m u:"+first+":--x") {
-					return "injected", 1, restoreParentErr
-				}
 				return realRunCommand(ctx, name, args...)
+			}
+			if tc.failFirstParent {
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if name == "setfacl" && f.Name() == env.dataDir {
+						return "injected", 1, restoreParentErr
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
 			}
 			if err := change.undo(t.Context(), env); !errors.Is(err, revokeErr) {
 				t.Fatalf("expected revoke failure on undo: %v", err)
 			}
-			env.runCmd = realRunCommand
+			env.runCmd, env.runViewerACL = realRunCommand, runViewerACLCommand
 
 			// Retry without --grant-operator-log-read.
 			env.operatorUser, env.grantOperatorLogRead = tc.next, false
@@ -938,7 +943,7 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 				t.Errorf("missing %q in %s", want, out.String())
 			}
 		}
-		// Running the warned remedy clears Replacing so later repairs do not
+		// Running the warned remedy clears the replaced account so later repairs do not
 		// depend on the replaced account still existing.
 		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 			t.Fatal(err)
@@ -956,69 +961,40 @@ func TestOperatorLogUnfinishedRecordKeepsSetup(t *testing.T) {
 	})
 }
 
-// A crash or failed restore inside backupAndWrite can leave evidence-acls.json
-// missing while evidence-acls.json.bak still records the active operator. The
-// next setup must recover .bak before granting a different operator, and fail
-// closed if .bak is a symlink or malformed.
-func TestOperatorLogRecoversBackupWhenLiveInventoryMissing(t *testing.T) {
+// Earlier versions moved the live inventory to a backup before writing. A crash
+// there, or an undone change of operator, leaves the account that has access
+// only in that backup. Setup must find it, and refuse a backup it can't trust.
+func TestOperatorLogRecoversEarlierBackup(t *testing.T) {
 	const first, second, third = "60121", testLogReader, "60122"
-
-	t.Run("failed backupAndWrite write and restore leaves bak recovered on next setup", func(t *testing.T) {
-		env := logAccessFixture(t)
-		env.runCmd = realRunCommand
-		env.lookupUser = numericUsers(env.lookupUser, first, second, third)
-		env.preservePriorBackups = true
-		logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
-		logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
-		logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
-		if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()}); err != nil {
-			t.Fatal(err)
-		}
-
-		env.operatorUser, env.grantOperatorLogRead = second, true
-		origWrite, origRename := env.writeFile, env.rename
-		syncErr, renameErr := errors.New("sync dir failed"), errors.New("restore rename failed")
-		env.writeFile = func(path string, data []byte, mode os.FileMode) error {
-			if path == env.evidenceACLInvPath {
-				env.rename = func(oldp, newp string) error {
-					if newp == env.evidenceACLInvPath {
-						return renameErr
-					}
-					return origRename(oldp, newp)
+	for _, interruptedChange := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupted change %t", interruptedChange), func(t *testing.T) {
+			env := logAccessFixture(t)
+			env.runCmd = realRunCommand
+			env.lookupUser = numericUsers(env.lookupUser, first, second, third)
+			logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+first+":--x")
+			logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
+			logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
+			writeInventoryBackup(t, env, evidenceACLInventory{Operator: first, Dirs: env.evidenceACLDirs()})
+			if interruptedChange {
+				if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: second, Dirs: env.evidenceACLDirs()}); err != nil {
+					t.Fatal(err)
 				}
-				return errors.Join(origWrite(path, data, mode), syncErr)
 			}
-			return origWrite(path, data, mode)
-		}
-		st := stepGrantEvidenceACLs()
-		applied, err := st.apply(t.Context(), env)
-		if !applied || !errors.Is(err, syncErr) {
-			t.Fatalf("apply = (%t, %v), want (true, syncErr)", applied, err)
-		}
-		env.writeFile = origWrite
-		if rbErr := rollbackApplied(t.Context(), env, env.out, []step{st}); !errors.Is(rbErr, renameErr) {
-			t.Fatalf("rollbackApplied = %v, want renameErr", rbErr)
-		}
-		env.rename = origRename
-		if _, err := os.Lstat(env.evidenceACLInvPath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected live inventory absent after failed restore: %v", err)
-		}
-
-		env.operatorUser, env.grantOperatorLogRead = third, false
-		if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
-			t.Fatalf("next setup apply: %v", err)
-		}
-		confirmEvidenceACLInventory(env)
-		for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
-			got := currentLogACL(t, path)
-			if strings.Contains(got, "user:"+first+":") {
-				t.Errorf("replaced operator %s kept access on %s: %s", first, path, got)
+			env.operatorUser = third
+			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
+				t.Fatal(err)
 			}
-			if want := path == env.dataDir; strings.Contains(got, "user:"+third+":") != want {
-				t.Errorf("third operator %s on %s, want %t: %s", third, path, want, got)
+			for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
+				got := currentLogACL(t, path)
+				if strings.Contains(got, "user:"+first+":") {
+					t.Errorf("earlier operator kept access on %s: %s", path, got)
+				}
+				if want := path == env.dataDir; strings.Contains(got, "user:"+third+":") != want {
+					t.Errorf("selected operator on %s, want %t: %s", path, want, got)
+				}
 			}
-		}
-	})
+		})
+	}
 
 	t.Run("missing live inventory with symlink or malformed backup fails closed", func(t *testing.T) {
 		for _, kind := range []string{"symlink", "malformed"} {
@@ -1057,30 +1033,17 @@ func TestOperatorLogRecoversBackupWhenLiveInventoryMissing(t *testing.T) {
 // One failed recovery step must stop setup before the selected operator gains
 // access. Once the step works again, setup must finish the same recovery.
 func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
-	const first, replacement, selected = "60121", testLogReader, "60122"
+	const first, abandoned, selected = "60121", testLogReader, "60122"
 	fault := errors.New("injected recovery failure")
 	type inventory = evidenceACLInventory
-	// Each hook installs its fault. Setup then runs until it reports it.
-	renameLive := func(env *installEnv) {
-		rename := env.rename
-		env.rename = func(from, to string) error {
-			if to == env.evidenceACLInvPath {
-				return fault
-			}
-			return rename(from, to)
+	logACL := func(env *installEnv) {
+		env.runViewerACL = func(context.Context, *os.File, string, ...string) (string, int, error) {
+			return "", 1, fault
 		}
 	}
-	logACL := func(when func(*installEnv) bool) func(*installEnv) {
-		return func(env *installEnv) {
-			env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
-				if when(env) {
-					return "", 1, fault
-				}
-				return runViewerACLCommand(ctx, f, name, args...)
-			}
-		}
+	failWrite := func(env *installEnv) {
+		env.writeFile = func(string, []byte, os.FileMode) error { return fault }
 	}
-	always := func(*installEnv) bool { return true }
 	for _, tc := range []struct {
 		name         string
 		live, backup *inventory
@@ -1090,9 +1053,8 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 		wantErr      string
 	}{
 		{
-			name: "restore missing inventory", backup: &inventory{Operator: first},
-			traversal: []string{first}, inject: renameLive,
-			wantErr: "restore earlier evidence ACL inventory",
+			name: "read inventory", live: &inventory{Operator: first},
+			traversal: []string{first}, inject: failRead(".json", fault), wantErr: "read evidence ACL inventory",
 		},
 		{
 			name: "inspect backup of missing inventory", backup: &inventory{Operator: first},
@@ -1104,78 +1066,64 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 					}
 					return lstat(path)
 				}
-			},
-			wantErr: "stat evidence ACL inventory backup",
+			}, wantErr: "stat evidence ACL inventory",
 		},
 		{
-			name: "read inventory", live: &inventory{Operator: first},
-			traversal: []string{first}, inject: failRead(".json", fault),
+			name: "read backup after interrupted change", live: &inventory{Operator: abandoned}, backup: &inventory{Operator: first},
+			traversal: []string{first}, inject: failRead(".bak", fault), wantErr: "read evidence ACL inventory",
 		},
 		{
-			name: "read earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
-			traversal: []string{first, replacement}, inject: failRead(".bak", fault),
-			wantErr: "read earlier evidence ACL inventory",
+			name: "record selected account", live: &inventory{Operator: first},
+			traversal: []string{first}, inject: failWrite, wantErr: "record evidence ACL inventory",
 		},
 		{
-			name: "revoke abandoned operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
-			traversal: []string{first, replacement}, inject: func(env *installEnv) {
+			name: "clear log access of listed account", live: &inventory{Operator: first, Cleanup: []string{abandoned}},
+			traversal: []string{first, abandoned}, inject: logACL, wantErr: "finish log permission cleanup for account " + abandoned,
+		},
+		{
+			name: "clear recorder access of listed account", live: &inventory{Operator: first, Cleanup: []string{abandoned}},
+			traversal: []string{first, abandoned}, inject: func(env *installEnv) {
 				env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
-					if name == "setfacl" && strings.Contains(strings.Join(args, " "), "-x u:"+replacement) {
+					if name == testSetfaclCmd && strings.Contains(strings.Join(args, " "), "-x u:"+abandoned) {
 						return "", 1, fault
 					}
 					return realRunCommand(ctx, name, args...)
 				}
-			},
-			wantErr: "finish interrupted change of operator",
+			}, wantErr: "finish recorder permission cleanup for account " + abandoned,
 		},
 		{
-			name: "restore earlier inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
-			traversal: []string{first, replacement}, inject: renameLive,
-			wantErr: "restore earlier evidence ACL inventory",
-		},
-		{
-			name: "clear stale entries of earlier operator", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first},
-			traversal: []string{replacement}, inject: logACL(always),
-			wantErr: "finish earlier operator log permission cleanup",
-		},
-		{
-			name: "clear unconfirmed grant in restored inventory", live: &inventory{Operator: replacement, Replacing: first}, backup: &inventory{Operator: first, PendingLogGrant: true},
-			traversal: []string{first, replacement}, inject: logACL(func(env *installEnv) bool {
-				inv, err := loadEvidenceACLInventory(env)
-				return err == nil && inv.Operator == first
-			}),
-			wantErr: "finish prior log permission cleanup",
+			name: "clear unconfirmed grant", live: &inventory{Operator: first, PendingLogGrant: true},
+			traversal: []string{first}, inject: logACL, wantErr: "finish prior log permission cleanup",
 		},
 		{
 			name: "remove replaced operator", live: &inventory{Operator: first},
-			traversal: []string{first}, inject: logACL(always),
-			wantApplied: true, wantErr: "remove prior operator log access",
+			traversal: []string{first}, inject: func(env *installEnv) {
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if f.Name() == env.logsDir() || filepath.Dir(f.Name()) == env.logsDir() {
+						return "", 1, fault
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
+			}, wantApplied: true, wantErr: "remove prior operator log access",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := logAccessFixture(t)
 			env.runCmd = realRunCommand
-			env.lookupUser = numericUsers(env.lookupUser, first, replacement, selected)
+			env.lookupUser = numericUsers(env.lookupUser, first, abandoned, selected)
 			env.operatorUser = selected
 			for _, uid := range tc.traversal {
 				logFixtureACL(t, env.dataDir, "setfacl", "-m", "u:"+uid+":--x")
+				logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+uid+":r-x")
+				logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+uid+":r--")
 			}
-			logFixtureACL(t, env.logsDir(), "setfacl", "-m", "u:"+first+":r-x")
-			logFixtureACL(t, env.serviceAuditLog, "setfacl", "-m", "u:"+first+":r--")
-			// Written oldest first, so the second write moves the first to .bak.
-			for _, inv := range []*inventory{tc.backup, tc.live} {
-				if inv == nil {
-					continue
-				}
-				record := *inv
-				record.Dirs = env.evidenceACLDirs()
-				if err := writeEvidenceACLInventory(env, record); err != nil {
-					t.Fatal(err)
-				}
+			if tc.backup != nil {
+				tc.backup.Dirs = env.evidenceACLDirs()
+				writeInventoryBackup(t, env, *tc.backup)
 			}
-			backup := env.evidenceACLInvPath + ".bak"
-			if tc.live == nil {
-				if err := os.Rename(env.evidenceACLInvPath, backup); err != nil {
+			if tc.live != nil {
+				tc.live.Dirs = env.evidenceACLDirs()
+				if err := writeEvidenceACLInventory(env, *tc.live); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1184,11 +1132,10 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 			tc.inject(env)
 			setup := stepGrantEvidenceACLs()
 			applied, err := setup.apply(t.Context(), env)
-			matchesErr := errors.Is(err, fault) && ((tc.wantErr == "" && err.Error() == fault.Error()) || (tc.wantErr != "" && strings.Contains(err.Error(), tc.wantErr)))
-			if applied != tc.wantApplied || !matchesErr {
-				t.Fatalf("setup = (%t, %v), want (applied=%t, wantErr=%q, fault=%v)", applied, err, tc.wantApplied, tc.wantErr, fault)
+			if applied != tc.wantApplied || !errors.Is(err, fault) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("setup = (%t, %v), want (%t, %q: %v)", applied, err, tc.wantApplied, tc.wantErr, fault)
 			}
-			env.runCmd, env.runViewerACL, env.lstat, env.readFile, env.rename = healthy.runCmd, healthy.runViewerACL, healthy.lstat, healthy.readFile, healthy.rename
+			env.runCmd, env.runViewerACL, env.lstat, env.readFile, env.writeFile = healthy.runCmd, healthy.runViewerACL, healthy.lstat, healthy.readFile, healthy.writeFile
 			if applied {
 				if err := setup.undo(t.Context(), env); err != nil {
 					t.Fatal(err)
@@ -1197,19 +1144,13 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 			if got := currentLogACL(t, env.dataDir); strings.Contains(got, "user:"+selected+":") {
 				t.Errorf("failed setup left access for the selected operator: %s", got)
 			}
-			if tc.live == nil {
-				if inv, err := loadEvidenceACLInventoryPath(env, backup); err != nil || inv.Operator != first {
-					t.Errorf("failed recovery lost the backup: %+v, %v", inv, err)
-				}
-			}
 
-			env.restoredBackups = nil // the retry is a new process
 			if _, err := stepGrantEvidenceACLs().apply(t.Context(), env); err != nil {
 				t.Fatalf("retry: %v", err)
 			}
 			for _, path := range []string{env.dataDir, env.logsDir(), env.serviceAuditLog} {
 				got := currentLogACL(t, path)
-				if strings.Contains(got, "user:"+first+":") || strings.Contains(got, "user:"+replacement+":") {
+				if strings.Contains(got, "user:"+first+":") || strings.Contains(got, "user:"+abandoned+":") {
 					t.Errorf("retry left earlier access to %s: %s", path, got)
 				}
 				if want := path == env.dataDir; strings.Contains(got, "user:"+selected+":") != want {
@@ -1217,6 +1158,17 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// writeInventoryBackup leaves the file an earlier version would have moved aside.
+func writeInventoryBackup(t *testing.T, env *installEnv, inv evidenceACLInventory) {
+	t.Helper()
+	if err := writeEvidenceACLInventory(env, inv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(env.evidenceACLInvPath, env.evidenceACLInvPath+".bak"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1234,6 +1186,7 @@ func failRead(suffix string, fault error) func(*installEnv) {
 
 func TestOperatorLogGrantRequiresProxyOwnedLog(t *testing.T) {
 	env := logAccessFixture(t)
+	dir, log := currentLogACL(t, env.logsDir()), currentLogACL(t, env.serviceAuditLog)
 	lookup := env.lookupUser
 	env.lookupUser = func(name string) (*user.User, error) {
 		if name == env.proxyUserName {
@@ -1241,9 +1194,15 @@ func TestOperatorLogGrantRequiresProxyOwnedLog(t *testing.T) {
 		}
 		return lookup(name)
 	}
-	dir, log := currentLogACL(t, env.logsDir()), currentLogACL(t, env.serviceAuditLog)
 	if err := finishOperatorLogGrant(t.Context(), env); err == nil || !strings.Contains(err.Error(), "proxy-owned") {
 		t.Fatalf("granted access to a log the proxy doesn't own: %v", err)
+	}
+	// Setup refuses the directory before it reaches the file. Check both.
+	for _, path := range []string{env.logsDir(), env.serviceAuditLog} {
+		var changes logACLChanges
+		if err := changes.change(t.Context(), env, path, testLogReader, true); err == nil || !strings.Contains(err.Error(), "proxy-owned") || len(changes) != 0 {
+			t.Errorf("ownership check on %s: %v", path, err)
+		}
 	}
 	if currentLogACL(t, env.logsDir()) != dir || currentLogACL(t, env.serviceAuditLog) != log {
 		t.Error("refused grant changed permissions")

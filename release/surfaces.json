@@ -130,7 +130,7 @@
       "id": "docs-benchmarks.md-1",
       "path": "docs/benchmarks.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "cc364c3c1097f340af47da1d708bc3e0ddc4e1456195d0d616b3b4bc801087fe",
+      "expected": "3cfeca65998b7f6ea461a7085638b25d9591c25c20e9fc06cb39482bcbba9cd2",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"

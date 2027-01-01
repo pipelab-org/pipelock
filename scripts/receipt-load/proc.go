@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/proxyhealth"
 )
 
 type procSample struct {
@@ -55,27 +58,74 @@ func freePort(ctx context.Context) (int, error) {
 	return tcp.Port, l.Close()
 }
 
+func proxyExitedErr(addr string, exitErr error) error {
+	if exitErr == nil {
+		return fmt.Errorf("proxy exited before listening on %s", addr)
+	}
+	return fmt.Errorf("proxy exited before listening on %s: %w", addr, exitErr)
+}
+
+func checkProxyStillStarting(ctx context.Context, addr string, p *proxyProc) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.exited:
+		return proxyExitedErr(addr, p.exitErr)
+	default:
+		return nil
+	}
+}
+
 func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Duration) error {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	// A different listener can briefly own the port between selection and
+	// startup. A successful TCP dial alone must not start the workload.
+	ready, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		Timeout:       100 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
+	var lastErr error
 	for {
-		conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(ctx, "tcp", addr)
-		if err == nil {
-			_ = conn.Close()
-			return nil
+		if err := checkProxyStillStarting(ctx, addr, p); err != nil {
+			return err
+		}
+		resp, err := proxyhealth.Get(ready, client, "http://"+addr)
+		if err != nil {
+			if lastErr == nil || ready.Err() == nil {
+				lastErr = err
+			}
+		} else {
+			_, stateErr := proxyhealth.ReadState(resp)
+			_ = resp.Body.Close()
+			if stateErr == nil && resp.StatusCode == http.StatusOK {
+				if err := checkProxyStillStarting(ctx, addr, p); err != nil {
+					return err
+				}
+				return nil
+			}
+			if stateErr != nil {
+				lastErr = fmt.Errorf("GET /health status %d: %w", resp.StatusCode, stateErr)
+			} else {
+				lastErr = fmt.Errorf("GET /health status %d", resp.StatusCode)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-p.exited:
-			if p.exitErr == nil {
-				return fmt.Errorf("proxy exited before listening on %s", addr)
+			return proxyExitedErr(addr, p.exitErr)
+		case <-ready.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			return fmt.Errorf("proxy exited before listening on %s: %w", addr, p.exitErr)
-		case <-deadline.C:
-			return fmt.Errorf("proxy did not listen on %s", addr)
+			if lastErr != nil {
+				return fmt.Errorf("proxy did not listen on %s with a healthy /health response: %w", addr, lastErr)
+			}
+			return fmt.Errorf("proxy did not listen on %s with a healthy /health response", addr)
 		case <-ticker.C:
 		}
 	}

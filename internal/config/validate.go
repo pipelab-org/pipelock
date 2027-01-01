@@ -2692,7 +2692,42 @@ func (c *Config) validateMCPInputScanning() error {
 	return nil
 }
 
+// ValidateApprovedDefinitions checks every prerequisite for
+// mcp_tool_scanning.approved_definitions on c. Callers that merge an agent
+// profile into a validated base config re-run this on the resolved config so a
+// profile override (such as enforce: false) cannot weaken the approval gate.
+func (c *Config) ValidateApprovedDefinitions() error {
+	pins := c.MCPToolScanning.ApprovedDefinitions
+	if pins == nil {
+		return nil
+	}
+	scan, binding := c.MCPToolScanning, c.MCPSessionBinding
+	if len(pins) == 0 || !c.MCPDoor.Enabled || len(c.MCPDoor.Enrollments) == 0 || !c.EnforceEnabled() ||
+		!scan.Enabled || !scan.DetectDrift || scan.Action != ActionBlock || scan.NewToolAdmission != NewToolWithhold ||
+		!binding.Enabled || binding.NoBaselineAction != ActionBlock || binding.UnknownToolAction != ActionBlock {
+		return errors.New("mcp_tool_scanning.approved_definitions requires entries, enforced mcp_door with enrollments, blocking tool scanning with drift detection and withhold, and blocking session binding")
+	}
+	for server, entries := range pins {
+		if err := ValidateMCPServerName(server, "mcp_tool_scanning.approved_definitions"); err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return errors.New("approved_definitions requires a named server and tools")
+		}
+		for name, digest := range entries {
+			raw, err := hex.DecodeString(digest)
+			if name == "" || strings.TrimSpace(name) != name || err != nil || len(raw) != sha256.Size || strings.ToLower(digest) != digest {
+				return errors.New("approved_definitions requires exact tool names and lowercase SHA-256 digests")
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateMCPToolScanning(warnings *[]Warning) error {
+	if err := c.ValidateApprovedDefinitions(); err != nil {
+		return err
+	}
 	c.MCPToolScanning.ListenerDriftResetAuthorityPublicKey = nil
 	c.MCPToolScanning.AcknowledgmentKeyBytes = nil
 	if err := validateMCPAcknowledgedFindings(c.MCPToolScanning.AcknowledgedFindings, c.MCPIdentities, time.Now().UTC()); err != nil {
