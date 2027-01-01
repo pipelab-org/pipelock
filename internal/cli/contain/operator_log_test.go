@@ -150,11 +150,12 @@ func TestOperatorLogAccessCheckAtPreviewAndInstall(t *testing.T) {
 
 func TestOperatorLogPreflightRequiresACLReaderForRepairs(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		grant, retained bool
+		name                    string
+		grant, retained, backup bool
 	}{
-		{"explicit grant", true, false},
-		{"repair without log access", false, true},
+		{"explicit grant", true, false, false},
+		{"repair without log access", false, true, false},
+		{"backup-only recovery", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, _ := newFakeEnv(t)
@@ -163,6 +164,14 @@ func TestOperatorLogPreflightRequiresACLReaderForRepairs(t *testing.T) {
 			}
 			if tc.retained {
 				if err := writeEvidenceACLInventory(env, evidenceACLInventory{Operator: env.operatorUser, Dirs: env.evidenceACLDirs()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.backup {
+				if err := os.MkdirAll(filepath.Dir(env.evidenceACLInvPath), modeDirTraversable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(env.evidenceACLInvPath+".bak", []byte(`{"cleanup":["60121"],"dirs":[]}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

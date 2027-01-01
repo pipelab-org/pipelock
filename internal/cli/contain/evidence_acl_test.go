@@ -213,9 +213,13 @@ func priorEvidenceTraversal(env *installEnv, runner *fakeRunner, dirs ...string)
 	if u, err := env.lookupUser(containInstallOperatorUser); err == nil {
 		uid = u.Uid
 	}
-	runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), "user::rwx\nuser:"+uid+":--x\ngroup::---\nmask::--x\nother::---\n", 0, nil)
+	parentACL := "user::rwx\nuser:" + uid + ":--x\ngroup::---\nmask::--x\nother::---\n"
+	runner.on(argvFor("getfacl", "-p", "-n", env.dataDir), parentACL, 0, nil)
+	runner.on(argvFor("getfacl", "-cpEn", env.dataDir), parentACL, 0, nil)
 	for _, dir := range dirs {
-		runner.on(argvFor("getfacl", "-p", "-n", dir), "user::rwx\nuser:"+uid+":r-x\ngroup::---\nmask::r-x\nother::---\n", 0, nil)
+		dirACL := "user::rwx\nuser:" + uid + ":r-x\ngroup::---\nmask::r-x\nother::---\n"
+		runner.on(argvFor("getfacl", "-p", "-n", dir), dirACL, 0, nil)
+		runner.on(argvFor("getfacl", "-cpEn", dir), dirACL, 0, nil)
 	}
 }
 
@@ -362,8 +366,13 @@ func TestStepGrantEvidenceACLs_RollbackRestoresPartialPriorInventory(t *testing.
 	if err != nil || string(restored) != string(priorBytes) {
 		t.Fatalf("prior inventory after rollback = %q, %v; want %q", restored, err, priorBytes)
 	}
-	if !rollbackRunnerCalled(runner, "setfacl", "-R -m u:1000:"+evidenceReadPerms+" "+priorDir) {
-		t.Fatalf("rollback did not restore prior ACL: %+v", runner.calls)
+	if !rollbackRunnerCalled(runner, "setfacl", "-k -n --set=user::rwx,user:1000:--x,group::---,mask::--x,other::--- "+env.dataDir) {
+		t.Fatalf("rollback did not restore prior parent ACL: %+v", runner.calls)
+	}
+	for _, call := range runner.calls {
+		if call.name == "setfacl" && containsArg(call.args, priorDir) {
+			t.Fatalf("rollback unexpectedly mutated untouched historical dir %s: %+v", priorDir, call)
+		}
 	}
 }
 
@@ -397,7 +406,7 @@ func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testin
 		t.Fatalf("current inventory = %+v, %v", current, err)
 	}
 	for _, dir := range prior.Dirs {
-		if !rollbackRunnerCalled(runner, "setfacl", "-R -x u:1000 "+dir) {
+		if !rollbackRunnerCalled(runner, "setfacl", "-n --set=user::rwx,group::---,mask::r-x,other::--- "+dir) {
 			t.Fatalf("prior operator was not revoked on %s: %+v", dir, runner.calls)
 		}
 	}
@@ -408,8 +417,10 @@ func TestStepGrantEvidenceACLs_OperatorRotationRestoresPriorOnRollback(t *testin
 	if err != nil || restored.Operator != prior.Operator || !slices.Equal(restored.Dirs, prior.Dirs) {
 		t.Fatalf("restored inventory = %+v, %v", restored, err)
 	}
-	if !rollbackRunnerCalled(runner, "setfacl", "-R -m u:1000:"+evidenceReadPerms+" "+env.recorderDir()) {
-		t.Fatalf("prior operator was not restored: %+v", runner.calls)
+	for _, dir := range prior.Dirs {
+		if !rollbackRunnerCalled(runner, "setfacl", "-k -n --set=user::rwx,user:1000:r-x,group::---,mask::r-x,other::--- "+dir) {
+			t.Fatalf("prior operator was not restored on %s: %+v", dir, runner.calls)
+		}
 	}
 }
 
@@ -441,7 +452,7 @@ func TestStepGrantEvidenceACLs_RevocationFailureStillRestoresPriorOperator(t *te
 	if err := step.undo(context.Background(), env); err == nil || !strings.Contains(err.Error(), "injected revoke failure") {
 		t.Fatalf("undo error = %v; want revocation failure", err)
 	}
-	if !rollbackRunnerCalled(runner, "setfacl", "-R -m u:1000:"+evidenceReadPerms+" "+env.recorderDir()) {
+	if !rollbackRunnerCalled(runner, "setfacl", "-k -n --set=user::rwx,user:1000:r-x,group::---,mask::r-x,other::--- "+env.recorderDir()) {
 		t.Fatalf("prior operator was not restored after revocation failure: %+v", runner.calls)
 	}
 	current, err := loadEvidenceACLInventory(env)
@@ -488,7 +499,7 @@ func TestStepGrantEvidenceACLs_JoinsRevokeAndRestoreFailures(t *testing.T) {
 		t.Fatalf("apply = (%t, %v)", applied, err)
 	}
 	runner.on(argvFor("setfacl", "-R", "-x", "u:1001", env.recorderDir()), "revoke denied", 1, nil)
-	runner.on(argvFor("setfacl", "-R", "-m", "u:1000:"+evidenceReadPerms, env.recorderDir()), "restore denied", 1, nil)
+	runner.on(argvFor("setfacl", "-k", "-n", "--set=user::rwx,user:1000:r-x,group::---,mask::r-x,other::---", env.recorderDir()), "restore denied", 1, nil)
 	err := step.undo(context.Background(), env)
 	if err == nil || !strings.Contains(err.Error(), "revoke denied") || !strings.Contains(err.Error(), "restore denied") {
 		t.Fatalf("undo error = %v; want both failures", err)

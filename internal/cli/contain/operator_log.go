@@ -131,12 +131,21 @@ type logACLChange struct {
 }
 
 func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, uid string) error {
-	if _, err := env.lstat(env.logsDir()); errors.Is(err, fs.ErrNotExist) {
+	return changes.removeDir(ctx, env, env.logsDir(), uid)
+}
+
+func (changes *logACLChanges) removeDir(ctx context.Context, env *installEnv, dir, uid string) error {
+	info, err := env.lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
-	} else if err != nil {
-		return fmt.Errorf("inspect log directory: %w", err)
 	}
-	return filepath.WalkDir(env.logsDir(), func(path string, entry fs.DirEntry, err error) error {
+	if err != nil {
+		return fmt.Errorf("inspect evidence directory %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; refusing to modify evidence ACLs", dir)
+	}
+	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -145,6 +154,60 @@ func (changes *logACLChanges) remove(ctx context.Context, env *installEnv, uid s
 		}
 		return changes.change(ctx, env, path, uid, false)
 	})
+}
+
+func (changes *logACLChanges) snapshotPath(ctx context.Context, env *installEnv, path string) error {
+	file, err := openLogACLTarget(path)
+	if err != nil {
+		return fmt.Errorf("open evidence path %s: %w", path, err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() && !singleLogFile(info) {
+		return fmt.Errorf("cannot snapshot permissions on a linked evidence file: %s", path)
+	}
+	before, err := logACLCommand(ctx, env, file, "getfacl", "-cpEn")
+	if err != nil {
+		return err
+	}
+	*changes = append(*changes, logACLChange{path: path, info: info, before: before})
+	return nil
+}
+
+func (changes *logACLChanges) snapshotTree(ctx context.Context, env *installEnv, dir string) error {
+	info, err := env.lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect evidence directory %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; refusing to inspect evidence ACLs", dir)
+	}
+	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return nil
+		}
+		return changes.snapshotPath(ctx, env, path)
+	})
+}
+
+func (changes logACLChanges) stripUser(uid string) error {
+	for i := range changes {
+		after, err := operatorLogACL(changes[i].before, uid, changes[i].info.IsDir(), false)
+		if err != nil {
+			return fmt.Errorf("strip abandoned ACL entry on %s: %w", changes[i].path, err)
+		}
+		changes[i].before = after
+	}
+	return nil
 }
 
 func (changes *logACLChanges) change(ctx context.Context, env *installEnv, path, uid string, grant bool) error {
@@ -200,12 +263,16 @@ func (changes logACLChanges) restore(ctx context.Context, env *installEnv) error
 				err = errors.New("path was replaced or linked")
 			}
 			if err == nil {
-				_, err = logACLCommand(ctx, env, file, "setfacl", "-n", "--set="+change.before)
+				args := []string{"-n", "--set=" + change.before}
+				if info.IsDir() && !strings.Contains(change.before, "default:") {
+					args = append([]string{"-k"}, args...)
+				}
+				_, err = logACLCommand(ctx, env, file, "setfacl", args...)
 			}
 			_ = file.Close()
 		}
 		if err != nil {
-			result = errors.Join(result, fmt.Errorf("restore log permissions on %s: %w", change.path, err))
+			result = errors.Join(result, fmt.Errorf("restore permissions on %s: %w", change.path, err))
 		}
 	}
 	return result

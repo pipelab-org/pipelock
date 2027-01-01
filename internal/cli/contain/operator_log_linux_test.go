@@ -686,15 +686,20 @@ func TestOperatorLogRetryAfterFailedRevokeInOperatorChangeUndo(t *testing.T) {
 				if name == "setfacl" && strings.Contains(joined, "-x u:"+replacement) {
 					return "injected", 1, revokeErr
 				}
-				if tc.failFirstParent && name == "setfacl" && strings.Contains(joined, "-m u:"+first+":--x") {
-					return "injected", 1, restoreParentErr
-				}
 				return realRunCommand(ctx, name, args...)
+			}
+			if tc.failFirstParent {
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if name == "setfacl" && f.Name() == env.dataDir {
+						return "injected", 1, restoreParentErr
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
 			}
 			if err := change.undo(t.Context(), env); !errors.Is(err, revokeErr) {
 				t.Fatalf("expected revoke failure on undo: %v", err)
 			}
-			env.runCmd = realRunCommand
+			env.runCmd, env.runViewerACL = realRunCommand, runViewerACLCommand
 
 			// Retry without --grant-operator-log-read.
 			env.operatorUser, env.grantOperatorLogRead = tc.next, false
@@ -1092,7 +1097,14 @@ func TestOperatorLogRecoveryFailureStopsSetup(t *testing.T) {
 		},
 		{
 			name: "remove replaced operator", live: &inventory{Operator: first},
-			traversal: []string{first}, inject: logACL, wantApplied: true, wantErr: "remove prior operator log access",
+			traversal: []string{first}, inject: func(env *installEnv) {
+				env.runViewerACL = func(ctx context.Context, f *os.File, name string, args ...string) (string, int, error) {
+					if f.Name() == env.logsDir() || filepath.Dir(f.Name()) == env.logsDir() {
+						return "", 1, fault
+					}
+					return runViewerACLCommand(ctx, f, name, args...)
+				}
+			}, wantApplied: true, wantErr: "remove prior operator log access",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
