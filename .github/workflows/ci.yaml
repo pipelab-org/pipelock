@@ -802,8 +802,17 @@ jobs:
           # Packages whose tests run the go tool in a subprocess depend on
           # source Go's result cache cannot see, so they always run fresh;
           # every other package may report main's cached result.
-          fresh_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
-          cached_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
+          # Shared signing helpers have no test binary of their own. Consumer
+          # tests execute them, but a cover profile without -coverpkg records
+          # only the package under test. The selector writes patterns for the
+          # helpers only when this pass's test binaries link them, and it names
+          # every selected package too: -coverpkg replaces the default rather
+          # than adding to it. Those patterns come from the dependency list
+          # this selector already loads.
+          fresh_cover_file="$RUNNER_TEMP/coverpkg-fresh.txt"
+          cached_cover_file="$RUNNER_TEMP/coverpkg-cached.txt"
+          fresh_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh only --write-coverpkg "$fresh_cover_file")" || exit $?
+          cached_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh exclude --write-coverpkg "$cached_cover_file")" || exit $?
           test_selector="$(python3 scripts/ci_test_packages.py --unit-shard "$TEST_SHARD" --selector)" || exit $?
           selector_args=()
           if [ -n "$test_selector" ]; then
@@ -819,9 +828,19 @@ jobs:
           # mtime, which every test that stats the root hashes.
           fresh_profile="$RUNNER_TEMP/coverage-fresh.out"
           cached_profile="$RUNNER_TEMP/coverage-cached.out"
+          fresh_cover=()
+          cached_cover=()
+          if [ -s "$fresh_cover_file" ]; then
+            IFS= read -r fresh_patterns < "$fresh_cover_file" || exit 1
+            fresh_cover=(-coverpkg="$fresh_patterns")
+          fi
+          if [ -s "$cached_cover_file" ]; then
+            IFS= read -r cached_patterns < "$cached_cover_file" || exit 1
+            cached_cover=(-coverpkg="$cached_patterns")
+          fi
           if [ -n "$fresh_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${fresh_cover[@]+"${fresh_cover[@]}"} ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL fresh" --json-out /tmp/go-test-fresh.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -830,25 +849,28 @@ jobs:
           fi
           if [ -n "$cached_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${cached_cover[@]+"${cached_cover[@]}"} ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-cached.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
             cat /tmp/go-test-cached.json >> /tmp/go-test.json
             profiles+=("$cached_profile")
           fi
-          # One set-mode profile for the upload: one mode line, then every
-          # block from both passes.
-          echo "mode: set" > coverage.out
-          for profile in "${profiles[@]}"; do
-            [ -f "$profile" ] && tail -n +2 "$profile" >> coverage.out
-          done
+          # One set-mode profile for the upload. go test concatenates package
+          # fragments, so the same helper block can appear as a hit and as a
+          # zero; the merge keeps the hit. A missing fragment is skipped.
+          merge_status=0
+          python3 scripts/ci_test_packages.py --merge-cover-profiles coverage.out \
+            ${profiles[@]+"${profiles[@]/#/--profile=}"} || merge_status=$?
           python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test.json
           summary_status=$?
           if [ "$summary_status" -ne 0 ]; then
             exit "$summary_status"
           fi
-          exit "$test_status"
+          if [ "$test_status" -ne 0 ]; then
+            exit "$test_status"
+          fi
+          exit "$merge_status"
 
       - name: Upload test timing
         # Not named go-test-json-*: the shard drift job reads those as race
