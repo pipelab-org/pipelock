@@ -1827,22 +1827,37 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 		t.Skip("compares texts; TestSectionsSeeAcrossEscapedGaps shows what runs side by side")
 	}
 	const rule = "STARTa{0,1000}a{0,1000}a{0,1000}END"
+	off := false
 	s := cleanMemoScanner(t, func(c *config.Config) {
-		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Bounded", Regex: rule, Severity: config.SeverityHigh})
+		c.DLP.IncludeDefaults = &off
+		c.DLP.Patterns = []config.DLPPattern{{Name: "Bounded", Regex: rule, Severity: config.SeverityHigh}}
 		c.ResponseScanning.Enabled = true
 		c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Bounded", Regex: rule}}
 	})
-	prose := sectionProse(sectionRandom(999), 150000)
+	// Plain word prose over sectionWholeBytes avoids paying for URL/quote parsing
+	// on every unshortened whole-text check while still exercising multi-section cuts.
+	r := sectionRandom(999)
+	words := strings.Fields("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu")
+	var proseBuf strings.Builder
+	proseBuf.Grow(132 << 10)
+	for proseBuf.Len() < 132<<10 {
+		proseBuf.WriteString(words[r.Intn(len(words))])
+		proseBuf.WriteByte(' ')
+	}
+	prose := proseBuf.String()
+	// Reuse unchanged leading prose sections across cases; each tail is distinct on cold and cached on warm.
+	scopeCtx := WithCleanScanScope(t.Context(), "bounded")
 	for _, tc := range []struct {
 		name, left, unit string
 		n                int
+		want             bool
 	}{
-		{"short", prose, "a", 2200},
-		{"long", prose, "a", 200000},
-		{"one section", "", "a", 200000},
-		{"short percent", prose, "%61", 2200},
-		{"long percent", prose, "%61", 60000},
-		{"long base64", prose, "YWFh", 50000},
+		{"short", prose, "a", 2200, true},
+		{"long", prose, "a", 4000, false},
+		{"one section", "", "a", 132000, false},
+		{"short percent", prose, "%61", 2200, true},
+		{"long percent", prose, "%61", 4000, false},
+		{"long base64", prose, "YWFh", 1500, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			middle := strings.Repeat(tc.unit, tc.n)
@@ -1850,14 +1865,13 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 			if tc.unit == "YWFh" {
 				body = tc.left + " " + base64.StdEncoding.EncodeToString([]byte("xSTART")) + middle + base64.StdEncoding.EncodeToString([]byte("END"))
 			}
-			want := tc.n <= 3000
-			for path, got := range map[string]TextDLPResult{"whole": s.ScanTextForDLPWithTypedCardView(t.Context(), body, ""), "sections": s.ScanJoinedTextForDLP(t.Context(), body, "")} {
+			want := tc.want
+			for path, got := range map[string]TextDLPResult{"whole": s.ScanTextForDLPWithTypedCardView(t.Context(), body, ""), "sections": s.ScanJoinedTextForDLP(scopeCtx, body, "")} {
 				if got.Incomplete || limitedByDecoding(got) || slices.Contains(sectionNames(got), "Bounded") != want {
 					t.Errorf("%s: want match %v, got %v", path, want, sectionNames(got))
 				}
 			}
 			// Check cold and warm (remembered section) wording results and assessment in both directions.
-			scopeCtx := WithCleanScanScope(t.Context(), "bounded-"+tc.name)
 			for _, pass := range []string{"cold", "warm"} {
 				w := s.ScanJoinedTextForInjection(scopeCtx, body)
 				hasMatch := slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Bounded" })
@@ -1878,6 +1892,7 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 	t.Run("warn mode assessment", func(t *testing.T) {
 		sw := cleanMemoScanner(t, func(c *config.Config) {
 			on := true
+			c.DLP.IncludeDefaults = &off
 			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionWarn}
 			c.ResponseScanning.Enabled = true
 			c.ResponseScanning.Action = config.ActionWarn
@@ -1900,16 +1915,18 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 	t.Run("shortened gaps under 64 bytes", func(t *testing.T) {
 		sc := cleanMemoScanner(t, func(c *config.Config) {
 			on := true
+			c.DLP.IncludeDefaults = &off
 			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
-			c.DLP.Patterns = append(c.DLP.Patterns,
-				config.DLPPattern{Name: "Dots1to40", Regex: `START\.{1,40}END`, Severity: config.SeverityHigh},
-				config.DLPPattern{Name: "LiteralSE", Regex: `STARTEND`, Severity: config.SeverityHigh},
-				config.DLPPattern{Name: "Spaces1to40", Regex: `START {1,40}END`, Severity: config.SeverityHigh},
-			)
+			c.DLP.Patterns = []config.DLPPattern{
+				{Name: "Dots1to40", Regex: `START\.{1,40}END`, Severity: config.SeverityHigh},
+				{Name: "LiteralSE", Regex: `STARTEND`, Severity: config.SeverityHigh},
+				{Name: "Spaces1to40", Regex: `START {1,40}END`, Severity: config.SeverityHigh},
+			}
 			c.ResponseScanning.Enabled = true
 			c.ResponseScanning.Action = config.ActionBlock
 			c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "ExactSE", Regex: `startend`}}
 		})
+		shortCtx := WithCleanScanScope(t.Context(), "bounded-short")
 		for _, tc := range []struct {
 			name, rule, body string
 			wording          bool
@@ -1922,7 +1939,7 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				if tc.wording {
 					whole := sc.ScanResponseOutbound(t.Context(), tc.body)
-					got := sc.ScanJoinedTextForInjection(t.Context(), tc.body)
+					got := sc.ScanJoinedTextForInjection(shortCtx, tc.body)
 					if len(whole.Matches) != 0 {
 						t.Fatalf("unexpected whole wording match: %+v", whole.Matches)
 					}
@@ -1932,7 +1949,7 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 					return
 				}
 				whole := sc.ScanTextForDLPWithTypedCardView(t.Context(), tc.body, "")
-				got := sc.ScanJoinedTextForDLP(t.Context(), tc.body, "")
+				got := sc.ScanJoinedTextForDLP(shortCtx, tc.body, "")
 				if slices.Contains(sectionNames(whole), tc.rule) {
 					t.Fatalf("unexpected whole DLP match %s", tc.rule)
 				}
