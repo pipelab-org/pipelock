@@ -74,7 +74,17 @@ func evaluateMCPUpstreamGate(ctx context.Context, upstreamURL string, opts MCPPr
 	return evaluateMCPUpstreamGateForMethod(ctx, upstreamURL, http.MethodPost, opts)
 }
 
+type mcpUpstreamRateCheck struct {
+	reservation     *scanner.RateReservation
+	mintReservation bool
+}
+
 func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method string, opts MCPProxyOpts) (out mcpContractGateOutput, err error) {
+	out, _, err = evaluateMCPUpstreamGateWithRate(ctx, upstreamURL, method, opts, mcpUpstreamRateCheck{})
+	return out, err
+}
+
+func evaluateMCPUpstreamGateWithRate(ctx context.Context, upstreamURL, method string, opts MCPProxyOpts, rate mcpUpstreamRateCheck) (out mcpContractGateOutput, minted *scanner.RateReservation, err error) {
 	loader := opts.contractLoader()
 	gateURL := mcpUpstreamGateURL(upstreamURL)
 	var scanResult scanner.Result
@@ -92,24 +102,35 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	if sc == nil {
 		opts.egress.markIncomplete()
 		if loader != nil && loader.Current() != nil {
-			return mcpContractGateOutput{}, fmt.Errorf("scanner unavailable")
+			return mcpContractGateOutput{}, nil, fmt.Errorf("scanner unavailable")
 		}
 		return mcpContractGateOutput{
 			Verdict:       config.ActionAllow,
 			LiveVerdict:   config.ActionAllow,
 			PolicySources: []string{contractruntime.PolicySourceScanner},
 			WinningSource: contractruntime.WinningSourceScanner,
-		}, nil
+		}, nil, nil
 	}
 	hasLoader := loader != nil && loader.Current() != nil
 	upstreamCheck := opts.Metrics.BeginEgressCheck()
+	scanLiveLockUpstream := func() scanner.Result {
+		if rate.reservation != nil {
+			return sc.ScanWithReservation(ctx, gateURL, rate.reservation)
+		}
+		if rate.mintReservation {
+			var res scanner.Result
+			res, minted = sc.ScanConnect(ctx, gateURL)
+			return res
+		}
+		return sc.Scan(ctx, gateURL)
+	}
 	// Live-lock deployments intentionally keep the full sc.Scan security
 	// floor so signed contract rules cannot bypass allowlist, blocklist,
 	// rate-limit, or private-address SSRF checks (operators opt private
 	// upstreams in via ssrf.ip_allowlist). Without an active loader, use
 	// ScanMCPUpstream to enforce URL DLP and the cloud-metadata hard floor.
 	if hasLoader {
-		scanResult = sc.Scan(ctx, gateURL)
+		scanResult = scanLiveLockUpstream()
 	} else {
 		scanResult = sc.ScanMCPUpstream(ctx, gateURL)
 		// Reconcile first live-lock manifest activation before observing
@@ -118,7 +139,7 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 		// to the full live-lock scanner floor.
 		if loader != nil && loader.Current() != nil {
 			hasLoader = true
-			scanResult = sc.Scan(ctx, gateURL)
+			scanResult = scanLiveLockUpstream()
 		}
 	}
 	upstreamStatus := mcpUpstreamEgressStatus(ctx, sc, gateURL, scanResult)
@@ -155,7 +176,7 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 		if method == "" {
 			method = http.MethodPost
 		}
-		return evaluateMCPHTTPGate(mcpHTTPGateInput{
+		out, err = evaluateMCPHTTPGate(mcpHTTPGateInput{
 			opts:             opts,
 			targetURL:        gateURL,
 			method:           method,
@@ -164,6 +185,7 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 			scannerMatched:   scannerMatched,
 			killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
 		})
+		return out, minted, err
 	}
 	if !hasLoader {
 		return mcpContractGateOutput{
@@ -171,12 +193,12 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 			LiveVerdict:   config.ActionAllow,
 			PolicySources: []string{contractruntime.PolicySourceScanner},
 			WinningSource: contractruntime.WinningSourceScanner,
-		}, nil
+		}, minted, nil
 	}
 	if method == "" {
 		method = http.MethodPost
 	}
-	return evaluateMCPHTTPGate(mcpHTTPGateInput{
+	out, err = evaluateMCPHTTPGate(mcpHTTPGateInput{
 		opts:             opts,
 		targetURL:        gateURL,
 		method:           method,
@@ -185,6 +207,7 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 		scannerMatched:   scannerMatched,
 		killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
 	})
+	return out, minted, err
 }
 
 func mcpUpstreamEgressStatus(ctx context.Context, sc *scanner.Scanner, gateURL string, scanResult scanner.Result) metrics.EgressResult {

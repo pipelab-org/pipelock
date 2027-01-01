@@ -218,6 +218,12 @@ func (c *ToolScanConfig) launchBindingMode() string {
 	return c.ServerBindingMode
 }
 
+// MatchesDefinition compares an operator approval with the entire received definition.
+func (t ToolDef) MatchesDefinition(digest string) bool {
+	got, ok := completeToolDigest(t)
+	return ok && got == digest
+}
+
 // completeToolDigest is the SHA-256 of the whole tool definition as received,
 // in canonical JSON: every member, including _meta and any provenance it
 // carries. It is separate from the drift hash and from the provenance signing
