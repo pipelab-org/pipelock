@@ -212,7 +212,11 @@ class PairTest(unittest.TestCase):
         self.source_patch = patch.object(RUN, "checkout_state", side_effect=lambda path: self.sources[path])
         self.input_patch = patch.object(RUN, "run_inputs", side_effect=lambda path, source, command: inputs(source, command))
         self.process_patch = patch.object(RUN.subprocess, "run", side_effect=self.measurement)
-        full_rounds = patch.dict(os.environ, {"BENCH_FULL_CANDIDATE_ROUNDS": "0"})
+        full_rounds = patch.dict(os.environ, {
+            "BENCH_FULL_CANDIDATE_ROUNDS": "0",
+            "GOMAXPROCS": "4",
+            "GOFLAGS": "",
+        })
         for mock in (self.source_patch, self.input_patch, self.process_patch, full_rounds):
             mock.start()
             self.addCleanup(mock.stop)
@@ -379,7 +383,7 @@ class PairTest(unittest.TestCase):
         # F1: -cpu=1,2 with BenchmarkHyphenNumber/pinned-64 parses procs=1 and procs=2 without phantom pinned key.
         sample_file = self.root / "cpu12.txt"
         sample_file.write_text(samples("BenchmarkHyphenNumber/pinned-64") + samples("BenchmarkHyphenNumber/pinned-64-2"))
-        meta = RUN.output_metadata(sample_file, allowed_procs={1, 2})
+        meta = RUN.output_metadata(sample_file, cpu_list=[1, 2])
         self.assertEqual(
             meta["counts"],
             {("github.com/luckyPipewrench/pipelock/internal/scanner", "BenchmarkHyphenNumber/pinned-64"): Counter({1: 1, 2: 1})},
@@ -664,6 +668,29 @@ exit "$status"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "explicit-writer\n")
 
+    def test_main_passes_allow_missing_baseline_only_when_narrowed(self):
+        self.env["BENCH_BASELINE_DIR"] = str(self.root / "baseline-source")
+        body = '''
+capture_measurements() { printf '%s\\n' "$*"; return 0; }
+benchstat_path() { return 1; }
+compare_measurements() { return 0; }
+main
+'''
+        default_res = self.shell(body)
+        self.assertEqual(default_res.returncode, 0, default_res.stderr)
+        self.assertNotIn("--allow-missing-baseline", default_res.stdout)
+
+        self.env["BENCH_PACKAGES"] = "./internal/scanner/"
+        pkg_res = self.shell(body)
+        self.assertEqual(pkg_res.returncode, 0, pkg_res.stderr)
+        self.assertIn("--allow-missing-baseline", pkg_res.stdout)
+        self.env.pop("BENCH_PACKAGES")
+
+        self.env["BENCH_PATTERN"] = "BenchmarkExample"
+        pat_res = self.shell(body)
+        self.assertEqual(pat_res.returncode, 0, pat_res.stderr)
+        self.assertIn("--allow-missing-baseline", pat_res.stdout)
+
 
 class CLITest(unittest.TestCase):
     def test_helper_errors_return_configuration_status(self):
@@ -680,6 +707,25 @@ class CLITest(unittest.TestCase):
 
 
 class RealGoProducerTest(unittest.TestCase):
+    def setUp(self):
+        env_patch = patch.dict(os.environ, {
+            "BENCH_FULL_CANDIDATE_ROUNDS": "0",
+            "GOFLAGS": "",
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _init_repo(self, path: Path, bench_code: str) -> None:
+        path.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.name", "Example"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=path, check=True)
+        (path / "go.mod").write_text("module example.com/benchprobe\n\ngo 1.24\n")
+        (path / "p").mkdir()
+        (path / "p/bench_test.go").write_text(bench_code)
+        subprocess.run(["git", "add", "."], cwd=path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True)
+
     def test_real_go_test_narrowing_and_cpu1_hyphen_names(self):
         go_bin = shutil.which("go")
         if not go_bin:
@@ -691,17 +737,6 @@ class RealGoProducerTest(unittest.TestCase):
             )
             for p in (out_ok, out_cpu1, out_fail):
                 p.mkdir()
-
-            def init_repo(path, bench_code):
-                path.mkdir()
-                subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-                subprocess.run(["git", "config", "user.name", "Example"], cwd=path, check=True)
-                subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=path, check=True)
-                (path / "go.mod").write_text("module example.com/benchprobe\n\ngo 1.24\n")
-                (path / "p").mkdir()
-                (path / "p/bench_test.go").write_text(bench_code)
-                subprocess.run(["git", "add", "."], cwd=path, check=True)
-                subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True)
 
             base_code = (
                 "package p\nimport \"testing\"\n"
@@ -716,8 +751,8 @@ class RealGoProducerTest(unittest.TestCase):
                 "}\n"
                 "func BenchmarkCandOnly(b *testing.B) { for b.Loop() {} }\n"
             )
-            init_repo(base_repo, base_code)
-            init_repo(cand_repo, cand_code)
+            self._init_repo(base_repo, base_code)
+            self._init_repo(cand_repo, cand_code)
             cmd = ["go", "test", "-bench=.", "-benchmem", "-count=2", "-benchtime=1x", "-run=^$", "./p"]
             RUN.capture_pair(base_repo, cand_repo, out_ok, cmd)
             self.assertIn("BenchmarkCandOnly", (out_ok / "candidate-1.txt").read_text())
@@ -732,10 +767,101 @@ class RealGoProducerTest(unittest.TestCase):
             # Real -cpu=1 with deleted v-1 replaced by v fails closed.
             base_v1 = tmp_root / "base-v1"
             cand_v = tmp_root / "cand-v"
-            init_repo(base_v1, "package p\nimport \"testing\"\nfunc BenchmarkCheck(b *testing.B) { b.Run(\"v-1\", func(b *testing.B) { for b.Loop() {} }) }\n")
-            init_repo(cand_v, "package p\nimport \"testing\"\nfunc BenchmarkCheck(b *testing.B) { b.Run(\"v\", func(b *testing.B) { for b.Loop() {} }) }\n")
+            self._init_repo(base_v1, "package p\nimport \"testing\"\nfunc BenchmarkCheck(b *testing.B) { b.Run(\"v-1\", func(b *testing.B) { for b.Loop() {} }) }\n")
+            self._init_repo(cand_v, "package p\nimport \"testing\"\nfunc BenchmarkCheck(b *testing.B) { b.Run(\"v\", func(b *testing.B) { for b.Loop() {} }) }\n")
             with self.assertRaisesRegex(RUN.RunError, "missing baseline benchmark.*BenchmarkCheck/v-1"):
                 RUN.capture_pair(base_v1, cand_v, out_fail, cmd_cpu1)
+
+    def test_real_go_edge_cases_slash_descendant_goflags_cpu_and_allow_missing(self):
+        go_bin = shutil.which("go")
+        if not go_bin:
+            self.skipTest("go binary required for real producer benchmark test")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            cmd = ["go", "test", "-bench=.", "-benchmem", "-count=2", "-benchtime=1x", "-run=^$", "./p"]
+
+            # 1. Candidate-only slash-named sub-benchmark under a baseline leaf is skipped in round 2.
+            base_slash, cand_slash, out_slash = tmp_root / "base-slash", tmp_root / "cand-slash", tmp_root / "out-slash"
+            out_slash.mkdir()
+            self._init_repo(
+                base_slash,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkX(b *testing.B) { b.Run(\"a\", func(b *testing.B) { for b.Loop() {} }) }\n",
+            )
+            self._init_repo(
+                cand_slash,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkX(b *testing.B) {\n"
+                "    b.Run(\"a\", func(b *testing.B) { for b.Loop() {} })\n"
+                "    b.Run(\"a/extra\", func(b *testing.B) { for b.Loop() {} })\n"
+                "}\n",
+            )
+            RUN.capture_pair(base_slash, cand_slash, out_slash, cmd)
+            self.assertIn("BenchmarkX/a/extra", (out_slash / "candidate-1.txt").read_text())
+            self.assertNotIn("BenchmarkX/a/extra", (out_slash / "candidate-2.txt").read_text())
+            self.assertIn("BenchmarkX/a", (out_slash / "candidate-2.txt").read_text())
+
+            # 2. Narrowed BENCH_PACKAGES run tolerates removed baseline benchmark when allow_missing_baseline=True.
+            base_rem, cand_rem, out_rem = tmp_root / "base-rem", tmp_root / "cand-rem", tmp_root / "out-rem"
+            out_rem.mkdir()
+            self._init_repo(
+                base_rem,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkKeep(b *testing.B) { for b.Loop() {} }\n"
+                "func BenchmarkGone(b *testing.B) { for b.Loop() {} }\n",
+            )
+            self._init_repo(
+                cand_rem,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkKeep(b *testing.B) { for b.Loop() {} }\n",
+            )
+            RUN.capture_pair(base_rem, cand_rem, out_rem, cmd, allow_missing_baseline=True)
+            self.assertIn("BenchmarkKeep", (out_rem / "candidate-2.txt").read_text())
+            self.assertNotIn("BenchmarkGone", (out_rem / "current.txt").read_text())
+
+            # 3. GOFLAGS=-cpu=1 overrides GOMAXPROCS=4 so pinned-64 parses identically on both sides.
+            base_gf, cand_gf, out_gf = tmp_root / "base-gf", tmp_root / "cand-gf", tmp_root / "out-gf"
+            out_gf.mkdir()
+            self._init_repo(
+                base_gf,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkKeep(b *testing.B) { b.Run(\"pinned-64\", func(b *testing.B) { for b.Loop() {} }) }\n",
+            )
+            self._init_repo(
+                cand_gf,
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkKeep(b *testing.B) { b.Run(\"pinned-64\", func(b *testing.B) { for b.Loop() {} }) }\n"
+                "func BenchmarkCandOnly(b *testing.B) { for b.Loop() {} }\n",
+            )
+            with patch.dict(os.environ, {"GOMAXPROCS": "4", "GOFLAGS": "-cpu=1"}):
+                RUN.capture_pair(base_gf, cand_gf, out_gf, cmd)
+            self.assertNotIn("BenchmarkCandOnly", (out_gf / "candidate-2.txt").read_text())
+            self.assertIn("BenchmarkKeep/pinned-64", (out_gf / "candidate-2.txt").read_text())
+
+            # 4. -cpu=1,2 with colliding names v and v-2 passes via exact deconvolution, and still rejects duplicates.
+            base_c12, cand_c12, out_c12 = tmp_root / "base-c12", tmp_root / "cand-c12", tmp_root / "out-c12"
+            out_c12.mkdir()
+            c12_code = (
+                "package p\nimport \"testing\"\n"
+                "func BenchmarkCheck(b *testing.B) {\n"
+                "    b.Run(\"v\", func(b *testing.B) { for b.Loop() {} })\n"
+                "    b.Run(\"v-2\", func(b *testing.B) { for b.Loop() {} })\n"
+                "}\n"
+            )
+            self._init_repo(base_c12, c12_code)
+            self._init_repo(cand_c12, c12_code + "// distinct commit\n")
+            cmd_c12 = ["go", "test", "-bench=.", "-benchmem", "-count=2", "-benchtime=1x", "-cpu=1,2", "-run=^$", "./p"]
+            RUN.capture_pair(base_c12, cand_c12, out_c12, cmd_c12)
+            self.assertEqual((out_c12 / "current.txt").read_text().count("BenchmarkCheck/v-2 "), 4)
+
+            dup = tmp_root / "dup.txt"
+            dup.write_text((out_c12 / "baseline-1.txt").read_text() + "BenchmarkCheck/v 1000 100 ns/op\n")
+            with self.assertRaisesRegex(RUN.RunError, "sample count"):
+                RUN.validate_outputs(
+                    dup, out_c12 / "candidate-1.txt",
+                    json.loads((out_c12 / "inputs.json").read_text())["baseline"],
+                    count=1, cpu_list=[1, 2],
+                )
 
 
 if __name__ == "__main__":
