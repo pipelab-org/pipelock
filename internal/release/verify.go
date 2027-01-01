@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package release verifies Pipelock release manifests with the embedded
-// Ed25519 release keyring.
+// Ed25519 release keyring and, in binaries that embed one, an ML-DSA keyring.
 package release
 
 import (
@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -148,6 +149,18 @@ type Manifest struct {
 	ChecksumFileSHA256 string  `json:"checksum_file_sha256"`
 	Assets             []Asset `json:"assets"`
 	SignerKeyID        string  `json:"signer_key_id"`
+	// RevokedKeys lists every release key withdrawn so far. Clients that predate
+	// the field ignore it.
+	RevokedKeys []string `json:"revoked_keys,omitempty"`
+	// OCI lists the container images and chart published for the release. Clients
+	// that predate the field ignore it.
+	OCI []OCIArtifact `json:"oci,omitempty"`
+}
+
+// OCIArtifact names one registry artifact by its immutable digest.
+type OCIArtifact struct {
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
 }
 
 type Asset struct {
@@ -156,12 +169,22 @@ type Asset struct {
 	GOOS   string `json:"goos"`
 	GOARCH string `json:"goarch"`
 	Binary string `json:"binary"`
+	// BinarySHA256 is the executable inside the archive. Every channel ships
+	// those exact bytes, so it identifies an install from an image or Homebrew
+	// too. Clients that predate the field ignore it.
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
 }
+
+// ociNamePattern is a registry repository without a tag or digest. The registry
+// host may carry a port.
+var ociNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$`)
 
 type Verification struct {
 	Manifest       Manifest
 	SignerKeyHex   string
 	SignerKeyIndex int
+	// MLDSAKeyID is set only when an ML-DSA signature was required and verified.
+	MLDSAKeyID string
 }
 
 func VerifyManifest(data, sig []byte, keyringHex string) (Verification, error) {
@@ -241,6 +264,22 @@ func ValidateManifest(m Manifest) error {
 	if _, err := time.Parse(time.RFC3339, m.CreatedUTC); err != nil {
 		return fmt.Errorf("%w: created_utc: %w", ErrReleaseManifest, err)
 	}
+	if err := ValidateRevokedKeys(m.RevokedKeys); err != nil {
+		return fmt.Errorf("%w: %w", ErrReleaseManifest, err)
+	}
+	ociNames := make(map[string]struct{}, len(m.OCI))
+	for _, artifact := range m.OCI {
+		if !ociNamePattern.MatchString(artifact.Name) {
+			return fmt.Errorf("%w: oci name %q is invalid", ErrReleaseManifest, artifact.Name)
+		}
+		if _, dup := ociNames[artifact.Name]; dup {
+			return fmt.Errorf("%w: duplicate oci name %q", ErrReleaseManifest, artifact.Name)
+		}
+		ociNames[artifact.Name] = struct{}{}
+		if digest, ok := strings.CutPrefix(artifact.Digest, "sha256:"); !ok || !isSHA256Hex(digest) {
+			return fmt.Errorf("%w: oci %q digest is invalid", ErrReleaseManifest, artifact.Name)
+		}
+	}
 	if len(m.Assets) == 0 {
 		return fmt.Errorf("%w: no assets", ErrReleaseManifest)
 	}
@@ -255,6 +294,9 @@ func ValidateManifest(m Manifest) error {
 		seen[asset.Name] = struct{}{}
 		if !isSHA256Hex(asset.SHA256) {
 			return fmt.Errorf("%w: asset %q sha256 is invalid", ErrReleaseManifest, asset.Name)
+		}
+		if asset.BinarySHA256 != "" && !isSHA256Hex(asset.BinarySHA256) {
+			return fmt.Errorf("%w: asset %q binary_sha256 is invalid", ErrReleaseManifest, asset.Name)
 		}
 		if strings.TrimSpace(asset.GOOS) == "" || strings.TrimSpace(asset.GOARCH) == "" || strings.TrimSpace(asset.Binary) == "" {
 			return fmt.Errorf("%w: asset %q platform metadata is incomplete", ErrReleaseManifest, asset.Name)

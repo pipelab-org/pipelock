@@ -282,15 +282,27 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[st
 	}
 }
 
+// parseRawConfigMap decodes config YAML without the schema, so a caller can
+// tell an omitted or null key from an explicit zero value. One load shares the
+// result between validateExplicitEntropyThreshold and
+// reconcileNewToolAdmissionAlias, which only read it. The strict decode does
+// not rule out an error here: some custom unmarshalers accept a key whose tag
+// the generic decode rejects. The caller must reject the config on error.
+func parseRawConfigMap(rawYAML []byte) (map[string]interface{}, error) {
+	var raw map[string]interface{}
+	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
+		// Entropy threshold validation is the first consumer, so the message
+		// names that stage.
+		return nil, fmt.Errorf("parsing config for entropy threshold validation: %w", err)
+	}
+	return raw, nil
+}
+
 // validateExplicitEntropyThreshold rejects a configured non-positive path
 // entropy threshold before ApplyDefaults can replace it with the default. An
 // omitted or null field still defaults to 4.5; only an explicit numeric value
 // is an operator choice that must fail loud rather than silently change.
-func validateExplicitEntropyThreshold(rawYAML []byte, cfg *Config) error {
-	var raw map[string]interface{}
-	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
-		return fmt.Errorf("parsing config for entropy threshold validation: %w", err)
-	}
+func validateExplicitEntropyThreshold(raw map[string]interface{}, cfg *Config) error {
 	fetchProxy, _ := raw["fetch_proxy"].(map[string]interface{})
 	monitoring, _ := fetchProxy["monitoring"].(map[string]interface{})
 	value, configured := monitoring["entropy_threshold"]
@@ -309,11 +321,7 @@ func validateExplicitEntropyThreshold(rawYAML []byte, cfg *Config) error {
 // hash is computed. Returns an error if both keys are explicitly set;
 // otherwise records a one-time deprecation notice on cfg when the old key
 // was used, surfaced later by validateMCPToolScanning.
-func reconcileNewToolAdmissionAlias(rawYAML []byte, cfg *Config) error {
-	var raw map[string]interface{}
-	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
-		return fmt.Errorf("parsing config for new_tool_admission alias reconciliation: %w", err)
-	}
+func reconcileNewToolAdmissionAlias(raw map[string]interface{}, cfg *Config) error {
 	toolScanning, _ := raw["mcp_tool_scanning"].(map[string]interface{})
 	admissionVal, admissionPresent := toolScanning["new_tool_admission"]
 	actionVal, actionPresent := toolScanning["new_tool_action"]
