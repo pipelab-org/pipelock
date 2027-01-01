@@ -137,6 +137,35 @@ func TestStdioWriter_SingleMessage(t *testing.T) {
 	}
 }
 
+func TestStdioWriter_LineFraming(t *testing.T) {
+	const compact = `{"id":9007199254740993,"result":"a\nb\rc"}`
+	for _, tc := range []struct {
+		name, msg, want string
+	}{
+		{"single line unchanged", `{ "id": 1 }`, `{ "id": 1 }`},
+		{"line feed", strings.Replace(compact, ",", ",\n  ", 1), compact},
+		{"carriage return", strings.Replace(compact, ",", ",\r", 1), compact},
+		{"CRLF", "\r\n" + compact + "\r\n", compact},
+		{"nested object on its own line", "{\"params\":\n{\"id\":1,\"result\":{}}\n}", `{"params":{"id":1,"result":{}}}`},
+		{"multiple values", "{}\n{}", ""},
+		{"invalid string", "{\"id\":\"a\nb\"}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := NewStdioWriter(&out).WriteMessage([]byte(tc.msg))
+			if tc.want == "" {
+				if err == nil || out.Len() != 0 {
+					t.Fatalf("invalid frame: err = %v, wrote %q", err, out.String())
+				}
+				return
+			}
+			if err != nil || out.String() != tc.want+"\n" {
+				t.Fatalf("err = %v, wrote %q, want %q plus newline", err, out.String(), tc.want)
+			}
+		})
+	}
+}
+
 func TestStdioWriter_MultipleMessages(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewStdioWriter(&buf)

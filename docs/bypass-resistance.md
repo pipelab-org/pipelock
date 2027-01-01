@@ -146,8 +146,8 @@ These techniques try to exfiltrate secrets through request bodies or headers ins
 
 Forwarded end-to-end header values receive immutable core DLP in both `sensitive`
 and `all` modes, including forwarded values named in `ignore_headers`. In
-`sensitive` mode, other headers receive only per-value core inspection; listed
-sensitive headers retain full DLP and joined-value inspection. In `all` mode,
+`sensitive` mode, other headers receive core inspection on custom names and on
+each value. Listed sensitive headers retain full DLP and joined-value inspection. In `all` mode,
 non-ignored headers additionally receive header-name, name+value, and joined
 cross-header scans. Stripped hop-by-hop headers other than `Upgrade` (including
 `Connection` nominations other than `Upgrade`) and rewritten `Host`,
@@ -160,6 +160,10 @@ upgrade requests can forward it. The default `ignore_headers` list is `Connectio
 `scan_headers: false` under `request_body_scanning` disables generic HTTP header
 scanning. The MCP HTTP listener keeps its mandatory authorization, resume cursor,
 session, and decoded parameter checks.
+
+The forward proxy, reverse proxy, and intercepted CONNECT tunnels always inspect
+nonstandard request methods with DLP. Records use `OTHER` for a method that matched
+any DLP pattern, whether or not the request was refused.
 
 **Scope note:** Request body and header scanning applies to forward HTTP proxy (absolute-URI requests), fetch handler headers, and intercepted CONNECT tunnels (when `tls_interception.enabled` is true). Unintercepted CONNECT tunnels carry TLS-encrypted traffic where bodies and headers are not visible.
 

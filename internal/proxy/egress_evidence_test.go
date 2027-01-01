@@ -173,6 +173,27 @@ func readSignedReverseDecisions(t *testing.T, recDir, session string) []egressev
 }
 
 func TestReverseProxyEgressEvidenceVerifiedAndMissing(t *testing.T) {
+	t.Run("blocked_method", func(t *testing.T) {
+		rp, run, dir := newTestReverseEgressSetup(t, config.ActionBlock, false)
+		req := httptest.NewRequestWithContext(t.Context(), "BENIGN-EGRESS-MARKER", "/benign", nil)
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("method status = %d, want 403", w.Code)
+		}
+		decisions := readSignedReverseDecisions(t, dir, run.Session())
+		if len(decisions) != 2 || decisions[0].DecisionID != decisions[1].DecisionID ||
+			decisions[1].Outcome == nil || decisions[1].Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("method decisions = %+v", decisions)
+		}
+		for _, d := range decisions {
+			if d.SiteID != "reverse.upstream_request.envelope.original.method" ||
+				d.FindingDisposition != egressevidence.FindingBlock {
+				t.Fatalf("method decision = %+v", d)
+			}
+		}
+	})
+
 	t.Run("clean_benign_verified_after_seal_and_health", func(t *testing.T) {
 		rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"clean benign payload"}`))
@@ -900,7 +921,7 @@ func TestReverseProxyEgressRegistryForProfile(t *testing.T) {
 		t.Fatal("generic profile registry must not include SiteReverseURLTarget")
 	}
 	for _, id := range []egressevidence.SiteID{
-		SiteReverseURLPath, SiteReverseHeader, SiteReverseBodyOriginal, SiteReverseBodyPostTransform,
+		SiteReverseURLPath, SiteReverseMethod, SiteReverseHeader, SiteReverseBodyOriginal, SiteReverseBodyPostTransform,
 	} {
 		if _, ok := genericReg.Lookup(id); !ok {
 			t.Fatalf("generic profile registry missing %q", id)

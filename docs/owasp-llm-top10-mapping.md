@@ -58,7 +58,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 **Pipelock coverage:**
 
 - **MCP tool scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. SHA256 baseline per session detects rug-pull changes to tool definitions mid-session.
-- **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised plugin that modifies config files is detected.
+- **Workspace integrity monitoring:** `pipelock integrity check` compares the workspace with a SHA256 manifest and reports files added, changed or removed, such as a config file a compromised plugin modified. It covers Git hooks and configuration, but not the data Git rewrites during ordinary use, paths you exclude or a Git directory outside the workspace. Each check lists what it left out.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification.
 
 **Coverage: Partial.** Detects changed MCP tool definitions and workspace file tampering, not poisoned descriptions in general. Does not scan software dependencies or verify model provenance. For dependency scanning, see [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate).

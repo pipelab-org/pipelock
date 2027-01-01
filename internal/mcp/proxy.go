@@ -141,12 +141,10 @@ func (sw *syncWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 		return errMCPWriterRetired
 	}
 	defer sw.mu.Unlock()
-	if len(msg) > transport.MaxLineSize {
-		return fmt.Errorf("message too large: %d bytes", len(msg))
+	buf, err := transport.FrameStdioMessage(msg)
+	if err != nil {
+		return err
 	}
-	buf := make([]byte, len(msg)+1)
-	copy(buf, msg)
-	buf[len(msg)] = '\n'
 	if beforeWrite != nil {
 		beforeWrite()
 	}

@@ -66,6 +66,7 @@ const defaultRequestPolicyMaxBodyBytes = config.DefaultRequestBodyBytes
 type requestPolicyInput struct {
 	Host        string
 	Method      string // base HTTP method as seen on the wire
+	AuditMethod string // optional replacement for receipt output
 	Path        string
 	Query       string // URL raw query, for GraphQL-over-GET operation extraction
 	ContentType string
@@ -517,13 +518,17 @@ func (p *Proxy) finalizeRequestPolicyDecision(in requestPolicyInput, d reqpolicy
 	actionID := ""
 	if in.Emit != nil {
 		candidateActionID := receipt.NewActionID()
+		method := in.AuditMethod
+		if method == "" {
+			method = in.Method
+		}
 		if err := in.Emit(receipt.EmitOpts{
 			ActionID:  candidateActionID,
 			Verdict:   config.ActionBlock,
 			Layer:     blockLayerRequestPolicy,
 			Pattern:   d.RuleName,
 			Transport: in.Transport,
-			Method:    in.Method,
+			Method:    method,
 			Target:    in.Target,
 			RequestID: in.RequestID,
 			Agent:     in.Agent,

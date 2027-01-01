@@ -128,29 +128,12 @@ func TestGenerate_ExcludeDoublestarPrefix(t *testing.T) {
 	}
 }
 
-func TestGenerate_SkipsGitDir(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, dir, "keep.txt", "keep\n")
-	mkdirAll(t, dir, ".git/objects")
-	writeFile(t, dir, ".git/HEAD", "ref: refs/heads/main\n")
-	writeFile(t, dir, ".git/objects/pack", "binary\n")
-
-	m, err := Generate(dir, nil)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-
-	if len(m.Files) != 1 {
-		t.Fatalf("expected 1 file, got %d: %v", len(m.Files), fileNames(m))
-	}
-}
-
 func TestGenerate_SkipsManifestFile(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "keep.txt", "keep\n")
 	writeFile(t, dir, DefaultManifestFile, `{"version":1}`)
 
-	m, err := Generate(dir, nil)
+	m, err := Generate(dir, nil, DefaultManifestFile)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -826,8 +809,8 @@ func TestHashFile_NonexistentFile(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for nonexistent file")
 	}
-	if !strings.Contains(err.Error(), "opening file") {
-		t.Errorf("expected 'opening file' error, got: %v", err)
+	if !strings.Contains(err.Error(), "stat file") {
+		t.Errorf("expected 'stat file' error, got: %v", err)
 	}
 }
 

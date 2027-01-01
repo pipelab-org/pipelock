@@ -238,7 +238,7 @@ func (s *fetchReceiptEffect) redirect(req *http.Request, cfg *config.Config, gat
 	s.opts = withContractReceipt(gate, receipt.EmitOpts{
 		ActionID: receipt.NewActionID(), ParentActionID: s.opts.ActionID,
 		Transport: s.opts.Transport, RequestID: s.opts.RequestID, Agent: s.opts.Agent,
-		Target: req.URL.String(), Method: req.Method, Verdict: gate.Verdict,
+		Target: req.URL.String(), Method: recordedRequestMethod(req), Verdict: gate.Verdict,
 	})
 	s.cfg = cfg
 	s.admissionID = ""

@@ -748,7 +748,7 @@ func newInterceptHandler(
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w = withBlockCard(ic.Proxy.eventLookupWriter(w), r)
 		taintIngress := captureHTTPTaintIngress(r)
-		r = ic.Proxy.withReceiptEvidence(r)
+		r = withholdRequestMethod(ic.Proxy.withReceiptEvidence(r))
 		// Registered first so it runs last; see responseExposureHolds.
 		exposureHolds := &responseExposureHolds{}
 		defer exposureHolds.finish()
@@ -867,8 +867,12 @@ func newInterceptHandler(
 		// inner request path is the only one that previously stripped
 		// without verifying - leaving forged or replayed inner-request
 		// envelopes unchecked when verify_inbound is enabled.
-		if ic.Proxy != nil {
-			if err := ic.Proxy.verifyInboundEnvelope(r, ic.Config); err != nil {
+		r, methodFinding := admitRequestMethod(r, ic.Config, ic.Scanner, scanner.DLPWarnContext{
+			URL: r.URL.String(), Target: target, ClientIP: ic.ClientIP, RequestID: ic.RequestID,
+			Agent: ic.Agent, Transport: "intercept", PolicyHash: ic.Config.CanonicalPolicyHash(),
+		}, ic.Metrics)
+		if ic.Proxy != nil && !methodFinding.refused() {
+			if err := withOutboundRequestMethod(r, func() error { return ic.Proxy.verifyInboundEnvelope(r, ic.Config) }); err != nil {
 				pattern := inboundEnvelopeFailurePattern(err)
 				ic.Logger.LogBlocked(newHTTPAuditContext(r.Context(), ic.Logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: ic.ClientIP, RequestID: ic.RequestID, Agent: ic.Agent}),
 					blockLayerMediationEnvelope, pattern)
@@ -955,7 +959,7 @@ func newInterceptHandler(
 		targetURL := r.URL.String()
 		emitKillSwitchBlock := func() {
 			ic.Logger.LogBlocked(actx, "kill_switch", killSwitchActiveReason)
-			ic.Metrics.RecordKillSwitchDenial("intercept", r.URL.Path)
+			ic.Metrics.RecordKillSwitchDenial("intercept", killSwitchEgressEndpoint)
 			_ = interceptEmitReceipt(ic, receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
@@ -992,7 +996,7 @@ func newInterceptHandler(
 					Loader:           interceptContractLoader(ic),
 					Agent:            cmp.Or(ic.policyAgent, ic.Agent),
 					URL:              targetURL,
-					Method:           r.Method,
+					Method:           outboundRequestMethod(r),
 					EffectiveAction:  config.ActionAllow,
 					ScannerVerdict:   config.ActionAllow,
 					KillSwitchActive: true,
@@ -1053,6 +1057,36 @@ func newInterceptHandler(
 		numericRelieved := false
 		evidence := ic.Proxy.newHTTPEgress(r.Context(), ic.Config, ic.Scanner, r.URL, egressevidence.TransportIntercept)
 		defer evidence.close()
+		if methodFinding.refused() {
+			if methodFinding.err != nil {
+				defer evidence.incomplete()
+			}
+			if len(methodFinding.matches) == 0 {
+				refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, methodFinding.err)
+				return
+			}
+			result := methodFinding.result()
+			evidence.matches(httpMethod, methodFinding.matches, true, egressevidence.ByteFormOriginal)
+			interceptRecordFinding(ic, session.SignalBlock, result.Scanner, result.Reason)
+			ic.Logger.LogBlocked(actx, result.Scanner, result.Reason)
+			ic.Metrics.RecordTLSRequestBlocked("method_dlp")
+			_ = interceptEmitReceipt(ic, receipt.EmitOpts{
+				ActionID: actionID, Verdict: config.ActionBlock, Layer: result.Scanner, Pattern: result.Reason,
+				Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
+			})
+			writeBlockedError(w, blockInfoFor(blockreason.DLPMatch, result.Scanner).WithRequestID(ic.RequestID),
+				"blocked: "+result.Reason, http.StatusForbidden)
+			return
+		}
+		if methodFinding != nil {
+			evidence.matches(httpMethod, methodFinding.matches, false, egressevidence.ByteFormOriginal)
+			evidence.matches(httpMethod, methodFinding.informational, false, egressevidence.ByteFormOriginal)
+		}
+		if methodFinding.observed() {
+			hasFinding = true
+			interceptRecordFinding(ic, session.SignalWarning, scanner.ScannerDLP, methodFinding.reason())
+			ic.Logger.LogAnomaly(actx, scanner.ScannerDLP, methodFinding.reason(), 1)
+		}
 		urlCheck := ic.Metrics.BeginEgressCheck()
 		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
 		urlCheckStatus := egressobserve.URL(urlResult)
@@ -1644,7 +1678,7 @@ func newInterceptHandler(
 				Body:             r.Body,
 				Trailer:          r.Trailer,
 				Scheme:           "https",
-				Method:           r.Method,
+				Method:           outboundRequestMethod(r),
 				ContentType:      r.Header.Get("Content-Type"),
 				ContentEncoding:  strings.Join(r.Header.Values("Content-Encoding"), ","),
 				MaxBytes:         ic.Config.RequestBodyScanning.MaxBodyBytes,
@@ -2061,7 +2095,7 @@ func newInterceptHandler(
 			}
 			var headerObservation httpEgressObservation
 			headerCheck := ic.Metrics.BeginEgressCheck()
-			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
+			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, outboundRequestMethod(r)), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
@@ -2412,7 +2446,8 @@ func newInterceptHandler(
 		if ic.Proxy != nil {
 			rpInput := requestPolicyInput{
 				Host:        r.URL.Hostname(),
-				Method:      r.Method,
+				Method:      outboundRequestMethod(r),
+				AuditMethod: r.Method,
 				Config:      ic.Config,
 				Path:        r.URL.EscapedPath(),
 				Query:       r.URL.RawQuery,
@@ -2449,7 +2484,7 @@ func newInterceptHandler(
 			Loader:          interceptContractLoader(ic),
 			Agent:           cmp.Or(ic.policyAgent, ic.Agent),
 			URL:             targetURL,
-			Method:          r.Method,
+			Method:          outboundRequestMethod(r),
 			EffectiveAction: scannerVerdictForGate(hasFinding),
 			ScannerVerdict:  scannerVerdictForGate(hasFinding),
 			ScannerMatched:  hasFinding,
@@ -2523,7 +2558,7 @@ func newInterceptHandler(
 		if envEmitter != nil {
 			ic.taintTask.snapshotPreSendHeader(r)
 			policyHash := envelope.PolicyHashFromHex(ic.Config.CanonicalPolicyHash())
-			if envErr := envEmitter.InjectAndSign(r, interceptBodyBytes, envelope.BuildOpts{
+			signOpts := envelope.BuildOpts{
 				ActionID:      actionID,
 				Action:        string(receipt.ClassifyHTTP(r.Method)),
 				Verdict:       config.ActionAllow,
@@ -2534,8 +2569,9 @@ func newInterceptHandler(
 				SessionTaint:  ic.taint.Risk.Level.String(),
 				TaskID:        ic.taint.Task.CurrentTaskID,
 				AuthorityKind: ic.taint.Authority.String(),
-				AuthorityRef:  ic.taint.ActionRef,
-			}); envErr != nil {
+				AuthorityRef:  recordedHTTPAuthorityRef(r, ic.taint),
+			}
+			if envErr := withOutboundRequestMethod(r, func() error { return envEmitter.InjectAndSign(r, interceptBodyBytes, signOpts) }); envErr != nil {
 				blockedErr := newEnvelopeBlockedRequest(envErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 				ic.Metrics.RecordTLSRequestBlocked(blockedErr.layer)
@@ -2724,7 +2760,7 @@ func newInterceptHandler(
 		if evidence != nil {
 			interceptUpstream = httpEgressTransport{interceptUpstream, evidence}
 		}
-		resp, err := interceptUpstream.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		upstreamReq := r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) {
 				connAt.CompareAndSwap(0, int64(time.Since(base))+1)
 			},
@@ -2736,7 +2772,9 @@ func newInterceptHandler(
 					reachedUpstream.Store(true)
 				}
 			},
-		})))
+		}))
+		upstreamReq.Method = outboundRequestMethod(r)
+		resp, err := interceptUpstream.RoundTrip(upstreamReq)
 		ic.Proxy.confirmObservedEffect(r.Context(), allowReceipt, upstreamEffect, resp != nil || reachedUpstream.Load())
 		// The transport reports the write on its own goroutine and can
 		// return a response before that callback runs. A response is proof
