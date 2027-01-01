@@ -58,16 +58,15 @@ func TestCanonicalPathEntropyExclusionsOrderIsTotal(t *testing.T) {
 	}
 }
 
-// The explicit-threshold guard parses the raw YAML a second time. Its parse
-// error path is unreachable through Load, which rejects malformed YAML first,
-// so it is exercised here directly rather than left as an untested branch.
-func TestValidateExplicitEntropyThresholdRejectsUnparseableYAML(t *testing.T) {
+func TestParseRawConfigMapRejectsUnparseableYAML(t *testing.T) {
 	t.Parallel()
 
-	cfg := Defaults()
-	err := validateExplicitEntropyThreshold([]byte("fetch_proxy: [this is not a mapping"), cfg)
+	raw, err := parseRawConfigMap([]byte("fetch_proxy: [this is not a mapping"))
 	if err == nil {
 		t.Fatal("expected a parse error for malformed YAML")
+	}
+	if raw != nil {
+		t.Fatalf("parse error returned a map: %v", raw)
 	}
 	if !strings.Contains(err.Error(), "entropy threshold validation") {
 		t.Fatalf("error did not identify its own stage: %v", err)
