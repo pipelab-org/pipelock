@@ -789,6 +789,11 @@ func TestConfirmationReadsAreBounded(t *testing.T) {
 
 func TestSectionsShareUploadAllowance(t *testing.T) {
 	const size = 64 << 10
+	limits := fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}
+	rawA := gzipSectionTestBytes(t, bytes.Repeat([]byte{'a'}, size))
+	rawB := gzipSectionTestBytes(t, bytes.Repeat([]byte{'b'}, size))
+	keyA := uploadCompressionRead{digest: sum256String(string(rawA))}
+	keyB := uploadCompressionRead{digest: sum256String(string(rawB))}
 	for _, nested := range []bool{false, true} {
 		ctx, _ := WithHTTPUploadCompression(t.Context(), size+size/2)
 		if nested { // the sections of one field
@@ -797,13 +802,14 @@ func TestSectionsShareUploadAllowance(t *testing.T) {
 		// Both sections start before either books a read.
 		start := make(chan struct{})
 		results := make(chan fileinspect.Result, 2)
-		for _, b := range []byte{'a', 'b'} {
-			raw := gzipSectionTestBytes(t, bytes.Repeat([]byte{b}, size))
-			key := uploadCompressionRead{digest: sum256String(string(raw))}
+		for _, item := range []struct {
+			key uploadCompressionRead
+			raw []byte
+		}{{keyA, rawA}, {keyB, rawB}} {
 			scan, done := sectionScanContext(ctx)
 			go func() {
 				<-start
-				res, _ := httpUploadCompressionFrom(scan).read(scan, key, raw, fileinspect.Limits{MaxBytes: maxDecodeTotalBytes, MaxDepth: responseDecodeMaxDepth}, maxDecodeCandidates)
+				res, _ := httpUploadCompressionFrom(scan).read(scan, item.key, item.raw, limits, maxDecodeCandidates)
 				if done() {
 					t.Error("file-dependent section was cacheable")
 				}
@@ -815,5 +821,30 @@ func TestSectionsShareUploadAllowance(t *testing.T) {
 		if !a.Recognized || !b.Recognized || a.Complete == b.Complete || a.Limited == b.Limited || a.Complete == a.Limited || b.Complete == b.Limited {
 			t.Fatalf("nested %v: want one complete and one limited read, got complete %v/%v, limited %v/%v", nested, a.Complete, b.Complete, a.Limited, b.Limited)
 		}
+	}
+
+	// A direct read on the root uploadCompression must wait for a section that has
+	// already drawn from the shared allowance and not booked its bytes yet.
+	ctx, _ := WithHTTPUploadCompression(t.Context(), size+size/2)
+	secCtx, done := sectionScanContext(ctx)
+	left, book, release := httpUploadCompressionFrom(secCtx).draw()
+	ready := make(chan struct{})
+	rootRes := make(chan fileinspect.Result, 1)
+	go func() {
+		close(ready)
+		res, _ := httpUploadCompressionFrom(ctx).read(ctx, keyB, rawB, limits, maxDecodeCandidates)
+		rootRes <- res
+	}()
+	<-ready
+	secLimits := limits
+	secLimits.MaxBytes = min(secLimits.MaxBytes, left)
+	resA := fileinspect.InspectPrefix(secCtx, rawA, secLimits, maxDecodeCandidates, 5)
+	book(keyA, uploadRead{Result: resA})
+	release()
+	done()
+	resB := <-rootRes
+	if !resA.Recognized || !resB.Recognized || !resA.Complete || resA.Limited || resB.Complete || !resB.Limited {
+		t.Fatalf("root vs section: want section complete and root limited, got section(complete=%v limited=%v) root(complete=%v limited=%v)",
+			resA.Complete, resA.Limited, resB.Complete, resB.Limited)
 	}
 }

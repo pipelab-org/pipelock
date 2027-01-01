@@ -345,12 +345,11 @@ const (
 type sectionStopsKey struct{}
 
 // dropShortenedDLP drops findings that only a shortened gap made: a rule can allow
-// fewer repeats than the text has. A match that holds a gap is at least as long as
-// what stays of one, so nothing shorter is read again. A view that can't be finished
-// keeps its findings.
+// fewer repeats than the text has, or a normalized view can shrink or erase a
+// shortened gap. A view that can't be finished keeps its findings.
 func dropShortenedDLP(r TextDLPResult, held map[string]bool, uncut func() (string, bool), view func(string) TextDLPResult) TextDLPResult {
 	drop := func(m TextDLPMatch) bool {
-		if held[m.PatternName] || !holdsShortenedGap(m.span) {
+		if held[m.PatternName] || m.IsInspectionLimit() {
 			return false
 		}
 		text, settled := uncut()
@@ -367,9 +366,9 @@ func dropShortenedDLP(r TextDLPResult, held map[string]bool, uncut func() (strin
 }
 
 // dropShortenedWording is dropShortenedDLP for wording rules.
-func dropShortenedWording(r ResponseScanResult, held map[string]bool, uncut func() (string, bool), view func(string) ResponseScanResult) ResponseScanResult {
+func (s *Scanner) dropShortenedWording(r ResponseScanResult, held map[string]bool, uncut func() (string, bool), view func(string) ResponseScanResult) ResponseScanResult {
 	drop := func(m ResponseMatch) bool {
-		if held[m.PatternName] || !holdsShortenedGap(m.span) {
+		if held[m.PatternName] {
 			return false
 		}
 		text, settled := uncut()
@@ -386,11 +385,8 @@ func dropShortenedWording(r ResponseScanResult, held map[string]bool, uncut func
 	if found > 0 && len(r.Matches) == 0 && !r.Failed() && !r.InspectionIncomplete {
 		r.Clean = true
 	}
+	s.setInjectionAssessment(&r, r.Assessment.Status != AssessmentNotAssessed)
 	return r
-}
-
-func holdsShortenedGap(span MatchSpan) bool {
-	return span.ByteEnd-span.ByteStart >= min(2*opaqueFieldGap, 2*sectionGapKeep/sectionGapUnit)
 }
 
 // WithSectionStops makes the scans of one request share the limit on sections that
@@ -524,10 +520,10 @@ func (u *uploadCompression) draw() (left int, book func(uploadCompressionRead, u
 	for owner.parent != nil && !owner.isolated {
 		owner = owner.parent
 	}
-	if owner == u {
-		return math.MaxInt, func(uploadCompressionRead, uploadRead) {}, func() {}
-	}
 	owner.reading.Lock()
+	if owner == u {
+		return math.MaxInt, func(uploadCompressionRead, uploadRead) {}, owner.reading.Unlock
+	}
 	owner.mu.Lock()
 	left = owner.remaining
 	owner.mu.Unlock()
@@ -1443,7 +1439,7 @@ func (s *Scanner) ScanJoinedTextForInjection(ctx context.Context, text string) R
 		if !isInjectionDecodingLimit(whole) || ctx.Err() != nil {
 			return whole
 		}
-		return s.scanInjectionSections(ctx, text, foundBeforeLimit(whole))
+		return s.scanInjectionSections(ctx, text, s.foundBeforeLimit(whole))
 	}
 	return s.scanInjectionSections(ctx, text)
 }
@@ -1481,7 +1477,7 @@ func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) Re
 		if scanCtx = ctx; reuse {
 			scanCtx, done = sectionScanContext(ctx)
 		}
-		result = s.scanInjectionSections(scanCtx, text, foundBeforeLimit(result))
+		result = s.scanInjectionSections(scanCtx, text, s.foundBeforeLimit(result))
 		own = done() && own
 	}
 	if own && ctx.Err() == nil && (!isInjectionDecodingLimit(result) || !stops.spent()) {
@@ -1495,9 +1491,16 @@ func (s *Scanner) ScanBodyFieldForInjection(ctx context.Context, text string) Re
 }
 
 // foundBeforeLimit is what a scan found before it reached the decoding limit.
-func foundBeforeLimit(whole ResponseScanResult) ResponseScanResult {
+// Its findings keep AssessmentFinding; a limit with no findings leaves no
+// assessment of its own so the completed pieces or sections supply it.
+func (s *Scanner) foundBeforeLimit(whole ResponseScanResult) ResponseScanResult {
 	whole.InspectionIncomplete, whole.ScanError, whole.compressionStarved = false, "", false
 	whole.Clean = len(whole.Matches) == 0
+	if len(whole.Matches)+len(whole.WarnedMatches)+len(whole.ObservedCoreMatches)+len(whole.SuppressedMatches) > 0 || whole.StegoDetected {
+		s.setInjectionAssessment(&whole, false)
+	} else {
+		whole.Assessment = InjectionAssessment{}
+	}
 	return whole
 }
 
@@ -1530,7 +1533,7 @@ func (s *Scanner) scanInjectionSections(caller context.Context, text string, res
 	confirmView, uncutView := viewConfirmation(scanView), viewConfirmation(scanView)
 	for i, at := range sections {
 		if bodies[i].uncut != nil {
-			results[first+i] = dropShortenedWording(results[first+i], held, bodies[i].uncut, uncutView)
+			results[first+i] = s.dropShortenedWording(results[first+i], held, bodies[i].uncut, uncutView)
 		}
 		if at == (textSection{0, len(bodies[i].text)}) {
 			continue // nothing was cut
@@ -1613,7 +1616,7 @@ func (s *Scanner) rememberPhrases(key cleanScanKey, text string, result Response
 	bare := result
 	limited := result.ScanError == injectionDecodeLimitReason
 	if limited {
-		bare = foundBeforeLimit(result)
+		bare = s.foundBeforeLimit(result)
 	}
 	bare.Clean, bare.Matches, bare.WarnedMatches = true, nil, nil
 	field, rest := cleanInjectionResult(bare)
@@ -1656,6 +1659,7 @@ func (s *Scanner) recallPhrases(ctx context.Context, key cleanScanKey, text stri
 	result.Clean = len(result.Matches) == 0 && !known.limited
 	if known.limited {
 		result.InspectionIncomplete, result.ScanError = true, injectionDecodeLimitReason
+		s.setInjectionAssessment(&result, false)
 	}
 	return result, true
 }
@@ -1709,7 +1713,8 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 		r := s.ScanResponseOutbound(scanCtx, part)
 		own := done()
 		if whole.syntheticDecoded && isUnreadableFileError(r) {
-			r, own = foundBeforeLimit(r), false
+			r, own = s.foundBeforeLimit(r), false
+			s.setInjectionAssessment(&r, !IsBlankInjectionView(part))
 		}
 		return r, own
 	}
@@ -1718,7 +1723,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 		result, own = scan(context.WithValue(ctx, decodeCandidatesKey{}, sectionCandidates), section, at.start, at.end)
 	}
 	if isInjectionDecodingLimit(result) && ctx.Err() == nil {
-		pieces := []ResponseScanResult{foundBeforeLimit(result)}
+		pieces := []ResponseScanResult{s.foundBeforeLimit(result)}
 		cutPiece := sectionText{text: section}
 		mergedFiles := make(map[*textCarrier]bool)
 		finished := readInPieces(ctx, section, stops, func(ctx context.Context, p sectionPiece) bool {
@@ -1743,7 +1748,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			r = s.dropDisplacedAbsoluteWording(r, p.start, p.end, len(section))
 			limited := isInjectionDecodingLimit(r)
 			if limited {
-				r = foundBeforeLimit(r)
+				r = s.foundBeforeLimit(r)
 			}
 			pieces = append(pieces, r)
 			for _, c := range unmergedFiles(cut, mergedFiles) {
@@ -1822,8 +1827,12 @@ func mergeInjectionSections(results []ResponseScanResult) ResponseScanResult {
 			r.ScanError = merged.ScanError
 			r.compressionStarved = merged.compressionStarved
 		}
-		if i > 0 && !merged.Assessment.IsBenign() && r.Assessment.InspectionCompleted() {
-			r.Assessment = merged.Assessment
+		if i > 0 {
+			if r.Assessment.Checker == "" {
+				r.Assessment = merged.Assessment
+			} else if merged.Assessment.Checker != "" && !merged.Assessment.IsBenign() && r.Assessment.InspectionCompleted() {
+				r.Assessment = merged.Assessment
+			}
 		}
 		merged = r
 	}

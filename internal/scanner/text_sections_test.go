@@ -918,6 +918,18 @@ func TestSectionsAnchorMemoAndAssessment(t *testing.T) {
 			t.Fatalf("clean=%v assessment=%+v recovery=%+v, want benign", r.Clean, r.Assessment, r.RecoveryAssessment())
 		}
 	})
+
+	t.Run("dense clean text finishing in pieces restores benign assessment", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("one goroutine at a time reads a string in pieces")
+		}
+		body := sectionProse(sectionRandom(72), 4<<10) + "\n" + sectionDense() + sectionProse(sectionRandom(73), 4<<10)
+		r := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), body)
+		if !r.Clean || r.Failed() || r.InspectionIncomplete || !r.Assessment.IsBenign() || !r.RecoveryAssessment().IsBenign() {
+			t.Fatalf("clean=%v failed=%v incomplete=%v assessment=%+v recovery=%+v, want benign",
+				r.Clean, r.Failed(), r.InspectionIncomplete, r.Assessment, r.RecoveryAssessment())
+		}
+	})
 }
 
 // MatchTextAsWritten runs on audit-mode deadline expiry and must still find
@@ -1844,10 +1856,90 @@ func TestSectionsPreserveBoundedRepeats(t *testing.T) {
 					t.Errorf("%s: want match %v, got %v", path, want, sectionNames(got))
 				}
 			}
-			w := s.ScanJoinedTextForInjection(t.Context(), body)
-			if w.Failed() || w.InspectionIncomplete || slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Bounded" }) != want {
-				t.Errorf("wording: want match %v, error %q", want, w.ScanError)
+			// Check cold and warm (remembered section) wording results and assessment in both directions.
+			scopeCtx := WithCleanScanScope(t.Context(), "bounded-"+tc.name)
+			for _, pass := range []string{"cold", "warm"} {
+				w := s.ScanJoinedTextForInjection(scopeCtx, body)
+				hasMatch := slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Bounded" })
+				if w.Failed() || w.InspectionIncomplete || hasMatch != want || w.Clean == want {
+					t.Errorf("wording/%s: want match %v, clean=%v, error %q", pass, want, w.Clean, w.ScanError)
+				}
+				if want {
+					if w.Assessment.Status != AssessmentFinding || w.Assessment.IsBenign() || w.RecoveryAssessment().IsBenign() {
+						t.Errorf("wording/%s: matched body assessment=%+v recovery=%+v, want finding", pass, w.Assessment, w.RecoveryAssessment())
+					}
+				} else if !w.Assessment.IsBenign() || !w.RecoveryAssessment().IsBenign() {
+					t.Errorf("wording/%s: clean body assessment=%+v recovery=%+v, want benign", pass, w.Assessment, w.RecoveryAssessment())
+				}
 			}
 		})
 	}
+
+	t.Run("warn mode assessment", func(t *testing.T) {
+		sw := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionWarn}
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Action = config.ActionWarn
+			c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Bounded", Regex: rule}}
+		})
+		body := prose + " START" + strings.Repeat("a", 4000) + "END"
+		ctx := WithCleanScanScope(t.Context(), "bounded-warn")
+		for _, pass := range []string{"cold", "warm"} {
+			w := sw.ScanJoinedTextForInjection(ctx, body)
+			if !w.Clean || w.Failed() || w.InspectionIncomplete || len(w.Matches) != 0 || len(w.WarnedMatches) != 0 {
+				t.Errorf("%s: want clean with no warned matches, got clean=%v matches=%d warned=%d err=%q",
+					pass, w.Clean, len(w.Matches), len(w.WarnedMatches), w.ScanError)
+			}
+			if !w.Assessment.IsBenign() || !w.RecoveryAssessment().IsBenign() {
+				t.Errorf("%s: warn-mode dropped match assessment=%+v recovery=%+v, want benign", pass, w.Assessment, w.RecoveryAssessment())
+			}
+		}
+	})
+
+	t.Run("shortened gaps under 64 bytes", func(t *testing.T) {
+		sc := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.DLP.Patterns = append(c.DLP.Patterns,
+				config.DLPPattern{Name: "Dots1to40", Regex: `START\.{1,40}END`, Severity: config.SeverityHigh},
+				config.DLPPattern{Name: "LiteralSE", Regex: `STARTEND`, Severity: config.SeverityHigh},
+				config.DLPPattern{Name: "Spaces1to40", Regex: `START {1,40}END`, Severity: config.SeverityHigh},
+			)
+			c.ResponseScanning.Enabled = true
+			c.ResponseScanning.Action = config.ActionBlock
+			c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "ExactSE", Regex: `startend`}}
+		})
+		for _, tc := range []struct {
+			name, rule, body string
+			wording          bool
+		}{
+			{"mixed dots 32", "Dots1to40", prose + " START" + strings.Repeat("%2e", 200) + "END", false},
+			{"mixed spaces dot subdomain", "LiteralSE", prose + " START" + strings.Repeat("%20", 100) + "%2e" + strings.Repeat("%20", 100) + "END", false},
+			{"opaque spaces and zwsp", "Spaces1to40", prose + " START" + strings.Repeat(" ", 50) + strings.Repeat("\u200b", 50) + "END", false},
+			{"opaque zwsp around spaces wording", "ExactSE", prose + " start" + strings.Repeat("\u200b", 32) + strings.Repeat(" ", 50) + strings.Repeat("\u200b", 32) + "end", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.wording {
+					whole := sc.ScanResponseOutbound(t.Context(), tc.body)
+					got := sc.ScanJoinedTextForInjection(t.Context(), tc.body)
+					if len(whole.Matches) != 0 {
+						t.Fatalf("unexpected whole wording match: %+v", whole.Matches)
+					}
+					if !got.Clean || got.Failed() || got.InspectionIncomplete || len(got.Matches) != 0 || !got.Assessment.IsBenign() || !got.RecoveryAssessment().IsBenign() {
+						t.Errorf("wording: got clean=%v matches=%+v assessment=%+v, want clean benign", got.Clean, got.Matches, got.Assessment)
+					}
+					return
+				}
+				whole := sc.ScanTextForDLPWithTypedCardView(t.Context(), tc.body, "")
+				got := sc.ScanJoinedTextForDLP(t.Context(), tc.body, "")
+				if slices.Contains(sectionNames(whole), tc.rule) {
+					t.Fatalf("unexpected whole DLP match %s", tc.rule)
+				}
+				if got.Incomplete || limitedByDecoding(got) || slices.Contains(sectionNames(got), tc.rule) {
+					t.Errorf("DLP: unexpected match %s in %v (incomplete=%v)", tc.rule, sectionNames(got), got.Incomplete)
+				}
+			})
+		}
+	})
 }
