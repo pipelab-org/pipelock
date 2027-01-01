@@ -4,6 +4,7 @@
 package testsocket
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -166,6 +167,120 @@ func TestPathEnforcesNameValidationAndBudget(t *testing.T) {
 	expectFatal(t, func(tb testing.TB) {
 		Path(tb, strings.Repeat("x", pathBudget)+".sock")
 	}, "exceeds")
+
+	if runtime.GOOS != "windows" {
+		f, err := os.CreateTemp("/tmp", "ts")
+		if err != nil {
+			t.Fatal(err)
+		}
+		filePath := f.Name()
+		_ = f.Close()
+		t.Cleanup(func() { _ = os.Remove(filePath) })
+		if len(filePath) > maxTempDirLen {
+			t.Fatalf("regular file path %q length %d > %d", filePath, len(filePath), maxTempDirLen)
+		}
+		t.Setenv("TMPDIR", filePath)
+		expectFatal(t, func(tb testing.TB) {
+			Dir(tb)
+		}, "create socket test directory")
+	}
+}
+
+func TestTmpFallbackPinsEffectiveGroupAndCleansUpOnChownError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /tmp group ownership test")
+	}
+	root, err := os.MkdirTemp("/tmp", "plk-gid-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	longBase := filepath.Join(root, strings.Repeat("g", 75))
+	if err := os.MkdirAll(longBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	origChown := chownDir
+	t.Cleanup(func() { chownDir = origChown })
+
+	t.Run("EnsureShortTempDir pins egid", func(t *testing.T) {
+		var gotPath string
+		var gotUID, gotGID int
+		chownDir = func(name string, uid, gid int) error {
+			gotPath, gotUID, gotGID = name, uid, gid
+			return origChown(name, uid, gid)
+		}
+		t.Setenv(shortTempDirMarkerEnv, "")
+		t.Setenv("TMPDIR", longBase)
+		cleanup, err := EnsureShortTempDir()
+		if err != nil {
+			t.Fatalf("EnsureShortTempDir: %v", err)
+		}
+		shortDir := os.Getenv("TMPDIR")
+		cleanup()
+		if gotPath != shortDir || gotUID != -1 || gotGID != os.Getegid() {
+			t.Fatalf("chownDir(%q, %d, %d), want (%q, -1, %d)", gotPath, gotUID, gotGID, shortDir, os.Getegid())
+		}
+	})
+
+	t.Run("EnsureShortTempDir cleans up on chown error", func(t *testing.T) {
+		var createdDir string
+		chownDir = func(name string, uid, gid int) error {
+			createdDir = name
+			return errors.New("simulated chown failure")
+		}
+		t.Setenv(shortTempDirMarkerEnv, "")
+		t.Setenv("TMPDIR", longBase)
+		t.Setenv("GOTMPDIR", longBase)
+		_, err := EnsureShortTempDir()
+		if err == nil || !strings.Contains(err.Error(), "set short test TMPDIR group") {
+			t.Fatalf("EnsureShortTempDir err = %v, want group error", err)
+		}
+		if createdDir == "" {
+			t.Fatal("expected chownDir to be called")
+		}
+		if _, statErr := os.Stat(createdDir); !os.IsNotExist(statErr) {
+			t.Fatalf("failed short TMPDIR %q was not removed: %v", createdDir, statErr)
+		}
+		if got := os.Getenv("TMPDIR"); got != longBase {
+			t.Fatalf("TMPDIR changed on failure: got %q, want %q", got, longBase)
+		}
+		if got := os.Getenv("GOTMPDIR"); got != longBase {
+			t.Fatalf("GOTMPDIR changed on failure: got %q, want %q", got, longBase)
+		}
+		if got := os.Getenv(shortTempDirMarkerEnv); got != "" {
+			t.Fatalf("%s set on failure: %q", shortTempDirMarkerEnv, got)
+		}
+	})
+
+	t.Run("Dir pins egid and cleans up on chown error", func(t *testing.T) {
+		var gotPath string
+		var gotUID, gotGID int
+		chownDir = func(name string, uid, gid int) error {
+			gotPath, gotUID, gotGID = name, uid, gid
+			return origChown(name, uid, gid)
+		}
+		t.Setenv("TMPDIR", longBase)
+		dir := Dir(t)
+		if gotPath != dir || gotUID != -1 || gotGID != os.Getegid() {
+			t.Fatalf("chownDir(%q, %d, %d), want (%q, -1, %d)", gotPath, gotUID, gotGID, dir, os.Getegid())
+		}
+
+		var failedDir string
+		chownDir = func(name string, uid, gid int) error {
+			failedDir = name
+			return errors.New("simulated dir chown failure")
+		}
+		expectFatal(t, func(tb testing.TB) {
+			Dir(tb)
+		}, "set socket test directory group")
+		if failedDir == "" {
+			t.Fatal("expected chownDir to be called on Dir failure path")
+		}
+		if _, statErr := os.Stat(failedDir); !os.IsNotExist(statErr) {
+			t.Fatalf("failed socket dir %q was not removed: %v", failedDir, statErr)
+		}
+	})
 }
 
 func TestEnsureShortTempDirShortensLongTMPDIRAndRestores(t *testing.T) {

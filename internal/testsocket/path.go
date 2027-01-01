@@ -25,15 +25,20 @@ const pathBudget = 100
 const maxTempDirLen = 24
 
 // shortTempDirMarkerEnv is set by EnsureShortTempDir in the parent test process
-// so re-executed helper subprocesses inherit it and keep whatever TMPDIR their
-// parent test configured (such as a Landlock-writable workspace).
+// so re-executed helper subprocesses that inherit the process environment keep
+// whatever TMPDIR their parent test configured (such as a Landlock-writable
+// workspace).
 const shortTempDirMarkerEnv = "PIPELOCK_TESTSOCKET_SHORT_TMPDIR"
+
+// chownDir is overridden in tests to verify group-pinning calls and error cleanup.
+var chownDir = os.Chown
 
 // EnsureShortTempDir pins TMPDIR to a private 0700 directory under /tmp when
 // the process's current os.TempDir() exceeds maxTempDirLen on Unix, and unsets
 // GOTMPDIR when either TMPDIR or GOTMPDIR exceeds maxTempDirLen. It sets an
-// inherited environment marker so re-executed test helper children do not
-// override a TMPDIR chosen for them by a parent test.
+// inherited environment marker so re-executed test helper children that inherit
+// the process environment do not override a TMPDIR chosen for them by a parent
+// test.
 //
 // Callers invoke this from TestMain before m.Run() and always invoke cleanup()
 // before os.Exit.
@@ -53,6 +58,12 @@ func EnsureShortTempDir() (cleanup func(), err error) {
 		dir, err = os.MkdirTemp("/tmp", "plk-t-")
 		if err != nil {
 			return func() {}, fmt.Errorf("create short test TMPDIR: %w", err)
+		}
+		// BSD/macOS inherits the parent directory's group (/tmp is wheel),
+		// unlike per-user TMPDIR (/var/folders), which breaks GID assertions.
+		if err := chownDir(dir, -1, os.Getegid()); err != nil {
+			_ = os.RemoveAll(dir)
+			return func() {}, fmt.Errorf("set short test TMPDIR group: %w", err)
 		}
 	}
 
@@ -106,6 +117,13 @@ func Dir(t testing.TB) string {
 	dir, err := os.MkdirTemp(base, "plk-sock-")
 	if err != nil {
 		t.Fatalf("create socket test directory: %v", err)
+	}
+	if base == "/tmp" {
+		// BSD/macOS inherits the parent directory's group (/tmp is wheel).
+		if err := chownDir(dir, -1, os.Getegid()); err != nil {
+			_ = os.RemoveAll(dir)
+			t.Fatalf("set socket test directory group: %v", err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
