@@ -594,11 +594,28 @@ class TestReleaseArtifacts(unittest.TestCase):
                 )
             (stage / "scripts/chart_changes_version.py").write_text("print('3.10.0')\n", encoding="utf-8")
             (stage / "scripts/release_doc_versions.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
-            subprocess.run(["git", "init", "-q"], cwd=stage, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=stage, check=True)
-            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=stage, check=True)
-            subprocess.run(["git", "add", "."], cwd=stage, check=True)
-            subprocess.run(["git", "commit", "-qm", "init"], cwd=stage, check=True)
+            git_env = dict(os.environ)
+            git_env["GIT_CONFIG_GLOBAL"] = os.devnull
+            git_env["GIT_CONFIG_SYSTEM"] = os.devnull
+            subprocess.run(["git", "init", "-q"], cwd=stage, env=git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=stage, env=git_env, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=stage, env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=stage, env=git_env, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    f"core.hooksPath={os.devnull}",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+                cwd=stage,
+                env=git_env,
+                check=True,
+            )
 
             env = dict(os.environ)
             env["PIPELOCK_ALLOW_EMPTY_KEYRING"] = "1"

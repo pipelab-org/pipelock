@@ -283,7 +283,10 @@ if ! inventory_output="$(inventory_rows)"; then
 	printf 'release verifier install gate: verifier inventory validation failed\n' >&2
 	exit 2
 fi
-mapfile -t rows <<<"$inventory_output"
+rows=()
+while IFS= read -r row; do
+	rows+=("$row")
+done <<<"$inventory_output"
 if ((${#rows[@]} != 4)); then
 	printf 'release verifier install gate: expected four verifier inventory entries\n' >&2
 	exit 2
@@ -469,7 +472,10 @@ if ! git -C "$ROOT_DIR" merge-base --is-ancestor "$verifier_commit" HEAD; then
 	printf 'release verifier install gate: verifier tag %s (%s) is not part of this product candidate\n' "$ts_ref" "$verifier_commit" >&2
 	exit 2
 fi
-mapfile -t tagged_versions < <(
+tagged_versions=()
+while IFS= read -r tagged_version; do
+	tagged_versions+=("$tagged_version")
+done < <(
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/ts/package.json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/ts/package-lock.json" | python3 -c 'import json, sys; lock=json.load(sys.stdin); print(lock["version"]); lock["packages"][""]["version"] == lock["version"] or sys.exit("package-lock root version mismatch")'
 	git -C "$ROOT_DIR" show "$verifier_commit:sdk/verifiers/rust/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n 1
@@ -728,7 +734,10 @@ if ! "$CI_RETRY" env PIP_DISABLE_PIP_VERSION_CHECK=1 \
 	printf 'release verifier install gate: could not download the Python verifier after retries\n' >&2
 	exit 2
 fi
-mapfile -t python_wheels < <(find "$scratch_dir/python-dist" -maxdepth 1 -type f -name '*.whl')
+python_wheels=()
+while IFS= read -r wheel_path; do
+	python_wheels+=("$wheel_path")
+done < <(find "$scratch_dir/python-dist" -maxdepth 1 -type f -name '*.whl')
 if ((${#python_wheels[@]} != 1)); then
 	printf 'release verifier install gate: expected one Python wheel, found %d\n' "${#python_wheels[@]}" >&2
 	exit 2
@@ -757,7 +766,10 @@ if ! "$CI_RETRY" env PIP_DISABLE_PIP_VERSION_CHECK=1 \
 	printf 'release verifier install gate: could not rebuild the Python verifier after retries\n' >&2
 	exit 2
 fi
-mapfile -t rebuilt_python_wheels < <(find "$scratch_dir/python-rebuilt" -maxdepth 1 -type f -name '*.whl')
+rebuilt_python_wheels=()
+while IFS= read -r wheel_path; do
+	rebuilt_python_wheels+=("$wheel_path")
+done < <(find "$scratch_dir/python-rebuilt" -maxdepth 1 -type f -name '*.whl')
 if ((${#rebuilt_python_wheels[@]} != 1)); then
 	printf 'release verifier install gate: expected one rebuilt Python wheel, found %d\n' "${#rebuilt_python_wheels[@]}" >&2
 	exit 2
@@ -793,7 +805,10 @@ if [[ "$ts_installed_version" != "$ts_version" ]]; then
 	printf 'release verifier install gate: installed TypeScript verifier reports %s, expected %s\n' "$ts_installed_version" "$ts_version" >&2
 	exit 2
 fi
-mapfile -t rust_manifests < <(find "$scratch_dir/cargo-home/registry/src" -type f -path "*/pipelock-verifier-rs-$rust_version/Cargo.toml")
+rust_manifests=()
+while IFS= read -r manifest_path; do
+	rust_manifests+=("$manifest_path")
+done < <(find "$scratch_dir/cargo-home/registry/src" -type f -path "*/pipelock-verifier-rs-$rust_version/Cargo.toml")
 if ((${#rust_manifests[@]} != 1)); then
 	printf 'release verifier install gate: expected one installed Rust manifest, found %d\n' "${#rust_manifests[@]}" >&2
 	exit 2
