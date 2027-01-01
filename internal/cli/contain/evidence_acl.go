@@ -199,7 +199,7 @@ func stepGrantEvidenceACLs() step {
 			if err := record(env, before); err != nil {
 				return false, err
 			}
-			if err := finishEvidenceCleanup(ctx, env, &prior, previous, selected); err != nil {
+			if err := finishEvidenceCleanup(ctx, env, &prior, previous); err != nil {
 				return false, err
 			}
 
@@ -448,15 +448,15 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 			prior.inventory.CleanupNames = liveUnresolved
 			return prior, nil
 		}
-		cleanup := slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 		if reaches(old) {
 			prior.inventory, prior.traversal = *backup, true
 			prior.inventory.Dirs = mergeRecorderDirs(env, backup.Dirs, live.Dirs)
-			prior.inventory.Cleanup = slices.DeleteFunc(cleanup, func(uid string) bool { return uid == old })
+			backupUIDs = slices.DeleteFunc(backupUIDs, func(uid string) bool { return uid == old })
+			prior.inventory.Cleanup = slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 		} else {
 			prior.inventory = *live
 			prior.inventory.Dirs = mergeRecorderDirs(env, live.Dirs, backup.Dirs)
-			prior.inventory.Cleanup = append(cleanup, old)
+			prior.inventory.Cleanup = append(slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs), old)
 		}
 		prior.inventory.CleanupNames = slices.Concat(liveUnresolved, backupUnresolved)
 		prior.backupMerged = true
@@ -477,9 +477,9 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		if accErr != nil {
 			return prior, accErr
 		}
-		cleanup := slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
+		liveUIDs = slices.DeleteFunc(liveUIDs, func(uid string) bool { return uid == current })
 		prior.inventory.Dirs = mergeRecorderDirs(env, prior.inventory.Dirs, backup.Dirs)
-		prior.inventory.Cleanup = slices.DeleteFunc(cleanup, func(uid string) bool { return uid == current })
+		prior.inventory.Cleanup = slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 		prior.inventory.CleanupNames = slices.Concat(liveUnresolved, backupUnresolved)
 		prior.backupMerged = true
 		return prior, nil
@@ -489,11 +489,10 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		// Without the account's number its access can't be removed. Keep the
 		// backup, so removal reports incomplete cleanup. Still resolve live
 		// cleanup names and any already-known backup cleanup UIDs/dirs.
-		cleanup := slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 		if cur, curErr := live.account(env); curErr == nil {
-			cleanup = slices.DeleteFunc(cleanup, func(u string) bool { return u == cur })
+			liveUIDs = slices.DeleteFunc(liveUIDs, func(u string) bool { return u == cur })
 		}
-		prior.inventory.Cleanup = cleanup
+		prior.inventory.Cleanup = slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 		prior.inventory.CleanupNames = liveUnresolved
 		prior.inventory.Dirs = mergeRecorderDirs(env, prior.inventory.Dirs, backup.Dirs)
 		return prior, nil
@@ -503,26 +502,35 @@ func loadPriorEvidenceAccess(ctx context.Context, env *installEnv) (priorEvidenc
 		return prior, accErr
 	}
 	liveCleanup := slices.Concat(live.Cleanup, liveUIDs)
-	cleanup := slices.Concat(liveCleanup, backup.Cleanup, backupUIDs)
 	otherDirs := backup.Dirs
 	// Promote backup over live only when there is evidence of an unfinished
 	// operator change: live lacks traversal, or a legacy (pre-UID) live record
 	// still carries an unconfirmed log grant or replacing marker for backup.
 	liveReplacesBackup := slices.Contains(liveCleanup, old) || slices.Contains(liveUnresolved, backup.Operator)
 	unfinished := !prior.traversal || (live.UID == "" && (live.PendingLogGrant || liveReplacesBackup))
+	var cleanup []string
 	switch {
 	case old == current:
+		liveUIDs = slices.DeleteFunc(liveUIDs, func(uid string) bool { return uid == current })
+		backupUIDs = slices.DeleteFunc(backupUIDs, func(uid string) bool { return uid == current })
+		cleanup = slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs)
 	case reaches(old) && unfinished:
 		// An undone change of operator. The backup names the rightful one.
+		// live's cleanup list may name old only because the abandoned live
+		// record was replacing backup; filter old from live's cleanup while
+		// retaining any explicit obligations recorded in backup itself.
 		prior.inventory, prior.traversal = *backup, true
 		otherDirs = live.Dirs
 		old, current = current, old
-		fallthrough
+		liveCleanup = slices.DeleteFunc(slices.Clone(liveCleanup), func(uid string) bool { return uid == current })
+		backupUIDs = slices.DeleteFunc(backupUIDs, func(uid string) bool { return uid == current })
+		cleanup = append(slices.Concat(liveCleanup, backup.Cleanup, backupUIDs), old)
 	default:
-		cleanup = append(cleanup, old)
+		liveUIDs = slices.DeleteFunc(liveUIDs, func(uid string) bool { return uid == current })
+		cleanup = append(slices.Concat(live.Cleanup, liveUIDs, backup.Cleanup, backupUIDs), old)
 	}
 	prior.inventory.Dirs = mergeRecorderDirs(env, prior.inventory.Dirs, otherDirs)
-	prior.inventory.Cleanup = slices.DeleteFunc(cleanup, func(uid string) bool { return uid == current })
+	prior.inventory.Cleanup = cleanup
 	prior.inventory.CleanupNames = slices.Concat(liveUnresolved, backupUnresolved)
 	prior.backupMerged = true
 	return prior, nil
@@ -554,25 +562,33 @@ func mergeRecorderDirs(env *installEnv, base, extra []string) []string {
 
 // finishEvidenceCleanup removes access that earlier attempts left behind. Any
 // account in Cleanup loses unconfirmed log access and historical cleanup roots.
-// When an account in Cleanup is not the active prior operator, it also loses
+// When an account in Cleanup is the active prior operator, its confirmed
+// recorder and log grants stay intact while historical roots (and any
+// unconfirmed log entries) are retired. Other accounts in Cleanup also lose
 // abandoned recorder and parent entries before this attempt snapshots them.
-func finishEvidenceCleanup(ctx context.Context, env *installEnv, prior *priorEvidenceAccess, previous, selected string) error {
+func finishEvidenceCleanup(ctx context.Context, env *installEnv, prior *priorEvidenceAccess, previous string) error {
 	roots := prior.inventory.recorderDirs(env)
 	historical := slices.DeleteFunc(slices.Clone(roots), func(dir string) bool {
 		return dir == env.recorderDir()
 	})
-	for _, uid := range prior.inventory.Cleanup {
+	confirmedPriorLogGrant := prior.traversal && !prior.inventory.PendingLogGrant && slices.Contains(prior.inventory.Dirs, env.logsDir())
+	for _, uid := range slices.Compact(slices.Sorted(slices.Values(prior.inventory.Cleanup))) {
 		var abandoned logACLChanges
-		if err := abandoned.remove(ctx, env, uid); err != nil {
-			return fmt.Errorf("finish log permission cleanup for account %s: %w", uid, err)
-		}
-		if uid == selected && previous == selected && prior.traversal {
+		if uid == previous && prior.traversal {
+			if !confirmedPriorLogGrant {
+				if err := abandoned.remove(ctx, env, uid); err != nil {
+					return fmt.Errorf("finish log permission cleanup for account %s: %w", uid, err)
+				}
+			}
 			for _, dir := range historical {
 				if err := abandoned.removeDir(ctx, env, dir, uid); err != nil {
 					return fmt.Errorf("finish historical evidence cleanup for account %s: %w", uid, err)
 				}
 			}
 			continue
+		}
+		if err := abandoned.remove(ctx, env, uid); err != nil {
+			return fmt.Errorf("finish log permission cleanup for account %s: %w", uid, err)
 		}
 		if err := revokeRecorderAccess(ctx, env, uid, roots); err != nil {
 			return fmt.Errorf("finish recorder permission cleanup for account %s: %w", uid, err)

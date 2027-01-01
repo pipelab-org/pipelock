@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -96,5 +97,64 @@ func TestEvidenceSnapshotRefusesUnsafeOrUnreadablePaths(t *testing.T) {
 				t.Fatalf("unsafe snapshot accepted: err=%v snapshots=%d", err, len(snapshots))
 			}
 		})
+	}
+}
+
+func TestEvidenceSnapshotChildReadFailurePreservesPriorState(t *testing.T) {
+	const first, second = "60121", "60122"
+	env := evidenceCleanupFixture(t)
+	grantEverything(t, env, first)
+	child := filepath.Join(env.recorderDir(), "receipts.jsonl")
+	if err := os.WriteFile(child, []byte("receipt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFixtureACL(t, child, "setfacl", "-m", "u:"+first+":r--")
+	if err := writeEvidenceACLInventory(env, evidenceACLInventory{
+		Operator: first,
+		UID:      first,
+		Dirs:     env.evidenceACLDirs(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	childErr := errors.New("injected child getfacl failure")
+	origViewerACL := env.runViewerACL
+	var sawRecorderRoot bool
+	env.runViewerACL = func(ctx context.Context, file *os.File, name string, args ...string) (string, int, error) {
+		if name == "getfacl" && file.Name() == env.recorderDir() {
+			sawRecorderRoot = true
+		}
+		if name == "getfacl" && file.Name() == child {
+			return "", 1, childErr
+		}
+		return origViewerACL(ctx, file, name, args...)
+	}
+
+	env.operatorUser = second
+	applied, err := stepGrantEvidenceACLs().apply(t.Context(), env)
+	if applied || !errors.Is(err, childErr) {
+		t.Fatalf("apply = (%t, %v), want (false, %v)", applied, err, childErr)
+	}
+	if !sawRecorderRoot {
+		t.Fatal("precondition: expected recorder root snapshot to run before child failure")
+	}
+	assertNoEvidenceAccess(t, env, second)
+	if hasEvidenceEntry(t, child, second) {
+		t.Errorf("failed snapshot still granted child access to %s:\n%s", second, currentLogACL(t, child))
+	}
+	inv, loadErr := loadEvidenceACLInventory(env)
+	if loadErr != nil {
+		t.Fatalf("load inventory: %v", loadErr)
+	}
+	if inv.Operator != first || inv.UID != first || !slices.Contains(inv.Dirs, env.logsDir()) || !slices.Contains(inv.Dirs, env.recorderDir()) {
+		t.Fatalf("prior inventory was discarded or corrupted: %+v", inv)
+	}
+	if !slices.Contains(inv.Cleanup, second) {
+		t.Fatalf("write-ahead cleanup obligation for %s missing from inventory: %+v", second, inv)
+	}
+	for _, path := range []string{env.dataDir, env.recorderDir(), child, env.logsDir(), env.serviceAuditLog} {
+		if !hasEvidenceEntry(t, path, first) {
+			t.Errorf("prior confirmed access lost on %s:\n%s", path, currentLogACL(t, path))
+		}
 	}
 }

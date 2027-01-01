@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +26,9 @@ func TestInstallDoesNotGrantLogReadImplicitly(t *testing.T) {
 		{name: "retained inventory after removal", prior: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.prior && !tc.active && runtime.GOOS != "linux" {
+				t.Skip("retained-inventory ACL snapshot requires Linux")
+			}
 			env, runner, _ := newFakeEnv(t)
 			if tc.prior {
 				previous := evidenceACLInventory{Operator: env.operatorUser, Dirs: []string{env.logsDir(), env.recorderDir()}}
