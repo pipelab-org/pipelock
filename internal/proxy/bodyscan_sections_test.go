@@ -1292,6 +1292,7 @@ func TestConversationMarkedCutAnchorConfirmation(t *testing.T) {
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{
 			{Name: "NonWordWordingAnchor", Regex: `(?im)^\W*override_cue`},
+			{Name: "BoundedPrefix", Regex: `(?im)^.{0,10}override_cue`},
 		}
 		sc := scanner.MustNew(cfg)
 		defer sc.Close()
@@ -1308,6 +1309,10 @@ func TestConversationMarkedCutAnchorConfirmation(t *testing.T) {
 		copy(buf[at:], "override_cue ")
 		if res := scanBody(t, sc, string(buf), config.ActionBlock); !res.Clean {
 			t.Fatalf("non-word anchored wording rule falsely blocked mid-line cut: inj=%v", responseMatchNames(res.InjectionMatches))
+		}
+		buf[at-2] = '\n'
+		if res := scanBody(t, sc, string(buf), config.ActionBlock); !slices.Contains(responseMatchNames(res.InjectionMatches), "BoundedPrefix") {
+			t.Fatal("missed bounded prefix after a real line break")
 		}
 	})
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"sync"
@@ -394,7 +395,8 @@ func TestNeedsAnchor(t *testing.T) {
 		`^token`: true, `token$`: true, `(?m)^\s*system:`: true, `(?:^a|\Ab)c`: true, `(?:^x){2}`: true,
 		`token`: false, `(?:^|[^a-z])key`: false, `(?:^x)?y`: false, `(?:^x)*y`: false, `\btoken\b`: false, `(?:^x){0,2}y`: false, `(`: false,
 	} {
-		if needsAnchor(expression) != want {
+		tree, err := syntax.Parse(expression, syntax.Perl)
+		if (err == nil && expressionNeedsAnchor(tree)) != want {
 			t.Errorf("needsAnchor(%s) = %v", expression, !want)
 		}
 	}
@@ -1049,6 +1051,7 @@ func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
 }
 
 func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
+	const alphabet = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
 	t.Run("anchored DLP inside cut deflated ZIP survives dropCutDLPAnchors", func(t *testing.T) {
 		s := cleanMemoScanner(t, func(c *config.Config) {
 			c.DLP.Patterns = []config.DLPPattern{
@@ -1058,7 +1061,7 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 		rng := sectionRandom(901)
 		rawJunk := make([]byte, 110<<10)
 		for i := range rawJunk {
-			rawJunk[i] = byte(33 + rng.Intn(90))
+			rawJunk[i] = alphabet[rng.Intn(len(alphabet))]
 		}
 		var zbuf bytes.Buffer
 		zw := zip.NewWriter(&zbuf)
@@ -1178,7 +1181,7 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 		rng := sectionRandom(905)
 		rawJunk := make([]byte, 14<<10)
 		for i := range rawJunk {
-			rawJunk[i] = byte(33 + rng.Intn(90))
+			rawJunk[i] = alphabet[rng.Intn(len(alphabet))]
 		}
 		var zbuf bytes.Buffer
 		zw := zip.NewWriter(&zbuf)
@@ -1204,7 +1207,7 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 			t.Fatalf("readInPieces dropped AnchorStartSecret inside cut 14 KiB ZIP: matches=%v", sectionNames(gotDLP))
 		}
 
-		// Wording piece cut-edge beside a clean 6 KiB stored ZIP.
+		// Wording piece cut-edge beside a clean 14 KiB stored ZIP.
 		var cleanBuf bytes.Buffer
 		czw := zip.NewWriter(&cleanBuf)
 		cw, err := czw.CreateHeader(&zip.FileHeader{Name: "clean.txt", Method: zip.Store})
