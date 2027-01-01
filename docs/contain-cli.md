@@ -289,6 +289,7 @@ Flags:
 |---|---|---|
 | `--dry-run` | false | Print the planned steps without mutating state. |
 | `--operator-user` | `$SUDO_USER` | Operator account that the `plk-*` wrappers run from. |
+| `--grant-operator-log-read` | false | Let the selected operator list the managed log directory and read all users' requests in the current activity log. See [log access](#who-can-read-the-activity-log). |
 | `--replace-proxy-user NAME` | none | Replace the system service if it runs or would start under this account. Accepts a name or numeric user ID. Repeat for distinct accounts. |
 | `--stop-user-proxy` | false | Stop the operator's running Pipelock user service. Leave login settings unchanged. |
 | `--take-user-proxy-address ADDRESS` | none | Let the system service use an address saved for the operator's user service at login. Use the exact address shown in the preview. |
@@ -308,7 +309,7 @@ For example, a fleet job replacing a system service that runs as `previous` can 
 sudo pipelock contain install --operator-user operator --config ./pipelock.yaml --replace-proxy-user previous
 ```
 
-Setup leaves the operator's user service running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the user service requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. At the next login the user service may fail to bind, and clients using its address can reach the system service instead.
+Setup leaves the operator's user service running by default. If both services need `127.0.0.1:8888`, choose a separate port to keep both, or explicitly allow the change. Stopping the user service requires `--stop-user-proxy`. Taking its login address requires `--take-user-proxy-address 127.0.0.1:8888` even while the operator is signed out. Supply both when both conditions apply. Permissions apply to this invocation. The startup link stays in place. After a restart, either service can take the address first. The other service can fail to start. A download can still succeed under a different policy and appear in a different activity log. To keep both services available, use separate ports.
 
 If you change the user service's port without restarting it, setup checks the port in use and the one saved for login separately. For example, if the running proxy uses port 18881 and will use 8888 at login, taking 8888 only needs the address permission. If setup can't confirm the running address and the saved address conflicts, check the user service before deciding whether to stop it.
 
@@ -317,6 +318,23 @@ Use the address from the preview. A system service listening on all interfaces c
 For the running service, setup checks the TCP addresses held by the main process of the operator's `pipelock.service`. It can find this process even after you move the unit file. Restore a moved file before relying on rollback to restart that service.
 
 For the next login, setup reads the operator's `~/.config/systemd/user/pipelock.service`, its local drop-ins and login links. It checks direct `pipelock run` commands. It can read a literal listen address or a configuration file under the operator's home, including a relative path from the service's working directory. If setup can't determine an address, check the service before proceeding. Check system-wide user units, other unit locations, shell wrappers, dynamic settings and other users' login services separately.
+
+### Who can read the activity log?
+
+Permission to run a registered tool is separate from permission to read the system proxy's activity log. By default, setup gives the operator no new access to that log. Repair keeps existing grants for the same operator.
+
+To give the operator access to every user's requests in the current file, add `--grant-operator-log-read` to both the preview and the installation. For example, review the preview for the account named `operator` before running the second command.
+
+```bash
+sudo pipelock contain install --operator-user operator --config ./pipelock.yaml --grant-operator-log-read --dry-run
+sudo pipelock contain install --operator-user operator --config ./pipelock.yaml --grant-operator-log-read
+```
+
+Use `logging.output: file` or `both`. The preview must show a log file directly under `/var/lib/pipelock/logs`. For other locations, omit the flag and manage access separately.
+
+After the service starts, the operator can list filenames in that directory and read the current log with `pipelock explain event`. The flag grants no write access or access to the contents of sibling files. If log rotation creates a new file, repeat setup with the flag to grant access to it.
+
+Signed receipts and the system journal have separate permissions. For example, someone who can read legacy receipts may see other users' requests in `pipelock evidence view` without access to the log. For v3 recordings, use [a v3 verifier](guides/receipt-verification.md#receipt-v3-readers).
 
 ### Reinstalling from a local file
 
@@ -429,7 +447,7 @@ The proxy listener and every declared loopback listener inside the agent network
 
 The managed service writes only inside `/var/lib/pipelock`. When the flight recorder is configured and enabled, `flight_recorder.dir` must resolve to `/var/lib/pipelock/recorder`; a custom recorder location is refused, including another directory inside the data directory. Install checks the configuration after its home-directory path migration, before changing the host, and names the field and required replacement when refusing a path. Other configured runtime write paths must remain inside the data directory, including through symlinks. This includes `license_crl_file`: every CRL load writes anti-rollback high-water files beside the CRL, so a CRL kept in a read-only directory such as `/etc/pipelock` would fail the license check at runtime.
 
-Private service state, including baseline integrity keys, must stay outside the operator-readable `logs` and `recorder` directories. The recorder, its local anchor log, and dashboard snapshot may use `recorder`; the audit log may use `logs`. Install refuses other service writers in either evidence directory, including paths that resolve there through symlinks. It also refuses configured private material the service only reads, such as signing keys, the TLS CA key, the license token, keyrings and learn captures, when it resolves inside either evidence directory; that material may stay outside the data directory.
+Private service state, including baseline integrity keys, must stay outside the reserved `logs` and `recorder` directories even when the operator has no log access. The recorder, its local anchor log, and dashboard snapshot may use `recorder`; the audit log may use `logs`. Install refuses other service writers in either evidence directory, including paths that resolve there through symlinks. It also refuses configured private material the service only reads, such as signing keys, the TLS CA key, the license token, keyrings and learn captures, when it resolves inside either evidence directory; that material may stay outside the data directory.
 
 A real install refuses private-input paths or a data directory whose existing ancestors cannot be resolved; make those ancestors inspectable by the installer or move the private material outside the evidence directories and update its configuration path. Missing files are allowed when their existing ancestors resolve.
 

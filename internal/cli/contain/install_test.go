@@ -793,7 +793,7 @@ func legacyBody(path string, overrides map[string][]byte) []byte {
 func installContainCommandFixtures(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
-	for _, name := range []string{"useradd", "userdel", "systemctl", "nft", "visudo", "sudo", "setfacl", "find", "chmod"} {
+	for _, name := range []string{"useradd", "userdel", "systemctl", "nft", "visudo", "sudo", "setfacl", "getfacl", "find", "chmod"} {
 		path := filepath.Join(binDir, name)
 		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // executable fixture required for preflight PATH lookup.
 			t.Fatalf("write %s: %v", name, err)
