@@ -510,7 +510,7 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             )
 
         bumped, count = re.subn(
-            r"(uses:\s*actions/checkout@)[0-9a-fA-F]{40}(\s+#\s*v)[0-9.]+",
+            r"(uses:\s*['\"]?actions/checkout@)[0-9a-fA-F]{40}(['\"]?\s+#\s*v)[0-9.]+",
             r"\g<1>" + ("a" * 40) + r"\g<2>99.98.97",
             original,
         )
@@ -550,7 +550,7 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             (
                 "quoted-tag",
                 re.sub(
-                    r"(uses:\s*)(pipelab-org/pipelock/\.github/workflows/reusable-scan\.yml)@<release-tag>",
+                    r"(uses:\s*)['\"]?(pipelab-org/pipelock/\.github/workflows/reusable-scan\.yml)@<release-tag>['\"]?",
                     r'\g<1>"\g<2>@v3.5.0"',
                     original,
                     count=1,
