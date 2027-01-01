@@ -90,41 +90,21 @@ def _parse_pipelock_version_value(rest: str) -> tuple[str | None, str | None]:
     stripped = rest.strip()
     if not stripped or stripped.startswith("#"):
         return None, None
-    quote = stripped[0]
-    if quote in ("'", '"'):
-        chars: list[str] = []
-        index = 1
-        closed = False
-        while index < len(stripped):
-            ch = stripped[index]
-            if quote == "'":
-                if ch == "'":
-                    if index + 1 < len(stripped) and stripped[index + 1] == "'":
-                        chars.append("'")
-                        index += 2
-                        continue
-                    closed = True
-                    index += 1
-                    break
-            else:
-                if ch == "\\" and index + 1 < len(stripped):
-                    chars.append(stripped[index + 1])
-                    index += 2
-                    continue
-                if ch == '"':
-                    closed = True
-                    index += 1
-                    break
-            chars.append(ch)
-            index += 1
-        if not closed:
-            return None, f"unterminated quoted value {stripped!r}"
-        trailing = stripped[index:]
-        if trailing and (trailing[0] not in (" ", "\t") or (trailing.strip() and not trailing.lstrip().startswith("#"))):
-            return None, f"malformed value {stripped!r}"
-        return "".join(chars), None
+    if stripped[0] == "'":
+        match = re.fullmatch(r"'([^']*)'(?:[ \t]+(?:#.*)?)?", stripped)
+        if match is None:
+            return None, f"malformed quoted value {stripped!r}"
+        return match.group(1), None
+    if stripped[0] == '"':
+        match = re.fullmatch(r'"([^"\\]*)"(?:[ \t]+(?:#.*)?)?', stripped)
+        if match is None:
+            return None, f"malformed quoted value {stripped!r}"
+        return match.group(1), None
     value = re.split(r"[ \t]+#", stripped, maxsplit=1)[0].rstrip()
     return value, None
+
+
+PIPELOCK_VERSION_PLACEHOLDER = re.compile(r"(?:\$\{\{[^{}]+\}\}|<[^<>\s]+>)")
 
 HEALTH_VERSION = re.compile(
     r'"version"\s*:\s*"(?P<version>[^"\s]+)"'
@@ -268,8 +248,7 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
                     )
                 elif pv_value is not None and not (
                     pv_value == "latest"
-                    or (pv_value.startswith("${{") and pv_value.endswith("}}"))
-                    or (pv_value.startswith("<") and pv_value.endswith(">"))
+                    or PIPELOCK_VERSION_PLACEHOLDER.fullmatch(pv_value) is not None
                 ):
                     if not VERSION_RE.fullmatch(pv_value):
                         issues.append(

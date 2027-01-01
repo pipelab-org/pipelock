@@ -638,6 +638,30 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                     1,
                 ),
             ),
+            (
+                "malformed-pipelock-version-backslash-escape",
+                original.replace(
+                    "@<release-tag>\n",
+                    '@<release-tag>\n#       with:\n#         pipelock-version: "\\latest"\n',
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-placeholder-trailing",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: <release> trailing <other>\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-expression-trailing",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: ${{ inputs.a }} trailing ${{ inputs.b }}\n",
+                    1,
+                ),
+            ),
         )
         for case, snippet in stale_cases:
             with self.subTest(case=case):
