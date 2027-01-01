@@ -832,7 +832,6 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 			own = own && pieceOwn && len(cut) == 0
 			r = s.dropCutDLPAnchors(r, nil, nil, func(marker string) TextDLPResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
-				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
 				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)
 				text, cards := "", ""
 				if asText {
@@ -841,10 +840,7 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				if asCards {
 					cards = marked.text
 				}
-				res := s.scanTextDLPViews(confirmCtx, text, cards, opts)
-				return mergeCutCarrierDLP(res, whole.text, cut, func(c *textCarrier, full string) TextDLPResult {
-					return c.scanDLP(confirmCtx, s, full, asText, asCards, opts)
-				})
+				return s.scanTextDLPViews(confirmCtx, text, cards, opts)
 			})
 			// A piece is its own string, so an absolute start or end can match
 			// in the middle of the section. The marker cannot stop a class that
@@ -860,16 +856,16 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 				own = own && wideOwn
 				r.Matches, r.InformationalMatches = confirmFindings(r, confirmed)
 			}
-			cut = unmergedFiles(cut, mergedFiles)
-			if len(cut) > 0 {
-				r = mergeCutCarrierDLP(r, whole.text, cut, func(c *textCarrier, full string) TextDLPResult {
-					return c.scanDLP(ctx, s, full, asText, asCards, opts)
-				})
-			}
+			pieceLimited := limitedByDecoding(r)
 			result.Incomplete = result.Incomplete || r.Incomplete
 			result.Matches = append(result.Matches, withoutDecodingLimit(r.Matches)...)
 			result.InformationalMatches = append(result.InformationalMatches, r.InformationalMatches...)
-			return ctx.Err() == nil && !limitedByDecoding(r)
+			if fresh := unmergedFiles(cut, mergedFiles); len(fresh) > 0 {
+				result = mergeCutCarrierDLP(result, whole.text, fresh, func(c *textCarrier, full string) TextDLPResult {
+					return c.scanDLP(ctx, s, full, asText, asCards, opts)
+				})
+			}
+			return ctx.Err() == nil && !pieceLimited
 		})
 		if !finished {
 			result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
@@ -1646,26 +1642,18 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 			own = own && pieceOwn && len(cut) == 0
 			r = s.dropCutWordingAnchors(r, nil, nil, func(marker string) ResponseScanResult {
 				confirmCtx, _ := syntheticSectionScanContext(ctx)
-				part, cut := whole.splitCutCarriers(p.text, pStart, pEnd)
 				marked := cutPiece.marked(textSection{p.start, p.end}, part, marker)
-				res := s.ScanResponseOutbound(confirmCtx, marked.text)
-				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
+				return s.ScanResponseOutbound(confirmCtx, marked.text)
 			})
 			r = s.dropDisplacedAbsoluteWording(r, p.start, p.end, len(section))
-			cut = unmergedFiles(cut, mergedFiles)
-			if len(cut) > 0 {
-				parts := make([]ResponseScanResult, 0, len(cut)+1)
-				for _, c := range cut {
-					parts = append(parts, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
-				}
-				parts = append(parts, r)
-				r = mergeInjectionSections(parts)
-			}
 			limited := isInjectionDecodingLimit(r)
 			if limited {
 				r = foundBeforeLimit(r)
 			}
 			pieces = append(pieces, r)
+			for _, c := range unmergedFiles(cut, mergedFiles) {
+				pieces = append(pieces, c.scanInjection(ctx, s, whole.text[c.start:c.end]))
+			}
 			return ctx.Err() == nil && !limited
 		})
 		if !finished {

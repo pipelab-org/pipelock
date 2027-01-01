@@ -1594,3 +1594,198 @@ func TestPieceRequiredEdges(t *testing.T) {
 		}
 	}
 }
+
+func TestPieceCutCarriersPreserveLimitsAndUploadAccounting(t *testing.T) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	t.Run("cut archive hitting decoding limit stays unfinished in DLP and wording", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = true
+		})
+		rng := sectionRandom(930)
+		rawJunk := make([]byte, 14<<10)
+		for i := range rawJunk {
+			rawJunk[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		var zbuf bytes.Buffer
+		zw := zip.NewWriter(&zbuf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "dense.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(sectionDeepEscape() + "\n" + string(rawJunk))); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		denseZip := base64.StdEncoding.EncodeToString(zbuf.Bytes())
+
+		// Verify the archive itself hits the decoding limit in both DLP and wording.
+		if wholeDLP := s.ScanTextForDLP(t.Context(), denseZip); !limitedByDecoding(wholeDLP) {
+			t.Fatalf("fixture archive did not hit DLP decoding limit: clean=%v matches=%v", wholeDLP.Clean, sectionNames(wholeDLP))
+		}
+		if wholeW := s.ScanResponseOutbound(t.Context(), denseZip); !isInjectionDecodingLimit(wholeW) {
+			t.Fatalf("fixture archive did not hit wording decoding limit: clean=%v err=%q incomplete=%v", wholeW.Clean, wholeW.ScanError, wholeW.InspectionIncomplete)
+		}
+
+		prose := sectionProse(sectionRandom(931), 3<<10)
+		// Direct piece-mode checks with no surrounding escapes (no decoded copies).
+		plainText := prose + " " + denseZip + " " + prose
+		plainBodyDLP := sectionText{text: plainText, carriers: new(textCarriers)}
+		plainBodyDLP.places()
+		limited := TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
+		gotPlainDLP := s.scanDLPSection(WithSectionStops(t.Context()), plainBodyDLP, textSection{0, len(plainText)}, true, true, textDLPOptions{section: true, scanSecretLeak: true}, new(sectionCounts), &limited)
+		if gotPlainDLP.Clean || !limitedByDecoding(gotPlainDLP) {
+			t.Errorf("scanDLPSection dropped cut archive decoding limit: clean=%v incomplete=%v matches=%v", gotPlainDLP.Clean, gotPlainDLP.Incomplete, sectionNames(gotPlainDLP))
+		}
+		plainBodyW := sectionText{text: plainText, carriers: new(textCarriers)}
+		plainBodyW.places()
+		gotPlainW := s.scanInjectionSection(WithSectionStops(t.Context()), plainBodyW, textSection{0, len(plainText)}, new(sectionCounts), true)
+		if gotPlainW.Clean || !gotPlainW.Failed() || !gotPlainW.InspectionIncomplete || !isInjectionDecodingLimit(gotPlainW) {
+			t.Errorf("scanInjectionSection dropped cut archive decoding limit: clean=%v failed=%v incomplete=%v err=%q", gotPlainW.Clean, gotPlainW.Failed(), gotPlainW.InspectionIncomplete, gotPlainW.ScanError)
+		}
+		// Public entry points: sectionDense forces readInPieces naturally.
+		text := sectionDense() + " " + prose + " " + denseZip + " " + prose
+		gotDLP := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), text, "")
+		if gotDLP.Clean || !limitedByDecoding(gotDLP) {
+			t.Errorf("ScanJoinedTextForDLP dropped cut archive decoding limit: clean=%v incomplete=%v matches=%v", gotDLP.Clean, gotDLP.Incomplete, sectionNames(gotDLP))
+		}
+		gotW := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), text)
+		if gotW.Clean || !gotW.Failed() || !gotW.InspectionIncomplete {
+			t.Errorf("ScanJoinedTextForInjection dropped cut archive failure: clean=%v failed=%v incomplete=%v err=%q", gotW.Clean, gotW.Failed(), gotW.InspectionIncomplete, gotW.ScanError)
+		}
+	})
+
+	t.Run("piece-level cut-edge anchor beside cut encrypted ZIP preserves HTTP upload unread and budget", func(t *testing.T) {
+		s := cleanMemoScanner(t, func(c *config.Config) {
+			c.DLP.Patterns = []config.DLPPattern{
+				{Name: "LineAnchorSecret", Regex: `(?m)^ANCHOR_LINE_[0-9]{8}`, Severity: config.SeverityHigh},
+			}
+			on := true
+			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+			c.ResponseScanning.Enabled = false
+		})
+		// Build a 14 KiB encrypted ZIP so it spans multiple 1 KiB pieces.
+		rng := sectionRandom(932)
+		rawJunk := make([]byte, 14<<10)
+		for i := range rawJunk {
+			rawJunk[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		var ebuf bytes.Buffer
+		ezw := zip.NewWriter(&ebuf)
+		ew, err := ezw.CreateHeader(&zip.FileHeader{Name: "enc.txt", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ew.Write(rawJunk); err != nil {
+			t.Fatal(err)
+		}
+		if err := ezw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		encRaw := ebuf.Bytes()
+		encRaw[6] |= 0x1
+		if idx := bytes.Index(encRaw, []byte{'P', 'K', 1, 2}); idx >= 0 {
+			encRaw[idx+8] |= 0x1
+		}
+		encZip := base64.StdEncoding.EncodeToString(encRaw)
+
+		// Also build a 14 KiB valid stored ZIP to verify upload decompression budget accounting.
+		var cbuf bytes.Buffer
+		czw := zip.NewWriter(&cbuf)
+		cw, err := czw.CreateHeader(&zip.FileHeader{Name: "clean.txt", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cw.Write([]byte(sectionProse(sectionRandom(933), 14<<10))); err != nil {
+			t.Fatal(err)
+		}
+		if err := czw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cleanZip := base64.StdEncoding.EncodeToString(cbuf.Bytes())
+
+		placeAtPieceEdge := func(cue, archive string) string {
+			flat := strings.ReplaceAll(sectionProse(sectionRandom(934), 30<<10), "\n", " ")
+			st := sectionText{text: flat}
+			st.places()
+			var pStart, zipAt int
+			prevEnd := 0
+			st.pieces(0, sectionPieceBytes, func(p sectionPiece) bool {
+				if p.start > 200 && prevEnd > p.start+len(cue)+20 && prevEnd+50 < p.end && prevEnd+50+len(archive)+200 < len(flat) {
+					pStart = p.start
+					zipAt = prevEnd + 50
+					return false
+				}
+				prevEnd = p.end
+				return true
+			})
+			if pStart == 0 || zipAt == 0 {
+				t.Fatal("failed to locate piece boundary")
+			}
+			b := []byte(flat)
+			b[pStart-2] = 'x'
+			b[pStart-1] = ' '
+			copy(b[pStart:], cue+" ")
+			b[zipAt-1] = ' '
+			copy(b[zipAt:], archive)
+			b[zipAt+len(archive)] = ' '
+			return string(b)
+		}
+
+		// DLP: cut-edge line anchor beside cut encrypted ZIP under HTTP upload policy.
+		dlpText := placeAtPieceEdge("ANCHOR_LINE_12345678", encZip)
+		dlpBody := sectionText{text: dlpText, carriers: new(textCarriers)}
+		dlpBody.places()
+		dlpCtx, dlpUnread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		limited := TextDLPResult{Matches: []TextDLPMatch{uninspectableEncodedContentMatch()}}
+		gotDLP := s.scanDLPSection(dlpCtx, dlpBody, textSection{0, len(dlpText)}, true, true, textDLPOptions{section: true}, new(sectionCounts), &limited)
+		if !gotDLP.Clean {
+			t.Errorf("DLP kept false cut-edge anchor beside encrypted ZIP: matches=%v", sectionNames(gotDLP))
+		}
+		if dlpUnread() == "" {
+			t.Errorf("DLP lost encrypted ZIP unread record on parent uploadCompression")
+		}
+
+		// Wording: cut-edge System Override beside cut encrypted ZIP under HTTP upload policy.
+		wText := placeAtPieceEdge("system: override", encZip)
+		wBody := sectionText{text: wText, carriers: new(textCarriers)}
+		wBody.places()
+		wCtx, wUnread := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		gotW := s.scanInjectionSection(wCtx, wBody, textSection{0, len(wText)}, new(sectionCounts), true)
+		if !gotW.Clean {
+			t.Errorf("wording kept false cut-edge System Override beside encrypted ZIP: matches=%+v err=%q", gotW.Matches, gotW.ScanError)
+		}
+		if wUnread() == "" {
+			t.Errorf("wording lost encrypted ZIP unread record on parent uploadCompression")
+		}
+
+		// Wording WITHOUT HTTP upload policy: encrypted ZIP fails wording, but must NOT
+		// cause dropCutWordingAnchors to keep the false cut-edge System Override match.
+		wNoUploadBody := sectionText{text: wText, carriers: new(textCarriers)}
+		wNoUploadBody.places()
+		gotWNoUpload := s.scanInjectionSection(WithSectionStops(t.Context()), wNoUploadBody, textSection{0, len(wText)}, new(sectionCounts), true)
+		if !gotWNoUpload.Failed() {
+			t.Errorf("wording without upload policy failed to reject encrypted ZIP: clean=%v", gotWNoUpload.Clean)
+		}
+		if len(gotWNoUpload.Matches) > 0 {
+			t.Errorf("wording kept false cut-edge System Override when cut encrypted ZIP failed: matches=%+v", gotWNoUpload.Matches)
+		}
+
+		// DLP upload decompression budget: valid 14 KiB ZIP beside cut-edge anchor must charge parent.remaining.
+		budgetText := placeAtPieceEdge("ANCHOR_LINE_12345678", cleanZip)
+		budgetBody := sectionText{text: budgetText, carriers: new(textCarriers)}
+		budgetBody.places()
+		budgetCtx, _ := WithHTTPUploadCompression(WithSectionStops(t.Context()), 8<<20)
+		gotBudget := s.scanDLPSection(budgetCtx, budgetBody, textSection{0, len(budgetText)}, true, true, textDLPOptions{section: true}, new(sectionCounts), &limited)
+		if !gotBudget.Clean {
+			t.Errorf("DLP kept false cut-edge anchor beside clean ZIP: matches=%v", sectionNames(gotBudget))
+		}
+		if rem := httpUploadCompressionFrom(budgetCtx).remaining; rem >= 8<<20 {
+			t.Errorf("DLP did not charge cut archive bytes to parent uploadCompression: remaining=%d (budget=%d)", rem, 8<<20)
+		}
+	})
+}
