@@ -472,42 +472,69 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
     def test_shipped_registry_leaves_renovate_owned_pins_alone(self) -> None:
         # Renovate rewrites action and toolchain pins in workflows and action.yml
         # weekly and cannot edit this registry, so inventorying them would fail
-        # every dependency PR. Product references in the reusable workflow are
-        # registered separately from third-party action pins.
+        # every dependency PR. reusable-scan.yml also carries no per-release
+        # version pins so off-main private releases do not have to edit
+        # .github/workflows/ (its action SHA pin is enforced by TestActionPinParity).
         registry = json.loads((ROOT / REGISTRY).read_text(encoding="utf-8"))
         roots = registry["scan"]["roots"]
         self.assertNotIn(".github/workflows", roots)
         self.assertNotIn("action.yml", roots)
         self.assertNotIn(".github/workflows/reusable-scan.yml", roots)
         stray = [entry["id"] for entry in registry["surfaces"]
-                 if (entry["path"].startswith(".github/workflows/") and entry["path"] != ".github/workflows/reusable-scan.yml")
+                 if entry["path"].startswith(".github/workflows/")
                  or entry["path"] == "action.yml"]
         self.assertEqual(stray, [])
 
-    def test_reusable_workflow_dependency_bump_preserves_product_checks(self) -> None:
-        registry = json.loads((ROOT / REGISTRY).read_text(encoding="utf-8"))
+    def test_reusable_workflow_stays_free_of_release_version_pins(self) -> None:
         relative = ".github/workflows/reusable-scan.yml"
         workflow = self.root / relative
         workflow.parent.mkdir(parents=True, exist_ok=True)
         original = (ROOT / relative).read_text(encoding="utf-8")
-        self.registry["surfaces"].extend(entry for entry in registry["surfaces"] if entry["path"] == relative)
-        current = str(yaml.load((ROOT / "charts/pipelock/Chart.yaml").read_text(), Loader=WorkflowLoader)["appVersion"])
-        (self.root / "release/version.txt").write_text(current)
-        for path in (self.root / "README.md", self.root / "docs/guides/health.md"):
-            path.write_text(path.read_text().replace("3.6.0", current))
-        self.save()
+
+        # Keep reusable-scan.yml free of Pipelock SemVer pins so private off-main
+        # security releases never need to touch .github/workflows/ (which breaks
+        # floating-tag updates under GITHUB_TOKEN without workflows permission).
+        third_party_uses = re.compile(r"^\s*-?\s*uses:\s*(?!(?:luckyPipewrench|pipelab-org)/pipelock\b)")
+        for number, line in enumerate(original.splitlines(), start=1):
+            if third_party_uses.match(line):
+                continue
+            self.assertEqual(
+                DISCOVER_VERSION.findall(line),
+                [],
+                f"{relative}:{number} should not pin a per-release version: {line}",
+            )
+
         bumped, count = re.subn(r"(uses: actions/checkout@[^\n]+# v)[0-9.]+", r"\g<1>99.98.97", original)
         self.assertEqual(count, 1)
-        workflow.write_text(bumped)
-        self.assertEqual(check_inventory(self.root), [])
-        for line in original.splitlines():
-            if current not in line:
-                continue
-            for invalid in ("3.5.0", current + ".1"):
-                with self.subTest(line=line, invalid=invalid):
-                    workflow.write_text(bumped.replace(line, line.replace(current, invalid)))
-                    issues = check_inventory(self.root)
-                    self.assertTrue(any(relative in issue for issue in issues), issues)
+        workflow.write_text(bumped, encoding="utf-8")
+
+        # Passes unmodified across different target release versions.
+        for version in ("3.6.0", "9.9.9"):
+            with self.subTest(version=version):
+                (self.root / "release/version.txt").write_text(version, encoding="utf-8")
+                write_tree(
+                    self.root,
+                    current=CURRENT.replace("3.6.0", version),
+                    health=f'  "version": "v{version}",\n',
+                )
+                (self.root / "release/version.txt").write_text(version, encoding="utf-8")
+                self.assertEqual(check_inventory(self.root), [])
+
+        # Re-introducing a stale Pipelock tag or action version comment still fails closed.
+        for snippet in (
+            bumped.replace("@<release-tag>", "@v3.5.0"),
+            re.sub(
+                r"(uses:\s*pipelab-org/pipelock@[0-9a-fA-F]{40}\s+#\s*).*",
+                r"\g<1>v3.5.0",
+                bumped,
+                count=1,
+            ),
+        ):
+            with self.subTest(snippet=snippet[:80]):
+                self.assertNotEqual(snippet, bumped)
+                workflow.write_text(snippet, encoding="utf-8")
+                issues = check_inventory(self.root)
+                self.assertTrue(any(relative in issue for issue in issues), issues)
 
     def test_shipped_exclusions_do_not_hide_documentation_directories(self) -> None:
         registry = json.loads((ROOT / REGISTRY).read_text(encoding="utf-8"))
