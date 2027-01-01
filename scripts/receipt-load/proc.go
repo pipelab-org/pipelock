@@ -88,12 +88,17 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
+	var lastErr error
 	for {
 		if err := checkProxyStillStarting(ctx, addr, p); err != nil {
 			return err
 		}
 		resp, err := proxyhealth.Get(ready, client, "http://"+addr)
-		if err == nil {
+		if err != nil {
+			if lastErr == nil || ready.Err() == nil {
+				lastErr = err
+			}
+		} else {
 			_, stateErr := proxyhealth.ReadState(resp)
 			_ = resp.Body.Close()
 			if stateErr == nil && resp.StatusCode == http.StatusOK {
@@ -101,6 +106,11 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 					return err
 				}
 				return nil
+			}
+			if stateErr != nil {
+				lastErr = fmt.Errorf("GET /health status %d: %w", resp.StatusCode, stateErr)
+			} else {
+				lastErr = fmt.Errorf("GET /health status %d", resp.StatusCode)
 			}
 		}
 		select {
@@ -112,7 +122,10 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("proxy did not listen on %s", addr)
+			if lastErr != nil {
+				return fmt.Errorf("proxy did not listen on %s with a healthy /health response: %w", addr, lastErr)
+			}
+			return fmt.Errorf("proxy did not listen on %s with a healthy /health response", addr)
 		case <-ticker.C:
 		}
 	}
