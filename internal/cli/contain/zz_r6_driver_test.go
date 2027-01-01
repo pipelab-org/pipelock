@@ -6,6 +6,8 @@
 package contain
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,5 +62,39 @@ func TestEvidenceRemovalPreservesUnrelatedReaderMask(t *testing.T) {
 	after := currentLogACL(t, child)
 	if !strings.Contains(after, "mask::---") {
 		t.Fatalf("removal unmasked unrelated reader: before=%s after=%s", before, after)
+	}
+}
+
+func TestEvidenceSnapshotRefusesUnsafeOrUnreadablePaths(t *testing.T) {
+	for _, kind := range []string{"missing", "symlink", "hardlink", "read failure", "tree symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			env := evidenceCleanupFixture(t)
+			path := filepath.Join(env.logsDir(), "snapshot-target")
+			switch kind {
+			case "symlink", "tree symlink":
+				if err := os.Symlink(env.serviceAuditLog, path); err != nil {
+					t.Fatal(err)
+				}
+			case "hardlink":
+				if err := os.Link(env.serviceAuditLog, path); err != nil {
+					t.Fatal(err)
+				}
+			case "read failure":
+				path = env.serviceAuditLog
+				env.runViewerACL = func(context.Context, *os.File, string, ...string) (string, int, error) {
+					return "", 1, errors.New("ACL reader failed")
+				}
+			}
+			var snapshots logACLChanges
+			var err error
+			if kind == "tree symlink" {
+				err = snapshots.snapshotTree(t.Context(), env, path)
+			} else {
+				err = snapshots.snapshotPath(t.Context(), env, path)
+			}
+			if err == nil || len(snapshots) != 0 {
+				t.Fatalf("unsafe snapshot accepted: err=%v snapshots=%d", err, len(snapshots))
+			}
+		})
 	}
 }
