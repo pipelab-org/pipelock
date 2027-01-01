@@ -629,6 +629,9 @@ func testInstallWithExistingUsers(t *testing.T, port int, verify string) {
 }
 
 func TestRunInstall_UpgradeRotatesExistingBackups(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("operator-switch evidence ACL snapshot requires Linux")
+	}
 	env, runner, _ := newFakeEnv(t)
 	binDir := installContainCommandFixtures(t)
 	env.nftPath = filepath.Join(binDir, "nft")
