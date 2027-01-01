@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -159,6 +160,41 @@ func (k *Keystore) readAgentKey(name string, read func(ed25519.PublicKey) error)
 	if err := ValidateAgentName(name); err != nil {
 		return err
 	}
+	if runtime.GOOS == "windows" {
+		// Windows cannot move a directory while a reader has a key open.
+		// Hold an existing publication lock through the entire paired read.
+		// Missing keys and pending backups use the normal path below, outside
+		// this lock: recovery may need to take it exclusively.
+		parent := filepath.Dir(k.agentDir(name))
+		lock := filepath.Join(parent, agentLockPrefix+name)
+		if !keyPathPresent(lock) && !k.agentBackupPending(name) {
+			// A first publisher may be about to create the lock. Finish
+			// an absent lookup here or look for the lock again below.
+			if absent, err := k.confirmNoAgentKey(name); err == nil && absent {
+				return os.ErrNotExist
+			}
+		}
+		if info, err := os.Lstat(parent); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			handled := false
+			err := withAgentReadLock(lock, func() error {
+				if k.agentBackupPending(name) || !keyPathPresent(k.PublicKeyPath(name)) {
+					return nil
+				}
+				handled = true
+				return k.readAgentKeyPair(name, read)
+			})
+			if handled {
+				return err
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return k.damagedKey(name, err)
+			}
+		}
+	}
+	return k.readAgentKeyPair(name, read)
+}
+
+func (k *Keystore) readAgentKeyPair(name string, read func(ed25519.PublicKey) error) error {
 	for range 3 {
 		if dirErr := k.checkAgentDirs(name); dirErr != nil {
 			if absentUnderfoot(dirErr) {

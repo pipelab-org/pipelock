@@ -200,6 +200,9 @@ func decodeTrustedRecord(file *os.File) (VerifyKey, error) {
 	if !info.Mode().IsRegular() {
 		return VerifyKey{}, fmt.Errorf("trusted key %q is not a regular file", file.Name())
 	}
+	if secperm.TooPermissive(info.Mode().Perm(), securefile.DisallowGroupOrWorldWrite) {
+		return VerifyKey{}, fmt.Errorf("trusted key %q has insecure permissions %04o", file.Name(), info.Mode().Perm())
+	}
 	data, err := io.ReadAll(io.LimitReader(file, pqsig.MaxFileBytes+1))
 	if err != nil {
 		return VerifyKey{}, fmt.Errorf("reading trusted key: %w", err)
@@ -214,9 +217,6 @@ func decodeTrustedRecord(file *os.File) (VerifyKey, error) {
 			return VerifyKey{}, err
 		}
 		return VerifyKey{Ed25519: pub}, nil
-	}
-	if secperm.TooPermissive(info.Mode().Perm(), securefile.DisallowGroupOrWorldWrite) {
-		return VerifyKey{}, fmt.Errorf("trusted key %q has insecure permissions %04o", file.Name(), info.Mode().Perm())
 	}
 	edLine, partnerLine, _ := strings.Cut(body, "\n")
 	pub, err := base64.StdEncoding.DecodeString(edLine)

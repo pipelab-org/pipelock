@@ -344,16 +344,26 @@ func TestTrustKeyKeepsTheMLDSARequirement(t *testing.T) {
 	readsAs(t, store, VerifyKey{Ed25519: newPair.Ed25519})
 }
 
-func TestTrustedPairRefusesGroupWrite(t *testing.T) {
+func TestTrustedRecordRefusesGroupWrite(t *testing.T) {
 	skipWithoutFileModes(t)
 	owner, _, pair, _ := trustRecoveryPairs(t)
-	store := NewKeystore(t.TempDir())
-	trustPairFrom(t, store, owner)
-	path := store.trustedKeyPath(testSigner)
-	mustDo(t, os.Chmod(path, 0o660)) // #nosec G302 -- the mode under test
-	refusedByEveryReader(t, store)
-	mustDo(t, os.Chmod(path, 0o644)) // #nosec G302 -- a public key may be readable
-	readsAs(t, store, pair)
+	for name, paired := range map[string]bool{"classical": false, "paired": true} {
+		t.Run(name, func(t *testing.T) {
+			store := NewKeystore(t.TempDir())
+			want := trustPreviousRecord(t, store, owner, pair, paired)
+			path := store.trustedKeyPath(testSigner)
+			mustDo(t, os.Chmod(path, 0o660)) // #nosec G302 -- the mode under test
+			if _, err := store.LoadTrustedVerifyKey(testSigner); err == nil || !strings.Contains(err.Error(), "insecure permissions") {
+				t.Fatalf("group-writable record: got %v, want a permission error", err)
+			}
+			refusedByEveryReader(t, store)
+			if err := store.TrustKey(testSigner, owner.PublicKeyPath(testSigner)); err == nil {
+				t.Fatal("TrustKey replaced a group-writable record")
+			}
+			mustDo(t, os.Chmod(path, 0o644)) // #nosec G302 -- a public key may be readable
+			readsAs(t, store, want)
+		})
+	}
 }
 
 // Verification only reads, so a keystore the verifier can't write must work,
