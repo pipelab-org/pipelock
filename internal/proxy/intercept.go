@@ -3083,7 +3083,7 @@ func newInterceptHandler(
 			if streamErr == nil {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn {
-				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, receiptReasonIncomplete)
 				abortSSEStream(r.Context(), flusher, streamErr)
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")

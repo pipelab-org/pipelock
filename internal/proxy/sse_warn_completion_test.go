@@ -71,6 +71,8 @@ func TestSSEStoppedWarnFindingEndsIncomplete(t *testing.T) {
 				wantLayer := LayerA2AStream
 				if transport == TransportConnect {
 					wantLayer = scannerLabelA2A
+					outcome := requireSingleInterceptIntentOutcome(t, res.receipts)
+					requireOutcomeReceipt(t, outcome, config.ActionAllow, http.StatusOK, receiptReasonIncomplete)
 				}
 				assertSSEWarnAuditAndEnforcement(t, transport, res, wantLayer, "1 URL/SSRF finding(s)")
 			})
@@ -104,6 +106,10 @@ func TestSSEDeliveredWarnFindingFinishes(t *testing.T) {
 				t.Fatalf("status=%d body=%q err=%v, want 200 and the full stream", res.status, res.body, res.err)
 			}
 			assertSSEWarnAuditAndEnforcement(t, transport, res, LayerSSEStream, warnMarkerName)
+			if transport == TransportConnect {
+				outcome := requireSingleInterceptIntentOutcome(t, res.receipts)
+				requireOutcomeReceipt(t, outcome, config.ActionAllow, http.StatusOK, LayerSSEStream)
+			}
 		})
 	}
 }
@@ -212,6 +218,7 @@ func runSSEWarnStream(t *testing.T, transport, stream, requestType string, confi
 	}
 
 	cache, pool, cfg, _, _, m := testInterceptSetup(t)
+	cfg.FlightRecorder.RequireReceipts = true
 	cfg.ResponseScanning.Patterns = nil
 	configure(cfg)
 	savedInternal := cfg.Internal
