@@ -7,11 +7,24 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAwaitProxyIgnoresUnrelatedListener(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	p := &proxyProc{exited: make(chan struct{})}
+	if err := awaitProxy(t.Context(), server.Listener.Addr().String(), p, 200*time.Millisecond); err == nil || !strings.Contains(err.Error(), "proxy did not listen") {
+		t.Fatalf("unrelated listener: got %v, want readiness timeout", err)
+	}
+}
 
 func TestAwaitProxyLongerTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -43,7 +56,9 @@ func TestAwaitProxyLongerTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = l.Close() }()
+	srv := &http.Server{Handler: http.HandlerFunc(serveFakeHealth), ReadHeaderTimeout: time.Second}
+	defer func() { _ = srv.Close() }()
+	go func() { _ = srv.Serve(l) }()
 	select {
 	case err := <-longDone:
 		if err != nil {

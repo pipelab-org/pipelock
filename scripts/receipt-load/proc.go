@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/proxyhealth"
 )
 
 type procSample struct {
@@ -56,15 +59,25 @@ func freePort(ctx context.Context) (int, error) {
 }
 
 func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Duration) error {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	// A different listener can briefly own the port between selection and
+	// startup. A successful TCP dial alone must not start the workload.
+	ready, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		Timeout:       100 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(ctx, "tcp", addr)
+		resp, err := proxyhealth.Get(ready, client, "http://"+addr)
 		if err == nil {
-			_ = conn.Close()
-			return nil
+			_, stateErr := proxyhealth.ReadState(resp)
+			_ = resp.Body.Close()
+			if stateErr == nil && resp.StatusCode == http.StatusOK {
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -74,7 +87,10 @@ func awaitProxy(ctx context.Context, addr string, p *proxyProc, timeout time.Dur
 				return fmt.Errorf("proxy exited before listening on %s", addr)
 			}
 			return fmt.Errorf("proxy exited before listening on %s: %w", addr, p.exitErr)
-		case <-deadline.C:
+		case <-ready.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("proxy did not listen on %s", addr)
 		case <-ticker.C:
 		}

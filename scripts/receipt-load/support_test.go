@@ -179,6 +179,10 @@ func fakeRun(behavior, listen string) int {
 	}
 	transport := &http.Transport{Proxy: nil}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			serveFakeHealth(w, r)
+			return
+		}
 		if strings.Contains(r.URL.RawQuery, "token=") {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, "blocked: core DLP match: GitHub Token (critical)\n")
@@ -210,9 +214,9 @@ func fakeRun(behavior, listen string) int {
 		return 1
 	}
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
-	go func() { _ = srv.Serve(l) }()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM)
+	go func() { _ = srv.Serve(l) }()
 	for s := range sig {
 		_ = s
 		switch behavior {
@@ -449,4 +453,8 @@ func evaluateSynth(t *testing.T, mode string, receipts []synthReceipt) integrity
 		outcomes[slot] = out
 	}
 	return evaluateIntegrity(integrityInput{mode: mode, plan: plan, obs: obs, outcomes: outcomes, sinkHits: hits})
+}
+
+func serveFakeHealth(w http.ResponseWriter, _ *http.Request) {
+	_, _ = io.WriteString(w, `{"status":"healthy","forward_proxy_enabled":true,"tls_interception_enabled":false,"kill_switch_active":false}`)
 }
