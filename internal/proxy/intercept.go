@@ -3078,10 +3078,11 @@ func newInterceptHandler(
 			}
 			if streamErr != nil {
 				// Distinguish scanning findings from internal/IO errors. In
-				// warn mode, A2A findings are logged as anomalies but don't
-				// terminate the stream. Generic SSE warn-mode findings are
-				// handled inline by GenericSSEScanOptions.OnFinding and
-				// return nil.
+				// warn mode, A2A findings are logged as anomalies and keep
+				// the allow outcome. A finding error means the scanner
+				// already stopped, so the body must not end as a finished
+				// stream. Generic SSE warn-mode findings are handled inline
+				// by GenericSSEScanOptions.OnFinding and return nil.
 				if IsSSEStreamScanError(streamErr) {
 					reason := "response scan failed: " + streamErr.Error()
 					v3Delivery(w).logStreamScanError(ic.Logger, actx, reason)
@@ -3117,8 +3118,11 @@ func newInterceptHandler(
 					}))
 				}
 			}
-			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
+			if streamErr == nil {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
+			} else if IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn {
+				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, receiptReasonIncomplete)
+				abortSSEStream(r.Context(), flusher, streamErr)
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
 				abortSSEStream(r.Context(), flusher, streamErr)
