@@ -544,6 +544,7 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             "'latest'",
             "${{ format('{0}', inputs.pipelock-version) }}",
             "${{ format('{{{0}}}', 'latest') == '{latest}' && 'latest' || inputs.pipelock-version }}",
+            "\"${{ startsWith('pipelock-version: 3.5.0', 'pipelock') && 'latest' || 'latest' }}\"",
             "'${{ inputs.pipelock-version || ''latest'' }}'",
         ):
             with self.subTest(clean_pv=clean_pv):
@@ -626,6 +627,14 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 original.replace(
                     "@<release-tag>\n",
                     "@<release-tag>\n#       with:\n#         pipelock-version: '3.6'\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-quoted-extra-pipelock-version",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: '9.9.9 extra'\n",
                     1,
                 ),
             ),

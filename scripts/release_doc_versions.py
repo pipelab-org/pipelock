@@ -82,7 +82,8 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "reusable workflow pipelock-version",
         re.compile(
-            r"(?<![A-Za-z0-9_-])(?P<kq>['\"]?)pipelock-version(?P=kq)[ \t]*:[ \t]*['\"]?(?P<version>[^\s#'\"]+)"
+            r"^[ \t]*(?:#[ \t]*)?(?:-[ \t]+)?(?P<kq>['\"]?)pipelock-version(?P=kq)"
+            r"[ \t]*:[ \t]*(?P<version>'(?:[^']|'')*'|\"[^\"]*\"|['\"]?[^\s#'\"]+)"
         ),
     ),
 )
