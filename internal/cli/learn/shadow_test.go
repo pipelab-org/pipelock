@@ -544,7 +544,7 @@ func TestRunShadowErrorBranches(t *testing.T) {
 				duration:      time.Hour,
 				escrowKeyHex:  "not-hex",
 			},
-			want: "must be hex",
+			want: "64 hex characters",
 		},
 		{
 			name: "replay",

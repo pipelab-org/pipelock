@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -254,9 +253,18 @@ func installBinary(target, tmpPath string) (backupPath string, err error) {
 		return backupPath, err
 	}
 	defer unlock()
+	return installBinaryLocked(target, tmpPath, nil)
+}
 
+func installBinaryLocked(target, tmpPath string, beforeBackup func() error) (backupPath string, err error) {
+	backupPath = target + backupSuffix
 	if err := checkReplacementReady(target); err != nil {
 		return backupPath, err
+	}
+	if beforeBackup != nil {
+		if err := beforeBackup(); err != nil {
+			return "", err
+		}
 	}
 
 	// Back up the current binary by copying its bytes (the original keeps its
@@ -280,6 +288,11 @@ func rollback(target string) (backupPath string, err error) {
 		return backupPath, err
 	}
 	defer unlock()
+	return rollbackLocked(target)
+}
+
+func rollbackLocked(target string) (backupPath string, err error) {
+	backupPath = target + backupSuffix
 	if _, statErr := os.Stat(backupPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return backupPath, ErrNoBackup
@@ -341,19 +354,4 @@ func copyFile(src, dst string) error {
 		return fmt.Errorf("renaming into place: %w", err)
 	}
 	return nil
-}
-
-// keyringFor returns the embedded keys allowed to sign tag. A Preview build's
-// keyring is its Preview key followed by the Stable keys (scripts/preview-sign.sh
-// enforces that). The Preview key may sign only Previews: whoever holds it must
-// not be able to hand a Preview user something labelled as a Stable release.
-func (o *Options) keyringFor(tag string) string {
-	if !cliutil.IsPreviewVersion(o.CurrentVersion) || cliutil.IsPreviewVersion(tag) {
-		return o.ReleaseKeyringHex
-	}
-	first, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")
-	if raw, err := hex.DecodeString(strings.TrimSpace(first)); err != nil || len(raw) != ed25519.PublicKeySize {
-		return o.ReleaseKeyringHex
-	}
-	return stable
 }

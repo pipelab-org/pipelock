@@ -106,5 +106,5 @@ On a real arming failure at startup, Pipelock prints a summary line naming how m
 |---------|---------------------|-------------|
 | Timing | On-demand snapshot | Continuous real-time |
 | Scope | Any directory | Any listener with `action: warn`; `action: block` in subprocess MCP mode only |
-| Detection | File hashes + DLP | DLP on write events |
+| Detection | File hashes | DLP on write events |
 | Attribution | None | Process tree (Linux) |

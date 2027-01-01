@@ -10,7 +10,7 @@ deployment.
 
 ```bash
 # 1. Install pipelock
-git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.10.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Generate a config (or copy a preset)
@@ -205,16 +205,16 @@ asyncio.run(main())
 
 ### LangGraph Docker image with Pipelock
 
-Download and verify the v3.9.0 [Linux amd64 archive](https://github.com/pipelab-org/pipelock/releases/download/v3.9.0/pipelock_3.9.0_linux_amd64.tar.gz) in the build directory.
+Download and verify the v3.10.0 [Linux amd64 archive](https://github.com/pipelab-org/pipelock/releases/download/v3.10.0/pipelock_3.10.0_linux_amd64.tar.gz) in the build directory.
 
 Use GitHub CLI v2.102.0 or later for attestation verification; this release fixes a [workflow signer-matching vulnerability](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g).
 
 Run these commands in a fresh directory. If verification fails or provenance cannot be retrieved, stop without extracting the archive or building the image. Use another fresh directory before retrying so an existing download does not prevent the commands from running.
 
 ```bash
-gh release download v3.9.0 --repo pipelab-org/pipelock --pattern pipelock_3.9.0_linux_amd64.tar.gz &&
-  gh attestation verify pipelock_3.9.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml &&
-  tar xzf pipelock_3.9.0_linux_amd64.tar.gz pipelock
+gh release download v3.10.0 --repo pipelab-org/pipelock --pattern pipelock_3.10.0_linux_amd64.tar.gz &&
+  gh attestation verify pipelock_3.10.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml &&
+  tar xzf pipelock_3.10.0_linux_amd64.tar.gz pipelock
 ```
 
 Then use `dockerfile_lines` in `langgraph.json` to copy the verified binary into the image:
@@ -279,7 +279,7 @@ networks:
 
 services:
   pipelock:
-    image: ghcr.io/pipelab-org/pipelock:3.9.0
+    image: ghcr.io/pipelab-org/pipelock:3.10.0
     networks:
       - pipelock-internal
       - pipelock-external

@@ -372,6 +372,16 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		evidenceHealthChanged := oldFR.EvidenceHealthEnabled() != newFR.EvidenceHealthEnabled()
 		oldFR.EvidenceHealth.Enabled = nil
 		newFR.EvidenceHealth.Enabled = nil
+		escrowChanged := oldFR.EscrowPublicKey != newFR.EscrowPublicKey
+		// A key-only change has its own warning. Any other recorder field that
+		// changed in the same reload still has to be named, or the operator
+		// can believe that field already took effect.
+		onlyEscrow := false
+		if escrowChanged {
+			withoutKeyOld, withoutKeyNew := oldFR, newFR
+			withoutKeyOld.EscrowPublicKey = withoutKeyNew.EscrowPublicKey
+			onlyEscrow = !evidenceHealthChanged && reflect.DeepEqual(withoutKeyOld, withoutKeyNew)
+		}
 		if evidenceHealthChanged || !reflect.DeepEqual(oldFR, newFR) {
 			if oldCfg.FlightRecorder.ReceiptChainCount() != newCfg.FlightRecorder.ReceiptChainCount() {
 				liveChains := oldCfg.FlightRecorder.ReceiptChainCount()
@@ -381,10 +391,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			} else if oldCfg.FlightRecorder.SigningKeyPath != newCfg.FlightRecorder.SigningKeyPath {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.signing_key_path changed from %q to %q — receipt chain cannot rotate at runtime, ignoring (restart required)\n",
 					oldCfg.FlightRecorder.SigningKeyPath, newCfg.FlightRecorder.SigningKeyPath)
+			} else if onlyEscrow {
+				// The escrow warning below is the whole change.
 			} else if oldFR.Enabled == newFR.Enabled && evidenceHealthChanged {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.evidence_health.enabled changed — evidence health loop is built at startup and cannot rebind at runtime, ignoring (restart required)\n")
 			} else {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder settings changed — recorder is built at startup and cannot rebind at runtime, ignoring (restart required)\n")
+			}
+			if escrowChanged {
+				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: flight_recorder.escrow_public_key:", config.EscrowKeyReloadMessage(oldFR.EscrowPublicKey, newFR.EscrowPublicKey))
 			}
 			requireReceipts := newCfg.FlightRecorder.RequireReceipts
 			evidenceHealth := newCfg.FlightRecorder.EvidenceHealth

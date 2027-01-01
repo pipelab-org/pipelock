@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"math"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"golang.org/x/crypto/nacl/box"
@@ -830,7 +832,7 @@ func TestLoadAndReplayDistinguishesUnsupportedAndMalformedCaptureEvidence(t *tes
 
 func TestExtractCaptureSummaryUsesRawDetailAndFallbacksSafely(t *testing.T) {
 	valid := []byte(`{"capture_schema_version":1,"surface":"url","request":{"url":"https://raw.example"}}`)
-	summary, input, decrypted, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: EntryTypeCapture, RawDetail: valid, Detail: []string{"would not decode as summary"}}, "", nil)
+	summary, input, decrypted, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: EntryTypeCapture, RawDetail: valid, Detail: []string{"would not decode as summary"}}, "", escrow.Keys{})
 	if err != nil {
 		t.Fatalf("raw detail extraction: %v", err)
 	}
@@ -838,10 +840,10 @@ func TestExtractCaptureSummaryUsesRawDetailAndFallbacksSafely(t *testing.T) {
 		t.Fatalf("raw extraction = %#v input=%q decrypted=%v", summary, input, decrypted)
 	}
 
-	if _, _, _, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: EntryTypeCapture, Detail: math.Inf(1)}, "", nil); err == nil || !strings.Contains(err.Error(), "marshaling entry detail") {
+	if _, _, _, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: EntryTypeCapture, Detail: math.Inf(1)}, "", escrow.Keys{}); err == nil || !strings.Contains(err.Error(), "marshaling entry detail") {
 		t.Fatalf("unmarshalable fallback error=%v", err)
 	}
-	if _, _, _, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: "decision"}, "", nil); err == nil || !strings.Contains(err.Error(), "skipping entry type") {
+	if _, _, _, err := extractCaptureSummaryWithOptions(recorder.Entry{Type: "decision"}, "", escrow.Keys{}); err == nil || !strings.Contains(err.Error(), "skipping entry type") {
 		t.Fatalf("non-capture error=%v", err)
 	}
 }
@@ -978,7 +980,7 @@ func TestLoadAndReplayWithOptions_DecryptsSidecar(t *testing.T) {
 		QueueSize:       64,
 		BuildVersion:    "test",
 		BuildSHA:        "sha",
-		EscrowPublicKey: pub,
+		EscrowPublicKey: hex.EncodeToString(pub[:]),
 	})
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
@@ -1054,23 +1056,17 @@ func TestDecryptPayloadSidecar_RequiresPayloadSHA256(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, payloadRef), ciphertext, 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	key, err := decodeReplayEscrowPrivateKey(priv[:])
+	key, err := (escrow.Keys{}).WithLegacy(priv[:])
 	if err != nil {
 		t.Fatalf("decodeReplayEscrowPrivateKey: %v", err)
 	}
-	_, err = decryptPayloadSidecar(dir, CaptureSummary{PayloadRef: payloadRef}, key)
+	_, err = decryptPayloadSidecar(dir, "", CaptureSummary{PayloadRef: payloadRef}, key)
 	if !errors.Is(err, ErrSidecarDecrypt) {
 		t.Fatalf("decryptPayloadSidecar error = %v, want ErrSidecarDecrypt", err)
 	}
 }
 
 func TestReplayEscrowAndPayloadRefValidation(t *testing.T) {
-	if key, err := decodeReplayEscrowPrivateKey(nil); err != nil || key != nil {
-		t.Fatalf("empty replay key = %v/%v, want nil/nil", key, err)
-	}
-	if _, err := decodeReplayEscrowPrivateKey([]byte("short")); !errors.Is(err, ErrSidecarDecrypt) {
-		t.Fatalf("short replay key error = %v, want ErrSidecarDecrypt", err)
-	}
 	for _, ref := range []string{"", "/tmp/payload", "../payload", "nested/payload", "payload..json"} {
 		if safePayloadRef(ref) {
 			t.Fatalf("safePayloadRef(%q) = true, want false", ref)
@@ -1083,17 +1079,17 @@ func TestReplayEscrowAndPayloadRefValidation(t *testing.T) {
 
 func TestDecryptPayloadSidecarRejectsUnsafeInputs(t *testing.T) {
 	seed := [32]byte{1}
-	key, err := decodeReplayEscrowPrivateKey(seed[:])
+	key, err := (escrow.Keys{}).WithLegacy(seed[:])
 	if err != nil {
 		t.Fatalf("decodeReplayEscrowPrivateKey: %v", err)
 	}
-	if _, err := decryptPayloadSidecar("", CaptureSummary{PayloadRef: "payload.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
+	if _, err := decryptPayloadSidecar("", "", CaptureSummary{PayloadRef: "payload.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
 		t.Fatalf("empty session dir error = %v, want ErrSidecarDecrypt", err)
 	}
-	if _, err := decryptPayloadSidecar(t.TempDir(), CaptureSummary{PayloadRef: "../payload.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
+	if _, err := decryptPayloadSidecar(t.TempDir(), "", CaptureSummary{PayloadRef: "../payload.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
 		t.Fatalf("unsafe ref error = %v, want ErrSidecarDecrypt", err)
 	}
-	if _, err := decryptPayloadSidecar(t.TempDir(), CaptureSummary{PayloadRef: "missing.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
+	if _, err := decryptPayloadSidecar(t.TempDir(), "", CaptureSummary{PayloadRef: "missing.enc"}, key); !errors.Is(err, ErrSidecarDecrypt) {
 		t.Fatalf("missing sidecar error = %v, want ErrSidecarDecrypt", err)
 	}
 }

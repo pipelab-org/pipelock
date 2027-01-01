@@ -59,6 +59,10 @@ func TestVerifyManifestAcceptsDeclaredSigner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyManifest: %v", err)
 	}
+	// Surrounding whitespace is not part of the signature.
+	if _, err := VerifyManifest(data, append(append([]byte(" \t"), sig...), '\r', '\n'), keyring); err != nil {
+		t.Fatalf("surrounding whitespace: %v", err)
+	}
 	if got.SignerKeyHex != hex.EncodeToString(testPubA) {
 		t.Fatalf("SignerKeyHex = %q, want key A (the declared signer)", got.SignerKeyHex)
 	}
@@ -118,6 +122,20 @@ func TestVerifyManifestRejectsTrustAndSignatureFailures(t *testing.T) {
 			name:    "malformed signature hex",
 			data:    data,
 			sig:     []byte(manifestSignaturePrefix + "zz"),
+			keyring: goodKeyring,
+			want:    ErrReleaseSignature,
+		},
+		{
+			name:    "whitespace inside the signature",
+			data:    data,
+			sig:     bytes.Join([][]byte{goodSig[:len(manifestSignaturePrefix)+8], goodSig[len(manifestSignaturePrefix)+8:]}, []byte(" ")),
+			keyring: goodKeyring,
+			want:    ErrReleaseSignature,
+		},
+		{
+			name:    "newline inside the signature",
+			data:    data,
+			sig:     bytes.Join([][]byte{goodSig[:len(manifestSignaturePrefix)+8], goodSig[len(manifestSignaturePrefix)+8:]}, []byte("\n")),
 			keyring: goodKeyring,
 			want:    ErrReleaseSignature,
 		},

@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/loginjwt"
 )
 
 // MCP door verification modes.
@@ -21,17 +23,18 @@ const (
 // MCPDoor verifies externally issued access tokens on the MCP HTTP listener.
 // Its zero value preserves the existing listener authentication behavior.
 type MCPDoor struct {
-	Enabled          bool                `yaml:"enabled"`
-	Issuer           string              `yaml:"issuer"`
-	Audience         string              `yaml:"audience"`
-	Mode             string              `yaml:"mode"`
-	JWKSFile         string              `yaml:"jwks_file"`
-	IntrospectionURL string              `yaml:"introspection_url"`
-	ClientID         string              `yaml:"client_id"`
-	ClientSecretFile string              `yaml:"client_secret_file"`
-	TimeoutSeconds   int                 `yaml:"timeout_seconds"`
-	Enrollments      []MCPDoorEnrollment `yaml:"enrollments"`
-	RequiredScopes   []string            `yaml:"required_scopes"`
+	Enabled           bool                `yaml:"enabled"`
+	Issuer            string              `yaml:"issuer"`
+	Audience          string              `yaml:"audience"`
+	Mode              string              `yaml:"mode"`
+	SigningAlgorithms []string            `yaml:"signing_algorithms,omitempty" json:",omitempty"`
+	JWKSFile          string              `yaml:"jwks_file"`
+	IntrospectionURL  string              `yaml:"introspection_url"`
+	ClientID          string              `yaml:"client_id"`
+	ClientSecretFile  string              `yaml:"client_secret_file"`
+	TimeoutSeconds    int                 `yaml:"timeout_seconds"`
+	Enrollments       []MCPDoorEnrollment `yaml:"enrollments"`
+	RequiredScopes    []string            `yaml:"required_scopes"`
 }
 
 // MCPDoorEnrollment admits precisely one verified subject/client pair.
@@ -42,6 +45,7 @@ type MCPDoorEnrollment struct {
 
 // Clone returns a door configuration with independently owned slices.
 func (d MCPDoor) Clone() MCPDoor {
+	d.SigningAlgorithms = slices.Clone(d.SigningAlgorithms)
 	d.Enrollments = slices.Clone(d.Enrollments)
 	d.RequiredScopes = slices.Clone(d.RequiredScopes)
 	return d
@@ -67,6 +71,9 @@ func (d MCPDoor) Validate() error {
 	}
 	switch d.Mode {
 	case MCPDoorJWT:
+		if _, err := loginjwt.Algorithms(d.SigningAlgorithms); err != nil {
+			return fmt.Errorf("mcp_door.signing_algorithms: %w", err)
+		}
 		if !filepath.IsAbs(d.JWKSFile) {
 			return fmt.Errorf("mcp_door.jwks_file requires an absolute pinned public JWKS file")
 		}
@@ -79,6 +86,9 @@ func (d MCPDoor) Validate() error {
 		}
 		if d.JWKSFile != "" {
 			return fmt.Errorf("mcp_door introspection mode cannot configure jwks_file")
+		}
+		if d.SigningAlgorithms != nil {
+			return fmt.Errorf("mcp_door introspection mode cannot configure signing_algorithms")
 		}
 	default:
 		return fmt.Errorf("mcp_door.mode must be jwt or introspection")

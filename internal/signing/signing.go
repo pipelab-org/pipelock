@@ -99,7 +99,15 @@ func LoadSignature(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading signature: %w", err)
 	}
+	return DecodeSignature(data)
+}
 
+// MaxSignatureFileBytes is far above the size of a detached signature file, for
+// callers that read one from a place others can write to.
+const MaxSignatureFileBytes = 1 << 10
+
+// DecodeSignature parses the contents of a detached signature file.
+func DecodeSignature(data []byte) ([]byte, error) {
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil {
 		return nil, fmt.Errorf("decoding signature: %w", err)

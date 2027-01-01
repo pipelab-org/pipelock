@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 	"unicode/utf8"
@@ -25,22 +26,28 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
-// ManifestVersion is the schema version of a manifest without symlink entries.
-const ManifestVersion = 1
+// ManifestVersion is the schema version this release writes. Version 3 records
+// GitDirs and every entry the operator did not exclude. Versions 1 and 2 left
+// out anything named ".git" or like the default manifest, at any depth, so a
+// check against one reports those entries until the manifest is updated.
+// Older releases refuse to load version 3.
+const ManifestVersion = 3
 
-// ManifestVersionSymlinks is the schema version of a manifest that records
-// symlink entries. Older check and update commands refuse to load version 2.
-// An update that already loaded version 1 can still overwrite the manifest.
+// ManifestVersionSymlinks is the lowest schema version that can record symlink
+// entries.
 const ManifestVersionSymlinks = 2
 
 // requiredVersion returns the lowest schema version that can carry m's entries.
 func (m *Manifest) requiredVersion() int {
+	if m.GitDirs != nil {
+		return ManifestVersion
+	}
 	for _, e := range m.Files {
 		if e.isSymlink() {
 			return ManifestVersionSymlinks
 		}
 	}
-	return ManifestVersion
+	return 1
 }
 
 const maxManifestBytes = 32 << 20
@@ -55,6 +62,10 @@ type Manifest struct {
 	Updated  time.Time            `json:"updated"`
 	Files    map[string]FileEntry `json:"files"`
 	Excludes []string             `json:"excludes"`
+	// GitDirs lists the Git directories found when the manifest was made, sorted
+	// and relative to the workspace. Only these may hold unrecorded changing
+	// data; a Git directory that is not listed is reported.
+	GitDirs []string `json:"git_dirs,omitempty"`
 }
 
 // FileEntry records integrity data for a single file or symbolic link.
@@ -113,7 +124,13 @@ func LoadVerified(path string, pubKey ed25519.PublicKey) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest: %w", err)
 	}
-	sig, err := signing.LoadSignature(path + signing.SigExtension)
+	// Read like the manifest: a named pipe or a huge file in the signature's
+	// place is an error, not a hang.
+	sigData, err := securefile.Read(path+signing.SigExtension, securefile.Options{MaxBytes: signing.MaxSignatureFileBytes})
+	if err != nil {
+		return nil, fmt.Errorf("reading signature: %w", err)
+	}
+	sig, err := signing.DecodeSignature(sigData)
 	if err != nil {
 		return nil, err
 	}
@@ -132,14 +149,22 @@ func parseManifest(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("parsing manifest: %w", err)
 	}
 
-	if m.Version != ManifestVersion && m.Version != ManifestVersionSymlinks {
-		return nil, fmt.Errorf("unsupported manifest version %d (expected %d or %d)", m.Version, ManifestVersion, ManifestVersionSymlinks)
+	if m.Version < 1 || m.Version > ManifestVersion {
+		return nil, fmt.Errorf("unsupported manifest version %d (expected 1 to %d)", m.Version, ManifestVersion)
 	}
 	if m.Files == nil {
 		return nil, fmt.Errorf("parsing manifest: missing or null 'files' field")
 	}
 	if m.Version < m.requiredVersion() {
-		return nil, fmt.Errorf("parsing manifest: version %d cannot carry symlink entries", m.Version)
+		return nil, fmt.Errorf("parsing manifest: version %d cannot carry its symlink entries or git_dirs", m.Version)
+	}
+	for i, dir := range m.GitDirs {
+		if dir == "." || path.Clean(dir) != dir || !filepath.IsLocal(filepath.FromSlash(dir)) {
+			return nil, fmt.Errorf("parsing manifest: git_dirs entry %q is not a path inside the workspace", dir)
+		}
+		if i > 0 && dir <= m.GitDirs[i-1] {
+			return nil, fmt.Errorf("parsing manifest: git_dirs is not sorted and unique at %q", dir)
+		}
 	}
 
 	return &m, nil
@@ -166,18 +191,14 @@ func (m *Manifest) Save(path string) error {
 	return atomicfile.Write(path, data, 0o600)
 }
 
-// HashFile computes the SHA256 hash and stats a single file.
+// HashFile computes the SHA256 hash and stats a single regular file. It does
+// not follow a link or wait on a named pipe that took the file's place.
 func HashFile(path string) (FileEntry, error) {
-	f, err := os.Open(filepath.Clean(path))
+	f, info, err := openVerifiedRegular(path)
 	if err != nil {
-		return FileEntry{}, fmt.Errorf("opening file: %w", err)
+		return FileEntry{}, err
 	}
-	defer f.Close() //nolint:errcheck // read-only
-
-	info, err := f.Stat()
-	if err != nil {
-		return FileEntry{}, fmt.Errorf("stat file: %w", err)
-	}
+	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {

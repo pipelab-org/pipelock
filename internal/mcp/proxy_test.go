@@ -197,6 +197,16 @@ func TestSyncWriter_WriteMessage_TooLarge(t *testing.T) {
 	}
 }
 
+func TestSyncWriter_RejectsInvalidFrameBeforeWrite(t *testing.T) {
+	var out bytes.Buffer
+	sw := &syncWriter{w: &out}
+	called := false
+	err := sw.writeMessageBefore([]byte("{}\n{}"), func() { called = true })
+	if err == nil || called || out.Len() != 0 {
+		t.Fatalf("invalid frame: err = %v, callback = %v, wrote %q", err, called, out.String())
+	}
+}
+
 func TestSyncWriter_WriteMessage_Success(t *testing.T) {
 	var buf bytes.Buffer
 	sw := &syncWriter{w: &buf}

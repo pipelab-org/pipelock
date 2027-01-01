@@ -9,7 +9,7 @@ This guide covers both MCP proxy mode and HTTP fetch proxy mode.
 
 ```bash
 # 1. Install pipelock
-git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.10.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Verify it works

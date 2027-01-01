@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/bootstrap"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 )
 
 const (
@@ -1498,4 +1499,15 @@ func TestValidateStreamSwitchInputs_RejectsMissingAndMalformedFields(t *testing.
 			}
 		})
 	}
+}
+
+func TestPublishClientMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerClientHandshakes(t, func(caPath, clientCertPath, clientKeyPath, serverURL string) (*http.Client, error) {
+		return publishHTTPClient(publishOptions{
+			conductorURL: serverURL,
+			tlsCert:      clientCertPath,
+			tlsKey:       clientKeyPath,
+			serverCA:     caPath,
+		})
+	})
 }

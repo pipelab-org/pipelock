@@ -43,6 +43,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 )
 
 func TestNewConductorMTLSClientConfiguresClientCertificate(t *testing.T) {
@@ -1787,4 +1788,15 @@ func newTestTLSServer(t *testing.T) ([]byte, *httptest.Server) {
 	}
 	srv.StartTLS()
 	return caPEM, srv
+}
+
+func TestConductorMTLSClientMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerClientHandshakes(t, func(caPath, clientCertPath, clientKeyPath, serverURL string) (*http.Client, error) {
+		return newConductorMTLSClient(config.Conductor{
+			ConductorURL:   serverURL,
+			ServerCAFile:   caPath,
+			ClientCertPath: clientCertPath,
+			ClientKeyPath:  clientKeyPath,
+		})
+	})
 }

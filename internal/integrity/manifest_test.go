@@ -47,7 +47,7 @@ func TestLoadVerifiedSignatureBoundaries(t *testing.T) {
 	if err := signing.SaveSignature(ed25519.Sign(priv, data), path+signing.SigExtension); err != nil {
 		t.Fatal(err)
 	}
-	if manifest, err := LoadVerified(path, pub); err != nil || manifest.Version != ManifestVersion {
+	if manifest, err := LoadVerified(path, pub); err != nil || manifest.Version != 1 {
 		t.Fatalf("valid signature: %+v, %v", manifest, err)
 	}
 }
@@ -451,7 +451,7 @@ func TestSave_OversizedLinkManifestPreservesBaseline(t *testing.T) {
 	}
 }
 
-func TestManifestVersionTracksSymlinks(t *testing.T) {
+func TestManifestVersionCarriesItsContent(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o600); err != nil {
 		t.Fatal(err)
@@ -461,37 +461,65 @@ func TestManifestVersionTracksSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if m.Version != ManifestVersion {
-		t.Fatalf("link-free manifest version = %d, want %d", m.Version, ManifestVersion)
+		t.Fatalf("generated manifest version = %d, want %d", m.Version, ManifestVersion)
 	}
-	if err := os.Symlink("a.txt", filepath.Join(dir, "l")); err != nil {
-		t.Skip("symlinks not supported on this platform")
+	link := FileEntry{SHA256: "ab", Size: 1, Symlink: "t"}
+	for _, tc := range []struct {
+		name string
+		m    Manifest
+		want int
+	}{
+		// Saving an old manifest must not claim coverage it never had.
+		{"plain stays old", Manifest{Version: 1, Files: map[string]FileEntry{}}, 1},
+		{"symlink", Manifest{Version: 1, Files: map[string]FileEntry{"l": link}}, ManifestVersionSymlinks},
+		{"git directory", Manifest{Version: 1, Files: map[string]FileEntry{}, GitDirs: []string{".git"}}, ManifestVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mPath := filepath.Join(t.TempDir(), DefaultManifestFile)
+			if err := tc.m.Save(mPath); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := Load(mPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Version != tc.want {
+				t.Fatalf("saved version = %d, want %d", loaded.Version, tc.want)
+			}
+		})
 	}
-	m, err = Generate(dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Version != ManifestVersionSymlinks {
-		t.Fatalf("manifest with links version = %d, want %d", m.Version, ManifestVersionSymlinks)
-	}
-	mPath := filepath.Join(t.TempDir(), DefaultManifestFile)
-	if err := m.Save(mPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(mPath); err != nil {
-		t.Fatalf("Load v2: %v", err)
-	}
+}
 
-	// A manifest built in memory at the old version is upgraded on save.
-	m.Version = ManifestVersion
-	if err := m.Save(mPath); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := Load(mPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.Version != ManifestVersionSymlinks {
-		t.Fatalf("saved version = %d, want %d", loaded.Version, ManifestVersionSymlinks)
+func TestParseManifestGitDirs(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"listed", `{"version":3,"files":{},"git_dirs":[".git","sub/.git"]}`, ""},
+		{"none", `{"version":3,"files":{}}`, ""},
+		{"null", `{"version":3,"files":{},"git_dirs":null}`, ""},
+		{"version 1", `{"version":1,"files":{},"git_dirs":[".git"]}`, "cannot carry"},
+		{"version 2", `{"version":2,"files":{},"git_dirs":[".git"]}`, "cannot carry"},
+		{"root", `{"version":3,"files":{},"git_dirs":["."]}`, "not a path inside"},
+		{"empty", `{"version":3,"files":{},"git_dirs":[""]}`, "not a path inside"},
+		{"parent", `{"version":3,"files":{},"git_dirs":["../.git"]}`, "not a path inside"},
+		{"absolute", `{"version":3,"files":{},"git_dirs":["/.git"]}`, "not a path inside"},
+		{"unclean", `{"version":3,"files":{},"git_dirs":["a//.git"]}`, "not a path inside"},
+		{"duplicate", `{"version":3,"files":{},"git_dirs":[".git",".git"]}`, "not sorted and unique"},
+		{"unsorted", `{"version":3,"files":{},"git_dirs":["b/.git","a/.git"]}`, "not sorted and unique"},
+		{"case alias", `{"version":3,"files":{},"Git_Dirs":[".git"]}`, "parsing manifest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseManifest([]byte(tc.body))
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -500,7 +528,7 @@ func TestParseManifestRejectsSymlinkEntriesAtVersion1(t *testing.T) {
 	if _, err := parseManifest(data); err == nil {
 		t.Fatal("expected version 1 manifest with a symlink entry to be rejected")
 	}
-	data = []byte(`{"version":3,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","files":{},"excludes":null}`)
+	data = []byte(`{"version":4,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","files":{},"excludes":null}`)
 	if _, err := parseManifest(data); err == nil {
 		t.Fatal("expected unknown version to be rejected")
 	}

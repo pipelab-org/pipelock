@@ -17,6 +17,19 @@ import (
 // the counter's label set stays bounded.
 const killSwitchEgressEndpoint = "egress"
 
+func killSwitchIngressEndpoint(handler http.Handler, r *http.Request, forwarded bool) string {
+	if forwarded || r.Method == http.MethodConnect {
+		return killSwitchEgressEndpoint
+	}
+	if mux, ok := handler.(*http.ServeMux); ok {
+		_, pattern := mux.Handler(r)
+		if pattern != "" {
+			return pattern
+		}
+	}
+	return "unmatched"
+}
+
 var errConnectKillSwitch = errors.New("kill switch closed CONNECT tunnel")
 
 func (p *Proxy) forwardKillSwitchDecision(r *http.Request) killswitch.Decision {

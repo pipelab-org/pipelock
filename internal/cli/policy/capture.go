@@ -55,7 +55,7 @@ Examples:
 	cmd.Flags().BoolVar(&sign, "sign", false, "sign checkpoints with Ed25519 key")
 	cmd.Flags().BoolVar(&redact, "redact", false, "DLP-redact payloads before writing")
 	cmd.Flags().BoolVar(&rawEscrow, "raw-escrow", false, "encrypt exact payloads into sidecar files")
-	cmd.Flags().StringVar(&escrowPublicKey, "escrow-public-key", "", "X25519 hex public key for sidecar encryption")
+	cmd.Flags().StringVar(&escrowPublicKey, "escrow-public-key", "", "escrow public key (64-hex X25519 or mlkem1024p384:HEX) for sidecar encryption")
 	cmd.Flags().IntVar(&checkpointInterval, "checkpoint-interval", 0, "checkpoint every N entries (0 = recorder default)")
 	cmd.Flags().IntVar(&retentionDays, "retention-days", 0, "delete session files older than N days (0 = no limit)")
 	cmd.Flags().IntVar(&maxEntriesPerFile, "max-entries-per-file", 0, "rotate to a new file after N entries (0 = recorder default)")

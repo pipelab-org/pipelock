@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
@@ -180,7 +181,7 @@ func TestHTTPProxyEgressEvidenceRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(reg.All()); got != 24 {
+	if got := len(reg.All()); got != 26 {
 		t.Fatalf("got %d classification sites", got)
 	}
 	for _, s := range reg.All() {
@@ -1471,6 +1472,24 @@ func TestHTTPProxyEgressEvidenceStalePolicyClosesConnection(t *testing.T) {
 }
 
 func TestHTTPProxyEgressEvidenceHandlerWiringSites(t *testing.T) {
+	t.Run("forward_method", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+			addMethodMarkerPattern(cfg)
+			enableInboundEnvelopeVerificationForTest(t, cfg)
+		})
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		req := httptest.NewRequestWithContext(t.Context(), methodMarker, "http://api.vendor.example/", nil)
+		w := httptest.NewRecorder()
+		p.handleForwardHTTP(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.DLPMatch) {
+			t.Fatalf("forward method status=%d %s", w.Code, w.Body)
+		}
+		d := httpDecisions(t, run, dir, 1)[0]
+		if d.SiteID != "forward.upstream_request.envelope.original.method" || d.FindingDisposition != egressevidence.FindingBlock {
+			t.Fatalf("forward method decision = %+v", d)
+		}
+	})
+
 	t.Run("forward_url_and_a2a_headers", func(t *testing.T) {
 		p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
 			cfg.A2AScanning.Enabled = true

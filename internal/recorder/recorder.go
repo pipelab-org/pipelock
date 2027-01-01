@@ -28,14 +28,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/crypto/nacl/box"
-
 	"github.com/luckyPipewrench/pipelock/internal/directorysync"
+	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 var recorderCreateWritabilityProbe = os.CreateTemp
@@ -50,9 +48,6 @@ const (
 	dirPermissions = 0o750
 	// filePermissions is the permission mode for evidence files.
 	filePermissions = 0o600
-
-	// x25519KeySize is the expected size of an X25519 public key in bytes.
-	x25519KeySize = 32
 
 	// escrowNameTokenBytes keeps collision retries astronomically unlikely while
 	// os.O_EXCL remains the authoritative no-overwrite guard.
@@ -187,7 +182,7 @@ type Recorder struct {
 	// holds its inspection slot, so a test can make scans slow.
 	contentScanHold atomic.Pointer[func()]
 	privKey         ed25519.PrivateKey
-	escrowPub       *[x25519KeySize]byte
+	escrowPub       *escrow.PublicKey
 	observer        EntryObserver
 	metrics         MetricsSink
 
@@ -416,20 +411,11 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 	}
 	r.durableCond = sync.NewCond(&r.mu)
 
-	if cfg.RawEscrow && cfg.EscrowPublicKey != "" {
-		keyBytes, err := hex.DecodeString(cfg.EscrowPublicKey)
+	if cfg.RawEscrow {
+		r.escrowPub, err = escrow.ParsePublicKey(cfg.EscrowPublicKey)
 		if err != nil {
-			return nil, fmt.Errorf("decoding escrow public key: %w", err)
-		}
-		if len(keyBytes) != x25519KeySize {
-			return nil, fmt.Errorf("escrow public key must be %d bytes, got %d", x25519KeySize, len(keyBytes))
-		}
-		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
 			return nil, fmt.Errorf("invalid escrow public key: %w", err)
 		}
-		var pub [x25519KeySize]byte
-		copy(pub[:], keyBytes)
-		r.escrowPub = &pub
 	}
 
 	r.ceremonyLock = ceremonyLock
@@ -1602,42 +1588,15 @@ func (r *Recorder) attachEscrow(e *Entry, rawJSON []byte) error {
 	return nil
 }
 
-// writeEscrow encrypts raw detail JSON with X25519 NaCl box and writes to sidecar.
+// writeEscrow binds the final exclusive basename before encrypting the sidecar.
 func (r *Recorder) writeEscrow(rawJSON []byte) (string, error) {
-	if r.escrowPub == nil {
-		return "", fmt.Errorf("escrow public key is not configured")
-	}
-	if err := signing.ValidateX25519PublicKey(r.escrowPub[:]); err != nil {
-		return "", fmt.Errorf("invalid escrow public key: %w", err)
-	}
-
-	ephPub, ephPriv, err := box.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generating ephemeral key: %w", err)
-	}
-
-	var nonce [24]byte
-	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
-		return "", fmt.Errorf("generating nonce: %w", err)
-	}
-
-	// NaCl box: encrypt with ephemeral private + recipient public
-	sealed := box.Seal(nonce[:], rawJSON, &nonce, r.escrowPub, ephPriv)
-
-	// Prepend ephemeral public key so recipient can decrypt
-	payload := make([]byte, 0, x25519KeySize+len(sealed))
-	payload = append(payload, ephPub[:]...)
-	payload = append(payload, sealed...)
-
-	return r.writeEscrowPayload(payload)
-}
-
-func (r *Recorder) writeEscrowPayload(payload []byte) (string, error) {
-	return r.writeEscrowPayloadWithReader(payload, rand.Reader)
-}
-
-func (r *Recorder) writeEscrowPayloadWithReader(payload []byte, tokenReader io.Reader) (string, error) {
-	return r.writeEscrowPayloadWithReaderAndWriter(payload, tokenReader, writeEscrowFile)
+	return r.writeEscrowPayloadWithReaderAndWriter(rawJSON, rand.Reader, func(file *os.File, detail []byte, mode os.FileMode) error {
+		payload, err := r.escrowPub.Seal(escrow.Binding{Kind: escrow.RecorderRaw, Ref: filepath.Base(file.Name())}, detail)
+		if err != nil {
+			return fmt.Errorf("encrypting raw escrow: %w", err)
+		}
+		return writeEscrowFile(file, payload, mode)
+	})
 }
 
 func (r *Recorder) escrowName(token string) string {

@@ -36,20 +36,21 @@ const (
 )
 
 type shadowFlags struct {
-	contractPath  string
-	contractKey   string
-	allowUnsigned bool
-	configPath    string
-	sessionsDir   string
-	agent         string
-	duration      time.Duration
-	outPath       string
-	outJSONPath   string
-	recorderDir   string
-	escrowKeyHex  string
-	keystore      string
-	receiptKey    string
-	deterministic bool
+	contractPath   string
+	contractKey    string
+	allowUnsigned  bool
+	configPath     string
+	sessionsDir    string
+	agent          string
+	duration       time.Duration
+	outPath        string
+	outJSONPath    string
+	recorderDir    string
+	escrowKeyHex   string
+	escrowKeyFiles []string
+	keystore       string
+	receiptKey     string
+	deterministic  bool
 }
 
 func shadowCmd() *cobra.Command {
@@ -80,7 +81,8 @@ provide --agent and configure learn.capture_dir; the command reads
 	cmd.Flags().StringVar(&flags.outPath, "out", "", "markdown report output path; empty writes markdown to stdout")
 	cmd.Flags().StringVar(&flags.outJSONPath, "out-json", "", "JSON report output path")
 	cmd.Flags().StringVar(&flags.recorderDir, "recorder-dir", "", "recorder directory for signed shadow_delta receipts")
-	cmd.Flags().StringVar(&flags.escrowKeyHex, "escrow-private-key", "", "X25519 hex private key for sidecar decryption")
+	cmd.Flags().StringVar(&flags.escrowKeyHex, "escrow-private-key", "", "inline legacy or hybrid escrow private key (prefer --escrow-private-key-file)")
+	cmd.Flags().StringArrayVar(&flags.escrowKeyFiles, "escrow-private-key-file", nil, "read an escrow private key from a file; repeat for mixed legacy and hybrid sidecars")
 	cmd.Flags().StringVar(&flags.keystore, "keystore", "", "keystore directory for receipt signing")
 	cmd.Flags().StringVar(&flags.receiptKey, "receipt-key-agent", defaultReceiptKeyAgent, "keystore agent name for receipt signing")
 	cmd.Flags().BoolVar(&flags.deterministic, "deterministic", false, "use deterministic fixtures for reproducible reports")
@@ -128,6 +130,7 @@ func runShadow(cmd *cobra.Command, flags shadowFlags) error {
 	}
 	protected := cliutil.ExistingFileLabels("--contract", []string{contractPath})
 	maps.Copy(protected, cliutil.ExistingFileLabels("--config", []string{flags.configPath}))
+	maps.Copy(protected, cliutil.ExistingFileLabels("--escrow-private-key-file", flags.escrowKeyFiles))
 	if flags.recorderDir != "" {
 		// emitShadowReceipts appends the first signed receipt to this shard
 		// after writeShadowReports. A report path that names it mixes the
@@ -188,14 +191,14 @@ func runShadow(cmd *cobra.Command, flags shadowFlags) error {
 	if err != nil {
 		return err
 	}
-	escrow, err := decodeOptionalHex(flags.escrowKeyHex)
+	keys, err := cliutil.ReadEscrowKeys(strings.TrimSpace(flags.escrowKeyHex), flags.escrowKeyFiles)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: --escrow-private-key or --escrow-private-key-file: %w", errCompileInput, err)
 	}
 	records, _, _, _, err := capture.LoadAndReplayWithOptions(cfg, sessionsDir, capture.ReplayOptions{
-		EscrowPrivateKey: escrow,
-		Contract:         &env.Body,
-		SessionFilter:    shadowSessionFilter(flags),
+		EscrowKeys:    keys,
+		Contract:      &env.Body,
+		SessionFilter: shadowSessionFilter(flags),
 	})
 	if err != nil {
 		return fmt.Errorf("learn shadow: replay captures: %w", err)
