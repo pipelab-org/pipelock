@@ -494,7 +494,12 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
         # Keep reusable-scan.yml free of Pipelock SemVer pins so private off-main
         # security releases never need to touch .github/workflows/ (which breaks
         # floating-tag updates under GITHUB_TOKEN without workflows permission).
-        third_party_uses = re.compile(r"^\s*-?\s*uses:\s*(?!(?:luckyPipewrench|pipelab-org)/pipelock\b)")
+        # Only a standalone third-party `uses: owner/action@ref` (optionally with
+        # a single trailing `# vX.Y.Z` tag comment) may carry a third-party version.
+        third_party_uses = re.compile(
+            r"^\s*-?\s*uses:\s*['\"]?(?!(?:luckyPipewrench|pipelab-org)/pipelock\b)"
+            r"[^\s#'\"]+['\"]?(?:\s+#\s*v?[0-9]+\.[0-9]+(?:\.[0-9]+)?)?\s*$"
+        )
         for number, line in enumerate(original.splitlines(), start=1):
             if third_party_uses.match(line):
                 continue
@@ -504,34 +509,60 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 f"{relative}:{number} should not pin a per-release version: {line}",
             )
 
-        bumped, count = re.subn(r"(uses: actions/checkout@[^\n]+# v)[0-9.]+", r"\g<1>99.98.97", original)
+        bumped, count = re.subn(
+            r"(uses:\s*actions/checkout@)[0-9a-fA-F]{40}(\s+#\s*v)[0-9.]+",
+            r"\g<1>" + ("a" * 40) + r"\g<2>99.98.97",
+            original,
+        )
         self.assertEqual(count, 1)
-        workflow.write_text(bumped, encoding="utf-8")
 
-        # Passes unmodified across different target release versions.
-        for version in ("3.6.0", "9.9.9"):
-            with self.subTest(version=version):
-                (self.root / "release/version.txt").write_text(version, encoding="utf-8")
-                write_tree(
-                    self.root,
-                    current=CURRENT.replace("3.6.0", version),
-                    health=f'  "version": "v{version}",\n',
-                )
-                (self.root / "release/version.txt").write_text(version, encoding="utf-8")
-                self.assertEqual(check_inventory(self.root), [])
+        # Passes unmodified across both the shipped workflow and a simulated Renovate
+        # SHA+tag bump, for different target release versions.
+        for label, content in (("original", original), ("renovate-bumped", bumped)):
+            workflow.write_text(content, encoding="utf-8")
+            for version in ("3.6.0", "9.9.9"):
+                with self.subTest(workflow=label, version=version):
+                    write_tree(
+                        self.root,
+                        current=CURRENT.replace("3.6.0", version),
+                        health=f'  "version": "v{version}",\n',
+                    )
+                    (self.root / "release/version.txt").write_text(version, encoding="utf-8")
+                    self.assertEqual(check_inventory(self.root), [])
 
-        # Re-introducing a stale Pipelock tag or action version comment still fails closed.
-        for snippet in (
-            bumped.replace("@<release-tag>", "@v3.5.0"),
-            re.sub(
-                r"(uses:\s*pipelab-org/pipelock@[0-9a-fA-F]{40}\s+#\s*).*",
-                r"\g<1>v3.5.0",
-                bumped,
-                count=1,
+        # Clean quoted Pipelock action scalar stays allowed.
+        pipelock_uses_re = re.compile(
+            r"(uses:\s*)['\"]?(pipelab-org/pipelock@[0-9a-fA-F]{40})['\"]?(\s+#\s*).*"
+        )
+        quoted_clean, count = pipelock_uses_re.subn(
+            r'\g<1>"\g<2>"\g<3>pinned action source snapshot',
+            original,
+            count=1,
+        )
+        self.assertEqual(count, 1)
+        workflow.write_text(quoted_clean, encoding="utf-8")
+        self.assertEqual(check_inventory(self.root), [])
+
+        # Re-introducing a stale Pipelock tag or action version comment (unquoted or
+        # YAML-quoted) still fails closed.
+        stale_cases = (
+            ("unquoted-tag", original.replace("@<release-tag>", "@v3.5.0")),
+            (
+                "quoted-tag",
+                re.sub(
+                    r"(uses:\s*)(pipelab-org/pipelock/\.github/workflows/reusable-scan\.yml)@<release-tag>",
+                    r'\g<1>"\g<2>@v3.5.0"',
+                    original,
+                    count=1,
+                ),
             ),
-        ):
-            with self.subTest(snippet=snippet[:80]):
-                self.assertNotEqual(snippet, bumped)
+            ("unquoted-comment", pipelock_uses_re.sub(r"\g<1>\g<2>\g<3>v3.5.0", original, count=1)),
+            ("single-quoted-comment", pipelock_uses_re.sub(r"\g<1>'\g<2>'\g<3>v3.5.0", original, count=1)),
+            ("double-quoted-comment", pipelock_uses_re.sub(r'\g<1>"\g<2>"\g<3>v3.5.0', original, count=1)),
+        )
+        for case, snippet in stale_cases:
+            with self.subTest(case=case):
+                self.assertNotEqual(snippet, original)
                 workflow.write_text(snippet, encoding="utf-8")
                 issues = check_inventory(self.root)
                 self.assertTrue(any(relative in issue for issue in issues), issues)

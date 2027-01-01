@@ -58,7 +58,7 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "GitHub Action tag",
-        re.compile(r"uses:\s*(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s]+)?@(?P<version>v?[0-9][^\s`\"']*)"),
+        re.compile(r"uses:\s*['\"]?(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s'\"]+)?@(?P<version>v?[0-9][^\s`\"']*)"),
     ),
     (
         "release archive URL",
@@ -75,8 +75,8 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "GitHub Action version comment",
         re.compile(
-            r"uses:\s*(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s]+)?@"
-            r"[0-9a-fA-F]{40}\s+#\s*(?P<version>v?[^\s]+)"
+            r"uses:\s*['\"]?(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s'\"]+)?@"
+            r"[0-9a-fA-F]{40}['\"]?\s+#\s*(?P<version>v?[^\s]+)"
         ),
     ),
 )
