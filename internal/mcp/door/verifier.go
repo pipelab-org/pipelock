@@ -30,6 +30,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 )
 
+// maxClockSkew bounds positive clock drift accepted on cross-host iat/nbf
+// token timestamps. Expiry (exp) stays strict so skew never extends a token
+// past its end of life.
+const maxClockSkew = 15 * time.Second
+
 // Options supplies the pinned configuration and the existing protected dial path.
 type Options struct {
 	Config      config.MCPDoor
@@ -150,7 +155,8 @@ func (v *Verifier) WriteMetadata(w http.ResponseWriter) {
 		Resource               string   `json:"resource"`
 		AuthorizationServers   []string `json:"authorization_servers"`
 		BearerMethodsSupported []string `json:"bearer_methods_supported"`
-	}{v.cfg.Audience, []string{v.cfg.Issuer}, []string{"header"}})
+		ScopesSupported        []string `json:"scopes_supported,omitempty"`
+	}{v.cfg.Audience, []string{v.cfg.Issuer}, []string{"header"}, v.cfg.RequiredScopes})
 }
 
 func resolveAdmissionError(err error) *AdmissionError {
@@ -229,11 +235,13 @@ func (v *Verifier) Verify(r *http.Request) (Identity, error) {
 		(claims.Issuer != "" && claims.Issuer != v.cfg.Issuer) {
 		return Identity{}, invalidToken()
 	}
-	if claims.NotBefore != nil && now.Before(claims.NotBefore.Time()) {
-		return Identity{}, invalidToken()
-	}
-	if claims.IssuedAt != nil && now.Before(claims.IssuedAt.Time()) {
-		return Identity{}, invalidToken()
+	// Skew admits a slightly future nbf/iat, so ordering against exp is no
+	// longer implied by the clock: refuse an empty validity window outright.
+	maxIssued := now.Add(maxClockSkew)
+	for _, start := range []*jwt.NumericDate{claims.NotBefore, claims.IssuedAt} {
+		if start != nil && (maxIssued.Before(start.Time()) || !claims.Expiry.Time().After(start.Time())) {
+			return Identity{}, invalidToken()
+		}
 	}
 	if len(v.cfg.RequiredScopes) > 0 && claims.Scope == nil {
 		return Identity{}, invalidToken()
