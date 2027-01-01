@@ -1050,6 +1050,36 @@ func TestSectionsAnchoredMatchesInsideTokenDecodes(t *testing.T) {
 	})
 }
 
+func TestSectionsBoundedLineEnd(t *testing.T) {
+	s := cleanMemoScanner(t, func(c *config.Config) {
+		on := true
+		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+		c.ResponseScanning.Enabled = true
+		c.ResponseScanning.Patterns = []config.ResponseScanPattern{
+			{Name: "BoundedEnd", Regex: `(?im).*override_end.{0,40}$`},
+		}
+	})
+	base := sectionProse(sectionRandom(42), 200<<10)
+	_, sections := sectionsOf(base, sectionContextBytes)
+	end := sections[0].end
+	b := []byte(base)
+	for i := end; i < end+50; i++ {
+		if b[i] == '\n' {
+			b[i] = 'a'
+		}
+	}
+	copy(b[end-len("override_end"):end], "override_end")
+	b[end], b[end+1] = ' ', 'z'
+	if got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), string(b)); !got.Clean {
+		t.Fatalf("section cut counted as line end: %+v", got.Matches)
+	}
+	b[end+1] = '\n'
+	got := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), string(b))
+	if !slices.ContainsFunc(got.Matches, func(m ResponseMatch) bool { return m.PatternName == "BoundedEnd" }) {
+		t.Fatal("missed real line end")
+	}
+}
+
 func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 	const alphabet = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
 	t.Run("anchored DLP inside cut deflated ZIP survives dropCutDLPAnchors", func(t *testing.T) {

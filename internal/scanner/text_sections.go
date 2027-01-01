@@ -1053,52 +1053,19 @@ func anchoredRuleNames(sets ...[]*compiledPattern) (map[string]bool, string) {
 			names = make(map[string]bool)
 		}
 		names[p.name] = true
-		// The marker is ASCII, so count characters, not UTF-8 bytes.
-		// A later unbounded tail makes the whole-pattern width unknown;
-		// the bounded prefix still has to be longer than the marker.
-		if w, ok := markerFixedWidth(tree); ok {
-			width = max(width, w)
+		// Count only bounded parts, on either side of an unbounded run.
+		// A trailing .* must not discard a bounded prefix, or vice versa.
+		// The marker is ASCII, so each character costs one byte.
+		w, ok := responseRegexpWidthWith(tree, 1, func(*syntax.Regexp) (responseWindowWidth, bool) {
+			return responseWindowWidth{}, true
+		})
+		if !ok {
+			width = responseWindowMaxWidth
+		} else {
+			width = max(width, w.fixed)
 		}
 	}
 	return names, strings.Repeat("x~", width/2) + "x"
-}
-
-// markerFixedWidth is the bounded ASCII width of an anchored expression.
-// responseRegexpWidthForBytes gives up when a tail has no finite bound.
-// The width of the prefix before that tail is still known. A consumer that
-// can match every marker character with no finite bound, such as a dot star,
-// has no width; lengthening the marker cannot get past it.
-func markerFixedWidth(tree *syntax.Regexp) (int, bool) {
-	if w, ok := responseRegexpWidthForBytes(tree, 1); ok {
-		return w.fixed, true
-	}
-	switch tree.Op {
-	case syntax.OpConcat:
-		width := 0
-		for _, sub := range tree.Sub {
-			w, ok := markerFixedWidth(sub)
-			width += w
-			if !ok {
-				return width, width > 0
-			}
-		}
-		return width, true
-	case syntax.OpAlternate:
-		width := 0
-		known := false
-		for _, sub := range tree.Sub {
-			w, ok := markerFixedWidth(sub)
-			if ok {
-				known = true
-				width = max(width, w)
-			}
-		}
-		return width, known
-	case syntax.OpCapture, syntax.OpQuest:
-		return markerFixedWidth(tree.Sub[0])
-	default:
-		return 0, false
-	}
 }
 
 // noFindings is shared by all results without one.
