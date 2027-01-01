@@ -91,10 +91,10 @@ def _parse_pipelock_version_value(rest: str) -> tuple[str | None, str | None]:
     if not stripped or stripped.startswith("#"):
         return None, None
     if stripped[0] == "'":
-        match = re.fullmatch(r"'([^']*)'(?:[ \t]+(?:#.*)?)?", stripped)
+        match = re.fullmatch(r"'((?:[^']|'')*)'(?:[ \t]+(?:#.*)?)?", stripped)
         if match is None:
             return None, f"malformed quoted value {stripped!r}"
-        return match.group(1), None
+        return match.group(1).replace("''", "'"), None
     if stripped[0] == '"':
         match = re.fullmatch(r'"([^"\\]*)"(?:[ \t]+(?:#.*)?)?', stripped)
         if match is None:
@@ -104,7 +104,9 @@ def _parse_pipelock_version_value(rest: str) -> tuple[str | None, str | None]:
     return value, None
 
 
-PIPELOCK_VERSION_PLACEHOLDER = re.compile(r"(?:\$\{\{[^{}]+\}\}|<[^<>\s]+>)")
+PIPELOCK_VERSION_PLACEHOLDER = re.compile(
+    r"(?:\$\{\{(?:(?!\}\}).)*(?!\}\})\S(?:(?!\}\}).)*\}\}|<[^<>\s]+>)"
+)
 
 HEALTH_VERSION = re.compile(
     r'"version"\s*:\s*"(?P<version>[^"\s]+)"'

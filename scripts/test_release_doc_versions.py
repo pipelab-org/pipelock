@@ -540,15 +540,21 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
             count=1,
         )
         self.assertEqual(count, 1)
-        workflow.write_text(
-            quoted_clean.replace(
-                "@<release-tag>\n",
-                "@<release-tag>\n#       with:\n#         pipelock-version: 'latest'\n",
-                1,
-            ),
-            encoding="utf-8",
-        )
-        self.assertEqual(check_inventory(self.root), [])
+        for clean_pv in (
+            "'latest'",
+            "${{ format('{0}', inputs.pipelock-version) }}",
+            "'${{ inputs.pipelock-version || ''latest'' }}'",
+        ):
+            with self.subTest(clean_pv=clean_pv):
+                workflow.write_text(
+                    quoted_clean.replace(
+                        "@<release-tag>\n",
+                        f"@<release-tag>\n#       with:\n#         pipelock-version: {clean_pv}\n",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(check_inventory(self.root), [])
 
         # Re-introducing a stale Pipelock tag, action version comment, or
         # `pipelock-version` pin (unquoted or YAML-quoted) still fails closed.
@@ -659,6 +665,14 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 original.replace(
                     "@<release-tag>\n",
                     "@<release-tag>\n#       with:\n#         pipelock-version: ${{ inputs.a }} trailing ${{ inputs.b }}\n",
+                    1,
+                ),
+            ),
+            (
+                "malformed-pipelock-version-empty-expression",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with:\n#         pipelock-version: ${{ }}\n",
                     1,
                 ),
             ),
