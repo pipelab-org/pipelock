@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -64,7 +65,7 @@ func TestReadVerifierFileUnixInputTypes(t *testing.T) {
 		}
 	})
 	t.Run("socket", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "artifact")
+		path := testsocket.Path(t, "artifact")
 		listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 		if err != nil {
 			t.Fatal(err)

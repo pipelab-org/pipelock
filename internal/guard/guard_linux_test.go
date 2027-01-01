@@ -23,6 +23,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/guard"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // childEnv marks a re-executed test binary that should perform an enforcement
@@ -415,8 +416,7 @@ func TestPrepare_MissingReadPathIsWithheld(t *testing.T) {
 // TestPrepare_RefusesNonRegularObjects proves the descriptor-level type check
 // fires. A socket declared as a writable file must not be granted.
 func TestPrepare_RefusesNonRegularObjects(t *testing.T) {
-	root := t.TempDir()
-	sockPath := filepath.Join(root, "agent.sock")
+	sockPath := testsocket.Path(t, "agent.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
 	if err != nil {
 		t.Skipf("cannot create unix socket: %v", err)

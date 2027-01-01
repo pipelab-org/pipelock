@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -179,7 +180,7 @@ func TestViewCommandControlSendsRequestedMode(t *testing.T) {
 }
 
 func TestContainViewControlDialFailure(t *testing.T) {
-	root := t.TempDir()
+	root := testsocket.Dir(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	deps := realViewDeps(viewSignalWriter{lines: make(chan string, 4)}, viewSignalWriter{lines: make(chan string, 4)})
@@ -218,7 +219,7 @@ func TestContainViewControlDialFailure(t *testing.T) {
 func TestContainViewRelayAndBusy(t *testing.T) {
 	for _, tc := range []struct{ mode, response string }{{"view", "ok\n"}, {"control", "busy\n"}} {
 		t.Run(tc.mode, func(t *testing.T) {
-			root := t.TempDir()
+			root := testsocket.Dir(t)
 			controlPath := filepath.Join(root, "control.sock")
 			localPath := filepath.Join(root, "view.sock")
 			control, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", controlPath)
@@ -299,7 +300,7 @@ func TestContainViewRelayAndBusy(t *testing.T) {
 }
 
 func TestContainViewRejectsWrongLocalPeer(t *testing.T) {
-	root := t.TempDir()
+	root := testsocket.Dir(t)
 	path := filepath.Join(root, "view.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -340,7 +341,7 @@ func TestContainViewRejectsWrongLocalPeer(t *testing.T) {
 }
 
 func TestContainViewStaleSocketAndSymlink(t *testing.T) {
-	root := t.TempDir()
+	root := testsocket.Dir(t)
 	path := filepath.Join(root, "view.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
@@ -489,7 +490,7 @@ func TestContainViewReportsTerminalAndAcceptFailures(t *testing.T) {
 }
 
 func TestContainViewRefusesUnsafePathsAndReportsOutputFailure(t *testing.T) {
-	root := t.TempDir()
+	root := testsocket.Dir(t)
 	for _, tc := range []struct{ name, path, mode, want string }{
 		{"relative path", "view.sock", "view", "clean and absolute"},
 		{"unclean path", root + "/../view.sock", "view", "clean and absolute"},
@@ -514,7 +515,7 @@ func TestContainViewRefusesUnsafePathsAndReportsOutputFailure(t *testing.T) {
 }
 
 func TestContainViewCancellationClosesActiveBridge(t *testing.T) {
-	root := t.TempDir()
+	root := testsocket.Dir(t)
 	localPath := filepath.Join(root, "view.sock")
 	controlPath := filepath.Join(root, "control.sock")
 	control, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", controlPath)

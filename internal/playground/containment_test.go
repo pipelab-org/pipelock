@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/playground"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 )
 
 // --------------------------------------------------------------------------
@@ -239,7 +240,7 @@ func TestLocalEscapeProbe_DeviceTargets(t *testing.T) {
 
 func TestLocalEscapeProbe_MissingUnixSocket(t *testing.T) {
 	t.Parallel()
-	result := playground.ProbeLocalEscape(t.Context(), "unix:"+filepath.Join(t.TempDir(), "missing.sock"))
+	result := playground.ProbeLocalEscape(t.Context(), "unix:"+testsocket.Path(t, "missing.sock"))
 	if result.Open || result.Blocked || !result.Absent {
 		t.Fatalf("missing unix socket should be absent: %+v", result)
 	}

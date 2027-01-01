@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -51,17 +51,7 @@ func newNotifySocket(t *testing.T) <-chan string {
 // with EINVAL, so fall back to a short directory under /tmp in that case.
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	const sunPathBudget = 100
-	dir := t.TempDir()
-	if len(filepath.Join(dir, "notify.sock")) <= sunPathBudget {
-		return dir
-	}
-	short, err := os.MkdirTemp("/tmp", "plk-sdn-")
-	if err != nil {
-		t.Fatalf("mkdir short socket dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(short) })
-	return short
+	return testsocket.Dir(t)
 }
 
 func receiveNotify(t *testing.T, messages <-chan string) string {
@@ -149,7 +139,7 @@ func TestSDNotify(t *testing.T) {
 	})
 
 	t.Run("unreachable socket is bounded", func(t *testing.T) {
-		t.Setenv("NOTIFY_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+		t.Setenv("NOTIFY_SOCKET", testsocket.Path(t, "missing.sock"))
 		done := make(chan error, 1)
 		go func() {
 			_, err := sdNotify("READY=1")

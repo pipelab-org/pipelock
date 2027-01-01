@@ -15,19 +15,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testsocket"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // shortTempDir creates a temp dir with a short path to avoid exceeding
-// the Unix socket path limit (104 bytes on macOS).
+// the Unix socket path limit (104 bytes on macOS, 108 on Linux).
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "plsb-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsocket.Dir(t)
 }
 
 func TestBridgeProxy_ForwardsToUnixSocket(t *testing.T) {
