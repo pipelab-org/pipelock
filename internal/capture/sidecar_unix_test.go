@@ -44,6 +44,15 @@ func TestWriteNewSidecarFailureRemovesOnlyTheCreatedFile(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.v") // #nosec G204,G702 -- controlled re-exec of this test binary.
 	cmd.Env = append(withoutEnvPrefix(os.Environ(), sidecarFsizeChildEnv+"="), sidecarFsizeChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
+
+	var after unix.Rlimit
+	if rlimErr := unix.Getrlimit(unix.RLIMIT_FSIZE, &after); rlimErr != nil {
+		t.Fatalf("Getrlimit after child: %v", rlimErr)
+	}
+	if after != before {
+		t.Fatalf("parent RLIMIT_FSIZE changed from %+v to %+v", before, after)
+	}
+
 	if err != nil {
 		t.Fatalf("file-size-limited child test failed: %v\n%s", err, out)
 	}
@@ -52,14 +61,6 @@ func TestWriteNewSidecarFailureRemovesOnlyTheCreatedFile(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatalf("file-size-limited child did not execute %s:\n%s", t.Name(), out)
-	}
-
-	var after unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &after); err != nil {
-		t.Fatalf("Getrlimit after child: %v", err)
-	}
-	if after != before {
-		t.Fatalf("parent RLIMIT_FSIZE changed from %+v to %+v", before, after)
 	}
 }
 

@@ -56,22 +56,20 @@ func TestBundleDiskWriteFailure(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.v") // #nosec G204,G702 -- controlled re-exec of this test binary.
 	cmd.Env = append(withoutEnvPrefix(os.Environ(), bundleFsizeChildEnv+"="), bundleFsizeChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("file-size-limited child test failed: %v\n%s", err, out)
-	}
-	if strings.Contains(string(out), "--- SKIP: "+t.Name()) {
-		t.Skipf("file-size-limited child skipped: %s", strings.TrimSpace(string(out)))
-	}
-	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
-		t.Fatalf("file-size-limited child did not execute %s:\n%s", t.Name(), out)
-	}
 
 	var after syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &after); err != nil {
-		t.Fatalf("Getrlimit after child: %v", err)
+	if rlimErr := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &after); rlimErr != nil {
+		t.Fatalf("Getrlimit after child: %v", rlimErr)
 	}
 	if after != before {
 		t.Fatalf("parent RLIMIT_FSIZE changed from %+v to %+v", before, after)
+	}
+
+	if err != nil {
+		t.Fatalf("file-size-limited child test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("file-size-limited child did not execute %s:\n%s", t.Name(), out)
 	}
 }
 
@@ -95,7 +93,7 @@ func runBundleDiskWriteFailureUnderZeroFileSizeLimit(t *testing.T) {
 	limited := original
 	limited.Cur = 0
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited); err != nil {
-		t.Skipf("cannot set file-size limit: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &original); err != nil {
@@ -127,9 +125,6 @@ func TestBundleDiskWriteFailureDoesNotBreakTestLog(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("testlog regression run failed: %v\n%s", err, out)
-	}
-	if strings.Contains(string(out), "--- SKIP: "+target) {
-		t.Skipf("child skipped: %s", strings.TrimSpace(string(out)))
 	}
 	if !strings.Contains(string(out), "--- PASS: "+target) {
 		t.Fatalf("testlog regression run did not execute %s:\n%s", target, out)
