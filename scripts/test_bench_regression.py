@@ -109,6 +109,9 @@ class OutputTest(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.directory = Path(self.scratch.name)
         self.base, self.cur = self.directory / "base.txt", self.directory / "cur.txt"
+        env_patch = patch.dict(os.environ, {"GOMAXPROCS": "4", "GOFLAGS": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def compare(self, base, cur, **kwargs):
         self.base.write_text(base)
@@ -407,6 +410,20 @@ class PairTest(unittest.TestCase):
             with patch.dict(os.environ, {"GOMAXPROCS": "1"}), patch.object(RUN.subprocess, "run", side_effect=measurement):
                 self.capture()
             self.assertIn((self.cur, pinned_cmd), self.calls)
+
+            # Leading-zero GOMAXPROCS=01 is accepted by Go as 1 CPU.
+            with patch.dict(os.environ, {"GOMAXPROCS": "01"}):
+                self.assertEqual(RUN._command_cpu_list(SAMPLE_COMMAND), [1])
+
+            # Inherited GOFLAGS -skip disables narrowing so user exclusions stay intact.
+            self.assertEqual(
+                RUN.common_candidate_commands(
+                    SAMPLE_COMMAND,
+                    {("github.com/luckyPipewrench/pipelock/internal/scanner", "BenchmarkKeep"): Counter({4: 1})},
+                    goflags="-skip=^BenchmarkKeep$/^hidden$",
+                ),
+                [SAMPLE_COMMAND],
+            )
 
     def test_narrowed_bench_pattern_allows_omitted_baseline_benchmark(self):
         targeted = [arg.replace("-bench=.", "-bench=BenchmarkScan") for arg in COMMAND]

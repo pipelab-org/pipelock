@@ -129,7 +129,7 @@ def _command_cpu_list(command: list[str] | None, goflags: str = "") -> list[int]
             return goflag_cpus
     env_procs = os.environ.get("GOMAXPROCS", "").strip()
     if env_procs:
-        return [1] if env_procs == "1" else None
+        return [1] if env_procs.isdecimal() and int(env_procs) == 1 else None
     try:
         if len(os.sched_getaffinity(0)) == 1:
             return [1]
@@ -348,8 +348,13 @@ def common_candidate_commands(
             ("-bench=", "-count=", "-benchtime=", "-run=", "-tags=")) for arg in flags)
             or any(arg.endswith(".go") for arg in command[2:] if not arg.startswith("-"))):
         return [command]
-    goflag_cpus = _extract_cpu_list(_split_goflags(goflags)) if goflags else None
+    goflag_tokens = _split_goflags(goflags) if goflags else []
+    if goflag_tokens is None:
+        return [command]
+    goflag_cpus = _extract_cpu_list(goflag_tokens)
     if goflag_cpus is not None and len(goflag_cpus) > 1:
+        return [command]
+    if any(tok == "-skip" or tok.startswith("-skip=") for tok in goflag_tokens):
         return [command]
 
     # Preserve the order in which Go ran the baseline packages.
