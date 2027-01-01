@@ -838,6 +838,11 @@ func (s *Scanner) scanDLPSectionOwn(ctx context.Context, whole sectionText, at t
 					return c.scanDLP(confirmCtx, s, full, asText, asCards, opts)
 				})
 			})
+			// A piece is its own string, so an absolute start or end can match
+			// in the middle of the section. The marker cannot stop a class that
+			// consumes it, and this section is not cut again when it is the
+			// whole text. Line anchors stay with the marker check.
+			r = s.dropDisplacedAbsoluteDLP(r, p.start, p.end, len(section))
 			if !limitedByDecoding(r) && len(p.wide) > len(p.text) && len(r.Matches)+len(r.InformationalMatches) > 0 {
 				wStart, wEnd := -1, -1
 				if p.wideStart >= 0 {
@@ -1104,11 +1109,47 @@ func expressionUsesAnchor(re *syntax.Regexp) bool {
 	return slices.ContainsFunc(re.Sub, expressionUsesAnchor)
 }
 
+// A piece can only rule out a match when every way to match requires
+// the same missing document edge. Line boundaries can occur inside a piece.
+type anchorEdge uint8
+
+const (
+	needsStart anchorEdge = 1 << iota
+	needsEnd
+)
+
+func requiredEdges(re *syntax.Regexp) anchorEdge {
+	switch re.Op {
+	case syntax.OpBeginText:
+		return needsStart
+	case syntax.OpEndText:
+		return needsEnd
+	case syntax.OpCapture, syntax.OpPlus, syntax.OpConcat:
+		var edges anchorEdge
+		for _, child := range re.Sub {
+			edges |= requiredEdges(child)
+		}
+		return edges
+	case syntax.OpAlternate:
+		edges := needsStart | needsEnd
+		for _, child := range re.Sub {
+			edges &= requiredEdges(child)
+		}
+		return edges
+	case syntax.OpRepeat:
+		if re.Min > 0 {
+			return requiredEdges(re.Sub[0])
+		}
+	}
+	return 0
+}
+
 // anchoredRuleWidths maps each rule that uses a start/end anchor to the bounded
 // ASCII width needed for its cut marker. Sizing per rule keeps unrelated wide
 // rules from bloating rescans for narrow ones.
-func anchoredRuleWidths(sets ...[]*compiledPattern) map[string]int {
+func anchoredRuleWidths(sets ...[]*compiledPattern) (map[string]int, map[string]anchorEdge) {
 	var widths map[string]int
+	edges := make(map[string]anchorEdge)
 	var unbounded func(*syntax.Regexp) (responseWindowWidth, bool)
 	unbounded = func(sub *syntax.Regexp) (responseWindowWidth, bool) {
 		return responseRegexpWidthWith(sub, 1, unbounded)
@@ -1118,7 +1159,17 @@ func anchoredRuleWidths(sets ...[]*compiledPattern) map[string]int {
 			continue
 		}
 		tree, err := syntax.Parse(p.re.String(), syntax.Perl)
-		if err != nil || !expressionUsesAnchor(tree) {
+		if err != nil {
+			edges[p.name] = 0
+			continue
+		}
+		// Different compiled forms and rules may share the same display name.
+		required := requiredEdges(tree)
+		if previous, ok := edges[p.name]; ok {
+			required &= previous
+		}
+		edges[p.name] = required
+		if !expressionUsesAnchor(tree) {
 			continue
 		}
 		if widths == nil {
@@ -1137,7 +1188,45 @@ func anchoredRuleWidths(sets ...[]*compiledPattern) map[string]int {
 			widths[p.name] = ruleWidth
 		}
 	}
-	return widths
+	return widths, edges
+}
+
+// absoluteAnchorMiss reports that a match of name can only have used an
+// absolute text edge that this piece does not include. A line anchor can still
+// be real, so those rules stay.
+func (s *Scanner) absoluteAnchorMiss(name string, span MatchSpan, missesStart, missesEnd bool) bool {
+	edge := s.anchorEdges[name]
+	return (missesStart && edge&needsStart != 0 || missesEnd && edge&needsEnd != 0) && s.maybeCut(name, span)
+}
+
+func (s *Scanner) dropDisplacedAbsoluteDLP(r TextDLPResult, start, end, docLen int) TextDLPResult {
+	missesStart := start > 0
+	missesEnd := end >= 0 && end < docLen
+	if !missesStart && !missesEnd {
+		return r
+	}
+	drop := func(m TextDLPMatch) bool { return s.absoluteAnchorMiss(m.PatternName, m.span, missesStart, missesEnd) }
+	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
+	r.InformationalMatches = slices.DeleteFunc(slices.Clone(r.InformationalMatches), drop)
+	r.Clean = len(r.Matches) == 0 && !r.Incomplete
+	return r
+}
+
+func (s *Scanner) dropDisplacedAbsoluteWording(r ResponseScanResult, start, end, docLen int) ResponseScanResult {
+	missesStart := start > 0
+	missesEnd := end >= 0 && end < docLen
+	if !missesStart && !missesEnd {
+		return r
+	}
+	drop := func(m ResponseMatch) bool { return s.absoluteAnchorMiss(m.PatternName, m.span, missesStart, missesEnd) }
+	found := len(r.Matches)
+	r.Matches = slices.DeleteFunc(slices.Clone(r.Matches), drop)
+	r.WarnedMatches = slices.DeleteFunc(slices.Clone(r.WarnedMatches), drop)
+	if found > 0 && len(r.Matches) == 0 && !r.Failed() {
+		r.Clean = true
+	}
+	s.setInjectionAssessment(&r, r.Assessment.Status != AssessmentNotAssessed)
+	return r
 }
 
 // cutMarker builds a marker that bounded rules up to width characters cannot
@@ -1526,6 +1615,7 @@ func (s *Scanner) scanInjectionSectionOwn(ctx context.Context, whole sectionText
 				res := s.ScanResponseOutbound(confirmCtx, marked.text)
 				return s.mergeCutCarrierInjection(confirmCtx, res, whole.text, cut)
 			})
+			r = s.dropDisplacedAbsoluteWording(r, p.start, p.end, len(section))
 			limited := isInjectionDecodingLimit(r)
 			if limited {
 				r = foundBeforeLimit(r)

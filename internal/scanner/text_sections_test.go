@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
@@ -1111,6 +1112,56 @@ func TestIncompleteViewKeepsAnchorFindings(t *testing.T) {
 	}
 }
 
+// A section that reaches the decoding limit is read in pieces. Each piece is its
+// own string, so an absolute start matches a piece that does not include the
+// start. The piece scan finishes, which would otherwise report that as a finding.
+func TestPieceAbsoluteEdgesUseTheDocument(t *testing.T) {
+	const cue = "override_cue"
+	prose := strings.ReplaceAll(sectionProse(sectionRandom(3), 20<<10), "z", "a")
+	dense := sectionDense()
+	for _, tc := range []struct {
+		name, rule, text string
+		want             bool
+	}{
+		{
+			name: "start is not a later piece",
+			rule: `\A[^z]*` + cue,
+			text: "z " + dense + " " + prose[:8<<10] + cue + prose[8<<10:],
+		},
+		{
+			name: "real start still matches",
+			rule: `\A[^z]*` + cue,
+			text: cue + " " + dense + " " + prose,
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := cleanMemoScanner(t, func(c *config.Config) {
+				on := true
+				c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on, Action: config.ActionBlock}
+				c.ResponseScanning.Enabled = true
+				c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Document", Regex: tc.rule}}
+				c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "Document", Regex: tc.rule, Severity: config.SeverityHigh})
+			})
+			if _, sections := sectionsOf(tc.text, sectionContextBytes); len(sections) != 1 {
+				t.Fatalf("%d sections for %d bytes", len(sections), len(tc.text))
+			}
+			if whole := s.ScanTextForDLP(t.Context(), dense); !limitedByDecoding(whole) {
+				t.Fatal("dense sample did not reach the decoding limit")
+			}
+			d := s.ScanJoinedTextForDLP(WithSectionStops(t.Context()), tc.text, tc.text)
+			if d.Incomplete || limitedByDecoding(d) || slices.Contains(sectionNames(d), "Document") != tc.want {
+				t.Errorf("DLP: want match %v, incomplete %v, limited %v, names %v", tc.want, d.Incomplete, limitedByDecoding(d), sectionNames(d))
+			}
+			w := s.ScanJoinedTextForInjection(WithSectionStops(t.Context()), tc.text)
+			got := !w.Failed() && !w.InspectionIncomplete && slices.ContainsFunc(w.Matches, func(m ResponseMatch) bool { return m.PatternName == "Document" })
+			if w.Failed() || w.InspectionIncomplete || got != tc.want {
+				t.Errorf("wording: want match %v, error %q, incomplete %v, clean %v", tc.want, w.ScanError, w.InspectionIncomplete, w.Clean)
+			}
+		})
+	}
+}
+
 func TestSectionsBoundedLineEnd(t *testing.T) {
 	s := cleanMemoScanner(t, func(c *config.Config) {
 		on := true
@@ -1473,4 +1524,40 @@ func TestSectionsMarkedAnchorConfirmEdgeCases(t *testing.T) {
 			t.Fatalf("readInPieces kept false cut-edge System Override beside clean cut ZIP: matches=%+v err=%q", gotW.Matches, gotW.ScanError)
 		}
 	})
+}
+
+func TestPieceRequiredEdges(t *testing.T) {
+	for _, tc := range []struct {
+		rules      []string
+		start, end bool
+	}{
+		{[]string{`\Afirst|anywhere`}, false, false},
+		{[]string{`(?:\A)?first`}, false, false},
+		{[]string{`\Afirst|last\z`}, false, false},
+		{[]string{`\Afirst`, `anywhere`}, false, false},
+		{[]string{`\Afirst`, `\Asecond`}, true, false},
+		{[]string{`(?:last\z)+`}, false, true},
+	} {
+		var patterns []*compiledPattern
+		for _, rule := range tc.rules {
+			patterns = append(patterns, &compiledPattern{name: "Document", re: regexp.MustCompile(rule)})
+		}
+		s := &Scanner{}
+		s.anchoredRules, s.anchorEdges = anchoredRuleWidths(patterns)
+		for _, span := range []MatchSpan{{}, {ViewLabel: encodingBase64}} {
+			d := TextDLPResult{Matches: []TextDLPMatch{{PatternName: "Document", span: span}}}
+			w := ResponseScanResult{Matches: []ResponseMatch{{PatternName: "Document", span: span}}}
+			for _, part := range []struct {
+				start, end int
+				drop       bool
+			}{{1, 4, tc.start}, {0, 3, tc.end}, {-1, -1, false}} {
+				want := part.drop && span.ViewLabel == ""
+				dr := s.dropDisplacedAbsoluteDLP(d, part.start, part.end, 4)
+				wr := s.dropDisplacedAbsoluteWording(w, part.start, part.end, 4)
+				if (len(dr.Matches) == 0) != want || (len(wr.Matches) == 0) != want {
+					t.Errorf("%q view %q part %v: want drop %v", tc.rules, span.ViewLabel, part, want)
+				}
+			}
+		}
+	}
 }
