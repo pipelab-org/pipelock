@@ -3,7 +3,11 @@
 
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"net/http"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 // airlockTierNone mirrors config.AirlockTierNone to avoid importing the
 // config package. Transitions from/to "none" must not adjust the gauge.
@@ -71,7 +75,18 @@ func (m *Metrics) RecordAirlockDenial(tier, transport, actionClass string) {
 	if m == nil {
 		return
 	}
-	m.airlockDenials.WithLabelValues(tier, transport, actionClass).Inc()
+	m.airlockDenials.WithLabelValues(tier, transport, normalizeAirlockAction(actionClass)).Inc()
+}
+
+// normalizeAirlockAction bounds the label: HTTP callers pass the request
+// method, which the client chooses.
+func normalizeAirlockAction(actionClass string) string {
+	switch actionClass {
+	case "read", "tools/call", http.MethodConnect, http.MethodTrace:
+		return actionClass
+	default:
+		return normalizeHTTPMethod(actionClass)
+	}
 }
 
 // RecordAirlockDrainCompleted increments the completed drain counter.

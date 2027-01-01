@@ -1231,7 +1231,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 			}
 			redirectWarnCtx := scanner.DLPWarnContextFromCtx(req.Context())
-			redirectWarnCtx.Method = req.Method
+			redirectWarnCtx.Method = recordedRequestMethod(req)
 			redirectWarnCtx.URL = redirectURL
 			redirectWarnCtx.ClientIP = clientIP
 			redirectWarnCtx.RequestID = requestID
@@ -1291,11 +1291,11 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				evidence.sentURLResult(httpRedirectURL, currentScanner, redirectURL, withoutFragment(redirectURL), result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
 			}
 			p.metrics.RecordURLDecisions(redirectTransport, result.Decisions)
-			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 			if issuedRelief && result.Allowed {
 				shard := receiptShardFromContext(req.Context())
 				shard.Transport = redirectTransport
-				if err := p.recordIssuerQueryAllow(currentCfg, redirectAuditCtx, redirectURL, requestID, agentName, req.Method, issuerQueryIssuedRedirect, withReceiptCredentialContext(shard, req.Context())); err != nil {
+				if err := p.recordIssuerQueryAllow(currentCfg, redirectAuditCtx, redirectURL, requestID, agentName, recordedRequestMethod(req), issuerQueryIssuedRedirect, withReceiptCredentialContext(shard, req.Context())); err != nil {
 					if isNativeCapacityStop(err) {
 						return err
 					}
@@ -1305,7 +1305,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					return blockedErr
 				}
 			}
-			if err := p.recordCredentialAudienceAllows(currentCfg, redirectAuditCtx, result.CredentialAudienceAllows, redirectTransport, req.Method, redirectURL, requestID, agentName, withReceiptCredentialContext(receiptShardFromContext(req.Context()), req.Context())); err != nil {
+			if err := p.recordCredentialAudienceAllows(currentCfg, redirectAuditCtx, result.CredentialAudienceAllows, redirectTransport, recordedRequestMethod(req), redirectURL, requestID, agentName, withReceiptCredentialContext(receiptShardFromContext(req.Context()), req.Context())); err != nil {
 				if isNativeCapacityStop(err) {
 					return err
 				}
@@ -1386,7 +1386,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// target, which must satisfy the same repository allowlist as the
 			// admitted request.
 			if gitPush := evaluateGitPushAllowlist(currentCfg.GitProtection, req.Method, req.URL); gitPush.Block {
-				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 				blockedDetail := "redirect from " + originalURL + " blocked: " + gitPush.Reason
 				block, observed := p.refuseGitPushAllowlist(currentCfg, logger, actx, gitPush, blockedDetail)
 				if block {
@@ -1410,7 +1410,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				redirectTaint.Result.Decision = session.PolicyBlock
 			}
 			if redirectTaint.Result.Decision == session.PolicyAsk || redirectTaint.Result.Decision == session.PolicyBlock {
-				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 				logger.LogTaintDecision(actx, audit.TaintDecision{
 					TaintLevel: redirectTaint.Risk.Level.String(), ActionClass: redirectTaint.ActionClass.String(),
 					Sensitivity: redirectTaint.Sensitivity.String(), Authority: redirectTaint.Authority.String(),
@@ -1445,8 +1445,8 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			if redirectSess := redirectAirlockSess; redirectSess != nil {
 				tier := airlockTierForScope(redirectSess, adaptiveScopeForHost(req.URL.Hostname()))
 				if allowed, reason := ClassifyRequestAction(tier, req, redirectTransport, false); !allowed {
-					logger.LogAirlockDeny(redirectSess.key, tier, redirectTransport, req.Method, clientIP, requestID)
-					p.metrics.RecordAirlockDenial(tier, redirectTransport, req.Method)
+					logger.LogAirlockDeny(redirectSess.key, tier, redirectTransport, recordedRequestMethod(req), clientIP, requestID)
+					p.metrics.RecordAirlockDenial(tier, redirectTransport, recordedRequestMethod(req))
 					return newRedirectBlockedRequest("airlock", reason+"; "+airlockBlockDetail(adaptiveAudit{logger, clientIP, requestID}, redirectSess, currentCfg, adaptiveScopeForHost(req.URL.Hostname()), tier))
 				}
 			}
@@ -1456,6 +1456,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			if rpRes := p.applyRequestPolicy(requestPolicyInput{
 				Host:        req.URL.Hostname(),
 				Method:      req.Method,
+				AuditMethod: recordedRequestMethod(req),
 				Config:      currentCfg,
 				Path:        req.URL.EscapedPath(),
 				Query:       req.URL.RawQuery,
@@ -1466,7 +1467,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				Target:      redirectURL,
 				RequestID:   requestID,
 				Agent:       agentName,
-				AuditCtx:    newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName}),
+				AuditCtx:    newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName}),
 				Emit: func(opts receipt.EmitOpts) error {
 					// The outer handler also records the final block on this shard.
 					return p.emitRequestPolicyReceipt(withReceiptConfig(withReceiptShard(opts, receiptShardFromContext(req.Context())), currentCfg))
@@ -1494,7 +1495,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				Transport:       redirectTransport,
 			})
 			if gateErr != nil {
-				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 				logger.LogBlocked(actx, blockLayerContract, "redirect from "+originalURL+" blocked: "+gateErr.Error())
 				return newRedirectBlockedRequest(blockLayerContract, "contract evaluation failed")
 			}
@@ -1503,7 +1504,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				if reason == "" {
 					reason = gate.WinningSource
 				}
-				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 				logger.LogBlocked(actx, blockLayerContract, "redirect from "+originalURL+" blocked: "+reason)
 				return newRedirectBlockedRequest(blockLayerContract, reason)
 			}
@@ -1622,7 +1623,7 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 	clientIP, _ := req.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := req.Context().Value(ctxKeyRequestID).(string)
 	agentName, _ := req.Context().Value(ctxKeyAgent).(string)
-	actx := newHTTPAuditContext(req.Context(), p.logger, httpAuditEvent{Method: req.Method, TargetURL: req.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agentName})
+	actx := newHTTPAuditContext(req.Context(), p.logger, httpAuditEvent{Method: recordedRequestMethod(req), TargetURL: req.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 
 	// 1. Parse the ORIGINAL envelope. Identity fields (Actor,
 	//    ActorAuth, ReceiptID, Taint, TaskID, RequiresReauth)
@@ -5696,9 +5697,11 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 			if d := p.forwardKillSwitchDecision(r); d.Active {
 				recordFrontDoorBlock(r)
 				clientIP, requestID := requestMeta(r)
-				p.logger.LogKillSwitchDeny(schemeHTTP, r.URL.Path, d.Source, d.Message, clientIP, requestID)
-				p.metrics.RecordKillSwitchDenial(schemeHTTP, r.URL.Path)
-				if r.URL.IsAbs() && r.URL.Host != "" {
+				forwarded := r.URL.IsAbs() && r.URL.Host != ""
+				endpoint := killSwitchIngressEndpoint(mux, r, forwarded)
+				p.logger.LogKillSwitchDeny(schemeHTTP, endpoint, d.Source, d.Message, clientIP, requestID)
+				p.metrics.RecordKillSwitchDenial(schemeHTTP, endpoint)
+				if forwarded {
 					// Absolute-URI forward proxy requests bypass
 					// handleForwardHTTP entirely under kill switch,
 					// so emit a forward receipt here to keep the
@@ -5707,7 +5710,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 					if p.emitRecordedReceipt(forwardKillSwitchReceiptOpts(
 						actionID,
 						requestID,
-						r.Method,
+						withholdRequestMethod(r).Method,
 						r.URL.String(),
 					)) {
 						blockreason.SetRecordedReceipt(w.Header(), actionID)
@@ -5739,7 +5742,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 		}
 		if r.URL.IsAbs() && r.URL.Host != "" {
 			if p.childForwardIdentity == nil && p.isSelfCRLRequest(r) {
-				p.handleTLSCRL(w, r)
+				p.handleTLSCRL(w, withholdRequestMethod(r))
 				return
 			}
 			if !p.cfgPtr.Load().ForwardProxy.Enabled {
@@ -5750,7 +5753,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 			p.handleForwardHTTP(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		mux.ServeHTTP(w, withholdRequestMethod(r))
 	})
 }
 

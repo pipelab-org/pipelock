@@ -304,6 +304,13 @@ func parseFile(file []byte) (map[string][]byte, error) {
 	return sigs, nil
 }
 
+// ValidateFile checks the syntax and bounds of a detached signature file.
+// It does not authenticate its contents or establish signer trust.
+func ValidateFile(file []byte) error {
+	_, err := parseFile(file)
+	return err
+}
+
 // ValidateLine checks the syntax of one ML-DSA signature line without verifying
 // it. It is for readers that inspect an envelope without trusting its claims.
 func ValidateLine(line string) error {

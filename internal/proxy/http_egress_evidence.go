@@ -41,6 +41,7 @@ type httpEgressSite struct {
 
 var (
 	httpTarget          = httpEgressSite{ev.LocationURL, ev.ViewOriginal, "target"}
+	httpMethod          = httpEgressSite{ev.LocationEnvelope, ev.ViewOriginal, "method"}
 	httpHeaders         = httpEgressSite{ev.LocationHeader, ev.ViewOriginal, "headers"}
 	httpSession         = httpEgressSite{ev.LocationEnvelope, ev.ViewReassembled, "session"}
 	httpRedirectURL     = httpEgressSite{ev.LocationURL, ev.ViewOriginal, "redirect"}
@@ -103,6 +104,7 @@ func HTTPProxyEgressSiteEnabled(cfg *config.Config, siteID ev.SiteID) bool {
 			on   bool
 		}{
 			{httpTarget, true},
+			{httpMethod, tr == ev.TransportForward || tr == ev.TransportIntercept},
 			{httpHeaders, headers},
 			{httpSession, session},
 			{httpRedirectURL, true},
@@ -149,7 +151,7 @@ func HTTPProxyEgressRegistry() (*ev.Registry, error) {
 		case ev.TransportFetch:
 			add(httpRedirectURL, httpRedirectHeaders)
 		case ev.TransportForward, ev.TransportIntercept:
-			add(httpA2AHeaders, httpA2ABody, httpBodyOriginal, httpBodyNormalized, httpBodyTransformed)
+			add(httpMethod, httpA2AHeaders, httpA2ABody, httpBodyOriginal, httpBodyNormalized, httpBodyTransformed)
 		}
 		if tr == ev.TransportIntercept {
 			add(httpIssuer)

@@ -1233,7 +1233,7 @@ func TestWriteTextCheck_PermissionsViolation(t *testing.T) {
 		{Path: "script.sh", Type: integrity.ViolationPermissions, Expected: "-rwxr-xr-x", Actual: "-rw-r--r--"},
 	}
 	var buf strings.Builder
-	writeTextCheck(&buf, violations)
+	writeTextCheck(&buf, &integrity.Result{Violations: violations})
 
 	output := buf.String()
 	if !strings.Contains(output, "PERMS") {
@@ -1259,7 +1259,7 @@ func TestWriteJSONCheck_WithViolations(t *testing.T) {
 		{Path: "new.txt", Type: integrity.ViolationAdded},
 	}
 	var buf strings.Builder
-	err := writeJSONCheck(&buf, violations)
+	err := writeJSONCheck(&buf, &integrity.Result{Violations: violations})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1284,7 +1284,7 @@ func TestWriteJSONCheck_WithViolations(t *testing.T) {
 
 func TestWriteJSONCheck_NoViolations(t *testing.T) {
 	var buf strings.Builder
-	err := writeJSONCheck(&buf, nil)
+	err := writeJSONCheck(&buf, &integrity.Result{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

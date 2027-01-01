@@ -3382,6 +3382,10 @@ func ValidateRequestPolicyExactRequest(r RequestPolicyExactRequest) error {
 	return nil
 }
 
+// KnownHTTPMethod reports whether m is one of the fixed method names Pipelock
+// recognizes in policy. Any other method is text the client chose.
+func KnownHTTPMethod(m string) bool { return validHTTPMethod(m) }
+
 func validHTTPMethod(m string) bool {
 	switch m {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,

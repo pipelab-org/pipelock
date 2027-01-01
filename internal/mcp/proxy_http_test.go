@@ -224,9 +224,10 @@ func testScannerForHTTP(t *testing.T) *scanner.Scanner {
 }
 
 func TestRunHTTPProxy_ForwardsCleanRequest(t *testing.T) {
+	const reply = `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello world"}]}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello world"}]}}`))
+		_, _ = w.Write([]byte(strings.Replace(reply, ",", ",\r\n", 1)))
 	}))
 	defer srv.Close()
 
@@ -242,21 +243,8 @@ func TestRunHTTPProxy_ForwardsCleanRequest(t *testing.T) {
 		t.Fatalf("RunHTTPProxy: %v", err)
 	}
 
-	// Verify stdout contains valid JSON-RPC 2.0 response.
-	output := strings.TrimSpace(stdout.String())
-	if output == "" {
-		t.Fatal("expected output on stdout, got empty")
-	}
-
-	var rpc struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-	}
-	if err := json.Unmarshal([]byte(output), &rpc); err != nil {
-		t.Fatalf("invalid JSON on stdout: %v\noutput: %s", err, output)
-	}
-	if rpc.JSONRPC != jsonRPC20 {
-		t.Errorf("jsonrpc = %q, want %q", rpc.JSONRPC, jsonRPC20)
+	if got := stdout.String(); got != reply+"\n" {
+		t.Fatalf("expected one complete response line, got %q", got)
 	}
 }
 
@@ -570,7 +558,7 @@ func TestRunHTTPProxy_SSEStreamingResponse(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: " + notification + "\n\n"))
+		_, _ = w.Write([]byte("data: " + strings.Replace(notification, ",", ",\ndata: ", 1) + "\n\n"))
 		_, _ = w.Write([]byte("data: " + result + "\n\n"))
 	}))
 	defer srv.Close()
@@ -587,10 +575,8 @@ func TestRunHTTPProxy_SSEStreamingResponse(t *testing.T) {
 		t.Fatalf("RunHTTPProxy: %v", err)
 	}
 
-	// Should have 2 lines on stdout (notification + result).
-	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	if len(lines) != 2 {
-		t.Errorf("expected 2 lines on stdout, got %d: %q", len(lines), stdout.String())
+	if got := stdout.String(); got != notification+"\n"+result+"\n" {
+		t.Fatalf("expected one line per event, got %q", got)
 	}
 }
 

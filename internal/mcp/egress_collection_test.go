@@ -116,7 +116,8 @@ func TestMCPEgressNestedChecks(t *testing.T) {
 	if scanMCPListenerHeadersForTarget(ctx, malformed, sc, nil, "") == nil {
 		t.Fatal("expected parameter error")
 	}
-	assertMCPCollection(t, m, 3, 1, 1)
+	// A parameter header has a name check and a value check.
+	assertMCPCollection(t, m, 4, 1, 1)
 	cee := testMCPCEEFragmentBlock(t)
 	_, _, cm, _, release := cee.snapshot()
 	release()
@@ -240,7 +241,10 @@ func TestMCPEgressParameterResponse(t *testing.T) {
 			ctx := t.Context()
 			if tc.reason == blockreason.ParseError {
 				// Expire after header DLP, at the decoded parameter response scan.
-				live := countA2AContextChecks(func(c context.Context) { sc.ScanTextForDLP(c, tc.value) })
+				live := countA2AContextChecks(func(c context.Context) {
+					sc.ScanTextForCoreDLP(c, "Mcp-Param-Region")
+					sc.ScanTextForDLP(c, tc.value)
+				})
 				ctx = &expiringA2AContext{Context: ctx, live: live}
 			}
 			h := http.Header{"Mcp-Param-Region": {tc.value}}
@@ -248,7 +252,8 @@ func TestMCPEgressParameterResponse(t *testing.T) {
 			if got == nil || got.reason != tc.reason {
 				t.Fatalf("header result = %+v, want %v", got, tc.reason)
 			}
-			assertMCPCollection(t, m, 1, 0, 1)
+			// The header's name check completes before its value check.
+			assertMCPCollection(t, m, 2, 0, 1)
 		})
 	}
 }

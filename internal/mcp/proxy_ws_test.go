@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -247,7 +246,8 @@ func waitForSignal(t *testing.T, signal <-chan struct{}, description string) {
 
 func TestRunWSProxy_ForwardsCleanRequest(t *testing.T) {
 	responseSent := make(chan struct{})
-	cleanResponse := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello world"}]}}`)
+	const reply = `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello world"}]}}`
+	cleanResponse := []byte(strings.Replace(reply, ",", ",\n", 1))
 	srv := wsRespondServer(t, cleanResponse, responseSent)
 	defer srv.Close()
 
@@ -284,20 +284,8 @@ func TestRunWSProxy_ForwardsCleanRequest(t *testing.T) {
 		t.Fatalf("RunWSProxy: %v", proxyErr)
 	}
 
-	output := strings.TrimSpace(stdout.String())
-	if output == "" {
-		t.Fatal("expected output on stdout")
-	}
-
-	var rpc struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-	}
-	if err := json.Unmarshal([]byte(output), &rpc); err != nil {
-		t.Fatalf("invalid JSON: %v\noutput: %s", err, output)
-	}
-	if rpc.JSONRPC != jsonRPC20 {
-		t.Errorf("jsonrpc = %q, want %q", rpc.JSONRPC, jsonRPC20)
+	if got := stdout.String(); got != reply+"\n" {
+		t.Fatalf("expected one complete response line, got %q", got)
 	}
 }
 

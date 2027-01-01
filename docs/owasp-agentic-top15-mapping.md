@@ -32,7 +32,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 **Pipelock coverage:**
 
-- **Workspace integrity monitoring:** `pipelock integrity init/check/update` tracks SHA256 hashes of all workspace files. Any modification, addition, or deletion is detected and reported.
+- **Workspace integrity monitoring:** `pipelock integrity init/check/update` records SHA256 hashes of workspace files, and each check reports files added, changed or removed since. It covers Git hooks and configuration, but not the data Git rewrites during ordinary use, paths you exclude or a Git directory outside the workspace. Each check lists what it left out.
 - **Ed25519 signing:** manifests and files can be cryptographically signed. Tampered content fails verification.
 - **Response scanning:** fetched content (a common source of memory/context data) is checked by any wording rules that are on before the agent sees it.
 

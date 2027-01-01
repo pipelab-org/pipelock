@@ -94,7 +94,7 @@ trigger fields.
 **Pipelock coverage:**
 
 - **Community rule bundles:** Ed25519-signed YAML rule bundles with integrity verification. Rules loaded from `~/.pipelock/rules/` are verified against a trusted keyring before use.
-- **Binary integrity monitoring:** `pipelock integrity` commands verify the pipelock binary itself has not been modified.
+- **Binary integrity monitoring:** `pipelock contain verify` compares the installed Pipelock binary with its recorded SHA-256.
 - **Tool drift detection:** drift detection catches tool definitions that change after initial registration, which can surface possible rug pulls or an updated MCP server package.
 - **SBOM and provenance:** GoReleaser produces SLSA provenance attestation and SBOM for every release. Current OpenSSF Scorecard and OpenSSF Best Practices badges are linked from the repository README; the live score is the authoritative figure.
 

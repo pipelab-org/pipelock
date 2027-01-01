@@ -67,9 +67,9 @@ func TestRecordAirlockDenial(t *testing.T) {
 		transport   string
 		actionClass string
 	}{
-		{"soft fetch block", "soft", "fetch", "block"},
-		{"hard connect deny", "hard", "connect", "deny"},
-		{"drain websocket reject", "drain", "websocket", "reject"},
+		{"soft fetch read", "soft", "fetch", "read"},
+		{"hard connect CONNECT", "hard", "connect", "CONNECT"},
+		{"drain websocket GET", "drain", "websocket", "GET"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,4 +277,16 @@ func TestRecordShieldLatency_NilReceiver(t *testing.T) {
 	t.Parallel()
 	var m *Metrics
 	m.RecordShieldLatency("fetch", time.Millisecond) // no panic
+}
+
+func TestRecordAirlockDenial_BoundsActionClass(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"read": "read", "tools/call": "tools/call", "POST": "POST", "CONNECT": "CONNECT", "TRACE": "TRACE",
+		"SAMPLE-CUSTOM": "OTHER", "": "OTHER",
+	} {
+		if got := normalizeAirlockAction(in); got != want {
+			t.Errorf("normalizeAirlockAction(%q) = %q, want %q", in, got, want)
+		}
+	}
 }

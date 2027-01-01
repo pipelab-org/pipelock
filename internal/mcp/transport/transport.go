@@ -9,6 +9,7 @@ package transport
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 )
@@ -74,15 +75,36 @@ func NewStdioWriter(w io.Writer) *StdioWriter {
 	return &StdioWriter{w: w}
 }
 
+// FrameStdioMessage encodes one message as one newline-terminated stdio line.
+// HTTP, SSE and WebSocket messages may contain formatting newlines, but a stdio
+// client reads each line as its own message. Compacting removes only whitespace
+// between JSON tokens, so the client receives the value that was scanned. A
+// message that cannot be compacted is refused. Single-line messages are
+// forwarded byte for byte.
+func FrameStdioMessage(msg []byte) ([]byte, error) {
+	if len(msg) > MaxLineSize {
+		return nil, fmt.Errorf("message too large: %d bytes", len(msg))
+	}
+	buf := make([]byte, 0, len(msg)+1)
+	if bytes.IndexByte(msg, '\n') >= 0 || bytes.IndexByte(msg, '\r') >= 0 {
+		line := bytes.NewBuffer(buf)
+		if err := json.Compact(line, msg); err != nil {
+			return nil, fmt.Errorf("framing multiline MCP message: %w", err)
+		}
+		buf = line.Bytes()
+	} else {
+		buf = append(buf, msg...)
+	}
+	return append(buf, '\n'), nil
+}
+
 // WriteMessage writes msg followed by a newline in a single Write call.
 // The single-call approach avoids partial writes from interleaving.
 func (sw *StdioWriter) WriteMessage(msg []byte) error {
-	if len(msg) > MaxLineSize {
-		return fmt.Errorf("message too large: %d bytes", len(msg))
+	buf, err := FrameStdioMessage(msg)
+	if err != nil {
+		return err
 	}
-	buf := make([]byte, len(msg)+1)
-	copy(buf, msg)
-	buf[len(msg)] = '\n'
 	if n, err := sw.w.Write(buf); err != nil {
 		return fmt.Errorf("writing message: %w", err)
 	} else if n != len(buf) {
