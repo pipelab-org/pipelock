@@ -193,6 +193,12 @@ func TestBundleSidecarURLQueryAddressed(t *testing.T) {
 			suffix: domrules.MLDSASignatureSuffix,
 			want:   "https://rules.vendor.example/download?file=bundle.yaml.sig.mldsa",
 		},
+		{
+			name:   "extensionless query-addressed manifest",
+			source: "https://rules.vendor.example/download?file=rules",
+			suffix: ".sig",
+			want:   "https://rules.vendor.example/download?file=rules.sig",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := bundleSidecarURL(tc.source, tc.suffix)

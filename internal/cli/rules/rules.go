@@ -536,7 +536,7 @@ func bundleSidecarURL(source, suffix string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse bundle URL: %w", err)
 	}
-	if u.RawQuery != "" && !hasBundleManifestSuffix(u.Path) && hasBundleManifestSuffix(u.RawQuery) {
+	if u.RawQuery != "" && !hasBundleManifestSuffix(u.Path) {
 		u.RawQuery += suffix
 		return u.String(), nil
 	}
