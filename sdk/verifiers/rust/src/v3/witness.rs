@@ -123,7 +123,13 @@ fn packet(data: &[u8]) -> std::result::Result<Packet, (i32, &'static str)> {
     // The typed parse below rejects duplicates, unknown members and lone case
     // aliases without imposing the narrower v3 receipt number range.
     let shape: Value = serde_json::from_str(text).map_err(|_| invalid)?;
+    if !shape.is_object() {
+        return Err(invalid);
+    }
     if shape.get("kind").is_some() {
+        if !shape.get("head").is_some_and(Value::is_object) {
+            return Err(invalid);
+        }
         let file: HeadPacket = serde_json::from_str(text).map_err(|_| invalid)?;
         if file.kind != KIND {
             return Err(invalid);
@@ -418,4 +424,18 @@ fn check(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_rejects_json_array_encodings() {
+        let closed_array = br#"[1,"ml-dsa-87","AAAA"]"#;
+        assert_eq!(packet(closed_array).err(), Some((1, "malformed witness packet")));
+
+        let head_array = br#"{"kind":"pipelock.evidence_witness.v2","version":2,"head":["v3","abc",0,"sha256:0000000000000000000000000000000000000000000000000000000000000000","sha256:0000000000000000000000000000000000000000000000000000000000000000","closed"],"signature":"ml-dsa-87:0000000000000000000000000000000000000000000000000000000000000000:AAAA"}"#;
+        assert_eq!(packet(head_array).err(), Some((1, "malformed witness packet")));
+    }
 }

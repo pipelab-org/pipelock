@@ -804,6 +804,9 @@ func migrateMediationEnvelopeSigningKey(ctx *configMigrationContext, root *yaml.
 		return nil
 	}
 	if !ok {
+		if !mappingBool(root, []string{"mediation_envelope", "sign"}) {
+			return nil
+		}
 		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {
 			_, err := signing.LoadPrivateKeyFile(effective)
 			return err
@@ -847,7 +850,13 @@ func migrateFlightRecorderWitnessKey(ctx *configMigrationContext, root *yaml.Nod
 		return nil
 	}
 	if !ok {
+		if !mappingBool(root, []string{"flight_recorder", "enabled"}) {
+			return nil
+		}
 		return validateRetainedKeyFile(ctx, n, field, "witness key", func(effective string) error {
+			if err := checkRetainedWitnessKeyOwner(ctx.env, effective); err != nil {
+				return err
+			}
 			_, err := pqsig.LoadKeyFile(effective, evidencewitness.KeyPurpose)
 			return err
 		})
@@ -895,6 +904,18 @@ func validateRetainedKeyFile(ctx *configMigrationContext, n *yaml.Node, field, l
 func configuredPathIsRelative(raw string) bool {
 	trimmed := strings.TrimSpace(strings.Trim(raw, `"`))
 	return trimmed != "" && !filepath.IsAbs(trimmed) && !strings.HasPrefix(trimmed, "~")
+}
+
+func mappingBool(root *yaml.Node, path []string) bool {
+	n := getMappingPath(root, path)
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return false
+	}
+	var v bool
+	if err := n.Decode(&v); err != nil {
+		return false
+	}
+	return v
 }
 
 func retainedServiceKeyPath(ctx *configMigrationContext, raw, label string) (string, error) {
@@ -1000,6 +1021,9 @@ func migrateFlightRecorderSigningKey(ctx *configMigrationContext, root *yaml.Nod
 	}
 	src, ok := ctx.resolveMigratablePath(n.Value)
 	if !ok {
+		if !mappingBool(root, []string{"flight_recorder", "enabled"}) {
+			return nil
+		}
 		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {
 			_, err := signing.LoadPrivateKeyFile(effective)
 			return err

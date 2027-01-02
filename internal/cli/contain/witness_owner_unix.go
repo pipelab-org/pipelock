@@ -1,0 +1,57 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build unix
+
+package contain
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"syscall"
+)
+
+// checkRetainedWitnessKeyOwner verifies that a retained witness key file is
+// owned by the proxy service account when the installer runs as root or when
+// a file reports an owner other than the current unprivileged test process.
+// pqsig.LoadKeyFile refuses group and world permission bits, so a root-owned
+// 0600 key cannot be read by the unprivileged proxy service at runtime.
+func checkRetainedWitnessKeyOwner(env *installEnv, path string) error {
+	if env == nil || env.proxyUserName == "" || env.lookupUser == nil || env.lstat == nil {
+		return nil
+	}
+	info, err := env.lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return nil
+	}
+	u, err := env.lookupUser(env.proxyUserName)
+	if err != nil {
+		return nil
+	}
+	proxyUID, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return nil
+	}
+	if st.Uid == uint32(proxyUID) {
+		return nil
+	}
+	// In unprivileged unit tests, temp files are owned by os.Geteuid() while
+	// stubbed lookupUser reports a synthetic proxy UID. Always enforce when
+	// running as root (production install) or when the file reports an owner
+	// distinct from the current unprivileged process (e.g. a root-owned test
+	// fixture).
+	if os.Geteuid() != 0 && int(st.Uid) == os.Geteuid() {
+		return nil
+	}
+	return fmt.Errorf(
+		"retained witness key %s is owned by uid %d, not proxy user %s (uid %d); "+
+			"run 'sudo chown %s:%s %s && sudo chmod 0600 %s'",
+		path, st.Uid, env.proxyUserName, proxyUID,
+		env.proxyUserName, env.proxyUserName, path, path,
+	)
+}

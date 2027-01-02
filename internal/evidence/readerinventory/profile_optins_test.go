@@ -26,6 +26,7 @@ func TestMixedReceiptProfileOptIns(t *testing.T) {
 		"internal/receipt/v3/legacy.go:legacyContinuityLabelDirs:VerifyBase":                                  1,
 		"internal/receipt/v3/legacy.go:legacyContinuityLabelDirs:VerifyBaseDirs":                              1,
 		"internal/receipt/v3/command/command.go:ResolveDirectory:ResolveEvidenceLocation":                     1,
+		"internal/receipt/witness/head.go:verifyHead:ResolveEvidenceLocation":                                 1,
 	}
 	got := make(map[string]int)
 	err := testwalk.WalkGoFiles(root, testwalk.Options{}, func(goFile testwalk.GoFile) error {

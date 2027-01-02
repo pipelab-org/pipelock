@@ -289,6 +289,15 @@ struct Discovery {
     ignored: usize,
 }
 
+fn is_receipt_head_witness(name: &str) -> bool {
+    name.strip_prefix("receipt-witness-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(format, digest)| {
+            matches!(format, "legacy" | "v3" | "group") && lower_hex(digest, 64)
+        })
+}
+
 fn discover(paths: &[PathBuf], options: &Options) -> Result<Discovery> {
     let mut found = Discovery::default();
     let paths = if options.directory {
@@ -329,7 +338,7 @@ fn discover(paths: &[PathBuf], options: &Options) -> Result<Discovery> {
                     )));
                 }
                 selected.insert(path);
-            } else {
+            } else if !is_receipt_head_witness(&name) {
                 found.ignored += 1;
             }
         }

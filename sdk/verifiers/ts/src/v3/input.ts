@@ -186,6 +186,8 @@ function startsWithProfile(path: string): boolean {
   }
 }
 
+const receiptWitnessName = /^receipt-witness-(?:legacy|v3|group)-[0-9a-f]{64}\.json$/;
+
 export function discover(paths: readonly string[], options: VerifyV3Options) {
   let ignored = 0;
   const oldCandidates: string[] = [];
@@ -203,7 +205,9 @@ export function discover(paths: readonly string[], options: VerifyV3Options) {
         !inventoryName.test(entry.name) &&
         !legacyCandidate(entry.name)
       ) {
-        ignored++;
+        if (!receiptWitnessName.test(entry.name)) {
+          ignored++;
+        }
         return [];
       }
       const path = join(dir, entry.name);

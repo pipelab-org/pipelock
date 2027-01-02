@@ -43,6 +43,9 @@ from .wire import (
 _PROFILE_NAME = re.compile(r"\.receipt-v([0-9]+)\.jsonl\Z")
 _STREAM_NAME = re.compile(r"([0-9a-f]{32})-([0-9]{16})\.receipt-v3\.jsonl")
 _INVENTORY_NAME = re.compile(r"receipt-v3-cutover-([0-9a-f]{64})\.json")
+_RECEIPT_WITNESS_NAME = re.compile(
+    r"receipt-witness-(?:legacy|v3|group)-[0-9a-f]{64}\.json"
+)
 _PREFIX = "VALID PREFIX, END UNPROVEN"
 
 
@@ -196,7 +199,8 @@ def _discover(
                 or _INVENTORY_NAME.fullmatch(child.name)
                 or legacy_candidate(child.name)
             ):
-                ignored += 1
+                if not _RECEIPT_WITNESS_NAME.fullmatch(child.name):
+                    ignored += 1
                 continue
             if child.is_symlink() or not child.is_file():
                 raise ValueError(f"evidence path is not a regular file: {child}")
