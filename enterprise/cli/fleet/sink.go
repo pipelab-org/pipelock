@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/fleet/sink"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -222,7 +223,7 @@ func SinkCmd() *cobra.Command {
 	cmd.Flags().StringVar(&probeListen, "probe-listen", "", "plain HTTP address for fleet sink health probes; empty disables the probe listener")
 	cmd.Flags().StringVar(&storageDir, "storage-dir", "", "directory for the fleet sink SQLite store")
 	cmd.Flags().StringArrayVar(&trustedKeys, "trusted-audit-key", nil,
-		"trusted audit signing key as comma-separated kv pairs: 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path)[,org=ORG][,fleet=FLEET][,instance=INSTANCE]'; omitting org= leaves the key unrestricted across orgs; repeatable")
+		"trusted audit signing key as comma-separated kv pairs: 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path)[,org=ORG][,fleet=FLEET][,instance=INSTANCE][,mldsa=HEX]'; omitting org= leaves the key unrestricted across orgs; repeatable")
 	cmd.Flags().DurationVar(&maxSkew, "max-skew", conductor.DefaultAuditMaxSkew, "maximum allowed audit batch clock skew")
 	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "TLS server certificate file")
 	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "TLS server private key file")
@@ -249,6 +250,7 @@ func newProbeHandler() http.Handler {
 
 // auditKeySpec is one parsed --trusted-audit-key value.
 type auditKeySpec struct {
+	mldsa   string
 	id      string
 	inline  string
 	file    string
@@ -270,12 +272,17 @@ func trustedAuditKeyResolver(values []string) (conductor.SignatureKeyResolver, m
 		if err != nil {
 			return nil, nil, fmt.Errorf("load trusted audit key %q: %w", spec.id, err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(spec.mldsa)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load ML-DSA pin for key %q: %w", spec.id, err)
+		}
 		if _, exists := keys[spec.id]; exists {
 			return nil, nil, fmt.Errorf("duplicate trusted audit key id %q", spec.id)
 		}
 		keys[spec.id] = conductor.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: signing.PurposeAuditBatchSigning,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     signing.PurposeAuditBatchSigning,
 		}
 		if !spec.binding.IsZero() {
 			bindings[spec.id] = spec.binding
@@ -323,6 +330,11 @@ func parseAuditKeySpec(raw string) (auditKeySpec, error) {
 			spec.id = v
 		case "inline":
 			spec.inline = v
+		case "mldsa":
+			if v == "" {
+				return auditKeySpec{}, errors.New("mldsa= requires a public key in hex")
+			}
+			spec.mldsa = v
 		case "file":
 			spec.file = v
 		case "org":

@@ -132,8 +132,8 @@ pipelock conductor serve \
 | `--admin-org` | (required) | Organization scope for the admin bearer token. |
 | `--admin-fleet` | (optional) | Fleet scope for the admin bearer token. |
 | `--audit-retention` | `0` (keep forever) | Duration to keep audit evidence; older batches are pruned at startup. |
-| `--trusted-audit-key` | (repeatable) | Trusted follower audit signing key: `id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE]`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. `org=` is required for `pipelock conductor serve`. |
-| `--trusted-control-key` | (repeatable) | Trusted emergency control key: `id=ID,purpose=(remote-kill-signing\|policy-bundle-rollback),(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path)`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. |
+| `--trusted-audit-key` | (repeatable) | Trusted follower audit signing key: `id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE][,mldsa=HEX]`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. Add `mldsa=HEX` to pin the signer's ML-DSA-87 partner public key in hex. `org=` is required for `pipelock conductor serve`. |
+| `--trusted-control-key` | (repeatable) | Trusted emergency control key: `id=ID,purpose=(remote-kill-signing\|policy-bundle-rollback),(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path)[,mldsa=HEX]`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. Add `mldsa=HEX` to pin the signer's ML-DSA-87 partner public key in hex. |
 | `--remote-kill-max-validity` | `72h` | Maximum validity window for published remote-kill messages. |
 | `--rollback-max-validity` | `24h` | Maximum validity window for published rollback authorizations. |
 | `--license-crl-file` | (optional) | Signed license revocation list; falls back to `PIPELOCK_LICENSE_CRL_FILE`. |
@@ -166,7 +166,7 @@ pipelock fleet-sink \
 | `--listen` | `127.0.0.1:8894` | Address for the fleet-sink HTTP listener. |
 | `--probe-listen` | (empty = disabled) | Plain-HTTP address for health probes; empty disables it. |
 | `--storage-dir` | (required) | Directory for the fleet-sink SQLite store. |
-| `--trusted-audit-key` | (repeatable) | Trusted follower audit signing key: `id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path)[,org=ORG][,fleet=FLEET][,instance=INSTANCE]`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. Omitting `org=` is allowed for `pipelock fleet-sink` and makes the key unrestricted across orgs. |
+| `--trusted-audit-key` | (repeatable) | Trusted follower audit signing key: `id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY\|file=/path)[,org=ORG][,fleet=FLEET][,instance=INSTANCE][,mldsa=HEX]`. `inline=` accepts a raw 64-hex Ed25519 public key or the versioned `pipelock-ed25519-public-v1` format. Add `mldsa=HEX` to pin the signer's ML-DSA-87 partner public key in hex. Omitting `org=` is allowed for `pipelock fleet-sink` and makes the key unrestricted across orgs. |
 | `--max-skew` | `60s` | Maximum allowed clock skew on an audit batch. |
 | `--tls-cert` | (optional) | TLS server certificate. |
 | `--tls-key` | (optional) | TLS server private key. |
@@ -310,8 +310,7 @@ generates a CA, server and client certificates (with SPIFFE URI SANs), audit
 keys, a trust roster, a license, and operator tokens; runs one Conductor and one
 follower in-process; enrolls the follower over mTLS; has it sign one audit
 batch and checks the returned ID and envelope digest against that upload.
-It queries the stored digest for the same follower and batch, then verifies
-the local signature offline.
+It also exercises the signed kill and resume controls. It queries the stored digest for the same follower and batch, then verifies the local signature offline.
 
 ```bash
 pipelock conductor bootstrap --dir /var/lib/pipelock/dev-fleet
@@ -329,9 +328,12 @@ pipelock conductor bootstrap --dir /var/lib/pipelock/dev-fleet
 | `--listen-host` | `127.0.0.1` | Loopback host for the listener and certificate SAN. |
 | `--conductor-port` | `8895` | Conductor port baked into the follower config. |
 | `--validity` | `90 days` | Validity window for the generated CA, certificates, and license. |
-| `--force` | `false` | Regenerate material even if a complete prior bootstrap is present. |
+| `--tls-key-type` | `ecdsa-p256` | Key type for the bootstrap CA and both peers. Choose `ml-dsa-87` on a Go 1.27 or later build. |
+| `--force` | `false` | Regenerate material with the same TLS key type if a complete prior bootstrap is present. |
 | `--skip-proof` | `false` | Generate material without running the live round-trip proof. |
 | `--license-crl-file` | (optional) | Signed license revocation list; falls back to `PIPELOCK_LICENSE_CRL_FILE`. |
+
+To exercise the proof with ML-DSA mTLS, run `pipelock conductor bootstrap --dir /var/lib/pipelock/dev-fleet-mldsa --tls-key-type ml-dsa-87`. Go 1.26 builds refuse that option before writing material. Use the same type on subsequent invocations, including with `--force`. Choose a new directory to change the TLS key type. Earlier bootstrap manifests without a type describe ECDSA P-256 material.
 
 Bootstrap is for evaluation and local validation, not production. Use a private
 directory under a non-world-writable parent — follower config validation rejects
@@ -521,6 +523,14 @@ Conductor's trust is rooted in deployment-provided PKI, not in the binary:
 Pipelock enforces the verification and the fail-closed gates; **you** supply and
 protect the certificates, keys, and tokens. Treat the CA keys, audit/control
 signing keys, and operator tokens as deployment secrets.
+
+### Dual signatures with ML-DSA-87
+
+A Conductor signer can have a pinned ML-DSA-87 partner. The signer sends two proofs in the existing `signatures` array under the same signer ID. One proof uses Ed25519 and the other uses `ml-dsa-87`. Both cover the same canonical message with a separate ML-DSA context for each message type. A verifier with a partner pin requires both proofs. Each pair counts as one signer, and a shared key can't satisfy two places in a threshold. An unpinned partner proof adds no trust.
+
+This applies to policy bundles, remote kill and resume, rollback, stream switches, follower applied-state heartbeats, and audit batches. Enrollment uses a one-shot bearer token and registers the follower's audit public keys. Recorder checkpoint signatures and fleet-report receipt signatures have their own formats and key settings.
+
+Upgrade every verifier before emitting dual proofs. Older verifiers that support Ed25519 alone reject the new algorithm in `signatures`. Once the upgraded fleet accepts dual-signed artifacts, refresh any active cached policy and persisted emergency decision that must survive restart. Then roll out the pins. New dev bootstrap material includes partners by default. Existing fleets use their current signatures until the operator provisions and pins partners. Follow the [production rollout and key inventory](conductor-production-runbook.md#roll-out-ml-dsa-87-partners).
 
 ## Emergency controls
 

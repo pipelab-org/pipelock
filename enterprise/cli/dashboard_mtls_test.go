@@ -30,6 +30,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/enterprise/dashboard"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/testtls"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -1173,4 +1174,13 @@ func TestDashboardServe_MTLSOnlyStartsAndEnforces(t *testing.T) {
 	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("serve did not shut down")
 	}
+}
+
+func TestDashboardMLDSAPinnedPeerHandshakes(t *testing.T) {
+	testtls.CheckMLDSAPeerHandshakes(t, func(path string) (*tls.Config, error) {
+		certPath, keyPath, _ := writeDashTLSCert(t)
+		return dashboardTLSConfig(dashboardServeOptions{
+			tlsCert: certPath, tlsKey: keyPath, clientCAFile: path, requireClientCert: true,
+		})
+	})
 }

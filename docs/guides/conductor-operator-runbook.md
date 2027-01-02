@@ -6,6 +6,8 @@ Conductor is Enterprise-tier and only exists in an enterprise build. The `conduc
 
 Commands marked "source-verified" come from `--help` output or the enterprise source named in this guide. Commands marked "live-run" were run during this documentation pass.
 
+New dev bootstrap material includes ML-DSA-87 signing partners. Use the pins and key paths printed by bootstrap when starting that fleet. For an existing deployment, follow the [production signature rollout](conductor-production-runbook.md#roll-out-ml-dsa-87-partners).
+
 ## Prerequisites
 
 - Enterprise build of Pipelock (`-tags enterprise`).

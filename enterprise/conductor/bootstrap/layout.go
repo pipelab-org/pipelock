@@ -33,15 +33,16 @@ type Layout struct {
 	AdminTokenPath          string
 
 	// Follower mTLS identity, audit/recorder signing key, runtime dirs, config.
-	FollowerClientCertPath string
-	FollowerClientKeyPath  string
-	FollowerAuditKeyPath   string
-	FollowerAuditPubPath   string
-	FollowerConfigPath     string
-	FollowerBundleCacheDir string
-	FollowerAuditQueueDir  string
-	FollowerQueueKeyring   string
-	FollowerRecorderDir    string
+	FollowerClientCertPath    string
+	FollowerClientKeyPath     string
+	FollowerAuditKeyPath      string
+	FollowerAuditMLDSAKeyPath string
+	FollowerAuditPubPath      string
+	FollowerConfigPath        string
+	FollowerBundleCacheDir    string
+	FollowerAuditQueueDir     string
+	FollowerQueueKeyring      string
+	FollowerRecorderDir       string
 
 	// Trust roster + its root keypair + the Conductor control keys it pins.
 	TrustRosterPath         string
@@ -54,6 +55,8 @@ type Layout struct {
 	RemoteKillSecondPubPath string
 	RollbackKeyPath         string
 	RollbackPubPath         string
+	RollbackSecondKeyPath   string
+	RollbackSecondPubPath   string
 
 	// Dev license keypair + fleet-flagged token.
 	LicenseKeyPath   string
@@ -87,15 +90,16 @@ func newLayout(dir string) (Layout, error) {
 		AuditorTokenPath:        j("conductor", "auditor.token"),
 		AdminTokenPath:          j("conductor", "admin.token"),
 
-		FollowerClientCertPath: j("follower", "client.crt"),
-		FollowerClientKeyPath:  j("follower", "client.key"),
-		FollowerAuditKeyPath:   j("follower", "audit-signing.key"),
-		FollowerAuditPubPath:   j("follower", "audit-signing.pub"),
-		FollowerConfigPath:     j("follower", "follower.yaml"),
-		FollowerBundleCacheDir: j("follower", "bundles"),
-		FollowerAuditQueueDir:  j("follower", "audit-queue"),
-		FollowerQueueKeyring:   j("follower-secrets", "audit-queue-keyring.json"),
-		FollowerRecorderDir:    j("follower", "recorder"),
+		FollowerClientCertPath:    j("follower", "client.crt"),
+		FollowerClientKeyPath:     j("follower", "client.key"),
+		FollowerAuditKeyPath:      j("follower", "audit-signing.key"),
+		FollowerAuditMLDSAKeyPath: j("follower", "audit-signing.mldsa.json"),
+		FollowerAuditPubPath:      j("follower", "audit-signing.pub"),
+		FollowerConfigPath:        j("follower", "follower.yaml"),
+		FollowerBundleCacheDir:    j("follower", "bundles"),
+		FollowerAuditQueueDir:     j("follower", "audit-queue"),
+		FollowerQueueKeyring:      j("follower-secrets", "audit-queue-keyring.json"),
+		FollowerRecorderDir:       j("follower", "recorder"),
 
 		TrustRosterPath:         j("trust", "trust-roster.json"),
 		RosterRootKeyPath:       j("trust", "roster-root.key"),
@@ -107,6 +111,8 @@ func newLayout(dir string) (Layout, error) {
 		RemoteKillSecondPubPath: j("trust", "remote-kill-2.pub"),
 		RollbackKeyPath:         j("trust", "rollback.key"),
 		RollbackPubPath:         j("trust", "rollback.pub"),
+		RollbackSecondKeyPath:   j("trust", "rollback-2.key"),
+		RollbackSecondPubPath:   j("trust", "rollback-2.pub"),
 
 		LicenseKeyPath:   j("license", "license.key"),
 		LicensePubPath:   j("license", "license.pub"),

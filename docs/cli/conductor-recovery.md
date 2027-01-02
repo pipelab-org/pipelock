@@ -67,10 +67,12 @@ target bundle, or audience. Same-stream forward publishes still use
 ## `follower reset-bundle-state`
 
 `follower reset-bundle-state` is an offline follower-side recovery command for a
-wedged local policy-bundle apply cache. It removes only the follower's active
-policy-bundle pointer and cached bundle/config records under
-`conductor.bundle_cache_dir`. It does **not** modify the remote-kill replay
-state.
+wedged local policy-bundle apply cache, including after immediately revoking an
+active `policy-bundle-signing` key (for example after key loss or compromise)
+while the follower still holds a cached bundle signed by the revoked key. It
+removes only the follower's active policy-bundle pointer and cached
+bundle/config records under `conductor.bundle_cache_dir`. It does **not** modify
+the remote-kill replay state or `roster-trust-floor.json`.
 
 Dry run:
 
@@ -99,7 +101,11 @@ wedged remote-kill replay state. Use it when the follower reports:
 
 This happens when the follower's enrollment context exists but the corresponding
 replay-state file is missing or corrupt (e.g., after a partial disk recovery or
-an interrupted enrollment).
+an interrupted enrollment), or after immediately revoking an active
+`remote-kill-signing` key (for example after key loss or compromise) while the
+follower still holds a persisted kill/resume decision signed by the revoked key.
+In the revocation case, publish a fresh kill or resume decision under the active
+threshold keys on Conductor before restarting the follower.
 
 The command rewrites the follower's local remote-kill replay state to a clean
 baseline. On the next poll the follower re-syncs the authoritative kill state

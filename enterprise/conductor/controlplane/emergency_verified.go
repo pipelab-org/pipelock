@@ -595,8 +595,8 @@ func (v *verifiedEmergencyStore) PreviewRollbackAuthorization(ctx context.Contex
 // silently treating a partly-forged record as routine.
 func (v *verifiedEmergencyStore) classifyQuarantine(signatures []conductor.SignatureProof, baseEvent, rotationEvent string) (event, reason string) {
 	if v.resolve != nil {
-		for _, sig := range signatures {
-			if _, err := v.resolve(sig.SignerKeyID); err != nil {
+		for _, signerID := range conductor.Ed25519SignerIDs(signatures) {
+			if _, err := v.resolve(signerID); err != nil {
 				return rotationEvent, "untrusted_or_rotated_signer"
 			}
 		}

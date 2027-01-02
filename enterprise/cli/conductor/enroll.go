@@ -18,6 +18,7 @@ import (
 	conductorcore "github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/enrollmentclient"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -25,6 +26,7 @@ type enrollOptions struct {
 	emergencyClientOptions
 	enrollmentTokenFile string
 	auditKeyFile        string
+	auditMLDSAKeyFile   string
 	auditKeyID          string
 	licenseCRLFile      string
 
@@ -51,6 +53,7 @@ only the token, audit key id, and audit public key.`,
 	cmd.Flags().StringVar(&opts.baseURL, "conductor-url", "", "base URL of the Conductor control plane (required)")
 	cmd.Flags().StringVar(&opts.enrollmentTokenFile, "enrollment-token-file", "", "file containing the one-shot follower enrollment token (required)")
 	cmd.Flags().StringVar(&opts.auditKeyFile, "audit-key-file", "", "audit-batch-signing key file; JSON key files derive key id unless --audit-key-id is set (required)")
+	cmd.Flags().StringVar(&opts.auditMLDSAKeyFile, "audit-mldsa-key-file", "", "optional audit-batch-signing ML-DSA partner key file")
 	cmd.Flags().StringVar(&opts.auditKeyID, "audit-key-id", "", "audit key id to enroll; required for raw private key files")
 	cmd.Flags().StringVar(&opts.tlsCert, "tls-cert", "", "operator/follower client TLS certificate for Conductor mTLS (required)")
 	cmd.Flags().StringVar(&opts.tlsKey, "tls-key", "", "operator/follower client TLS private key for Conductor mTLS (required)")
@@ -72,6 +75,14 @@ func runEnroll(cmd *cobra.Command, opts enrollOptions) error {
 	if err != nil {
 		return err
 	}
+	partner, err := pqsig.LoadOptionalKeyFile(opts.auditMLDSAKeyFile, string(signing.PurposeAuditBatchSigning))
+	if err != nil {
+		return fmt.Errorf("load audit ML-DSA signing key: %w", err)
+	}
+	var partnerHex string
+	if partner != nil {
+		partnerHex = pqsig.EncodePublicKey(partner.PublicKey())
+	}
 	client, err := resolveEmergencyTransport(opts.transport, opts.emergencyClientOptions)
 	if err != nil {
 		return err
@@ -84,9 +95,10 @@ func runEnroll(cmd *cobra.Command, opts enrollOptions) error {
 		return err
 	}
 	resp, err := enroller.Enroll(cmd.Context(), enrollmentclient.Request{
-		Token:          token,
-		AuditKeyID:     auditKeyID,
-		AuditPublicKey: signing.EncodePublicKey(auditPub),
+		Token:               token,
+		AuditKeyID:          auditKeyID,
+		AuditPublicKey:      signing.EncodePublicKey(auditPub),
+		AuditMLDSAPublicKey: partnerHex,
 	})
 	if err != nil {
 		return err

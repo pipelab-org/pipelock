@@ -272,14 +272,14 @@ func (h *Handler) enforceBindings(env conductor.AuditBatchEnvelope) error {
 	if len(h.keyBindings) == 0 {
 		return nil
 	}
-	for _, sig := range env.Signatures {
-		binding, ok := h.keyBindings[sig.SignerKeyID]
+	for _, id := range conductor.Ed25519SignerIDs(env.Signatures) {
+		binding, ok := h.keyBindings[id]
 		if !ok {
 			continue
 		}
 		if !binding.Matches(env) {
 			return fmt.Errorf("%w: key_id=%q org=%q fleet=%q instance=%q",
-				ErrKeyBindingViolated, sig.SignerKeyID, env.OrgID, env.FleetID, env.InstanceID)
+				ErrKeyBindingViolated, id, env.OrgID, env.FleetID, env.InstanceID)
 		}
 	}
 	return nil

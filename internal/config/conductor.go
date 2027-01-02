@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -91,6 +92,19 @@ func (c *Config) validateConductor(warnings *[]Warning) error {
 	if _, _, err := signing.ParseFingerprint(cfg.TrustRosterRootFingerprint); err != nil {
 		return fmt.Errorf("conductor.trust_roster_root_fingerprint: %w", err)
 	}
+	if _, err := pqsig.ParseOptionalPublicKey(cfg.TrustRosterRootMLDSAPublicKey); err != nil {
+		return fmt.Errorf("conductor.trust_roster_root_mldsa_public_key: %w", err)
+	}
+	if cfg.AuditMLDSASigningKeyPath != "" {
+		const field = "conductor.audit_mldsa_signing_key_path"
+		if err := validateConductorAbsolutePath(field, cfg.AuditMLDSASigningKeyPath); err != nil {
+			return err
+		}
+		if err := validateConductorPrivateParent(field, cfg.AuditMLDSASigningKeyPath); err != nil {
+			return err
+		}
+	}
+
 	for field, value := range map[string]string{
 		"conductor.trust_roster_path":       cfg.TrustRosterPath,
 		"conductor.server_ca_file":          cfg.ServerCAFile,

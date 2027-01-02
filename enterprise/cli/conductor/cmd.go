@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
@@ -69,6 +70,7 @@ type serveOptions struct {
 }
 
 type auditKeySpec struct {
+	mldsa      string
 	id         string
 	inline     string
 	file       string
@@ -78,6 +80,7 @@ type auditKeySpec struct {
 }
 
 type controlKeySpec struct {
+	mldsa   string
 	id      string
 	inline  string
 	file    string
@@ -167,10 +170,10 @@ func serveCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.adminFleetID, "admin-fleet", "", "optional fleet scope for every admin bearer request")
 	cmd.Flags().DurationVar(&opts.auditRetention, "audit-retention", 0, "duration to keep SQLite audit evidence; older batches are pruned at startup (0 = keep forever)")
 	cmd.Flags().StringArrayVar(&opts.trustedAuditKeys, "trusted-audit-key", nil,
-		"trusted audit signing key as comma-separated kv pairs: 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE]'; "+
+		"trusted audit signing key as comma-separated kv pairs: 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE][,mldsa=HEX]'; "+
 			"org= is required so a key cannot authenticate batches across orgs; repeatable")
 	cmd.Flags().StringArrayVar(&opts.trustedControlKeys, "trusted-control-key", nil,
-		"trusted emergency control key as comma-separated kv pairs: 'id=ID,purpose=(remote-kill-signing|policy-bundle-rollback),(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path)'; repeatable")
+		"trusted emergency control key as comma-separated kv pairs: 'id=ID,purpose=(remote-kill-signing|policy-bundle-rollback),(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path)[,mldsa=HEX]'; repeatable")
 	cmd.Flags().DurationVar(&opts.remoteKillMaxTTL, "remote-kill-max-validity", opts.remoteKillMaxTTL, "maximum validity window for published Conductor remote-kill messages")
 	cmd.Flags().DurationVar(&opts.rollbackMaxTTL, "rollback-max-validity", opts.rollbackMaxTTL, "maximum validity window for published Conductor rollback authorizations")
 	cmd.Flags().DurationVar(&opts.enrollmentTokenMaxTTL, "enrollment-token-max-validity", opts.enrollmentTokenMaxTTL, "maximum validity window for minted Conductor follower enrollment tokens")
@@ -527,11 +530,16 @@ func buildAuditKeyResolver(values []string) (controlplane.AuditKeyResolver, erro
 		if err != nil {
 			return nil, fmt.Errorf("load trusted audit key %q: %w", spec.id, err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(spec.mldsa)
+		if err != nil {
+			return nil, fmt.Errorf("load ML-DSA pin for key %q: %w", spec.id, err)
+		}
 		keys = append(keys, controlplane.StaticAuditKey{
 			KeyID: spec.id,
 			Key: conductorcore.SignatureKey{
-				PublicKey:  pub,
-				KeyPurpose: signing.PurposeAuditBatchSigning,
+				PublicKey:      pub,
+				MLDSAPublicKey: partner,
+				KeyPurpose:     signing.PurposeAuditBatchSigning,
 			},
 			OrgID:      spec.orgID,
 			FleetID:    spec.fleetID,
@@ -555,12 +563,17 @@ func buildControlKeyResolver(values []string) (conductorcore.SignatureKeyResolve
 		if err != nil {
 			return nil, fmt.Errorf("load trusted control key %q: %w", spec.id, err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(spec.mldsa)
+		if err != nil {
+			return nil, fmt.Errorf("load ML-DSA pin for key %q: %w", spec.id, err)
+		}
 		if _, dup := keys[spec.id]; dup {
 			return nil, fmt.Errorf("duplicate --trusted-control-key id %q", spec.id)
 		}
 		keys[spec.id] = conductorcore.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: spec.purpose,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     spec.purpose,
 		}
 	}
 	return func(keyID string) (conductorcore.SignatureKey, error) {
@@ -598,6 +611,11 @@ func parseAuditKeySpec(raw string) (auditKeySpec, error) {
 			spec.id = v
 		case "inline":
 			spec.inline = v
+		case "mldsa":
+			if v == "" {
+				return auditKeySpec{}, errors.New("mldsa= requires a public key in hex")
+			}
+			spec.mldsa = v
 		case "file":
 			spec.file = v
 		case "org":
@@ -648,6 +666,11 @@ func parseControlKeySpec(raw string) (controlKeySpec, error) {
 			spec.id = v
 		case "inline":
 			spec.inline = v
+		case "mldsa":
+			if v == "" {
+				return controlKeySpec{}, errors.New("mldsa= requires a public key in hex")
+			}
+			spec.mldsa = v
 		case "file":
 			spec.file = v
 		case "purpose":

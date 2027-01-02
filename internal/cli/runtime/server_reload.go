@@ -321,6 +321,11 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		if conductorRuntimeChanged(oldCfg, newCfg) {
 			attemptedHash := newCfg.Hash()
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: conductor settings changed — requires restart, ignoring\n")
+			if (oldCfg.Conductor.TrustRosterRootMLDSAPublicKey != "" && newCfg.Conductor.TrustRosterRootMLDSAPublicKey == "") ||
+				(oldCfg.Conductor.AuditMLDSASigningKeyPath != "" && newCfg.Conductor.AuditMLDSASigningKeyPath == "") {
+				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: attempted removal of Conductor ML-DSA trust or signing configuration ignored")
+				s.logger.LogConfigReload("ignored", "conductor ML-DSA downgrade", attemptedHash)
+			}
 			// Surface to the audit channel as well as stderr. Conductor
 			// settings sit on the trust boundary with Boss: silently
 			// preserving them on reload is the right choice, but an

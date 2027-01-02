@@ -50,6 +50,9 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("\nIdentity: spiffe://%s/orgs/%s/fleets/%s/instances/%s/environments/%s\n",
 		r.TrustDomain, r.Identity.OrgID, r.Identity.FleetID, r.Identity.InstanceID, r.Identity.Environment)
 	w("Trust root fingerprint: %s\n", r.RootFingerprint)
+	if r.rootMLDSAPin != "" {
+		w("Trust root ML-DSA public key: %s\n", r.rootMLDSAPin)
+	}
 
 	w("\n── Run the real fleet ──────────────────────────────────────────────\n")
 	w("Export the generated dev license (the spawned fleet's own key, not your\nEnterprise license):\n")
@@ -69,9 +72,19 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("    --publisher-token-file %s \\\n", r.Layout.PublisherTokenPath)
 	w("    --auditor-token-file %s \\\n", r.Layout.AuditorTokenPath)
 	w("    --admin-token-file %s \\\n", r.Layout.AdminTokenPath)
-	w("    --trusted-control-key id=%s,purpose=remote-kill-signing,file=%s \\\n", remoteKillKeyID, r.Layout.RemoteKillPubPath)
-	w("    --trusted-control-key id=%s,purpose=remote-kill-signing,file=%s \\\n", remoteKillSecondKeyID, r.Layout.RemoteKillSecondPubPath)
-	w("    --trusted-control-key id=%s,purpose=policy-bundle-rollback,file=%s \\\n", rollbackKeyID, r.Layout.RollbackPubPath)
+	controlKey := func(id, purpose, path string) string {
+		spec := fmt.Sprintf("id=%s,purpose=%s,file=%s", id, purpose, path)
+		if pin := r.controlMLDSAPins[id]; pin != "" {
+			spec += ",mldsa=" + pin
+		}
+		return spec
+	}
+	w("    --trusted-control-key %s \\\n", shellQuote(controlKey(remoteKillKeyID, "remote-kill-signing", r.Layout.RemoteKillPubPath)))
+	w("    --trusted-control-key %s \\\n", shellQuote(controlKey(remoteKillSecondKeyID, "remote-kill-signing", r.Layout.RemoteKillSecondPubPath)))
+	w("    --trusted-control-key %s \\\n", shellQuote(controlKey(rollbackKeyID, "policy-bundle-rollback", r.Layout.RollbackPubPath)))
+	if r.rootMLDSAPin != "" {
+		w("    --trusted-control-key %s \\\n", shellQuote(controlKey(rollbackSecondKeyID, "policy-bundle-rollback", r.Layout.RollbackSecondPubPath)))
+	}
 	w("    --probe-listen 127.0.0.1:9092\n")
 	w("\n2) Enroll the follower. Bootstrap proved enrollment in-process; a standalone\n")
 	w("   follower still has to enroll itself, and it only does that when its config\n")
@@ -107,6 +120,13 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("   verify the existing enrollment and signer before changing trust. See\n")
 	w("   the production runbook, section 11. Without the marker the follower\n")
 	w("   skips its runtime status POST.\n")
+	writeKillPartners := func() {
+		if r.rootMLDSAPin != "" {
+			w("    --mldsa-signing-key %s \\\n", shellQuote(remoteKillKeyID+"="+partnerPath(r.Layout.RemoteKillKeyPath)))
+			w("    --mldsa-signing-key %s \\\n", shellQuote(remoteKillSecondKeyID+"="+partnerPath(r.Layout.RemoteKillSecondKeyPath)))
+		}
+	}
+
 	w("\n4) Exercise remote kill and resume. Both generated remote-kill signers are\n")
 	w("   required for either catastrophic action:\n")
 	w("  pipelock conductor kill \\\n")
@@ -114,6 +134,7 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("    --org %s --fleet %s --instance '*' \\\n", shellQuote(r.Identity.OrgID), shellQuote(r.Identity.FleetID))
 	w("    --signing-key %s \\\n", shellQuote(r.Layout.RemoteKillKeyPath))
 	w("    --signing-key %s \\\n", shellQuote(r.Layout.RemoteKillSecondKeyPath))
+	writeKillPartners()
 	w("    --reason 'bootstrap emergency exercise' --counter 1 --ttl 15m \\\n")
 	w("    --admin-token-file %s \\\n", shellQuote(r.Layout.AdminTokenPath))
 	w("    --tls-cert %s --tls-key %s \\\n", shellQuote(r.Layout.FollowerClientCertPath), shellQuote(r.Layout.FollowerClientKeyPath))
@@ -123,6 +144,7 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("    --org %s --fleet %s --instance '*' \\\n", shellQuote(r.Identity.OrgID), shellQuote(r.Identity.FleetID))
 	w("    --signing-key %s \\\n", shellQuote(r.Layout.RemoteKillKeyPath))
 	w("    --signing-key %s \\\n", shellQuote(r.Layout.RemoteKillSecondKeyPath))
+	writeKillPartners()
 	w("    --reason 'bootstrap emergency exercise complete' --counter 2 --ttl 15m \\\n")
 	w("    --admin-token-file %s \\\n", shellQuote(r.Layout.AdminTokenPath))
 	w("    --tls-cert %s --tls-key %s \\\n", shellQuote(r.Layout.FollowerClientCertPath), shellQuote(r.Layout.FollowerClientKeyPath))

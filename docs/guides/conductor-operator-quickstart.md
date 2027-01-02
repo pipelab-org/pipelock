@@ -14,6 +14,8 @@ Conductor is an Enterprise-tier control plane. Its commands only exist in an
 enterprise build of Pipelock, and every command fails closed on license
 verification before it opens a network connection.
 
+New dev bootstrap material includes ML-DSA-87 signing partners. Use the pins and key paths printed by bootstrap when starting that fleet. For an existing deployment, follow the [production signature rollout](conductor-production-runbook.md#roll-out-ml-dsa-87-partners).
+
 ## What you need before you start
 
 1. **An enterprise build of Pipelock.** The public release binary does not carry

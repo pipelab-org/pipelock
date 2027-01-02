@@ -11,14 +11,22 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"go/build"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -286,7 +294,8 @@ func TestRun_StandsUpVerifyingFleet(t *testing.T) {
 		res.Layout.CACertPath, res.Layout.CAKeyPath,
 		res.Layout.ConductorServerCertPath, res.Layout.ConductorServerKeyPath,
 		res.Layout.FollowerClientCertPath, res.Layout.FollowerClientKeyPath,
-		res.Layout.FollowerAuditKeyPath, res.Layout.FollowerConfigPath,
+		res.Layout.FollowerAuditKeyPath, res.Layout.FollowerAuditMLDSAKeyPath, res.Layout.FollowerConfigPath,
+		partnerPath(res.Layout.RosterRootKeyPath), partnerPath(res.Layout.RemoteKillKeyPath), partnerPath(res.Layout.RemoteKillSecondKeyPath),
 		res.Layout.TrustRosterPath, res.Layout.PolicySigningKeyPath, res.Layout.LicenseTokenPath,
 		res.Layout.RemoteKillKeyPath, res.Layout.RemoteKillSecondKeyPath,
 		res.Layout.PublisherTokenPath, res.Layout.AuditorTokenPath, res.Layout.AdminTokenPath,
@@ -306,7 +315,7 @@ func TestRun_StandsUpVerifyingFleet(t *testing.T) {
 	assertDeploymentKeyFile(t, res.Layout.RemoteKillKeyPath, signing.PurposeRemoteKillSigning, remoteKillKeyID)
 	assertDeploymentKeyFile(t, res.Layout.RemoteKillSecondKeyPath, signing.PurposeRemoteKillSigning, remoteKillSecondKeyID)
 	assertDeploymentKeyFile(t, res.Layout.RollbackKeyPath, signing.PurposePolicyBundleRollback, rollbackKeyID)
-	roster, err := signing.LoadRoster(res.Layout.TrustRosterPath, res.RootFingerprint)
+	roster, err := signing.LoadRosterWithMLDSA(res.Layout.TrustRosterPath, res.RootFingerprint, res.rootMLDSAPin)
 	if err != nil {
 		t.Fatalf("load bootstrap trust roster: %v", err)
 	}
@@ -318,8 +327,20 @@ func TestRun_StandsUpVerifyingFleet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve second remote-kill key: %v", err)
 	}
-	if firstKillKey.PublicKeyHex == secondKillKey.PublicKeyHex {
+	if firstKillKey.PublicKeyHex == secondKillKey.PublicKeyHex || firstKillKey.MLDSAPublicKeyHex == "" || firstKillKey.MLDSAPublicKeyHex == secondKillKey.MLDSAPublicKeyHex {
 		t.Fatal("bootstrap trust roster maps both remote-kill ids to one public key")
+	}
+
+	batchData, err := os.ReadFile(res.Layout.AuditBatchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch auditbatcher.Batch
+	if err := json.Unmarshal(batchData, &batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Envelope.Signatures) != 2 || batch.Envelope.Signatures[1].Algorithm != pqsig.Algorithm {
+		t.Fatal("bootstrap proof did not persist a dual-signed audit batch")
 	}
 
 	// Quickstart output makes the honest claim and never prints a token value.
@@ -328,6 +349,7 @@ func TestRun_StandsUpVerifyingFleet(t *testing.T) {
 		"verifying fleet stood up", "DEPLOYMENT-ENFORCED", "pipelock conductor serve", "pipelock run -c",
 		"--publisher-org 'org-local'", "--auditor-org 'org-local'", "--admin-org 'org-local'",
 		"conductor-remote-kill-1", "conductor-remote-kill-2", "pipelock conductor kill", "pipelock conductor resume",
+		"--mldsa-signing-key", ",mldsa=",
 		"--signing-key '" + res.Layout.RemoteKillKeyPath + "'", "--signing-key '" + res.Layout.RemoteKillSecondKeyPath + "'",
 	} {
 		if !strings.Contains(q, want) {
@@ -383,5 +405,189 @@ func TestRun_SkipProofGeneratesMaterialOnly(t *testing.T) {
 	}
 	if _, statErr := os.Stat(res.Layout.ManifestPath); statErr != nil {
 		t.Fatalf("SkipProof should still write the manifest: %v", statErr)
+	}
+}
+
+func TestRunTLSKeyType(t *testing.T) {
+	for _, tc := range []struct {
+		name, other certgen.KeyType
+	}{
+		{certgen.ECDSAP256, certgen.MLDSA87},
+		{certgen.MLDSA87, certgen.ECDSAP256},
+	} {
+		t.Run(string(tc.name), func(t *testing.T) {
+			if !slices.Contains(build.Default.ReleaseTags, "go1.27") && tc.name == certgen.MLDSA87 {
+				t.Skip("native ML-DSA TLS requires Go 1.27")
+			}
+			opts := Options{Dir: privateFleetDir(t), TLSKeyType: tc.name}
+			first, err := Run(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := loadManifest(first.Layout.ManifestPath)
+			wantManifestType := tc.name
+			if tc.name == certgen.ECDSAP256 {
+				wantManifestType = "" // Keep the legacy ECDSA manifest format.
+			}
+			if err != nil || m.TLSKeyType != wantManifestType {
+				t.Fatalf("manifest TLS key type = %q, error %v; want %q", m.TLSKeyType, err, wantManifestType)
+			}
+			reused, err := Run(t.Context(), opts)
+			if err != nil || !reused.Reused || !reused.Proof.OfflineVerified {
+				t.Fatalf("reuse did not complete its proof: %v", err)
+			}
+			caBefore, err := os.ReadFile(first.Layout.CACertPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if certgen.CheckKeyType(tc.other) == nil {
+				for _, force := range []bool{false, true} {
+					wrong := Options{Dir: opts.Dir, TLSKeyType: tc.other, Force: force, SkipProof: true}
+					if _, err := Run(t.Context(), wrong); err == nil || !strings.Contains(err.Error(), "differs from --tls-key-type") {
+						t.Fatalf("changing TLS type with force=%t: %v", force, err)
+					}
+				}
+			}
+			caAfter, err := os.ReadFile(first.Layout.CACertPath)
+			if err != nil || !bytes.Equal(caBefore, caAfter) {
+				t.Fatalf("refused invocation changed CA: %v", err)
+			}
+
+			opts.Force = true
+			forced, err := Run(t.Context(), opts)
+			if err != nil || forced.Reused || !forced.Proof.OfflineVerified {
+				t.Fatalf("forced bootstrap did not complete its proof: %v", err)
+			}
+			caAfter, err = os.ReadFile(forced.Layout.CACertPath)
+			if err != nil || bytes.Equal(caBefore, caAfter) {
+				t.Fatalf("force did not regenerate CA: %v", err)
+			}
+			if certgen.CheckKeyType(tc.other) == nil {
+				if err := os.Remove(forced.Layout.ManifestPath); err != nil {
+					t.Fatal(err)
+				}
+				wrong := Options{Dir: opts.Dir, TLSKeyType: tc.other, Force: true, SkipProof: true}
+				if _, err := Run(t.Context(), wrong); err == nil || !strings.Contains(err.Error(), "differs from --tls-key-type") {
+					t.Fatalf("changing TLS type in partial directory: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunTLSKeyTypeRefusesUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		keyType certgen.KeyType
+		want    string
+	}{
+		{"unknown", "unsupported certificate key type"},
+		{certgen.MLDSA87, certgen.ErrMLDSATLSUnsupported.Error()},
+	} {
+		t.Run(string(tc.keyType), func(t *testing.T) {
+			if slices.Contains(build.Default.ReleaseTags, "go1.27") && tc.keyType == certgen.MLDSA87 {
+				t.Skip("native ML-DSA TLS is available")
+			}
+			dir := privateFleetDir(t)
+			_, err := Run(t.Context(), Options{Dir: dir, TLSKeyType: tc.keyType, Force: true, SkipProof: true})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("bootstrap error = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("bootstrap wrote to its output directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunTLSKeyTypeRefusesMixedMaterial(t *testing.T) {
+	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
+		t.Skip("native ML-DSA TLS requires Go 1.27")
+	}
+	opts := Options{Dir: privateFleetDir(t), TLSKeyType: certgen.MLDSA87, SkipProof: true}
+	res, err := Run(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := loadBootstrapTLSPair(res.Layout.CACertPath, res.Layout.CAKeyPath, opts.TLSKeyType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classicalLeaf, err := certgen.GenerateLeafCert(ca.Leaf, ca.PrivateKey, certgen.LeafOptions{
+		KeyType: certgen.ECDSAP256, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, TTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCertKeyPEM(res.Layout.ConductorServerCertPath, res.Layout.ConductorServerKeyPath, classicalLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "load conductor server cert: certificate key type does not match") {
+		t.Fatalf("reuse of mixed material: %v", err)
+	}
+	// The classical leaf is otherwise valid for this server and CA.
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.Leaf)
+	leaf, err := x509.ParseCertificate(classicalLeaf.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, DNSName: "127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootstrapPinComparisonAcceptsUppercaseHex(t *testing.T) {
+	dir := privateFleetDir(t)
+	opts := Options{Dir: dir, SkipProof: true}
+	res, err := Run(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("initial Run: %v", err)
+	}
+
+	m, err := loadManifest(res.Layout.ManifestPath)
+	if err != nil {
+		t.Fatalf("loadManifest: %v", err)
+	}
+	prefix, hexPart, ok := strings.Cut(m.RootFingerprint, ":")
+	if !ok {
+		t.Fatalf("unexpected root_fingerprint %q", m.RootFingerprint)
+	}
+	m.RootFingerprint = prefix + ":" + strings.ToUpper(hexPart)
+	m.RootMLDSAPublicKey = strings.ToUpper(m.RootMLDSAPublicKey)
+	m.AuditMLDSAPublicKey = strings.ToUpper(m.AuditMLDSAPublicKey)
+	encoded, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(res.Layout.ManifestPath, append(encoded, '\n')); err != nil {
+		t.Fatal(err)
+	}
+
+	reused, err := Run(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Run reuse with uppercase manifest pins: %v", err)
+	}
+	if !reused.Reused {
+		t.Fatal("expected reused bootstrap")
+	}
+
+	upperPins := map[string]string{
+		remoteKillKeyID:       strings.ToUpper(res.controlMLDSAPins[remoteKillKeyID]),
+		remoteKillSecondKeyID: strings.ToUpper(res.controlMLDSAPins[remoteKillSecondKeyID]),
+	}
+	keys, err := loadBootstrapRemoteKillKeys(res.Layout, upperPins)
+	if err != nil {
+		t.Fatalf("loadBootstrapRemoteKillKeys with uppercase pins: %v", err)
+	}
+	for _, k := range keys {
+		zeroPrivateKey(k.private)
+	}
+
+	swappedPins := map[string]string{
+		remoteKillKeyID:       res.controlMLDSAPins[remoteKillSecondKeyID],
+		remoteKillSecondKeyID: res.controlMLDSAPins[remoteKillKeyID],
+	}
+	if _, err := loadBootstrapRemoteKillKeys(res.Layout, swappedPins); err == nil || !strings.Contains(err.Error(), "does not match its roster pin") {
+		t.Fatalf("swapped ML-DSA pins = %v, want mismatch rejection", err)
 	}
 }

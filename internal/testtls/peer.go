@@ -124,6 +124,9 @@ func (tc peerCase) run(serverConfig ServerConfig, newClient NewClient) error {
 	if accepted := err == nil && resp.StatusCode == http.StatusOK; accepted != tc.want {
 		return errors.Join(fmt.Errorf("accepted = %v, want %v", accepted, tc.want), err)
 	}
+	if tc.want && resp.TLS.CurveID != tls.X25519MLKEM768 {
+		return fmt.Errorf("key exchange = %s, want X25519MLKEM768", resp.TLS.CurveID)
+	}
 	return nil
 }
 

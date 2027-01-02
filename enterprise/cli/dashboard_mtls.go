@@ -26,6 +26,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/dashboard"
+	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
 
 const (
@@ -286,7 +287,7 @@ func loadDashboardClientCAs(path string) (*x509.CertPool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("--client-ca-file contains a malformed certificate: %w", err)
 		}
-		pool.AddCert(cert)
+		tlsfile.AddPeerCA(pool, cert)
 		added++
 	}
 	if added == 0 {

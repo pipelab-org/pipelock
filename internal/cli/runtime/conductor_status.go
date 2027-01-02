@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/policysync"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 const conductorStatusResponseBytes = 64 * 1024
@@ -77,6 +78,7 @@ type conductorPolicyStatusReporter struct {
 type conductorHeartbeatConfig struct {
 	signerKeyID string
 	privateKey  ed25519.PrivateKey
+	partner     *pqsig.PrivateKey
 }
 
 func newConductorPolicyStatusReporter(cfg *config.Config, client policysync.HTTPDoer, cache *applycache.Cache, activeSnapshot ...func() (applycache.VerifiedBundle, error)) (*conductorPolicyStatusReporter, error) {
@@ -198,7 +200,7 @@ func (r *conductorPolicyStatusReporter) ReportPolicyStatus(ctx context.Context, 
 	return nil
 }
 
-func (r *conductorPolicyStatusReporter) configureAppliedStateHeartbeat(enabled bool, signerKeyID string, privateKey ed25519.PrivateKey) {
+func (r *conductorPolicyStatusReporter) configureAppliedStateHeartbeat(enabled bool, signerKeyID string, privateKey ed25519.PrivateKey, partners ...*pqsig.PrivateKey) {
 	if r == nil {
 		return
 	}
@@ -206,9 +208,14 @@ func (r *conductorPolicyStatusReporter) configureAppliedStateHeartbeat(enabled b
 		r.heartbeatConfig.Store(nil)
 		return
 	}
+	var partner *pqsig.PrivateKey
+	if len(partners) > 0 {
+		partner = partners[0]
+	}
 	r.heartbeatConfig.Store(&conductorHeartbeatConfig{
 		signerKeyID: signerKeyID,
 		privateKey:  append(ed25519.PrivateKey(nil), privateKey...),
+		partner:     partner,
 	})
 }
 
@@ -239,7 +246,7 @@ func (r *conductorPolicyStatusReporter) reportAppliedStateHeartbeatLocked(ctx co
 		EmittedAt:     now,
 		AppliedState:  state,
 	}
-	signed, err := auditbatcher.SignAppliedStateHeartbeat(heartbeat, cfg.signerKeyID, cfg.privateKey)
+	signed, err := auditbatcher.SignAppliedStateHeartbeatWithPartner(heartbeat, cfg.signerKeyID, cfg.privateKey, cfg.partner)
 	if err != nil {
 		return fmt.Errorf("sign conductor applied-state heartbeat: %w", err)
 	}

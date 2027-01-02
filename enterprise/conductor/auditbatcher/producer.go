@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
@@ -67,6 +68,7 @@ type Producer struct {
 	recorderKeyID         string
 	followerPubHex        string
 	auditSigner           ed25519.PrivateKey
+	auditPartner          *pqsig.PrivateKey
 	now                   func() time.Time
 	entries               chan recorderObservation
 	done                  chan struct{}
@@ -98,6 +100,7 @@ type ProducerConfig struct {
 	AuditSignerKeyID  string
 	RecorderKeyID     string
 	AuditSigner       ed25519.PrivateKey
+	AuditPartner      *pqsig.PrivateKey
 	RecorderPublicKey ed25519.PublicKey
 	BufferSize        int
 	Now               func() time.Time
@@ -171,6 +174,7 @@ func NewProducer(cfg ProducerConfig) (*Producer, error) {
 		recorderKeyID:         cfg.RecorderKeyID,
 		followerPubHex:        hex.EncodeToString(cfg.RecorderPublicKey),
 		auditSigner:           append(ed25519.PrivateKey(nil), cfg.AuditSigner...),
+		auditPartner:          cfg.AuditPartner,
 		now:                   cfg.Now,
 		entries:               make(chan recorderObservation, cfg.BufferSize),
 		done:                  make(chan struct{}),
@@ -417,7 +421,7 @@ func (p *Producer) enqueueSegment(entries []recorder.Entry) error {
 	}
 	includedDrops := p.droppedAccounting()
 	envelope := p.envelope(entries, checkpoint, cp, payload, includedDrops, p.previousSegmentTails[key])
-	signed, err := SignEnvelope(envelope, p.auditSignerKeyID, p.auditSigner)
+	signed, err := SignEnvelopeWithPartner(envelope, p.auditSignerKeyID, p.auditSigner, p.auditPartner)
 	if err != nil {
 		p.drop(producerDropEnqueueError, droppedActions)
 		return fmt.Errorf("%s: %w", producerDropEnqueueError, err)

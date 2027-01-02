@@ -33,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	clisigning "github.com/luckyPipewrench/pipelock/internal/cli/signing"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
@@ -113,6 +114,7 @@ type publishOptions struct {
 	validity           time.Duration
 	minVersion         string
 	signingKey         string
+	mldsaSigningKey    string
 	switchFromAudience []string
 	switchFromBundleID string
 	switchFromVersion  uint64
@@ -121,6 +123,7 @@ type publishOptions struct {
 	switchReason       string
 	switchTTL          time.Duration
 	switchSigningKeys  []string
+	switchMLDSAKeys    []string
 	allowFleetSkew     bool
 	fleetSkewReason    string
 	dryRun             bool
@@ -214,6 +217,7 @@ func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, flagOpts publish
 	cmd.Flags().DurationVar(&opts.validity, "validity", opts.validity, "validity window for the bundle starting now (not_before=now, expires_at=now+validity)")
 	cmd.Flags().StringVar(&opts.minVersion, "min-pipelock-version", "", "minimum pipelock version a follower must run to apply this bundle (major.minor.patch)")
 	cmd.Flags().StringVar(&opts.signingKey, "signing-key", "", "path to a policy-bundle-signing key file from 'pipelock signing key generate'")
+	cmd.Flags().StringVar(&opts.mldsaSigningKey, "mldsa-signing-key", "", "path to the policy-bundle-signing ML-DSA partner key file")
 	cmd.Flags().StringArrayVar(&opts.switchFromAudience, "stream-switch-from-audience", nil, "source audience for an authorized cross-stream retarget; same syntax as --audience")
 	cmd.Flags().StringVar(&opts.switchFromBundleID, "stream-switch-from-bundle-id", "", "source bundle id currently active on followers for an authorized stream switch")
 	cmd.Flags().Uint64Var(&opts.switchFromVersion, "stream-switch-from-version", 0, "source bundle version currently active on followers for an authorized stream switch")
@@ -222,6 +226,7 @@ func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, flagOpts publish
 	cmd.Flags().StringVar(&opts.switchReason, "stream-switch-reason", "", "operator reason recorded in the stream switch authorization")
 	cmd.Flags().DurationVar(&opts.switchTTL, "stream-switch-ttl", time.Hour, "validity window for the stream switch authorization")
 	cmd.Flags().StringArrayVar(&opts.switchSigningKeys, "stream-switch-signing-key", nil, "path to a policy-bundle-rollback keypair file; repeat to supply the M-of-N stream-switch signers")
+	cmd.Flags().StringArrayVar(&opts.switchMLDSAKeys, "stream-switch-mldsa-signing-key", nil, "policy-bundle-rollback ML-DSA partner key as KEY_ID=PATH; repeat for each signer")
 	if flagOpts.fleetSkew {
 		cmd.Flags().BoolVar(&opts.allowFleetSkew, "allow-fleet-skew", false, "accept publish preflight skew for stale/unseen or unsupported followers; prefer a narrow --audience canary instead of overriding globally")
 		cmd.Flags().StringVar(&opts.fleetSkewReason, "allow-fleet-skew-reason", "", "operator reason required with --allow-fleet-skew; recorded by the Conductor")
@@ -421,13 +426,17 @@ func buildSignedBundle(opts publishOptions) (conductorcore.PolicyBundle, string,
 	if err != nil {
 		return conductorcore.PolicyBundle{}, "", nil, fmt.Errorf("compute signable preimage: %w", err)
 	}
-	signature := ed25519.Sign(priv, preimage)
-	bundle.Signatures = []conductorcore.SignatureProof{{
-		SignerKeyID: keyID,
-		KeyPurpose:  signing.PurposePolicyBundleSigning,
-		Algorithm:   conductorcore.SignatureAlgorithmEd25519,
-		Signature:   conductorcore.SignaturePrefixEd25519 + hex.EncodeToString(signature),
-	}}
+	var partner *pqsig.PrivateKey
+	if opts.mldsaSigningKey != "" {
+		partner, err = pqsig.LoadKeyFile(opts.mldsaSigningKey, string(signing.PurposePolicyBundleSigning))
+		if err != nil {
+			return conductorcore.PolicyBundle{}, "", nil, fmt.Errorf("--mldsa-signing-key: %w", err)
+		}
+	}
+	bundle.Signatures, err = conductorcore.SignProofs(conductorcore.DomainPolicyBundle, signing.PurposePolicyBundleSigning, keyID, preimage, priv, partner)
+	if err != nil {
+		return conductorcore.PolicyBundle{}, "", nil, err
+	}
 
 	// Validate locally so the operator gets the exact field error here instead
 	// of a generic 4xx from the Conductor. Validate also re-derives and checks
@@ -447,7 +456,7 @@ func hasStreamSwitchOptions(opts publishOptions) bool {
 		strings.TrimSpace(opts.switchFromHash) != "" ||
 		strings.TrimSpace(opts.switchAuthID) != "" ||
 		strings.TrimSpace(opts.switchReason) != "" ||
-		len(opts.switchSigningKeys) > 0
+		len(opts.switchSigningKeys) > 0 || len(opts.switchMLDSAKeys) > 0
 }
 
 func validateStreamSwitchInputs(opts publishOptions) error {
@@ -537,12 +546,12 @@ func buildStreamSwitchAuthorization(opts publishOptions, target conductorcore.Po
 		CreatedAt:         now,
 		ExpiresAt:         now.Add(opts.switchTTL),
 	}
-	keys, err := loadSigningKeys(opts.switchSigningKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposePolicyBundleRollback)
+	keys, err := loadSigningKeys(opts.switchSigningKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposePolicyBundleRollback, opts.switchMLDSAKeys...)
 	if err != nil {
 		return conductorcore.StreamSwitchAuthorization{}, err
 	}
 	defer zeroLoadedSigningKeys(keys)
-	auth.Signatures, err = signEmergencyPreimage(auth.SignablePreimage, signing.PurposePolicyBundleRollback, keys)
+	auth.Signatures, err = signEmergencyPreimage(auth.SignablePreimage, signing.PurposePolicyBundleRollback, keys, conductorcore.DomainStreamSwitch)
 	if err != nil {
 		return conductorcore.StreamSwitchAuthorization{}, err
 	}

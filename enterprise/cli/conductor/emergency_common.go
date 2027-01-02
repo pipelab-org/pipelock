@@ -25,6 +25,7 @@ import (
 
 	conductorcore "github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	clisigning "github.com/luckyPipewrench/pipelock/internal/cli/signing"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
@@ -86,8 +87,9 @@ type emergencyTransport interface {
 // loadedSigningKey pairs a signer key id (read from the keypair file, not
 // operator-supplied) with its decoded private key.
 type loadedSigningKey struct {
-	id   string
-	priv ed25519.PrivateKey
+	id      string
+	priv    ed25519.PrivateKey
+	partner *pqsig.PrivateKey
 }
 
 // loadSigningKeyFile reads one JSON keypair file produced by
@@ -161,7 +163,7 @@ func loadSigningKeyFile(path string, requiredPurpose signing.KeyPurpose) (loaded
 // rejects duplicate key_ids (two files declaring the same id) so they cannot be
 // mistaken for two distinct signers — the server enforces the same distinct-key
 // rule, but failing fast here gives a clearer message.
-func loadSigningKeys(files []string, minSigners int, purpose signing.KeyPurpose) ([]loadedSigningKey, error) {
+func loadSigningKeys(files []string, minSigners int, purpose signing.KeyPurpose, partnerFiles ...string) ([]loadedSigningKey, error) {
 	if len(files) == 0 {
 		return nil, errControlKeyFlagRequired
 	}
@@ -186,7 +188,32 @@ func loadSigningKeys(files []string, minSigners int, purpose signing.KeyPurpose)
 		return nil, fmt.Errorf("%w: this action requires %d distinct signers, got %d",
 			conductorcore.ErrThresholdRequired, minSigners, len(keys))
 	}
+	if err := loadSigningPartners(keys, partnerFiles, purpose); err != nil {
+		zeroLoadedSigningKeys(keys)
+		return nil, err
+	}
+
 	return keys, nil
+}
+
+func loadSigningPartners(keys []loadedSigningKey, files []string, purpose signing.KeyPurpose) error {
+	byID := make(map[string]*loadedSigningKey, len(keys))
+	for i := range keys {
+		byID[keys[i].id] = &keys[i]
+	}
+	for _, spec := range files {
+		id, path, ok := strings.Cut(spec, "=")
+		key := byID[id]
+		if !ok || path == "" || key == nil || key.partner != nil {
+			return fmt.Errorf("ML-DSA signing key must be one KEY_ID=PATH per supplied signer; invalid or duplicate id %q", id)
+		}
+		partner, err := pqsig.LoadKeyFile(path, string(purpose))
+		if err != nil {
+			return fmt.Errorf("load ML-DSA signing key for %q: %w", id, err)
+		}
+		key.partner = partner
+	}
+	return nil
 }
 
 func zeroLoadedSigningKeys(keys []loadedSigningKey) {
@@ -201,27 +228,20 @@ func zeroBytes(b []byte) {
 	}
 }
 
-// signEmergencyPreimage attaches one ed25519 SignatureProof per loaded key for
-// the given purpose. The preimage is produced once (from the unsigned message)
-// and every signer signs that identical canonical preimage, matching the
-// server-side threshold verifier which re-derives the same preimage and checks
-// each proof against it.
-func signEmergencyPreimage(preimage func() ([]byte, error), purpose signing.KeyPurpose, keys []loadedSigningKey) ([]conductorcore.SignatureProof, error) {
+// signEmergencyPreimage signs the same canonical preimage with each
+// operator's Ed25519 key and any configured partner.
+func signEmergencyPreimage(preimage func() ([]byte, error), purpose signing.KeyPurpose, keys []loadedSigningKey, domain pqsig.Domain) ([]conductorcore.SignatureProof, error) {
 	data, err := preimage()
 	if err != nil {
 		return nil, err
 	}
 	proofs := make([]conductorcore.SignatureProof, 0, len(keys))
 	for _, key := range keys {
-		if len(key.priv) != ed25519.PrivateKeySize {
-			return nil, fmt.Errorf("%w: signing key %q has wrong length", conductorcore.ErrInvalidSignature, key.id)
+		signed, err := conductorcore.SignProofs(domain, purpose, key.id, data, key.priv, key.partner)
+		if err != nil {
+			return nil, err
 		}
-		proofs = append(proofs, conductorcore.SignatureProof{
-			SignerKeyID: key.id,
-			KeyPurpose:  purpose,
-			Algorithm:   conductorcore.SignatureAlgorithmEd25519,
-			Signature:   conductorcore.SignaturePrefixEd25519 + hex.EncodeToString(ed25519.Sign(key.priv, data)),
-		})
+		proofs = append(proofs, signed...)
 	}
 	return proofs, nil
 }

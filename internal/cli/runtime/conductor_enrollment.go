@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -86,6 +87,14 @@ func runConductorAutoEnroll(ctx context.Context, cfg *config.Config, recPrivKey 
 	if err != nil {
 		return false, err
 	}
+	partner, err := pqsig.LoadOptionalKeyFile(cfg.Conductor.AuditMLDSASigningKeyPath, string(signing.PurposeAuditBatchSigning))
+	if err != nil {
+		return false, fmt.Errorf("load audit ML-DSA signing key: %w", err)
+	}
+	var partnerHex string
+	if partner != nil {
+		partnerHex = pqsig.EncodePublicKey(partner.PublicKey())
+	}
 	if client == nil {
 		client, err = newConductorEnrollmentHTTPClient(cfg.Conductor)
 		if err != nil {
@@ -100,9 +109,10 @@ func runConductorAutoEnroll(ctx context.Context, cfg *config.Config, recPrivKey 
 		return false, err
 	}
 	resp, err := enroller.Enroll(ctx, enrollmentclient.Request{
-		Token:          token,
-		AuditKeyID:     cfg.Conductor.AuditSigningKeyID,
-		AuditPublicKey: signing.EncodePublicKey(auditPub),
+		Token:               token,
+		AuditKeyID:          cfg.Conductor.AuditSigningKeyID,
+		AuditPublicKey:      signing.EncodePublicKey(auditPub),
+		AuditMLDSAPublicKey: partnerHex,
 	})
 	if err != nil {
 		return false, err

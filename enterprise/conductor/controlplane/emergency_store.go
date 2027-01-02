@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	emergencyStateFileName    = "emergency-controls.json"
-	maxEmergencyStateJSONSize = conductor.MaxConfigYAMLBytes * 2
+	emergencyStateFileName = "emergency-controls.json"
+	// Every kill and rollback stays in this file. A dual-signed one is about 15
+	// KiB, so this holds roughly 2,000.
+	maxEmergencyStateJSONSize = 32 << 20
 )
 
 var (
@@ -554,6 +556,10 @@ func writeEmergencyState(path string, record emergencyStateRecord) error {
 		return fmt.Errorf("conductor emergency store marshal state: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxEmergencyStateJSONSize {
+		// Never replace a readable file with one the next start would refuse.
+		return fmt.Errorf("%w: conductor emergency state (%d bytes > cap %d)", conductor.ErrPayloadTooLarge, len(data), maxEmergencyStateJSONSize)
+	}
 	return durableWrite(path, data)
 }
 

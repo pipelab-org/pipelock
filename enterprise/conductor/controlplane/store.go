@@ -58,7 +58,7 @@ const (
 	bundleRecordFileMode    = 0o600
 	bundleStoreDirMode      = 0o700
 	bundleStoreTempPattern  = ".bundle-*.tmp"
-	maxBundleRecordJSONSize = conductor.MaxConfigYAMLBytes * 2
+	maxBundleRecordJSONSize = conductor.MaxPolicyBundleJSONBytes
 	maxStreamHeadJSONSize   = 16 * 1024
 	streamHeadRecordVersion = 1
 )

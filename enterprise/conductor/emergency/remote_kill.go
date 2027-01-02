@@ -39,7 +39,10 @@ const (
 	RemoteKillStateFileName     = "remote-kill-state.json"
 	RemoteKillStateAnchorSuffix = ".anchor"
 	remoteKillStateContextFile  = "context.json"
-	maxRemoteKillStateBytes     = 16 * 1024
+	// maxRemoteKillStateBytes covers a full poll response stored again with its
+	// reason, after JSON escaping. A smaller cap could write a kill that the next
+	// start refuses to read.
+	maxRemoteKillStateBytes     = 4 * defaultRemoteKillResponseBytes
 	remoteKillDigestAlgorithmV1 = "remote-kill-replay-v1"
 )
 
@@ -531,6 +534,9 @@ func writeRemoteKillStateFileForContext(path, canonicalPath string, state remote
 		return fmt.Errorf("marshal conductor remote kill state: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxRemoteKillStateBytes {
+		return fmt.Errorf("%w: conductor remote kill state (%d bytes > cap %d)", conductor.ErrPayloadTooLarge, len(data), maxRemoteKillStateBytes)
+	}
 	tmp, err := os.CreateTemp(dir, ".remote-kill-state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create conductor remote kill state temp: %w", err)

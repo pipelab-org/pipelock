@@ -45,7 +45,7 @@ const (
 	MetricsPath                = "/metrics"
 	ReadyzPath                 = "/readyz"
 
-	defaultMaxRequestBodyBytes = conductor.MaxConfigYAMLBytes * 2
+	defaultMaxRequestBodyBytes = conductor.MaxPolicyBundleJSONBytes
 	defaultMaxAuditBodyBytes   = conductor.MaxAuditPayloadBytes * 2
 
 	DefaultRemoteKillMaxValidity = 72 * time.Hour
@@ -229,9 +229,10 @@ type createEnrollmentTokenResponse struct {
 }
 
 type enrollRequest struct {
-	Token          string `json:"token"`
-	AuditKeyID     string `json:"audit_key_id"`
-	AuditPublicKey string `json:"audit_public_key"`
+	Token               string `json:"token"`
+	AuditKeyID          string `json:"audit_key_id"`
+	AuditPublicKey      string `json:"audit_public_key"`
+	AuditMLDSAPublicKey string `json:"audit_mldsa_public_key,omitempty"`
 }
 
 type enrollResponse struct {

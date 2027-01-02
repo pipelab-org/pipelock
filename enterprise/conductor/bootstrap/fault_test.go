@@ -71,7 +71,7 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 	layout, opts, identity, material := freshMaterial(t)
 	now := opts.Now().UTC()
 
-	resolver, err := bootstrapRemoteKillKeyResolver(layout)
+	resolver, err := bootstrapRemoteKillKeyResolver(layout, material.controlMLDSAPins)
 	if err != nil {
 		t.Fatalf("bootstrapRemoteKillKeyResolver: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 
 	missingPublic := layout
 	missingPublic.RemoteKillSecondPubPath = filepath.Join(layout.Dir, "missing-second.pub")
-	if _, err := bootstrapRemoteKillKeyResolver(missingPublic); err == nil {
+	if _, err := bootstrapRemoteKillKeyResolver(missingPublic, nil); err == nil {
 		t.Fatal("remote-kill resolver accepted missing threshold key")
 	}
 	scratch := filepath.Join(layout.Dir, "missing-key-proof")
@@ -89,10 +89,10 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 		t.Fatal("Conductor proof started without the second remote-kill key")
 	}
 
-	if _, err := bootstrapRosterKeyResolver(layout, "wrong-root-fingerprint", now); err == nil {
+	if _, err := bootstrapRosterKeyResolver(layout, "wrong-root-fingerprint", material.rootMLDSAPin, now); err == nil {
 		t.Fatal("roster resolver accepted the wrong root fingerprint")
 	}
-	rosterResolver, err := bootstrapRosterKeyResolver(layout, material.rootFingerprint, now)
+	rosterResolver, err := bootstrapRosterKeyResolver(layout, material.rootFingerprint, material.rootMLDSAPin, now)
 	if err != nil {
 		t.Fatalf("bootstrapRosterKeyResolver: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 		t.Fatal("roster resolver accepted an unknown key")
 	}
 
-	keys, err := loadBootstrapRemoteKillKeys(layout)
+	keys, err := loadBootstrapRemoteKillKeys(layout, material.controlMLDSAPins)
 	if err != nil {
 		t.Fatalf("loadBootstrapRemoteKillKeys: %v", err)
 	}
@@ -121,15 +121,17 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 
 	missingPrivate := layout
 	missingPrivate.RemoteKillSecondKeyPath = filepath.Join(layout.Dir, "missing-second.key")
-	if _, err := loadBootstrapRemoteKillKeys(missingPrivate); err == nil {
+	if _, err := loadBootstrapRemoteKillKeys(missingPrivate, nil); err == nil {
 		t.Fatal("remote-kill loader accepted one private signer")
 	}
 	missingFirst := layout
 	missingFirst.RemoteKillKeyPath = filepath.Join(layout.Dir, "missing-first.key")
-	if err := proveRemoteKillLifecycle(context.Background(), missingFirst, opts, identity, material.rootFingerprint, material.adminToken, &proofCaller{}); err == nil {
+	if err := proveRemoteKillLifecycle(context.Background(), missingFirst, opts, identity, material, &proofCaller{}); err == nil {
 		t.Fatal("remote-kill lifecycle accepted missing signer material")
 	}
-	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, "wrong-root-fingerprint", material.adminToken, &proofCaller{}); err == nil {
+	wrongRoot := *material
+	wrongRoot.rootFingerprint = "wrong-root-fingerprint"
+	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, &wrongRoot, &proofCaller{}); err == nil {
 		t.Fatal("remote-kill lifecycle accepted the wrong roster root")
 	}
 
@@ -138,7 +140,7 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 	}))
 	defer accepting.Close()
 	acceptingCaller := &proofCaller{client: accepting.Client(), baseURL: accepting.URL}
-	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, material.rootFingerprint, material.adminToken, acceptingCaller); err == nil || !strings.Contains(err.Error(), "one-signer remote kill was accepted") {
+	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, material, acceptingCaller); err == nil || !strings.Contains(err.Error(), "one-signer remote kill was accepted") {
 		t.Fatalf("remote-kill lifecycle accepted one signer: %v", err)
 	}
 
@@ -159,7 +161,7 @@ func TestRemoteKillProofHelpersFailClosed(t *testing.T) {
 	if err := oversizedCaller.publishRemoteKill(context.Background(), material.adminToken, message); err == nil || !strings.Contains(err.Error(), "response exceeds") {
 		t.Fatalf("publishRemoteKill oversized response error = %v", err)
 	}
-	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, material.rootFingerprint, material.adminToken, caller); err == nil || !strings.Contains(err.Error(), "publish remote kill") {
+	if err := proveRemoteKillLifecycle(context.Background(), layout, opts, identity, material, caller); err == nil || !strings.Contains(err.Error(), "publish remote kill") {
 		t.Fatalf("remote-kill lifecycle publish error = %v", err)
 	}
 
@@ -188,7 +190,7 @@ func TestProduceSignedBatch_FailsOnUnwritableQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := produceSignedBatch(context.Background(), qfile, filepath.Join(dir, "r"), opts, id, priv, pub); err == nil {
+	if _, err := produceSignedBatch(context.Background(), qfile, filepath.Join(dir, "r"), opts, id, priv, pub, nil); err == nil {
 		t.Fatal("produceSignedBatch with an unusable queue dir should error")
 	}
 }
@@ -203,7 +205,7 @@ func TestProduceSignedBatch_HonorsCancelledContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := produceSignedBatch(ctx, filepath.Join(opts.Dir, "q"), filepath.Join(opts.Dir, "r"), opts, id, priv, pub); err == nil {
+	if _, err := produceSignedBatch(ctx, filepath.Join(opts.Dir, "q"), filepath.Join(opts.Dir, "r"), opts, id, priv, pub, nil); err == nil {
 		t.Fatal("produceSignedBatch with a cancelled context should fail closed")
 	}
 }
@@ -221,7 +223,7 @@ func TestProduceSignedBatch_FailsWhenQueueKeyringCannotBeCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := produceSignedBatch(context.Background(), filepath.Join(queueParent, "queue"), filepath.Join(opts.Dir, "recorder"), opts, id, priv, pub); err == nil || !strings.Contains(err.Error(), "load or initialize proof audit queue keyring") {
+	if _, err := produceSignedBatch(context.Background(), filepath.Join(queueParent, "queue"), filepath.Join(opts.Dir, "recorder"), opts, id, priv, pub, nil); err == nil || !strings.Contains(err.Error(), "load or initialize proof audit queue keyring") {
 		t.Fatalf("produceSignedBatch with unusable keyring parent error = %v, want keyring initialization failure", err)
 	}
 }
@@ -237,7 +239,7 @@ func TestProduceSignedBatch_FailsWhenQueueKeyringCannotBeSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := produceSignedBatch(context.Background(), filepath.Join(queueParent, "queue"), filepath.Join(opts.Dir, "recorder"), opts, id, priv, pub); err == nil || !strings.Contains(err.Error(), "load or initialize proof audit queue keyring") {
+	if _, err := produceSignedBatch(context.Background(), filepath.Join(queueParent, "queue"), filepath.Join(opts.Dir, "recorder"), opts, id, priv, pub, nil); err == nil || !strings.Contains(err.Error(), "load or initialize proof audit queue keyring") {
 		t.Fatalf("produceSignedBatch with directory keyring target error = %v, want keyring initialization failure", err)
 	}
 }
@@ -250,7 +252,7 @@ func TestProduceSignedBatchReusesDurableQueueKeyring(t *testing.T) {
 	}
 	queueDir := filepath.Join(opts.Dir, "proof-reuse", "queue")
 	recorderDir := filepath.Join(opts.Dir, "proof-reuse", "recorder")
-	if _, err := produceSignedBatch(context.Background(), queueDir, recorderDir, opts, id, priv, pub); err != nil {
+	if _, err := produceSignedBatch(context.Background(), queueDir, recorderDir, opts, id, priv, pub, nil); err != nil {
 		t.Fatal(err)
 	}
 	keyringPath := filepath.Join(filepath.Dir(queueDir), "queue-secrets", "keyring.json")
@@ -258,7 +260,7 @@ func TestProduceSignedBatchReusesDurableQueueKeyring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := produceSignedBatch(context.Background(), queueDir, recorderDir, opts, id, priv, pub); err != nil {
+	if _, err := produceSignedBatch(context.Background(), queueDir, recorderDir, opts, id, priv, pub, nil); err != nil {
 		t.Fatal(err)
 	}
 	after, err := auditbatcher.LoadKeyring(keyringPath)
@@ -271,11 +273,11 @@ func TestProduceSignedBatchReusesDurableQueueKeyring(t *testing.T) {
 }
 
 func TestLoadMaterialRejectsMissingQueueKeyring(t *testing.T) {
-	layout, _, _, _ := freshMaterial(t)
+	layout, opts, _, _ := freshMaterial(t)
 	if err := os.Remove(layout.FollowerQueueKeyring); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadMaterial(layout); err == nil || !strings.Contains(err.Error(), "load follower audit queue keyring") {
+	if _, err := loadMaterial(layout, manifest{TLSKeyType: opts.TLSKeyType}); err == nil || !strings.Contains(err.Error(), "load follower audit queue keyring") {
 		t.Fatalf("loadMaterial with missing queue keyring error = %v, want queue keyring load failure", err)
 	}
 }
@@ -311,11 +313,11 @@ func TestVerifyBatchOffline_RejectsWrongKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyBatchOffline(batch.Envelope, otherPub); err == nil {
+	if err := verifyBatchOffline(batch.Envelope, otherPub, h.material.auditPartner); err == nil {
 		t.Fatal("offline verification accepted a batch against the wrong key")
 	}
 	// Sanity: the right key still verifies.
-	if err := verifyBatchOffline(batch.Envelope, h.auditPub); err != nil {
+	if err := verifyBatchOffline(batch.Envelope, h.auditPub, h.material.auditPartner); err != nil {
 		t.Fatalf("offline verification rejected a valid batch: %v", err)
 	}
 }

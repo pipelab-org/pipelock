@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/bootstrap"
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 )
 
@@ -17,6 +18,7 @@ func bootstrapCmd() *cobra.Command {
 	var (
 		opts           bootstrap.Options
 		licenseCRLFile string
+		tlsKeyType     string
 	)
 	cmd := &cobra.Command{
 		Use:   "bootstrap",
@@ -44,7 +46,8 @@ capability separation and network policy; no single command can enforce that
 boundary for you.
 
 Re-running against an existing fleet directory reuses the material (no keys are
-re-issued); pass --force to regenerate in place.`,
+re-issued); pass --force to regenerate in place with the same TLS key type.
+Choose a new directory to change the TLS key type.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// License gate: bootstrap is the Enterprise fleet deployability
@@ -55,6 +58,7 @@ re-issued); pass --force to regenerate in place.`,
 				return err
 			}
 			opts.Out = cmd.OutOrStdout()
+			opts.TLSKeyType = certgen.KeyType(tlsKeyType)
 			_, err := bootstrap.Run(cmd.Context(), opts)
 			return err
 		},
@@ -69,6 +73,7 @@ re-issued); pass --force to regenerate in place.`,
 	cmd.Flags().StringVar(&opts.ListenHost, "listen-host", "", "loopback host for the Conductor listener and certificate SAN (default 127.0.0.1)")
 	cmd.Flags().IntVar(&opts.ConductorPort, "conductor-port", 0, "Conductor port baked into the follower config (default 8895)")
 	cmd.Flags().DurationVar(&opts.Validity, "validity", 0, "validity window for the generated CA, certificates, and license (default 90 days)")
+	cmd.Flags().StringVar(&tlsKeyType, "tls-key-type", string(certgen.ECDSAP256), "TLS CA and peer certificate key type: ecdsa-p256 or ml-dsa-87")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "regenerate material even if a complete prior bootstrap is present")
 	cmd.Flags().BoolVar(&opts.SkipProof, "skip-proof", false, "generate material without running the live round-trip proof")
 	cmd.Flags().StringVar(&licenseCRLFile, "license-crl-file", "", "signed license revocation list file; falls back to PIPELOCK_LICENSE_CRL_FILE")

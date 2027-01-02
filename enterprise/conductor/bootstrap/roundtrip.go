@@ -12,7 +12,6 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,8 +30,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/enrollmentclient"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
 
 const (
@@ -99,14 +100,14 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 	if !ok {
 		return nil, errors.New("follower audit key has no ed25519 public key")
 	}
-	if err := caller.enroll(ctx, opts, identity, material.adminToken, auditPub); err != nil {
+	if err := caller.enroll(ctx, opts, identity, material.adminToken, auditPub, material.auditPartner); err != nil {
 		return nil, fmt.Errorf("follower enrollment: %w", err)
 	}
-	if err := proveRemoteKillLifecycle(ctx, layout, opts, identity, material.rootFingerprint, material.adminToken, caller); err != nil {
+	if err := proveRemoteKillLifecycle(ctx, layout, opts, identity, material, caller); err != nil {
 		return nil, fmt.Errorf("remote-kill lifecycle: %w", err)
 	}
 
-	batch, err := produceSignedBatch(ctx, filepath.Join(scratch, "queue"), filepath.Join(scratch, "recorder"), opts, identity, material.auditKey, auditPub)
+	batch, err := produceSignedBatch(ctx, filepath.Join(scratch, "queue"), filepath.Join(scratch, "recorder"), opts, identity, material.auditKey, auditPub, material.auditPartner)
 	if err != nil {
 		return nil, fmt.Errorf("produce signed audit batch: %w", err)
 	}
@@ -124,7 +125,7 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 		return nil, fmt.Errorf("audit batch query-back: %w", err)
 	}
 
-	if err := verifyBatchOffline(batch.Envelope, auditPub); err != nil {
+	if err := verifyBatchOffline(batch.Envelope, auditPub, material.auditPartner); err != nil {
 		return nil, fmt.Errorf("offline audit-batch verification: %w", err)
 	}
 
@@ -150,15 +151,16 @@ func runProof(ctx context.Context, layout Layout, opts Options, identity control
 // verifyBatchOffline is done-state #2: the signed batch verifies with the
 // existing verifier (AuditBatchEnvelope.VerifySignaturesAt) against the
 // follower audit public key, with no running Conductor in the loop.
-func verifyBatchOffline(envelope conductorcore.AuditBatchEnvelope, auditPub ed25519.PublicKey) error {
+func verifyBatchOffline(envelope conductorcore.AuditBatchEnvelope, auditPub ed25519.PublicKey, partner *pqsig.PrivateKey) error {
 	resolve := func(signerKeyID string) (conductorcore.SignatureKey, error) {
 		if signerKeyID != auditKeyID {
 			return conductorcore.SignatureKey{}, conductorcore.ErrSignatureVerification
 		}
-		return conductorcore.SignatureKey{
-			PublicKey:  auditPub,
-			KeyPurpose: signing.PurposeAuditBatchSigning,
-		}, nil
+		key := conductorcore.SignatureKey{PublicKey: auditPub, KeyPurpose: signing.PurposeAuditBatchSigning}
+		if partner != nil {
+			key.MLDSAPublicKey = partner.PublicKey()
+		}
+		return key, nil
 	}
 	return envelope.VerifySignaturesAt(time.Now().UTC(), resolve)
 }
@@ -215,7 +217,7 @@ func startConductor(ctx context.Context, layout Layout, storageDir string, opts 
 			_ = emergencyControls.Close()
 		}
 	}()
-	emergencyKeys, err := bootstrapRemoteKillKeyResolver(layout)
+	emergencyKeys, err := bootstrapRemoteKillKeyResolver(layout, material.controlMLDSAPins)
 	if err != nil {
 		_ = auditStore.Close()
 		return nil, err
@@ -270,7 +272,7 @@ func startConductor(ctx context.Context, layout Layout, storageDir string, opts 
 	}
 
 	pool := x509.NewCertPool()
-	pool.AddCert(material.caCert)
+	tlsfile.AddPeerCA(pool, material.caCert)
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{material.serverCert},
@@ -305,7 +307,7 @@ func startConductor(ctx context.Context, layout Layout, storageDir string, opts 
 
 func newFollowerHTTPClient(material *materialSet, serverName string) *http.Client {
 	pool := x509.NewCertPool()
-	pool.AddCert(material.caCert)
+	tlsfile.AddPeerCA(pool, material.caCert)
 	return &http.Client{
 		Timeout: proofHTTPTimeout,
 		Transport: &http.Transport{
@@ -319,7 +321,7 @@ func newFollowerHTTPClient(material *materialSet, serverName string) *http.Clien
 	}
 }
 
-func bootstrapRemoteKillKeyResolver(layout Layout) (conductorcore.SignatureKeyResolver, error) {
+func bootstrapRemoteKillKeyResolver(layout Layout, pins map[string]string) (conductorcore.SignatureKeyResolver, error) {
 	keys := make(map[string]conductorcore.SignatureKey, conductorcore.RequiredCatastrophicSigners)
 	for _, key := range []struct {
 		id   string
@@ -332,9 +334,14 @@ func bootstrapRemoteKillKeyResolver(layout Layout) (conductorcore.SignatureKeyRe
 		if err != nil {
 			return nil, fmt.Errorf("load remote-kill public key %q: %w", key.id, err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(pins[key.id])
+		if err != nil {
+			return nil, err
+		}
 		keys[key.id] = conductorcore.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: signing.PurposeRemoteKillSigning,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     signing.PurposeRemoteKillSigning,
 		}
 	}
 	return func(keyID string) (conductorcore.SignatureKey, error) {
@@ -346,8 +353,8 @@ func bootstrapRemoteKillKeyResolver(layout Layout) (conductorcore.SignatureKeyRe
 	}, nil
 }
 
-func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, identity controlplane.FollowerIdentity, rootFingerprint, adminToken string, caller *proofCaller) error {
-	keys, err := loadBootstrapRemoteKillKeys(layout)
+func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, identity controlplane.FollowerIdentity, material *materialSet, caller *proofCaller) error {
+	keys, err := loadBootstrapRemoteKillKeys(layout, material.controlMLDSAPins)
 	if err != nil {
 		return err
 	}
@@ -358,7 +365,7 @@ func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, 
 	}()
 
 	now := opts.Now().UTC()
-	rosterResolver, err := bootstrapRosterKeyResolver(layout, rootFingerprint, now)
+	rosterResolver, err := bootstrapRosterKeyResolver(layout, material.rootFingerprint, material.rootMLDSAPin, now)
 	if err != nil {
 		return err
 	}
@@ -369,7 +376,7 @@ func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, 
 	if err := oneSigner.Validate(); !errors.Is(err, conductorcore.ErrThresholdRequired) {
 		return fmt.Errorf("one-signer remote kill error = %w, want threshold rejection", err)
 	}
-	if err := caller.publishRemoteKill(ctx, adminToken, oneSigner); err == nil {
+	if err := caller.publishRemoteKill(ctx, material.adminToken, oneSigner); err == nil {
 		return errors.New("one-signer remote kill was accepted by Conductor")
 	}
 
@@ -377,7 +384,7 @@ func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, 
 	if err != nil {
 		return fmt.Errorf("build remote kill: %w", err)
 	}
-	if err := caller.publishRemoteKill(ctx, adminToken, kill); err != nil {
+	if err := caller.publishRemoteKill(ctx, material.adminToken, kill); err != nil {
 		return fmt.Errorf("publish remote kill: %w", err)
 	}
 	if err := verifyBootstrapRemoteKillForFollower(kill, identity, now, rosterResolver); err != nil {
@@ -387,7 +394,7 @@ func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, 
 	if err != nil {
 		return fmt.Errorf("build remote-kill resume: %w", err)
 	}
-	if err := caller.publishRemoteKill(ctx, adminToken, resume); err != nil {
+	if err := caller.publishRemoteKill(ctx, material.adminToken, resume); err != nil {
 		return fmt.Errorf("publish remote-kill resume: %w", err)
 	}
 	if err := verifyBootstrapRemoteKillForFollower(resume, identity, now, rosterResolver); err != nil {
@@ -396,8 +403,8 @@ func proveRemoteKillLifecycle(ctx context.Context, layout Layout, opts Options, 
 	return nil
 }
 
-func bootstrapRosterKeyResolver(layout Layout, rootFingerprint string, now time.Time) (conductorcore.SignatureKeyResolver, error) {
-	roster, err := signing.LoadRoster(layout.TrustRosterPath, rootFingerprint)
+func bootstrapRosterKeyResolver(layout Layout, rootFingerprint, mldsaRootPin string, now time.Time) (conductorcore.SignatureKeyResolver, error) {
+	roster, err := signing.LoadRosterWithMLDSA(layout.TrustRosterPath, rootFingerprint, mldsaRootPin)
 	if err != nil {
 		return nil, fmt.Errorf("load bootstrap trust roster: %w", err)
 	}
@@ -410,7 +417,11 @@ func bootstrapRosterKeyResolver(layout Layout, rootFingerprint string, now time.
 		if err != nil {
 			return conductorcore.SignatureKey{}, err
 		}
-		return conductorcore.SignatureKey{PublicKey: pub, KeyPurpose: signing.KeyPurpose(key.KeyPurpose)}, nil
+		partner, err := pqsig.ParseOptionalPublicKey(key.MLDSAPublicKeyHex)
+		if err != nil {
+			return conductorcore.SignatureKey{}, err
+		}
+		return conductorcore.SignatureKey{PublicKey: pub, MLDSAPublicKey: partner, KeyPurpose: signing.KeyPurpose(key.KeyPurpose)}, nil
 	}, nil
 }
 
@@ -424,9 +435,10 @@ func verifyBootstrapRemoteKillForFollower(message conductorcore.RemoteKillMessag
 type bootstrapRemoteKillKey struct {
 	id      string
 	private ed25519.PrivateKey
+	partner *pqsig.PrivateKey
 }
 
-func loadBootstrapRemoteKillKeys(layout Layout) ([]bootstrapRemoteKillKey, error) {
+func loadBootstrapRemoteKillKeys(layout Layout, pins map[string]string) ([]bootstrapRemoteKillKey, error) {
 	keys := make([]bootstrapRemoteKillKey, 0, conductorcore.RequiredCatastrophicSigners)
 	for _, key := range []struct {
 		id   string
@@ -442,7 +454,25 @@ func loadBootstrapRemoteKillKeys(layout Layout) ([]bootstrapRemoteKillKey, error
 			}
 			return nil, err
 		}
-		keys = append(keys, bootstrapRemoteKillKey{id: key.id, private: private})
+		var partner *pqsig.PrivateKey
+		if pin := pins[key.id]; pin != "" {
+			var expectedPartner *pqsig.PublicKey
+			expectedPartner, err = pqsig.ParsePublicKey(pin)
+			if err == nil {
+				partner, err = pqsig.LoadKeyFile(partnerPath(key.path), string(signing.PurposeRemoteKillSigning))
+			}
+			if err == nil && !partner.PublicKey().Equal(expectedPartner) {
+				err = fmt.Errorf("bootstrap ML-DSA signing key %q does not match its roster pin", key.id)
+			}
+			if err != nil {
+				zeroPrivateKey(private)
+				for _, loaded := range keys {
+					zeroPrivateKey(loaded.private)
+				}
+				return nil, err
+			}
+		}
+		keys = append(keys, bootstrapRemoteKillKey{id: key.id, private: private, partner: partner})
 	}
 	return keys, nil
 }
@@ -467,19 +497,18 @@ func bootstrapRemoteKillMessage(identity controlplane.FollowerIdentity, state co
 	}
 	message.Signatures = make([]conductorcore.SignatureProof, 0, len(keys))
 	for _, key := range keys {
-		message.Signatures = append(message.Signatures, conductorcore.SignatureProof{
-			SignerKeyID: key.id,
-			KeyPurpose:  signing.PurposeRemoteKillSigning,
-			Algorithm:   conductorcore.SignatureAlgorithmEd25519,
-			Signature:   conductorcore.SignaturePrefixEd25519 + hex.EncodeToString(ed25519.Sign(key.private, preimage)),
-		})
+		proofs, err := conductorcore.SignProofs(conductorcore.DomainRemoteKill, signing.PurposeRemoteKillSigning, key.id, preimage, key.private, key.partner)
+		if err != nil {
+			return conductorcore.RemoteKillMessage{}, err
+		}
+		message.Signatures = append(message.Signatures, proofs...)
 	}
 	return message, nil
 }
 
 // --- producing a real signed audit batch --------------------------------
 
-func produceSignedBatch(ctx context.Context, queueDir, recorderDir string, opts Options, identity controlplane.FollowerIdentity, auditKey ed25519.PrivateKey, auditPub ed25519.PublicKey) (auditbatcher.Batch, error) {
+func produceSignedBatch(ctx context.Context, queueDir, recorderDir string, opts Options, identity controlplane.FollowerIdentity, auditKey ed25519.PrivateKey, auditPub ed25519.PublicKey, partner *pqsig.PrivateKey) (auditbatcher.Batch, error) {
 	// Fail closed on a cancelled bootstrap: do not produce or persist audit
 	// material once the operator has aborted. The recorder/producer are not
 	// context-aware, so this entry check is the cancellation gate.
@@ -511,6 +540,7 @@ func produceSignedBatch(ctx context.Context, queueDir, recorderDir string, opts 
 		AuditSignerKeyID:  auditKeyID,
 		RecorderKeyID:     recorderKeyID,
 		AuditSigner:       auditKey,
+		AuditPartner:      partner,
 		RecorderPublicKey: auditPub,
 		Now:               opts.Now,
 	})
@@ -617,7 +647,7 @@ func (c *proofCaller) awaitCapabilities(ctx context.Context) error {
 	return fmt.Errorf("conductor never became ready: %w", lastErr)
 }
 
-func (c *proofCaller) enroll(ctx context.Context, opts Options, identity controlplane.FollowerIdentity, adminToken string, auditPub ed25519.PublicKey) error {
+func (c *proofCaller) enroll(ctx context.Context, opts Options, identity controlplane.FollowerIdentity, adminToken string, auditPub ed25519.PublicKey, partner *pqsig.PrivateKey) error {
 	tokenReq := map[string]any{
 		"token_id":    enrollTokenID,
 		"org_id":      identity.OrgID,
@@ -653,6 +683,9 @@ func (c *proofCaller) enroll(ctx context.Context, opts Options, identity control
 		"token":            issued.Token,
 		"audit_key_id":     auditKeyID,
 		"audit_public_key": signing.EncodePublicKey(auditPub),
+	}
+	if partner != nil {
+		enrollReq["audit_mldsa_public_key"] = pqsig.EncodePublicKey(partner.PublicKey())
 	}
 	enrollResp, err := c.do(ctx, http.MethodPost, controlplane.EnrollPath, "", enrollReq)
 	if err != nil {

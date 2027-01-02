@@ -30,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testtls"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -1005,4 +1006,37 @@ func TestEnvOnlyCommand_RequireIntermediateHonored(t *testing.T) {
 
 func TestMLDSAPinnedPeerHandshakes(t *testing.T) {
 	testtls.CheckMLDSAPeerHandshakes(t, serveTLSConfig)
+}
+
+func TestConductorStaticMLDSAPins(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSpec := "id=sample,inline=" + signing.EncodePublicKey(pub)
+	pin, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "partner.json"), string(signing.PurposeRemoteKillSigning))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"", "invalid", pin} {
+		control, controlErr := buildControlKeyResolver([]string{pubSpec + ",purpose=remote-kill-signing,mldsa=" + value})
+		audit, auditErr := buildAuditKeyResolver([]string{pubSpec + ",org=test-org,mldsa=" + value})
+		if value != pin {
+			if controlErr == nil || auditErr == nil {
+				t.Fatal("invalid partner pin was accepted")
+			}
+			continue
+		}
+		if controlErr != nil || auditErr != nil {
+			t.Fatalf("configure partner pin: control=%v audit=%v", controlErr, auditErr)
+		}
+		controlKey, err := control("sample")
+		if err != nil || controlKey.MLDSAPublicKey == nil || pqsig.EncodePublicKey(controlKey.MLDSAPublicKey) != pin {
+			t.Fatalf("control partner key resolution: %v", err)
+		}
+		auditKey, err := audit(controlplane.FollowerIdentity{OrgID: "test-org"}, "sample")
+		if err != nil || auditKey.MLDSAPublicKey == nil || pqsig.EncodePublicKey(auditKey.MLDSAPublicKey) != pin {
+			t.Fatalf("audit partner key resolution: %v", err)
+		}
+	}
 }

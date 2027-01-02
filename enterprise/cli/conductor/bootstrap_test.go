@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 )
 
@@ -77,14 +78,39 @@ func TestBootstrapCmd_NoFleetLicenseFailsClosed(t *testing.T) {
 }
 
 func TestBootstrapCmd_StandsUpFleet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"default", nil},
+		{"ml-dsa-87", []string{"--tls-key-type", "ml-dsa-87"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testBootstrapCmdFleet(t, tc.args)
+		})
+	}
+}
+
+func testBootstrapCmdFleet(t *testing.T, tlsArgs []string) {
+	t.Helper()
 	setFleetLicenseEnv(t)
 	dir := privateFleetDir(t)
 	var out bytes.Buffer
 	cmd := Cmd()
-	cmd.SetArgs([]string{"bootstrap", "--dir", dir, "--fleet", "demo", "--trust-domain", "demo.example", "--conductor-id", "conductor-demo"})
+	cmd.SetArgs(append([]string{"bootstrap", "--dir", dir, "--fleet", "demo", "--trust-domain", "demo.example", "--conductor-id", "conductor-demo"}, tlsArgs...))
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	if err := cmd.Execute(); err != nil {
+	err := cmd.Execute()
+	if len(tlsArgs) != 0 && errors.Is(certgen.CheckKeyType(certgen.MLDSA87), certgen.ErrMLDSATLSUnsupported) {
+		if !errors.Is(err, certgen.ErrMLDSATLSUnsupported) {
+			t.Fatalf("bootstrap on Go without native ML-DSA support: %v", err)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("bootstrap wrote to its output directory: %v", statErr)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	got := out.String()

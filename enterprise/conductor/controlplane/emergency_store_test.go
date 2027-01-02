@@ -7,6 +7,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -601,5 +602,31 @@ func signConductorPreimage(t *testing.T, preimage func() ([]byte, error), purpos
 			return conductor.SignatureKey{}, conductor.ErrSignatureVerification
 		}
 		return key, nil
+	}
+}
+
+// A write the next start would refuse must leave the readable file in place.
+func TestEmergencyStateNeverOutgrowsItsReader(t *testing.T) {
+	now := time.Date(2026, 5, 23, 12, 0, 0, 0, time.UTC)
+	msg, _ := signedRemoteKillMessageWithTTL(t, "kill-1", 1, now, time.Hour)
+	record := storedRemoteKill(t, msg, now)
+	path := filepath.Join(t.TempDir(), emergencyStateFileName)
+	if err := writeEmergencyState(path, emergencyStateRecord{RemoteKills: []StoredRemoteKill{record}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var many []StoredRemoteKill
+	for range maxEmergencyStateJSONSize/(len(before)-64) + 100 {
+		many = append(many, record)
+	}
+	if err := writeEmergencyState(path, emergencyStateRecord{RemoteKills: many}); !errors.Is(err, conductor.ErrPayloadTooLarge) {
+		t.Fatalf("oversized write: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("the readable file changed: %v", err)
 	}
 }

@@ -493,8 +493,11 @@ func TestFleetReportTrustedAuditKeyHelpMatchesParser(t *testing.T) {
 	if flag == nil {
 		t.Fatal("missing --trusted-audit-key flag")
 	}
-	if strings.Contains(flag.Usage, "mldsa=") {
-		t.Fatalf("--trusted-audit-key help advertises unsupported mldsa= field: %s", flag.Usage)
+	if !strings.Contains(flag.Usage, "mldsa=") {
+		t.Fatalf("--trusted-audit-key help leaves out the mldsa= field: %s", flag.Usage)
+	}
+	if _, err := parseAuditKeySpec("id=k,inline=aa,org=o,mldsa=bb"); err != nil {
+		t.Fatalf("the parser refuses the field the help names: %v", err)
 	}
 }
 
