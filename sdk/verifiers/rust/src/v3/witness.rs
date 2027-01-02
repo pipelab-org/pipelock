@@ -432,7 +432,18 @@ mod tests {
 
     #[test]
     fn packet_rejects_json_array_encodings() {
-        let valid_sig = STANDARD.encode([0u8; 4627]);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../conformance/testdata/witness-v1/witness.json"
+        ))
+        .expect("parse witness-v1 fixture");
+        let valid_sig = fixture["signature"]
+            .as_str()
+            .expect("fixture signature string");
+        assert!(
+            parse_signature(valid_sig).is_some(),
+            "fixture ML-DSA-87 signature must parse cleanly"
+        );
+
         let closed_array = format!(r#"[1,"ml-dsa-87","{valid_sig}"]"#);
         assert_eq!(
             packet(closed_array.as_bytes()).err(),

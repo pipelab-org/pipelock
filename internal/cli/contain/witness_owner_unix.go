@@ -45,7 +45,8 @@ func checkRetainedWitnessKeyOwner(env *installEnv, path string) error {
 	// stepChownToProxy("config") recursively transfers ownership of env.configDir
 	// to the proxy service account after migration, so regular files already under
 	// env.configDir will be repaired by the installer itself.
-	if env.configDir != "" && witnessPathWithinDir(env.configDir, path) {
+	if (env.configDir != "" && witnessPathWithinDir(env.configDir, path)) ||
+		(env.dataDir != "" && witnessPathWithinDir(env.dataDir, path)) {
 		return nil
 	}
 	// In unprivileged unit tests, temp files are owned by os.Geteuid() while
@@ -56,11 +57,12 @@ func checkRetainedWitnessKeyOwner(env *installEnv, path string) error {
 	if os.Geteuid() != 0 && int(st.Uid) == os.Geteuid() {
 		return nil
 	}
+	quoted := shellQuote(path)
 	return fmt.Errorf(
-		"retained witness key %q is owned by uid %d, not proxy user %s (uid %d); "+
-			"run 'sudo chown %s:%s %q && sudo chmod 0600 %q'",
-		path, st.Uid, env.proxyUserName, proxyUID,
-		env.proxyUserName, env.proxyUserName, path, path,
+		"retained witness key %s is owned by uid %d, not proxy user %s (uid %d); "+
+			"run 'sudo chown %s:%s %s && sudo chmod 0600 %s'",
+		quoted, st.Uid, env.proxyUserName, proxyUID,
+		env.proxyUserName, env.proxyUserName, quoted, quoted,
 	)
 }
 

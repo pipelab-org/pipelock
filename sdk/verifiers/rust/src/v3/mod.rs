@@ -875,7 +875,8 @@ mod core_directory_test {
 
 #[cfg(test)]
 mod witness_sidecar_tests {
-    use super::is_receipt_head_witness;
+    use super::{discover, is_receipt_head_witness, Options};
+    use std::fs;
 
     #[test]
     fn recognizes_receipt_head_witness_sidecars() {
@@ -893,5 +894,42 @@ mod witness_sidecar_tests {
             "receipt-witness-v3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.txt"
         ));
         assert!(!is_receipt_head_witness("notes.json"));
+    }
+
+    #[test]
+    fn directory_discover_does_not_count_witness_sidecars_as_ignored() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random dir suffix");
+        let dir = std::env::temp_dir().join(format!("pipelock-rs-sidecar-{}", hex::encode(rnd)));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for kind in ["legacy", "v3", "group"] {
+            fs::write(
+                dir.join(format!("receipt-witness-{kind}-{hex64}.json")),
+                b"{}",
+            )
+            .expect("write sidecar");
+        }
+        let opts = Options {
+            directory: true,
+            ..Options::default()
+        };
+        let found = discover(&[dir.clone()], &opts).expect("discover with sidecars only");
+        assert_eq!(
+            found.ignored, 0,
+            "valid witness sidecars must not count as ignored"
+        );
+
+        fs::write(
+            dir.join(format!("receipt-witness-other-{hex64}.json")),
+            b"{}",
+        )
+        .expect("write near-miss");
+        let found_after = discover(&[dir.clone()], &opts).expect("discover with near-miss");
+        assert_eq!(
+            found_after.ignored, 1,
+            "near-miss filename must still count as ignored"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

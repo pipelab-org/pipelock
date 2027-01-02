@@ -83,30 +83,50 @@ func TestMigratePipelockConfigForContain_RefusesRootOwnedRetainedWitnessKey(t *t
 }
 
 func TestMigrateFlightRecorderEnabledDefaultsAndAliases(t *testing.T) {
-	missingKey := filepath.Join(t.TempDir(), "nonexistent-witness.key")
+	missingKey := filepath.Join(t.TempDir(), "nonexistent-key.json")
 	for _, tc := range []struct {
 		name    string
 		content string
 		wantErr bool
 	}{
 		{
-			name:    "omitted enabled defaults true",
+			name:    "witness omitted enabled defaults true",
 			content: fmt.Sprintf("flight_recorder:\n  witness_key_path: %q\n", missingKey),
 			wantErr: true,
 		},
 		{
-			name:    "null enabled defaults true",
+			name:    "witness null enabled defaults true",
 			content: fmt.Sprintf("flight_recorder:\n  enabled: null\n  witness_key_path: %q\n", missingKey),
 			wantErr: true,
 		},
 		{
-			name:    "alias true validates",
-			content: fmt.Sprintf("x_on: &on true\nflight_recorder:\n  enabled: *on\n  witness_key_path: %q\n", missingKey),
+			name:    "witness alias true validates",
+			content: fmt.Sprintf("dlp:\n  enabled: &on true\nflight_recorder:\n  enabled: *on\n  witness_key_path: %q\n", missingKey),
 			wantErr: true,
 		},
 		{
-			name:    "alias false skips",
-			content: fmt.Sprintf("x_off: &off false\nflight_recorder:\n  enabled: *off\n  witness_key_path: %q\n", missingKey),
+			name:    "witness alias false skips",
+			content: fmt.Sprintf("dlp:\n  enabled: &off false\nflight_recorder:\n  enabled: *off\n  witness_key_path: %q\n", missingKey),
+			wantErr: false,
+		},
+		{
+			name:    "signing_key omitted enabled defaults true",
+			content: fmt.Sprintf("flight_recorder:\n  signing_key_path: %q\n", missingKey),
+			wantErr: true,
+		},
+		{
+			name:    "signing_key alias false skips",
+			content: fmt.Sprintf("dlp:\n  enabled: &off false\nflight_recorder:\n  enabled: *off\n  signing_key_path: %q\n", missingKey),
+			wantErr: false,
+		},
+		{
+			name:    "mediation sign alias true validates",
+			content: fmt.Sprintf("dlp:\n  enabled: &on true\nmediation_envelope:\n  sign: *on\n  signing_key_path: %q\n", missingKey),
+			wantErr: true,
+		},
+		{
+			name:    "mediation sign alias false skips",
+			content: fmt.Sprintf("dlp:\n  enabled: &off false\nmediation_envelope:\n  sign: *off\n  signing_key_path: %q\n", missingKey),
 			wantErr: false,
 		},
 	} {
@@ -131,27 +151,35 @@ func TestMigrateFlightRecorderEnabledDefaultsAndAliases(t *testing.T) {
 	}
 }
 
-func TestCheckRetainedWitnessKeyOwnerAllowsKeyInsideConfigDir(t *testing.T) {
-	env, _, _ := newFakeEnv(t)
-	if err := os.MkdirAll(env.configDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	keyPath := filepath.Join(env.configDir, "witness.key")
-	if err := os.WriteFile(keyPath, []byte("placeholder"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	origLstat := env.lstat
-	env.lstat = func(path string) (os.FileInfo, error) {
-		info, err := origLstat(path)
-		if err != nil {
-			return nil, err
-		}
-		if filepath.Clean(path) == filepath.Clean(keyPath) {
-			return fakeOwnedFileInfo{FileInfo: info, uid: 0}, nil
-		}
-		return info, nil
-	}
-	if err := checkRetainedWitnessKeyOwner(env, keyPath); err != nil {
-		t.Fatalf("expected key inside env.configDir to be allowed for installer chown, got %v", err)
+func TestCheckRetainedWitnessKeyOwnerAllowsInstallerChownedDirs(t *testing.T) {
+	for _, dirKind := range []string{"configDir", "dataDir"} {
+		t.Run(dirKind, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			targetDir := env.configDir
+			if dirKind == "dataDir" {
+				targetDir = env.dataDir
+			}
+			if err := os.MkdirAll(targetDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			keyPath := filepath.Join(targetDir, "witness.key")
+			if err := os.WriteFile(keyPath, []byte("placeholder"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origLstat := env.lstat
+			env.lstat = func(path string) (os.FileInfo, error) {
+				info, err := origLstat(path)
+				if err != nil {
+					return nil, err
+				}
+				if filepath.Clean(path) == filepath.Clean(keyPath) {
+					return fakeOwnedFileInfo{FileInfo: info, uid: 0}, nil
+				}
+				return info, nil
+			}
+			if err := checkRetainedWitnessKeyOwner(env, keyPath); err != nil {
+				t.Fatalf("expected key inside %s to be allowed for installer chown, got %v", dirKind, err)
+			}
+		})
 	}
 }

@@ -655,12 +655,24 @@ def test_hold_cardinality_does_not_fill_decision_index(monkeypatch):
     db.close()
 
 
-def test_receipt_head_witness_sidecars_not_counted_as_ignored() -> None:
-    from pipelock_aarp_verify.v3.verify import _RECEIPT_WITNESS_NAME
+def test_receipt_head_witness_sidecars_not_counted_as_ignored(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from pipelock_aarp_verify.v3 import Options, verify_directory
+
+    fixture_dir = Path(__file__).resolve().parents[3] / "conformance" / "testdata" / "v3" / "g01-explicit-v3"
+    req = json.loads((fixture_dir / "request.json").read_text(encoding="utf-8"))
+    for rel in req["inputs"]:
+        src = fixture_dir / rel
+        (tmp_path / src.name).write_bytes(src.read_bytes())
 
     hex64 = "0123456789abcdef" * 4
     for kind in ("legacy", "v3", "group"):
-        assert _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-{kind}-{hex64}.json")
-    assert not _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-other-{hex64}.json")
-    assert not _RECEIPT_WITNESS_NAME.fullmatch("receipt-witness-v3-short.json")
-    assert not _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-v3-{hex64}.txt")
+        (tmp_path / f"receipt-witness-{kind}-{hex64}.json").write_text("{}", encoding="utf-8")
+
+    res = verify_directory(str(tmp_path), Options(keys=[req["keys"][0]]))
+    assert res["ignored_files"] == 0, f"valid witness sidecars counted as ignored: {res}"
+
+    (tmp_path / f"receipt-witness-other-{hex64}.json").write_text("{}", encoding="utf-8")
+    res_after = verify_directory(str(tmp_path), Options(keys=[req["keys"][0]]))
+    assert res_after["ignored_files"] == 1, f"near-miss sidecar not counted as ignored: {res_after}"
