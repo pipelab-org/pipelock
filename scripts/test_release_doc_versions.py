@@ -638,6 +638,22 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                     1,
                 ),
             ),
+            (
+                "stale-pipelock-version-flow-mapping",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with: {pipelock-version: '3.5.0'}\n",
+                    1,
+                ),
+            ),
+            (
+                "stale-pipelock-version-flow-mapping-bare",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       with: {foo: 'bar', pipelock-version: 3.5.0}\n",
+                    1,
+                ),
+            ),
         )
         for case, snippet in stale_cases:
             with self.subTest(case=case):
