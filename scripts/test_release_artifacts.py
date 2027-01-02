@@ -1807,12 +1807,14 @@ esac
                     self.assertEqual(subprocess.check_output(
                         ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
                     ).strip(), competing_oid)
-                if bad_remote_url and "secret" in bad_remote_url:
+                if draft_target:
+                    self.assertIn("draft=true", res.stderr, res.stdout + res.stderr)
+                if bad_remote_url and ("secret" in bad_remote_url or "MARKER" in bad_remote_url):
                     self.assertNotIn("ghp_secret123456", res.stdout + res.stderr)
-                    self.assertIn("://***@", res.stderr)
-                if bad_push_url and "secret" in bad_push_url:
+                    self.assertNotIn("SCP_MARKER_USER", res.stdout + res.stderr)
+                if bad_push_url and ("secret" in bad_push_url or "MARKER" in bad_push_url):
                     self.assertNotIn("ghp_secret123456", res.stdout + res.stderr)
-                    self.assertIn("://***@", res.stderr)
+                    self.assertNotIn("SCP_MARKER_USER", res.stdout + res.stderr)
                 v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
                 return res.returncode, v3_commit, old_commit, new_commit
 
@@ -1876,11 +1878,14 @@ esac
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="git@github.com:other/repo.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
-        # Embedded URL credentials must be redacted from remote mismatch errors.
+        # Embedded URL credentials (scheme or SCP userinfo) must never be printed in mismatch errors.
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="https://x-access-token:ghp_secret123456@github.com/other/repo.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="https://x-access-token:ghp_secret123456@evil.example/o/r.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="SCP_MARKER_USER@github.com:other/repo.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         # Real replacement against bare origin succeeds atomically when lease matches.

@@ -604,12 +604,6 @@ repo, remote, fetch_urls, push_urls, raw_fetch_urls, raw_push_urls = sys.argv[1:
 expected = repo.lower()
 
 
-def redact_url(url: str) -> str:
-    if "://" in url:
-        return re.sub(r"://[^/]*@", "://***@", url)
-    return re.sub(r"^[^@:/]+:[^@]*@", "***@", url)
-
-
 def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
     urls = [line.strip() for line in raw.splitlines() if line.strip()]
     if require_single and len(urls) != 1:
@@ -618,13 +612,12 @@ def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
         )
         sys.exit(1)
     for url in urls:
-        shown = redact_url(url)
         m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
         if not m:
             m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
         if not m:
             sys.stderr.write(
-                f"release-floating-tag: remote '{remote}' {label} URL '{shown}' is not a bound GitHub URL for --repo '{repo}'\n"
+                f"release-floating-tag: remote '{remote}' {label} URL is not a bound GitHub URL for --repo '{repo}'\n"
             )
             sys.exit(1)
         host = m.group(1).lower()
@@ -633,7 +626,7 @@ def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
             path = path[:-4]
         if host != "github.com" or path.lower() != expected:
             sys.stderr.write(
-                f"release-floating-tag: remote '{remote}' {label} URL '{shown}' does not match --repo '{repo}'\n"
+                f"release-floating-tag: remote '{remote}' {label} URL does not match --repo '{repo}'\n"
             )
             sys.exit(1)
 
