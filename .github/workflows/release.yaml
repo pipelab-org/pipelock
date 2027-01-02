@@ -76,12 +76,16 @@ jobs:
         run: test "$(go env GOVERSION)" = "go1.26.12"
       - name: Install pinned release-tooling test dependencies
         run: pip install --require-hashes -r .github/requirements-scripts-test.txt
+      - name: Fetch default branch for floating-tag workflow preflight
+        run: git fetch --no-tags --quiet origin refs/heads/main:refs/remotes/origin/main
       - name: Release-readiness gate
         # The gate asserts the release keyring secret is present BEFORE any build runs, so
         # it has to receive that secret. Without this mapping the check reads an empty value
         # and fails every release, which is how it behaved when it was introduced.
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          PIPELOCK_RELEASE_BASE_REF: refs/remotes/origin/main
         run: scripts/check-release-ready.sh "$GITHUB_REF_NAME"
 
   # Both supported Go versions, both builds, every race shard. If the same
@@ -1708,6 +1712,7 @@ jobs:
       # Homebrew points at this release's public download URLs, so it moves only
       # once they answer. A failure here leaves brew on the previous release.
       - name: Publish Homebrew formula
+        id: homebrew
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
@@ -1747,36 +1752,33 @@ jobs:
       # Move the floating major tag for this tag's major line, and only when
       # this tag is the newest stable release in that line. A prerelease or an
       # older patch still publishes its immutable version, but cannot move a
-      # consumer-facing pointer backward.
+      # consumer-facing pointer backward. Idempotent on reruns when the alias
+      # already points flatly to this release's commit.
       - name: Update floating major tag for GitHub Action
+        id: floating-tag
         if: ${{ !cancelled() && steps.publish.outputs.published == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          # Only an exact vX.Y.Z tag moves a pointer. A prerelease suffix makes
-          # this pattern fail to match, so major stays empty and the step stops.
-          major="$(printf '%s\n' "$TAG_NAME" | sed -nE 's/^v([0-9]+)\.[0-9]+\.[0-9]+$/\1/p')"
-          if [[ -z "$major" ]]; then
-            echo "Not moving any floating tag: ${TAG_NAME} is not an exact vX.Y.Z product tag"
-            exit 0
-          fi
-          newest="$(scripts/release-is-newest.sh "$TAG_NAME" --same-major)"
-          if [ "$newest" != true ]; then
-            echo "Not moving v${major}: ${TAG_NAME} is not the newest stable release in the v${major} line"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          floating_ref="refs/tags/v${major}"
-          remote_oid="$(git ls-remote --refs origin "$floating_ref" | awk '{print $1}')"
-          # The ^{} suffix dereferences TAG_NAME (annotated tag) to its commit.
-          # Without it, git tag -fa "v${major}" "${TAG_NAME}" creates a nested tag
-          # (v3 -> v3.4.0 -> commit) which clutters ls-remote and some tooling rejects it.
-          git tag -fa "v${major}" "${TAG_NAME}^{}" -m "Update v${major} to ${TAG_NAME}"
-          git push origin "$floating_ref" --force-with-lease="${floating_ref}:${remote_oid}"
-          echo "Moved floating tag v${major} to ${TAG_NAME}"
+        run: scripts/release-floating-tag.sh --apply --repo "$GITHUB_REPOSITORY" "$TAG_NAME"
+
+      # Independently verify via GitHub API that the release is public and any
+      # applicable floating major alias matches TAG^{commit}, distinguishing
+      # public artifact availability from a stale alias in the job summary.
+      - name: Verify post-publish pointers
+        if: ${{ !cancelled() && steps.publish.outputs.published == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          HOMEBREW_OUTCOME: ${{ steps.homebrew.outcome }}
+          FLOATING_TAG_OUTCOME: ${{ steps.floating-tag.outcome }}
+        run: >-
+          scripts/release-floating-tag.sh --check
+          --repo "$GITHUB_REPOSITORY"
+          --summary-file "$GITHUB_STEP_SUMMARY"
+          --homebrew-outcome "$HOMEBREW_OUTCOME"
+          --floating-outcome "$FLOATING_TAG_OUTCOME"
+          "$TAG_NAME"
 
   # Container :latest is a customer pointer like Homebrew and the floating tag,
   # so it moves only after the release is public. A failure here leaves :latest

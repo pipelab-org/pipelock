@@ -152,6 +152,15 @@ if ! "$REPO_ROOT/scripts/release-verifier-install-gate.sh" --tag "$VERSION" --pr
   fail=1
 fi
 
+# 2f. Floating major-tag workflow safety: release-publish moves the floating
+# major GitHub Action alias (for example v3) using GITHUB_TOKEN, which lacks
+# `workflows` permission. An off-main release candidate whose commits modify
+# `.github/workflows/*` will publish artifacts and then fail on the floating
+# tag push; catch that before tagging or building.
+if ! "$REPO_ROOT/scripts/release-floating-tag.sh" --preflight "$VERSION"; then
+  fail=1
+fi
+
 # 3. The release keyring must be present BEFORE anything is built.
 #
 # GoReleaser embeds the public release keyring via
