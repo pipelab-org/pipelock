@@ -1382,6 +1382,14 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	totalBytes := int64(sentEarly)
 	var relayErr error
 	if !killed {
+		// A launcher whose program has exited ends the tunnel from here. The
+		// relay alone would keep waiting for a silent upstream after the
+		// client's half-close.
+		stopShutdownWatch := afterTunnelShutdown(r.Context(), func() {
+			_ = clientRelayConn.Close()
+			_ = upstreamConn.Close()
+		})
+		defer stopShutdownWatch()
 		var relayed int64
 		relayed, relayErr = bidirectionalCopyWithError(clientRelayConn, upstreamConn, idleTimeout, time.Time{}, p.ks)
 		totalBytes += relayed

@@ -122,7 +122,7 @@ func TestSandboxProxyDoorwayIsolation(t *testing.T) {
 			err := LaunchStandalone(StandaloneLaunchConfig{
 				Ctx: ctx, Workspace: t.TempDir(), Strict: strict,
 				Command:      []string{python, "-c", `import urllib.request; assert urllib.request.urlopen("http://api.vendor.example/check",timeout=5).read() == b"doorway"`},
-				ProxyHandler: func(conn net.Conn) { serveIPCProxyProbe(conn, &calls, &mismatches) },
+				ProxyHandler: func(_ context.Context, conn net.Conn) { serveIPCProxyProbe(conn, &calls, &mismatches) },
 			})
 			if err != nil {
 				t.Fatalf("proxy doorway launch: %v; proxy mismatches: %d", err, mismatches.Load())

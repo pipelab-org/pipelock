@@ -174,7 +174,7 @@ func DefaultPolicy(workspace string) Policy {
 			"/etc/pki/",
 			"/proc/self/",
 		}),
-		// CA bundles are granted as exact files too. On distros where they
+		// CA bundles and openssl.cnf are granted as exact files too. On distros where they
 		// are symlinks into a directory outside /etc/ssl/ and /etc/pki/ (Arch
 		// links into /etc/ca-certificates/), the directory grants above do not
 		// reach the target, and ResolvePolicyPaths grants only the resolved file.
@@ -187,7 +187,7 @@ func DefaultPolicy(workspace string) Policy {
 			"/etc/passwd",
 			"/etc/group",
 			"/usr/bin/env",
-		}), guard.ExecutionCAFiles()...),
+		}), guard.ExecutionReadFiles()...),
 		AllowRWDirs: existingPaths([]string{
 			workspace,
 			// NOTE: /tmp/ is NOT included. The child dynamically adds its

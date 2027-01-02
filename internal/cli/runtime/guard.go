@@ -216,14 +216,17 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 		return err
 	}
 	handler := p.Handler()
-	proxyHandler := func(conn net.Conn) {
+	proxyHandler := func(connCtx context.Context, conn net.Conn) {
 		select {
 		case <-guardReady:
 		case <-ctx.Done():
 			_ = conn.Close()
 			return
+		case <-connCtx.Done():
+			_ = conn.Close()
+			return
 		}
-		serveSingleProxyConn(conn, handler)
+		serveSingleProxyConn(connCtx, conn, handler)
 	}
 
 	policy, err := guardSandboxPolicy(runtimeCfg, opts.Profile, workspace)

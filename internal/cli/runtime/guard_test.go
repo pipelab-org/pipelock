@@ -90,7 +90,7 @@ func TestLaunchGuardBuildsEnforcedStandaloneLaunch(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("close proxy client: %v", err)
 	}
-	got.ProxyHandler(server)
+	got.ProxyHandler(t.Context(), server)
 }
 
 func TestLaunchGuardRejectsMalformedChildProof(t *testing.T) {
@@ -170,7 +170,7 @@ func TestLaunchGuardRejectsMalformedChildProof(t *testing.T) {
 	defer func() { _ = client.Close() }()
 	done := make(chan struct{})
 	go func() {
-		got.ProxyHandler(server)
+		got.ProxyHandler(t.Context(), server)
 		close(done)
 	}()
 	cancel()

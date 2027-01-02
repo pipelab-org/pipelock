@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,7 +130,7 @@ func TestSingleConnProxyHandlerWaitsForHijackedConnect(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveSingleProxyConn(server, handler)
+		serveSingleProxyConn(t.Context(), server, handler)
 	}()
 
 	if _, err := io.WriteString(client, "CONNECT api.vendor.example:443 HTTP/1.1\r\nHost: api.vendor.example:443\r\n\r\n"); err != nil {
@@ -157,7 +158,7 @@ func TestSingleConnProxyHandlerHTTPPipelineAndPanic(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				serveSingleProxyConn(server, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				serveSingleProxyConn(t.Context(), server, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if panics {
 						panic(http.ErrAbortHandler)
 					}
@@ -256,7 +257,7 @@ func TestLaunchGuard_InFlightConnectDrainsBeforeSealAndLateConnectRefused(t *tes
 	// Allow loopback CONNECT for this local test upstream.
 	cfg.Internal = nil
 
-	var capturedHandler func(net.Conn)
+	var capturedHandler func(context.Context, net.Conn)
 	launchErr := launchGuard(GuardLaunchOptions{
 		Context:   t.Context(),
 		Config:    cfg,
@@ -292,7 +293,7 @@ func TestLaunchGuard_InFlightConnectDrainsBeforeSealAndLateConnectRefused(t *tes
 		handlerDone := make(chan struct{})
 		go func() {
 			defer close(handlerDone)
-			launch.ProxyHandler(serverConn)
+			launch.ProxyHandler(t.Context(), serverConn)
 		}()
 
 		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upstreamAddr, upstreamAddr)
@@ -337,7 +338,7 @@ func TestLaunchGuard_InFlightConnectDrainsBeforeSealAndLateConnectRefused(t *tes
 	lateDone := make(chan struct{})
 	go func() {
 		defer close(lateDone)
-		capturedHandler(lateServer)
+		capturedHandler(t.Context(), lateServer)
 	}()
 	// Note: launchGuard's ctx was canceled on return, so ProxyHandler may close
 	// lateServer immediately or return 403; either way it must NOT return 200.
@@ -481,7 +482,7 @@ func TestGuardProxy_RefusesConnectAfterSessionCloseBeforeRoot(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveSingleProxyConn(serverConn, p.Handler())
+		serveSingleProxyConn(t.Context(), serverConn, p.Handler())
 	}()
 
 	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upstreamAddr, upstreamAddr)
@@ -513,4 +514,119 @@ func TestGuardProxy_RefusesConnectAfterSessionCloseBeforeRoot(t *testing.T) {
 		t.Fatalf("next Guard launch predecessor verification failed: %v", err)
 	}
 	nextEvidence.close()
+}
+
+// A program can exit while an upstream holds its side of a tunnel open and
+// says nothing. Closing the program's side alone leaves the relay waiting, so
+// launcher shutdown must release both sides and let the handler finish.
+func TestServeSingleProxyConn_ShutdownReleasesSilentUpstream(t *testing.T) {
+	upstream, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upstream.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, acceptErr := upstream.Accept(); acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.1/32"}
+	cfg.ForwardProxy.Enabled = true
+	_, port, err := net.SplitHostPort(upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ForwardProxy.ConnectPorts = []int{number}
+	// The fixture isn't TLS. Without this the handler would end at the SNI
+	// check and never reach the relay under test.
+	off := false
+	cfg.ForwardProxy.SNIVerification = &off
+	cfg.ForwardProxy.SNIRequireTLS = &off
+	sc, err := scanner.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	p, err := proxy.New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	client, server := tcpPair(t)
+	shutdown, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveSingleProxyConn(shutdown, server, p.Handler())
+	}()
+	if _, err := fmt.Fprintf(client, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upstream.Addr(), upstream.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+	silent := <-accepted
+	defer func() { _ = silent.Close() }()
+
+	// Bytes arriving upstream show that the relay is running.
+	if _, err := io.WriteString(client, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(silent, make([]byte, len("hello"))); err != nil {
+		t.Fatalf("relay did not deliver: %v", err)
+	}
+
+	// The program is gone. Its half-close reaches the upstream, which ignores it.
+	_ = client.Close()
+	if _, err := io.ReadAll(silent); err != nil {
+		t.Fatalf("upstream did not see the half-close: %v", err)
+	}
+	select {
+	case <-done:
+		t.Fatal("positive control: the relay ended before shutdown, so this proves nothing")
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("handler still waiting for a silent upstream after shutdown")
+	}
+}
+
+func tcpPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, acceptErr := ln.Accept(); acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+	client, err = (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server = <-accepted
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	return client, server
 }

@@ -274,7 +274,7 @@ func TestLaunchStandalone_ProxyHandlerCalled(t *testing.T) {
 	// Use mutex for thread safety since handler runs in a goroutine.
 	var mu sync.Mutex
 	var proxyData string
-	handler := func(conn net.Conn) {
+	handler := func(_ context.Context, conn net.Conn) {
 		defer func() { _ = conn.Close() }()
 		buf := make([]byte, 256)
 		n, _ := conn.Read(buf)
@@ -314,7 +314,7 @@ func TestLaunchStandalone_ReportsIncompleteProxyDrain(t *testing.T) {
 	err := LaunchStandalone(StandaloneLaunchConfig{
 		Ctx: ctx, Workspace: t.TempDir(),
 		Command: []string{"curl", "-s", "--max-time", "3", "--proxy", "http://127.0.0.1:8888", "http://api.vendor.example/check"},
-		ProxyHandler: func(conn net.Conn) {
+		ProxyHandler: func(_ context.Context, conn net.Conn) {
 			defer func() { _ = conn.Close() }()
 			buf := make([]byte, 1024)
 			if _, err := conn.Read(buf); err != nil {
@@ -614,7 +614,7 @@ func TestStandaloneProxyServer_StopJoinsHandlers(t *testing.T) {
 			releaseHandler := make(chan struct{})
 			handlerDone := make(chan struct{})
 			server := startStandaloneProxyServer(ln, standaloneProxyConnectionConfig{
-				ProxyHandler: func(conn net.Conn) {
+				ProxyHandler: func(_ context.Context, conn net.Conn) {
 					defer close(handlerDone)
 					defer func() { _ = conn.Close() }()
 					close(handlerEntered)
@@ -687,7 +687,7 @@ func TestStandaloneProxyServer_StopIsBoundedForBlockedHandler(t *testing.T) {
 	releaseHandler := make(chan struct{})
 	handlerDone := make(chan struct{})
 	server := startStandaloneProxyServer(ln, standaloneProxyConnectionConfig{
-		ProxyHandler: func(conn net.Conn) {
+		ProxyHandler: func(_ context.Context, conn net.Conn) {
 			defer close(handlerDone)
 			defer func() { _ = conn.Close() }()
 			close(handlerEntered)
@@ -732,7 +732,7 @@ func TestStandaloneProxyServer_StopWithinReportsDrainOnlyOnFirstCall(t *testing.
 	}
 
 	server := startStandaloneProxyServer(ln, standaloneProxyConnectionConfig{
-		ProxyHandler: func(conn net.Conn) {
+		ProxyHandler: func(_ context.Context, conn net.Conn) {
 			_ = conn.Close()
 		},
 	})
@@ -768,7 +768,7 @@ func TestStandaloneProxyServer_StopTimeoutAllowsLateHandlerCleanup(t *testing.T)
 	}
 	t.Cleanup(release)
 	server := startStandaloneProxyServer(ln, standaloneProxyConnectionConfig{
-		ProxyHandler: func(conn net.Conn) {
+		ProxyHandler: func(_ context.Context, conn net.Conn) {
 			defer close(handlerDone)
 			defer func() { _ = conn.Close() }()
 			close(handlerEntered)
@@ -847,7 +847,7 @@ func TestHandleStandaloneProxyConnection_NilHandlerFailsClosed(t *testing.T) {
 			handlerDone := make(chan struct{})
 			go func() {
 				defer close(handlerDone)
-				handleStandaloneProxyConnection(serverConn, tc.cfg)
+				handleStandaloneProxyConnection(t.Context(), serverConn, tc.cfg)
 			}()
 
 			_, _ = fmt.Fprintf(clientConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetLn.Addr(), targetLn.Addr())
@@ -896,7 +896,7 @@ func TestHandleDirectForward_CONNECT(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleStandaloneProxyConnection(serverConn, standaloneProxyConnectionConfig{
+		handleStandaloneProxyConnection(t.Context(), serverConn, standaloneProxyConnectionConfig{
 			AllowUnscannedDirectForward: true,
 		})
 	}()
@@ -932,7 +932,7 @@ func TestHandleDirectForward_BadRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleStandaloneProxyConnection(serverConn, standaloneProxyConnectionConfig{
+		handleStandaloneProxyConnection(t.Context(), serverConn, standaloneProxyConnectionConfig{
 			AllowUnscannedDirectForward: true,
 		})
 	}()

@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -70,6 +71,26 @@ const tunnelBufSize = 32 * 1024
 // idle clock, the absolute deadline, and the kill switch. It is capped at the
 // idle timeout so very short idle timeouts still reap promptly.
 const watchdogPollInterval = 250 * time.Millisecond
+
+type tunnelShutdownKey struct{}
+
+// WithTunnelShutdown marks ctx as owned by a launcher that ends it only after
+// its program has exited. CONNECT relays under such a context close both sides
+// when it ends. The long-running service doesn't set this, so its tunnels keep
+// their own shutdown rules.
+func WithTunnelShutdown(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tunnelShutdownKey{}, ctx)
+}
+
+// afterTunnelShutdown runs closeTunnel once a launcher shutdown begins. The
+// returned function stops the watch.
+func afterTunnelShutdown(ctx context.Context, closeTunnel func()) func() bool {
+	shutdown, ok := ctx.Value(tunnelShutdownKey{}).(context.Context)
+	if !ok {
+		return func() bool { return true }
+	}
+	return context.AfterFunc(shutdown, closeTunnel)
+}
 
 type closeWriter interface {
 	CloseWrite() error

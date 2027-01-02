@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -280,8 +281,8 @@ Examples:
 			// ProxyHandler: each connection from the sandboxed agent goes
 			// through pipelock's full scanner pipeline via an HTTP server
 			// that handles both CONNECT tunnels and plain HTTP forwarding.
-			proxyHandler := func(conn net.Conn) {
-				serveSingleProxyConn(conn, handler)
+			proxyHandler := func(ctx context.Context, conn net.Conn) {
+				serveSingleProxyConn(ctx, conn, handler)
 			}
 
 			launchCfg.ProxyHandler = proxyHandler
@@ -351,8 +352,10 @@ func (l *singleConnListener) Addr() net.Addr { return l.addr }
 
 // serveSingleProxyConn serves one accepted bridge connection through an
 // http.Server and waits until both the connection lifecycle and any active
-// HTTP/CONNECT handler (including hijacked tunnels) have returned.
-func serveSingleProxyConn(conn net.Conn, handler http.Handler) {
+// HTTP/CONNECT handler (including hijacked tunnels) have returned. When ctx
+// ends, requests are canceled and tunnels release their upstream side.
+func serveSingleProxyConn(ctx context.Context, conn net.Conn, handler http.Handler) {
+	ctx = proxy.WithTunnelShutdown(ctx)
 	ln := newSingleConnListener(conn)
 	var activeHandlers sync.WaitGroup
 	var connDoneOnce sync.Once
@@ -369,6 +372,7 @@ func serveSingleProxyConn(conn net.Conn, handler http.Handler) {
 			defer activeHandlers.Done()
 			handler.ServeHTTP(w, r)
 		}),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 30 * time.Second, // prevent slowloris
 		IdleTimeout:       30 * time.Second, // don't hold idle connections
 		ConnState: func(_ net.Conn, state http.ConnState) {
