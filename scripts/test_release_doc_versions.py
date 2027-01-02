@@ -558,6 +558,17 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 )
                 self.assertEqual(check_inventory(self.root), [])
 
+        # Trailing comment mentioning an old version after a valid flow mapping stays allowed.
+        workflow.write_text(
+            quoted_clean.replace(
+                "@<release-tag>\n",
+                "@<release-tag>\n#       with: {pipelock-version: latest} # historical note, pipelock-version: 3.5.0\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(check_inventory(self.root), [])
+
         # Re-introducing a stale Pipelock tag, action version comment, or
         # `pipelock-version` pin (unquoted or YAML-quoted) still fails closed.
         stale_cases = (
@@ -651,6 +662,14 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                 original.replace(
                     "@<release-tag>\n",
                     "@<release-tag>\n#       with: {foo: 'bar', pipelock-version: 3.5.0}\n",
+                    1,
+                ),
+            ),
+            (
+                "stale-pipelock-version-multiple-flow-maps",
+                original.replace(
+                    "@<release-tag>\n",
+                    "@<release-tag>\n#       steps: [{with: {pipelock-version: 3.5.0}}, {with: {pipelock-version: latest}}]\n",
                     1,
                 ),
             ),
