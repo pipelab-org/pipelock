@@ -1403,6 +1403,10 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// leave the relay with only a socket error even if the switch has cleared.
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) || errors.Is(relayErr, errConnectKillSwitch) {
 		outcomeReason = killSwitchActiveReason
+	} else if tunnelShutdownStarted(r.Context()) {
+		// Client-side teardown can win the relay's first-error race and
+		// leave relayErr nil. A launcher-cut tunnel still isn't complete.
+		outcomeReason = httpstream.Cancelled
 	} else if relayErr != nil {
 		outcomeReason = recordStreamError(r.Context(), p.logger, targetCtx, relayErr)
 	}

@@ -82,6 +82,11 @@ func WithTunnelShutdown(ctx context.Context) context.Context {
 	return context.WithValue(ctx, tunnelShutdownKey{}, ctx)
 }
 
+func tunnelShutdownStarted(ctx context.Context) bool {
+	shutdown, ok := ctx.Value(tunnelShutdownKey{}).(context.Context)
+	return ok && shutdown.Err() != nil
+}
+
 // afterTunnelShutdown runs closeTunnel once a launcher shutdown begins. The
 // returned function stops the watch.
 func afterTunnelShutdown(ctx context.Context, closeTunnel func()) func() bool {
