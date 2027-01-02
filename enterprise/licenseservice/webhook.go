@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/rs/zerolog"
 )
@@ -112,6 +113,8 @@ type WebhookHandler struct {
 	ledger           *AuditLedger
 	privateKey       ed25519.PrivateKey
 	rootPub          ed25519.PublicKey
+	rootMLDSA        []*pqsig.PublicKey
+	issuerMLDSA      *pqsig.PrivateKey
 	intermediate     license.Intermediate
 	intermediateCert []byte
 	log              zerolog.Logger
@@ -147,13 +150,23 @@ func NewWebhookHandler(
 		return nil, errors.New("intermediate certificate is required")
 	}
 	intermediateCert := append([]byte(nil), cfg.IntermediateCert...)
-	im, err := license.ParseAndVerifyIntermediate(intermediateCert, rootPub, time.Now())
+	rootMLDSA := cfg.RootMLDSA
+	if rootMLDSA == nil {
+		rootMLDSA = license.ResolveMLDSARoots("")
+	}
+	im, err := license.ParseAndVerifyIntermediate(intermediateCert, rootPub, time.Now(), rootMLDSA...)
 	if err != nil {
 		return nil, fmt.Errorf("verify intermediate certificate: %w", err)
+	}
+	if len(privateKey) != ed25519.PrivateKeySize {
+		return nil, errors.New("invalid license signing private key")
 	}
 	signingPub, ok := privateKey.Public().(ed25519.PublicKey)
 	if !ok || !bytes.Equal(im.PublicKey(), signingPub) {
 		return nil, errors.New("intermediate certificate public key does not match license signing private key")
+	}
+	if err := validateSigningPartners(cfg, im, rootPub, rootMLDSA); err != nil {
+		return nil, err
 	}
 	// Load founding count from DB to initialize the in-memory counter.
 	count, err := db.CountFounding(context.Background())
@@ -169,11 +182,33 @@ func NewWebhookHandler(
 		ledger:           ledger,
 		privateKey:       privateKey,
 		rootPub:          rootPub,
+		rootMLDSA:        slices.Clone(rootMLDSA),
+		issuerMLDSA:      cfg.IssuerMLDSAKey,
 		intermediate:     im,
 		intermediateCert: intermediateCert,
 		log:              log,
 		foundingCount:    count,
 	}, nil
+}
+
+func validateSigningPartners(cfg *Config, im license.Intermediate, rootPub ed25519.PublicKey, rootMLDSA []*pqsig.PublicKey) error {
+	issuerKey := cfg.IssuerMLDSAKey
+	certKey := im.MLDSAPublicKey()
+	if (certKey == nil) != (issuerKey == nil) || certKey != nil && !certKey.Equal(issuerKey.PublicKey()) {
+		return errors.New("intermediate certificate and license signing key must carry matching ML-DSA partners")
+	}
+	if cfg.CRLMLDSAKey != nil {
+		if len(cfg.CRLPrivateKey) != ed25519.PrivateKeySize || !rootPub.Equal(cfg.CRLPrivateKey.Public()) {
+			return errors.New("dual CRL signing requires the configured Ed25519 root key")
+		}
+		pub := cfg.CRLMLDSAKey.PublicKey()
+		if !slices.ContainsFunc(rootMLDSA, func(k *pqsig.PublicKey) bool { return k != nil && k.Equal(pub) }) {
+			return errors.New("dual CRL signing requires a trusted ML-DSA root key")
+		}
+	} else if issuerKey != nil && len(cfg.CRLPrivateKey) != 0 {
+		return errors.New("v2 issuance requires a dual CRL signing key pair when publishing CRLs")
+	}
+	return nil
 }
 
 func resolveServiceRootPublicKey(cfg *Config) (ed25519.PublicKey, error) {
@@ -474,7 +509,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 		SubscriptionID: ent.SubscriptionID,
 	}
 
-	token, err := license.Issue(lic, h.privateKey)
+	token, err := h.issueToken(lic)
 	if err != nil {
 		_ = h.ledger.LogError(ent.SubscriptionID, "issue license token", err)
 		return fmt.Errorf("issue license token: %w", err)
@@ -567,7 +602,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 }
 
 func (h *WebhookHandler) verifiedIntermediateAt(now time.Time) (license.Intermediate, error) {
-	im, err := license.ParseAndVerifyIntermediate(h.intermediateCert, h.rootPub, now)
+	im, err := license.ParseAndVerifyIntermediate(h.intermediateCert, h.rootPub, now, h.rootMLDSA...)
 	if err != nil {
 		return license.Intermediate{}, err
 	}
@@ -851,9 +886,29 @@ func formatAuditExpiry(expiresAt *time.Time) string {
 	return expiresAt.UTC().Format(time.RFC3339)
 }
 
+func (h *WebhookHandler) issueToken(lic license.License) (string, error) {
+	if h.issuerMLDSA == nil {
+		return license.Issue(lic, h.privateKey)
+	}
+	return license.IssueDual(lic, h.privateKey, h.issuerMLDSA)
+}
+
 func (h *WebhookHandler) regenerateToken(ent *Entitlement) (string, error) {
 	if ent.LastLicenseIssuedAt == nil || ent.LastLicenseExpiresAt == nil {
 		return "", errors.New("cannot regenerate token without persisted issue and expiry timestamps")
+	}
+	features := h.tierToFeatures(ent.LastLicenseTier)
+	if h.issuerMLDSA != nil {
+		if _, err := h.verifiedIntermediateAt(time.Now()); err != nil {
+			return "", fmt.Errorf("verify intermediate before reissue: %w", err)
+		}
+		if ent.Tier != ent.LastLicenseTier {
+			return "", errors.New("cannot reissue after entitlement tier changed")
+		}
+		features = nil
+		if err := json.Unmarshal([]byte(ent.Features), &features); err != nil {
+			return "", fmt.Errorf("load persisted license features: %w", err)
+		}
 	}
 	lic := license.License{
 		ID:             ent.LastLicenseID,
@@ -861,11 +916,11 @@ func (h *WebhookHandler) regenerateToken(ent *Entitlement) (string, error) {
 		Org:            ent.Org,
 		IssuedAt:       ent.LastLicenseIssuedAt.Unix(),
 		ExpiresAt:      ent.LastLicenseExpiresAt.Unix(),
-		Features:       h.tierToFeatures(ent.LastLicenseTier),
+		Features:       features,
 		Tier:           ent.LastLicenseTier,
 		SubscriptionID: ent.SubscriptionID,
 	}
-	token, err := license.Issue(lic, h.privateKey)
+	token, err := h.issueToken(lic)
 	if err != nil {
 		return "", fmt.Errorf("regenerate license token: %w", err)
 	}
@@ -993,14 +1048,18 @@ func (h *WebhookHandler) SignedCRL(ctx context.Context, now time.Time) (license.
 	if err != nil {
 		return license.CRL{}, fmt.Errorf("advance CRL generation: %w", err)
 	}
-	return license.SignCRL(license.CRLPayload{
+	payload := license.CRLPayload{
 		Version:              license.CRLVersion,
 		Generation:           generation,
 		IssuedAt:             now.UTC().Unix(),
 		ExpiresAt:            now.UTC().Add(7 * 24 * time.Hour).Unix(),
 		Revoked:              revoked,
 		RevokedIntermediates: revokedInt,
-	}, h.cfg.CRLPrivateKey)
+	}
+	if h.cfg.CRLMLDSAKey != nil {
+		return license.SignCRLDual(payload, h.cfg.CRLPrivateKey, h.cfg.CRLMLDSAKey)
+	}
+	return license.SignCRL(payload, h.cfg.CRLPrivateKey)
 }
 
 // RecoverCRLGenerationFromSignedCRL re-seeds the durable monotonic CRL
@@ -1028,9 +1087,16 @@ func (h *WebhookHandler) RecoverCRLGenerationFromSignedCRL(ctx context.Context, 
 	// high-water. Expiry is intentionally NOT enforced — a previously published
 	// CRL may have aged out, but its generation is still a real high-water the
 	// service must not regress below.
-	crl, err := license.ParseAndVerifyCRLSignatureOnly(signedCRL, pub)
+	var keys []*pqsig.PublicKey
+	if h.cfg.CRLMLDSAKey != nil {
+		keys = []*pqsig.PublicKey{h.cfg.CRLMLDSAKey.PublicKey()}
+	}
+	crl, err := license.ParseAndVerifyCRLSignatureOnly(signedCRL, pub, keys...)
 	if err != nil {
 		return 0, fmt.Errorf("verify published CRL for recovery: %w", err)
+	}
+	if h.cfg.CRLMLDSAKey != nil && !crl.DualSigned() {
+		return 0, errors.New("recover v2 CRL generation from a v2 published CRL")
 	}
 	return h.db.RecoverCRLGeneration(ctx, crl.Payload.Generation)
 }
@@ -1112,11 +1178,12 @@ func (h *WebhookHandler) ImportSignedIssuance(
 	issuerPub ed25519.PublicKey,
 	importID string,
 	now time.Time,
+	keys ...*pqsig.PublicKey,
 ) (license.IssuanceExportPayload, ImportOutcome, error) {
 	if importID == "" {
 		return license.IssuanceExportPayload{}, "", errors.New("import id is required")
 	}
-	verified, err := license.ParseAndVerifyIssuanceExport(signedExport, issuerPub)
+	verified, err := license.ParseAndVerifyIssuanceExport(signedExport, issuerPub, keys...)
 	if err != nil {
 		// Fail closed: a malformed / forged / wrong-key export never imports.
 		return license.IssuanceExportPayload{}, "", fmt.Errorf("verify issuance export: %w", err)

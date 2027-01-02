@@ -106,6 +106,7 @@ var compiledStandardDLPNames = map[string]bool{
 	"GCP Service Account Private Key ID": true,
 	"Azure Storage Account Key":          true,
 	"Azure SAS Token":                    true,
+	"Pipelock License Token":             true,
 }
 
 // compiledStandardResponseNames is the set of built-in response pattern

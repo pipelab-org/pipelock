@@ -1143,8 +1143,8 @@ dlp:
 | `scan_env` | `true` | Scan environment variables for leaked values |
 | `secrets_file` | `""` | Path to file with known secrets (one per line) |
 | `min_env_secret_length` | `16` | Min env var value length to consider |
-| `include_defaults` | `true` | Merge your patterns with the 74 built-in patterns |
-| `patterns` | 74 built-in | DLP credential detection patterns |
+| `include_defaults` | `true` | Merge your patterns with the 75 built-in patterns |
+| `patterns` | 75 built-in | DLP credential detection patterns |
 | `patterns[].validator` | `""` | Post-match checksum validator: `luhn`, `mod97`, `aba`, `wif`, `dea`, or `npi` |
 | `patterns[].keywords` | `[]` | Optional literal, case-insensitive nearby labels for custom patterns; 1 to 50 terms, each 3 to 90 Unicode scalar values before and after DLP normalization |
 | `patterns[].keyword_window` | `50` with keywords | Characters on each side of the candidate, from 1 to 300; every keyword must fit wholly within one side; requires nonempty keywords |
@@ -1267,7 +1267,7 @@ Top-level `suppress`, `request_body_scanning.disable_patterns`, and a `warn` ent
 
 Core safety-floor patterns (`AWS Access ID`, `AWS Secret Key`, `GitHub Token`, `GitHub Fine-Grained PAT`, `GitLab PAT`, `Slack Token`, `Private Key Header`, `GCP Service Account Key`) cannot be exempted, suppressed, or downgraded by operator configuration. A pattern that reuses one of those names with `exempt_domains` is rejected at startup and on reload, and the configured scanner ignores the field for those names even if one slipped through. A core pattern may still carry a compiled audience. `Slack Token` is allowed in `Authorization: Bearer` at `slack.com/api/...` or exactly `mcp.slack.com/mcp`. `GitHub Token` and `GitHub Fine-Grained PAT` are allowed on an encrypted `Authorization` header at `api.github.com` and `uploads.github.com`. `GitLab PAT` is allowed on an encrypted `PRIVATE-TOKEN` or `Authorization` header at `gitlab.com`. `dlp.github_enterprise_hosts` and `dlp.gitlab_hosts` add exact enterprise hosts for those classes and do not replace the compiled public hosts. The credential stays blocked on every other destination. A declared host the operator does not control receives the credential by design. AWS secret keys and private keys never gain a destination allowance. The compiled hosts cannot be cleared from YAML.
 
-### Built-in DLP Patterns (74)
+### Built-in DLP Patterns (75)
 
 | Pattern | Regex Prefix | Severity |
 |---------|-------------|----------|
@@ -1302,7 +1302,8 @@ Core safety-floor patterns (`AWS Access ID`, `AWS Secret Key`, `GitHub Token`, `
 | MySQL Connection String | `mysql://user:pass@` | critical |
 | MongoDB Connection String | `mongodb(+srv)://user:pass@` | critical |
 | Redis Connection String | `redis(s)://user:pass@` | critical |
-| GCP Service Account Key (always-on core pattern, not part of the 74 default count) | a `type` field set to `service_account` in JSON | critical |
+| Pipelock License Token | signed v1 and v2 license token shapes | high |
+| GCP Service Account Key (always-on core pattern, not part of the 75 default count) | a `type` field set to `service_account` in JSON | critical |
 | GCP Service Account Private Key ID | `"private_key_id":"<40 hex>"` | high |
 | Azure Storage Account Key | `AccountKey=<88-char base64>` | critical |
 | Azure SAS Token | `sig=<base64>%3D` / decoded `sig=<base64>=` | high |
@@ -3946,6 +3947,7 @@ license_intermediate_file: "/etc/pipelock/license-intermediate.json" # root-sign
 license_require_intermediate: false          # require the token to chain through an intermediate
 license_crl_max_age: 25h                      # CRL freshness window under require mode (default 25h)
 license_public_key: "a1b2c3d4..."            # hex-encoded Ed25519 public key (dev builds only)
+license_mldsa_public_key_file: /etc/pipelock/license/root.mldsa.pub # optional v2 trust for dev builds
 ```
 
 ### Kubernetes Secret Example
@@ -3980,6 +3982,16 @@ Official release builds embed the signing public key at compile time via ldflags
 `license_require_intermediate` (default `false`; env `PIPELOCK_LICENSE_REQUIRE_INTERMEDIATE`) turns the intermediate tier from optional into mandatory. When `true`, Pipelock refuses any token that is not validated through a root-certified intermediate: a legacy direct-root token (or one forged with a stolen root key) is rejected with no fall-back, a missing or stale CRL fails closed (the CRL is the revocation floor), and signature/expiry/revocation failures fail closed. The default `false` preserves today's behaviour exactly — existing root-signed licenses keep verifying — so this is an explicit operator decision made AFTER an intermediate and a fresh CRL are distributed. A malformed boolean env value resolves to `true` (fail closed to the strictest interpretation, never silently to `false`) and surfaces a startup **warning** — a typo in the enable-toggle must never re-open the direct-root fallback. A require-on-but-misconfigured consumer (no intermediate, or a bad env value) surfaces that warning and disables paid features while detection/enforcement stays up. A reload that flips require on/off re-verifies and tears down a paid surface that no longer satisfies the required chain.
 
 When require mode is on, the CRL is also subject to a **freshness** check: a CRL whose signed issue time is older than the freshness window is rejected as stale and fails closed, even if its own expiry has not passed. The window is configurable via `license_crl_max_age` (env `PIPELOCK_LICENSE_CRL_MAX_AGE`), a duration string; the **default is 25h**. An unset value falls back to the 25h default silently (omitting the field is normal). A malformed or non-positive value also falls back to the 25h default but surfaces a startup **warning** — a misconfigured window can never *disable* the freshness check (a bad value fails safe to the default, never to "no check"). Publish CRLs on at least a cadence shorter than the window while require mode is active, independent of the CRL's longer signed validity window — otherwise require-mode consumers will block once the last published CRL ages past `license_crl_max_age`. Full migration sequence: the [intermediate-signing migration runbook](guides/license-intermediate-migration.md).
+
+### Dual-signature licenses
+
+License v2 requires an Ed25519 signature and an ML-DSA-87 signature. Official builds use the compiled license trust anchors. When an official Ed25519 root is embedded, it also fixes the ML-DSA trust source, even when the compiled ML-DSA key list is empty. V2 verification fails if either signature or the necessary root key is missing or invalid.
+
+Self-hosted builds without an embedded root can configure `license_mldsa_public_key_file` alongside `license_public_key`. Write one hex-encoded ML-DSA-87 public key per line, with optional `#` comments. Relative paths resolve against the config file directory. If the config field is unset, Pipelock checks `PIPELOCK_LICENSE_MLDSA_PUBLIC_KEY_FILE`, then `PIPELOCK_LICENSE_MLDSA_PUBLIC_KEY` for an inline hex key or comma-separated list. Changing this trust input requires a restart for the new license chain to take effect. The token still uses the existing `PIPELOCK_LICENSE_KEY`, `license_file`, or `license_key` input.
+
+A v1 token can verify using the Ed25519 key from a v1 or v2 intermediate. A v2 token requires a v2 intermediate when an intermediate is configured. Without an intermediate, v2 can verify directly using both root keys if require-intermediate mode is off. When revocation checking is configured, a v2 token requires a v2 CRL. A valid v2 CRL also applies to v1 licenses. The first v2 CRL must advance the stored generation. After that, the verifier remembers the v2 requirement for that CRL path across restarts.
+
+V1 signatures remain accepted during migration. **While v1 is accepted, v2 adds no protection against a forged v1 token.** See the [v2 migration steps](cli/license.md#v2-license-migration) before changing the published certificate or CRL.
 
 ### CLI Commands
 

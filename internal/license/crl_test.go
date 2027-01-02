@@ -320,7 +320,7 @@ func TestCRLRejectsMalformedInputs(t *testing.T) {
 		key  ed25519.PublicKey
 	}{
 		{name: "bad public key", data: validData, key: ed25519.PublicKey("short")},
-		{name: "too large", data: []byte(strings.Repeat("x", maxCRLFileSize+1)), key: pub},
+		{name: "too large", data: []byte(strings.Repeat("x", MaxCRLFileBytes+1)), key: pub},
 		{name: "bad json", data: []byte("{"), key: pub},
 		{name: "bad payload base64", data: []byte(`{"payload":"%%","signature":"` + validWire.Signature + `"}`), key: pub},
 		{name: "bad signature base64", data: []byte(`{"payload":"` + validWire.Payload + `","signature":"%%"}`), key: pub},
@@ -374,7 +374,7 @@ func TestLoadAndVerifyCRLRejectsBadPaths(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()
 	large := filepath.Join(dir, "large.json")
-	if err := os.WriteFile(large, []byte(strings.Repeat("x", maxCRLFileSize+1)), 0o600); err != nil {
+	if err := os.WriteFile(large, []byte(strings.Repeat("x", MaxCRLFileBytes+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{filepath.Join(dir, "missing.json"), dir, large} {

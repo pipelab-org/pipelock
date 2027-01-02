@@ -344,6 +344,9 @@ dlp:
       regex: '\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b'
       severity: medium
       validator: mod97
+    - name: "Pipelock License Token"
+      regex: '\bpipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}'
+      severity: high
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,

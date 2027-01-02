@@ -11,15 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 const (
-	CRLVersion     = 1
-	maxCRLFileSize = 256 * 1024
+	CRLVersion = 1
+	// MaxCRLFileBytes is the maximum size of a signed CRL envelope.
+	MaxCRLFileBytes = 256 * 1024
 
 	// DefaultCRLMaxAge bounds how old (by IssuedAt) a CRL may be and still be
 	// trusted under freshness enforcement. validateCRLPayload only rejects an
@@ -87,20 +88,35 @@ type CRLPayload struct {
 // signed payload bytes as base64url JSON. Signature verification covers those
 // bytes, not a re-marshaled struct.
 type CRL struct {
-	Payload   CRLPayload     `json:"-"`
-	Signature string         `json:"-"`
-	SHA256    string         `json:"-"`
-	payload   []byte         `json:"-"`
-	index     map[string]int `json:"-"`
-	intIndex  map[string]int `json:"-"`
+	Payload        CRLPayload     `json:"-"`
+	Signature      string         `json:"-"`
+	MLDSASignature string         `json:"-"`
+	SHA256         string         `json:"-"`
+	payload        []byte         `json:"-"`
+	index          map[string]int `json:"-"`
+	intIndex       map[string]int `json:"-"`
 }
 
 type crlWire struct {
-	Payload   string `json:"payload"`
-	Signature string `json:"signature"`
+	Payload        string `json:"payload"`
+	Signature      string `json:"signature"`
+	MLDSASignature string `json:"mldsa_signature,omitempty"`
 }
 
 func SignCRL(payload CRLPayload, privateKey ed25519.PrivateKey) (CRL, error) {
+	return signCRL(payload, privateKey, nil)
+}
+
+// SignCRLDual emits the Ed25519 and ML-DSA v2 envelope.
+func SignCRLDual(payload CRLPayload, privateKey ed25519.PrivateKey, key *pqsig.PrivateKey) (CRL, error) {
+	if key == nil {
+		return CRL{}, pqsig.ErrNoKey
+	}
+	payload.Version = dualVersion
+	return signCRL(payload, privateKey, key)
+}
+
+func signCRL(payload CRLPayload, privateKey ed25519.PrivateKey, key *pqsig.PrivateKey) (CRL, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return CRL{}, errors.New("invalid private key size")
 	}
@@ -114,13 +130,17 @@ func SignCRL(payload CRLPayload, privateKey ed25519.PrivateKey) (CRL, error) {
 	if err != nil {
 		return CRL{}, fmt.Errorf("marshal CRL payload: %w", err)
 	}
-	sig := ed25519.Sign(privateKey, data)
+	sig, pqSig, err := signArtifact(crlDomain, data, privateKey, artifactSigning{version: payload.Version, pq: key, sizeLimit: MaxCRLFileBytes})
+	if err != nil {
+		return CRL{}, err
+	}
 	sum := sha256.Sum256(data)
 	crl := CRL{
-		Payload:   payload,
-		Signature: base64.RawURLEncoding.EncodeToString(sig),
-		SHA256:    hex.EncodeToString(sum[:]),
-		payload:   slices.Clone(data),
+		Payload:        payload,
+		Signature:      sig,
+		MLDSASignature: pqSig,
+		SHA256:         hex.EncodeToString(sum[:]),
+		payload:        slices.Clone(data),
 	}
 	crl.buildIndex()
 	return crl, nil
@@ -136,8 +156,9 @@ func (c CRL) MarshalJSON() ([]byte, error) {
 		}
 	}
 	return json.Marshal(crlWire{
-		Payload:   base64.RawURLEncoding.EncodeToString(payload),
-		Signature: c.Signature,
+		Payload:        base64.RawURLEncoding.EncodeToString(payload),
+		Signature:      c.Signature,
+		MLDSASignature: c.MLDSASignature,
 	})
 }
 
@@ -146,7 +167,7 @@ func (c *CRL) UnmarshalJSON(data []byte) error {
 	if err := decodeLicenseJSON(data, &wire); err != nil {
 		return err
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+	payload, err := decodeArtifactBase64(wire.Payload, wire.MLDSASignature)
 	if err != nil {
 		return fmt.Errorf("decode CRL payload: %w", err)
 	}
@@ -155,52 +176,21 @@ func (c *CRL) UnmarshalJSON(data []byte) error {
 	}
 	sum := sha256.Sum256(payload)
 	c.Signature = wire.Signature
+	c.MLDSASignature = wire.MLDSASignature
 	c.SHA256 = hex.EncodeToString(sum[:])
 	c.payload = slices.Clone(payload)
 	c.buildIndex()
 	return nil
 }
 
-func ParseAndVerifyCRL(data []byte, publicKey ed25519.PublicKey, now time.Time) (CRL, error) {
-	if len(publicKey) != ed25519.PublicKeySize {
-		return CRL{}, errors.New("invalid public key")
-	}
-	if len(data) > maxCRLFileSize {
-		return CRL{}, errors.New("license CRL exceeds maximum size")
-	}
-	var wire crlWire
-	if err := decodeLicenseJSON(data, &wire); err != nil {
-		return CRL{}, fmt.Errorf("parse license CRL: %w", err)
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+func ParseAndVerifyCRL(data []byte, publicKey ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (CRL, error) {
+	crl, err := ParseAndVerifyCRLSignatureOnly(data, publicKey, keys...)
 	if err != nil {
-		return CRL{}, fmt.Errorf("decode CRL payload: %w", err)
-	}
-	sig, err := base64.RawURLEncoding.DecodeString(wire.Signature)
-	if err != nil {
-		return CRL{}, fmt.Errorf("decode CRL signature: %w", err)
-	}
-	if len(sig) != ed25519.SignatureSize {
-		return CRL{}, errors.New("invalid CRL signature size")
-	}
-	if !ed25519.Verify(publicKey, payload, sig) {
-		return CRL{}, errors.New("invalid CRL signature")
-	}
-	var payloadClaims CRLPayload
-	if err := decodeLicenseJSON(payload, &payloadClaims); err != nil {
-		return CRL{}, fmt.Errorf("parse CRL payload: %w", err)
-	}
-	if err := validateCRLPayload(payloadClaims, now); err != nil {
 		return CRL{}, err
 	}
-	sum := sha256.Sum256(payload)
-	crl := CRL{
-		Payload:   payloadClaims,
-		Signature: wire.Signature,
-		SHA256:    hex.EncodeToString(sum[:]),
-		payload:   slices.Clone(payload),
+	if err := validateCRLPayload(crl.Payload, now); err != nil {
+		return CRL{}, err
 	}
-	crl.buildIndex()
 	return crl, nil
 }
 
@@ -210,67 +200,70 @@ func ParseAndVerifyCRL(data []byte, publicKey ed25519.PublicKey, now time.Time) 
 // historical, possibly-expired published CRL whose only load-bearing field is
 // its monotonic generation. It must NEVER be used for a trust decision on a
 // license token — use ParseAndVerifyCRL (which enforces expiry) for that.
-func ParseAndVerifyCRLSignatureOnly(data []byte, publicKey ed25519.PublicKey) (CRL, error) {
+func ParseAndVerifyCRLSignatureOnly(data []byte, publicKey ed25519.PublicKey, keys ...*pqsig.PublicKey) (CRL, error) {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return CRL{}, errors.New("invalid public key")
 	}
-	if len(data) > maxCRLFileSize {
+	if len(data) > MaxCRLFileBytes {
 		return CRL{}, errors.New("license CRL exceeds maximum size")
 	}
 	var wire crlWire
 	if err := decodeLicenseJSON(data, &wire); err != nil {
 		return CRL{}, fmt.Errorf("parse license CRL: %w", err)
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+	payload, err := decodeArtifactBase64(wire.Payload, wire.MLDSASignature)
 	if err != nil {
 		return CRL{}, fmt.Errorf("decode CRL payload: %w", err)
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(wire.Signature)
+	sig, err := decodeArtifactBase64(wire.Signature, wire.MLDSASignature)
 	if err != nil {
 		return CRL{}, fmt.Errorf("decode CRL signature: %w", err)
 	}
 	if len(sig) != ed25519.SignatureSize {
 		return CRL{}, errors.New("invalid CRL signature size")
 	}
-	if !ed25519.Verify(publicKey, payload, sig) {
-		return CRL{}, errors.New("invalid CRL signature")
+	if err := verifyArtifact(crlDomain, payload, sig, wire.MLDSASignature, publicKey, keys); err != nil {
+		return CRL{}, fmt.Errorf("invalid CRL signature: %w", err)
 	}
 	var payloadClaims CRLPayload
 	if err := decodeLicenseJSON(payload, &payloadClaims); err != nil {
 		return CRL{}, fmt.Errorf("parse CRL payload: %w", err)
 	}
-	if payloadClaims.Version != CRLVersion {
-		return CRL{}, fmt.Errorf("unsupported CRL version %d", payloadClaims.Version)
+	if err := checkEnvelopeVersion(payloadClaims.Version, wire.MLDSASignature); err != nil {
+		return CRL{}, err
 	}
 	sum := sha256.Sum256(payload)
 	crl := CRL{
-		Payload:   payloadClaims,
-		Signature: wire.Signature,
-		SHA256:    hex.EncodeToString(sum[:]),
-		payload:   slices.Clone(payload),
+		Payload:        payloadClaims,
+		Signature:      wire.Signature,
+		MLDSASignature: wire.MLDSASignature,
+		SHA256:         hex.EncodeToString(sum[:]),
+		payload:        slices.Clone(payload),
 	}
 	crl.buildIndex()
 	return crl, nil
 }
 
-func LoadAndVerifyCRL(path string, publicKey ed25519.PublicKey, now time.Time) (CRL, error) {
-	cleanPath := filepath.Clean(path)
-	info, err := os.Stat(cleanPath)
+// LoadCRLFile reads the same bounded envelope accepted by the verifier.
+func LoadCRLFile(path string) ([]byte, error) {
+	data, err := loadLicenseArtifact(path, MaxCRLFileBytes)
 	if err != nil {
-		return CRL{}, fmt.Errorf("stat license CRL: %w", err)
+		return nil, fmt.Errorf("read license CRL: %w", err)
 	}
-	if !info.Mode().IsRegular() {
-		return CRL{}, errors.New("license CRL must be a regular file")
-	}
-	if info.Size() > maxCRLFileSize {
-		return CRL{}, errors.New("license CRL exceeds maximum size")
-	}
-	data, err := os.ReadFile(cleanPath)
-	if err != nil {
-		return CRL{}, fmt.Errorf("read license CRL: %w", err)
-	}
-	return ParseAndVerifyCRL(data, publicKey, now)
+	return data, nil
 }
+
+func LoadAndVerifyCRL(path string, publicKey ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (CRL, error) {
+	data, err := LoadCRLFile(path)
+	if err != nil {
+		return CRL{}, err
+	}
+	return ParseAndVerifyCRL(data, publicKey, now, keys...)
+}
+
+// DualSigned reports the verified payload format. Only call this on a CRL
+// returned by a signature-verifying API when making a trust decision.
+func (c CRL) DualSigned() bool { return c.Payload.Version == dualVersion }
 
 func (c CRL) RevocationFor(id string) (RevokedLicense, bool) {
 	if c.index != nil {
@@ -373,12 +366,15 @@ func VerifyWithCRL(token string, publicKey ed25519.PublicKey, crl *CRL) (License
 // expiry is evaluated against, threaded from the chain so every temporal check
 // (token expiry, intermediate validity window, CRL expiry/freshness) pivots on
 // one clock.
-func verifyWithCRLAt(token string, publicKey ed25519.PublicKey, crl *CRL, now time.Time) (License, error) {
-	lic, err := verifyAt(token, publicKey, now)
+func verifyWithCRLAt(token string, publicKey ed25519.PublicKey, crl *CRL, now time.Time, keys ...*pqsig.PublicKey) (License, error) {
+	lic, err := verifyAt(token, publicKey, now, keys...)
 	if err != nil {
 		return lic, err
 	}
 	if crl != nil {
+		if err := crl.checkTokenFormat(token); err != nil {
+			return License{}, err
+		}
 		if err := crl.CheckLicense(lic); err != nil {
 			return lic, err
 		}
@@ -386,8 +382,15 @@ func verifyWithCRLAt(token string, publicKey ed25519.PublicKey, crl *CRL, now ti
 	return lic, nil
 }
 
+func (c CRL) checkTokenFormat(token string) error {
+	if IsDualToken(token) && !c.DualSigned() {
+		return errors.New("a v2 license requires a v2 CRL when revocation checking is configured")
+	}
+	return nil
+}
+
 func validateCRLPayload(payload CRLPayload, now time.Time) error {
-	if payload.Version != CRLVersion {
+	if payload.Version != CRLVersion && payload.Version != dualVersion {
 		return fmt.Errorf("unsupported CRL version %d", payload.Version)
 	}
 	if payload.IssuedAt <= 0 {

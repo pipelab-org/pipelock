@@ -23,6 +23,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/enterprise/licenseservice"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/rs/zerolog"
 )
@@ -63,6 +64,13 @@ func loadSigningKey(cfg *licenseservice.Config) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("load intermediate certificate: %w", err)
 	}
 	cfg.IntermediateCert = intermediateCert
+	if cfg.IssuerMLDSAKeyPath != "" {
+		key, err := pqsig.LoadKeyFile(cfg.IssuerMLDSAKeyPath, license.PurposeIssuerMLDSA)
+		if err != nil {
+			return nil, fmt.Errorf("load ML-DSA license signing key: %w", err)
+		}
+		cfg.IssuerMLDSAKey = key
+	}
 	return privateKey, nil
 }
 
@@ -76,6 +84,13 @@ func loadCRLSigningKey(cfg *licenseservice.Config) error {
 		return fmt.Errorf("load CRL signing key: %w", err)
 	}
 	cfg.CRLPrivateKey = crlKey
+	if cfg.CRLMLDSAKeyPath != "" {
+		key, err := pqsig.LoadKeyFile(cfg.CRLMLDSAKeyPath, license.PurposeRootMLDSA)
+		if err != nil {
+			return fmt.Errorf("load ML-DSA CRL signing key: %w", err)
+		}
+		cfg.CRLMLDSAKey = key
+	}
 	return nil
 }
 
@@ -86,29 +101,12 @@ func run(log zerolog.Logger) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	// Load the Ed25519 intermediate private key for signing license tokens.
-	// Uses the same key format as `pipelock license keygen`; the offline root
-	// key signs only the intermediate certificate and never runs in this service.
-	privateKey, err := signing.LoadPrivateKeyFile(cfg.PrivateKeyPath)
+	privateKey, err := loadSigningKey(cfg)
 	if err != nil {
-		return fmt.Errorf("load signing key: %w", err)
+		return err
 	}
-	log.Info().Str("key_path", cfg.PrivateKeyPath).Msg("signing key loaded")
-
-	intermediateCert, err := license.LoadIntermediateCertFile(cfg.IntermediateCertPath)
-	if err != nil {
-		return fmt.Errorf("load intermediate certificate: %w", err)
-	}
-	cfg.IntermediateCert = intermediateCert
-	log.Info().Str("cert_path", cfg.IntermediateCertPath).Msg("intermediate certificate loaded")
-
-	if cfg.CRLSigningKeyPath != "" {
-		crlKey, err := signing.LoadPrivateKeyFile(cfg.CRLSigningKeyPath)
-		if err != nil {
-			return fmt.Errorf("load CRL signing key: %w", err)
-		}
-		cfg.CRLPrivateKey = crlKey
-		log.Info().Str("key_path", cfg.CRLSigningKeyPath).Msg("CRL signing key loaded")
+	if err := loadCRLSigningKey(cfg); err != nil {
+		return err
 	}
 
 	// Open SQLite entitlement database (runs migrations).

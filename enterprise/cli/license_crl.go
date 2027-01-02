@@ -11,20 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/spf13/cobra"
 )
-
-// maxInspectCRLSize bounds the file read for `crl inspect` so a malformed or
-// hostile file cannot exhaust memory. Matches the loader's own ceiling.
-const maxInspectCRLSize = 256 * 1024
 
 // licenseCRLCmd returns the "license crl" subcommand group for inspecting and
 // verifying signed license revocation lists (CRLs).
@@ -67,25 +63,6 @@ type crlInspectReport struct {
 	RevokedIntermediates []license.RevokedIntermediate `json:"revoked_intermediates,omitempty"`
 }
 
-func readCRLFile(path string) ([]byte, error) {
-	clean := filepath.Clean(path)
-	info, err := os.Stat(clean)
-	if err != nil {
-		return nil, fmt.Errorf("stat CRL file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("CRL must be a regular file")
-	}
-	if info.Size() > maxInspectCRLSize {
-		return nil, fmt.Errorf("CRL file too large: %d bytes (max %d)", info.Size(), maxInspectCRLSize)
-	}
-	data, err := os.ReadFile(clean)
-	if err != nil {
-		return nil, fmt.Errorf("read CRL file: %w", err)
-	}
-	return data, nil
-}
-
 func licenseCRLInspectCmd() *cobra.Command {
 	var jsonOutput bool
 
@@ -97,7 +74,7 @@ intermediate serials it carries. The signature is NOT verified -- use
 'license crl verify' for that. Inspect is for seeing what a CRL claims.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			data, err := readCRLFile(args[0])
+			data, err := license.LoadCRLFile(args[0])
 			if err != nil {
 				return cliutil.ExitCodeError(1, err)
 			}
@@ -169,14 +146,15 @@ intermediate serials it carries. The signature is NOT verified -- use
 
 func licenseCRLVerifyCmd() *cobra.Command {
 	var (
-		publicKey  string
-		configFile string
+		publicKey       string
+		publicMLDSAFile string
+		configFile      string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "verify FILE",
 		Short: "Verify the signature and expiry of a CRL file",
-		Long: `Load a CRL file, verify its Ed25519 signature, and check that it has
+		Long: `Load a CRL file, verify its signatures, and check that it has
 not expired. The public key is resolved in this order:
 
   1. --public-key (a key file path or a raw hex value)
@@ -187,12 +165,12 @@ Exit code 0: valid signature and not expired.
 Exit code 1: invalid signature, expired, malformed, or no public key available.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pubKey, err := resolveCRLVerifyKey(publicKey, configFile)
+			pubKey, keys, err := resolveCRLVerifyKeys(publicKey, publicMLDSAFile, configFile)
 			if err != nil {
 				return cliutil.ExitCodeError(1, err)
 			}
 
-			crl, err := license.LoadAndVerifyCRL(args[0], pubKey, time.Now())
+			crl, err := license.LoadAndVerifyCRL(args[0], pubKey, time.Now(), keys...)
 			if err != nil {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "CRL verification FAILED: %v\n", err)
 				return cliutil.ExitCodeError(1, err)
@@ -209,6 +187,7 @@ Exit code 1: invalid signature, expired, malformed, or no public key available.`
 	}
 
 	cmd.Flags().StringVar(&publicKey, "public-key", "", "public key file path or hex value (default: embedded key, then configured key)")
+	cmd.Flags().StringVar(&publicMLDSAFile, "mldsa-public-key-file", "", "explicit ML-DSA public key file for v2 verification with --public-key")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file used to resolve the license public key")
 	return cmd
 }
@@ -242,24 +221,34 @@ verification never resets them implicitly.`,
 	return cmd
 }
 
-// resolveCRLVerifyKey picks the public key to verify a CRL against. An explicit
-// --public-key wins; otherwise it falls back to the same embedded-then-config
-// resolution the rest of the license CLI uses.
-func resolveCRLVerifyKey(publicKey, configFile string) (ed25519.PublicKey, error) {
+// resolveCRLVerifyKeys selects either the explicit pair or the configured
+// trust source. An explicit Ed25519 key never borrows a different root's partner.
+func resolveCRLVerifyKeys(publicKey, publicMLDSAFile, configFile string) (ed25519.PublicKey, []*pqsig.PublicKey, error) {
 	if publicKey != "" {
 		key, err := signing.LoadPublicKey(publicKey)
 		if err != nil {
-			return nil, fmt.Errorf("load --public-key: %w", err)
+			return nil, nil, fmt.Errorf("load --public-key: %w", err)
 		}
-		return key, nil
+		if publicMLDSAFile == "" {
+			return key, nil, nil
+		}
+		keys, err := license.LoadMLDSAPublicKeys(publicMLDSAFile)
+		return key, keys, err
+	}
+	if publicMLDSAFile != "" {
+		return nil, nil, errors.New("--mldsa-public-key-file requires --public-key")
 	}
 	cfg, err := loadLicenseStatusConfig(configFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	key, err := licenseStatusPublicKey(cfg)
 	if err != nil {
-		return nil, errors.New("no license public key available: pass --public-key, build with an embedded key, or set PIPELOCK_LICENSE_PUBLIC_KEY")
+		return nil, nil, errors.New("no license public key available: pass --public-key, build with an embedded key, or set PIPELOCK_LICENSE_PUBLIC_KEY")
 	}
-	return key, nil
+	keys := cfg.LicenseMLDSARoots
+	if keys == nil {
+		keys = license.ResolveMLDSARoots(cfg.LicenseMLDSAPublicKeyFile)
+	}
+	return key, keys, nil
 }

@@ -10,10 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // Intermediate-key PKI primitive.
@@ -80,35 +80,49 @@ var (
 
 // IntermediatePayload is the signed claim set of an intermediate signing cert.
 type IntermediatePayload struct {
-	Version   int    `json:"version"`
-	Serial    string `json:"serial"`  // serial / key id; the CRL revocation key
-	Purpose   string `json:"purpose"` // pinned: license-signing
-	Algorithm string `json:"alg"`     // pinned: ed25519
-	PublicKey string `json:"pub"`     // hex-encoded intermediate Ed25519 public key
-	NotBefore int64  `json:"nbf"`     // unix seconds
-	NotAfter  int64  `json:"naf"`     // unix seconds
-	IssuedAt  int64  `json:"iat"`     // unix seconds
+	Version        int    `json:"version"`
+	Serial         string `json:"serial"`  // serial / key id; the CRL revocation key
+	Purpose        string `json:"purpose"` // pinned: license-signing
+	Algorithm      string `json:"alg"`     // pinned: ed25519
+	PublicKey      string `json:"pub"`     // hex-encoded intermediate Ed25519 public key
+	NotBefore      int64  `json:"nbf"`     // unix seconds
+	NotAfter       int64  `json:"naf"`     // unix seconds
+	IssuedAt       int64  `json:"iat"`     // unix seconds
+	MLDSAPublicKey string `json:"mldsa_pub,omitempty"`
 }
 
 // Intermediate is a root-signed intermediate signing certificate. Like the CRL,
 // the wire format stores the exact signed payload bytes so signature
 // verification covers those bytes, not a re-marshaled struct.
 type Intermediate struct {
-	Payload   IntermediatePayload
-	Signature string
+	Payload        IntermediatePayload
+	Signature      string
+	MLDSASignature string
 
-	payload []byte            // canonical signed bytes
+	payload []byte // canonical signed bytes
+	pq      *pqsig.PublicKey
 	pub     ed25519.PublicKey // parsed intermediate public key
 }
 
 type intermediateWire struct {
-	Payload   string `json:"payload"`
-	Signature string `json:"signature"`
+	Payload        string `json:"payload"`
+	Signature      string `json:"signature"`
+	MLDSASignature string `json:"mldsa_signature,omitempty"`
 }
 
 // PublicKey returns a copy of the intermediate's signing public key.
 func (i Intermediate) PublicKey() ed25519.PublicKey {
 	return append(ed25519.PublicKey(nil), i.pub...)
+}
+
+// MLDSAPublicKey returns the immutable verified intermediate key, if present.
+func (i Intermediate) MLDSAPublicKey() *pqsig.PublicKey { return i.pq }
+
+func (i Intermediate) mlDSAKeys() []*pqsig.PublicKey {
+	if i.pq == nil {
+		return nil
+	}
+	return []*pqsig.PublicKey{i.pq}
 }
 
 // Serial returns the intermediate's serial / key id (the CRL revocation key).
@@ -131,6 +145,20 @@ func (i Intermediate) validAt(now time.Time) error {
 // key. It validates the pinned purpose/algorithm and the validity window before
 // signing so the root never issues a structurally invalid intermediate.
 func SignIntermediate(payload IntermediatePayload, rootPriv ed25519.PrivateKey) (Intermediate, error) {
+	return signIntermediate(payload, rootPriv, nil)
+}
+
+// SignIntermediateDual issues a v2 intermediate under both root keys.
+func SignIntermediateDual(payload IntermediatePayload, rootPriv ed25519.PrivateKey, rootPQ *pqsig.PrivateKey, issuerPQ *pqsig.PublicKey) (Intermediate, error) {
+	if rootPQ == nil || issuerPQ == nil {
+		return Intermediate{}, pqsig.ErrNoKey
+	}
+	payload.Version = dualVersion
+	payload.MLDSAPublicKey = pqsig.EncodePublicKey(issuerPQ)
+	return signIntermediate(payload, rootPriv, rootPQ)
+}
+
+func signIntermediate(payload IntermediatePayload, rootPriv ed25519.PrivateKey, rootPQ *pqsig.PrivateKey) (Intermediate, error) {
 	if len(rootPriv) != ed25519.PrivateKeySize {
 		return Intermediate{}, errors.New("invalid root private key size")
 	}
@@ -149,12 +177,24 @@ func SignIntermediate(payload IntermediatePayload, rootPriv ed25519.PrivateKey) 
 	if err != nil {
 		return Intermediate{}, fmt.Errorf("marshal intermediate payload: %w", err)
 	}
-	sig := ed25519.Sign(rootPriv, data)
+	var issuerPQ *pqsig.PublicKey
+	if rootPQ != nil {
+		issuerPQ, err = pqsig.ParsePublicKey(payload.MLDSAPublicKey)
+		if err != nil {
+			return Intermediate{}, fmt.Errorf("parse ML-DSA issuer key: %w", err)
+		}
+	}
+	sig, pqSig, err := signArtifact(intermediateDomain, data, rootPriv, artifactSigning{version: payload.Version, pq: rootPQ, sizeLimit: maxIntermediateBytes})
+	if err != nil {
+		return Intermediate{}, err
+	}
 	return Intermediate{
-		Payload:   payload,
-		Signature: base64.RawURLEncoding.EncodeToString(sig),
-		payload:   append([]byte(nil), data...),
-		pub:       pub,
+		Payload:        payload,
+		Signature:      sig,
+		MLDSASignature: pqSig,
+		payload:        append([]byte(nil), data...),
+		pub:            pub,
+		pq:             issuerPQ,
 	}, nil
 }
 
@@ -170,8 +210,9 @@ func (i Intermediate) MarshalJSON() ([]byte, error) {
 		}
 	}
 	return json.Marshal(intermediateWire{
-		Payload:   base64.RawURLEncoding.EncodeToString(payload),
-		Signature: i.Signature,
+		Payload:        base64.RawURLEncoding.EncodeToString(payload),
+		Signature:      i.Signature,
+		MLDSASignature: i.MLDSASignature,
 	})
 }
 
@@ -181,7 +222,7 @@ func (i Intermediate) MarshalJSON() ([]byte, error) {
 // revocation is checked separately (CheckIntermediate) so the caller can supply
 // the loaded CRL. A returned Intermediate is always root-verified and
 // structurally valid.
-func ParseAndVerifyIntermediate(data []byte, rootPub ed25519.PublicKey, now time.Time) (Intermediate, error) {
+func ParseAndVerifyIntermediate(data []byte, rootPub ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (Intermediate, error) {
 	if len(data) > maxIntermediateBytes {
 		return Intermediate{}, fmt.Errorf("%w: exceeds maximum size", ErrIntermediateMalformed)
 	}
@@ -189,11 +230,11 @@ func ParseAndVerifyIntermediate(data []byte, rootPub ed25519.PublicKey, now time
 	if err := decodeLicenseJSON(data, &wire); err != nil {
 		return Intermediate{}, fmt.Errorf("%w: %w", ErrIntermediateMalformed, err)
 	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+	payloadBytes, err := decodeArtifactBase64(wire.Payload, wire.MLDSASignature)
 	if err != nil {
 		return Intermediate{}, fmt.Errorf("%w: decode payload: %w", ErrIntermediateMalformed, err)
 	}
-	return verifyIntermediateBytes(payloadBytes, wire.Signature, rootPub, now)
+	return verifyIntermediateBytes(payloadBytes, wire.Signature, wire.MLDSASignature, rootPub, now, keys...)
 }
 
 // ExtractIntermediatePublicKey decodes the public key carried by an
@@ -210,7 +251,7 @@ func ExtractIntermediatePublicKey(data []byte) (ed25519.PublicKey, error) {
 	if err := decodeLicenseJSON(data, &wire); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrIntermediateMalformed, err)
 	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+	payloadBytes, err := decodeArtifactBase64(wire.Payload, wire.MLDSASignature)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode payload: %w", ErrIntermediateMalformed, err)
 	}
@@ -224,7 +265,7 @@ func ExtractIntermediatePublicKey(data []byte) (ed25519.PublicKey, error) {
 // verifyIntermediateObject defensively re-validates an already decoded
 // Intermediate against the root trust anchor. VerifyChain calls this so future
 // wiring cannot accidentally trust a hand-built or stale Intermediate value.
-func verifyIntermediateObject(im Intermediate, rootPub ed25519.PublicKey, now time.Time) (Intermediate, error) {
+func verifyIntermediateObject(im Intermediate, rootPub ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (Intermediate, error) {
 	payloadBytes := im.payload
 	if len(payloadBytes) == 0 {
 		var err error
@@ -233,7 +274,7 @@ func verifyIntermediateObject(im Intermediate, rootPub ed25519.PublicKey, now ti
 			return Intermediate{}, fmt.Errorf("marshal intermediate payload: %w", err)
 		}
 	}
-	return verifyIntermediateBytes(payloadBytes, im.Signature, rootPub, now)
+	return verifyIntermediateBytes(payloadBytes, im.Signature, im.MLDSASignature, rootPub, now, keys...)
 }
 
 // verifyIntermediateBytes is the shared verification core. It checks the root
@@ -242,33 +283,43 @@ func verifyIntermediateObject(im Intermediate, rootPub ed25519.PublicKey, now ti
 // Intermediate. Both ParseAndVerifyIntermediate (wire bytes off disk) and
 // verifyIntermediateObject (an already-decoded value) funnel through it so the
 // trust checks are identical and never duplicated.
-func verifyIntermediateBytes(payloadBytes []byte, signatureB64 string, rootPub ed25519.PublicKey, now time.Time) (Intermediate, error) {
+func verifyIntermediateBytes(payloadBytes []byte, signatureB64, pqSig string, rootPub ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (Intermediate, error) {
 	if len(rootPub) != ed25519.PublicKeySize {
 		return Intermediate{}, errors.New("invalid root public key")
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(signatureB64)
+	sig, err := decodeArtifactBase64(signatureB64, pqSig)
 	if err != nil {
 		return Intermediate{}, fmt.Errorf("%w: decode signature: %w", ErrIntermediateMalformed, err)
 	}
 	if len(sig) != ed25519.SignatureSize {
 		return Intermediate{}, fmt.Errorf("%w: bad signature size", ErrIntermediateMalformed)
 	}
-	if !ed25519.Verify(rootPub, payloadBytes, sig) {
-		return Intermediate{}, ErrIntermediateSignature
+	if err := verifyArtifact(intermediateDomain, payloadBytes, sig, pqSig, rootPub, keys); err != nil {
+		return Intermediate{}, fmt.Errorf("%w: %w", ErrIntermediateSignature, err)
 	}
 	var payload IntermediatePayload
 	if err := decodeLicenseJSON(payloadBytes, &payload); err != nil {
 		return Intermediate{}, fmt.Errorf("%w: parse payload: %w", ErrIntermediateMalformed, err)
+	}
+	if err := checkEnvelopeVersion(payload.Version, pqSig); err != nil {
+		return Intermediate{}, fmt.Errorf("%w: %w", ErrIntermediateMalformed, err)
 	}
 	pub, err := validateIntermediatePayload(payload)
 	if err != nil {
 		return Intermediate{}, err
 	}
 	im := Intermediate{
-		Payload:   payload,
-		Signature: signatureB64,
-		payload:   append([]byte(nil), payloadBytes...),
-		pub:       pub,
+		Payload:        payload,
+		Signature:      signatureB64,
+		MLDSASignature: pqSig,
+		payload:        append([]byte(nil), payloadBytes...),
+		pub:            pub,
+	}
+	if payload.Version == dualVersion {
+		im.pq, err = pqsig.ParsePublicKey(payload.MLDSAPublicKey)
+		if err != nil {
+			return Intermediate{}, fmt.Errorf("%w: %w", ErrIntermediateMalformed, err)
+		}
 	}
 	if err := im.validAt(now); err != nil {
 		return Intermediate{}, err
@@ -281,8 +332,11 @@ func verifyIntermediateBytes(payloadBytes []byte, signatureB64 string, rootPub e
 // key. It is shared by sign and verify so both paths pin identically (the
 // verifier never trusts that the signer validated).
 func validateIntermediatePayload(payload IntermediatePayload) (ed25519.PublicKey, error) {
-	if payload.Version != IntermediateVersion {
+	if payload.Version != IntermediateVersion && payload.Version != dualVersion {
 		return nil, fmt.Errorf("%w: unsupported version %d", ErrIntermediateMalformed, payload.Version)
+	}
+	if (payload.Version == dualVersion) != (payload.MLDSAPublicKey != "") {
+		return nil, fmt.Errorf("%w: unexpected or missing ML-DSA intermediate key", ErrIntermediateMalformed)
 	}
 	if payload.Serial == "" {
 		return nil, fmt.Errorf("%w: empty serial", ErrIntermediateMalformed)
@@ -333,11 +387,11 @@ func decodeIntermediatePublicKey(hexKey string) (ed25519.PublicKey, error) {
 //     the intermediate public key, FALLING BACK to direct-root verification for
 //     legacy root-signed tokens. License-level CRL revocation is always
 //     enforced on either path.
-func VerifyChain(token string, im *Intermediate, rootPub ed25519.PublicKey, crl *CRL, now time.Time) (License, error) {
+func VerifyChain(token string, im *Intermediate, rootPub ed25519.PublicKey, crl *CRL, now time.Time, keys ...*pqsig.PublicKey) (License, error) {
 	if im == nil {
-		return verifyWithCRLAt(token, rootPub, crl, now)
+		return verifyWithCRLAt(token, rootPub, crl, now, keys...)
 	}
-	verified, err := verifyIntermediateObject(*im, rootPub, now)
+	verified, err := verifyIntermediateObject(*im, rootPub, now, keys...)
 	if err != nil {
 		return License{}, err
 	}
@@ -347,18 +401,18 @@ func VerifyChain(token string, im *Intermediate, rootPub ed25519.PublicKey, crl 
 		}
 	}
 	// Primary path: token signed by the active intermediate.
-	lic, err := verifyWithCRLAt(token, verified.PublicKey(), crl, now)
+	lic, err := verifyWithCRLAt(token, verified.PublicKey(), crl, now, verified.mlDSAKeys()...)
 	if err == nil {
 		return lic, nil
 	}
 	// A definitive expiry/revocation on the intermediate path means the token IS
 	// intermediate-signed and must fail closed - never fall back to root.
-	if errors.Is(err, ErrLicenseExpired) || errors.Is(err, ErrLicenseRevoked) {
+	if IsDualToken(token) || errors.Is(err, ErrLicenseExpired) || errors.Is(err, ErrLicenseRevoked) {
 		return License{}, err
 	}
 	// Otherwise the signature simply did not match the intermediate key: try the
 	// legacy direct-root path for old root-signed tokens.
-	legacyLic, legacyErr := verifyWithCRLAt(token, rootPub, crl, now)
+	legacyLic, legacyErr := verifyWithCRLAt(token, rootPub, crl, now, keys...)
 	if legacyErr == nil {
 		return legacyLic, nil
 	}
@@ -385,11 +439,11 @@ func VerifyChain(token string, im *Intermediate, rootPub ed25519.PublicKey, crl 
 //     root-signed tokens) per the fail-closed doctrine. The operator reverts by
 //     explicitly removing the cert configuration. On a valid cert, the token is
 //     verified against the intermediate key with legacy direct-root fallback.
-func VerifyTokenWithOptionalIntermediate(token string, intermediateCert []byte, rootPub ed25519.PublicKey, crl *CRL, now time.Time) (License, error) {
+func VerifyTokenWithOptionalIntermediate(token string, intermediateCert []byte, rootPub ed25519.PublicKey, crl *CRL, now time.Time, keys ...*pqsig.PublicKey) (License, error) {
 	if len(intermediateCert) == 0 {
-		return verifyWithCRLAt(token, rootPub, crl, now)
+		return verifyWithCRLAt(token, rootPub, crl, now, keys...)
 	}
-	im, err := ParseAndVerifyIntermediate(intermediateCert, rootPub, now)
+	im, err := ParseAndVerifyIntermediate(intermediateCert, rootPub, now, keys...)
 	if err != nil {
 		return License{}, fmt.Errorf("configured intermediate certificate rejected: %w", err)
 	}
@@ -398,21 +452,14 @@ func VerifyTokenWithOptionalIntermediate(token string, intermediateCert []byte, 
 			return License{}, err
 		}
 	}
-	return VerifyChain(token, &im, rootPub, crl, now)
+	return VerifyChain(token, &im, rootPub, crl, now, keys...)
 }
 
 // LoadIntermediateCertFile reads an operator-configured intermediate
 // certificate file. The certificate is public, but this still rejects devices,
 // FIFOs, and oversized files so startup cannot hang or allocate unboundedly.
 func LoadIntermediateCertFile(path string) ([]byte, error) {
-	cleanPath := filepath.Clean(path)
-	f, err := os.Open(cleanPath)
-	if err != nil {
-		return nil, fmt.Errorf("stat license_intermediate_file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat license_intermediate_file: %w", err)
 	}
@@ -422,12 +469,9 @@ func LoadIntermediateCertFile(path string) ([]byte, error) {
 	if info.Size() > maxIntermediateBytes {
 		return nil, errors.New("license_intermediate_file exceeds maximum size")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxIntermediateBytes+1))
+	data, err := loadLicenseArtifact(path, maxIntermediateBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read license_intermediate_file: %w", err)
-	}
-	if len(data) > maxIntermediateBytes {
-		return nil, errors.New("license_intermediate_file exceeds maximum size")
 	}
 	if len(data) == 0 {
 		return nil, errors.New("license_intermediate_file is empty")

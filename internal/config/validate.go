@@ -1162,7 +1162,7 @@ func (c *Config) validateLicenseIntermediate(warnings *[]Warning) {
 		}
 		pubKey = ed25519.PublicKey(keyBytes)
 	}
-	if _, err := license.ParseAndVerifyIntermediate(c.LicenseIntermediateCert, pubKey, time.Now()); err != nil {
+	if _, err := license.ParseAndVerifyIntermediate(c.LicenseIntermediateCert, pubKey, time.Now(), c.LicenseMLDSARoots...); err != nil {
 		*warnings = append(*warnings, Warning{
 			Field:   "license_intermediate_file",
 			Message: fmt.Sprintf("rejected (%v) — agent profiles will be disabled until the certificate is valid", err),

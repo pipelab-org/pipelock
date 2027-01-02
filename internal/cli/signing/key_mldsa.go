@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
@@ -24,13 +25,14 @@ public key in hex. Use the purpose of the Ed25519 key it goes with. A verifier
 that pins both public keys requires both signatures.
 
 Some keys have a purpose of their own:
+  license-root, license-issuer       licenses
   coverage-cert-signing              coverage certificates
   posture-capsule-signing            posture capsules
   workspace-statement-signing        workspace change statements
   installation-report-signing        installation reports`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !signedexport.ValidPurpose(purpose) {
+			if purpose != license.PurposeRootMLDSA && purpose != license.PurposeIssuerMLDSA && !signedexport.ValidPurpose(purpose) {
 				if err := domsigning.KeyPurpose(purpose).Validate(); err != nil {
 					return err
 				}

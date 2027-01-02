@@ -313,6 +313,7 @@ func fleetVerifyInputsFromConfig(cfg *config.Config) license.FleetVerifyInputs {
 		LicenseKey:       cfg.LicenseKey,
 		PublicKeyHex:     cfg.LicensePublicKey,
 		CRLFile:          cfg.LicenseCRLFile,
+		RootMLDSA:        cfg.LicenseMLDSARoots,
 		IntermediateFile: cfg.LicenseIntermediateFile,
 		IntermediateCert: cfg.LicenseIntermediateCert,
 		RequireSet:       true,

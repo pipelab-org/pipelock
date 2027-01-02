@@ -135,7 +135,7 @@ func (h *WebhookHandler) HandleOrderPaidEvent(ctx context.Context, event *PolarW
 		Tier:           tierEnterpriseEval,
 		SubscriptionID: order.ID,
 	}
-	token, err := license.Issue(lic, h.privateKey)
+	token, err := h.issueToken(lic)
 	if err != nil {
 		_ = h.ledger.LogError(order.ID, "issue eval license token", err)
 		return fmt.Errorf("issue eval license: %w", err)

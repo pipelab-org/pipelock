@@ -103,7 +103,7 @@ mcp-scan focuses on MCP-specific auditing and policy checks around server/tool r
 ### Pipelock vs Docker MCP Gateway
 Docker archived the open source repository on December 17, 2026. The comparison below describes the archived project. Docker's [MCP Toolkit docs](https://docs.docker.com/ai/mcp-catalog-and-toolkit/toolkit/) still describe the gateway in Docker Desktop.
 
-Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecycle and gatewaying. Pipelock provides deep content inspection (74 DLP patterns, BIP-39 seed phrase detection, entropy analysis, changed tool definitions, and optional phrase rules) across more than MCP.
+Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecycle and gatewaying. Pipelock provides deep content inspection (75 DLP patterns, BIP-39 seed phrase detection, entropy analysis, changed tool definitions, and optional phrase rules) across more than MCP.
 
 ## Using Tools Together
 

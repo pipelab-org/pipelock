@@ -8,6 +8,11 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"filippo.io/mldsa"
+
+	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 func TestSameLicenseInputsMaterializesTokenFileContents(t *testing.T) {
@@ -74,5 +79,40 @@ func TestSameLicenseInputs(t *testing.T) {
 	next.LicenseExpiresAt = 123
 	if !SameLicenseInputs(base, next) {
 		t.Fatal("runtime claims or unrelated policy changed input identity")
+	}
+}
+
+func TestSameLicenseInputsMaterializesMLDSAFile(t *testing.T) {
+	first, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "pipelock.yaml")
+	keyPath := filepath.Join(dir, "license-root.pub")
+	if err := os.WriteFile(cfgPath, []byte("mode: balanced\nlicense_mldsa_public_key_file: license-root.pub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func(key *mldsa.PrivateKey) *Config {
+		t.Helper()
+		if err := os.WriteFile(keyPath, []byte(pqsig.EncodePublicKey(key.PublicKey())), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.LicenseMLDSAPublicKeyFile != keyPath || !license.SameMLDSARoots(cfg.LicenseMLDSARoots, []*pqsig.PublicKey{key.PublicKey()}) {
+			t.Fatal("file trust was not materialized")
+		}
+		return cfg
+	}
+	old := load(first)
+	if !SameLicenseInputs(old, load(first)) || SameLicenseInputs(old, load(second)) {
+		t.Fatal("reload did not compare the loaded keys")
 	}
 }

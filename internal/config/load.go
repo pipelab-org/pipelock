@@ -236,6 +236,10 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 			return nil, fmt.Errorf("license key: %w", err)
 		}
 		cfg.resolveLicenseIntermediate(configDir)
+		if cfg.LicenseMLDSAPublicKeyFile != "" && !filepath.IsAbs(cfg.LicenseMLDSAPublicKeyFile) {
+			cfg.LicenseMLDSAPublicKeyFile = filepath.Join(configDir, cfg.LicenseMLDSAPublicKeyFile)
+		}
+		cfg.LicenseMLDSARoots = license.ResolveMLDSARoots(cfg.LicenseMLDSAPublicKeyFile)
 		cfg.resolveLicenseRuntimeVerification()
 
 		// Soft-gate premium features: disable agents section if no license key.
@@ -256,6 +260,8 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 		cfg.LicenseCRLMaxAgeResolved = license.DefaultCRLMaxAge
 		cfg.LicenseCRLMaxAgeError = ""
 		cfg.LicensePublicKey = ""
+		cfg.LicenseMLDSAPublicKeyFile = ""
+		cfg.LicenseMLDSARoots = nil
 	}
 
 	if !opts.skipRuntimePathResolution {

@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/licenseservice"
+	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/rs/zerolog"
 )
 
@@ -165,7 +167,7 @@ func runRecoverCRLGeneration(log zerolog.Logger, args []string) error {
 	if *crlPath == "" {
 		return errors.New("--crl is required")
 	}
-	data, err := os.ReadFile(*crlPath) // #nosec G304 -- operator-supplied admin path
+	data, err := license.LoadCRLFile(*crlPath)
 	if err != nil {
 		return fmt.Errorf("read CRL %s: %w", *crlPath, err)
 	}
@@ -195,6 +197,7 @@ func runImportIssuance(log zerolog.Logger, args []string) error {
 	fs := flag.NewFlagSet("import-issuance", flag.ContinueOnError)
 	exportPath := fs.String("export", "", "path to the signed issuance export file (required)")
 	issuerKey := fs.String("issuer-pubkey", "", "issuer public key that signed the export: hex string or path to a .pub file (required)")
+	issuerPQ := fs.String("issuer-mldsa-pubkey-file", "", "ML-DSA public key file for the v2 export signer")
 	importID := fs.String("import-id", "", "unique import id (default: a random imp_ id)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -208,6 +211,13 @@ func runImportIssuance(log zerolog.Logger, args []string) error {
 	issuerPub, err := loadIssuerPublicKey(*issuerKey)
 	if err != nil {
 		return err
+	}
+	var keys []*pqsig.PublicKey
+	if *issuerPQ != "" {
+		keys, err = license.LoadMLDSAPublicKeys(*issuerPQ)
+		if err != nil {
+			return fmt.Errorf("load issuer ML-DSA public key: %w", err)
+		}
 	}
 	data, err := os.ReadFile(filepath.Clean(*exportPath)) // #nosec G304 -- operator-supplied admin path
 	if err != nil {
@@ -228,7 +238,7 @@ func runImportIssuance(log zerolog.Logger, args []string) error {
 	}
 	defer cleanup()
 
-	payload, outcome, importErr := handler.ImportSignedIssuance(ctx, data, issuerPub, id, time.Now())
+	payload, outcome, importErr := handler.ImportSignedIssuance(ctx, data, issuerPub, id, time.Now(), keys...)
 	switch outcome {
 	case licenseservice.ImportOutcomeImported:
 		log.Info().

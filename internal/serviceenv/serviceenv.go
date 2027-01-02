@@ -545,7 +545,8 @@ func configurationEnvironmentKeys() []string {
 	return []string{
 		config.EnvKillSwitchAPIToken, config.EnvLicenseKey, config.EnvLicenseCRLFile,
 		config.EnvLicensePublicKey, config.EnvLicenseRequireIntermediate, config.EnvLicenseCRLMaxAge,
-		license.EnvLicenseIntermediateFile, "HOME", "PIPELOCK_HOME",
+		license.EnvLicenseIntermediateFile, license.EnvLicenseMLDSAPublicKey,
+		license.EnvLicenseMLDSAPublicKeyFile, "HOME", "PIPELOCK_HOME",
 	}
 }
 

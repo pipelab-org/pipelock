@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // Config holds all configuration for the license service, loaded from
@@ -33,7 +34,9 @@ type Config struct {
 	// PrivateKeyPath is the filesystem path to the Ed25519 intermediate
 	// private key used for signing license tokens. The offline root key must
 	// never be deployed to the license service.
-	PrivateKeyPath string
+	PrivateKeyPath     string
+	IssuerMLDSAKeyPath string
+	IssuerMLDSAKey     *pqsig.PrivateKey
 
 	// IntermediateCertPath is the filesystem path to the root-signed
 	// intermediate certificate served beside issued tokens.
@@ -50,11 +53,14 @@ type Config struct {
 	// RootPublicKey is the resolved root trust anchor. Tests may inject it
 	// directly; production resolves embedded key > LicensePublicKey/env.
 	RootPublicKey ed25519.PublicKey
+	RootMLDSA     []*pqsig.PublicKey
 
 	// CRLSigningKeyPath optionally points at the root/private key used to sign
 	// dynamic CRLs. Leave empty when CRLs are signed offline and distributed as
 	// files. The token signing key must not be reused for CRLs.
 	CRLSigningKeyPath string
+	CRLMLDSAKeyPath   string
+	CRLMLDSAKey       *pqsig.PrivateKey
 
 	// CRLPrivateKey is populated by cmd/license-service when CRLSigningKeyPath
 	// is set. It is intentionally separate from PrivateKeyPath.
@@ -189,15 +195,17 @@ func LoadConfig() (*Config, error) {
 		IntermediateCertPath: os.Getenv(
 			"PIPELOCK_LICENSE_INTERMEDIATE_FILE",
 		),
-		CRLSigningKeyPath: os.Getenv("PIPELOCK_LICENSE_CRL_SIGNING_KEY_PATH"),
-		LicensePublicKey:  strings.TrimSpace(os.Getenv(license.EnvLicensePublicKey)),
-		ResendAPIKey:      os.Getenv("RESEND_API_KEY"),
-		DBPath:            envOrDefault("DB_PATH", defaultDBPath),
-		LedgerPath:        envOrDefault("LEDGER_PATH", defaultLedgerPath),
-		ListenAddr:        envOrDefault("LISTEN_ADDR", defaultListenAddr),
-		FromEmail:         envOrDefault("FROM_EMAIL", defaultFromEmail),
-		PolarAPIBase:      envOrDefault("POLAR_API_BASE", defaultPolarAPIBase),
-		PolarAPIVersion:   envOrDefault("POLAR_API_VERSION", defaultPolarAPIVersion),
+		CRLSigningKeyPath:  os.Getenv("PIPELOCK_LICENSE_CRL_SIGNING_KEY_PATH"),
+		IssuerMLDSAKeyPath: os.Getenv("PIPELOCK_LICENSE_MLDSA_KEY_PATH"),
+		CRLMLDSAKeyPath:    os.Getenv("PIPELOCK_LICENSE_CRL_MLDSA_SIGNING_KEY_PATH"),
+		LicensePublicKey:   strings.TrimSpace(os.Getenv(license.EnvLicensePublicKey)),
+		ResendAPIKey:       os.Getenv("RESEND_API_KEY"),
+		DBPath:             envOrDefault("DB_PATH", defaultDBPath),
+		LedgerPath:         envOrDefault("LEDGER_PATH", defaultLedgerPath),
+		ListenAddr:         envOrDefault("LISTEN_ADDR", defaultListenAddr),
+		FromEmail:          envOrDefault("FROM_EMAIL", defaultFromEmail),
+		PolarAPIBase:       envOrDefault("POLAR_API_BASE", defaultPolarAPIBase),
+		PolarAPIVersion:    envOrDefault("POLAR_API_VERSION", defaultPolarAPIVersion),
 	}
 
 	providerSuccessWindow, err := time.ParseDuration(envOrDefault("PROVIDER_SUCCESS_WINDOW", defaultProviderSuccessWindow.String()))
@@ -319,6 +327,12 @@ func LoadConfig() (*Config, error) {
 	}
 	if cfg.IntermediateCertPath == "" {
 		return nil, fmt.Errorf("PIPELOCK_LICENSE_INTERMEDIATE_FILE is required (path to root-signed intermediate certificate)")
+	}
+	if cfg.CRLMLDSAKeyPath != "" && cfg.CRLSigningKeyPath == "" {
+		return nil, fmt.Errorf("PIPELOCK_LICENSE_CRL_MLDSA_SIGNING_KEY_PATH requires PIPELOCK_LICENSE_CRL_SIGNING_KEY_PATH")
+	}
+	if cfg.IssuerMLDSAKeyPath != "" && cfg.CRLSigningKeyPath != "" && cfg.CRLMLDSAKeyPath == "" {
+		return nil, fmt.Errorf("v2 license issuance requires both keys for dynamic CRL signing")
 	}
 	if cfg.ResendAPIKey == "" {
 		return nil, fmt.Errorf("RESEND_API_KEY is required")

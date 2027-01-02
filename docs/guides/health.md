@@ -18,7 +18,7 @@ Healthy response (HTTP 200):
   "version": "3.10.0",
   "mode": "balanced",
   "uptime_seconds": 1234.56,
-  "dlp_patterns": 74,
+  "dlp_patterns": 75,
   "response_scan_enabled": true,
   "git_protection_enabled": false,
   "rate_limit_enabled": true,

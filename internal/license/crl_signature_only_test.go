@@ -113,7 +113,7 @@ func TestParseAndVerifyCRLSignatureOnly(t *testing.T) {
 	})
 
 	t.Run("rejects_oversized_input", func(t *testing.T) {
-		huge := make([]byte, maxCRLFileSize+1)
+		huge := make([]byte, MaxCRLFileBytes+1)
 		if _, err := ParseAndVerifyCRLSignatureOnly(huge, pub); err == nil {
 			t.Fatal("oversized input must be rejected")
 		}

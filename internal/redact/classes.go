@@ -100,6 +100,10 @@ func classRegistry() []classPattern {
 	return out
 }
 
+// PipelockLicenseRegex matches the v1 and v2 token shapes. A signed license
+// starts with base64url-encoded JSON and carries at least 64 signature bytes.
+const PipelockLicenseRegex = `\bpipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}`
+
 // tokenClasses is the API-key / bearer-credential category. High priority
 // so specific token formats win over generic patterns sharing the span.
 func tokenClasses() []classPattern {
@@ -117,6 +121,7 @@ func tokenClasses() []classPattern {
 		{class: ClassAWSAccessKey, pattern: regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`), priority: 100, skipTrailingFunc: IsSigV4CredentialScopeTail, skipLeading: sigV4CredentialPrefix},
 		{class: ClassAWSSecretKey, pattern: regexp.MustCompile(`(?i)\b(?:aws_secret_access_key|secret.?access.?key|SecretAccessKey)\s*["'=:\s]{1,5}\s*[A-Za-z0-9/+=]{40}\b`), priority: 100},
 		{class: ClassGoogleAPIKey, pattern: regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}\b`), priority: 100},
+		{class: ClassPipelockLicense, pattern: regexp.MustCompile(PipelockLicenseRegex), priority: 100},
 		{class: ClassGitHubToken, pattern: regexp.MustCompile(`(?i)(?:(?:ghp|gho|ghu|ghr)_[A-Za-z0-9_]{36,}|ghs_[A-Za-z0-9.\-_]{36,}|github_pat_[A-Za-z0-9_]{36,})`), priority: 100},
 		// All documented GitLab token prefixes (token overview: glpat-,
 		// gloas-, gldt-, glrt-/glrtr-, glcbt-, glptt-, glft-, glimt-,

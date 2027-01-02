@@ -194,7 +194,7 @@ identifies several threats. Here's what Pipelock detects at runtime:
 
 | Threat | CrewAI's Guidance | Pipelock's Detection |
 |--------|-------------------|---------------------|
-| Credential exposure | "Use trusted servers" | DLP scanner catches 74 built-in credential patterns in tool arguments (API keys, tokens, private keys) |
+| Credential exposure | "Use trusted servers" | DLP scanner catches 75 built-in credential patterns in tool arguments (API keys, tokens, private keys) |
 | Prompt injection via tool metadata | "Only connect to trusted servers" | Changed-tool and lookalike-name checks. Built-in phrase matching on descriptions is opt-in and doesn't detect prompt injection |
 | Tool behavior changes mid-session | Not addressed | Rug-pull detection tracks tool definition hashes per session, alerts on changes |
 | DNS exfiltration via subdomains | Not addressed | Dot-collapse scanning and subdomain entropy analysis |

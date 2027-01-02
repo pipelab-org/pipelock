@@ -19,6 +19,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 )
 
 const (
@@ -4198,5 +4199,30 @@ func TestProtocolSuffixAfterExampleRedaction(t *testing.T) {
 	field := "Example credentials: aws_access_key_id = " + key + "\nhttps://www.propertydirectory24.example"
 	if result := s.ScanTextForDLPWithProtocolSuffix(t.Context(), field, "2.0"); !result.Clean {
 		t.Fatalf("documentation URL acquired a protocol suffix: %v", result.Findings())
+	}
+}
+
+func TestScanTextForDLP_PipelockLicenses(t *testing.T) {
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	defer s.Close()
+	matcher := redact.NewDefaultMatcher()
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			token := "pipelock_lic_" + version + "_eyJ" + strings.Repeat("X", 100)
+			result := s.ScanTextForDLP(t.Context(), "credential: "+token)
+			found := false
+			for _, match := range result.Matches {
+				found = found || match.PatternName == "Pipelock License Token"
+			}
+			if result.Clean || !found {
+				t.Fatal("license credential was not recognized")
+			}
+			matches := matcher.Scan("credential: " + token)
+			if len(matches) != 1 || matches[0].Class != redact.ClassPipelockLicense || matches[0].Original != token {
+				t.Fatal("redaction did not cover the entire license credential")
+			}
+		})
 	}
 }

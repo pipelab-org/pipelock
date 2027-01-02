@@ -140,6 +140,9 @@ dlp:
     - name: "Credential in URL"
       regex: '(?m)(?:^\s*(?:password|passwd|secret|token|apikey|api_key|api-key)=[A-Za-z0-9_+/=~%.-][^\s&;]{3,}|[?&;]\s*(?:password|passwd|secret|token|apikey|api_key|api-key)\s*=\s*[A-Za-z0-9_+/=~%.-][^\s&;]{3,})'
       severity: high
+    - name: "Pipelock License Token"
+      regex: '\bpipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}'
+      severity: high
 response_scanning:
   enabled: true
   action: block

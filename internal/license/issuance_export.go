@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // IssuanceExportVersion is the wire version of a signed issuance export.
@@ -49,15 +51,17 @@ type IssuanceExportPayload struct {
 // signed payload bytes as base64url JSON; signature verification covers those
 // bytes, not a re-marshaled struct (so field reordering can never break it).
 type IssuanceExport struct {
-	Payload   IssuanceExportPayload
-	Signature string
-	SHA256    string
-	payload   []byte
+	Payload        IssuanceExportPayload
+	Signature      string
+	MLDSASignature string
+	SHA256         string
+	payload        []byte
 }
 
 type issuanceExportWire struct {
-	Payload   string `json:"payload"`
-	Signature string `json:"signature"`
+	Payload        string `json:"payload"`
+	Signature      string `json:"signature"`
+	MLDSASignature string `json:"mldsa_signature,omitempty"`
 }
 
 // TokenSHA256Hex returns the full hex sha256 of a license token string. This is
@@ -73,6 +77,19 @@ func TokenSHA256Hex(token string) string {
 // that signed the license token. The signer's public half is recorded as the
 // IssuerKeyID so a verifier can confirm token and export share one signer.
 func SignIssuanceExport(payload IssuanceExportPayload, privateKey ed25519.PrivateKey) (IssuanceExport, error) {
+	return signIssuanceExport(payload, privateKey, nil)
+}
+
+// SignIssuanceExportDual emits the Ed25519 and ML-DSA v2 envelope.
+func SignIssuanceExportDual(payload IssuanceExportPayload, privateKey ed25519.PrivateKey, key *pqsig.PrivateKey) (IssuanceExport, error) {
+	if key == nil {
+		return IssuanceExport{}, pqsig.ErrNoKey
+	}
+	payload.Version = dualVersion
+	return signIssuanceExport(payload, privateKey, key)
+}
+
+func signIssuanceExport(payload IssuanceExportPayload, privateKey ed25519.PrivateKey, key *pqsig.PrivateKey) (IssuanceExport, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return IssuanceExport{}, errors.New("invalid private key size")
 	}
@@ -93,13 +110,17 @@ func SignIssuanceExport(payload IssuanceExportPayload, privateKey ed25519.Privat
 	if err != nil {
 		return IssuanceExport{}, fmt.Errorf("marshal issuance export payload: %w", err)
 	}
-	sig := ed25519.Sign(privateKey, data)
+	sig, pqSig, err := signArtifact(exportDomain, data, privateKey, artifactSigning{version: payload.Version, pq: key, sizeLimit: maxIssuanceExportSize})
+	if err != nil {
+		return IssuanceExport{}, err
+	}
 	sum := sha256.Sum256(data)
 	export := IssuanceExport{
-		Payload:   payload,
-		Signature: base64.RawURLEncoding.EncodeToString(sig),
-		SHA256:    hex.EncodeToString(sum[:]),
-		payload:   append([]byte(nil), data...),
+		Payload:        payload,
+		Signature:      sig,
+		MLDSASignature: pqSig,
+		SHA256:         hex.EncodeToString(sum[:]),
+		payload:        append([]byte(nil), data...),
 	}
 	return export, nil
 }
@@ -116,8 +137,9 @@ func (x IssuanceExport) MarshalJSON() ([]byte, error) {
 		}
 	}
 	return json.Marshal(issuanceExportWire{
-		Payload:   base64.RawURLEncoding.EncodeToString(payload),
-		Signature: x.Signature,
+		Payload:        base64.RawURLEncoding.EncodeToString(payload),
+		Signature:      x.Signature,
+		MLDSASignature: x.MLDSASignature,
 	})
 }
 
@@ -127,7 +149,7 @@ func (x IssuanceExport) MarshalJSON() ([]byte, error) {
 // record. publicKey must be the signer's public half (which also must equal the
 // payload's IssuerKeyID) so an attacker cannot present an export signed by a key
 // other than the one named in the record.
-func ParseAndVerifyIssuanceExport(data []byte, publicKey ed25519.PublicKey) (IssuanceExport, error) {
+func ParseAndVerifyIssuanceExport(data []byte, publicKey ed25519.PublicKey, keys ...*pqsig.PublicKey) (IssuanceExport, error) {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return IssuanceExport{}, errors.New("invalid public key")
 	}
@@ -138,23 +160,26 @@ func ParseAndVerifyIssuanceExport(data []byte, publicKey ed25519.PublicKey) (Iss
 	if err := decodeLicenseJSON(data, &wire); err != nil {
 		return IssuanceExport{}, fmt.Errorf("parse issuance export: %w", err)
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(wire.Payload)
+	payload, err := decodeArtifactBase64(wire.Payload, wire.MLDSASignature)
 	if err != nil {
 		return IssuanceExport{}, fmt.Errorf("decode issuance export payload: %w", err)
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(wire.Signature)
+	sig, err := decodeArtifactBase64(wire.Signature, wire.MLDSASignature)
 	if err != nil {
 		return IssuanceExport{}, fmt.Errorf("decode issuance export signature: %w", err)
 	}
 	if len(sig) != ed25519.SignatureSize {
 		return IssuanceExport{}, errors.New("invalid issuance export signature size")
 	}
-	if !ed25519.Verify(publicKey, payload, sig) {
-		return IssuanceExport{}, errors.New("invalid issuance export signature")
+	if err := verifyArtifact(exportDomain, payload, sig, wire.MLDSASignature, publicKey, keys); err != nil {
+		return IssuanceExport{}, fmt.Errorf("invalid issuance export signature: %w", err)
 	}
 	var claims IssuanceExportPayload
 	if err := decodeLicenseJSON(payload, &claims); err != nil {
 		return IssuanceExport{}, fmt.Errorf("parse issuance export payload: %w", err)
+	}
+	if err := checkEnvelopeVersion(claims.Version, wire.MLDSASignature); err != nil {
+		return IssuanceExport{}, err
 	}
 	if err := validateIssuanceExportPayload(claims); err != nil {
 		return IssuanceExport{}, err
@@ -167,17 +192,18 @@ func ParseAndVerifyIssuanceExport(data []byte, publicKey ed25519.PublicKey) (Iss
 	}
 	sum := sha256.Sum256(payload)
 	return IssuanceExport{
-		Payload:   claims,
-		Signature: wire.Signature,
-		SHA256:    hex.EncodeToString(sum[:]),
-		payload:   append([]byte(nil), payload...),
+		Payload:        claims,
+		Signature:      wire.Signature,
+		MLDSASignature: wire.MLDSASignature,
+		SHA256:         hex.EncodeToString(sum[:]),
+		payload:        append([]byte(nil), payload...),
 	}, nil
 }
 
 // validateIssuanceExportPayload enforces the structural invariants every export
 // must satisfy regardless of trust path.
 func validateIssuanceExportPayload(p IssuanceExportPayload) error {
-	if p.Version != IssuanceExportVersion {
+	if p.Version != IssuanceExportVersion && p.Version != dualVersion {
 		return fmt.Errorf("unsupported issuance export version: %d", p.Version)
 	}
 	if p.LicenseID == "" {

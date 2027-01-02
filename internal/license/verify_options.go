@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // EnvLicenseRequireIntermediate is the env override for require-intermediate
@@ -60,7 +62,8 @@ type VerifyOptions struct {
 	// CRL is the loaded, already-verified revocation list (nil = none).
 	CRL *CRL
 	// RootPub is the trust-anchor public key.
-	RootPub ed25519.PublicKey
+	RootPub   ed25519.PublicKey
+	RootMLDSA []*pqsig.PublicKey
 	// Now is the verification clock. Zero falls back to time.Now() so callers
 	// that do not inject a clock keep working.
 	Now time.Time
@@ -121,14 +124,14 @@ func VerifyTokenWithOptions(token string, opts VerifyOptions) (License, error) {
 
 	if !opts.RequireIntermediate {
 		// Back-compat path: configured-cert-or-legacy-root, exactly as before.
-		return VerifyTokenWithOptionalIntermediate(token, opts.Intermediate, opts.RootPub, opts.CRL, now)
+		return VerifyTokenWithOptionalIntermediate(token, opts.Intermediate, opts.RootPub, opts.CRL, now, opts.RootMLDSA...)
 	}
 
 	// require == true.
 	if len(opts.Intermediate) == 0 {
 		return License{}, ErrIntermediateRequired
 	}
-	im, err := ParseAndVerifyIntermediate(opts.Intermediate, opts.RootPub, now)
+	im, err := ParseAndVerifyIntermediate(opts.Intermediate, opts.RootPub, now, opts.RootMLDSA...)
 	if err != nil {
 		return License{}, fmt.Errorf("configured intermediate certificate rejected: %w", err)
 	}
@@ -155,7 +158,7 @@ func VerifyTokenWithOptions(token string, opts VerifyOptions) (License, error) {
 // verification clock, threaded so token expiry shares the instant already used
 // for the intermediate window and CRL freshness.
 func verifyChainStrict(token string, im Intermediate, crl *CRL, now time.Time) (License, error) {
-	return verifyWithCRLAt(token, im.PublicKey(), crl, now)
+	return verifyWithCRLAt(token, im.PublicKey(), crl, now, im.mlDSAKeys()...)
 }
 
 // ResolveInputs are the config/env-resolved inputs ResolveVerifyOptions turns
@@ -163,6 +166,9 @@ func verifyChainStrict(token string, im Intermediate, crl *CRL, now time.Time) (
 // options-struct rule) so new verify knobs — like MaxAge — thread through
 // without growing a positional signature.
 type ResolveInputs struct {
+	Token string
+	// RootMLDSA is the loaded partner trust. Nil resolves the embedded key or environment.
+	RootMLDSA []*pqsig.PublicKey
 	// RootPub is the trust anchor (already resolved by the caller; required).
 	RootPub ed25519.PublicKey
 	// CRLFile is the signed CRL path; "" falls back to EnvLicenseCRLFile.
@@ -202,7 +208,11 @@ type ResolveInputs struct {
 // proxy treats as a warning (never crashing detection) while paid surfaces fail
 // closed. This split keeps the "never gate detection behind a license" rule.
 func ResolveVerifyOptions(in ResolveInputs) (VerifyOptions, error) {
-	opts := VerifyOptions{RootPub: in.RootPub, Now: time.Now(), MaxAge: in.MaxAge}
+	keys := in.RootMLDSA
+	if keys == nil {
+		keys = ResolveMLDSARoots("")
+	}
+	opts := VerifyOptions{RootPub: in.RootPub, RootMLDSA: keys, Now: time.Now(), MaxAge: in.MaxAge}
 
 	resolvedRequire, err := resolveRequireIntermediate(in.RequireSet, in.Require)
 	if err != nil {
@@ -219,13 +229,7 @@ func ResolveVerifyOptions(in ResolveInputs) (VerifyOptions, error) {
 		crlFile = strings.TrimSpace(os.Getenv(EnvLicenseCRLFile))
 	}
 	if crlFile != "" {
-		var loaded CRL
-		var crlErr error
-		if resolvedRequire {
-			loaded, crlErr = LoadAndVerifyCRLMonotonicFresh(crlFile, in.RootPub, opts.Now, opts.maxAge())
-		} else {
-			loaded, crlErr = LoadAndVerifyCRLMonotonic(crlFile, in.RootPub, opts.Now)
-		}
+		loaded, crlErr := LoadAndVerifyCRLForToken(crlFile, in.Token, opts)
 		if crlErr != nil {
 			return VerifyOptions{}, fmt.Errorf("loading license CRL: %w", crlErr)
 		}

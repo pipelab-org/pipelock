@@ -15,8 +15,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/spf13/cobra"
 )
@@ -48,10 +50,13 @@ intermediate and mint a new one, the root never leaves the safe.`,
 
 func licenseIntermediateIssueCmd() *cobra.Command {
 	var (
-		rootKeyPath string
-		serial      string
-		outDir      string
-		validity    time.Duration
+		rootKeyPath           string
+		rootMLDSAPath         string
+		issuerKeyPath         string
+		issuerMLDSAPublicPath string
+		serial                string
+		outDir                string
+		validity              time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -94,23 +99,33 @@ outputs out by hand.`,
 				return cliutil.ExitCodeError(1, fmt.Errorf("load root private key: %w", err))
 			}
 
-			// Fresh intermediate keypair. The private key goes to the service; the
-			// public key is embedded in the cert.
-			intPub, intPriv, err := ed25519.GenerateKey(rand.Reader)
+			if (rootMLDSAPath == "") != (issuerMLDSAPublicPath == "") {
+				return fmt.Errorf("--root-mldsa-key and --issuer-mldsa-public-key-file must be supplied together")
+			}
+			if issuerKeyPath != "" && rootMLDSAPath == "" {
+				return fmt.Errorf("--issuer-public-key requires dual intermediate issuance")
+			}
+			intPub, intPriv, err := loadOrGenerateLicenseIssuer(issuerKeyPath)
 			if err != nil {
-				return cliutil.ExitCodeError(1, fmt.Errorf("generate intermediate keypair: %w", err))
+				return cliutil.ExitCodeError(1, err)
 			}
 
 			now := time.Now().UTC()
-			cert, err := license.SignIntermediate(license.IntermediatePayload{
+			payload := license.IntermediatePayload{
 				Serial:    serial,
 				Purpose:   license.PurposeLicenseSigning,
 				Algorithm: license.AlgorithmEd25519,
 				PublicKey: hex.EncodeToString(intPub),
-				NotBefore: now.Add(-5 * time.Minute).Unix(), // small backdate for clock skew
+				NotBefore: now.Add(-5 * time.Minute).Unix(),
 				NotAfter:  now.Add(validity).Unix(),
 				IssuedAt:  now.Unix(),
-			}, rootPriv)
+			}
+			var cert license.Intermediate
+			if rootMLDSAPath == "" {
+				cert, err = license.SignIntermediate(payload, rootPriv)
+			} else {
+				cert, err = signDualIntermediate(payload, rootPriv, rootMLDSAPath, issuerMLDSAPublicPath)
+			}
 			if err != nil {
 				return cliutil.ExitCodeError(1, fmt.Errorf("sign intermediate certificate: %w", err))
 			}
@@ -125,16 +140,23 @@ outputs out by hand.`,
 			keyPath := filepath.Join(outDir, intermediateKeyFile)
 			certPath := filepath.Join(outDir, intermediateCertFile)
 
-			// Refuse to overwrite an existing key so a re-run cannot silently
-			// clobber an in-use intermediate private key.
-			if _, statErr := os.Stat(keyPath); statErr == nil {
-				return cliutil.ExitCodeError(1, fmt.Errorf("intermediate key already exists at %s (move it aside first)", keyPath))
+			protected := map[string]string{"the root signing key": rootKeyPath}
+			if rootMLDSAPath != "" {
+				protected["the ML-DSA root signing key"] = rootMLDSAPath
+				protected["the ML-DSA issuer public key"] = issuerMLDSAPublicPath
 			}
-
-			if err := signing.SavePrivateKey(intPriv, keyPath); err != nil {
-				return cliutil.ExitCodeError(1, fmt.Errorf("save intermediate private key: %w", err))
+			if issuerKeyPath != "" {
+				protected["the issuer public key"] = issuerKeyPath
 			}
-			if err := os.WriteFile(certPath, certBytes, 0o600); err != nil {
+			if err := cliutil.RefuseOutputAliases(protected, map[string]string{"certificate": certPath, "issuer key": keyPath}); err != nil {
+				return cliutil.ExitCodeError(1, err)
+			}
+			if intPriv != nil {
+				if err := atomicfile.WriteNew(keyPath, []byte(signing.EncodePrivateKey(intPriv)), 0o600); err != nil {
+					return cliutil.ExitCodeError(1, fmt.Errorf("save intermediate private key: %w", err))
+				}
+			}
+			if err := atomicfile.Write(certPath, certBytes, 0o600); err != nil {
 				return cliutil.ExitCodeError(1, fmt.Errorf("write certificate: %w", err))
 			}
 
@@ -144,16 +166,50 @@ outputs out by hand.`,
 			_, _ = fmt.Fprintf(out, "  Not before:%s\n", time.Unix(cert.Payload.NotBefore, 0).UTC().Format(time.RFC3339))
 			_, _ = fmt.Fprintf(out, "  Not after: %s\n", time.Unix(cert.Payload.NotAfter, 0).UTC().Format(time.RFC3339))
 			_, _ = fmt.Fprintf(out, "  Cert:      %s (0600, distribute to consumers)\n", certPath)
-			_, _ = fmt.Fprintf(out, "  Key:       %s (0600, deploy ONLY to the license service)\n", keyPath)
-			_, _ = fmt.Fprintf(out, "\nThe root private key was used to sign and never copied. Move both outputs\n")
-			_, _ = fmt.Fprintf(out, "off this host by hand; keep the root key offline.\n")
+			if intPriv != nil {
+				_, _ = fmt.Fprintf(out, "  Key:       %s (0600, deploy ONLY to the license service)\n", keyPath)
+			}
+			_, _ = fmt.Fprintln(out, "Keep the root signing keys offline.")
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&rootKeyPath, "root-key", "", "path to the OFFLINE root private key (default: ~/.config/pipelock/license.key)")
+	cmd.Flags().StringVar(&rootMLDSAPath, "root-mldsa-key", "", "offline ML-DSA root seed file")
+	cmd.Flags().StringVar(&issuerMLDSAPublicPath, "issuer-mldsa-public-key-file", "", "public key file for the ML-DSA issuer")
+	cmd.Flags().StringVar(&issuerKeyPath, "issuer-public-key", "", "existing Ed25519 issuer public key file or hex")
 	cmd.Flags().StringVar(&serial, "serial", "", "unique serial / key id for this intermediate (required; the CRL revocation key)")
 	cmd.Flags().StringVar(&outDir, "out", "", "output directory for intermediate.key + intermediate.json (default: current directory)")
 	cmd.Flags().DurationVar(&validity, "validity", defaultIntermediateValidity, "validity window (e.g. 2160h for 90 days; capped by the library maximum)")
 	return cmd
+}
+
+func loadOrGenerateLicenseIssuer(path string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	if path != "" {
+		key, err := signing.LoadPublicKey(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load issuer public key: %w", err)
+		}
+		return key, nil, nil
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate intermediate keypair: %w", err)
+	}
+	return pub, priv, nil
+}
+
+func signDualIntermediate(payload license.IntermediatePayload, root ed25519.PrivateKey, rootPath, issuerPath string) (license.Intermediate, error) {
+	rootPQ, err := pqsig.LoadKeyFile(rootPath, license.PurposeRootMLDSA)
+	if err != nil {
+		return license.Intermediate{}, fmt.Errorf("load ML-DSA root key: %w", err)
+	}
+	keys, err := license.LoadMLDSAPublicKeys(issuerPath)
+	if err != nil {
+		return license.Intermediate{}, fmt.Errorf("load ML-DSA issuer public key: %w", err)
+	}
+	if len(keys) != 1 {
+		return license.Intermediate{}, fmt.Errorf("expected exactly one ML-DSA issuer public key")
+	}
+	return license.SignIntermediateDual(payload, root, rootPQ, keys[0])
 }

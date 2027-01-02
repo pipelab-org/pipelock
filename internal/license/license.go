@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // maxTokenBytes caps the decoded token size to prevent memory exhaustion
@@ -90,19 +92,13 @@ func Verify(token string, publicKey ed25519.PublicKey) (License, error) {
 // verifyAt is the clock-aware verification core. now is the verification
 // instant the license expiry is evaluated against, so the chain can share one
 // clock with the intermediate validity window and CRL expiry/freshness checks.
-func verifyAt(token string, publicKey ed25519.PublicKey, now time.Time) (License, error) {
+func verifyAt(token string, publicKey ed25519.PublicKey, now time.Time, keys ...*pqsig.PublicKey) (License, error) {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return License{}, errors.New("invalid public key")
 	}
-	payload, sig, err := splitToken(token)
+	payload, err := verifyTokenSignature(token, publicKey, keys)
 	if err != nil {
 		return License{}, err
-	}
-
-	// Verify the signature BEFORE parsing: never unmarshal untrusted payload
-	// bytes until the root/intermediate signature over them has checked out.
-	if !ed25519.Verify(publicKey, payload, sig) {
-		return License{}, errors.New("invalid license signature")
 	}
 
 	var l License
@@ -125,6 +121,27 @@ func verifyAt(token string, publicKey ed25519.PublicKey, now time.Time) (License
 	return l, nil
 }
 
+func verifyTokenSignature(token string, publicKey ed25519.PublicKey, keys []*pqsig.PublicKey) ([]byte, error) {
+	if strings.HasPrefix(token, dualTokenPrefix) {
+		payload, classical, pq, err := splitDualToken(token)
+		if err != nil {
+			return nil, err
+		}
+		return payload, verifyDual(tokenDomain, payload, classical, pq, publicKey, keys)
+	}
+	if err := checkLicenseVersion(1, AcceptLegacySignatures); err != nil {
+		return nil, err
+	}
+	payload, sig, err := splitToken(token)
+	if err != nil {
+		return nil, err
+	}
+	if !ed25519.Verify(publicKey, payload, sig) {
+		return nil, errors.New("invalid license signature")
+	}
+	return payload, nil
+}
+
 // HasFeature checks whether the license includes a named feature.
 func (l License) HasFeature(feature string) bool {
 	for _, f := range l.Features {
@@ -141,7 +158,17 @@ func (l License) HasFeature(feature string) bool {
 // which return a License only when the signature checks out. The Unverified
 // suffix makes accidental misuse in a trust path obvious at the call site.
 func DecodeUnverified(token string) (License, error) {
-	payload, _, err := splitToken(token)
+	var payload []byte
+	var err error
+	if strings.HasPrefix(token, dualTokenPrefix) {
+		var pq string
+		payload, _, pq, err = splitDualToken(token)
+		if err == nil {
+			err = pqsig.ValidateLine(pq)
+		}
+	} else {
+		payload, _, err = splitToken(token)
+	}
 	if err != nil {
 		return License{}, err
 	}
