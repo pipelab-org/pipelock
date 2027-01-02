@@ -26,7 +26,7 @@ import (
 const (
 	RemoteKillPath                 = "/api/v1/conductor/remote-kill"
 	defaultRemoteKillPollInterval  = 30 * time.Second
-	defaultRemoteKillResponseBytes = 64 * 1024
+	defaultRemoteKillResponseBytes = conductor.MaxPolicyBundleJSONBytes + 64*1024
 	remoteKillPollerUserAgent      = "pipelock-conductor-remote-kill/1.0"
 	remoteKillPollerAcceptedCT     = "application/json"
 )

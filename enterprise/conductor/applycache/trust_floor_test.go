@@ -69,12 +69,26 @@ func TestConductorMLDSARosterTrustFloorRejectsUnsafeState(t *testing.T) {
 	}
 	t.Run("classical alias in the same roster", func(t *testing.T) {
 		roster := contract.KeyRoster{Keys: []contract.KeyInfo{
-			{KeyID: "root", Status: contract.KeyStatusRoot, PublicKeyHex: "root", MLDSAPublicKeyHex: "root-partner"},
-			{KeyID: "classical", Status: contract.KeyStatusActive, PublicKeyHex: "shared"},
-			{KeyID: "dual", Status: contract.KeyStatusActive, PublicKeyHex: "shared", MLDSAPublicKeyHex: "partner"},
+			{KeyID: "root", Status: contract.KeyStatusRoot, KeyPurpose: "roster-root", PublicKeyHex: "root", MLDSAPublicKeyHex: "root-partner"},
+			{KeyID: "classical", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "shared"},
+			{KeyID: "dual", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "shared", MLDSAPublicKeyHex: "partner"},
 		}}
 		if err := RememberRosterPartners(t.TempDir(), true, roster); err == nil || !strings.Contains(err.Error(), "aliases a dual-signed key") {
 			t.Fatalf("classical alias = %v", err)
+		}
+	})
+	t.Run("same Ed25519 key under different purpose allowed", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		roster := contract.KeyRoster{Keys: []contract.KeyInfo{
+			{KeyID: "root", Status: contract.KeyStatusRoot, KeyPurpose: "roster-root", PublicKeyHex: "root", MLDSAPublicKeyHex: "root-partner"},
+			{KeyID: "contract-classical", Status: contract.KeyStatusActive, KeyPurpose: "contract-activation-signing", PublicKeyHex: "shared"},
+			{KeyID: "policy-dual", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "shared", MLDSAPublicKeyHex: "partner"},
+		}}
+		if err := RememberRosterPartners(cacheDir, true, roster); err != nil {
+			t.Fatalf("cross-purpose reuse rejected on first load: %v", err)
+		}
+		if err := RememberRosterPartners(cacheDir, true, roster); err != nil {
+			t.Fatalf("cross-purpose reuse rejected on reload: %v", err)
 		}
 	})
 	t.Run("state path is a directory", func(t *testing.T) {

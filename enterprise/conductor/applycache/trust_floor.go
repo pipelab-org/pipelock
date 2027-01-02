@@ -33,6 +33,10 @@ type conductorTrustFloor struct {
 	ClassicalKeys map[string]bool `json:"classical_keys"`
 }
 
+func trustFloorClassicalKey(purpose, publicKeyHex string) string {
+	return purpose + ":" + strings.ToLower(publicKeyHex)
+}
+
 // RememberRosterPartners preserves the dual-signature requirement
 // across restarts and signed roster replacements. Revoked or retired signers
 // leave a floor behind so an older roster cannot bring them back as classical
@@ -83,22 +87,22 @@ func RememberRosterPartners(cacheDir string, rootPinned bool, roster contract.Ke
 		if key.Status == contract.KeyStatusRoot {
 			continue
 		}
-		publicKey := strings.ToLower(key.PublicKeyHex)
+		classicalKey := trustFloorClassicalKey(key.KeyPurpose, key.PublicKeyHex)
 		if key.MLDSAPublicKeyHex == "" {
-			if key.Status != contract.KeyStatusRevoked && (floor.SignerIDs[key.KeyID] || floor.ClassicalKeys[publicKey]) {
+			if key.Status != contract.KeyStatusRevoked && (floor.SignerIDs[key.KeyID] || floor.ClassicalKeys[classicalKey]) {
 				return fmt.Errorf("conductor roster trust downgrade: signer %q lost its ML-DSA partner", key.KeyID)
 			}
 			continue
 		}
-		if !floor.SignerIDs[key.KeyID] || !floor.ClassicalKeys[publicKey] {
+		if !floor.SignerIDs[key.KeyID] || !floor.ClassicalKeys[classicalKey] {
 			floor.SignerIDs[key.KeyID] = true
-			floor.ClassicalKeys[publicKey] = true
+			floor.ClassicalKeys[classicalKey] = true
 			changed = true
 		}
 	}
 	// Check aliases introduced in this same roster after recording all pairs.
 	for _, key := range roster.Keys {
-		if key.Status == contract.KeyStatusActive && key.MLDSAPublicKeyHex == "" && floor.ClassicalKeys[strings.ToLower(key.PublicKeyHex)] {
+		if key.Status == contract.KeyStatusActive && key.MLDSAPublicKeyHex == "" && floor.ClassicalKeys[trustFloorClassicalKey(key.KeyPurpose, key.PublicKeyHex)] {
 			return fmt.Errorf("conductor roster trust downgrade: active signer %q aliases a dual-signed key", key.KeyID)
 		}
 	}

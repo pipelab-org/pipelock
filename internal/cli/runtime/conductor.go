@@ -293,7 +293,24 @@ func (s *Server) recoverActiveConductorPolicy() (recoverErr error) {
 }
 
 func preserveConductorBundleLocalRuntimeState(oldCfg, newCfg *config.Config, bundleYAML string) error {
-	return config.PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, bundleYAML)
+	if err := config.PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, bundleYAML); err != nil {
+		return err
+	}
+	if oldCfg != nil && newCfg != nil {
+		// Signed policy bundles never carry follower-local Conductor transport
+		// or trust-pin settings; preserve the live Conductor block before
+		// reloadLocked so routine bundle applies do not look like an operator
+		// attempting to strip ML-DSA pins or signing paths.
+		newCfg.Conductor = oldCfg.Conductor
+		if oldCfg.Conductor.Labels != nil {
+			labels := make(map[string]string, len(oldCfg.Conductor.Labels))
+			for k, v := range oldCfg.Conductor.Labels {
+				labels[k] = v
+			}
+			newCfg.Conductor.Labels = labels
+		}
+	}
+	return nil
 }
 
 func (s *Server) reloadConductorPolicyBundle(newCfg *config.Config, bundleYAML string) error {

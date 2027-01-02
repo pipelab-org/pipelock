@@ -130,7 +130,7 @@ pipelock signing transition sign --body transition.json --out transition-signed.
 
 Verify with `--old-mldsa-public-key` and `--new-mldsa-public-key` as well as the fingerprints, build the new roster with `--mldsa-root-key`, and verify it with `--mldsa-root-public-key`. Update `learn_lock.pinned_root_mldsa_public_key` in the same edit as `learn_lock.pinned_root_fingerprint`, then restart.
 
-Conductor does not accept ML-DSA rosters yet. Keep its trust roster separate and classical; do not point `conductor.trust_roster_path` at a dual roster.
+For Conductor followers using a dual roster, update `conductor.trust_roster_root_mldsa_public_key` in the same edit as `conductor.trust_roster_root_fingerprint` and restart. Once a follower starts with `conductor.trust_roster_root_mldsa_public_key` set, it persists an ML-DSA trust floor in `conductor.bundle_cache_dir` and refuses to drop back to a classical-only roster; see [ML-DSA migration and cutover](../guides/conductor-production-runbook.md#ml-dsa-migration-and-cutover).
 
 Root rotation is the highest-risk procedure in this runbook. Schedule it during a maintenance window, not on a calendar trigger. Test the transition document on a non-production instance before distributing.
 

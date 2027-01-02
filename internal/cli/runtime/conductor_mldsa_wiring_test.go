@@ -160,4 +160,31 @@ func TestBuildConductorTrustResolverMLDSAAndTrustFloor(t *testing.T) {
 	if !conductorRuntimeChanged(oldAuditCfg, newCfg) {
 		t.Fatal("expected conductorRuntimeChanged to detect AuditMLDSASigningKeyPath removal")
 	}
+
+	// Verify signed policy-bundle apply preserves live Conductor ML-DSA config
+	// and does not emit a false ML-DSA downgrade warning during reload.
+	cfgPath := writeServerTestConfig(t, "mode: balanced\n")
+	server, logs := newTestServer(t, func(opts *ServerOpts) { opts.ConfigFile = cfgPath })
+	live := server.proxy.CurrentConfig()
+	live.Conductor.TrustRosterRootMLDSAPublicKey = rootMLDSAPin
+	live.Conductor.AuditMLDSASigningKeyPath = signerMLDSAPath
+	live.Conductor.Labels = map[string]string{"env": "prod"}
+	const bundleYAML = "mode: strict\napi_allowlist:\n  - api.vendor.example\n"
+	bundleCfg, err := config.LoadPolicyBundleBytes([]byte(bundleYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.lastReloadAt = time.Time{}
+	if err := server.reloadConductorPolicyBundle(bundleCfg, bundleYAML); err != nil {
+		t.Fatalf("reloadConductorPolicyBundle: %v", err)
+	}
+	if logs.contains("attempted removal of Conductor ML-DSA") {
+		t.Fatalf("bundle apply emitted false ML-DSA downgrade warning:\n%s", logs)
+	}
+	if got := server.proxy.CurrentConfig().Conductor.TrustRosterRootMLDSAPublicKey; got != rootMLDSAPin {
+		t.Fatalf("after bundle apply TrustRosterRootMLDSAPublicKey = %q, want %q", got, rootMLDSAPin)
+	}
+	if got := server.proxy.CurrentConfig().Conductor.AuditMLDSASigningKeyPath; got != signerMLDSAPath {
+		t.Fatalf("after bundle apply AuditMLDSASigningKeyPath = %q, want %q", got, signerMLDSAPath)
+	}
 }

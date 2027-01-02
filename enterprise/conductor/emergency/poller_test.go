@@ -297,6 +297,34 @@ func TestRemoteKillPollerRunStopsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestRemoteKillPollerAcceptsMultiSignerMLDSAPayloadOver64KiB(t *testing.T) {
+	msg, resolver := signedRemoteKill(t, 12, conductor.KillSwitchActive)
+	// Simulate a multi-signer dual-signed message whose JSON encoding exceeds
+	// the old 64 KiB cap while staying well below the leader publish cap.
+	baseSig := msg.Signatures[0]
+	for range 12 {
+		sig := baseSig
+		sig.Algorithm = "ml-dsa-65"
+		sig.Signature = strings.Repeat("a", 6600)
+		msg.Signatures = append(msg.Signatures, sig)
+	}
+	body, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal(msg): %v", err)
+	}
+	if len(body) <= 64*1024 {
+		t.Fatalf("test fixture size = %d bytes, want > 65536", len(body))
+	}
+	ks := &captureKillSwitch{}
+	client := &fakeRemoteKillClient{status: http.StatusOK, body: string(body)}
+	poller := newTestRemoteKillPoller(t, client, resolver, ks)
+	// PollOnce must read the full >64 KiB response without hitting the response-size cap.
+	err = poller.PollOnce(t.Context())
+	if err != nil && strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("PollOnce() hit response-size cap on %d-byte payload: %v", len(body), err)
+	}
+}
+
 func newTestRemoteKillPoller(t *testing.T, client HTTPDoer, resolver conductor.SignatureKeyResolver, ks *captureKillSwitch) *RemoteKillPoller {
 	t.Helper()
 	poller, err := NewRemoteKillPoller(RemoteKillPollerConfig{
