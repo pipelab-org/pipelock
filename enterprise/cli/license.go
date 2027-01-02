@@ -20,9 +20,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/spf13/cobra"
 )
@@ -125,6 +127,8 @@ func licenseIssueCmd() *cobra.Command {
 		subscriptionID string
 		breakGlass     bool
 		exportPath     string
+		mldsaPath      string
+		mldsaRoot      bool
 	)
 
 	cmd := &cobra.Command{
@@ -142,6 +146,9 @@ func licenseIssueCmd() *cobra.Command {
 			if email == "" {
 				return fmt.Errorf("--email is required")
 			}
+			if mldsaRoot && mldsaPath == "" {
+				return fmt.Errorf("--mldsa-root requires --mldsa-key")
+			}
 			// Resolve the ledger default before validating it. Checking the flag
 			// value alone would skip the effective path whenever --ledger is
 			// omitted, which is the common case.
@@ -152,8 +159,12 @@ func licenseIssueCmd() *cobra.Command {
 			// export writer renames over its target and the ledger writer appends
 			// to it, so both would replace the key with issuance output and report
 			// success. Refuse before anything is signed or written.
+			protected := map[string]string{"the signing key": keyPath}
+			if mldsaPath != "" {
+				protected["the ML-DSA signing key"] = mldsaPath
+			}
 			if err := cliutil.RefuseOutputAliases(
-				map[string]string{"the signing key": keyPath},
+				protected,
 				map[string]string{"--export": exportPath, "--ledger": ledgerPath},
 			); err != nil {
 				return err
@@ -211,7 +222,23 @@ func licenseIssueCmd() *cobra.Command {
 				return fmt.Errorf("load private key: %w", err)
 			}
 
-			token, err := license.Issue(lic, priv)
+			var pq *pqsig.PrivateKey
+			if mldsaPath != "" {
+				purpose := license.PurposeIssuerMLDSA
+				if mldsaRoot {
+					purpose = license.PurposeRootMLDSA
+				}
+				pq, err = pqsig.LoadKeyFile(mldsaPath, purpose)
+				if err != nil {
+					return fmt.Errorf("load ML-DSA private key: %w", err)
+				}
+			}
+			var token string
+			if pq == nil {
+				token, err = license.Issue(lic, priv)
+			} else {
+				token, err = license.IssueDual(lic, priv, pq)
+			}
 			if err != nil {
 				return fmt.Errorf("issue license: %w", err)
 			}
@@ -226,7 +253,7 @@ func licenseIssueCmd() *cobra.Command {
 						return fmt.Errorf("--break-glass minting a paid token (%s) requires --export "+
 							"<path> so the service can import it into the signed revocation table", reason)
 					}
-					if err := writeIssuanceExport(exportPath, token, lic, priv); err != nil {
+					if err := writeIssuanceExport(exportPath, token, lic, priv, pq); err != nil {
 						return fmt.Errorf("write signed issuance export: %w", err)
 					}
 				}
@@ -234,7 +261,7 @@ func licenseIssueCmd() *cobra.Command {
 
 			// Append to ledger for tracking.
 			if err := appendLedger(ledgerPath, lic, token,
-				map[string]string{"the signing key": keyPath}); err != nil {
+				protected); err != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to write ledger: %v\n", err)
 			}
 
@@ -267,6 +294,8 @@ func licenseIssueCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&keyPath, "key", "", "path to private key (default: ~/.config/pipelock/license.key)")
+	cmd.Flags().StringVar(&mldsaPath, "mldsa-key", "", "ML-DSA issuer seed file to issue a v2 token")
+	cmd.Flags().BoolVar(&mldsaRoot, "mldsa-root", false, "use a license-root ML-DSA seed for direct root issuance")
 	cmd.Flags().StringVar(&email, "email", "", "customer email (required)")
 	cmd.Flags().StringVar(&org, "org", "", "organization name")
 	cmd.Flags().StringVar(&expiresStr, "expires", "", "expiration date YYYY-MM-DD (omit for no expiration)")
@@ -335,13 +364,18 @@ func nonEmptyStrings(s []string) []string {
 // writeIssuanceExport signs an issuance export for a break-glass paid token and
 // atomically writes it to path (0600). The export lets the license service
 // import the token into its signed revocation table.
-func writeIssuanceExport(path, token string, lic license.License, priv ed25519.PrivateKey) error {
+func writeIssuanceExport(path, token string, lic license.License, priv ed25519.PrivateKey, pq *pqsig.PrivateKey) error {
 	featuresJSON, err := json.Marshal(lic.Features)
 	if err != nil {
 		return fmt.Errorf("marshal features: %w", err)
 	}
-	export, err := license.SignIssuanceExport(
-		license.BuildIssuanceExportFromToken(token, lic, string(featuresJSON), time.Now()), priv)
+	payload := license.BuildIssuanceExportFromToken(token, lic, string(featuresJSON), time.Now())
+	var export license.IssuanceExport
+	if pq == nil {
+		export, err = license.SignIssuanceExport(payload, priv)
+	} else {
+		export, err = license.SignIssuanceExportDual(payload, priv, pq)
+	}
 	if err != nil {
 		return fmt.Errorf("sign export: %w", err)
 	}
@@ -349,14 +383,8 @@ func writeIssuanceExport(path, token string, lic license.License, priv ed25519.P
 	if err != nil {
 		return fmt.Errorf("marshal export: %w", err)
 	}
-	cleanPath := filepath.Clean(path)
-	tmpPath := cleanPath + ".tmp"
-	if err := os.WriteFile(tmpPath, append(data, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(path, append(data, '\n'), 0o600); err != nil {
 		return fmt.Errorf("write export file: %w", err)
-	}
-	if err := os.Rename(tmpPath, cleanPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("install export file: %w", err)
 	}
 	return nil
 }
@@ -479,6 +507,10 @@ func buildLicenseStatusReport(configFile, crlFile string) (licenseStatusReport, 
 	if crlFile == "" {
 		crlFile = cfg.LicenseCRLFile
 	}
+	keys := cfg.LicenseMLDSARoots
+	if keys == nil {
+		keys = license.ResolveMLDSARoots(cfg.LicenseMLDSAPublicKeyFile)
+	}
 	report.Intermediate = len(cfg.LicenseIntermediateCert) > 0
 	report.RequireIntermediate = cfg.LicenseRequireIntermediateResolved
 	require := cfg.LicenseRequireIntermediateResolved
@@ -486,13 +518,9 @@ func buildLicenseStatusReport(configFile, crlFile string) (licenseStatusReport, 
 	var crl *license.CRL
 	if crlFile != "" {
 		report.CRLConfigured = true
-		var loaded license.CRL
-		var crlErr error
-		if require {
-			loaded, crlErr = license.LoadAndVerifyCRLMonotonicFresh(crlFile, pubKey, time.Now(), maxAge)
-		} else {
-			loaded, crlErr = license.LoadAndVerifyCRLMonotonic(crlFile, pubKey, time.Now())
-		}
+		loaded, crlErr := license.LoadAndVerifyCRLForToken(crlFile, cfg.LicenseKey, license.VerifyOptions{
+			RootPub: pubKey, RootMLDSA: keys, RequireIntermediate: require, MaxAge: maxAge,
+		})
 		if crlErr != nil {
 			report.Status = licenseStatusInvalid
 			report.Reason = crlErr.Error()
@@ -513,6 +541,7 @@ func buildLicenseStatusReport(configFile, crlFile string) (licenseStatusReport, 
 		RequireIntermediate: require,
 		CRL:                 crl,
 		RootPub:             pubKey,
+		RootMLDSA:           keys,
 		Now:                 time.Now(),
 		MaxAge:              maxAge,
 	})

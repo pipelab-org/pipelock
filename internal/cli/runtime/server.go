@@ -505,6 +505,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			LicenseKey:       cfg.LicenseKey,
 			PublicKeyHex:     cfg.LicensePublicKey,
 			CRLFile:          cfg.LicenseCRLFile,
+			RootMLDSA:        cfg.LicenseMLDSARoots,
 			IntermediateFile: cfg.LicenseIntermediateFile,
 			IntermediateCert: cfg.LicenseIntermediateCert,
 			RequireSet:       true,

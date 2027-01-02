@@ -19,6 +19,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 )
 
 const (
@@ -4198,5 +4199,49 @@ func TestProtocolSuffixAfterExampleRedaction(t *testing.T) {
 	field := "Example credentials: aws_access_key_id = " + key + "\nhttps://www.propertydirectory24.example"
 	if result := s.ScanTextForDLPWithProtocolSuffix(t.Context(), field, "2.0"); !result.Clean {
 		t.Fatalf("documentation URL acquired a protocol suffix: %v", result.Findings())
+	}
+}
+
+func TestScanTextForDLP_PipelockLicenses(t *testing.T) {
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	defer s.Close()
+	matcher := redact.NewDefaultMatcher()
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		token  string
+		want   bool
+	}{
+		{name: "v1 representative", prefix: "credential: ", token: "pipelock_lic_" + "v1" + "_eyJ" + strings.Repeat("aB-_09", 40), want: true},
+		{name: "v2 representative", prefix: "credential: ", token: "pipelock_lic_" + "v2" + "_eyJ" + strings.Repeat("cD-_12", 1060), want: true},
+		{name: "underscore prefixed", prefix: "token_", token: "pipelock_lic_" + "v2" + "_eyJ" + strings.Repeat("eF-_34", 20), want: true},
+		{name: "unsupported v3", prefix: "credential: ", token: "pipelock_lic_" + "v3" + "_eyJ" + strings.Repeat("gH-_56", 20), want: false},
+		{name: "too short body", prefix: "credential: ", token: "pipelock_lic_" + "v2" + "_eyJ" + strings.Repeat("x", 85), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := tc.token
+			result := s.ScanTextForDLP(t.Context(), tc.prefix+token)
+			found := false
+			for _, match := range result.Matches {
+				found = found || match.PatternName == "Pipelock License Token"
+			}
+			if found != tc.want || (tc.want && result.Clean) {
+				t.Fatalf("DLP found=%v clean=%v want=%v for %s", found, result.Clean, tc.want, tc.name)
+			}
+			matches := matcher.Scan(tc.prefix + token)
+			if !tc.want {
+				for _, m := range matches {
+					if m.Class == redact.ClassPipelockLicense {
+						t.Fatalf("unexpected redaction match for %s", tc.name)
+					}
+				}
+				return
+			}
+			if len(matches) == 0 || matches[len(matches)-1].Class != redact.ClassPipelockLicense || matches[len(matches)-1].Original != token {
+				t.Fatalf("redaction did not capture full token for %s: %+v", tc.name, matches)
+			}
+		})
 	}
 }

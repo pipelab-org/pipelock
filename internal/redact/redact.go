@@ -27,6 +27,7 @@ const (
 	ClassAWSAccessKey      Class = "aws-access-key"
 	ClassGoogleAPIKey      Class = "google-api-key"
 	ClassGitHubToken       Class = "github-token"
+	ClassPipelockLicense   Class = "pipelock-" + "license"
 	ClassGitLabToken       Class = "gitlab-token"
 	ClassSlackToken        Class = "slack-token"
 	ClassFireworksAPIKey   Class = "fireworks-api-key"

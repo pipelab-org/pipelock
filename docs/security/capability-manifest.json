@@ -1519,6 +1519,11 @@
     },
     {
       "kind": "config_section",
+      "value": "license_mldsa_public_key_file",
+      "reason": "Second license verification key for development builds. Entitlement plumbing, not a protection capability."
+    },
+    {
+      "kind": "config_section",
       "value": "license_require_intermediate",
       "reason": "Whether license verification demands an intermediate. Entitlement plumbing, not a protection capability."
     },

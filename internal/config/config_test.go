@@ -11135,8 +11135,8 @@ func TestLicenseKeyFileOversized(t *testing.T) {
 	tmp := t.TempDir()
 
 	tokenPath := filepath.Join(tmp, "license.token")
-	// Write a file exceeding the 16 KiB cap.
-	bigData := make([]byte, 17*1024)
+	// Write a file exceeding license.MaxTokenFileBytes.
+	bigData := make([]byte, license.MaxTokenFileBytes+1)
 	for i := range bigData {
 		bigData[i] = 'A'
 	}

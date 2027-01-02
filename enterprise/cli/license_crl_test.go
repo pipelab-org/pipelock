@@ -199,7 +199,7 @@ func TestLicenseCRLInspect(t *testing.T) {
 
 	t.Run("oversized file rejected", func(t *testing.T) {
 		big := filepath.Join(t.TempDir(), "big.json")
-		if err := os.WriteFile(big, bytes.Repeat([]byte("a"), maxInspectCRLSize+1), 0o600); err != nil {
+		if err := os.WriteFile(big, bytes.Repeat([]byte("a"), license.MaxCRLFileBytes+1), 0o600); err != nil {
 			t.Fatalf("write big: %v", err)
 		}
 		_, err := runCRLCmd(t, "inspect", big)

@@ -96,6 +96,7 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Credit Card Number":                 "4111" + "1111" + "1111" + "1111",
 		"IBAN":                               "DE89" + "3704" + "0044" + "0532" + "0130" + "00",
 		"Ethereum Address":                   "0x" + strings.Repeat("cd", 20),
+		"Pipelock License Token":             "pipelock_lic_" + "v2" + "_eyJ" + strings.Repeat("X", 100),
 	}
 }
 

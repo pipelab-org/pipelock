@@ -254,6 +254,8 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 		view.MCPToolScanning.NewToolAdmission = ActionBlock
 	}
 	view.LicensePublicKey = ""
+	view.LicenseMLDSAPublicKeyFile = ""
+	view.LicenseMLDSARoots = nil
 	view.LicenseExpiresAt = 0
 	view.LicenseIssuedAt = 0
 	view.LicenseTier = ""

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 )
 
 //go:generate go run ./gen_dlp_presets.go
@@ -150,6 +151,8 @@ const bedrockShortTermKeyRegex = `(?-i:bedrock-api-key-` +
 	`biZYLUFt` + `ei1BbGdv` + `cml0aG09` + `QVdTNC1I` +
 	`TUFDLVNI` + `QTI1NiZY` + `LUFtei1D` + `cmVkZW50` +
 	`aWFsP` + `)[A-Za-z0-9\\]+={0,2}`
+
+const pipelockLicensePattern = "Pipelock License Token"
 
 // defaultDLPPatternSet is the canonical shipped DLP pattern registry.
 // Defaults, generated presets, and drift tests read from this list instead of
@@ -586,6 +589,7 @@ var defaultDLPPatternSet = []DLPPattern{
 	// rate; users can add it via config with validator: "aba".
 	{Name: "Credit Card Number", Regex: jsonnumber.ShippedCardPattern, Severity: SeverityMedium, Validator: ValidatorLuhn, BuiltInCreditCard: true},
 	{Name: "IBAN", Regex: `\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`, Severity: SeverityMedium, Validator: ValidatorMod97},
+	{Name: pipelockLicensePattern, Regex: redact.PipelockLicenseRegex, Severity: SeverityHigh},
 }
 
 // DefaultDLPPatterns returns a copy of the canonical shipped DLP pattern list.
@@ -638,6 +642,7 @@ var quickstartDLPPatternNames = []string{
 	"Social Security Number",
 	"Google OAuth Client ID",
 	"Credential in URL",
+	pipelockLicensePattern,
 }
 
 var coreDLPPatternNames = []string{

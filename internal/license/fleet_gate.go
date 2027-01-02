@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -107,6 +108,7 @@ var (
 // distinguishes "config did not specify" (consult env) from "config explicitly
 // set Require to false/true".
 type FleetVerifyInputs struct {
+	RootMLDSA        []*pqsig.PublicKey
 	LicenseKey       string
 	PublicKeyHex     string
 	CRLFile          string
@@ -157,6 +159,8 @@ func verifyLicenseInputsOpts(in FleetVerifyInputs) (License, error) {
 	}
 	opts, err := ResolveVerifyOptions(ResolveInputs{
 		RootPub:          pubKey,
+		Token:            licenseKey,
+		RootMLDSA:        in.RootMLDSA,
 		CRLFile:          in.CRLFile,
 		IntermediateCert: in.IntermediateCert,
 		IntermediateFile: in.IntermediateFile,

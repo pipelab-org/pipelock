@@ -71,7 +71,9 @@ func checkAssessLicense(runDir string) bool {
 
 	opts, optErr := license.ResolveVerifyOptions(license.ResolveInputs{
 		RootPub:          pubKey,
+		Token:            cfg.LicenseKey,
 		CRLFile:          cfg.LicenseCRLFile,
+		RootMLDSA:        cfg.LicenseMLDSARoots,
 		IntermediateCert: cfg.LicenseIntermediateCert,
 		IntermediateFile: cfg.LicenseIntermediateFile,
 		RequireSet:       true,

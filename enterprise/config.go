@@ -303,6 +303,7 @@ func EnforceLicenseGate(c *config.Config) {
 		RequireIntermediate: c.LicenseRequireIntermediateResolved,
 		CRL:                 crl,
 		RootPub:             pubKey,
+		RootMLDSA:           c.LicenseMLDSARoots,
 		Now:                 time.Now(),
 		MaxAge:              c.LicenseCRLMaxAgeResolved,
 	})
@@ -352,16 +353,9 @@ func loadLicenseCRL(c *config.Config, pubKey ed25519.PublicKey) (*license.CRL, b
 		}
 		return nil, false, nil
 	}
-	// Freshness (IssuedAt-age) is enforced only under require mode, matching the
-	// resolver: a stale-but-unexpired CRL is a compromise-response gap that
-	// require mode must close.
-	var crl license.CRL
-	var err error
-	if require {
-		crl, err = license.LoadAndVerifyCRLMonotonicFresh(c.LicenseCRLFile, pubKey, time.Now(), c.LicenseCRLMaxAgeResolved)
-	} else {
-		crl, err = license.LoadAndVerifyCRLMonotonic(c.LicenseCRLFile, pubKey, time.Now())
-	}
+	crl, err := license.LoadAndVerifyCRLForToken(c.LicenseCRLFile, c.LicenseKey, license.VerifyOptions{
+		RootPub: pubKey, RootMLDSA: c.LicenseMLDSARoots, RequireIntermediate: require, MaxAge: c.LicenseCRLMaxAgeResolved,
+	})
 	if err != nil {
 		return nil, true, err
 	}

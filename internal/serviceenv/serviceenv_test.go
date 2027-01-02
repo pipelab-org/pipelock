@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/license"
 )
 
 const candidatePath = "/etc/pipelock/pipelock.yaml"
@@ -595,9 +596,19 @@ func TestChildErrorDoesNotExposeValues(t *testing.T) {
 
 func TestConfigurationProjectionIgnoresCallerAndLoader(t *testing.T) {
 	t.Setenv(config.EnvKillSwitchAPIToken, "caller-secret")
-	got := configurationEnvironment(map[string]string{"LD_PRELOAD": "/untrusted", "GODEBUG": "untrusted", "PATH": "/untrusted", config.EnvLicenseKey: "service-license"})
-	if !slices.Equal(got, []string{config.EnvLicenseKey + "=service-license"}) {
-		t.Fatal("unrelated or caller environment reached validator")
+	got := configurationEnvironment(map[string]string{
+		"LD_PRELOAD": "/untrusted", "GODEBUG": "untrusted", "PATH": "/untrusted",
+		config.EnvLicenseKey:                 "service-license",
+		license.EnvLicenseMLDSAPublicKey:     "mldsa-inline",
+		license.EnvLicenseMLDSAPublicKeyFile: "/etc/pipelock/root.mldsa.pub",
+	})
+	want := []string{
+		config.EnvLicenseKey + "=service-license",
+		license.EnvLicenseMLDSAPublicKey + "=mldsa-inline",
+		license.EnvLicenseMLDSAPublicKeyFile + "=/etc/pipelock/root.mldsa.pub",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("projected environment = %v, want %v", got, want)
 	}
 	for _, assignments := range [][]string{{"NO_EQUALS"}, {"1BAD=x"}, {"A=x\x00y"}} {
 		if applyAssignments(map[string]string{}, assignments) == nil {

@@ -485,7 +485,7 @@ const (
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
 	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
-	goldenHashDefaults = "9a1313a806b087b2f1ca3836bfce7f7512fabecf6720cb3f9e2757e749febcc1"
+	goldenHashDefaults = "3a9277e820117523db6621cd76d37e947b9c27dcd514c5b7c5cfc75885213973"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -744,7 +744,7 @@ const (
 	// default response patterns. The rich fixture inherits that set.
 	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
 	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
-	goldenHashRichConfig = "a9e54f80f7faf3f6ea096eb327395b2ed14e19701610d546fab650f32f95115a"
+	goldenHashRichConfig = "bfca49c5b6fbfc3f121f10593213d94dbae60b88f48d9944b1c96afb7c76cb85"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1332,8 +1332,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
 		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "322fa98861f07f5d63df6fa7faf7bc8278ca054bf13facaa65b1c0e8b559ffe5"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "c8346b630e50712dc5dbacebf2b14137d8d56ff7b5846f62b628e127df6f7e0e"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "f8b577db12e1db7ef8a5738d9d7851d06fb1abb77635d078fa0c5e6b34e22cdc"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "72de32827248e3ff145cfdc18997d37da059d20955d97f0c8ac314b1c8a4725a"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

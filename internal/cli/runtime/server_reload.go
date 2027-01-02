@@ -554,6 +554,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 				LicenseKey:       newCfg.LicenseKey,
 				PublicKeyHex:     newCfg.LicensePublicKey,
 				CRLFile:          newCfg.LicenseCRLFile,
+				RootMLDSA:        newCfg.LicenseMLDSARoots,
 				IntermediateFile: newCfg.LicenseIntermediateFile,
 				IntermediateCert: newCfg.LicenseIntermediateCert,
 				RequireSet:       true,
@@ -587,7 +588,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			if agentsRevokedByLicense {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: new license inputs could not be verified (unreadable/malformed CRL, intermediate, or token); effective license unchanged, preserving licensed surfaces — requires restart for license re-verification\n")
 			} else {
-				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: license key inputs changed (license_key, license_file, license_crl_file, license_intermediate_file, or license_public_key) - requires restart for license re-verification\n")
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: license key inputs changed (license_key, license_file, license_crl_file, license_intermediate_file, license_mldsa_public_key_file, or license_public_key) - requires restart for license re-verification\n")
 			}
 		case AgentListenersChanged(oldCfg, newCfg):
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: agents[*].listeners changed — requires restart, ignoring listener changes\n")
@@ -1613,6 +1614,8 @@ func preserveLicenseInputsRestartOnly(newCfg, oldCfg *config.Config) {
 	newCfg.LicenseIntermediateCert = append([]byte(nil), oldCfg.LicenseIntermediateCert...)
 	newCfg.LicenseIntermediateLoadError = oldCfg.LicenseIntermediateLoadError
 	newCfg.LicensePublicKey = oldCfg.LicensePublicKey
+	newCfg.LicenseMLDSAPublicKeyFile = oldCfg.LicenseMLDSAPublicKeyFile
+	newCfg.LicenseMLDSARoots = oldCfg.LicenseMLDSARoots
 	// Require-intermediate is restart-only too: preserve both the YAML pointer and
 	// the materialized value so a later unrelated reload sees no diff and cannot
 	// silently apply a staged require-mode change without a restart.

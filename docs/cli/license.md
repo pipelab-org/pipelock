@@ -236,8 +236,7 @@ pipelock license crl inspect crl.json --json
 
 ### `pipelock license crl verify FILE`
 
-Verify a CRL's Ed25519 signature and check it has not expired. Exit code `0` on
-a valid, unexpired CRL; `1` otherwise.
+Verify the CRL's signatures and check its expiry. Exit code `0` means the CRL is valid and unexpired. Other outcomes return `1`.
 
 ```bash
 pipelock license crl verify crl.json --public-key /path/to/license.pub
@@ -247,10 +246,32 @@ pipelock license crl verify crl.json --public-key /path/to/license.pub
 |---|---|---|
 | `--public-key` | embedded key, then configured key | Public key as a file path or raw hex. |
 | `--config` / `-c` | discovered config | Config file used to resolve the license public key when `--public-key` is omitted. |
+| `--mldsa-public-key-file` | none | Public key file used with `--public-key` to verify a v2 CRL. Explicit v2 CRL verification requires both `--public-key` and `--mldsa-public-key-file`. |
 
 The public key is resolved in order: `--public-key`, then the embedded build key
 (if the binary was built with one), then the configured license public key
 (config file or `PIPELOCK_LICENSE_PUBLIC_KEY`).
+
+## V2 license migration
+
+V2 uses both Ed25519 and ML-DSA-87 for license tokens, intermediate certificates, CRLs, and signed issuance exports. V1 remains the default issuance format until you configure signing partners.
+
+1. Upgrade all consumers of a shared intermediate or CRL before publishing v2 documents at the existing paths. Give self-hosted consumers the ML-DSA public root via the [license configuration](../configuration.md#dual-signature-licenses). Official builds take their ML-DSA license roots from the compiled key list.
+2. Generate separate seeds with `pipelock signing key generate-mldsa --purpose license-root --out PATH` and `pipelock signing key generate-mldsa --purpose license-issuer --out PATH`. Each command prints the public key in hex. Store the root seed offline when using offline CRL signing.
+3. Use `pipelock license intermediate issue --root-mldsa-key PATH --issuer-mldsa-public-key-file PATH` with the existing root and serial flags. Add `--issuer-public-key` with the current Ed25519 issuer public key when recertifying that issuer so its v1 tokens remain valid. Retain its serial so existing serial-based revocations still apply.
+4. Configure the service's issuer seed with `PIPELOCK_LICENSE_MLDSA_KEY_PATH`. The service requires the matching v2 intermediate certificate and ML-DSA root trust at startup. If the service generates CRLs, also configure `PIPELOCK_LICENSE_CRL_MLDSA_SIGNING_KEY_PATH` alongside its Ed25519 CRL signing key. The two CRL keys must match the configured root trust. If you distribute CRLs separately, publish the full v2 revocation list at a higher generation before consumers switch to v2 tokens. If you need to recover the generation from a previously published v1 CRL, do so before turning on v2 CRL signing.
+5. Issue or resend from the license service. Resend reissues the active stored entitlement with the same license ID, issue time, expiry and features. Keep compatible client software and the v1 verification policy in place while customers migrate.
+6. Disable v1 acceptance only after every active v1 license has expired or been reissued and migrated to v2, and every configured intermediate and CRL has migrated. The compiled switch is `AcceptLegacySignatures` in `internal/license/dual.go`. While v1 is accepted, v2 adds no protection against a forged v1 token.
+
+For standalone issuance, use `pipelock license issue --mldsa-key PATH` with your Ed25519 signing key. Use `--mldsa-root` only when signing directly with the root pair. Paid standalone issuance still requires `--break-glass` and a signed export. For a v2 export, pass the issuer's ML-DSA public key file to `license-service import-issuance --issuer-mldsa-pubkey-file PATH` alongside `--issuer-pubkey`. To verify a v2 CRL with explicit operator keys, pass both `--public-key` and `--mldsa-public-key-file` to `pipelock license crl verify`.
+
+### V2 signature encoding
+
+The token is `pipelock_lic_v2_` followed by unpadded base64url of the concatenation of the unchanged JSON claims, a 64-byte Ed25519 signature and one ASCII ML-DSA signature line. The line is `ml-dsa-87:<hex SHA-256 of raw public key>:<standard padded base64 signature>` without a newline. The decoded ML-DSA-87 signature is 4,627 bytes.
+
+Certificates, CRLs and issuance exports retain the JSON `payload` and `signature` fields, both unpadded base64url. Their signed JSON payload has `version: 2`, and the envelope adds `mldsa_signature` containing the signature line. V2 intermediate payloads also carry `mldsa_pub`, the hex-encoded ML-DSA-87 issuer public key.
+
+The ML-DSA context is `pipelock-license-token-v2`, `pipelock-license-intermediate-v2`, `pipelock-license-crl-v2`, or `pipelock-license-issuance-export-v2` for the corresponding artifact. Ed25519 signs that same domain string followed by a NUL byte, the ASCII text `ed25519`, another NUL byte, and the exact payload. These domains keep v2 signatures separate from legacy signatures and from signatures on the other artifact types.
 
 ## Enterprise Eval and Enterprise Trial
 

@@ -3,6 +3,8 @@
 
 package config
 
+import "github.com/luckyPipewrench/pipelock/internal/license"
+
 import "bytes"
 
 // SameLicenseInputs compares the materialized inputs used to establish an
@@ -12,6 +14,8 @@ func SameLicenseInputs(a, b *Config) bool {
 		a.LicenseKey == b.LicenseKey &&
 		a.LicenseFile == b.LicenseFile &&
 		a.LicensePublicKey == b.LicensePublicKey &&
+		a.LicenseMLDSAPublicKeyFile == b.LicenseMLDSAPublicKeyFile &&
+		license.SameMLDSARoots(a.LicenseMLDSARoots, b.LicenseMLDSARoots) &&
 		a.LicenseCRLFile == b.LicenseCRLFile &&
 		a.LicenseIntermediateFile == b.LicenseIntermediateFile &&
 		bytes.Equal(a.LicenseIntermediateCert, b.LicenseIntermediateCert) &&

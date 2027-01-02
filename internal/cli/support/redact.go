@@ -97,9 +97,10 @@ func redactConfig(cfg *config.Config) map[string]any {
 				return ""
 			}(),
 			// Path fields are kept; contents are never read.
-			"license_file":              cfg.LicenseFile,
-			"license_crl_file":          cfg.LicenseCRLFile,
-			"license_intermediate_file": cfg.LicenseIntermediateFile,
+			"license_file":                  cfg.LicenseFile,
+			"license_crl_file":              cfg.LicenseCRLFile,
+			"license_intermediate_file":     cfg.LicenseIntermediateFile,
+			"license_mldsa_public_key_file": cfg.LicenseMLDSAPublicKeyFile,
 			// The public key is non-secret (verification material only).
 			"license_public_key": cfg.LicensePublicKey,
 		},
