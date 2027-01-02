@@ -30,6 +30,8 @@ pipelock signing roster verify \
   --root-fingerprint sha256:CURRENTROOTFINGERPRINT
 ```
 
+For an existing dual roster, also pass `--mldsa-root-public-key HEX` (matching `learn_lock.pinned_root_mldsa_public_key`) to `roster show` and `roster verify`.
+
 If verification fails, stop. The remediation path for a broken roster is not rotation; it is recovery, which uses `pipelock signing recovery verify` and is documented separately.
 
 ## Generate the new key
@@ -100,6 +102,8 @@ pipelock signing roster build \
   --out /etc/pipelock/roster-YYYYMM-postsunset.json
 ```
 
+For a signer with an ML-DSA partner, add `mldsa=HEX` to its `--include`, and pass `--mldsa-root-key` when the root has one. When replacing a dual roster (rollout, sunset, or compromise response), restart the proxy so revocations take effect; do not rely on config or manifest reloads, and note that the root-rotation restart step below does not replace this requirement. Do not remove `mldsa=HEX` from a signer whose ML-DSA proof is on any accepted manifest. The store re-checks accepted history, so promoting a replacement manifest does not fix it.
+
 Verify and distribute. The old key remains in the roster for transparency and so that historical verifications by parties who already have the old public key on file continue to resolve. Live signing operations under the old key now fail.
 
 The old key's private material can be destroyed at this point. Coordinate destruction with whatever secure-destruction policy applies to the host that holds it.
@@ -112,7 +116,19 @@ Pre-revocation artifacts remain verifiable by parties who already trusted the co
 
 ## Rotating the root
 
-`roster-root` rotation changes the pinned root fingerprint that every Pipelock instance binds against in its live-lock configuration. The transition is signed by both the old and the new root and is verified with `pipelock signing transition verify`. Procedure: generate the new root, build a root transition document signed by both roots, distribute the transition document and the new roster, update `learn_lock.pinned_root_fingerprint` in the runtime configuration on every instance, then verify with `pipelock signing transition verify` and `pipelock signing roster verify --path NEWROSTER --root-fingerprint sha256:NEWROOTFINGERPRINT`.
+`roster-root` rotation changes the pinned root fingerprint that every Pipelock instance binds against in its live-lock configuration. The transition is signed by both the old and the new root and is verified with `pipelock signing transition verify`. Procedure: generate the new root, build a root transition document signed by both roots, distribute the transition document and the new roster, update `learn_lock.pinned_root_fingerprint` in the runtime configuration on every instance, then verify with `pipelock signing transition verify` and `pipelock signing roster verify --path NEWROSTER --root-fingerprint sha256:NEWROOTFINGERPRINT` (adding `--mldsa-root-public-key` for a dual roster).
+
+If the root has an ML-DSA partner, the transition needs all four signatures. A transition without them is written, but verification with the pinned ML-DSA root refuses it.
+
+```bash
+pipelock signing transition sign --body transition.json --out transition-signed.json \
+  --old-signing-key old-root.json --old-mldsa-signing-key old-root-mldsa.json \
+  --new-signing-key new-root.json --new-mldsa-signing-key new-root-mldsa.json
+```
+
+Verify with `--old-mldsa-public-key` and `--new-mldsa-public-key` as well as the fingerprints, build the new roster with `--mldsa-root-key`, and verify it with `--mldsa-root-public-key`. Update `learn_lock.pinned_root_mldsa_public_key` in the same edit as `learn_lock.pinned_root_fingerprint`, then restart.
+
+Conductor does not accept ML-DSA rosters yet. Keep its trust roster separate and classical; do not point `conductor.trust_roster_path` at a dual roster.
 
 Root rotation is the highest-risk procedure in this runbook. Schedule it during a maintenance window, not on a calendar trigger. Test the transition document on a non-production instance before distributing.
 

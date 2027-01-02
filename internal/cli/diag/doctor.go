@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/license"
@@ -218,6 +219,9 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 			Detail:  cfgLabel + ": " + warning.Message,
 		})
 	}
+	if cfg.LearnLock.Enabled {
+		report.Checks = append(report.Checks, checkDoctorLearnLockRoster(cfg.LearnLock))
+	}
 	report.Checks = append(report.Checks, checkDoctorConfigSemantics(cfg)...)
 	report.Checks = append(report.Checks, checkDoctorClaudeHook()...)
 	for _, diagnostic := range cfg.MCPTaintDiagnostics() {
@@ -234,6 +238,24 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 	report.Checks = append(report.Checks, checkDoctorAvailableKnobs(cfg)...)
 	report.Summary = retallyDoctorSummary(report.Checks)
 	return report
+}
+
+func checkDoctorLearnLockRoster(lock config.LearnLock) doctorReportCheck {
+	check := doctorReportCheck{
+		Name: "Learn lock roster", Surface: doctorSurfaceConfig, Status: doctorStatusOK,
+		Configured: lock.Enabled,
+		Detail:     "Roster verified against the pinned Ed25519 root.",
+	}
+	if _, err := activation.LoadRoster(lock.RosterPath, lock.PinnedRootFingerprint, lock.PinnedRootMLDSAPublicKey); err != nil {
+		check.Status = doctorStatusFail
+		check.Detail = err.Error()
+		return check
+	}
+	check.Reachable = true
+	if lock.PinnedRootMLDSAPublicKey != "" {
+		check.Detail = "Roster verified against the pinned Ed25519 and ML-DSA roots."
+	}
+	return check
 }
 
 func retallyDoctorSummary(checks []doctorReportCheck) doctorSummary {

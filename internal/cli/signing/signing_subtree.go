@@ -37,8 +37,8 @@ var errPubkeyFileTooLarge = errors.New("public key file exceeds size cap")
 func SigningSubtreeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "signing",
-		Short: "Offline ceremony verification for key rosters and trust roots",
-		Long: `Verify signed key rosters, recovery authorizations, and root
+		Short: "Offline signing and verification for key rosters and trust roots",
+		Long: `Sign and verify key rosters, recovery authorizations, and root
 transition documents offline. These commands are used during key
 ceremonies to confirm that signed artifacts are authentic before
 trusting them in production.
@@ -49,8 +49,8 @@ Subcommand groups:
   receipt-rotation
               Prepare old-key-endorsed receipt signing-key rotations
   roster      Build, show, and verify key rosters
-  recovery    Verify recovery authorizations
-  transition  Verify root transition documents`,
+  recovery    Sign and verify recovery authorizations
+  transition  Sign and verify root transition documents`,
 	}
 
 	roster := &cobra.Command{
@@ -63,15 +63,15 @@ Subcommand groups:
 
 	recovery := &cobra.Command{
 		Use:   "recovery",
-		Short: "Verify recovery authorizations",
+		Short: "Sign and verify recovery authorizations",
 	}
-	recovery.AddCommand(recoveryVerifyCmd())
+	recovery.AddCommand(recoverySignCmd(), recoveryVerifyCmd())
 
 	transition := &cobra.Command{
 		Use:   "transition",
-		Short: "Verify root transition documents",
+		Short: "Sign and verify root transition documents",
 	}
-	transition.AddCommand(transitionVerifyCmd())
+	transition.AddCommand(transitionSignCmd(), transitionVerifyCmd())
 
 	cmd.AddCommand(keyGenerateGroupCmd(), resetAuthorityCmd(), pubkeyCmd(), receiptRotationGroupCmd(), roster, recovery, transition)
 	return cmd
@@ -80,6 +80,7 @@ Subcommand groups:
 func rosterShowCmd() *cobra.Command {
 	var path string
 	var rootFingerprint string
+	var mldsaRootPin string
 
 	cmd := &cobra.Command{
 		Use:   "show",
@@ -92,7 +93,7 @@ Examples:
   pipelock signing roster show --path roster.json --root-fingerprint sha256:abc123...`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			loaded, err := domsigning.LoadRoster(filepath.Clean(path), rootFingerprint)
+			loaded, err := domsigning.LoadRosterWithMLDSA(filepath.Clean(path), rootFingerprint, mldsaRootPin)
 			if err != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "load failed: %v\n", err)
 				return err
@@ -109,6 +110,7 @@ Examples:
 
 	cmd.Flags().StringVar(&path, "path", "", "path to roster file (.json/.yaml/.yml)")
 	cmd.Flags().StringVar(&rootFingerprint, "root-fingerprint", "", "pinned root fingerprint (sha256:...)")
+	cmd.Flags().StringVar(&mldsaRootPin, "mldsa-root-public-key", "", "independently pinned ML-DSA roster root public key in hex")
 	_ = cmd.MarkFlagRequired("path")
 	_ = cmd.MarkFlagRequired("root-fingerprint")
 	return cmd
@@ -117,6 +119,7 @@ Examples:
 func rosterVerifyCmd() *cobra.Command {
 	var path string
 	var rootFingerprint string
+	var mldsaRootPin string
 
 	cmd := &cobra.Command{
 		Use:   "verify",
@@ -129,7 +132,7 @@ Examples:
   pipelock signing roster verify --path roster.json --root-fingerprint sha256:abc123...`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			loaded, err := domsigning.LoadRoster(filepath.Clean(path), rootFingerprint)
+			loaded, err := domsigning.LoadRosterWithMLDSA(filepath.Clean(path), rootFingerprint, mldsaRootPin)
 			if err != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "verify failed: %v\n", err)
 				return err
@@ -147,6 +150,7 @@ Examples:
 
 	cmd.Flags().StringVar(&path, "path", "", "path to roster file (.json/.yaml/.yml)")
 	cmd.Flags().StringVar(&rootFingerprint, "root-fingerprint", "", "pinned root fingerprint (sha256:...)")
+	cmd.Flags().StringVar(&mldsaRootPin, "mldsa-root-public-key", "", "independently pinned ML-DSA roster root public key in hex")
 	_ = cmd.MarkFlagRequired("path")
 	_ = cmd.MarkFlagRequired("root-fingerprint")
 	return cmd
@@ -158,6 +162,7 @@ func recoveryVerifyCmd() *cobra.Command {
 	var recoveryPubkeyFile string
 	var pinnedFingerprint string
 	var expectedTargetRosterHash string
+	var mldsaPin string
 
 	cmd := &cobra.Command{
 		Use:   "verify",
@@ -206,12 +211,12 @@ Examples:
 
 			var loaded *domsigning.LoadedRecoveryAuthorization
 			if expectedTargetRosterHash == "" {
-				loaded, err = domsigning.InspectRecoveryAuthorizationOffline(
-					filepath.Clean(path), pubBytes, pinnedFingerprint, time.Now())
+				loaded, err = domsigning.InspectRecoveryAuthorizationOfflineWithMLDSA(
+					filepath.Clean(path), pubBytes, pinnedFingerprint, time.Now(), mldsaPin)
 			} else {
-				loaded, err = domsigning.LoadRecoveryAuthorization(
+				loaded, err = domsigning.LoadRecoveryAuthorizationWithMLDSA(
 					filepath.Clean(path), pubBytes, pinnedFingerprint,
-					expectedTargetRosterHash, time.Now())
+					expectedTargetRosterHash, time.Now(), mldsaPin)
 			}
 			if err != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "verify failed: %v\n", err)
@@ -240,6 +245,7 @@ Examples:
 	cmd.Flags().StringVar(&recoveryPubkeyHex, "recovery-pubkey", "", "recovery-root public key (64-char hex; for ad-hoc/test use)")
 	cmd.Flags().StringVar(&recoveryPubkeyFile, "recovery-pubkey-file", "", "path to file containing the recovery-root public key as 64-char hex")
 	cmd.Flags().StringVar(&pinnedFingerprint, "pinned-fingerprint", "", "operator-pinned recovery-root fingerprint (sha256:...)")
+	cmd.Flags().StringVar(&mldsaPin, "mldsa-root-public-key", "", "independently pinned ML-DSA recovery root public key in hex")
 	cmd.Flags().StringVar(&expectedTargetRosterHash, "expected-target-roster-hash", "", "expected target roster hash (sha256:...); empty = skip binding check (offline only)")
 	_ = cmd.MarkFlagRequired("path")
 	_ = cmd.MarkFlagRequired("pinned-fingerprint")
@@ -254,7 +260,7 @@ func transitionVerifyCmd() *cobra.Command {
 	var oldPubkeyFile string
 	var newPubkeyHex string
 	var newPubkeyFile string
-	var pinnedFingerprint string
+	var pins domsigning.RootTransitionPins
 
 	cmd := &cobra.Command{
 		Use:   "verify",
@@ -302,8 +308,7 @@ Examples:
 				"loaded transition keys: old_fingerprint=%s, new_fingerprint=%s\n",
 				oldFP, newFP)
 
-			loaded, err := domsigning.LoadRootTransition(
-				filepath.Clean(path), oldPub, newPub, pinnedFingerprint)
+			loaded, err := domsigning.LoadRootTransitionWithPins(filepath.Clean(path), oldPub, newPub, pins)
 			if err != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "verify failed: %v\n", err)
 				return err
@@ -326,7 +331,9 @@ Examples:
 	cmd.Flags().StringVar(&oldPubkeyFile, "old-pubkey-file", "", "path to file containing the old root public key as 64-char hex")
 	cmd.Flags().StringVar(&newPubkeyHex, "new-pubkey", "", "new root public key (64-char hex; for ad-hoc/test use)")
 	cmd.Flags().StringVar(&newPubkeyFile, "new-pubkey-file", "", "path to file containing the new root public key as 64-char hex")
-	cmd.Flags().StringVar(&pinnedFingerprint, "pinned", "", "operator-pinned old fingerprint (sha256:..., optional)")
+	cmd.Flags().StringVar(&pins.OldFingerprint, "pinned", "", "operator-pinned old fingerprint (sha256:..., optional)")
+	cmd.Flags().StringVar(&pins.OldMLDSAPin, "old-mldsa-public-key", "", "independently pinned old ML-DSA root public key in hex")
+	cmd.Flags().StringVar(&pins.NewMLDSAPin, "new-mldsa-public-key", "", "independently pinned replacement ML-DSA root public key in hex")
 	_ = cmd.MarkFlagRequired("path")
 	cmd.MarkFlagsOneRequired("old-pubkey", "old-pubkey-file")
 	cmd.MarkFlagsMutuallyExclusive("old-pubkey", "old-pubkey-file")

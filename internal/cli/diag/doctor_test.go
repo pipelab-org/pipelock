@@ -20,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -1061,5 +1062,19 @@ func TestFileSentryCoverageVerdict(t *testing.T) {
 				t.Fatalf("check=%+v, a traversal preflight must never claim enforcement", got)
 			}
 		})
+	}
+}
+
+func TestDoctorLearnLockDualRoster(t *testing.T) {
+	fixture := contractruntimetest.NewFixture(t).WithMLDSA(t)
+	lock := config.LearnLock{
+		Enabled: true, RosterPath: fixture.RosterPath(), PinnedRootFingerprint: fixture.RootFingerprint(),
+	}
+	if check := checkDoctorLearnLockRoster(lock); check.Status != doctorStatusFail {
+		t.Fatalf("doctor without an independent ML-DSA root pin = %+v", check)
+	}
+	lock.PinnedRootMLDSAPublicKey = fixture.MLDSARootPin()
+	if check := checkDoctorLearnLockRoster(lock); check.Status != doctorStatusOK || !strings.Contains(check.Detail, "Ed25519 and ML-DSA roots") {
+		t.Fatalf("doctor with both root pins = %+v", check)
 	}
 }

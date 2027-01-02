@@ -885,9 +885,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	// roster, active-store watcher, environment binding, signature threshold,
 	// and enforcement mode must all agree. Server reload preserves this block
 	// from the running configuration, so a changed setting is ignored. The
-	// proxy still rebuilds the contract loader from the preserved settings on
-	// reload and moves the active-manifest watcher onto it; a promoted
-	// manifest itself applies live through that watcher and needs no reload.
+	// Classical loaders are rebuilt from preserved settings on reload. A
+	// loader with an ML-DSA root pin retains its startup roster and watcher.
+	// A promoted manifest applies live through either watcher.
+	if old.LearnLock.PinnedRootMLDSAPublicKey != updated.LearnLock.PinnedRootMLDSAPublicKey {
+		warnings = append(warnings, advisoryReloadWarning("learn_lock.pinned_root_mldsa_public_key", "roster ML-DSA root pin changes require restart; the running pin stays in effect"))
+	}
 	if old.LearnLock != updated.LearnLock {
 		warnings = append(warnings, advisoryReloadWarning("learn_lock", "learn_lock config changes require restart — ignored on reload"))
 	}

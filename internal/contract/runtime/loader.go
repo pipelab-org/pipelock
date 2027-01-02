@@ -16,8 +16,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	"github.com/luckyPipewrench/pipelock/internal/contract/store"
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 // activeFilename is the active-manifest filename inside StoreDir. It mirrors
@@ -64,7 +64,9 @@ type LoaderOptions struct {
 	// PinnedRootFingerprint is the hex-encoded sha256 of the trust roster
 	// root key: "sha256:" followed by 64 lowercase hex characters. Roster
 	// mismatch fails-closed at construction.
-	PinnedRootFingerprint string
+	PinnedRootFingerprint    string
+	PinnedRootMLDSAPublicKey string
+	LegacyManifestHash       string
 	// Environment binds the loader to a specific deployment environment.
 	// Active manifests whose env field does not match are rejected by
 	// the store on Reload. A zero environment is rejected so callers cannot
@@ -134,6 +136,7 @@ func (noopMetrics) IncWatcherError()     {}
 // Loader is safe for concurrent use. Current() reads through
 // atomic.Pointer so the proxy hot path never blocks on Reload.
 type Loader struct {
+	watching  atomic.Bool
 	store     store.Store
 	storeDir  string
 	storeOpts store.Options
@@ -175,7 +178,10 @@ func NewLoader(opts LoaderOptions, metrics LoaderMetrics) (*Loader, error) {
 		now = time.Now
 	}
 
-	roster, err := signing.LoadRoster(opts.RosterPath, opts.PinnedRootFingerprint)
+	if err := store.ValidateLegacyManifestPin(opts.LegacyManifestHash, opts.PinnedRootMLDSAPublicKey); err != nil {
+		return nil, err
+	}
+	roster, err := activation.LoadRoster(opts.RosterPath, opts.PinnedRootFingerprint, opts.PinnedRootMLDSAPublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("contract runtime: load roster: %w", err)
 	}
@@ -188,10 +194,11 @@ func NewLoader(opts LoaderOptions, metrics LoaderMetrics) (*Loader, error) {
 		metrics:  metrics,
 		now:      now,
 		storeOpts: store.Options{
-			Environment:   opts.Environment,
-			Roster:        roster,
-			MinSignatures: opts.MinSignatures,
-			Now:           now,
+			Environment:        opts.Environment,
+			Roster:             roster,
+			MinSignatures:      opts.MinSignatures,
+			LegacyManifestHash: opts.LegacyManifestHash,
+			Now:                now,
 		},
 	}
 	if err := l.Reload(); err != nil {
@@ -574,7 +581,7 @@ func (l *Loader) validateActiveReadOnly() (store.State, error) {
 	opts.PreviousHash = ""
 	opts.PreviousGeneration = 0
 	opts.ReadOnly = true
-	return l.store.ValidateEnvelope(raw, opts)
+	return l.store.ValidateCurrentEnvelope(raw, opts)
 }
 
 // StartWatch runs the store watcher in a background goroutine and returns
@@ -598,8 +605,10 @@ func (l *Loader) StartWatch(ctx context.Context, onError func(error)) (stop func
 	var armOnce sync.Once
 	signalArmed := func() { armOnce.Do(func() { close(armed) }) }
 	errCh := make(chan error, 1)
+	l.watching.Store(true)
 	go func() {
 		defer close(done)
+		defer l.watching.Store(false)
 		defer signalArmed()
 		werr := l.watch(wctx, onError, signalArmed)
 		if werr != nil {
@@ -660,4 +669,9 @@ func (l *Loader) StartWatch(ctx context.Context, onError func(error)) (stop func
 		}
 	}()
 	return stop, nil
+}
+
+// Watching reports whether a StartWatch goroutine is currently active for this loader.
+func (l *Loader) Watching() bool {
+	return l != nil && l.watching.Load()
 }

@@ -2896,6 +2896,10 @@ type LearnLock struct {
 	// this root; mismatch fails-closed at load. Required when Enabled
 	// is true.
 	PinnedRootFingerprint string `yaml:"pinned_root_fingerprint"`
+	// PinnedRootMLDSAPublicKey is the independently trusted ML-DSA-87 roster root.
+	PinnedRootMLDSAPublicKey string `yaml:"pinned_root_mldsa_public_key,omitempty"`
+	// LegacyManifestHash pins the last accepted manifest before partner enrollment.
+	LegacyManifestHash string `yaml:"legacy_manifest_hash,omitempty"`
 
 	// MinimumSignatures is the minimum number of valid manifest
 	// signatures required for the loader to accept an active.json.

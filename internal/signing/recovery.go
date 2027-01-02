@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // recoveryExpiryCeiling is the maximum allowed gap between now and expires_at.
@@ -80,8 +81,9 @@ type RecoveryAuthorizationBody struct {
 
 // RecoveryAuthorizationEnvelope is the on-disk wire format.
 type RecoveryAuthorizationEnvelope struct {
-	Body      RecoveryAuthorizationBody `json:"body"`
-	Signature string                    `json:"signature"`
+	Body           RecoveryAuthorizationBody `json:"body"`
+	Signature      string                    `json:"signature"`
+	MLDSASignature string                    `json:"mldsa_signature,omitempty"`
 }
 
 // LoadedRecoveryAuthorization is a verified recovery authorization bound to
@@ -186,12 +188,25 @@ func LoadRecoveryAuthorization(
 	expectedTargetRosterHash string,
 	now time.Time,
 ) (*LoadedRecoveryAuthorization, error) {
+	return LoadRecoveryAuthorizationWithMLDSA(path, recoveryRootPublicKey, pinnedRecoveryRootFingerprint, expectedTargetRosterHash, now, "")
+}
+
+// LoadRecoveryAuthorizationWithMLDSA binds recovery to the intended roster and
+// the operator's independent partner pin.
+func LoadRecoveryAuthorizationWithMLDSA(
+	path string,
+	recoveryRootPublicKey []byte,
+	pinnedRecoveryRootFingerprint string,
+	expectedTargetRosterHash string,
+	now time.Time,
+	mldsaPin string,
+) (*LoadedRecoveryAuthorization, error) {
 	if expectedTargetRosterHash == "" {
 		return nil, ErrRecoveryTargetHashRequired
 	}
 	return loadRecoveryAuthorizationCore(
 		path, recoveryRootPublicKey, pinnedRecoveryRootFingerprint,
-		expectedTargetRosterHash, now)
+		expectedTargetRosterHash, now, mldsaPin)
 }
 
 // InspectRecoveryAuthorizationOffline is the offline-ceremony entry point. It
@@ -209,9 +224,21 @@ func InspectRecoveryAuthorizationOffline(
 	pinnedRecoveryRootFingerprint string,
 	now time.Time,
 ) (*LoadedRecoveryAuthorization, error) {
+	return InspectRecoveryAuthorizationOfflineWithMLDSA(path, recoveryRootPublicKey, pinnedRecoveryRootFingerprint, now, "")
+}
+
+// InspectRecoveryAuthorizationOfflineWithMLDSA supports operator ceremony
+// inspection with an independent partner pin and no target roster yet.
+func InspectRecoveryAuthorizationOfflineWithMLDSA(
+	path string,
+	recoveryRootPublicKey []byte,
+	pinnedRecoveryRootFingerprint string,
+	now time.Time,
+	mldsaPin string,
+) (*LoadedRecoveryAuthorization, error) {
 	return loadRecoveryAuthorizationCore(
 		path, recoveryRootPublicKey, pinnedRecoveryRootFingerprint,
-		"", now)
+		"", now, mldsaPin)
 }
 
 // loadRecoveryAuthorizationCore is the shared verification path. It is
@@ -225,6 +252,7 @@ func loadRecoveryAuthorizationCore(
 	pinnedRecoveryRootFingerprint string,
 	expectedTargetRosterHash string,
 	now time.Time,
+	mldsaPin string,
 ) (*LoadedRecoveryAuthorization, error) {
 	// Step 1: Read file from disk.
 	cleanPath := filepath.Clean(path)
@@ -302,6 +330,14 @@ func loadRecoveryAuthorizationCore(
 	}
 	if !contract.VerifyEd25519PureEdDSA(recoveryRootPublicKey, preimage, sigBytes) {
 		return nil, fmt.Errorf("%w", ErrRecoverySignatureInvalid)
+	}
+
+	partner, err := pqsig.ParseOptionalPublicKey(mldsaPin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: ML-DSA recovery pin: %w", ErrRecoveryFingerprintMismatch, err)
+	}
+	if err := verifyRootPartner(DomainRecoveryAuthorization, partner, preimage, envelope.MLDSASignature); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRecoverySignatureInvalid, err)
 	}
 
 	// Step 8: Compute the canonical fingerprint from the verified key

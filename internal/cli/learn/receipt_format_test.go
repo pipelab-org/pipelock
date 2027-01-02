@@ -62,13 +62,13 @@ func TestLearnReceiptWritesUseCeremonyLock(t *testing.T) {
 		return nil
 	}
 	out := filepath.Join(dir, "receipts.jsonl")
-	if err := withLegacyReceiptOutput("learn ratify", out, "", write); err == nil || called || !strings.Contains(err.Error(), "receipt ceremonies") {
+	if err := withPreparedLegacyReceiptOutput("learn ratify", out, "", nil, write); err == nil || called || !strings.Contains(err.Error(), "receipt ceremonies") {
 		t.Fatalf("write called=%t while ceremony held lock: %v", called, err)
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := withLegacyReceiptOutput("learn ratify", out, "", write); err != nil || !called {
+	if err := withPreparedLegacyReceiptOutput("learn ratify", out, "", nil, write); err != nil || !called {
 		t.Fatalf("ordinary legacy write called=%t: %v", called, err)
 	}
 }
@@ -179,7 +179,7 @@ func TestLearnReceiptOutputFormatAndLock(t *testing.T) {
 			if tc.missing {
 				err = withLegacyReceiptDirectory("learn ratify", dir, write)
 			} else {
-				err = withLegacyReceiptOutput("learn ratify", output, "", write)
+				err = withPreparedLegacyReceiptOutput("learn ratify", output, "", nil, write)
 			}
 			if tc.wantRefusal {
 				testreceipt.RequiresV3Refusal(t, err, "learn ratify", "learn lifecycle receipts")

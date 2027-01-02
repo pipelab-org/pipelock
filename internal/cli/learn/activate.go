@@ -23,6 +23,7 @@ import (
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	contractstore "github.com/luckyPipewrench/pipelock/internal/contract/store"
 	"github.com/luckyPipewrench/pipelock/internal/directorysync"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -38,6 +39,10 @@ type lifecycleFlags struct {
 	storeDir              string
 	rosterPath            string
 	rosterRootFingerprint string
+	mldsaRootPublicKey    string
+	legacyManifestHash    string
+	activationMLDSAKey    string
+	dualControlMLDSAKey   string
 	keystore              string
 	activationKey         string
 	dualControlFrom       string
@@ -62,10 +67,15 @@ type lifecycleContext struct {
 	roster        *signing.LoadedRoster
 	now           time.Time
 	policy        activation.Policy
-	activationKey privateKeySigner
-	dualKey       *privateKeySigner
+	activationKey approvalSigner
+	dualKey       *approvalSigner
 	receiptKey    privateKeySigner
 	receiptOut    string
+}
+
+type approvalSigner struct {
+	privateKeySigner
+	partner *pqsig.PrivateKey
 }
 
 func promoteCmd() *cobra.Command {
@@ -123,6 +133,10 @@ func addLifecycleFlags(cmd *cobra.Command, flags *lifecycleFlags) {
 	cmd.Flags().StringVar(&flags.storeDir, "contract-store", "", "existing active contract store directory (required, absolute)")
 	cmd.Flags().StringVar(&flags.rosterPath, "roster", "", "signed key roster path (required)")
 	cmd.Flags().StringVar(&flags.rosterRootFingerprint, "roster-root-fingerprint", "", "pinned roster-root fingerprint (required)")
+	cmd.Flags().StringVar(&flags.mldsaRootPublicKey, "mldsa-root-public-key", "", "independently pinned ML-DSA roster root public key in hex")
+	cmd.Flags().StringVar(&flags.legacyManifestHash, "legacy-manifest-hash", "", "last accepted classical manifest hash at ML-DSA cutover")
+	cmd.Flags().StringVar(&flags.activationMLDSAKey, "activation-mldsa-key", "", "ML-DSA partner key file for --activation-key")
+	cmd.Flags().StringVar(&flags.dualControlMLDSAKey, "dual-control-mldsa-key", "", "ML-DSA partner key file for --dual-control-from")
 	cmd.Flags().StringVar(&flags.keystore, "keystore", "", "keystore directory for activation and receipt signing")
 	cmd.Flags().StringVar(&flags.activationKey, "activation-key", "", "keystore key id for the primary activation signature (required)")
 	cmd.Flags().StringVar(&flags.dualControlFrom, "dual-control-from", "", "keystore key id for the second activation signature")
@@ -140,16 +154,18 @@ func addLifecycleFlags(cmd *cobra.Command, flags *lifecycleFlags) {
 }
 
 func runPromote(cmd *cobra.Command, flags lifecycleFlags) error {
-	return withLegacyReceiptOutput("learn promote", flags.receiptOut, filepath.Join(flags.storeDir, defaultLifecycleReceiptOut), func() error {
-		return runPromoteLegacy(cmd, flags)
+	var lc lifecycleContext
+	prepare := func() error {
+		var err error
+		lc, err = resolveLifecycle(flags)
+		return err
+	}
+	return withPreparedLegacyReceiptOutput("learn promote", flags.receiptOut, filepath.Join(flags.storeDir, defaultLifecycleReceiptOut), prepare, func() error {
+		return runPromoteLegacy(cmd, flags, lc)
 	})
 }
 
-func runPromoteLegacy(cmd *cobra.Command, flags lifecycleFlags) error {
-	lc, err := resolveLifecycle(flags)
-	if err != nil {
-		return err
-	}
+func runPromoteLegacy(cmd *cobra.Command, flags lifecycleFlags, lc lifecycleContext) error {
 	current, hasCurrent, err := latestAccepted(lc.store, lc.opts)
 	if err != nil {
 		return err
@@ -177,7 +193,7 @@ func runPromoteLegacy(cmd *cobra.Command, flags lifecycleFlags) error {
 	if err != nil {
 		return err
 	}
-	if err := activation.ValidateManifestDualControl(envelope.Signatures, lc.roster, lc.now, lc.policy); err != nil {
+	if err := activation.ValidateManifestDualControl(envelope, lc.roster, lc.now, lc.policy); err != nil {
 		return err
 	}
 	targetHash, err := contractstore.ActiveManifestHash(body)
@@ -225,16 +241,18 @@ func runPromoteLegacy(cmd *cobra.Command, flags lifecycleFlags) error {
 }
 
 func runRollback(cmd *cobra.Command, flags lifecycleFlags) error {
-	return withLegacyReceiptOutput("learn rollback", flags.receiptOut, filepath.Join(flags.storeDir, defaultLifecycleReceiptOut), func() error {
-		return runRollbackLegacy(cmd, flags)
+	var lc lifecycleContext
+	prepare := func() error {
+		var err error
+		lc, err = resolveLifecycle(flags)
+		return err
+	}
+	return withPreparedLegacyReceiptOutput("learn rollback", flags.receiptOut, filepath.Join(flags.storeDir, defaultLifecycleReceiptOut), prepare, func() error {
+		return runRollbackLegacy(cmd, flags, lc)
 	})
 }
 
-func runRollbackLegacy(cmd *cobra.Command, flags lifecycleFlags) error {
-	lc, err := resolveLifecycle(flags)
-	if err != nil {
-		return err
-	}
+func runRollbackLegacy(cmd *cobra.Command, flags lifecycleFlags, lc lifecycleContext) error {
 	current, hasCurrent, err := latestAccepted(lc.store, lc.opts)
 	if err != nil {
 		return err
@@ -265,7 +283,7 @@ func runRollbackLegacy(cmd *cobra.Command, flags lifecycleFlags) error {
 	if err != nil {
 		return err
 	}
-	if err := activation.ValidateManifestDualControl(envelope.Signatures, lc.roster, lc.now, lc.policy); err != nil {
+	if err := activation.ValidateManifestDualControl(envelope, lc.roster, lc.now, lc.policy); err != nil {
 		return err
 	}
 	authID := lifecycleID(flags.authorizationID, flags.deterministic, "rollback-authorization")
@@ -321,7 +339,10 @@ func resolveLifecycle(flags lifecycleFlags) (lifecycleContext, error) {
 	if err != nil {
 		return lifecycleContext{}, err
 	}
-	roster, err := signing.LoadRoster(flags.rosterPath, flags.rosterRootFingerprint)
+	if err := contractstore.ValidateLegacyManifestPin(flags.legacyManifestHash, flags.mldsaRootPublicKey); err != nil {
+		return lifecycleContext{}, err
+	}
+	roster, err := activation.LoadRoster(flags.rosterPath, flags.rosterRootFingerprint, flags.mldsaRootPublicKey)
 	if err != nil {
 		return lifecycleContext{}, fmt.Errorf("learn lifecycle: load roster: %w", err)
 	}
@@ -336,21 +357,18 @@ func resolveLifecycle(flags lifecycleFlags) (lifecycleContext, error) {
 	if err := activation.ValidateProductionAuthorityPool(roster, now, policy); err != nil {
 		return lifecycleContext{}, err
 	}
-	primary, err := loadLifecycleSigner(flags.keystore, flags.activationKey)
+	primary, err := loadApprovalSigner(flags.keystore, flags.activationKey, flags.activationMLDSAKey, roster, now)
 	if err != nil {
 		return lifecycleContext{}, err
 	}
-	if err := roster.AuthorizeSignerForPayload(string(contractreceipt.PayloadContractPromoteIntent), primary.KeyID(), now); err != nil {
-		return lifecycleContext{}, fmt.Errorf("learn lifecycle: activation signer %q: %w", primary.KeyID(), err)
+	var dual *approvalSigner
+	if flags.dualControlMLDSAKey != "" && flags.dualControlFrom == "" {
+		return lifecycleContext{}, fmt.Errorf("--dual-control-mldsa-key requires --dual-control-from")
 	}
-	var dual *privateKeySigner
 	if flags.dualControlFrom != "" {
-		secondary, secErr := loadLifecycleSigner(flags.keystore, flags.dualControlFrom)
+		secondary, secErr := loadApprovalSigner(flags.keystore, flags.dualControlFrom, flags.dualControlMLDSAKey, roster, now)
 		if secErr != nil {
 			return lifecycleContext{}, secErr
-		}
-		if authErr := roster.AuthorizeSignerForPayload(string(contractreceipt.PayloadContractPromoteIntent), secondary.KeyID(), now); authErr != nil {
-			return lifecycleContext{}, fmt.Errorf("learn lifecycle: activation signer %q: %w", secondary.KeyID(), authErr)
 		}
 		dual = &secondary
 		if !flags.production {
@@ -380,9 +398,17 @@ func resolveLifecycle(flags lifecycleFlags) (lifecycleContext, error) {
 		protected["the dual-control signing key"] = dual.keyID
 	}
 	outputs := map[string]string{"--receipt-out": receiptOut}
-	protectedFiles := cliutil.ExistingFileLabels("--roster", []string{flags.rosterPath})
-	protectedFiles["the active manifest"] = filepath.Join(storeDir, "active.json")
-	protectedFiles["the activation journal"] = filepath.Join(storeDir, ".activation_journal.jsonl")
+	protectedFiles := cliutil.ExistingFileLabels("signing input", []string{flags.rosterPath, flags.activationMLDSAKey, flags.dualControlMLDSAKey})
+	storeOutputs := map[string]string{
+		"the active manifest":    filepath.Join(storeDir, "active.json"),
+		"the activation journal": filepath.Join(storeDir, ".activation_journal.jsonl"),
+	}
+	if err := cliutil.RefuseOutputAliases(protectedFiles, storeOutputs); err != nil {
+		return lifecycleContext{}, err
+	}
+	for label, path := range storeOutputs {
+		protectedFiles[label] = path
+	}
 	if err := cliutil.RefuseOutputAliases(protectedFiles, outputs); err != nil {
 		return lifecycleContext{}, err
 	}
@@ -390,8 +416,11 @@ func resolveLifecycle(flags lifecycleFlags) (lifecycleContext, error) {
 		return lifecycleContext{}, err
 	}
 	return lifecycleContext{
-		store:         contractstore.New(storeDir),
-		opts:          contractstore.Options{Roster: roster, MinSignatures: activation.RequiredSignatures(policy), Now: func() time.Time { return now }},
+		store: contractstore.New(storeDir),
+		opts: contractstore.Options{
+			Roster: roster, MinSignatures: activation.RequiredSignatures(policy),
+			LegacyManifestHash: flags.legacyManifestHash, Now: func() time.Time { return now },
+		},
 		roster:        roster,
 		now:           now,
 		policy:        policy,
@@ -400,6 +429,52 @@ func resolveLifecycle(flags lifecycleFlags) (lifecycleContext, error) {
 		receiptKey:    receiptKey,
 		receiptOut:    receiptOut,
 	}, nil
+}
+
+func loadApprovalSigner(keystoreDir, keyID, partnerPath string, roster *signing.LoadedRoster, now time.Time) (approvalSigner, error) {
+	signer, err := loadLifecycleSigner(keystoreDir, keyID)
+	if err != nil {
+		return approvalSigner{}, err
+	}
+	return resolveApprovalSigner(signer, partnerPath, roster, now)
+}
+
+func resolveApprovalSigner(signer privateKeySigner, partnerPath string, roster *signing.LoadedRoster, now time.Time) (approvalSigner, error) {
+	key, err := roster.ResolveKey(signer.KeyID(), now)
+	if err != nil {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: activation signer %q: %w", signer.KeyID(), err)
+	}
+	purpose := signing.PurposeContractActivationSigning.String()
+	if key.KeyPurpose != purpose {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: activation signer %q lacks %s authority", signer.KeyID(), purpose)
+	}
+	// Check the keystore's key before anything is signed or written. learn forget
+	// has no later step that would verify its tombstone against the roster.
+	public, ok := signer.key.Public().(ed25519.PublicKey)
+	if !ok || !strings.EqualFold(hex.EncodeToString(public), key.PublicKeyHex) {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: Ed25519 key does not match the roster for signer %q", signer.KeyID())
+	}
+	if key.MLDSAPublicKeyHex == "" {
+		if partnerPath != "" {
+			return approvalSigner{}, fmt.Errorf("learn lifecycle: signer %q has no pinned ML-DSA partner", signer.KeyID())
+		}
+		return approvalSigner{privateKeySigner: signer}, nil
+	}
+	if partnerPath == "" {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: signer %q requires its pinned ML-DSA partner key file", signer.KeyID())
+	}
+	partner, err := pqsig.LoadKeyFile(partnerPath, purpose)
+	if err != nil {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: signer %q: %w", signer.KeyID(), err)
+	}
+	pin, err := pqsig.ParsePublicKey(key.MLDSAPublicKeyHex)
+	if err != nil {
+		return approvalSigner{}, err
+	}
+	if !pin.Equal(partner.PublicKey()) {
+		return approvalSigner{}, fmt.Errorf("learn lifecycle: ML-DSA key file does not match the roster for signer %q", signer.KeyID())
+	}
+	return approvalSigner{privateKeySigner: signer, partner: partner}, nil
 }
 
 func loadLifecycleSigner(keystoreDir, keyID string) (privateKeySigner, error) {
@@ -514,7 +589,7 @@ func activeManifestBody(selectors []contract.ManifestSelector, generation uint64
 }
 
 func signManifestEnvelope(body contract.ActiveManifest, lc lifecycleContext) (contract.ActiveManifestEnvelope, error) {
-	signers := []privateKeySigner{lc.activationKey}
+	signers := []approvalSigner{lc.activationKey}
 	if lc.dualKey != nil {
 		signers = append(signers, *lc.dualKey)
 	}
@@ -529,12 +604,20 @@ func signManifestEnvelope(body contract.ActiveManifest, lc lifecycleContext) (co
 			return contract.ActiveManifestEnvelope{}, err
 		}
 		sig := ed25519.Sign(signer.key, preimage)
+		var proof string
+		if signer.partner != nil {
+			proof, err = activation.DomainActiveManifest.Sign(signer.partner, preimage)
+			if err != nil {
+				return contract.ActiveManifestEnvelope{}, err
+			}
+		}
 		signatures = append(signatures, contract.ManifestSignature{
-			KeyID:      signer.KeyID(),
-			Principal:  key.Principal,
-			KeyPurpose: signing.PurposeContractActivationSigning.String(),
-			Algorithm:  "ed25519",
-			Signature:  "ed25519:" + hex.EncodeToString(sig),
+			KeyID:          signer.KeyID(),
+			Principal:      key.Principal,
+			KeyPurpose:     signing.PurposeContractActivationSigning.String(),
+			Algorithm:      "ed25519",
+			Signature:      "ed25519:" + hex.EncodeToString(sig),
+			MLDSASignature: proof,
 		})
 	}
 	return contract.ActiveManifestEnvelope{Body: body, Signatures: signatures}, nil
