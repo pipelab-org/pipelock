@@ -781,11 +781,12 @@ run_apply() {
   verify_remote_target_tag
   # Snapshot the remote floating alias BEFORE checking release-is-newest.sh so
   # any competing update that lands during the newest-release check causes the
-  # server-side --force-with-lease push to abort atomically.
+  # server-side --force-with-lease push (or the CURRENT fast path) to abort.
   inspect_floating_alias_git
+  local initial_alias_oid="$ALIAS_REF_OID"
 
-  if [ -n "$expected_oid" ] && [ "$ALIAS_REF_OID" != "$expected_oid" ]; then
-    die "refusing to move v${major}: remote OID '${ALIAS_REF_OID:-missing}' does not match --expected-oid '${expected_oid}'"
+  if [ -n "$expected_oid" ] && [ "$initial_alias_oid" != "$expected_oid" ]; then
+    die "refusing to move v${major}: remote OID '${initial_alias_oid:-missing}' does not match --expected-oid '${expected_oid}'"
   fi
 
   local newest
@@ -796,6 +797,10 @@ run_apply() {
   fi
 
   if [ "$ALIAS_STATE" = "CURRENT" ]; then
+    inspect_floating_alias_git
+    if [ "$ALIAS_STATE" != "CURRENT" ] || [ "$ALIAS_REF_OID" != "$initial_alias_oid" ]; then
+      die "refusing to report v${major} current: remote OID changed from '${initial_alias_oid}' to '${ALIAS_REF_OID:-missing}' (state=${ALIAS_STATE}) during newest-release check"
+    fi
     echo "Floating tag v${major} already points to ${tag} (${TARGET_COMMIT}); no change needed."
     return 0
   fi
@@ -814,7 +819,7 @@ run_apply() {
   fi
   # Disable tag following explicitly so a caller's push.followTags=true cannot
   # publish unrelated local annotated tags alongside refs/tags/v<major>.
-  git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"
+  git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${initial_alias_oid}"
   echo "Moved floating tag v${major} to ${tag} (${TARGET_COMMIT})"
 }
 

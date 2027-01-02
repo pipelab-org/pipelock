@@ -1294,7 +1294,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         push_lines = [line for line in helper_lines if line.startswith("git ") and " push " in line]
         self.assertEqual(
             push_lines,
-            ['git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"'],
+            ['git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${initial_alias_oid}"'],
         )
 
         digest_vars = {
@@ -1785,8 +1785,15 @@ esac
                     ).splitlines()
                     self.assertNotIn("refs/tags/v3.8.0", origin_tags)
                     self.assertIn("refs/tags/v3", origin_tags)
-                if race_update or race_during_newest:
+                if race_update or (race_during_newest and not already_current):
                     self.assertIn("stale info", res.stderr, res.stdout + res.stderr)
+                    self.assertEqual(subprocess.check_output(
+                        ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
+                    ).strip(), competing_oid)
+                if race_during_newest and already_current:
+                    self.assertIn("remote OID changed", res.stderr, res.stdout + res.stderr)
+                    self.assertNotIn("already points", res.stdout, res.stdout + res.stderr)
+                    self.assertFalse((work / "push.args").exists(), "CURRENT race abort must not invoke git push")
                     self.assertEqual(subprocess.check_output(
                         ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
                     ).strip(), competing_oid)
@@ -1822,6 +1829,10 @@ esac
         self.assertEqual(got, old)
         # R2 adjacent: Concurrent remote update during release-is-newest.sh is also rejected by the pre-snapshotted lease.
         code, got, old, _ = run_floating("v3.9.1", draft_newer, race_during_newest=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # R3-1: Concurrent remote update during release-is-newest.sh on the CURRENT fast path fails closed instead of reporting current.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, already_current=True, race_during_newest=True)
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         # F3: Pre-check --expected-oid mismatch fails closed before git push.
