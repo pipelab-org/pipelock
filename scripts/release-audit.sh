@@ -107,40 +107,118 @@ while IFS= read -r workflow; do
 	# actions/checkout without the flag piggy-back on the first step's
 	# setting and evade the audit.
 	#
-	# Step boundaries in GitHub Actions workflows are `-` list items
-	# under `steps:` whose first key is `uses:`, `name:`, `run:`, `id:`,
-	# `if:`, `with:`, `env:`, `continue-on-error:`, or `timeout-minutes:`.
-	# We walk each file, track whether the current step is a checkout,
-	# and emit the checkout line number when its step ends without
-	# persist-credentials: false.
-	missing_checkouts="$(awk '
-		# Track each step window independently of which key the step
-		# starts with. A step that begins with `- name: Checkout` and
-		# has `uses: actions/checkout` on a later indented line is
-		# still one step; scanning the whole window catches it.
+	# Only a real `uses:` key of a step counts, and only a
+	# `persist-credentials: false` directly under that step's `with:`.
+	# Text inside run scripts and other block scalars is data: it is
+	# neither a checkout nor proof that one is safe. This reads the block
+	# style these workflows use. It is not a YAML parser, so a shape it
+	# cannot place is reported instead of skipped.
+	missing_checkouts="$(LC_ALL=C awk '
+		# Read a line as structure: leading "- " entries, then a mapping key.
+		# Sets dash (column of the last dash, -1 if none), col (key column),
+		# key ("" if it is not a plain identifier) and value.
+		function parse(line,    body) {
+			match(line, /^ */)
+			indent = RLENGTH
+			body = substr(line, indent + 1)
+			col = indent
+			dash = -1
+			while (match(body, /^- +/)) {
+				dash = col
+				col += RLENGTH
+				body = substr(body, RLENGTH + 1)
+			}
+			key = ""
+			value = ""
+			if (match(body, /^[A-Za-z0-9_-]+:([ \t]|$)/)) {
+				key = body
+				sub(/:.*/, "", key)
+				value = body
+				sub(/^[^:]*:[ \t]*/, "", value)
+			}
+			# A block scalar holds every line indented past its parent: the
+			# key it belongs to, or the dash of a bare list entry.
+			scalar = -1
+			if (body ~ /^[^:#]+:[ \t]+([!&][^ \t]*[ \t]+)*[|>][-+0-9]*([ \t]+#.*)?[ \t]*$/) scalar = col
+			else if (dash >= 0 && body ~ /^([!&][^ \t]*[ \t]+)*[|>][-+0-9]*([ \t]+#.*)?[ \t]*$/) scalar = dash
+		}
 		function flush() {
 			if (in_step && is_checkout && !found_persist) {
 				printf "%s:%d\n", FILENAME, checkout_line
 			}
-			in_step = 0
-			is_checkout = 0
-			found_persist = 0
-			checkout_line = 0
+			in_step = is_checkout = found_persist = checkout_line = 0
+			in_with = 0
 		}
-		# A new step begins on any `- <key>:` list item under steps:.
-		/^[[:space:]]*-[[:space:]]+[A-Za-z_-]+:/ {
-			flush()
-			in_step = 1
+		function refuse(why) {
+			printf "%s:%d: %s\n", FILENAME, NR, why
 		}
-		in_step && /uses:[[:space:]]*actions\/checkout(@|[[:space:]]|$)/ {
-			is_checkout = 1
-			if (!checkout_line) checkout_line = NR
+		BEGIN { scalar = -1 }
+		{ sub(/\r$/, "") }
+		# YAML also breaks lines at these characters, so text after one
+		# could be a key this line-based reader would take for a comment.
+		/\r|\302\205|\342\200[\250\251]/ { refuse("unsupported line break character") }
+		/^[ \t]*$/ { next }
+		{
+			match($0, /^ */)
+			if (scalar >= 0 && RLENGTH > scalar) next
+			scalar = -1
 		}
-		in_step && /persist-credentials:[[:space:]]*false/ { found_persist = 1 }
+		/^[ \t]*#/ { next }
+		{
+			parse($0)
+			if (in_step && indent <= step_dash) flush()
+			if (!in_step && dash >= 0 && key != "") {
+				in_step = 1
+				step_dash = indent
+				step_col = col
+			}
+			at_step_key = in_step && col == step_col && (dash < 0 || indent == step_dash)
+
+			# An open quote can carry later lines that only look like keys.
+			if ((value ~ /^"/ && value !~ /^"([^"\\]|\\.)*"/) ||
+			    (value ~ /^\047/ && value !~ /^\047([^\047]|\047\047)*\047/)) {
+				refuse("unsupported multi-line quoted value")
+			}
+
+			literal = 0
+			if (at_step_key) {
+				in_with = 0
+				if (key == "") {
+					refuse("unsupported step key")
+				} else if (key == "uses") {
+					if (value !~ /^[A-Za-z0-9.]/) {
+						refuse("unsupported uses value")
+					} else if (tolower(value) ~ /^actions\/checkout([@\/ \t]|$)/) {
+						is_checkout = 1
+						checkout_line = NR
+					}
+					literal = 1
+				} else if (key == "with") {
+					in_with = (value == "" || value ~ /^#/)
+					with_col = -1
+				}
+			} else if (in_with) {
+				if (with_col < 0) with_col = col
+				if (col == with_col && dash < 0 && key == "persist-credentials" &&
+				    value ~ /^false([ \t]+#.*)?[ \t]*$/) {
+					found_persist = 1
+				}
+			}
+
+			# Any other mention must be the plain value of a step key, such as
+			# a name or a one-line run. Refuse shapes that could hide a step.
+			if (in_step && key != "" && key != "uses" && value !~ /^[[{&*!]/ &&
+			    (dash < 0 || at_step_key)) {
+				literal = 1
+			}
+			if (!literal && tolower($0) ~ /(^|[^A-Za-z0-9_.\/-])actions\/checkout([^A-Za-z0-9_.-]|$)/) {
+				refuse("unsupported actions/checkout reference")
+			}
+		}
 		END { flush() }
 	' "$workflow")"
 	if [[ -n "$missing_checkouts" ]]; then
-		fail "${workflow} has actions/checkout step(s) without persist-credentials: false:"
+		fail "${workflow} has actions/checkout step(s) without persist-credentials: false, or YAML this check cannot read:"
 		note "$missing_checkouts"
 	fi
 

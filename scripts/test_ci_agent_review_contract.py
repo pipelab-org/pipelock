@@ -175,6 +175,10 @@ class AgentReviewContractJobTest(unittest.TestCase):
             "mixed pins": caller.replace(uses, f"{target}@{other_sha(sha)} # main", 1),
             "mixed pin on a later call": caller + "  extra:\n" + f"{target}@{other_sha(sha)} # main\n",
             "step call": caller + "      - uses: actions/checkout@" + sha + "\n",
+            "other checkout pin": caller + "      uses: actions/checkout@" + other_sha(CHECKOUT.split("@", 1)[1]) + "\n",
+            "checkout comment": caller + "      uses: " + CHECKOUT + " # v7\n",
+            "setup-python pin": caller + "      uses: actions/setup-python@" + other_sha(sha) + "\n",
+            "unknown action": caller + "      uses: actions/upload-artifact@" + sha + "\n",
             "no call": caller.replace(uses + "\n", ""),
         }
         for name, mutated in mutations.items():
@@ -211,6 +215,7 @@ class AgentReviewContractJobTest(unittest.TestCase):
                 ("pinned", caller, "", 0, f"sha={sha}\n"),
                 ("repeated identical pins", caller + caller, "", 0, f"sha={sha}\n"),
                 ("mixed pins", mixed, "", 1, ""),
+                ("earlier template action pins", caller.replace(CHECKOUT, CHECKOUT.split("@")[0] + "@" + "a" * 40), "", 0, f"sha={sha}\n"),
                 ("legacy local caller", legacy, "", 0, ""),
                 ("missing caller", None, "", 0, ""),
                 ("read error", caller, "grep() { return 2; };\n", 1, ""),

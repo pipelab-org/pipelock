@@ -29,26 +29,13 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@d8e7b61417d0414521917bf72bb33bd37ff10fff # main
     with:
       progress_only: true
-  review:
-    needs: acknowledge
+  admit-reply:
     if: >-
       !cancelled() &&
       (
-      (github.event_name == 'issue_comment' &&
-      github.event.action == 'created' &&
-      github.actor == 'luckyPipewrench' &&
-      github.actor_id == '142104046' &&
-      github.run_attempt == '1' &&
-      github.triggering_actor == 'luckyPipewrench' &&
-      github.event.comment.user.login == 'luckyPipewrench' &&
-      github.event.comment.user.id == 142104046 &&
-      github.event.comment.user.type == 'User' &&
-      github.event.comment.author_association == 'MEMBER' &&
-      github.event.issue.pull_request &&
-      contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) ||
       (github.event_name == 'issue_comment' &&
       github.event.action == 'created' &&
       github.run_attempt == '1' &&
@@ -66,12 +53,162 @@ jobs:
       (startsWith(github.event.comment.body, '/ask') ||
       startsWith(github.event.comment.body, '/resolve')))
       )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      admitted: ${{ steps.reply-actor.outputs.admitted }}
+    steps:
+    - name: Resolve trusted shared source before checkout
+      id: reply-source
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        REVIEWER_CALL: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@d8e7b61417d0414521917bf72bb33bd37ff10fff # main
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        import re
+        import urllib.parse
+        import urllib.request
+
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                # A 302 can name a different host. urllib copies Authorization onto it.
+                return None
+
+
+        def main():
+            call = os.environ["REVIEWER_CALL"]
+            local = "./.github/workflows/" + "agent-review-reusable.yaml"
+            if call == local:
+                if os.environ["GITHUB_REPOSITORY"] != "pipelab-org/agent-review":
+                    raise ValueError("Local caller is only valid in pipelab-org/agent-review")
+                event = os.environ["GITHUB_EVENT_NAME"]
+                # issue_comment runs the workflow file from the default branch.
+                # GITHUB_WORKFLOW_SHA is that file's commit and can differ from the
+                # event SHA. pull_request_review_comment loads the merge workflow, so
+                # its workflow SHA is the merge commit and executable source stays the
+                # default branch. This step does not make a modified caller trusted;
+                # the later exact caller check still compares the loaded definition.
+                # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+                # https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
+                if event == "issue_comment":
+                    sha = os.environ["GITHUB_WORKFLOW_SHA"]
+                elif event == "pull_request_review_comment":
+                    sha = default_branch_sha()
+                else:
+                    raise ValueError("Unsupported reply event")
+            else:
+                match = re.fullmatch(
+                    r"pipelab-org/agent-review/\.github/workflows/agent-review-reusable\.yaml@([0-9a-f]{40})",
+                    call,
+                )
+                if not match:
+                    raise ValueError("Invalid pinned reviewer source")
+                sha = match.group(1)
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise ValueError("Invalid trusted source")
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                stream.write(f"reviewer_sha={sha}\n")
+
+
+        def default_branch_sha():
+            root = "https://api.github.com/repos/pipelab-org/agent-review"
+
+            def read(url):
+                if url != root and not url.startswith(root + "/"):
+                    raise ValueError("Untrusted source URL")
+                request = urllib.request.Request(url, headers={
+                    "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                    "Accept": "application/vnd.github+json"})
+                opener = urllib.request.build_opener(_NoRedirect)
+                with opener.open(request, timeout=30) as response:
+                    if response.geturl() != url:
+                        raise ValueError("Untrusted source redirect")
+                    return json.load(response)
+
+            branch = read(root)["default_branch"]
+            if not isinstance(branch, str) or not branch:
+                raise ValueError("Invalid default branch")
+            return read(root + "/commits/" + urllib.parse.quote(branch, safe=""))["sha"]
+
+
+        try:
+            main()
+        except Exception:
+            raise SystemExit("Trusted reply source unavailable; no repository code executed") from None
+        PY
+    - name: Check out immutable agent-review source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: pipelab-org/agent-review
+        ref: ${{ steps.reply-source.outputs.reviewer_sha }}
+        path: trusted-agent-review
+        persist-credentials: 'false'
+    - name: Set up the Python version the pinned dependencies were hashed for
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: Install pinned engine dependencies
+      run: pip install --require-hashes -r trusted-agent-review/.github/requirements-runtime.txt
+    - name: Admit reply actor before entering the per-PR queue
+      id: reply-actor
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
+      run: python trusted-agent-review/scripts/review_jobs.py admit-reply-queue
+  review:
+    needs: [acknowledge, admit-reply]
+    if: >-
+      !cancelled() &&
+      (
+      (github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      github.actor == 'luckyPipewrench' &&
+      github.actor_id == '142104046' &&
+      github.run_attempt == '1' &&
+      github.triggering_actor == 'luckyPipewrench' &&
+      github.event.comment.user.login == 'luckyPipewrench' &&
+      github.event.comment.user.id == 142104046 &&
+      github.event.comment.user.type == 'User' &&
+      github.event.comment.author_association == 'MEMBER' &&
+      github.event.issue.pull_request &&
+      contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) ||
+      (needs.admit-reply.result == 'success' &&
+      needs.admit-reply.outputs.admitted == 'true' &&
+      (
+      (github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      github.run_attempt == '1' &&
+      github.actor == github.event.comment.user.login &&
+      github.triggering_actor == github.actor &&
+      github.event.comment.user.type == 'User' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/ask')) ||
+      (github.event_name == 'pull_request_review_comment' &&
+      github.event.action == 'created' &&
+      github.run_attempt == '1' &&
+      github.actor == github.event.comment.user.login &&
+      github.triggering_actor == github.actor &&
+      github.event.comment.user.type == 'User' &&
+      (startsWith(github.event.comment.body, '/ask') ||
+      startsWith(github.event.comment.body, '/resolve')))
+      ))
+      )
     permissions:
       actions: read
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@d8e7b61417d0414521917bf72bb33bd37ff10fff # main
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANTHROPIC_API_KEY_2: ${{ secrets.ANTHROPIC_API_KEY_2 }}
@@ -100,7 +237,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@d8e7b61417d0414521917bf72bb33bd37ff10fff # main
     with:
       progress_only: true
       progress_cancelled: true
