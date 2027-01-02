@@ -12,9 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/mldsa"
+
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	contractstore "github.com/luckyPipewrench/pipelock/internal/contract/store"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -31,14 +35,16 @@ const (
 
 // Fixture holds a verified roster and signing keys for runtime loader tests.
 type Fixture struct {
-	root            string
-	rosterPath      string
-	rootFingerprint string
-	rootPriv        ed25519.PrivateKey
-	activationPub   ed25519.PublicKey
-	activationPriv  ed25519.PrivateKey
-	compilePub      ed25519.PublicKey
-	compilePriv     ed25519.PrivateKey
+	root              string
+	rosterPath        string
+	rootFingerprint   string
+	rootPriv          ed25519.PrivateKey
+	activationPub     ed25519.PublicKey
+	activationPriv    ed25519.PrivateKey
+	compilePub        ed25519.PublicKey
+	compilePriv       ed25519.PrivateKey
+	mldsaRootPin      string
+	activationPartner *pqsig.PrivateKey
 }
 
 // NewFixture creates a real roster rooted in a temporary keystore.
@@ -120,6 +126,50 @@ func NewFixture(t *testing.T) Fixture {
 	}
 }
 
+// WithMLDSA creates a dual-signed roster with a partner for the activation
+// signer. It leaves the classical roster available to cutover tests.
+func (f Fixture) WithMLDSA(t *testing.T) Fixture {
+	t.Helper()
+	roster, err := signing.LoadRoster(f.rosterPath, f.rootFingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPartner, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.activationPartner, err = mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mldsaRootPin = pqsig.EncodePublicKey(rootPartner.PublicKey())
+	roster.Body.Keys[0].MLDSAPublicKeyHex = f.mldsaRootPin
+	roster.Body.Keys[1].MLDSAPublicKeyHex = pqsig.EncodePublicKey(f.activationPartner.PublicKey())
+	preimage, err := roster.Body.SignablePreimage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := signing.DomainKeyRoster.Sign(rootPartner, preimage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(contract.RosterEnvelope{
+		Body: roster.Body, Signature: signaturePrefixEd25519 + hex.EncodeToString(ed25519.Sign(f.rootPriv, preimage)), MLDSASignature: proof,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rosterPath = filepath.Join(f.root, "roster-mldsa.json")
+	if err := os.WriteFile(f.rosterPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f Fixture) MLDSARootPin() string {
+	return f.mldsaRootPin
+}
+
 func (f Fixture) RosterPath() string {
 	return f.rosterPath
 }
@@ -149,6 +199,7 @@ type ActiveStoreOptions struct {
 	Generation         uint64
 	PriorHash          string
 	PreviousGeneration uint64
+	OmitMLDSAProof     bool
 	Environment        contract.Environment
 }
 
@@ -157,6 +208,9 @@ func WriteSignedActiveStore(t *testing.T, fixture Fixture, storeDir string, opts
 	st := contractstore.New(storeDir)
 	contractHash := putSignedContract(t, st, fixture, opts)
 	active := signedManifest(t, contractHash, opts.Generation, opts.PriorHash, opts.Environment, fixture, opts.Agent)
+	if opts.OmitMLDSAProof {
+		active.Signatures[0].MLDSASignature = ""
+	}
 	raw, err := json.Marshal(active)
 	if err != nil {
 		t.Fatalf("marshal active manifest: %v", err)
@@ -190,7 +244,7 @@ func WriteAcceptedActiveStore(t *testing.T, fixture Fixture, storeDir string, op
 	if err != nil {
 		t.Fatalf("marshal active manifest: %v", err)
 	}
-	loadedRoster, err := signing.LoadRoster(fixture.rosterPath, fixture.rootFingerprint)
+	loadedRoster, err := signing.LoadRosterWithMLDSA(fixture.rosterPath, fixture.rootFingerprint, fixture.mldsaRootPin)
 	if err != nil {
 		t.Fatalf("load roster: %v", err)
 	}
@@ -267,7 +321,7 @@ func putSignedContract(t *testing.T, st contractstore.Store, fixture Fixture, op
 	if err != nil {
 		t.Fatalf("marshal contract: %v", err)
 	}
-	loadedRoster, err := signing.LoadRoster(fixture.rosterPath, fixture.rootFingerprint)
+	loadedRoster, err := signing.LoadRosterWithMLDSA(fixture.rosterPath, fixture.rootFingerprint, fixture.mldsaRootPin)
 	if err != nil {
 		t.Fatalf("load roster: %v", err)
 	}
@@ -313,14 +367,22 @@ func signedManifest(t *testing.T, contractHash string, generation uint64, prior 
 	if err != nil {
 		t.Fatalf("manifest preimage: %v", err)
 	}
+	var proof string
+	if fixture.activationPartner != nil {
+		proof, err = activation.DomainActiveManifest.Sign(fixture.activationPartner, preimage)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	return contract.ActiveManifestEnvelope{
 		Body: body,
 		Signatures: []contract.ManifestSignature{{
-			KeyID:      keyIDActivationPrimary,
-			Principal:  "operator",
-			KeyPurpose: signing.PurposeContractActivationSigning.String(),
-			Algorithm:  "ed25519",
-			Signature:  signaturePrefixEd25519 + hex.EncodeToString(ed25519.Sign(fixture.activationPriv, preimage)),
+			KeyID:          keyIDActivationPrimary,
+			Principal:      "operator",
+			KeyPurpose:     signing.PurposeContractActivationSigning.String(),
+			Algorithm:      "ed25519",
+			Signature:      signaturePrefixEd25519 + hex.EncodeToString(ed25519.Sign(fixture.activationPriv, preimage)),
+			MLDSASignature: proof,
 		}},
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
@@ -250,7 +251,16 @@ func resolvePurpose(cfg *config.Config, purpose domsigning.KeyPurpose) keyStatus
 		return finishPublicKeyList(item, rulesTrustedPublicKeys(cfg),
 			"no rules.trusted_keys configured; the official bundle public key ships with releases")
 
-	case domsigning.PurposeRosterRoot, domsigning.PurposeRecoveryRoot:
+	case domsigning.PurposeRosterRoot:
+		if cfg.LearnLock.Enabled && rosterReference(cfg) == (rosterRef{}) {
+			lock := cfg.LearnLock
+			item.SourceKind = sourceRoster
+			item.Source = "learn_lock.roster_path and pinned roster roots"
+			item = finishRosterRef(item, rosterRef{path: lock.RosterPath, fingerprint: lock.PinnedRootFingerprint})
+			return finishLearnLockRoster(item, lock)
+		}
+		fallthrough
+	case domsigning.PurposeRecoveryRoot:
 		// Deployment-local trust roots: PUBLIC keys pinned in the roster,
 		// chained from a pinned root fingerprint. Followers only verify.
 		item.SourceKind = sourceRoster
@@ -291,7 +301,10 @@ func resolvePurpose(cfg *config.Config, purpose domsigning.KeyPurpose) keyStatus
 		item.SourceKind = sourceDeploymentFile
 		item.Source = "key file from 'pipelock signing key generate --purpose " + purpose.String() + " --out <path>'"
 		item.Status = statusInfo
-		item.Note = "operator-chosen path; not discoverable from config. Public half is pinned in the trust roster."
+		item.Note = "operator-chosen private key path; availability is unknown."
+		if purpose == domsigning.PurposeContractActivationSigning && cfg.LearnLock.Enabled {
+			item = finishLearnLockRoster(item, cfg.LearnLock)
+		}
 		return item
 
 	case domsigning.PurposeFleetReportSigning:
@@ -427,6 +440,18 @@ func finishPublicKeyList(item keyStatusItem, keys []ed25519.PublicKey, absentNot
 	item.Status = statusOK
 	if len(keys) > 1 {
 		item.Note = fmt.Sprintf("%d trusted public keys configured (showing first fingerprint)", len(keys))
+	}
+	return item
+}
+
+func finishLearnLockRoster(item keyStatusItem, lock config.LearnLock) keyStatusItem {
+	if _, err := activation.LoadRoster(lock.RosterPath, lock.PinnedRootFingerprint, lock.PinnedRootMLDSAPublicKey); err != nil {
+		item.Status = statusFail
+		item.Note = appendNote(item.Note, "learn_lock roster verification failed: "+err.Error())
+	} else if lock.PinnedRootMLDSAPublicKey != "" {
+		item.Note = appendNote(item.Note, "learn_lock roster verified against both roots. Signers with a pinned ML-DSA partner need both keys")
+	} else {
+		item.Note = appendNote(item.Note, "learn_lock roster verified against the pinned Ed25519 root")
 	}
 	return item
 }

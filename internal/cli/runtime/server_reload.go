@@ -339,6 +339,9 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		if oldCfg.LearnLock != newCfg.LearnLock {
 			attemptedHash := newCfg.Hash()
 			_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: learn_lock settings changed — contract loader trust and watcher require restart, ignoring")
+			if oldCfg.LearnLock.PinnedRootMLDSAPublicKey != newCfg.LearnLock.PinnedRootMLDSAPublicKey {
+				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: learn_lock ML-DSA roster root pin change ignored; the running pin stays in effect")
+			}
 			s.logger.LogConfigReload("ignored", "learn_lock settings restart-only", attemptedHash)
 			attempt.restart = append(attempt.restart, "learn_lock")
 			newCfg.LearnLock = oldCfg.LearnLock

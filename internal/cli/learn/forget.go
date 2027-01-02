@@ -27,17 +27,21 @@ import (
 const localErasureTombstone = "local_erasure_tombstone"
 
 type forgetFlags struct {
-	candidatePath   string
-	ruleID          string
-	reason          string
-	outPath         string
-	tombstoneDir    string
-	receiptOut      string
-	keystore        string
-	compileKeyAgent string
-	activationKey   string
-	deterministic   bool
-	receiptSync     lifecycleReceiptSync
+	candidatePath         string
+	ruleID                string
+	reason                string
+	outPath               string
+	tombstoneDir          string
+	receiptOut            string
+	keystore              string
+	compileKeyAgent       string
+	activationKey         string
+	rosterPath            string
+	rosterRootFingerprint string
+	mldsaRootPublicKey    string
+	activationMLDSAKey    string
+	deterministic         bool
+	receiptSync           lifecycleReceiptSync
 }
 
 func forgetCmd() *cobra.Command {
@@ -65,6 +69,10 @@ candidate artifact plus tombstone-index evidence for local private erasure.`,
 	cmd.Flags().StringVar(&flags.keystore, "keystore", "", "keystore directory for compile and activation signing")
 	cmd.Flags().StringVar(&flags.compileKeyAgent, "compile-key-agent", "", "keystore agent name for contract re-signing; defaults to candidate signer")
 	cmd.Flags().StringVar(&flags.activationKey, "activation-key", "", "keystore key id for redaction authorization signing")
+	cmd.Flags().StringVar(&flags.rosterPath, "roster", "", "signed key roster for tombstone authorization")
+	cmd.Flags().StringVar(&flags.rosterRootFingerprint, "roster-root-fingerprint", "", "pinned roster-root fingerprint")
+	cmd.Flags().StringVar(&flags.mldsaRootPublicKey, "mldsa-root-public-key", "", "independently pinned ML-DSA roster root public key in hex")
+	cmd.Flags().StringVar(&flags.activationMLDSAKey, "activation-mldsa-key", "", "ML-DSA partner key file for --activation-key")
 	cmd.Flags().BoolVar(&flags.deterministic, "deterministic", false, "use deterministic timestamps, ids, and signing keys for tests")
 	_ = cmd.MarkFlagRequired("candidate")
 	_ = cmd.MarkFlagRequired("rule-id")
@@ -73,16 +81,32 @@ candidate artifact plus tombstone-index evidence for local private erasure.`,
 }
 
 func runForget(cmd *cobra.Command, flags forgetFlags) error {
+	var approval approvalSigner
+	var prepare func() error
+	if flags.rosterPath != "" || flags.rosterRootFingerprint != "" || flags.mldsaRootPublicKey != "" || flags.activationMLDSAKey != "" {
+		prepare = func() error {
+			roster, err := activation.LoadRoster(flags.rosterPath, flags.rosterRootFingerprint, flags.mldsaRootPublicKey)
+			if err != nil {
+				return fmt.Errorf("learn forget: load roster: %w", err)
+			}
+			signer, err := resolveForgetActivationSigner(flags)
+			if err != nil {
+				return err
+			}
+			approval, err = resolveApprovalSigner(signer, flags.activationMLDSAKey, roster, ratifyNow(flags.deterministic))
+			return err
+		}
+	}
 	output := flags.outPath
 	if output == "" {
 		output = flags.candidatePath
 	}
-	return withLegacyReceiptOutput("learn forget", flags.receiptOut, filepath.Join(filepath.Dir(output), "redaction-receipts.jsonl"), func() error {
-		return runForgetLegacy(cmd, flags)
+	return withPreparedLegacyReceiptOutput("learn forget", flags.receiptOut, filepath.Join(filepath.Dir(output), "redaction-receipts.jsonl"), prepare, func() error {
+		return runForgetLegacy(cmd, flags, approval)
 	})
 }
 
-func runForgetLegacy(cmd *cobra.Command, flags forgetFlags) error {
+func runForgetLegacy(cmd *cobra.Command, flags forgetFlags, activationSigner approvalSigner) error {
 	if strings.TrimSpace(flags.ruleID) == "" {
 		return fmt.Errorf("%w: --rule-id is required", ErrRuleNotFound)
 	}
@@ -108,9 +132,12 @@ func runForgetLegacy(cmd *cobra.Command, flags forgetFlags) error {
 	if err != nil {
 		return err
 	}
-	activationSigner, err := resolveForgetActivationSigner(flags)
-	if err != nil {
-		return err
+	if activationSigner.keyID == "" {
+		signer, err := resolveForgetActivationSigner(flags)
+		if err != nil {
+			return err
+		}
+		activationSigner = approvalSigner{privateKeySigner: signer}
 	}
 	env.Body.PriorContractHash = priorHash
 	if err := signContractEnvelope(&env, compileSigner); err != nil {
@@ -147,9 +174,9 @@ func runForgetLegacy(cmd *cobra.Command, flags forgetFlags) error {
 	// dest is a new forgotten artifact by design. Refuse any of these
 	// outputs naming the loaded candidate so the original is not replaced
 	// by a receipt, a tombstone, or an in-place --out.
-	if err := cliutil.RefuseOutputAliases(map[string]string{
-		loadedCandidateLabel: clean,
-	}, outputs); err != nil {
+	protected := cliutil.ExistingFileLabels("signing input", []string{flags.rosterPath, flags.activationMLDSAKey})
+	protected[loadedCandidateLabel] = clean
+	if err := cliutil.RefuseOutputAliases(protected, outputs); err != nil {
 		return err
 	}
 	if !flags.deterministic {
@@ -272,7 +299,7 @@ func forgetAuthorizationID(deterministic bool) string {
 	return id.String()
 }
 
-func signTombstone(body contract.Tombstone, signer privateKeySigner) (contract.TombstoneEnvelope, string, error) {
+func signTombstone(body contract.Tombstone, signer approvalSigner) (contract.TombstoneEnvelope, string, error) {
 	if err := body.Validate(); err != nil {
 		return contract.TombstoneEnvelope{}, "", err
 	}
@@ -285,6 +312,12 @@ func signTombstone(body contract.Tombstone, signer privateKeySigner) (contract.T
 		return contract.TombstoneEnvelope{}, "", err
 	}
 	env := contract.TombstoneEnvelope{Body: body, Signature: "ed25519:" + hex.EncodeToString(sig)}
+	if signer.partner != nil {
+		env.MLDSASignature, err = activation.DomainTombstone.Sign(signer.partner, preimage)
+		if err != nil {
+			return contract.TombstoneEnvelope{}, "", err
+		}
+	}
 	hash, err := tombstoneHash(env)
 	if err != nil {
 		return contract.TombstoneEnvelope{}, "", err

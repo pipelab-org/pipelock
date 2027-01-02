@@ -85,7 +85,7 @@ func ValidateProductionAuthorityPool(roster *signing.LoadedRoster, now time.Time
 	if required <= 0 {
 		required = defaultProductionAuthorities
 	}
-	principals := map[string]struct{}{}
+	var authorities []contract.KeyInfo
 	for _, key := range roster.Body.Keys {
 		if key.KeyPurpose != signing.PurposeContractActivationSigning.String() {
 			continue
@@ -94,10 +94,10 @@ func ValidateProductionAuthorityPool(roster *signing.LoadedRoster, now time.Time
 		if err != nil || resolved.Principal == "" {
 			continue
 		}
-		principals[resolved.Principal] = struct{}{}
+		authorities = append(authorities, resolved)
 	}
-	if len(principals) < required {
-		return fmt.Errorf("%w: got %d active principals, want %d", ErrProductionAuthorityPool, len(principals), required)
+	if count := DistinctAuthorities(authorities); count < required {
+		return fmt.Errorf("%w: got %d active principals with distinct keys, want %d", ErrProductionAuthorityPool, count, required)
 	}
 	return nil
 }
@@ -106,7 +106,7 @@ func ValidateProductionAuthorityPool(roster *signing.LoadedRoster, now time.Time
 // distinct active activation authorities for the requested lifecycle policy.
 // Cryptographic verification remains in the store package; this helper checks
 // the production operator-count invariant before a swap is attempted.
-func ValidateManifestDualControl(signatures []contract.ManifestSignature, roster *signing.LoadedRoster, now time.Time, policy Policy) error {
+func ValidateManifestDualControl(envelope contract.ActiveManifestEnvelope, roster *signing.LoadedRoster, now time.Time, policy Policy) error {
 	if roster == nil {
 		return ErrRosterRequired
 	}
@@ -114,9 +114,13 @@ func ValidateManifestDualControl(signatures []contract.ManifestSignature, roster
 		return err
 	}
 	required := RequiredSignatures(policy)
+	preimage, err := envelope.Body.SignablePreimage()
+	if err != nil {
+		return err
+	}
 	seenKeys := map[string]struct{}{}
-	seenPrincipals := map[string]struct{}{}
-	for _, sig := range signatures {
+	var authorities []contract.KeyInfo
+	for _, sig := range envelope.Signatures {
 		if sig.KeyPurpose != signing.PurposeContractActivationSigning.String() {
 			continue
 		}
@@ -127,17 +131,17 @@ func ValidateManifestDualControl(signatures []contract.ManifestSignature, roster
 		if sig.Principal != "" && sig.Principal != key.Principal {
 			continue
 		}
-		if _, dup := seenKeys[sig.KeyID]; dup {
-			continue
+		if err := VerifyPartner(DomainActiveManifest, key, preimage, sig.MLDSASignature); err != nil {
+			return fmt.Errorf("%w: %w", ErrDualControl, err)
 		}
-		if _, dup := seenPrincipals[key.Principal]; dup {
-			continue
+		if _, dup := seenKeys[sig.KeyID]; dup && key.MLDSAPublicKeyHex != "" {
+			return fmt.Errorf("%w: duplicate activation signer %q", ErrDualControl, sig.KeyID)
 		}
 		seenKeys[sig.KeyID] = struct{}{}
-		seenPrincipals[key.Principal] = struct{}{}
+		authorities = append(authorities, key)
 	}
-	if len(seenPrincipals) < required {
-		return fmt.Errorf("%w: got %d distinct activation principals, want %d", ErrDualControl, len(seenPrincipals), required)
+	if count := DistinctAuthorities(authorities); count < required {
+		return fmt.Errorf("%w: got %d distinct activation authorities, want %d", ErrDualControl, count, required)
 	}
 	return nil
 }

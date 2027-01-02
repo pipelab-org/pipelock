@@ -13,11 +13,16 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
-func withLegacyReceiptOutput(command, output, fallback string, write func() error) error {
+func withPreparedLegacyReceiptOutput(command, output, fallback string, prepare, write func() error) error {
 	if output == "" {
 		output = fallback
 	}
 	if !filepath.IsAbs(output) {
+		if prepare != nil {
+			if err := prepare(); err != nil {
+				return err
+			}
+		}
 		return write()
 	}
 	const reader = "learn lifecycle receipts"
@@ -30,7 +35,7 @@ func withLegacyReceiptOutput(command, output, fallback string, write func() erro
 			return err
 		}
 	}
-	return withLegacyReceiptDirectory(command, filepath.Dir(output), func() error {
+	return withPreparedLegacyReceiptDirectory(command, filepath.Dir(output), prepare, func() error {
 		if err := receiptinput.Refuse(output, command, reader); errors.Is(err, receiptinput.ErrUnsupported) {
 			return receiptinput.UnsupportedDirectory(command, reader)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -41,12 +46,23 @@ func withLegacyReceiptOutput(command, output, fallback string, write func() erro
 }
 
 func withLegacyReceiptDirectory(command, dir string, write func() error) error {
+	return withPreparedLegacyReceiptDirectory(command, dir, nil, write)
+}
+
+func withPreparedLegacyReceiptDirectory(command, dir string, prepare, write func() error) error {
 	const reader = "learn lifecycle receipts"
 	check := func() error { return receiptinput.RefuseTree(dir, command, reader) }
-	if err := check(); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
+	checkErr := check()
+	missing := errors.Is(checkErr, os.ErrNotExist)
+	if checkErr != nil && !missing {
+		return checkErr
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
 			return err
 		}
+	}
+	if missing {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}

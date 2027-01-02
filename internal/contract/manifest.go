@@ -72,11 +72,12 @@ type ManifestSelector struct {
 
 // ManifestSignature is one entry in the dual-control signers array.
 type ManifestSignature struct {
-	KeyID      string `json:"key_id"`
-	Principal  string `json:"principal"`
-	KeyPurpose string `json:"key_purpose"`
-	Algorithm  string `json:"algorithm"`
-	Signature  string `json:"signature"`
+	KeyID          string `json:"key_id"`
+	Principal      string `json:"principal"`
+	KeyPurpose     string `json:"key_purpose"`
+	Algorithm      string `json:"algorithm"`
+	Signature      string `json:"signature"`
+	MLDSASignature string `json:"mldsa_signature,omitempty"`
 }
 
 // ActiveManifestEnvelope wraps body + detached signatures.

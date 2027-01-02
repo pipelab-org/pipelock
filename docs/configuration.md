@@ -4540,7 +4540,7 @@ learn_lock:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `enabled` | `false` | Enable the live-lock runtime. When false, the proxy ignores any active manifest and runs as scanner-only. When true, every other field below is required; partial config is rejected at startup so a half-wired lock never silently downgrades. |
+| `enabled` | `false` | Enable the live-lock runtime. When false, the proxy ignores any active manifest and runs as scanner-only. When true, the store, roster, environment and Ed25519 root pin are required. A dual roster also requires its independent ML-DSA root pin. |
 | `mode` | `shadow` (when `enabled` is true) | Gate semantics: `live` enforces (block on contract deny), `shadow` evaluates and emits drift but never blocks, `capture` is silent. Empty values use `shadow`; unknown values are rejected so a misspelled lock mode cannot silently change enforcement. |
 | `store_dir` | `""` | Absolute path to the active-manifest store (the directory containing `active.json` plus the `history/` chain). Required when `enabled` is true. The runtime watches this directory (fsnotify) in both `pipelock run` and `pipelock mcp proxy`, so a promoted manifest applies live without a restart or config reload. A rejected or unreadable promotion is logged and the previous manifest stays in force. Loading is fail-closed. A loader that already holds a manifest recovers a skipped promotion on reload by walking the accepted-history chain; a fresh start reads and validates `active.json` directly. |
 | `roster_path` | `""` | Absolute path to the deployment-level roster JSON file naming which signing keys are authorised for which purposes. Required when `enabled` is true. The roster's root fingerprint must match `pinned_root_fingerprint`. |
@@ -4548,13 +4548,15 @@ learn_lock:
 | `environment.tenant` | `""` | Tenant scope for contract activation. Required key when `enabled` is true; explicit empty string means intentionally unscoped tenant. |
 | `environment.deployment_id` | `""` | Deployment scope identifier. Required key when `enabled` is true; explicit empty string means intentionally unscoped deployment axis. |
 | `pinned_root_fingerprint` | `""` | Canonical sha256 fingerprint of the trust roster root key: literal `sha256:` prefix followed by 64 lowercase hex characters. Active manifests must chain to a roster signed by this root; mismatch fails closed at load. Required when `enabled` is true. |
-| `minimum_signatures` | `1` | Minimum number of valid manifest signatures the loader accepts. Higher values require dual control on promotes. Defaults to `1` when `0` or negative. |
+| `pinned_root_mldsa_public_key` | `""` | Independently trusted ML-DSA-87 roster root public key in raw hex. Required when the roster names ML-DSA partners. A paired activation signer must provide both signatures. |
+| `legacy_manifest_hash` | `""` | During migration, pin the last accepted classical manifest by its canonical `sha256:<64 lowercase hex>` hash. Requires the ML-DSA root pin. See the [upgrade order](guides/learn-and-lock.md#activate-with-ed25519-and-ml-dsa-87). |
+| `minimum_signatures` | `1` | Minimum number of distinct authorities the loader accepts. A signer with both proofs counts once. Shared principals and shared keys count once. An omitted or zero value uses `1`. |
 
 The `environment` block is a required nested mapping with all three keys present. The store compares the manifest's environment tuple against the loader's tuple by exact byte-equality, so a production cluster cannot accidentally enforce a staging contract and a multi-tenant deployment cannot enforce another tenant's contract. The old string form (`environment: production`) is rejected at config load with a migration error pointing at the nested form.
 
 Mode resolution: `EffectiveMode()` reads the field above, returning `live`, `shadow`, or `capture`; any other value resolves to `shadow`. This means a typo in `mode` does not silently enable enforcement.
 
-Restart vs reload: every `learn_lock` setting, including `mode` and `minimum_signatures`, requires a process restart to change. A `pipelock run` config reload that changes the block logs a warning and keeps the previous settings. A reload still rebuilds the contract loader from the running settings and moves the manifest watcher onto the new loader. This is separate from picking up a promoted manifest, which needs neither a restart nor a reload because the store is watched.
+Restart vs reload: every `learn_lock` setting, including `mode` and `minimum_signatures`, requires a process restart to change. A `pipelock run` config reload that changes the block logs a warning and keeps the previous settings. A reload rebuilds a classical loader from the running settings. A loader with an ML-DSA root pin keeps the roster and watcher it loaded at startup. Restart to load a replacement dual roster. This is separate from picking up a promoted manifest, which needs neither a restart nor a reload because the store is watched.
 
 ## Health Watchdog
 
@@ -5382,7 +5384,7 @@ Two commands compose the trust topology:
 
 - `pipelock signing key generate --purpose <purpose> --out <path>` writes a new Ed25519 keypair to a 0o600 JSON file with explicit purpose binding. Purposes cover deployment-level trust (root, activation, recovery, receipt, rules) and Conductor control-plane purpose strings; run `pipelock signing key generate --help` for the authoritative list and reserved-purpose notes. Conductor rollback, remote-kill, and trust-root-rotation are threshold key types — generate one key per approver and never deploy a single-signer authority.
 - `pipelock signing receipt-rotation endorse --chain DIR --prior-key-file OLD --new-key-file NEW --root-key ROOT --out FILE` creates an old-key-signed successor authorization only after the pinned receipt chain verifies and ends in a signed clean-shutdown seal. It holds a cross-process ceremony lock through publication, using a persistent lock file on Windows, and fails closed on platforms without that locking support. It needs hard-link support for atomic create-only output. It does not replace keys or manage the Pipelock process.
-- `pipelock signing roster build --root <root.json> --include id=,key=,purpose=,...` composes a signed `RosterEnvelope` from the root key plus a list of public-key includes. The output JSON is what `learn_lock.roster_path` consumes and what `pipelock signing roster verify` accepts.
+- `pipelock signing roster build --root <root.json> --include id=,key=,purpose=,...` composes a signed `RosterEnvelope` from the root key plus a list of public-key includes. The output JSON is what `learn_lock.roster_path` consumes and what `pipelock signing roster verify` accepts. For a dual roster, set `pinned_root_mldsa_public_key` in the config and use `--mldsa-root-public-key` with the roster and lifecycle commands.
 
 End-to-end example:
 

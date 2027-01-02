@@ -105,7 +105,7 @@ func runRatify(cmd *cobra.Command, flags ratifyFlags) error {
 	if output == "" {
 		output = flags.candidatePath
 	}
-	return withLegacyReceiptOutput("learn ratify", flags.receiptOut, filepath.Join(filepath.Dir(output), "ratification-receipts.jsonl"), func() error {
+	return withPreparedLegacyReceiptOutput("learn ratify", flags.receiptOut, filepath.Join(filepath.Dir(output), "ratification-receipts.jsonl"), nil, func() error {
 		return runRatifyLegacy(cmd, flags)
 	})
 }

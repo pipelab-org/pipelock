@@ -51,8 +51,9 @@ type Tombstone struct {
 
 // TombstoneEnvelope wraps a Tombstone body with its detached signature.
 type TombstoneEnvelope struct {
-	Body      Tombstone `json:"body"`
-	Signature string    `json:"signature"`
+	Body           Tombstone `json:"body"`
+	Signature      string    `json:"signature"`
+	MLDSASignature string    `json:"mldsa_signature,omitempty"`
 }
 
 // NewTombstone constructs a Tombstone with required defaults applied:

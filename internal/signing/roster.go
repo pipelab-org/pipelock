@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // Sentinel errors for roster loading and key resolution.
@@ -78,6 +79,12 @@ type LoadedRoster struct {
 //
 // On success returns *LoadedRoster bound to the pinned fingerprint.
 func LoadRoster(path string, pinnedRootFingerprint string) (*LoadedRoster, error) {
+	return LoadRosterWithMLDSA(path, pinnedRootFingerprint, "")
+}
+
+// LoadRosterWithMLDSA additionally checks the roster against an independently
+// supplied ML-DSA root public key. A roster carrying partners requires the pin.
+func LoadRosterWithMLDSA(path, pinnedRootFingerprint, mldsaRootPin string) (*LoadedRoster, error) {
 	// Step 1: Read file from disk.
 	cleanPath := filepath.Clean(path)
 	raw, err := os.ReadFile(cleanPath)
@@ -113,6 +120,9 @@ func LoadRoster(path string, pinnedRootFingerprint string) (*LoadedRoster, error
 	// 32-byte ed25519 public key.
 	if valErr := validateKeyInfos(envelope.Body.Keys); valErr != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRosterInvalid, valErr)
+	}
+	if valErr := ValidateRosterPartnerAliases(envelope.Body); valErr != nil {
+		return nil, valErr
 	}
 
 	// Step 4: Validate signature format.
@@ -154,6 +164,28 @@ func LoadRoster(path string, pinnedRootFingerprint string) (*LoadedRoster, error
 	}
 	if !contract.VerifyEd25519PureEdDSA(rootPubBytes, preimage, sigBytes) {
 		return nil, fmt.Errorf("%w", ErrRosterSignatureInvalid)
+	}
+
+	partner, err := pqsig.ParseOptionalPublicKey(mldsaRootPin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: ML-DSA root pin: %w", ErrRosterRootFingerprintMismatch, err)
+	}
+	rootPartner, err := pqsig.ParseOptionalPublicKey(rootKey.MLDSAPublicKeyHex)
+	if err != nil {
+		return nil, fmt.Errorf("%w: roster root ML-DSA key: %w", ErrRosterRootFingerprintMismatch, err)
+	}
+	if partner != nil && (rootPartner == nil || !rootPartner.Equal(partner)) {
+		return nil, fmt.Errorf("%w: roster root does not match the ML-DSA pin", ErrRosterRootFingerprintMismatch)
+	}
+	if partner == nil {
+		for _, key := range envelope.Body.Keys {
+			if key.MLDSAPublicKeyHex != "" {
+				return nil, fmt.Errorf("%w: roster with ML-DSA keys requires an independent ML-DSA root pin", ErrRosterSignatureInvalid)
+			}
+		}
+	}
+	if err := verifyRootPartner(DomainKeyRoster, partner, preimage, envelope.MLDSASignature); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRosterSignatureInvalid, err)
 	}
 
 	return &LoadedRoster{
@@ -214,6 +246,33 @@ func validateKeyInfos(keys []contract.KeyInfo) error {
 		if len(pub) != ed25519.PublicKeySize {
 			return fmt.Errorf("%w: key_id=%q got %d bytes, want %d",
 				ErrRosterKeyMissingPublicKey, k.KeyID, len(pub), ed25519.PublicKeySize)
+		}
+		if _, err := pqsig.ParseOptionalPublicKey(k.MLDSAPublicKeyHex); err != nil {
+			return fmt.Errorf("%w: key_id=%q ML-DSA partner: %w", ErrRosterKeyMissingPublicKey, k.KeyID, err)
+		}
+	}
+	return nil
+}
+
+// ValidateRosterPartnerAliases rejects active roster entries that alias an
+// Ed25519 key already paired with an ML-DSA partner for the same key purpose.
+func ValidateRosterPartnerAliases(roster contract.KeyRoster) error {
+	type keyIdentity struct {
+		purpose string
+		ed25519 string
+	}
+	paired := make(map[keyIdentity]struct{})
+	for _, key := range roster.Keys {
+		if key.MLDSAPublicKeyHex != "" {
+			paired[keyIdentity{purpose: key.KeyPurpose, ed25519: strings.ToLower(key.PublicKeyHex)}] = struct{}{}
+		}
+	}
+	for _, key := range roster.Keys {
+		if key.Status != contract.KeyStatusActive || key.MLDSAPublicKeyHex != "" {
+			continue
+		}
+		if _, known := paired[keyIdentity{purpose: key.KeyPurpose, ed25519: strings.ToLower(key.PublicKeyHex)}]; known {
+			return fmt.Errorf("%w: signer %q aliases an Ed25519 key that requires an ML-DSA partner", ErrRosterInvalid, key.KeyID)
 		}
 	}
 	return nil

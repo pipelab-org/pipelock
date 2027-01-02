@@ -34,13 +34,14 @@ const schemaVersionKeyRoster = 1
 
 // KeyInfo describes a single key entry in a KeyRoster.
 type KeyInfo struct {
-	KeyID        string  `json:"key_id"`
-	KeyPurpose   string  `json:"key_purpose"`
-	PublicKeyHex string  `json:"public_key_hex"`
-	ValidFrom    string  `json:"valid_from"`
-	ValidUntil   *string `json:"valid_until"` // null = no expiry
-	Status       string  `json:"status"`
-	Principal    string  `json:"principal,omitempty"`
+	KeyID             string  `json:"key_id"`
+	KeyPurpose        string  `json:"key_purpose"`
+	PublicKeyHex      string  `json:"public_key_hex"`
+	MLDSAPublicKeyHex string  `json:"mldsa_public_key_hex,omitempty"`
+	ValidFrom         string  `json:"valid_from"`
+	ValidUntil        *string `json:"valid_until"` // null = no expiry
+	Status            string  `json:"status"`
+	Principal         string  `json:"principal,omitempty"`
 }
 
 // KeyRoster is the typed signable body of a key roster document.
@@ -55,8 +56,9 @@ type KeyRoster struct {
 
 // RosterEnvelope wraps a KeyRoster body with its detached signature.
 type RosterEnvelope struct {
-	Body      KeyRoster `json:"body"`
-	Signature string    `json:"signature"`
+	Body           KeyRoster `json:"body"`
+	Signature      string    `json:"signature"`
+	MLDSASignature string    `json:"mldsa_signature,omitempty"`
 }
 
 // SignablePreimage returns JCS bytes over the roster body.

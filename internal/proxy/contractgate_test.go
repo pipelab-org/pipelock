@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
+	contractstore "github.com/luckyPipewrench/pipelock/internal/contract/store"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -527,5 +530,46 @@ func TestForwardBlockReceiptOpts_StampsTaintFields(t *testing.T) {
 	}
 	if !got.TaskOverrideApplied {
 		t.Fatal("TaskOverrideApplied = false, want true")
+	}
+}
+
+func TestBuildContractLoaderMLDSA(t *testing.T) {
+	fixture := contractruntimetest.NewFixture(t).WithMLDSA(t)
+	env := contractruntimetest.Env()
+	cfg := config.Defaults()
+	cfg.LearnLock = config.LearnLock{
+		Enabled: true, Mode: "live", StoreDir: t.TempDir(), RosterPath: fixture.RosterPath(),
+		PinnedRootFingerprint: fixture.RootFingerprint(), Environment: config.LearnLockEnvironment{ID: env.ID},
+	}
+	opts := contractruntimetest.ActiveStoreOptions{
+		Generation: 1, PriorHash: "sha256:genesis", Environment: env,
+		Rules: []contract.Rule{contractruntimetest.HTTPEnforceRule("allow-api", "api.vendor.example", "/chat", http.MethodPost)},
+	}
+	contractruntimetest.WriteSignedActiveStore(t, fixture, cfg.LearnLock.StoreDir, opts)
+	if _, err := buildContractLoader(cfg); err == nil {
+		t.Fatal("accepted a dual roster without its independent root pin")
+	}
+	cfg.LearnLock.PinnedRootMLDSAPublicKey = fixture.MLDSARootPin()
+	loader, err := buildContractLoader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := loader.Current()
+	opts.Generation = 2
+	opts.PriorHash = current.ManifestHash()
+	opts.OmitMLDSAProof = true
+	contractruntimetest.WriteSignedActiveStore(t, fixture, cfg.LearnLock.StoreDir, opts)
+	if err := loader.Reload(); !errors.Is(err, contractstore.ErrSignature) || loader.Current() != current {
+		t.Fatalf("HTTP gate accepted a generation without its partner proof: %v", err)
+	}
+	if _, err := buildContractLoader(cfg); !errors.Is(err, contractstore.ErrSignature) {
+		t.Fatalf("HTTP gate startup with missing partner proof: %v", err)
+	}
+	out, err := EvaluateGate(ContractGateInput{
+		Loader: loader, Agent: "agent-a", URL: "https://api.vendor.example/chat",
+		Method: http.MethodPost, ScannerVerdict: config.ActionAllow, Transport: TransportForward,
+	})
+	if err != nil || out.Verdict != config.ActionAllow || out.ContractGeneration != 1 {
+		t.Fatalf("HTTP gate did not retain its accepted contract: %+v, %v", out, err)
 	}
 }
