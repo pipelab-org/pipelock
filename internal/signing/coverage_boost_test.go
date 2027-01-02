@@ -322,7 +322,7 @@ func TestKeystore_LoadKeys_RoundTrip(t *testing.T) {
 	}
 }
 
-func TestKeystore_ResolvePublicKey_OwnKey(t *testing.T) {
+func TestKeystore_ResolveVerifyKey_OwnKey(t *testing.T) {
 	dir := t.TempDir()
 	ks := NewKeystore(dir)
 
@@ -331,9 +331,10 @@ func TestKeystore_ResolvePublicKey_OwnKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub, err := ks.ResolvePublicKey("resolve-own")
+	key, err := ks.ResolveVerifyKey("resolve-own")
+	pub := key.Ed25519
 	if err != nil {
-		t.Fatalf("ResolvePublicKey: %v", err)
+		t.Fatalf("ResolveVerifyKey: %v", err)
 	}
 	if !bytes.Equal(pub, expectedPub) {
 		t.Error("resolved key should match own key")

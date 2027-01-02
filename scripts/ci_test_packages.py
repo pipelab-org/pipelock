@@ -451,33 +451,131 @@ def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     return library, test
 
 
-def fresh_packages(packages: list[str], tags: str) -> list[str]:
-    """The subset of packages whose test binary includes a go-tool-running file."""
+def test_binary_deps(packages: list[str], tags: str) -> dict[str, set[str]]:
+    """Import paths linked into each package's test binary.
+
+    "pkg.test" is the test main. Its Deps cover the package, its internal and
+    external test files, and everything they import. Packages with no test
+    binary are absent.
+    """
     if not packages:
-        return []
+        return {}
+    cmd = ["go", "list", "-test"]
+    if tags:
+        cmd.extend(["-tags", tags])
+    cmd.extend(["-f", '{{.ImportPath}}|{{join .Deps " "}}', *packages])
+    result = subprocess.run(cmd, check=True, text=True, capture_output=True, cwd=ROOT)
+    test_deps: dict[str, set[str]] = {}
+    for line in result.stdout.splitlines():
+        name, _, deps = line.partition("|")
+        if name.endswith(".test"):
+            test_deps[name[: -len(".test")]] = set(deps.split())
+    return test_deps
+
+
+def fresh_from_deps(packages: list[str], deps: dict[str, set[str]]) -> list[str]:
+    """Packages whose linked test binary includes a go-tool-running file."""
     module = module_path()
     library_dirs, test_dirs = go_tool_dirs()
     as_package = lambda d: f"{module}/{d}" if d != "." else module  # noqa: E731
     tool_packages = {as_package(d) for d in library_dirs}
     self_fresh = {as_package(d) for d in test_dirs}
-    cmd = ["go", "list", "-test"]
-    if tags:
-        cmd.extend(["-tags", tags])
-    cmd.extend(["-f", "{{.ImportPath}}|{{join .Deps \" \"}}", *packages])
-    result = subprocess.run(cmd, check=True, text=True, capture_output=True, cwd=ROOT)
-    test_deps: dict[str, set[str]] = {}
-    for line in result.stdout.splitlines():
-        name, _, deps = line.partition("|")
-        # "pkg.test" is the test main; its Deps cover the package, its internal
-        # and external test files, and everything they import.
-        if name.endswith(".test"):
-            test_deps[name[: -len(".test")]] = set(deps.split())
     fresh = []
     for pkg in packages:
-        deps = test_deps.get(pkg, set()) | {pkg}
-        if pkg in self_fresh or {d.split(" ")[0] for d in deps} & tool_packages:
+        linked = deps.get(pkg, set()) | {pkg}
+        if pkg in self_fresh or {d.split(" ")[0] for d in linked} & tool_packages:
             fresh.append(pkg)
     return fresh
+
+
+def fresh_packages(packages: list[str], tags: str) -> list[str]:
+    """The subset of packages whose test binary includes a go-tool-running file."""
+    if not packages:
+        return []
+    return fresh_from_deps(packages, test_binary_deps(packages, tags))
+
+
+def shared_signing_coverage_imports() -> tuple[str, ...]:
+    """Shared signing helpers whose statements consumer tests execute."""
+    module = module_path()
+    return (
+        f"{module}/internal/signedexport",
+        f"{module}/internal/testsignedexport",
+    )
+
+
+def coverpkg_from_deps(packages: list[str], deps: dict[str, set[str]]) -> str:
+    """Comma-separated -coverpkg patterns, or "" when no consumer imports a helper.
+
+    -coverpkg replaces the default, which is the package being tested. The
+    pattern list therefore names every selected package and only the shared
+    helpers a different selected test binary actually links. A shard that does
+    not import either helper gets no flag, so its coverage command and cache
+    key stay unchanged. A helper's own test binary is not a consumer of itself.
+    """
+    if not packages:
+        return ""
+    shared = shared_signing_coverage_imports()
+    shared_set = set(shared)
+    used: set[str] = set()
+    for pkg in packages:
+        if pkg in shared_set:
+            continue
+        used |= deps.get(pkg, set()) & shared_set
+    if not used:
+        return ""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for pkg in [*packages, *[name for name in shared if name in used]]:
+        if pkg not in seen:
+            seen.add(pkg)
+            ordered.append(pkg)
+    return ",".join(ordered)
+
+
+_COVER_BLOCK_RE = re.compile(r"^(?P<loc>\S+\.go:\d+\.\d+,\d+\.\d+) (?P<stmts>\d+) (?P<count>\d+)$")
+
+
+def merge_cover_profiles(paths: list[Path], output: Path) -> None:
+    """Write one set-mode profile, keeping the highest count for each block.
+
+    go test concatenates each package fragment. With -coverpkg the same block
+    is repeated, and a package that linked a file without running it records
+    a zero. The highest count matches the merge in
+    scripts/coverage-with-subprocess.sh: a zero does not drop a hit, and two
+    hits do not become two blocks. Missing paths are skipped, matching a
+    package list that produced no profile.
+    """
+    merged: dict[str, tuple[str, int]] = {}
+    for path in paths:
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            continue
+        if lines[0] != "mode: set":
+            raise ValueError(f"{path} does not start with mode: set")
+        for line in lines[1:]:
+            if not line:
+                continue
+            match = _COVER_BLOCK_RE.fullmatch(line)
+            if not match:
+                raise ValueError(f"{path} has a malformed coverage block")
+            loc, stmts, count_text = match.group("loc"), match.group("stmts"), match.group("count")
+            count = int(count_text)
+            previous = merged.get(loc)
+            if previous is None:
+                merged[loc] = (stmts, count)
+                continue
+            if previous[0] != stmts:
+                raise ValueError(f"{path} changes the statement count for {loc}")
+            if count > previous[1]:
+                merged[loc] = (stmts, count)
+    body = [f"{loc} {stmts} {count}" for loc, (stmts, count) in sorted(merged.items())]
+    text = "mode: set\n"
+    if body:
+        text += "\n".join(body) + "\n"
+    output.write_text(text, encoding="utf-8")
 
 
 def module_path() -> str:
@@ -2248,12 +2346,47 @@ def main() -> int:
         help="warn during --measure-changed-tests when any executed top-level test exceeds this many seconds (0 disables)",
     )
     parser.add_argument("--json-out", type=Path, default=Path("changed-tests.json"), help="changed-test race JSON output")
+    parser.add_argument(
+        "--write-coverpkg",
+        type=Path,
+        help="with --unit-shard, write -coverpkg patterns for the packages that would be printed",
+    )
+    parser.add_argument(
+        "--merge-cover-profiles",
+        type=Path,
+        metavar="OUTPUT",
+        help="merge set-mode coverage profiles named with --profile into OUTPUT",
+    )
+    parser.add_argument(
+        "--profile",
+        action="append",
+        default=[],
+        help="coverage profile to merge; missing paths are skipped",
+    )
     args = parser.parse_args()
 
     if args.max_test_seconds < 0 or not math.isfinite(args.max_test_seconds):
         parser.error("--max-test-seconds must be a finite number of seconds, 0 or more")
     if args.warn_test_seconds < 0 or not math.isfinite(args.warn_test_seconds):
         parser.error("--warn-test-seconds must be a finite number of seconds, 0 or more")
+    if args.merge_cover_profiles is not None and (
+        args.write_coverpkg or args.unit_shard or args.shard or args.selector
+        or args.fresh or args.list_unit_shards or args.check_partition or args.check_budget
+        or args.check_measured or args.check_selectors or args.changed_tests_base
+    ):
+        parser.error("--merge-cover-profiles only accepts --profile")
+    if args.write_coverpkg and not args.unit_shard:
+        parser.error("--write-coverpkg requires --unit-shard")
+    if args.write_coverpkg and args.selector:
+        parser.error("--write-coverpkg cannot be combined with --selector")
+
+    if args.merge_cover_profiles is not None:
+        try:
+            merge_cover_profiles([Path(profile) for profile in args.profile], args.merge_cover_profiles)
+        except (OSError, ValueError) as err:
+            print(f"ci_test_packages.py: {err}", file=sys.stderr)
+            return 1
+        return 0
 
     try:
         if args.changed_tests_base:
@@ -2295,9 +2428,20 @@ def main() -> int:
                 print(unit_shard_selector(args.unit_shard))
                 return 0
             packages = unit_shard_packages(list_packages(args.tags), args.unit_shard)
-            if args.fresh:
-                fresh = set(fresh_packages(packages, args.tags))
+            deps: dict[str, set[str]] = {}
+            if packages and (args.fresh or args.write_coverpkg):
+                deps = test_binary_deps(packages, args.tags)
+            if args.fresh and packages:
+                fresh = set(fresh_from_deps(packages, deps))
                 packages = [p for p in packages if (p in fresh) == (args.fresh == "only")]
+            if args.write_coverpkg:
+                visible = {pkg: deps.get(pkg, set()) for pkg in packages}
+                patterns = coverpkg_from_deps(packages, visible)
+                # A trailing newline lets `read` succeed. An empty plan stays
+                # an empty file so the shell does not pass -coverpkg=.
+                if patterns:
+                    patterns += "\n"
+                args.write_coverpkg.write_text(patterns, encoding="utf-8")
             print(" ".join(packages))
             return 0
         if args.check_budget:

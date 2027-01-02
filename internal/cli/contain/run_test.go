@@ -18,6 +18,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -593,6 +596,112 @@ func TestEmitContainRunPosture_WritesSignedProof(t *testing.T) {
 	}
 	if launch.ArgvSHA256 == "" || launch.EnvSHA256 == "" {
 		t.Fatalf("launch evidence missing privacy-preserving hashes: %+v", launch)
+	}
+	cfgLoaded.Containment.PostureMLDSAKeyFile = filepath.Join(dir, "missing.key")
+	if _, err := emitContainRunPosture(cfgLoaded, nil, outDir, env, []string{"claude"}); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing ML-DSA key: %v", err)
+	}
+	cfgLoaded.Containment.PostureMLDSAKeyFile = filepath.Join(dir, "posture.key")
+	pin, err := pqsig.GenerateKeyFile(cfgLoaded.Containment.PostureMLDSAKeyFile, string(signedexport.Posture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emission, err = emitContainRunPosture(cfgLoaded, nil, outDir, env, []string{"claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(filepath.Clean(emission.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signedexport.Posture.Verify(emission.path, data, pin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmitContainRunPostureRejectsCompanionKeyPaths(t *testing.T) {
+	env := allPassEnv(t)
+	base := t.TempDir()
+	classical := filepath.Join(base, "receipt.key")
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.SavePrivateKey(priv, classical); err != nil {
+		t.Fatal(err)
+	}
+	_ = pub
+	cfg := config.Defaults()
+	cfg.FlightRecorder.SigningKeyPath = classical
+	var probed string
+	env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
+		if name == "sudo" && containsArg(args, "-r") {
+			for i, arg := range args {
+				if arg == "-r" && i+1 < len(args) {
+					probed = args[i+1]
+				}
+			}
+			return "", agentPathDenied, nil
+		}
+		if name == "sudo" && containsArg(args, "-e") {
+			return "", 0, nil
+		}
+		return "", 0, nil
+	}
+	companion := filepath.Join(base, "posture.key")
+	if _, err := pqsig.GenerateKeyFile(companion, string(signedexport.Posture)); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		path string
+		env  *probeEnv
+		want string
+	}{
+		{name: "relative", path: "posture.key", env: env, want: "absolute"},
+		{name: "different directory", path: filepath.Join(t.TempDir(), "posture.key"), env: env, want: "beside"},
+		{name: "classical key path", path: classical, env: env, want: "separate"},
+		{name: "unavailable probe", path: companion, env: &probeEnv{agentUserName: env.agentUserName}, want: "unavailable"},
+		{name: "agent-readable", path: companion, env: env, want: "could forge"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			probed = ""
+			local := *cfg
+			local.Containment.PostureMLDSAKeyFile = tc.path
+			use := tc.env
+			if tc.name == "agent-readable" {
+				readable := *env
+				readable.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
+					if name == "sudo" && containsArg(args, "-r") {
+						var target string
+						for i, arg := range args {
+							if arg == "-r" && i+1 < len(args) {
+								target = args[i+1]
+								probed = target
+							}
+						}
+						if target == companion {
+							return "", 0, nil
+						}
+						return "", agentPathDenied, nil
+					}
+					return "", 0, nil
+				}
+				use = &readable
+			}
+			out := t.TempDir()
+			_, err := emitContainRunPosture(&local, priv, out, use, []string{"claude"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if entries, readErr := os.ReadDir(out); readErr != nil || len(entries) != 0 {
+				t.Fatalf("refusal wrote %v (%v)", entries, readErr)
+			}
+			if tc.name == "agent-readable" && probed != companion {
+				t.Fatalf("probe path = %q, want %q", probed, companion)
+			}
+		})
 	}
 }
 

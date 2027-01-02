@@ -100,7 +100,8 @@ func TestForceGenerateAgent_WriteFailureKeepsPriorPair(t *testing.T) {
 	}
 
 	ks.writeAgentPair = nil
-	got, err := ks.ResolvePublicKey("agent")
+	key, err := ks.ResolveVerifyKey("agent")
+	got := key.Ed25519
 	if err != nil {
 		t.Fatalf("prior identity unusable after a failed rotation: %v", err)
 	}

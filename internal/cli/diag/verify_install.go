@@ -30,10 +30,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/spf13/cobra"
 )
@@ -137,11 +139,12 @@ const (
 
 func VerifyInstallCmd() *cobra.Command {
 	var (
-		configFile string
-		jsonOutput bool
-		noColor    bool
-		signKey    string
-		outputFile string
+		configFile   string
+		jsonOutput   bool
+		noColor      bool
+		signKey      string
+		mldsaKeyFile string
+		outputFile   string
 	)
 
 	cmd := &cobra.Command{
@@ -191,22 +194,48 @@ Exit codes:
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runVerifyInstall(cmd, configFile, jsonOutput, noColor, signKey, outputFile)
+			if cmd.Flags().Changed(signedexport.KeyFlag) {
+				if mldsaKeyFile == "" || signKey == "" || outputFile == "" || outputFile == "-" {
+					return cliutil.ExitCodeError(2, fmt.Errorf("--%s requires a key file, --sign and an --output file", signedexport.KeyFlag))
+				}
+				if err := cliutil.RefuseOutputAliases(
+					map[string]string{"--sign": signKey, "--config": configFile, signedexport.KeyFlag: mldsaKeyFile},
+					signedexport.OutputPaths(outputFile, true),
+				); err != nil {
+					return cliutil.ExitCodeError(2, err)
+				}
+			}
+			key, err := signedexport.Install.LoadSigner(mldsaKeyFile)
+			if err != nil {
+				return cliutil.ExitCodeError(2, err)
+			}
+			return runVerifyInstall(cmd, verifyInstallOptions{
+				configFile: configFile, jsonOut: jsonOutput, noColor: noColor,
+				signKey: signKey, outputFile: outputFile, mldsaKey: key,
+			})
 		},
 	}
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: built-in defaults)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output results as JSON")
 	cmd.Flags().BoolVar(&noColor, "no-color", false, "disable color output")
+	cmd.AddCommand(verifyInstallReportCmd())
+	cmd.Flags().StringVar(&mldsaKeyFile, signedexport.KeyFlag, "", "ML-DSA-87 private key file (requires --sign and --output)")
 	cmd.Flags().StringVar(&signKey, "sign", "", "path to Ed25519 private key for signing the report")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "write JSON report to file (implies --json for file output)")
 
 	return cmd
 }
 
+type verifyInstallOptions struct {
+	configFile, signKey, outputFile string
+	jsonOut, noColor                bool
+	mldsaKey                        *pqsig.PrivateKey
+}
+
 // runVerifyInstall executes deterministic checks and produces a report.
-func runVerifyInstall(cmd *cobra.Command, configFile string, jsonOut, noColor bool, signKey, outputFile string) error {
-	cfg, cfgLabel, err := loadTestConfig(configFile)
+func runVerifyInstall(cmd *cobra.Command, opts verifyInstallOptions) error {
+	cfg, cfgLabel, err := loadTestConfig(opts.configFile)
 	if err != nil {
 		return cliutil.ExitCodeError(2, err)
 	}
@@ -218,7 +247,7 @@ func runVerifyInstall(cmd *cobra.Command, configFile string, jsonOut, noColor bo
 	// When --config is provided, verify the operator's actual config.
 	// Disabled features stay disabled and checks report failures.
 	// When using defaults, enable full protection for out-of-the-box verification.
-	if configFile == "" {
+	if opts.configFile == "" {
 		cfg.ForwardProxy.Enabled = true
 		cfg.WebSocketProxy.Enabled = true
 		cfg.MCPToolPolicy = config.MCPToolPolicy{
@@ -237,7 +266,7 @@ func runVerifyInstall(cmd *cobra.Command, configFile string, jsonOut, noColor bo
 		defer cleanup()
 	}
 
-	color := !noColor && cliutil.UseColor()
+	color := !opts.noColor && cliutil.UseColor()
 	runCtx := cliutil.DetectRunContext()
 
 	// Start mock upstream.
@@ -314,21 +343,21 @@ func runVerifyInstall(cmd *cobra.Command, configFile string, jsonOut, noColor bo
 	report := BuildVerifyReport(env, checks, cfgLabel)
 
 	// Sign if requested.
-	if signKey != "" {
-		if err := signVerifyReport(&report, signKey); err != nil {
+	if opts.signKey != "" {
+		if err := signVerifyReport(&report, opts.signKey); err != nil {
 			return cliutil.ExitCodeError(2, fmt.Errorf("signing report: %w", err))
 		}
 	}
 
 	// Write to file if requested.
-	if outputFile != "" {
-		if err := writeVerifyReportFile(report, outputFile); err != nil {
+	if opts.outputFile != "" {
+		if err := writeVerifyReportFile(report, opts.outputFile, opts.mldsaKey); err != nil {
 			return cliutil.ExitCodeError(2, err)
 		}
 	}
 
 	// Print to stdout.
-	if jsonOut {
+	if opts.jsonOut {
 		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
@@ -1140,16 +1169,10 @@ func signVerifyReport(report *VerifyReport, keyPath string) error {
 		return fmt.Errorf("loading signing key: %w", err)
 	}
 
-	// Marshal without signature for canonical bytes.
-	report.Signature = ""
-	canonical, err := json.Marshal(report)
+	canonical, err := verifyReportSignable(*report)
 	if err != nil {
 		return fmt.Errorf("canonical marshal: %w", err)
 	}
-	// Invalid UTF-8 must sign the bytes a verifier re-encodes after parsing, on
-	// every Go release; see jsonscan.NormalizeReplacementEscapes.
-	canonical = jsonscan.NormalizeReplacementEscapes(canonical)
-
 	sig := ed25519.Sign(privKey, canonical)
 	report.Signature = base64.StdEncoding.EncodeToString(sig)
 	return nil
@@ -1159,12 +1182,28 @@ func signVerifyReport(report *VerifyReport, keyPath string) error {
 // Output
 // ---------------------------------------------------------------------------
 
-func writeVerifyReportFile(report VerifyReport, path string) error {
+func verifyReportSignable(report VerifyReport) ([]byte, error) {
+	report.Signature = ""
+	canonical, err := json.Marshal(report)
+	if err != nil {
+		return nil, err
+	}
+	// Invalid UTF-8 must sign the bytes a verifier re-encodes after parsing
+	// on every Go release.
+	return jsonscan.NormalizeReplacementEscapes(canonical), nil
+}
+
+func writeVerifyReportFile(report VerifyReport, path string, key *pqsig.PrivateKey) error {
 	data, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal report: %w", err)
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	data = append(data, '\n')
+	if key == nil {
+		// Written in place, so the output can be a device such as /dev/stdout.
+		return os.WriteFile(path, data, 0o600)
+	}
+	return signedexport.Install.Write(path, data, key)
 }
 
 func printVerifyTable(w io.Writer, report VerifyReport, color bool) {

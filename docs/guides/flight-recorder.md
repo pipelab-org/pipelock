@@ -128,6 +128,7 @@ flight_recorder:
 | `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. A missing request receipt stops admission with `receipt_emission_failed`. A missing response receipt can withhold a reply with `response_receipt_failed`. Receipts for blocked actions remain best-effort. |
 | `require_containment_evidence` | false | Refuse signed-receipt startup unless the process can read a containment proof that verifies with `posture_signer_key`. This setting is startup-only. |
 | `posture_signer_key` | (empty) | Pinned Ed25519 public key, as 64 hex characters or a public-key file. Required with `require_containment_evidence: true`; the key is read and pinned at startup. |
+| `posture_signer_mldsa_public_key` | (empty) | Optional ML-DSA-87 public key in hex. When set, the containment proof needs both signatures. |
 | `sign_checkpoints` | true | Sign each checkpoint with the agent's Ed25519 private key. |
 | `max_entries_per_file` | 10000 | Rotate to a new JSONL file after this many entries. |
 | `raw_escrow` | false | Write an encrypted sidecar with the unredacted detail for each entry. |

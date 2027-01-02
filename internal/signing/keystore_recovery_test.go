@@ -102,19 +102,16 @@ func TestRecoverAgentTransaction_DropsBackupWhenActivePairIsComplete(t *testing.
 
 func TestRecoverAgentTransaction_RestoresBackupWhenActivePairIsIncomplete(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
-	// The crash happened MID-publication: the active directory holds a torn or
-	// partial pair. The backup is the last coherent identity and must come back,
-	// because the alternative is an operator who can no longer sign at all.
+	// The crash happened MID-publication: the new directory was never renamed
+	// into place, so the active one is absent or the empty one a preflight made.
+	// The backup is the last coherent identity and must come back, because the
+	// alternative is an operator who can no longer sign at all.
 	oldPub, oldPriv := encodedPair(t)
 	seedAgentPair(t, ks.agentBackupDir("agent"), oldPub, oldPriv)
 
 	torn := ks.agentDir("agent")
 	if err := os.MkdirAll(torn, dirPermission); err != nil {
 		t.Fatalf("creating torn agent dir: %v", err)
-	}
-	_, orphanPriv := encodedPair(t)
-	if err := os.WriteFile(filepath.Join(torn, privateKeyFile), orphanPriv, 0o600); err != nil {
-		t.Fatalf("writing orphan private key: %v", err)
 	}
 
 	if err := ks.recoverAgentTransaction("agent"); err != nil {
@@ -150,10 +147,6 @@ func TestRecoverAgentTransaction_RefusesMismatchedBackup(t *testing.T) {
 	torn := ks.agentDir("agent")
 	if err := os.MkdirAll(torn, dirPermission); err != nil {
 		t.Fatalf("creating torn agent dir: %v", err)
-	}
-	_, orphanPriv := encodedPair(t)
-	if err := os.WriteFile(filepath.Join(torn, privateKeyFile), orphanPriv, 0o600); err != nil {
-		t.Fatalf("writing orphan private key: %v", err)
 	}
 
 	err := ks.recoverAgentTransaction("agent")

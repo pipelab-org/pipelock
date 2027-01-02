@@ -174,10 +174,11 @@ func runAssessVerifyAttestation(runDir, agent, keystoreDir string) (int, error) 
 	}
 	ks := signing.NewKeystore(dir)
 
-	pubKey, err := ks.ResolvePublicKey(agentName)
+	key, err := ks.ResolveVerifyKey(agentName)
 	if err != nil {
-		return verifyExitBadSignature, fmt.Errorf("loading public key for agent %q: %w", agentName, err)
+		return verifyExitBadSignature, err
 	}
+	pubKey := key.Ed25519
 
 	// Verify signer identity matches attestation payload (non-repudiation).
 	if att.SignerKeyFingerprint != "" {
@@ -195,6 +196,9 @@ func runAssessVerifyAttestation(runDir, agent, keystoreDir string) (int, error) 
 
 	if !ed25519.Verify(pubKey, data, sig) {
 		return verifyExitBadSignature, fmt.Errorf("attestation signature verification failed")
+	}
+	if err := key.VerifyPartner(data, sigPath); err != nil {
+		return verifyExitBadSignature, fmt.Errorf("attestation: %w", err)
 	}
 
 	// Verify badge integrity if attestation claims one.

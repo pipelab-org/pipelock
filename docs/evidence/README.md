@@ -10,6 +10,8 @@ Read [Evidence Hard Limits](hard-limits.md) alongside this page. It catalogs
 what signed, hash-chained evidence cannot prove without additional witnesses,
 configuration attestation, or containment attestation.
 
+[Detached ML-DSA signatures for saved evidence](signed-exports.md) covers signing and offline verification for retained reports and posture files.
+
 ## Quick reference
 
 | Term | What it is | Authoritative doc |

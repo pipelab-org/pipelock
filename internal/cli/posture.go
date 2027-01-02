@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/contain/workspacediff"
@@ -69,6 +71,7 @@ func postureVerifyCmd() *cobra.Command {
 		jsonOutput                  bool
 		requireDiscovery            bool
 		workspaceStmt               string
+		mldsaPin, workspaceMLDSAPin string
 		allowControlChanges         bool
 		allowPartialNestedDiscovery bool
 	)
@@ -89,6 +92,12 @@ Exit codes:
      without --allow-partial-nested-discovery`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed(signedexport.PinFlag) && mldsaPin == "" {
+				return fmt.Errorf("--%s requires a nonempty pin", signedexport.PinFlag)
+			}
+			if cmd.Flags().Changed("workspace-"+signedexport.PinFlag) && (workspaceStmt == "" || workspaceMLDSAPin == "") {
+				return fmt.Errorf("--workspace-%s requires a nonempty pin and --workspace-statement", signedexport.PinFlag)
+			}
 			maxAgeDays, err := parseDays(maxAgeStr)
 			if err != nil {
 				return fmt.Errorf("parsing --max-age: %w", err)
@@ -135,9 +144,17 @@ Exit codes:
 				return exitVerifyIntegrityError(cmd, jsonOutput, policy, capsule, workspaceStmt != "", fmt.Errorf("loading public key: %w", err))
 			}
 
+			mldsaID, err := signedexport.Posture.Verify(proofFile, capsuleBytes, mldsaPin)
+			if err != nil {
+				return exitVerifyIntegrityError(cmd, jsonOutput, policy, capsule, workspaceStmt != "", err)
+			}
 			result, err := posturepkg.VerifyCapsule(capsule, pubKey, opts)
 			if err != nil {
 				return exitVerifyIntegrityError(cmd, jsonOutput, policy, capsule, workspaceStmt != "", fmt.Errorf("verification failed: %w", err))
+			}
+
+			if mldsaID != "" {
+				result.SignaturesChecked = signedexport.Checked(mldsaID)
 			}
 
 			// A valid posture capsule and a valid workspace change statement
@@ -151,16 +168,20 @@ Exit codes:
 			workspaceStmtBound := false
 			var workspaceStmtSummary *workspaceStatementSummary
 			if workspaceStmt != "" {
-				signedStmt, bindErr := verifyWorkspaceStatementBinding(workspaceStmt, capsuleBytes, pubKey)
+				signedStmt, checked, bindErr := verifyWorkspaceStatementBinding(workspaceStmt, capsuleBytes, pubKey, workspaceMLDSAPin)
 				if bindErr != nil {
 					return exitVerifyIntegrityError(cmd, jsonOutput, policy, capsule, true,
 						fmt.Errorf("workspace change statement verification failed: %w", bindErr))
 				}
 				workspaceStmtBound = true
 				summary := summarizeWorkspaceStatement(signedStmt)
+				summary.SignaturesChecked = checked
 				workspaceStmtSummary = &summary
 				if !jsonOutput {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace change statement: signature valid and bound to this capsule (boundary check: %s)\n", summary.BoundaryCheck)
+					if checked != "" {
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace signatures checked: %s\n", checked)
+					}
 					if !summary.Complete {
 						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Workspace change statement: incomplete: %s\n", summary.IncompleteReason)
 					}
@@ -198,6 +219,9 @@ Exit codes:
 				return nil
 			}
 
+			if result.SignaturesChecked != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Capsule signatures checked: %s\n", result.SignaturesChecked)
+			}
 			printVerifyResult(cmd, result, capsule, maxAgeDays)
 
 			if !result.Passed {
@@ -207,6 +231,8 @@ Exit codes:
 		},
 	}
 
+	cmd.Flags().StringVar(&mldsaPin, signedexport.PinFlag, "", signedexport.PinHelp)
+	cmd.Flags().StringVar(&workspaceMLDSAPin, "workspace-"+signedexport.PinFlag, "", signedexport.PinHelp+" for the workspace statement")
 	cmd.Flags().StringVar(&proofFile, "proof", "", "path to proof.json (required)")
 	cmd.Flags().StringVar(&keyFile, "key", "", "path to Ed25519 public key file or raw hex public key (required)")
 	cmd.Flags().StringVar(&policy, "policy", posturepkg.PolicyEnterprise, "policy level: none, enterprise, strict")
@@ -232,21 +258,21 @@ Exit codes:
 // loadProofFile, never bytes re-read from the capsule's path (H1: a re-read
 // here would authenticate one set of bytes and bind against a possibly
 // different set read moments later).
-func verifyWorkspaceStatementBinding(stmtPath string, capsuleBytes []byte, pubKey ed25519.PublicKey) (workspacediff.SignedStatement, error) {
+func verifyWorkspaceStatementBinding(stmtPath string, capsuleBytes []byte, pubKey ed25519.PublicKey, mldsaPin string) (workspacediff.SignedStatement, string, error) {
 	cleanPath := filepath.Clean(stmtPath)
 	f, err := os.Open(cleanPath)
 	if err != nil {
-		return workspacediff.SignedStatement{}, fmt.Errorf("reading %s: %w", cleanPath, err)
+		return workspacediff.SignedStatement{}, "", fmt.Errorf("reading %s: %w", cleanPath, err)
 	}
 	defer func() {
 		_ = f.Close()
 	}()
 	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceStatementBytes+1))
 	if err != nil {
-		return workspacediff.SignedStatement{}, fmt.Errorf("reading %s: %w", cleanPath, err)
+		return workspacediff.SignedStatement{}, "", fmt.Errorf("reading %s: %w", cleanPath, err)
 	}
 	if len(data) > maxWorkspaceStatementBytes {
-		return workspacediff.SignedStatement{}, fmt.Errorf("workspace change statement exceeds %d bytes", maxWorkspaceStatementBytes)
+		return workspacediff.SignedStatement{}, "", fmt.Errorf("workspace change statement exceeds %d bytes", maxWorkspaceStatementBytes)
 	}
 	// A signed artifact is decoded strictly: an unknown field is dropped by a
 	// permissive parse, so a statement carrying one verifies here and means
@@ -255,12 +281,20 @@ func verifyWorkspaceStatementBinding(stmtPath string, capsuleBytes []byte, pubKe
 	// and trailing tokens.
 	var signed workspacediff.SignedStatement
 	if err := contract.DecodeStrictJSON(data, &signed); err != nil {
-		return workspacediff.SignedStatement{}, fmt.Errorf("parsing %s: %w", cleanPath, err)
+		return workspacediff.SignedStatement{}, "", fmt.Errorf("parsing %s: %w", cleanPath, err)
 	}
 	if err := workspacediff.VerifyBindingBytes(signed, capsuleBytes, pubKey); err != nil {
-		return workspacediff.SignedStatement{}, err
+		return workspacediff.SignedStatement{}, "", err
 	}
-	return signed, nil
+	mldsaID, err := signedexport.Workspace.Verify(stmtPath, data, mldsaPin)
+	if err != nil {
+		return workspacediff.SignedStatement{}, "", err
+	}
+	var checked string
+	if mldsaID != "" {
+		checked = signedexport.Checked(mldsaID)
+	}
+	return signed, checked, nil
 }
 
 type controlSurfaceSummary struct {
@@ -273,10 +307,11 @@ type controlSurfaceSummary struct {
 }
 
 type workspaceStatementSummary struct {
-	Complete         bool
-	BoundaryCheck    string
-	IncompleteReason string
-	ControlSurface   controlSurfaceSummary
+	SignaturesChecked string
+	Complete          bool
+	BoundaryCheck     string
+	IncompleteReason  string
+	ControlSurface    controlSurfaceSummary
 }
 
 func summarizeWorkspaceStatement(signed workspacediff.SignedStatement) workspaceStatementSummary {
@@ -451,6 +486,7 @@ type verifyJSONOutput struct {
 }
 
 type workspaceStatementJSONResult struct {
+	SignaturesChecked string `json:"signatures_checked,omitempty"`
 	*controlSurfaceSummary
 	Bound            bool   `json:"bound"`
 	Complete         *bool  `json:"complete,omitempty"`
@@ -465,6 +501,7 @@ func writeVerifyJSON(cmd *cobra.Command, result *posturepkg.VerifyResult, worksp
 		out.WorkspaceStatement = &workspaceStatementJSONResult{Bound: workspaceStmtBound, Reason: workspaceStmtReason}
 		if summary != nil {
 			out.WorkspaceStatement.controlSurfaceSummary = &summary.ControlSurface
+			out.WorkspaceStatement.SignaturesChecked = summary.SignaturesChecked
 			out.WorkspaceStatement.Complete = &summary.Complete
 			out.WorkspaceStatement.BoundaryCheck = summary.BoundaryCheck
 			out.WorkspaceStatement.IncompleteReason = summary.IncompleteReason
@@ -590,6 +627,7 @@ func postureEmitCmd() *cobra.Command {
 		configFile     string
 		outputDir      string
 		expirationDays int
+		mldsaKeyFile   string
 	)
 
 	cmd := &cobra.Command{
@@ -599,11 +637,27 @@ func postureEmitCmd() *cobra.Command {
 state, simulated scanner coverage, and flight recorder receipts.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed(signedexport.KeyFlag) && mldsaKeyFile == "" {
+				return fmt.Errorf("--%s requires a key file", signedexport.KeyFlag)
+			}
+			key, err := signedexport.Posture.LoadSigner(mldsaKeyFile)
+			if err != nil {
+				return err
+			}
 			cfg, err := cliutil.LoadConfigOrDefault(configFile)
 			if err != nil {
 				return fmt.Errorf("loading config: %w", err)
 			}
 
+			if key != nil {
+				outputs := signedexport.OutputPaths(filepath.Join(outputDir, posturepkg.ProofFilename), true)
+				outputs["posture markdown"] = filepath.Join(outputDir, posturepkg.ProofMarkdownFilename)
+				if err := cliutil.RefuseOutputAliases(map[string]string{
+					"--config": configFile, "Ed25519 signing key": cfg.FlightRecorder.SigningKeyPath, signedexport.KeyFlag: mldsaKeyFile,
+				}, outputs); err != nil {
+					return err
+				}
+			}
 			capsule, err := posturepkg.Emit(cfg, posturepkg.Options{
 				ExpirationDays: expirationDays,
 			})
@@ -611,7 +665,7 @@ state, simulated scanner coverage, and flight recorder receipts.`,
 				return fmt.Errorf("emit posture capsule: %w", err)
 			}
 
-			path, err := posturepkg.WriteProofJSON(outputDir, capsule)
+			path, _, err := posturepkg.WriteProofJSONWithCompanion(outputDir, capsule, key)
 			if err != nil {
 				return fmt.Errorf("write posture capsule: %w", err)
 			}
@@ -627,6 +681,7 @@ state, simulated scanner coverage, and flight recorder receipts.`,
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: built-in defaults)")
 	cmd.Flags().StringVarP(&outputDir, "output", "o", posturepkg.DefaultOutputDir, "output directory for posture artifacts")
+	cmd.Flags().StringVar(&mldsaKeyFile, signedexport.KeyFlag, "", "ML-DSA-87 private key file")
 	cmd.Flags().IntVar(&expirationDays, "expiration-days", 0, "days until the capsule expires (default 30)")
 	return cmd
 }

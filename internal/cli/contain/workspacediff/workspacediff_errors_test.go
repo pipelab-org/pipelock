@@ -116,7 +116,7 @@ func TestWriteJSONFailsClosedOnUnwritableDestination(t *testing.T) {
 					t.Fatal(err)
 				}
 				return dir
-			}, want: "rename into place", is: func(err error) bool { var le *os.LinkError; return errors.As(err, &le) },
+			}, want: "renaming to target", is: func(err error) bool { var le *os.LinkError; return errors.As(err, &le) },
 			left: []string{"workspace-change-statement.json"},
 		},
 		{name: "read-only output directory", setup: func(t *testing.T) string {
@@ -124,7 +124,7 @@ func TestWriteJSONFailsClosedOnUnwritableDestination(t *testing.T) {
 				t.Skip("directory write permission is not enforced here")
 			}
 			return readOnlyDir(t, filepath.Join(t.TempDir(), "ro"))
-		}, want: "create temp file", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
+		}, want: "creating temp file", is: func(err error) bool { return errors.Is(err, fs.ErrPermission) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

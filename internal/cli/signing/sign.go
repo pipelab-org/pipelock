@@ -21,7 +21,8 @@ func SignCmd() *cobra.Command {
 		Use:   "sign <file>",
 		Short: "Sign a file with an agent's Ed25519 key",
 		Long: `Creates a detached Ed25519 signature (<file>.sig) using the specified
-agent's private key.
+agent's private key. If the agent also has an ML-DSA-87 key, from "pipelock
+keygen --mldsa", it writes a second signature to <file>.sig.mldsa.
 
 Agent resolution order: --agent flag, PIPELOCK_AGENT env var.
 
@@ -44,23 +45,13 @@ Examples:
 			}
 			ks := domsigning.NewKeystore(dir)
 
-			privKey, err := ks.LoadPrivateKey(agentName)
+			algorithms, err := ks.SignFile(agentName, path, "")
 			if err != nil {
-				return fmt.Errorf("loading key for agent %q: %w", agentName, err)
-			}
-
-			sig, err := domsigning.SignFile(path, privKey)
-			if err != nil {
-				return err
-			}
-
-			sigPath := path + domsigning.SigExtension
-			if err := domsigning.SaveSignature(sig, sigPath); err != nil {
-				return err
+				return fmt.Errorf("signing as agent %q: %w", agentName, err)
 			}
 
 			_, _ = fmt.Fprintf(out, "Signed %s (agent: %s)\n", path, agentName)
-			_, _ = fmt.Fprintf(out, "Signature: %s\n", sigPath)
+			_, _ = fmt.Fprintf(out, "Signature: %s (%s)\n", path+domsigning.SigExtension, algorithms)
 			return nil
 		},
 	}
@@ -81,7 +72,8 @@ func VerifyCmd() *cobra.Command {
 		Short: "Verify a file's Ed25519 signature",
 		Long: `Verifies a file against its detached signature (<file>.sig or --sig path)
 using the specified agent's public key. Checks both the agent's own keys and
-trusted keys.
+trusted keys. If the keystore has an ML-DSA-87 key for the agent, <file>.sig.mldsa
+must verify too.
 
 Exit 0 = valid signature, exit 1 = invalid or missing.
 
@@ -104,17 +96,17 @@ Examples:
 			}
 			ks := domsigning.NewKeystore(dir)
 
-			pubKey, err := ks.ResolvePublicKey(agentName)
+			key, err := ks.ResolveVerifyKey(agentName)
 			if err != nil {
 				return fmt.Errorf("loading key for agent %q: %w", agentName, err)
 			}
 
-			if err := domsigning.VerifyFile(path, sigPath, pubKey); err != nil {
+			if _, err := key.LoadAndVerifyFile(path, sigPath); err != nil {
 				_, _ = fmt.Fprintf(out, "FAILED: %s (agent: %s): %v\n", path, agentName, err)
 				return fmt.Errorf("verification failed")
 			}
 
-			_, _ = fmt.Fprintf(out, "OK: %s (agent: %s)\n", path, agentName)
+			_, _ = fmt.Fprintf(out, "OK: %s (agent: %s, signatures: %s)\n", path, agentName, key.Algorithms())
 			return nil
 		},
 	}

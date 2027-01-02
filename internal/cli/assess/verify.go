@@ -178,10 +178,11 @@ func runAssessVerify(runDir, agent, keystoreDir string) (int, error) {
 	}
 	ks := signing.NewKeystore(dir)
 
-	pubKey, err := ks.ResolvePublicKey(agentName)
+	key, err := ks.ResolveVerifyKey(agentName)
 	if err != nil {
-		return verifyExitBadSignature, fmt.Errorf("loading public key for agent %q: %w", agentName, err)
+		return verifyExitBadSignature, err
 	}
+	pubKey := key.Ed25519
 
 	// The manifest records the fingerprint of the key that signed it. If the
 	// local keystore holds a different key under that agent name, the
@@ -203,6 +204,9 @@ func runAssessVerify(runDir, agent, keystoreDir string) (int, error) {
 
 	if !ed25519.Verify(pubKey, manifestBytes, sig) {
 		return verifyExitBadSignature, fmt.Errorf("signature verification failed")
+	}
+	if err := key.VerifyPartner(manifestBytes, sigPath); err != nil {
+		return verifyExitBadSignature, err
 	}
 
 	return 0, nil

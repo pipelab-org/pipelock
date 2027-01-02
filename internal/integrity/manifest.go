@@ -119,7 +119,7 @@ func Load(path string) (*Manifest, error) {
 }
 
 // LoadVerified parses the exact manifest bytes authenticated by its detached signature.
-func LoadVerified(path string, pubKey ed25519.PublicKey) (*Manifest, error) {
+func LoadVerified(path string, key signing.VerifyKey) (*Manifest, error) {
 	data, err := securefile.Read(path, securefile.Options{MaxBytes: maxManifestBytes, DisallowedPerms: securefile.DisallowGroupOrWorldWrite})
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest: %w", err)
@@ -134,8 +134,11 @@ func LoadVerified(path string, pubKey ed25519.PublicKey) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ed25519.Verify(pubKey, data, sig) {
+	if len(key.Ed25519) != ed25519.PublicKeySize || !ed25519.Verify(key.Ed25519, data, sig) {
 		return nil, fmt.Errorf("signature verification failed")
+	}
+	if err := key.VerifyPartner(data, path+signing.SigExtension); err != nil {
+		return nil, err
 	}
 	return parseManifest(data)
 }

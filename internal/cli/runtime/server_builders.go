@@ -92,6 +92,7 @@ func buildMCPToolCfg(
 	if cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile != "" &&
 		len(cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKey) != 0 && resetTarget != "" {
 		toolCfg.ListenerDriftResetAuthorityPublicKey = append([]byte(nil), cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKey...)
+		toolCfg.ListenerDriftResetAuthorityMLDSAKey = cfg.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey
 		toolCfg.ListenerDriftResetTarget = resetTarget
 	}
 	if cfg.MCPSessionBinding.Enabled {

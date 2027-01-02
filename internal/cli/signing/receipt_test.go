@@ -27,7 +27,9 @@ import (
 	posturepkg "github.com/luckyPipewrench/pipelock/internal/posture"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	sigutil "github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
 )
 
 func TestVerifyReceiptCmd_ValidReceipt(t *testing.T) {
@@ -306,6 +308,95 @@ func TestVerifyReceiptCmd_PostureRequiresSignedSessionBinding(t *testing.T) {
 	if !strings.Contains(output, "Containment: UNKNOWN") ||
 		!strings.Contains(output, "receipt actor/principal binding has no contained uid") {
 		t.Fatalf("missing fail-closed containment reason:\n%s", output)
+	}
+}
+
+func TestVerifyReceiptCmd_PostureMLDSA(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "posture.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := hex.EncodeToString(pub)
+	testsignedexport.Check(t, signedexport.Posture, path, func(pin string) (string, error) {
+		args := []string{"--chain", dir, "--key", key, "--posture", path, "--posture-key", key}
+		if pin == "" {
+			// Without a pin the command says nothing about the companion.
+			out, err := runVerifyReceipt(t, args...)
+			if strings.Contains(out, "Posture signatures checked") {
+				t.Errorf("unpinned text output included Posture signatures checked:\n%s", out)
+			}
+			jsonOut, jsonErr := runVerifyReceipt(t, append(append([]string(nil), args...), "--json")...)
+			if jsonErr != nil {
+				t.Errorf("unpinned JSON verify failed: %v", jsonErr)
+			}
+			if strings.Contains(jsonOut, "posture_signatures_checked") {
+				t.Errorf("unpinned JSON output included posture_signatures_checked:\n%s", jsonOut)
+			}
+			return out + "Ed25519 only", err
+		}
+		return runVerifyReceipt(t, append(args, "--mldsa-public-key", pin)...)
+	})
+}
+
+func TestVerifyReceiptPinFlagRejections(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	posturePath := filepath.Join(t.TempDir(), "posture.json")
+	if err := os.WriteFile(posturePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := hex.EncodeToString(pub)
+	standalone := filepath.Join(t.TempDir(), "receipt.json")
+	if err := os.WriteFile(standalone, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "explicit empty pin", args: []string{standalone, "--mldsa-public-key="}},
+		{name: "pin without supported mode", args: []string{standalone, "--mldsa-public-key", "00"}},
+		{name: "posture on standalone input", args: []string{standalone, "--posture", posturePath, "--mldsa-public-key", "00"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runVerifyReceipt(t, tc.args...)
+			if cliutil.ExitCodeOf(err) != cliutil.ExitConfig {
+				t.Fatalf("exit %d, err %v, want configuration error\n%s", cliutil.ExitCodeOf(err), err, out)
+			}
+			if strings.Contains(out, "Chain integrity") || strings.Contains(out, "VALID PREFIX") {
+				t.Fatalf("rejection printed a verification result:\n%s", out)
+			}
+		})
+	}
+	out, err := runVerifyReceipt(t, "--chain", dir, "--key", key, "--posture", posturePath, "--posture-key", key)
+	if err != nil {
+		t.Fatalf("pinned-mode control without an ML-DSA pin failed: %v\n%s", err, out)
 	}
 }
 
@@ -2467,4 +2558,54 @@ func TestReceiptCommandsRejectLocationWithoutChain(t *testing.T) {
 func testHexSHA256(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestVerifyReceiptCmd_ExpiredPostureMLDSA(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runContinuityChain(t, dir, priv, 1)
+	capsule, err := posturepkg.Emit(config.Defaults(), posturepkg.Options{SigningKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsule.GeneratedAt = time.Now().UTC().Add(-48 * time.Hour)
+	capsule.ExpiresAt = capsule.GeneratedAt.Add(24 * time.Hour)
+	// Form the public canonical payload independently of posture's private helper.
+	raw, err := json.Marshal(capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	delete(payload, "signature")
+	delete(payload, "signer_key_id")
+	canonical, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsule.Signature = hex.EncodeToString(ed25519.Sign(priv, canonical))
+	if err := posturepkg.VerifyAt(capsule, pub, capsule.GeneratedAt); err != nil {
+		t.Fatalf("invalid fixture: %v", err)
+	}
+	if err := posturepkg.Verify(capsule, pub); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("fixture is not expired: %v", err)
+	}
+	_, pin, partner := testsignedexport.Key(t, signedexport.Posture)
+	path, _, err := posturepkg.WriteProofJSONWithCompanion(t.TempDir(), capsule, partner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--chain", dir, "--key", hex.EncodeToString(pub), "--posture", path, "--posture-key", hex.EncodeToString(pub), "--mldsa-public-key", pin}
+	out, err := runVerifyReceipt(t, args...)
+	if err != nil {
+		t.Fatalf("archived chain rejected: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Ed25519 and ML-DSA-87") || !strings.Contains(out, "Containment: UNKNOWN") {
+		t.Fatalf("missing signature/freshness distinction:\n%s", out)
+	}
 }

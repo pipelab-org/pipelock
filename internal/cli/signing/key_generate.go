@@ -88,9 +88,10 @@ func keyGenerateGroupCmd() *cobra.Command {
 binding. Subcommands:
   generate      Generate one keypair bound to a recognised wire purpose
   export-public Export the public half of a generated signing key
+  generate-mldsa Generate the ML-DSA-87 partner of a signing key
   generate-escrow Generate a hybrid escrow keypair`,
 	}
-	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), generateEscrowKeyCmd())
+	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), keyGenerateMLDSACmd(), generateEscrowKeyCmd())
 	return cmd
 }
 

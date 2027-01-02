@@ -32,7 +32,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
 )
 
 func TestFleetCompareCommand(t *testing.T) {
@@ -220,6 +222,34 @@ func TestFleetCompareExactRun(t *testing.T) {
 				t.Fatal("recorder changed")
 			}
 		})
+	}
+}
+
+func TestFleetCompareChecksTheReportCompanion(t *testing.T) {
+	f := newComparisonFixture(t, 0)
+	f.sign(t)
+	testsignedexport.Check(t, signedexport.FleetReport, f.options.report, func(pin string) (string, error) {
+		f.options.reportMLDSAPin = pin
+		result, err := f.run(t, t.Context())
+		if err != nil {
+			if errors.Is(err, errComparisonPartial) {
+				t.Error("a refused report still produced a comparison")
+			}
+			return "", err
+		}
+		if result.Status != comparisonMatched {
+			t.Errorf("comparison: %+v", result)
+		}
+		return signedexport.Checked(pin), nil
+	})
+
+	for _, blank := range []string{"", "   "} {
+		cmd := fleetCompareCmd()
+		cmd.SetArgs([]string{"--" + signedexport.PinFlag + "=" + blank})
+		cmd.SilenceErrors = true
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--"+signedexport.PinFlag+" requires") {
+			t.Errorf("blank pin %q was accepted: %v", blank, err)
+		}
 	}
 }
 

@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // predicateType is the SLSA predicate type used in attestations.
@@ -40,6 +42,9 @@ type Attestation struct {
 	Mode          string `json:"mode"`
 	Bundle        string `json:"bundle"`
 	SignerID      string `json:"signer_id"`
+	// MLDSA is one pqsig line over the same bytes as Bundle. Verifiers that
+	// predate it ignore it.
+	MLDSA string `json:"mldsa,omitempty"`
 }
 
 // Digest holds cryptographic hashes of a tool definition.
@@ -232,6 +237,8 @@ func sortAndMarshal(v interface{}) interface{} {
 // The "/v1" segment versions the scheme for future agility.
 const provenanceSigContext = "pipelock/provenance/v1:"
 
+const mldsaDomain = pqsig.Domain("pipelock MCP tool provenance v1")
+
 // pipelockSigningInput returns the domain-separated bytes signed and verified
 // for a pipelock-mode attestation over the given tool digest.
 func pipelockSigningInput(digest string) []byte {
@@ -267,6 +274,22 @@ func SignPipelock(tools []ToolDef, privKey ed25519.PrivateKey, keyID string) ([]
 	}
 
 	return attestations, nil
+}
+
+// AddMLDSA adds an ML-DSA-87 signature to each pipelock-mode attestation, beside
+// the Ed25519 one.
+func AddMLDSA(attestations []Attestation, key *pqsig.PrivateKey) error {
+	for i := range attestations {
+		if attestations[i].Mode != ModePipelock {
+			return fmt.Errorf("expected mode %q, got %q", ModePipelock, attestations[i].Mode)
+		}
+		line, err := mldsaDomain.Sign(key, pipelockSigningInput(attestations[i].Digest.SHA256))
+		if err != nil {
+			return fmt.Errorf("sign tool attestation: %w", err)
+		}
+		attestations[i].MLDSA = line
+	}
+	return nil
 }
 
 // VerifyPipelock verifies a pipelock-mode attestation against an Ed25519 public key.

@@ -4,7 +4,6 @@
 package audit
 
 import (
-	"crypto/ed25519"
 	"fmt"
 	"io"
 	"maps"
@@ -139,7 +138,7 @@ Examples:
 			}
 
 			// Load signing key if requested.
-			var privKey ed25519.PrivateKey
+			var key *signing.SigningKey
 			protected := map[string]string{}
 			if input != "" && input != "-" {
 				maps.Copy(protected, cliutil.ExistingFileLabels("--input", []string{input}))
@@ -154,15 +153,19 @@ Examples:
 					return fmt.Errorf("resolving keystore: %w", err)
 				}
 				ks := signing.NewKeystore(dir)
-				privKey, err = ks.LoadPrivateKey(agentName)
+				loaded, err := ks.LoadSigningKey(agentName)
 				if err != nil {
-					return fmt.Errorf("loading signing key for agent %q: %w", agentName, err)
+					return fmt.Errorf("loading signing key: %w", err)
 				}
+				key = &loaded
 				keyPath, pathErr := ks.PrivateKeyPath(agentName)
 				if pathErr != nil {
 					return pathErr
 				}
 				protected["the signing key"] = keyPath
+				if key.Partner != nil {
+					protected["the ML-DSA signing key"] = ks.PartnerPrivateKeyPath(agentName)
+				}
 			}
 			if err := cliutil.RefuseOutputAliases(protected, map[string]string{"--output": output}); err != nil {
 				return err
@@ -179,7 +182,7 @@ Examples:
 					return err
 				}
 			case formatBundle:
-				if err := report.WriteBundle(output, rpt, privKey); err != nil {
+				if err := report.WriteBundle(output, rpt, key); err != nil {
 					return fmt.Errorf("writing bundle: %w", err)
 				}
 			}

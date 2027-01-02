@@ -20,6 +20,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/contain/workspacediff"
@@ -332,7 +335,35 @@ func runContainRun(
 		env.probe.lifecycle.record.PolicySHA256 = runCfg.CanonicalPolicyHash()
 	}
 	env.probe.display = resolveLaunchDisplay(runCfg, env.probe.display, probeXvfbPresent(env.probe))
+	if runCfg.Containment.PostureMLDSAKeyFile != "" || runCfg.Containment.WorkspaceMLDSAKeyFile != "" {
+		outputs := signedexport.OutputPaths(filepath.Join(opts.postureOutput, posturepkg.ProofFilename), runCfg.Containment.PostureMLDSAKeyFile != "")
+		if !opts.servicePrestart {
+			statement := filepath.Join(opts.postureOutput, workspacediff.Filename)
+			outputs["workspace statement"] = statement
+			if runCfg.Containment.WorkspaceMLDSAKeyFile != "" {
+				outputs["workspace ML-DSA companion"] = statement + pqsig.Extension
+			}
+		}
+		if err := cliutil.RefuseOutputAliases(map[string]string{
+			"--config": opts.configFile, "Ed25519 signing key": runCfg.FlightRecorder.SigningKeyPath,
+			"posture ML-DSA key":   runCfg.Containment.PostureMLDSAKeyFile,
+			"workspace ML-DSA key": runCfg.Containment.WorkspaceMLDSAKeyFile,
+		}, outputs); err != nil {
+			return err
+		}
+	}
 	workspaceSigningKey, workspaceSigningKeyErr := resolveWorkspaceStatementSigningKey(runCfg)
+	var workspaceMLDSAKey *pqsig.PrivateKey
+	if !opts.servicePrestart && runCfg.Containment.WorkspaceMLDSAKeyFile != "" {
+		if workspaceSigningKeyErr != nil {
+			return fmt.Errorf("workspace statement Ed25519 key: %w", workspaceSigningKeyErr)
+		}
+		key, err := loadContainMLDSAKey(ctx, env.probe, runCfg, signedexport.Workspace, runCfg.Containment.WorkspaceMLDSAKeyFile, "containment.workspace_mldsa_key_file")
+		if err != nil {
+			return err
+		}
+		workspaceMLDSAKey = key
+	}
 	if len(grants) > 0 && workspaceSigningKeyErr != nil {
 		_, _ = fmt.Fprintf(stdout, "  [WARN] workspace change statement will be unavailable: %v\n", workspaceSigningKeyErr)
 		_, _ = fmt.Fprintf(stdout, "%s reason=%q\n", workspaceStatementUnavailableLine, workspaceSigningKeyErr.Error())
@@ -406,12 +437,15 @@ func runContainRun(
 	// loaded before launch.
 	if len(beforeSnapshots) > 0 && workspaceSigningKeyErr == nil {
 		stmtPath, incomplete, incompleteReason, boundaryCheck, stmtErr := emitContainRunWorkspaceStatement(opts, env.probe, grants, workspaceStatementInputs{
-			before: beforeSnapshots, controls: controls, posture: posture, key: workspaceSigningKey,
+			before: beforeSnapshots, controls: controls, posture: posture, key: workspaceSigningKey, mldsaKey: workspaceMLDSAKey,
 		})
 		switch {
 		case stmtErr != nil:
 			_, _ = fmt.Fprintf(stderr, "pipelock contain run: workspace change statement failed: %v\n", stmtErr)
 			_, _ = fmt.Fprintf(stdout, "%s reason=%q\n", workspaceStatementUnavailableLine, stmtErr.Error())
+			if workspaceMLDSAKey != nil {
+				return errors.Join(launchErr, stmtErr)
+			}
 		case incomplete:
 			// The statement was signed and written successfully, but its
 			// CONTENT says the diff could not fully observe the workspace
@@ -486,6 +520,7 @@ type workspaceStatementInputs struct {
 	controls map[string]workspacediff.ControlSurfaceStatement
 	posture  postureEmission
 	key      ed25519.PrivateKey
+	mldsaKey *pqsig.PrivateKey
 }
 
 // emitContainRunWorkspaceStatement diffs each granted workspace against its
@@ -540,7 +575,7 @@ func emitContainRunWorkspaceStatement(
 	if err != nil {
 		return "", false, "", "", err
 	}
-	path, err = workspacediff.WriteJSON(filepath.Dir(inputs.posture.path), signed)
+	path, err = workspacediff.WriteJSONWithCompanion(filepath.Dir(inputs.posture.path), signed, inputs.mldsaKey)
 	if err != nil {
 		return "", false, "", "", err
 	}
@@ -848,8 +883,30 @@ func parseAgentGIDs(ids []string, primary uint32) ([]uint32, error) {
 	return out, nil
 }
 
+func loadContainMLDSAKey(ctx context.Context, env *probeEnv, cfg *config.Config, kind signedexport.Kind, path, setting string) (*pqsig.PrivateKey, error) {
+	if path == "" {
+		return nil, nil
+	}
+	path = filepath.Clean(path)
+	classical := filepath.Clean(cfg.FlightRecorder.SigningKeyPath)
+	if !filepath.IsAbs(path) || filepath.Dir(path) != filepath.Dir(classical) || path == classical {
+		return nil, fmt.Errorf("%s must name a separate absolute key file beside flight_recorder.signing_key_path", setting)
+	}
+	if env == nil || env.runCmd == nil {
+		return nil, errors.New("signing-key isolation probe is unavailable")
+	}
+	if err := verifyAgentCannotReadEvidenceKey(ctx, env, path, setting); err != nil {
+		return nil, err
+	}
+	return kind.LoadSigner(path)
+}
+
 func emitContainRunPosture(cfg *config.Config, privKey ed25519.PrivateKey, outputDir string, env *probeEnv, args []string) (postureEmission, error) {
 	if err := verifyAgentCannotReadSigningKey(context.Background(), env, cfg); err != nil {
+		return postureEmission{}, err
+	}
+	companionKey, err := loadContainMLDSAKey(context.Background(), env, cfg, signedexport.Posture, cfg.Containment.PostureMLDSAKeyFile, "containment.posture_mldsa_key_file")
+	if err != nil {
 		return postureEmission{}, err
 	}
 	launchEvidence, err := containRunLaunchEvidence(env, args)
@@ -868,7 +925,7 @@ func emitContainRunPosture(cfg *config.Config, privKey ed25519.PrivateKey, outpu
 	if err != nil {
 		return postureEmission{}, err
 	}
-	path, capsuleBytes, err := posturepkg.WriteProofJSONWithBytes(outputDir, capsule)
+	path, capsuleBytes, err := posturepkg.WriteProofJSONWithCompanion(outputDir, capsule, companionKey)
 	if err != nil {
 		return postureEmission{}, err
 	}

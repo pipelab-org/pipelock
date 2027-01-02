@@ -420,7 +420,7 @@ func TestKeystoreLoadTrustedKey_NotFound(t *testing.T) {
 	}
 }
 
-func TestKeystoreResolvePublicKey_OwnKey(t *testing.T) {
+func TestKeystoreResolveVerifyKey_OwnKey(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
 
 	pub, err := ks.GenerateAgent("self")
@@ -428,16 +428,17 @@ func TestKeystoreResolvePublicKey_OwnKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resolved, err := ks.ResolvePublicKey("self")
+	key, err := ks.ResolveVerifyKey("self")
+	resolved := key.Ed25519
 	if err != nil {
-		t.Fatalf("ResolvePublicKey() error: %v", err)
+		t.Fatalf("ResolveVerifyKey() error: %v", err)
 	}
 	if !bytes.Equal(pub, resolved) {
 		t.Fatal("resolved key does not match own key")
 	}
 }
 
-func TestKeystoreResolvePublicKey_TrustedKey(t *testing.T) {
+func TestKeystoreResolveVerifyKey_TrustedKey(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
 
 	if _, err := ks.GenerateAgent("remote"); err != nil {
@@ -453,9 +454,9 @@ func TestKeystoreResolvePublicKey_TrustedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := ks.ResolvePublicKey("remote")
+	_, err := ks.ResolveVerifyKey("remote")
 	if err != nil {
-		t.Fatalf("ResolvePublicKey() should find trusted key: %v", err)
+		t.Fatalf("ResolveVerifyKey() should find trusted key: %v", err)
 	}
 }
 
@@ -635,7 +636,7 @@ func TestSanitizeAgentName(t *testing.T) {
 	}
 }
 
-func TestKeystoreResolvePublicKey_CorruptedKey(t *testing.T) {
+func TestKeystoreResolveVerifyKey_CorruptedKey(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
 
 	// Generate a valid agent, then corrupt the public key file.
@@ -647,9 +648,9 @@ func TestKeystoreResolvePublicKey_CorruptedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ResolvePublicKey should return the corruption error, not silently
+	// ResolveVerifyKey should return the corruption error, not silently
 	// fall through to trusted keys (which also don't exist).
-	_, err := ks.ResolvePublicKey("corrupt")
+	_, err := ks.ResolveVerifyKey("corrupt")
 	if err == nil {
 		t.Fatal("expected error for corrupted key")
 	}
@@ -727,19 +728,19 @@ func TestKeystoreAgentExists_InvalidName(t *testing.T) {
 	}
 }
 
-func TestKeystoreResolvePublicKey_InvalidName(t *testing.T) {
+func TestKeystoreResolveVerifyKey_InvalidName(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
 
-	_, err := ks.ResolvePublicKey("bad name!")
+	_, err := ks.ResolveVerifyKey("bad name!")
 	if err == nil {
 		t.Fatal("expected error for invalid agent name")
 	}
 }
 
-func TestKeystoreResolvePublicKey_NotFound(t *testing.T) {
+func TestKeystoreResolveVerifyKey_NotFound(t *testing.T) {
 	ks := NewKeystore(t.TempDir())
 
-	_, err := ks.ResolvePublicKey("nobody")
+	_, err := ks.ResolveVerifyKey("nobody")
 	if err == nil {
 		t.Fatal("expected error when key not found anywhere")
 	}

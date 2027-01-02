@@ -86,20 +86,37 @@ func ValidateAgentName(name string) error {
 // GenerateAgent creates a new Ed25519 key pair for an agent.
 // Returns an error if keys already exist unless force is true.
 func (k *Keystore) GenerateAgent(name string) (ed25519.PublicKey, error) {
-	return k.generateAgent(name, false)
+	return k.generateAgent(name, false, false)
+}
+
+// GenerateAgentWithPartner creates a new Ed25519 key pair and its ML-DSA-87
+// partner together in one atomic directory publication.
+func (k *Keystore) GenerateAgentWithPartner(name string) (ed25519.PublicKey, error) {
+	return k.generateAgent(name, false, true)
 }
 
 // ForceGenerateAgent creates a new key pair, overwriting any existing keys.
 func (k *Keystore) ForceGenerateAgent(name string) (ed25519.PublicKey, error) {
-	return k.generateAgent(name, true)
+	return k.generateAgent(name, true, false)
 }
 
-func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, error) {
+// ForceGenerateAgentWithPartner overwrites any existing keys with a new Ed25519
+// key pair and ML-DSA-87 partner in one atomic directory publication.
+func (k *Keystore) ForceGenerateAgentWithPartner(name string) (ed25519.PublicKey, error) {
+	return k.generateAgent(name, true, true)
+}
+
+func (k *Keystore) generateAgent(name string, force, withPartner bool) (ed25519.PublicKey, error) {
 	if err := ValidateAgentName(name); err != nil {
 		return nil, err
 	}
 
 	dir := k.agentDir(name)
+	if !force {
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
+			return nil, k.damagedKey(name, err)
+		}
+	}
 
 	// Validate containment of the agents/ parent BEFORE MkdirAll.
 	// If agents/ is a symlink to an external directory, MkdirAll would
@@ -112,11 +129,17 @@ func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, er
 	if err := k.validateContainment(parent); err != nil {
 		return nil, fmt.Errorf("agents directory containment check: %w", err)
 	}
+	if info, err := os.Lstat(parent); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("agents directory containment check: %q is a symlink", parent)
+	}
 	if err := os.MkdirAll(dir, dirPermission); err != nil {
 		return nil, fmt.Errorf("creating agent directory: %w", err)
 	}
 	if err := k.validateContainment(dir); err != nil {
 		return nil, fmt.Errorf("agent directory containment check: %w", err)
+	}
+	if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
+		return nil, err
 	}
 
 	var pub ed25519.PublicKey
@@ -126,14 +149,37 @@ func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, er
 		if err := k.validateContainment(dir); err != nil {
 			return fmt.Errorf("agent directory containment check: %w", err)
 		}
-		if err := k.recoverAgentTransaction(name); err != nil {
+		if err := k.recoverAgentTransaction(name); errors.Is(err, errDamagedPublication) {
+			if !force {
+				return k.damagedKeyLocked(name, err)
+			}
+		} else if err != nil {
 			return err
+		}
+		if err := k.checkAgentDirs(name); err != nil && !absentUnderfoot(err) {
+			if !force {
+				return k.damagedKeyLocked(name, err)
+			}
+			return err
+		}
+		if !force {
+			hasKey, err := anyKeyFileIn(dir)
+			if err != nil {
+				return k.damagedKeyLocked(name, err)
+			}
+			if hasKey {
+				lone, err := k.checkAgentFilesLocked(name)
+				if lone {
+					err = errors.New("the ML-DSA public key is missing")
+				}
+				if err != nil {
+					return k.damagedKeyLocked(name, err)
+				}
+				return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
+			}
 		}
 		if err := rejectAgentKeyPathCollisions(dir); err != nil {
 			return err
-		}
-		if !force && k.AgentExists(name) {
-			return fmt.Errorf("keys already exist for agent %q (use --force to overwrite)", name)
 		}
 
 		generatedPub, priv, err := GenerateKeyPair()
@@ -162,9 +208,20 @@ func (k *Keystore) generateAgent(name string, force bool) (ed25519.PublicKey, er
 		if err := writePair(stageDir, generatedPub, priv); err != nil {
 			return err
 		}
+		// Publishing replaces the whole directory. An agent that had an ML-DSA
+		// key (or requested one) gets both keys in the staged directory before
+		// publication, so readers never observe an Ed25519-only state.
+		if withPartner || partnerExistsIn(dir) || partnerExistsIn(k.agentBackupDir(name)) {
+			if err := writePartner(stageDir); err != nil {
+				return err
+			}
+		}
 		if err := publishAgentDirectory(dir, stageDir, k.agentBackupDir(name)); err != nil {
 			return fmt.Errorf("publishing agent key pair: %w", err)
 		}
+		// A forced replacement can leave the backup of an older key. The new pair
+		// is published, so failing to remove it doesn't change the result.
+		_ = os.RemoveAll(k.agentBackupDir(name))
 		pub = generatedPub
 		return nil
 	})
@@ -228,6 +285,16 @@ func (k *Keystore) agentKeyPairExists(name string) bool {
 	return keyPairCoherentIn(k.agentDir(name))
 }
 
+// errDamagedPublication marks an agent whose published key can't be used while a
+// backup of the key it replaced is still there.
+var errDamagedPublication = errors.New("the published key is incomplete or damaged, and the backup beside it holds a replaced key")
+
+// recoverAgentTransaction finishes or undoes an interrupted publication. A
+// publication writes the new keys elsewhere and renames the whole directory into
+// place, so an active directory that holds any key file was published and its
+// backup is out of date. Only an absent or empty one was not. Whether the keys
+// can be read or parsed says nothing about that: restoring the backup of a
+// damaged key would bring back one that was replaced.
 func (k *Keystore) recoverAgentTransaction(name string) error {
 	dir := k.agentDir(name)
 	backupDir := k.agentBackupDir(name)
@@ -240,16 +307,23 @@ func (k *Keystore) recoverAgentTransaction(name string) error {
 	if err := k.validateContainment(backupDir); err != nil {
 		return fmt.Errorf("agent backup directory containment check: %w", err)
 	}
-	if k.agentKeyPairExists(name) {
+	published, err := anyKeyFileIn(dir)
+	if err != nil {
+		return fmt.Errorf("checking the active agent directory: %w", err)
+	}
+	if published {
+		if !k.agentKeyPairExists(name) {
+			return errDamagedPublication
+		}
 		if err := os.RemoveAll(backupDir); err != nil {
 			return fmt.Errorf("removing committed agent backup: %w", err)
 		}
 		return nil
 	}
-	// Check the backup is a coherent pair BEFORE destroying anything. Recovery
-	// runs when the active directory is already incomplete, so the backup is the
-	// only remaining candidate; promoting one whose halves do not match would
-	// install a broken identity and take the evidence of the failure with it.
+	// Check the backup is a coherent pair BEFORE destroying anything. The active
+	// directory holds no key here, so the backup is the only remaining candidate.
+	// Promoting one whose halves do not match would install a broken identity and
+	// take the evidence of the failure with it.
 	// Refusing leaves both directories in place for an operator to inspect,
 	// which is recoverable, where a silent bad promotion is not.
 	if !keyPairCoherentIn(backupDir) {
@@ -316,8 +390,12 @@ func (k *Keystore) LoadPrivateKey(name string) (ed25519.PrivateKey, error) {
 		}
 		return priv, err
 	}
-	return nil, fmt.Errorf("private key unavailable during concurrent key publication: %w", os.ErrNotExist)
+	return nil, fmt.Errorf("private key unavailable during %w: %w", errConcurrentPublication, os.ErrNotExist)
 }
+
+// errConcurrentPublication marks a key that is missing only because another
+// process is replacing it.
+var errConcurrentPublication = errors.New("concurrent key publication")
 
 // LoadPublicKey loads an agent's own public key from the keystore.
 func (k *Keystore) LoadPublicKey(name string) (ed25519.PublicKey, error) {
@@ -341,70 +419,12 @@ func (k *Keystore) LoadPublicKey(name string) (ed25519.PublicKey, error) {
 		}
 		return pub, err
 	}
-	return nil, fmt.Errorf("public key unavailable during concurrent key publication: %w", os.ErrNotExist)
+	return nil, fmt.Errorf("public key unavailable during %w: %w", errConcurrentPublication, os.ErrNotExist)
 }
 
 func (k *Keystore) agentBackupPending(name string) bool {
 	_, err := os.Lstat(k.agentBackupDir(name))
 	return err == nil
-}
-
-// TrustKey copies a public key file into trusted_keys/<name>.pub.
-// Reads the file once, validates the key from memory, then writes.
-func (k *Keystore) TrustKey(name, pubKeyPath string) error {
-	if err := ValidateAgentName(name); err != nil {
-		return err
-	}
-
-	data, err := os.ReadFile(filepath.Clean(pubKeyPath))
-	if err != nil {
-		return fmt.Errorf("reading public key: %w", err)
-	}
-
-	// Validate the key from the data we already read.
-	if _, err := DecodePublicKey(string(data)); err != nil {
-		return fmt.Errorf("invalid public key file: %w", err)
-	}
-
-	dir := filepath.Join(k.baseDir, trustedSubdir)
-	if err := os.MkdirAll(dir, dirPermission); err != nil {
-		return fmt.Errorf("creating trusted keys directory: %w", err)
-	}
-	if err := k.validateContainment(dir); err != nil {
-		return fmt.Errorf("trusted keys directory containment check: %w", err)
-	}
-
-	dest := k.trustedKeyPath(name)
-	return atomicWrite(dest, data, 0o600)
-}
-
-// LoadTrustedKey loads a trusted agent's public key.
-func (k *Keystore) LoadTrustedKey(name string) (ed25519.PublicKey, error) {
-	if err := ValidateAgentName(name); err != nil {
-		return nil, err
-	}
-	path := k.trustedKeyPath(name)
-	if err := k.validateContainment(path); err != nil {
-		return nil, fmt.Errorf("trusted key containment check: %w", err)
-	}
-	return LoadPublicKeyFile(path)
-}
-
-// ResolvePublicKey looks up a public key by agent name, checking the agent's
-// own keys first, then trusted keys. Only falls through to trusted keys when
-// the agent's own key file is not found.
-func (k *Keystore) ResolvePublicKey(name string) (ed25519.PublicKey, error) {
-	if err := ValidateAgentName(name); err != nil {
-		return nil, err
-	}
-	pub, err := k.LoadPublicKey(name)
-	if err == nil {
-		return pub, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("loading public key for agent %q: %w", name, err)
-	}
-	return k.LoadTrustedKey(name)
 }
 
 // AgentExists returns whether a private key exists for the given agent.
@@ -477,19 +497,26 @@ func (k *Keystore) agentBackupDir(name string) string {
 // where a malicious symlink in the agents/ directory redirects key writes
 // to an attacker-controlled location outside the keystore.
 func (k *Keystore) validateContainment(path string) error {
+	_, err := k.resolveContained(path)
+	return err
+}
+
+// resolveContained is validateContainment for a caller that then opens the
+// resolved path.
+func (k *Keystore) resolveContained(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return fmt.Errorf("resolving path: %w", err)
+		return "", fmt.Errorf("resolving path: %w", err)
 	}
 	base, err := filepath.EvalSymlinks(k.baseDir)
 	if err != nil {
-		return fmt.Errorf("resolving base dir: %w", err)
+		return "", fmt.Errorf("resolving base dir: %w", err)
 	}
 	rel, err := filepath.Rel(base, resolved)
 	if err != nil || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("path %q resolves outside keystore %q", path, k.baseDir)
+		return "", fmt.Errorf("path %q resolves outside keystore %q", path, k.baseDir)
 	}
-	return nil
+	return resolved, nil
 }
 
 func (k *Keystore) trustedKeyPath(name string) string {

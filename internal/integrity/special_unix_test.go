@@ -6,8 +6,8 @@
 package integrity
 
 import (
-	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -111,25 +111,49 @@ func TestGitHelpersFailClosedOnNamedPipe(t *testing.T) {
 }
 
 func TestLoadVerifiedDoesNotWaitOnASignaturePipe(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultManifestFile)
-	m := &Manifest{Version: ManifestVersion, Files: map[string]FileEntry{}}
-	if err := m.Save(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(path+signing.SigExtension, 0o600); err != nil {
-		t.Skipf("named pipe unavailable: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := LoadVerified(path, make([]byte, ed25519.PublicKeySize))
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("a named pipe was accepted as a signature")
-		}
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("blocked on a named pipe")
+	for _, partner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partner=%v", partner), func(t *testing.T) {
+			ks := signing.NewKeystore(t.TempDir())
+			if _, err := ks.GenerateAgent("tester"); err != nil {
+				t.Fatal(err)
+			}
+			if partner {
+				if _, err := ks.AddPartner("tester"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			key, err := ks.ResolveVerifyKey("tester")
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), DefaultManifestFile)
+			m := &Manifest{Version: ManifestVersion, Files: map[string]FileEntry{}}
+			if err := m.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ks.SignFile("tester", path, ""); err != nil {
+				t.Fatal(err)
+			}
+			pipe := path + signing.SigExtension
+			if partner {
+				pipe += signing.PartnerSigExtension
+			}
+			if err := os.Remove(pipe); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+				t.Skipf("named pipe unavailable: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := LoadVerified(path, key); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("a named pipe was accepted as a signature")
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("blocked on a named pipe")
+			}
+		})
 	}
 }

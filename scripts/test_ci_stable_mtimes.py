@@ -234,6 +234,10 @@ class StableMtimesTest(unittest.TestCase):
             variable = re.fullmatch(r'"\$(\w+)"', profile)
             self.assertIsNotNone(variable, profile)
             self.assertRegex(step["run"], rf'\n\s*{variable.group(1)}="\$RUNNER_TEMP/[^"/]+"\n')
+        cover_files = re.findall(r'--write-coverpkg "\$(\w+)"', step["run"])
+        self.assertEqual(cover_files, ["fresh_cover_file", "cached_cover_file"])
+        for variable in cover_files:
+            self.assertRegex(step["run"], rf'\n\s*{variable}="\$RUNNER_TEMP/[^"/]+"\n')
 
     @unittest.skipUnless(shutil.which("go"), "go is not on PATH; real test-cache round trip requires Go")
     def test_real_go_cache_round_trip(self) -> None:

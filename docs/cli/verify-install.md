@@ -82,3 +82,12 @@ The current container and pod probes cannot affirm containment. When all direct 
 ## Scope
 
 The Browser Shield, file_sentry, MCP binary-integrity, and MCP tool-provenance checks are smoke tests. They prove the code paths work with controlled fixtures; they do not prove that every deployed client has been wired through Pipelock. Pair them with `pipelock doctor`, `pipelock contain verify`, and deployment-specific wrapper or sidecar smoke tests before claiming production enforcement.
+
+
+## Verify a saved report
+
+Use `--sign ED25519_KEY --output FILE` to save a signed report. Add
+`--mldsa-key-file KEY` to save a detached signature for the same bytes.
+`pipelock verify-install report FILE --key ED25519_PIN` checks the Ed25519
+signature offline. Add `--mldsa-public-key HEX` to require the companion, or
+`--json` for machine-readable output. See [saved evidence signatures](../evidence/signed-exports.md).

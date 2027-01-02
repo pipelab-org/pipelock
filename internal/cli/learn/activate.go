@@ -433,6 +433,7 @@ func refuseOutputsOverKeystoreKeys(keystoreDir string, protectedAgents map[strin
 			return err
 		}
 		protected[label] = keyPath
+		protected[label+" (ML-DSA)"] = ks.PartnerPrivateKeyPath(agentName)
 	}
 	if len(protected) == 0 {
 		return nil

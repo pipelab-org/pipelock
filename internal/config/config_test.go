@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/datalabel"
 	"github.com/luckyPipewrench/pipelock/internal/emitformat"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
 	"gopkg.in/yaml.v3"
 )
 
@@ -5792,6 +5796,41 @@ func TestValidate_MCPToolScanningListenerDriftResetAuthority(t *testing.T) {
 	if !bytes.Equal(valid.MCPToolScanning.ListenerDriftResetAuthorityPublicKey, publicKey) {
 		t.Fatal("validated listener reset authority did not pin the parsed public key")
 	}
+	mldsaPath := filepath.Join(t.TempDir(), "reset-authority.mldsa.pub")
+	mldsaPublic, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "key.json"), "mcp-reset-authority")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mldsaPath, []byte(mldsaPublic+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dual := valid.Clone()
+	dual.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = mldsaPath
+	if err := dual.Validate(); err != nil || dual.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey == nil {
+		t.Fatalf("ML-DSA reset key not pinned: %v", err)
+	}
+	reloaded := ValidateReload(dual, valid)
+	if !slices.ContainsFunc(reloaded, func(w ReloadWarning) bool {
+		return w.Field == "mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file"
+	}) {
+		t.Fatalf("removing the ML-DSA reset key gave no reload warning: %+v", reloaded)
+	}
+	revoked := Defaults()
+	if err := revoked.Validate(); err != nil {
+		t.Fatalf("revoked listener reset authority rejected: %v", err)
+	}
+	if warnings := ValidateReload(dual, revoked); slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
+		return w.Field == "mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file"
+	}) {
+		t.Fatalf("full revocation of listener reset authority falsely reported ML-DSA downgrade: %+v", warnings)
+	}
+	for _, bad := range []string{malformedKeyPath, filepath.Join(t.TempDir(), "missing")} {
+		broken := valid.Clone()
+		broken.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = bad
+		if err := broken.Validate(); err == nil {
+			t.Fatalf("accepted an unusable ML-DSA reset key %q", bad)
+		}
+	}
 	cloned := valid.Clone()
 	cloned.MCPToolScanning.ListenerDriftResetAuthorityPublicKey[0] ^= 0xff
 	if bytes.Equal(cloned.MCPToolScanning.ListenerDriftResetAuthorityPublicKey, valid.MCPToolScanning.ListenerDriftResetAuthorityPublicKey) {
@@ -5800,9 +5839,13 @@ func TestValidate_MCPToolScanningListenerDriftResetAuthority(t *testing.T) {
 
 	for name, mutate := range map[string]func(*Config){
 		"missing control file": func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetFile = "" },
-		"missing public key":   func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "" },
-		"missing target":       func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "" },
-		"blank target":         func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "   " },
+		"ML-DSA key alone": func(cfg *Config) {
+			*cfg = *Defaults()
+			cfg.MCPToolScanning.ListenerDriftResetAuthorityMLDSAPublicKeyFile = mldsaPath
+		},
+		"missing public key": func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "" },
+		"missing target":     func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "" },
+		"blank target":       func(cfg *Config) { cfg.MCPToolScanning.ListenerDriftResetTarget = "   " },
 		"missing public key file": func(cfg *Config) {
 			cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile = "/missing/reset-authority.pub"
 		},
@@ -12556,6 +12599,40 @@ func TestLoad_FlightRecorderRequireContainmentEvidenceReloadStates(t *testing.T)
 	}
 }
 
+func TestValidate_FlightRecorderPostureSignerMLDSAKey(t *testing.T) {
+	publicKey, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pin, _ := testsignedexport.Key(t, signedexport.Posture)
+	for _, tc := range []struct {
+		name, value, wantErr string
+		required             bool
+	}{
+		{name: "omitted", required: true},
+		{name: "null", value: "~", required: true},
+		{name: "valid", value: pin, required: true},
+		{name: "malformed", value: "abcd", required: true, wantErr: "posture_signer_mldsa_public_key"},
+		{name: "blank text", value: "' '", required: true, wantErr: "posture_signer_mldsa_public_key"},
+		{name: "nothing checks it", value: pin, wantErr: "requires flight_recorder.require_containment_evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  dir: /tmp/recorder\n  signing_key_path: /tmp/recorder.key\n  posture_signer_key: %x\n  require_containment_evidence: %t\n", publicKey, tc.required)
+			if tc.value != "" {
+				body += "  posture_signer_mldsa_public_key: " + tc.value + "\n"
+			}
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidate_FlightRecorderContainmentPinsPostureSignerKey(t *testing.T) {
 	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -17457,5 +17534,56 @@ func TestRemovedVolumeSpikeRatioField(t *testing.T) {
 				t.Fatalf("Load error = %q, want substring %q", err.Error(), tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestToolProvenanceMLDSAKeys(t *testing.T) {
+	public, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "key.json"), "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := pqsig.GenerateKeyFile(filepath.Join(t.TempDir(), "other.json"), "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edKey := strings.Repeat("aa", 32)
+	with := func(edKeys, pqKeys []string) *Config {
+		cfg := Defaults()
+		cfg.MCPToolProvenance.Enabled = true
+		cfg.MCPToolProvenance.Action = ActionBlock
+		cfg.MCPToolProvenance.TrustedKeys = edKeys
+		cfg.MCPToolProvenance.TrustedMLDSAKeys = pqKeys
+		return cfg
+	}
+	if err := with([]string{edKey}, []string{public}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, keys := range [][]string{{"not-hex"}, {""}, {public, public}} {
+		if err := with([]string{edKey}, keys).Validate(); err == nil {
+			t.Errorf("accepted %.20q", keys)
+		}
+	}
+	hasPinWarning := func(warnings []ReloadWarning) bool {
+		return slices.ContainsFunc(warnings, func(w ReloadWarning) bool {
+			return w.Field == "mcp_tool_provenance.trusted_mldsa_keys"
+		})
+	}
+	// Removing ML-DSA pins while Ed25519 keys remain trusted is a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public}), with([]string{edKey}, nil)); !hasPinWarning(warnings) {
+		t.Errorf("removing the ML-DSA pin while keeping Ed25519 keys gave no reload warning: %+v", warnings)
+	}
+	// Fully revoking a compromised key (both Ed25519 and ML-DSA cleared) is not a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public}), with(nil, nil)); hasPinWarning(warnings) {
+		t.Errorf("full revocation of trusted provenance keys falsely reported a downgrade: %+v", warnings)
+	}
+	// Revoking one of two ML-DSA keys while another remains pinned is not a downgrade.
+	if warnings := ValidateReload(with([]string{edKey}, []string{public, other}), with([]string{edKey}, []string{other})); hasPinWarning(warnings) {
+		t.Errorf("revoking one of two ML-DSA keys falsely reported a downgrade: %+v", warnings)
+	}
+	// Enabling provenance from off without ML-DSA pins is not a downgrade.
+	disabled := with([]string{edKey}, []string{public})
+	disabled.MCPToolProvenance.Enabled = false
+	if warnings := ValidateReload(disabled, with([]string{edKey}, nil)); hasPinWarning(warnings) {
+		t.Errorf("enabling provenance from disabled falsely reported a downgrade: %+v", warnings)
 	}
 }

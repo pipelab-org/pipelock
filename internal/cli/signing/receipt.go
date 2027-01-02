@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
@@ -52,6 +54,7 @@ func VerifyReceiptCmd() *cobra.Command {
 	var allowUnpinned bool
 	var allowUnanchoredSeal bool
 	var fleetReport bool
+	var mldsaPin string
 	var cleanReport string
 	var showRaw bool
 	var hexdump bool
@@ -149,6 +152,16 @@ Examples:
 			return validateReceiptSourceArgs(args, chainDir)
 		},
 		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) (retErr error) {
+			if cmd.Flags().Changed(signedexport.PinFlag) && (mldsaPin == "" || !fleetReport && posturePath == "") {
+				return configError(fmt.Errorf("--%s requires a nonempty pin and --fleet-report or --posture", signedexport.PinFlag))
+			}
+			if mldsaPin != "" && groupID != "" {
+				return configError(fmt.Errorf("--%s can't be combined with --group, which doesn't read a posture capsule", signedexport.PinFlag))
+			}
+			if mldsaPin != "" && !fleetReport && (cleanReport != "" ||
+				chainDir == "" && (len(args) != 1 || !strings.HasSuffix(args[0], ".jsonl"))) {
+				return configError(fmt.Errorf("--%s with --posture requires chain verification", signedexport.PinFlag))
+			}
 			if chainDir == "" && locationID != "" {
 				return configError(errors.New("--location requires --chain"))
 			}
@@ -194,10 +207,11 @@ Examples:
 			}
 			out := &firstOutputErrWriter{w: cmd.OutOrStdout()}
 			var reports []chainCLIReport
-			if jsonOutput {
+			var postureChecked string
+			if jsonOutput && !fleetReport {
 				out.w = io.Discard
 				defer func() {
-					report := aggregateChainReports(reports, retErr, chainDir != "", wholeRecorder)
+					report := aggregateChainReports(reports, retErr, chainDir != "", wholeRecorder, postureChecked)
 					if err := json.NewEncoder(cmd.OutOrStdout()).Encode(report); err != nil && (retErr == nil || isPrefixError(retErr)) {
 						retErr = fmt.Errorf("write JSON report: %w", err)
 					}
@@ -207,7 +221,10 @@ Examples:
 			if cmd.Flags().Changed("expect-seq") {
 				expectedSeq = &expectSeq.Legacy
 			}
-			if (expectHead != "" || expectedSeq != nil || jsonOutput) && (fleetReport || (jsonOutput && cleanReport != "") || (chainDir == "" && (len(args) == 0 || !strings.HasSuffix(args[0], ".jsonl")))) {
+
+			chainSource := chainDir != "" || len(args) == 1 && strings.HasSuffix(args[0], ".jsonl")
+			if (expectHead != "" || expectedSeq != nil) && (fleetReport || !chainSource) ||
+				jsonOutput && !fleetReport && (!chainSource || cleanReport != "") {
 				return configError(errors.New("end-proof and JSON flags require a receipt chain"))
 			}
 			if allowPrefix && !fleetReport && chainDir == "" && (len(args) == 0 || !strings.HasSuffix(args[0], ".jsonl")) {
@@ -311,6 +328,19 @@ Examples:
 					KeyHex: postureKey,
 				},
 			}
+			if mldsaPin != "" && !fleetReport {
+				pinned, err := readReceiptPosture(verifyOpts.Posture, mldsaPin)
+				if err != nil {
+					return err
+				}
+				if err := posture.VerifyAt(pinned.capsule, pinned.key, pinned.capsule.GeneratedAt); err != nil {
+					return err
+				}
+				verifyOpts.Posture.pinned = pinned
+				postureChecked = pinned.checked
+				_, _ = fmt.Fprintf(out, "  Posture signatures checked: %s\n", postureChecked)
+			}
+
 			for _, endorsementPath := range endorsementPaths {
 				endorsement, loadErr := receipt.LoadRotationEndorsementFile(endorsementPath)
 				if loadErr != nil {
@@ -319,6 +349,9 @@ Examples:
 				verifyOpts.RotationEndorsements = append(verifyOpts.RotationEndorsements, endorsement)
 			}
 			if fleetReport {
+				if posturePath != "" {
+					return configError(errors.New("--fleet-report cannot be combined with --posture"))
+				}
 				if wholeRecorder {
 					return configError(fmt.Errorf("--whole-recorder cannot be combined with --fleet-report"))
 				}
@@ -331,7 +364,7 @@ Examples:
 				if cmd.Flags().Changed("session") {
 					return configError(fmt.Errorf("--fleet-report cannot be combined with --session"))
 				}
-				return outputResult(out, verifyFleetReportWithOptions(out, args[0], trustedKeys, allowUnpinned, allowPrefix))
+				return outputResult(out, verifyFleetReportWithOptions(out, args[0], fleetReportVerifyOptions{trustedKeys: trustedKeys, allowUnpinned: allowUnpinned, allowPrefix: allowPrefix, mldsaPin: mldsaPin, jsonOutput: jsonOutput}))
 			}
 			if resolvedLocation != nil && cleanReport == "" {
 				explicit := cmd.Flags().Changed("session")
@@ -455,7 +488,7 @@ Examples:
 	cmd.Flags().StringVar(&sessionID, "session", "proxy", "receipt chain session ID inside the evidence directory")
 	cmd.Flags().StringVar(&locationID, "location", "", "location path relative to the evidence directory")
 	cmd.Flags().BoolVar(&allowPrefix, "allow-prefix", false, "return success for a valid prefix while reporting its unproven end")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit integrity, end proof, scope, and signer trust as JSON for chains")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit integrity, end proof, scope, and signer trust as JSON for chains or fleet reports")
 	cmd.Flags().StringVar(&expectHead, "expect-head", "", "require the selected chain tip to equal this independently known receipt hash")
 	v3Flags.Bind(cmd)
 	cmd.Flags().Var(&expectSeq, "expect-seq", "require this independently known final sequence for the selected chain")
@@ -463,6 +496,7 @@ Examples:
 	cmd.Flags().BoolVar(&requireSeal, "require-seal", false, "with --whole-recorder, fail if any run lacks a transcript-root seal")
 	cmd.Flags().BoolVar(&allowUnpinned, "allow-unpinned", false, "allow structural-only verification without a trusted signer key")
 	cmd.Flags().BoolVar(&allowUnanchoredSeal, "allow-unanchored-seal", false, "with --whole-recorder, accept a recorder whose transcript_root seal is not covered by a signed checkpoint (recorder entries after the last signed checkpoint that are not receipts are then hash-linked but not authenticated; every action and evidence receipt is still signature-verified)")
+	cmd.Flags().StringVar(&mldsaPin, signedexport.PinFlag, "", signedexport.PinHelp+" (with --fleet-report or --posture)")
 	cmd.Flags().BoolVar(&fleetReport, "fleet-report", false, "verify a Fleet Receipt Report DSSE envelope")
 	cmd.Flags().StringVar(&cleanReport, "clean-report", "", "write minimal offline-verifiable action report after chain and defer-pair validation")
 	cmd.Flags().BoolVar(&showRaw, "show-raw", false, "append raw display fields in human output")
@@ -539,6 +573,7 @@ type receiptPrintOptions struct {
 type receiptPostureOptions struct {
 	Path   string
 	KeyHex string
+	pinned *receiptPostureArtifact
 }
 
 type verifyReceiptOptions struct {
@@ -1439,31 +1474,81 @@ func unpinnedSingleReceiptResult(unpinned bool, opts verifyReceiptOptions) error
 	return nil
 }
 
-func verifyFleetReportWithOptions(out io.Writer, path string, trustedKeys []string, allowUnpinned, allowPrefix bool) error {
+type fleetReportVerifyOptions struct {
+	trustedKeys                            []string
+	allowUnpinned, allowPrefix, jsonOutput bool
+	mldsaPin                               string
+}
+
+func verifyFleetReportWithOptions(out io.Writer, path string, opts fleetReportVerifyOptions) (retErr error) {
+	reportWritten := false
+	defer func() {
+		if !opts.jsonOutput || retErr == nil || reportWritten {
+			return
+		}
+		report := struct {
+			endproof.Report
+			Valid bool   `json:"valid"`
+			Error string `json:"error"`
+		}{Report: endproof.New(false, "fleet-report"), Error: retErr.Error()}
+		if err := json.NewEncoder(out).Encode(report); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("write JSON report: %w", err))
+		}
+	}()
 	data, err := readOperatorFile(path)
 	if err != nil {
 		return fmt.Errorf("reading fleet receipt: %w", err)
 	}
 	env, err := fleetreceipt.UnmarshalEnvelope(data)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
+		if !opts.jsonOutput {
+			_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
+		}
 		return fmt.Errorf("fleet receipt verification failed: %w", err)
 	}
-	keyMap, err := fleetTrustedKeyMap(env, trustedKeys)
+	keyMap, err := fleetTrustedKeyMap(env, opts.trustedKeys)
 	if err != nil {
 		return err
 	}
 	result, err := fleetreceipt.VerifyEnvelope(env, keyMap)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
+		if !opts.jsonOutput {
+			_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
+		}
 		return fmt.Errorf("fleet receipt verification failed: %w", err)
 	}
+	mldsaID, err := signedexport.FleetReport.Verify(path, data, opts.mldsaPin)
+	if err != nil {
+		return err
+	}
 	endProof := result.EndProof
+	if opts.jsonOutput {
+		var signaturesChecked string
+		if mldsaID != "" {
+			signaturesChecked = signedexport.Checked(mldsaID)
+		}
+		report := struct {
+			endproof.Report
+			SignerKeyID       string `json:"signer_key_id"`
+			SignerPinned      bool   `json:"signer_pinned"`
+			SignaturesChecked string `json:"signatures_checked,omitempty"`
+			PayloadSHA256     string `json:"payload_sha256"`
+			ReportID          string `json:"report_id"`
+		}{endProof, result.SignerKeyID, !result.Unpinned, signaturesChecked, result.PayloadSHA256, result.Statement.Predicate.ReportID}
+		reportWritten = true
+		if err := json.NewEncoder(out).Encode(report); err != nil {
+			return err
+		}
+		return requireFleetReportTrust(result, opts)
+	}
 	if result.Unpinned {
 		_, _ = fmt.Fprintf(out, "FLEET RECEIPT UNPINNED: %s\n", path)
 		_, _ = fmt.Fprintln(out, unpinnedReceiptBanner)
 	} else {
 		_, _ = fmt.Fprintf(out, "FLEET RECEIPT %s: %s\n", endProof.Status, path)
+	}
+	if mldsaID != "" {
+		_, _ = fmt.Fprintf(out, "  Signatures checked: %s\n", signedexport.Checked(mldsaID))
 	}
 	_, _ = fmt.Fprintf(out, "  End proof:        %s\n", endProof.Status)
 	_, _ = fmt.Fprintf(out, "  Signer:           %s\n", result.SignerKeyID)
@@ -1491,10 +1576,14 @@ func verifyFleetReportWithOptions(out io.Writer, path string, trustedKeys []stri
 	for _, limit := range result.Statement.Predicate.Limits {
 		_, _ = fmt.Fprintf(out, "  Limit:            %s\n", resolvedLimitString(limit))
 	}
-	if result.Unpinned && !allowUnpinned {
+	return requireFleetReportTrust(result, opts)
+}
+
+func requireFleetReportTrust(result fleetreceipt.Verification, opts fleetReportVerifyOptions) error {
+	if result.Unpinned && !opts.allowUnpinned {
 		return fmt.Errorf("fleet receipt verification unpinned: pass --key for provenance or --allow-unpinned for structural-only verification")
 	}
-	return endProof.Require(allowPrefix)
+	return result.EndProof.Require(opts.allowPrefix)
 }
 
 func resolvedLimitString(raw string) string {
@@ -1930,7 +2019,7 @@ func verifyChainSummaryDetailed(out io.Writer, label string, posture receiptPost
 	}
 	report := newChainCLIReport(chainCLIReport{Path: label, Valid: result.Valid && pinErr == nil, RootHash: result.RootHash, FinalSeq: result.FinalSeq, ReceiptCount: result.ReceiptCount}, trustedKeys, scope, proof)
 	if opts.CheckEnd {
-		collectChainReport(opts, report)
+		defer func() { collectChainReport(opts, report) }()
 	}
 	if pinErr != nil {
 		_, _ = fmt.Fprintf(out, "CHAIN BROKEN: %s\n  Error: %v\n", label, pinErr)
@@ -1959,9 +2048,12 @@ func verifyChainSummaryDetailed(out io.Writer, label string, posture receiptPost
 		}
 	}
 	printReceiptLimits(out)
-	if err := printContainmentForSummary(out, posture, opts.Posture); err != nil {
+	assessment, err := containmentAssessmentForSummary(posture, opts.Posture)
+	if err != nil {
 		return err
 	}
+	report.PostureSignaturesChecked = assessment.PostureSignaturesChecked
+	printContainmentAssessment(out, assessment)
 	if unpinned {
 		_, _ = fmt.Fprintln(out, unpinnedReceiptBanner)
 		if !opts.AllowUnpinned {
@@ -2325,11 +2417,18 @@ func printContainmentForSummary(out io.Writer, summary receiptPostureSummary, op
 	if err != nil {
 		return err
 	}
+	printContainmentAssessment(out, assessment)
+	return nil
+}
+
+func printContainmentAssessment(out io.Writer, assessment evidence.ContainmentAssessment) {
 	_, _ = fmt.Fprintln(out, evidence.FormatContainmentAssessment(assessment))
+	if assessment.PostureSignaturesChecked != "" {
+		_, _ = fmt.Fprintf(out, "  Posture signatures checked: %s\n", assessment.PostureSignaturesChecked)
+	}
 	for _, reason := range assessment.Reasons {
 		_, _ = fmt.Fprintf(out, "  containment reason: %s\n", reason)
 	}
-	return nil
 }
 
 // receiptPostureSummary is what a containment assessment reads from a
@@ -2374,41 +2473,71 @@ func summarizeReceiptsForPosture(receipts []receipt.Receipt) receiptPostureSumma
 	return s
 }
 
+type receiptPostureArtifact struct {
+	capsule *posture.Capsule
+	key     ed25519.PublicKey
+	checked string
+}
+
+func readReceiptPosture(opts receiptPostureOptions, mldsaPin string) (*receiptPostureArtifact, error) {
+	if strings.TrimSpace(opts.KeyHex) == "" {
+		return nil, fmt.Errorf("--posture-key is required when --posture is supplied")
+	}
+	data, err := readOperatorFile(opts.Path)
+	if err != nil {
+		return nil, fmt.Errorf("reading posture capsule: %w", err)
+	}
+	var capsule posture.Capsule
+	if err := json.Unmarshal(data, &capsule); err != nil {
+		return nil, fmt.Errorf("parsing posture capsule: %w", err)
+	}
+	key, err := evidence.DecodePostureKey(opts.KeyHex)
+	if err != nil {
+		return nil, fmt.Errorf("decode posture key: %w", err)
+	}
+	mldsaID, err := signedexport.Posture.Verify(opts.Path, data, mldsaPin)
+	if err != nil {
+		return nil, err
+	}
+	var checked string
+	if mldsaID != "" {
+		checked = signedexport.Checked(mldsaID)
+	}
+	return &receiptPostureArtifact{capsule: &capsule, key: key, checked: checked}, nil
+}
+
 func containmentAssessmentForSummary(summary receiptPostureSummary, opts receiptPostureOptions) (evidence.ContainmentAssessment, error) {
 	if opts.Path == "" {
 		return evidence.AssessContainment(evidence.ContainmentAssessmentOptions{}), nil
 	}
-	if strings.TrimSpace(opts.KeyHex) == "" {
-		return evidence.ContainmentAssessment{}, fmt.Errorf("--posture-key is required when --posture is supplied")
-	}
-	data, err := readOperatorFile(opts.Path)
-	if err != nil {
-		return evidence.ContainmentAssessment{}, fmt.Errorf("reading posture capsule: %w", err)
-	}
-	var capsule posture.Capsule
-	if err := json.Unmarshal(data, &capsule); err != nil {
-		return evidence.ContainmentAssessment{}, fmt.Errorf("parsing posture capsule: %w", err)
-	}
-	key, err := evidence.DecodePostureKey(opts.KeyHex)
-	if err != nil {
-		return evidence.ContainmentAssessment{}, fmt.Errorf("decode posture key: %w", err)
+	artifact := opts.pinned
+	if artifact == nil {
+		var err error
+		artifact, err = readReceiptPosture(opts, "")
+		if err != nil {
+			return evidence.ContainmentAssessment{}, err
+		}
 	}
 	from, to := summary.from, summary.to
 	binding := summary.binding
-	capsuleHash, err := postureCapsuleSHA256(&capsule)
+	capsuleHash, err := postureCapsuleSHA256(artifact.capsule)
 	if err != nil {
 		return evidence.ContainmentAssessment{}, fmt.Errorf("hash posture capsule: %w", err)
 	}
-	return evidence.AssessContainment(evidence.ContainmentAssessmentOptions{
-		Capsule:              &capsule,
-		TrustedKey:           key,
+	assessment := evidence.AssessContainment(evidence.ContainmentAssessmentOptions{
+		Capsule:              artifact.capsule,
+		TrustedKey:           artifact.key,
 		ReceiptFrom:          from,
 		ReceiptTo:            to,
 		ActorUID:             binding.containedUID,
 		CapsuleSHA256:        capsuleHash,
 		ReceiptCapsuleSHA256: binding.postureCapsuleSHA256,
 		ReceiptSignerKeyID:   binding.postureSignerKeyID,
-	}), nil
+	})
+	if assessment.PostureSignatureValid && opts.pinned == nil {
+		assessment.PostureSignaturesChecked = artifact.checked
+	}
+	return assessment, nil
 }
 
 // receiptWindow returns the earliest and latest receipt timestamps, or zero

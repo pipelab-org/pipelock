@@ -1790,6 +1790,7 @@ mcp_tool_scanning:
 | `new_tool_admission` | `"admit"` | admit or withhold. Governs baseline ADMISSION of a tool NAME absent from an already-established drift baseline, as distinct from the response VERDICT on a changed definition of an already-known name (`action` governs that). Never affects the first valid `tools/list` inventory, an empty one included, which establishes the baseline for every name in it; a failed or malformed response establishes nothing. See "New tool admission" below. Deprecated alias: `new_tool_action` (`warn`/`block`), which canonicalizes to `admit`/`withhold`; an empty value on either key is treated as absent, and only two non-empty keys are a config error. |
 | `listener_drift_reset_file` | `""` | One-shot signed reset-delegation control-file path for the HTTP reverse listener's upstream drift baseline |
 | `listener_drift_reset_authority_public_key_file` | `""` | Exported `mcp-reset-authority` public key used to verify listener reset delegations |
+| `listener_drift_reset_authority_mldsa_public_key_file` | `""` | ML-DSA-87 public key file. When set, a listener reset delegation needs both signatures |
 | `listener_drift_reset_target` | `""` | Stable listener identity that a reset delegation must name |
 
 `pipelock mcp proxy`, the MCP listener, and `pipelock mcp scan` enable tool scanning when the section is omitted, empty, or null. A section that sets `action` and leaves `enabled` out or null is on, with that action; `detect_drift` is then on unless you set it to `false`. Intentional disabling requires `enabled: false` with a nonempty `action`. Legacy false settings with an omitted, empty, or null action retain tool scanning and print the compatibility warning described above. When intentionally disabled in scan mode, tool definitions remain unscanned and cannot be reported clean.
@@ -2057,6 +2058,17 @@ pipelock signing reset inspect \
   --public-key-file /etc/pipelock/reset-authority.pub
 pipelock signing reset revoke --file /run/pipelock/mcp-tool-drift.reset
 ```
+
+### Two signatures on MCP resets
+
+You can require an ML-DSA-87 signature on resets as well as the Ed25519 one. Make the second key on the machine that mints resets, and copy only the public half to the proxy:
+
+```bash
+pipelock signing key generate-mldsa --purpose mcp-reset-authority \
+  --out /secure/reset-authority.mldsa.json > reset-authority.mldsa.pub
+```
+
+Upgrade the proxy before you mint with both keys, because older versions refuse a reset that carries a second signature. Then add `--mldsa-key` to `pipelock signing reset mint`. When that works, set `listener_drift_reset_authority_mldsa_public_key_file`, or `--adaptive-reset-authority-mldsa-public-key-file` for adaptive resets. From then on a reset without a valid ML-DSA signature is refused. `pipelock signing reset inspect --mldsa-public-key-file` checks one before you use it.
 
 ### Acknowledged credential-request findings
 
@@ -4381,6 +4393,7 @@ dashboard_snapshot:
 | `require_receipts` | `false` | Require durable allow-path receipts from every configured receipt family before forwarding traffic or executing an MCP redirect handler. This includes TLS-intercepted CONNECT inner HTTP requests and accepted legacy MCP HTTP DELETE requests before their upstream request; a legacy GET that only opens the server event stream is not itself an action, and each event delivered on it confirms its own receipt. Response-scan warnings, successful prompt-injection strips, warned generic SSE events, image metadata and MIME rewrites, authenticated artifact and unscannable passthrough exceptions, Browser Shield decisions, and permitted A2A findings and verified card signatures also confirm receipts before delivery. Accepted Agent Card baselines confirm receipts before adoption. Signing or recording failures can stop a request with `receipt_emission_failed` or withhold an HTTP response with `response_receipt_failed`. Do not automatically repeat a write when the response was withheld. Block-path receipts remain best-effort because the action is already denied; explicitly durable deferred-resolution receipts must confirm every configured family before the journal commits the resolution. |
 | `require_containment_evidence` | `false` | Require a readable containment proof signed by the pinned `posture_signer_key` before signed receipts start. `absent`, `unreadable`, a proof without containment evidence, and a proof signed by another key refuse startup when this is true. Requires `enabled: true`, `dir`, `signing_key_path`, and `posture_signer_key`. It is startup-only; reload changes are ignored until restart. |
 | `posture_signer_key` | (empty) | Pinned Ed25519 public key, as 64 hex characters or a public-key file, used to verify containment proofs when `require_containment_evidence: true`. The runtime reads and pins the key at startup; it is not needed for ordinary receipt operation. `PIPELOCK_POSTURE_PROOF` can select an absolute proof path, but in required mode that proof must verify with this pinned key. |
+| `posture_signer_mldsa_public_key` | (empty) | Optional ML-DSA-87 public key in hex. Requires `require_containment_evidence: true`. The proof then also needs a valid signature from this key in the `.mldsa` file beside it, or signed receipts do not start. Read at startup. `contain run` writes that file when `containment.posture_mldsa_key_file` is set. |
 | `sign_checkpoints` | `true` | Ed25519 sign checkpoint entries |
 | `signing_key_path` | (empty) | Ed25519 private key for signed action receipts. When set, blocks and allows produce signed receipts, even when `require_receipts` is false. `require_receipts: true` is needed for allow-receipt references in `X-Pipelock-Receipt` response headers. Clean stream frames are summarized. Without a key, the flight recorder can still write non-receipt evidence entries. Generate a deployment receipt key with `pipelock signing key generate --purpose receipt-signing --out /etc/pipelock/keys/receipt-signing.json`; `pipelock keygen <agent-name>` creates a separate per-agent keystore key. Verify receipts with `pipelock verify-receipt <file> --key <signer.pub>` (pin the signer key; an unpinned run is structural-only and exits non-zero unless you pass `--allow-unpinned`). In `pipelock run`, changing the configured path requires restart; reload re-reads updated key bytes only when the same path stays configured. |
 | `receipt_format` | (auto) | Use `legacy` or `v3` (v3 requires Pipelock 3.9.0 or later). If omitted, an existing v3 evidence directory keeps using v3. Other directories use legacy. Changing the active format requires a restart. To return to legacy after cutover, start with a new evidence directory. V3 refuses `dashboard_snapshot`, `flight_recorder.evidence_health`, and `flight_recorder.anchor`. See [Enable v3 receipts](guides/receipt-verification.md#enable-v3-receipts). |
@@ -4399,6 +4412,9 @@ dashboard_snapshot:
 | `anchor.log_id` | `local-fake-log` | Log identifier for the local backend. |
 | `anchor.interval` | `1h` | Time trigger. Anchor after this much time has elapsed since the last successful anchor. `0` disables this trigger. |
 | `anchor.receipt_threshold` | `1000` | Count trigger. Anchor after this many new receipts. `0` disables this trigger. The first non-empty chain anchors immediately; the two triggers are ORed, and both cannot be disabled when an anchor point is set. |
+
+Managed containment can set `containment.posture_mldsa_key_file` and
+`containment.workspace_mldsa_key_file` for [detached signatures on saved evidence](evidence/signed-exports.md).
 
 With `require_receipts: true`, the legacy flight recorder must reserve disk
 space before forwarding. The reservation covers the signed decision, a
@@ -4667,7 +4683,7 @@ mcp_binary_integrity:
 | `action` | `block` | Action on manifest load failure or hash mismatch: `block` or `warn`; signature trust failures still block when `require_signature: true` |
 | `require_signature` | `false` | Verify a detached manifest signature before using the manifest; verification failures always block |
 | `signature_path` | `<manifest_path>.sig` | Detached signature path when signatures are required; unreadable or invalid signatures block |
-| `trusted_signer` | (required when signatures are required) | Keystore identity used to verify the manifest signature; missing or untrusted signer state blocks |
+| `trusted_signer` | (required when signatures are required) | Keystore identity used to verify the manifest signature; missing or untrusted signer state blocks. If the keystore has an ML-DSA-87 key for it, `<signature_path>.mldsa` must verify too |
 | `keystore` | `~/.pipelock` | Keystore used for the trusted signer lookup |
 
 Omitting `action` is fail-closed: a missing manifest, unreadable manifest, unknown binary, or hash mismatch blocks MCP subprocess spawn. Set `action: warn` only for a temporary rollout if you need the previous log-only behavior while completing the manifest.
@@ -4696,6 +4712,7 @@ mcp_tool_provenance:
 | `action` | `warn` | Action on an **unsigned** tool (no attestation): `block` or `warn` |
 | `mode` | `pipelock` | Accepted attestation mode: `pipelock` (offline Ed25519), `sigstore`, or `any` |
 | `trusted_keys` | `[]` | Ed25519 public keys trusted in `pipelock` mode |
+| `trusted_mldsa_keys` | `[]` | ML-DSA-87 public keys in hex. When set, every `pipelock` attestation also needs a signature from one of them |
 | `trusted_issuers` | `[]` | Reserved with `sigstore` mode (not yet read by the verifier) |
 | `trusted_subjects` | `[]` | Reserved with `sigstore` mode (not yet read by the verifier) |
 | `offline_only` | `true` | Never make network calls during verification |

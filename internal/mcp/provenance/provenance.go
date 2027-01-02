@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // metaKey is the _meta key under which provenance attestations are stored.
@@ -111,6 +112,10 @@ type VerifyConfig struct {
 	// TrustedKeys maps key IDs to Ed25519 public keys (pipelock mode).
 	TrustedKeys map[string]ed25519.PublicKey
 
+	// MLDSAKeys, when not empty, requires a second signature from one of them on
+	// every pipelock-mode attestation.
+	MLDSAKeys []*pqsig.PublicKey
+
 	// Mode restricts which attestation modes are accepted.
 	// "pipelock" = Ed25519 only, "sigstore" = keyless OIDC only, "any" = either.
 	Mode string
@@ -144,7 +149,17 @@ func VerifyTool(tool ToolDef, att Attestation, cfg VerifyConfig) VerificationRes
 
 	switch att.Mode {
 	case ModePipelock:
-		return verifyPipelockTool(tool, att, cfg)
+		if result = verifyPipelockTool(tool, att, cfg); result.Status != StatusVerified || len(cfg.MLDSAKeys) == 0 {
+			return result
+		}
+		if att.MLDSA == "" {
+			result.Status = StatusFailed
+			result.Detail = "required ML-DSA signature is missing"
+		} else if _, err := mldsaDomain.Verify(cfg.MLDSAKeys, pipelockSigningInput(att.Digest.SHA256), []byte(att.MLDSA), nil); err != nil {
+			result.Status = StatusFailed
+			result.Detail = err.Error()
+		}
+		return result
 	case ModeSigstore:
 		if cfg.OfflineOnly {
 			result.Status = StatusError

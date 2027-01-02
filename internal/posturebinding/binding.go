@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/posture"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
 )
 
 // Availability describes whether this process could obtain containment posture
@@ -81,7 +82,10 @@ type RuntimeReceiptOptions struct {
 	// when containment evidence is required. It must come from validated config,
 	// never from the proof capsule or environment.
 	PinnedPostureSignerKey ed25519.PublicKey
-	Stderr                 io.Writer
+	// PinnedPostureMLDSAKey is an optional ML-DSA-87 public key in hex, from the
+	// same validated config. When set, the proof also needs its signature.
+	PinnedPostureMLDSAKey string
+	Stderr                io.Writer
 }
 
 const (
@@ -105,10 +109,10 @@ const (
 // filepath.Abs-resolved (resolving would hide the operator's mistake against an
 // ambiguous cwd). The default DefaultContainRunProofPath is already absolute.
 func LoadRuntime() (Result, error) {
-	return loadRuntime(nil)
+	return loadRuntime(nil, "")
 }
 
-func loadRuntime(pinnedSignerKey ed25519.PublicKey) (Result, error) {
+func loadRuntime(pinnedSignerKey ed25519.PublicKey, mldsaPin string) (Result, error) {
 	path := strings.TrimSpace(os.Getenv(RuntimeProofEnv))
 	switch {
 	case path == "":
@@ -119,7 +123,7 @@ func loadRuntime(pinnedSignerKey ed25519.PublicKey) (Result, error) {
 		result.Cause = err
 		return result, err
 	}
-	return loadFile(path, pinnedSignerKey)
+	return loadFile(path, pinnedSignerKey, mldsaPin)
 }
 
 // LoadRuntimeForReceipts applies the one shared availability and required-
@@ -127,6 +131,9 @@ func loadRuntime(pinnedSignerKey ed25519.PublicKey) (Result, error) {
 // actionable warning for an unreadable proof in ordinary operation. Required
 // containment refuses both absent and unreadable outcomes.
 func LoadRuntimeForReceipts(opts RuntimeReceiptOptions) (Result, error) {
+	if !opts.RequireContainmentEvidence && opts.PinnedPostureMLDSAKey != "" {
+		return Result{}, errors.New("containment posture ML-DSA key requires flight_recorder.require_containment_evidence")
+	}
 	if !opts.ReceiptSigningEnabled {
 		if opts.RequireContainmentEvidence {
 			return Result{}, errors.New("containment evidence requires signed receipts")
@@ -136,7 +143,7 @@ func LoadRuntimeForReceipts(opts RuntimeReceiptOptions) (Result, error) {
 	if opts.RequireContainmentEvidence && len(opts.PinnedPostureSignerKey) != ed25519.PublicKeySize {
 		return Result{}, errors.New("containment evidence requires a pinned posture signer key; set flight_recorder.posture_signer_key")
 	}
-	result, err := loadRuntime(opts.PinnedPostureSignerKey)
+	result, err := loadRuntime(opts.PinnedPostureSignerKey, opts.PinnedPostureMLDSAKey)
 	if err != nil {
 		if opts.RequireContainmentEvidence {
 			return Result{}, fmt.Errorf("verify containment posture proof against pinned signer key: %w", err)
@@ -191,10 +198,10 @@ func unreadableProofWarning(result Result) string {
 // A present-but-invalid capsule returns AvailabilityInvalid and an error so it
 // never binds misleading fields.
 func LoadFile(path string) (Result, error) {
-	return loadFile(path, nil)
+	return loadFile(path, nil, "")
 }
 
-func loadFile(path string, pinnedSignerKey ed25519.PublicKey) (Result, error) {
+func loadFile(path string, pinnedSignerKey ed25519.PublicKey, mldsaPin string) (Result, error) {
 	result := resultWithAvailability(path, AvailabilityAbsent)
 	if strings.TrimSpace(path) == "" {
 		return result, nil
@@ -230,6 +237,11 @@ func loadFile(path string, pinnedSignerKey ed25519.PublicKey) (Result, error) {
 		trustedKey = ed25519.PublicKey(pub)
 	}
 	if err := posture.VerifyAt(&capsule, trustedKey, time.Now().UTC()); err != nil {
+		result = resultWithAvailability(path, AvailabilityInvalid)
+		result.Cause = err
+		return result, fmt.Errorf("verify posture proof: %w", err)
+	}
+	if _, err := signedexport.Posture.Verify(path, data, mldsaPin); err != nil {
 		result = resultWithAvailability(path, AvailabilityInvalid)
 		result.Cause = err
 		return result, fmt.Errorf("verify posture proof: %w", err)

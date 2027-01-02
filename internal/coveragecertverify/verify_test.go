@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/coveragecert"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -462,4 +465,20 @@ func TestRunRejectsNonRegularCertificate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "regular file") {
 		t.Fatalf("Run directory certificate err = %v, want regular-file error", err)
 	}
+}
+
+func TestMLDSACoverageCertificate(t *testing.T) {
+	path, pub := writeCoverageCertVerifyFixture(t)
+	testsignedexport.Check(t, signedexport.CoverageCert, path, func(pin string) (string, error) {
+		var out bytes.Buffer
+		err := Run(Options{CertFile: path, TrustedSigners: []string{"inline=" + pub}, MLDSAPin: pin, Out: &out})
+		if pin == "" {
+			// Without a pin the output is what it was before ML-DSA support.
+			if strings.Contains(out.String(), "Signatures checked") {
+				t.Errorf("unexpected line:\n%s", out.String())
+			}
+			return out.String() + "Ed25519 only", err
+		}
+		return out.String(), err
+	})
 }

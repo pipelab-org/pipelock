@@ -1078,6 +1078,98 @@ class TestTestNameSplit(unittest.TestCase):
         fresh = set(ci_test_packages.fresh_packages(packages, ""))
         self.assertEqual(fresh, set(packages[:2]))
 
+    def test_coverpkg_names_selected_packages_and_linked_helpers_only(self) -> None:
+        module = ci_test_packages.module_path()
+        helper, companion = ci_test_packages.shared_signing_coverage_imports()
+        consumer = f"{module}/internal/coveragecertverify"
+        other = f"{module}/internal/testport"
+        self.assertEqual(ci_test_packages.coverpkg_from_deps([], {}), "")
+        self.assertEqual(ci_test_packages.coverpkg_from_deps([other], {other: set()}), "")
+        self.assertEqual(
+            ci_test_packages.coverpkg_from_deps([helper], {helper: {companion}}),
+            "",
+        )
+        self.assertEqual(
+            ci_test_packages.coverpkg_from_deps([consumer], {consumer: {companion}}),
+            f"{consumer},{companion}",
+        )
+        self.assertEqual(
+            ci_test_packages.coverpkg_from_deps(
+                [consumer, helper, other],
+                {consumer: {helper, companion}, helper: set(), other: set()},
+            ),
+            f"{consumer},{helper},{other},{companion}",
+        )
+
+    def test_merge_cover_profiles_keeps_hits_over_zeros(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            hit = root / "hit.out"
+            zero = root / "zero.out"
+            out = root / "coverage.out"
+            hit.write_text(
+                "mode: set\n"
+                "github.com/luckyPipewrench/pipelock/internal/signedexport/export.go:10.2,11.3 1 1\n"
+                "github.com/luckyPipewrench/pipelock/internal/demo/demo.go:1.1,2.2 2 1\n",
+                encoding="utf-8",
+            )
+            zero.write_text(
+                "mode: set\n"
+                "github.com/luckyPipewrench/pipelock/internal/signedexport/export.go:10.2,11.3 1 0\n"
+                "github.com/luckyPipewrench/pipelock/internal/other/other.go:3.1,4.2 1 0\n",
+                encoding="utf-8",
+            )
+            ci_test_packages.merge_cover_profiles([hit, zero, root / "missing.out"], out)
+            self.assertEqual(
+                out.read_text(encoding="utf-8"),
+                "mode: set\n"
+                "github.com/luckyPipewrench/pipelock/internal/demo/demo.go:1.1,2.2 2 1\n"
+                "github.com/luckyPipewrench/pipelock/internal/other/other.go:3.1,4.2 1 0\n"
+                "github.com/luckyPipewrench/pipelock/internal/signedexport/export.go:10.2,11.3 1 1\n",
+            )
+            zero.write_text("mode: count\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ci_test_packages.merge_cover_profiles([zero], out)
+            zero.write_text(
+                "mode: set\n"
+                "github.com/luckyPipewrench/pipelock/internal/signedexport/export.go:10.2,11.3 2 1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                ci_test_packages.merge_cover_profiles([hit, zero], out)
+
+    def test_merge_cli_rejects_a_malformed_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bad = root / "bad.out"
+            out = root / "coverage.out"
+            bad.write_text("mode: set\nnot-a-block\n", encoding="utf-8")
+            with patch.object(
+                sys, "argv",
+                ["ci_test_packages.py", "--merge-cover-profiles", str(out), "--profile", str(bad)],
+            ):
+                self.assertEqual(ci_test_packages.main(), 1)
+            self.assertFalse(out.exists())
+
+    def test_real_coverpkg_follows_the_test_binary(self) -> None:
+        if shutil.which("go") is None:
+            self.skipTest("go is not on PATH")
+        module = ci_test_packages.module_path()
+        consumer = f"{module}/internal/coveragecertverify"
+        unrelated = f"{module}/internal/testport"
+        helper, companion = ci_test_packages.shared_signing_coverage_imports()
+        deps = ci_test_packages.test_binary_deps([consumer, unrelated], "")
+        self.assertIn(helper, deps[consumer])
+        self.assertIn(companion, deps[consumer])
+        self.assertNotIn(helper, deps[unrelated])
+        self.assertNotIn(companion, deps[unrelated])
+        self.assertEqual(
+            ci_test_packages.coverpkg_from_deps([unrelated], deps),
+            "",
+        )
+        patterns = ci_test_packages.coverpkg_from_deps([consumer, unrelated], deps)
+        self.assertEqual(patterns.split(","), [consumer, unrelated, helper, companion])
+
     def test_unknown_no_race_shard_is_refused(self) -> None:
         for shard in ("proxy-9", "scanner", "scanner-4", "runtime-0", "mcp", "rest-9", "nope"):
             with self.subTest(shard=shard), self.assertRaises(ValueError):

@@ -2504,6 +2504,7 @@ func (p *Proxy) buildReceiptEmitter(cfg *config.Config) (receiptEmitterStage, er
 		ReceiptSigningEnabled:      keyPath != "",
 		RequireContainmentEvidence: cfg.FlightRecorder.RequireContainmentEvidence,
 		PinnedPostureSignerKey:     cfg.FlightRecorder.PostureSignerPublicKey,
+		PinnedPostureMLDSAKey:      cfg.FlightRecorder.PostureSignerMLDSAKey,
 		Stderr:                     os.Stderr,
 	})
 	if bindErr != nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/integrity"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -199,5 +201,177 @@ func TestDisplayPath(t *testing.T) {
 		if got := displayPath(in); got != want {
 			t.Errorf("displayPath(%q) = %s", in, got)
 		}
+	}
+}
+
+func TestIntegrity_SignedGitMigration(t *testing.T) {
+	for _, paired := range []bool{false, true} {
+		for _, location := range []string{"default", "inside", "outside"} {
+			t.Run(fmt.Sprintf("paired=%v/%s", paired, location), func(t *testing.T) {
+				keystore, dir := t.TempDir(), gitWorkspace(t)
+				ks := domsigning.NewKeystore(keystore)
+				if _, err := ks.GenerateAgent("tester"); err != nil {
+					t.Fatal(err)
+				}
+				if paired {
+					if _, err := ks.AddPartner("tester"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				manifest := filepath.Join(dir, integrity.DefaultManifestFile)
+				switch location {
+				case "inside":
+					manifest = filepath.Join(dir, "custom.json")
+				case "outside":
+					manifest = filepath.Join(t.TempDir(), "custom.json")
+				}
+				run := func(op string, flags ...string) (string, error) {
+					out, _, err := runIntegrity(t, slices.Concat([]string{op, dir, "--manifest", manifest, "--agent", "tester", "--keystore", keystore}, flags)...)
+					return out, err
+				}
+				must := func(op string, flags ...string) string {
+					t.Helper()
+					out, err := run(op, flags...)
+					if err != nil {
+						t.Fatalf("%s: %v\n%s", op, err, out)
+					}
+					return out
+				}
+				partner := manifest + domsigning.SigExtension + domsigning.PartnerSigExtension
+				// Signing replaces or removes stale sidecars instead of baselining them.
+				if err := os.WriteFile(partner, []byte("stale"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				must("init", "--sign")
+				must("check", "--verify")
+				m, err := integrity.Load(manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if m.Version != integrity.ManifestVersion || !slices.Contains(m.GitDirs, ".git") {
+					t.Fatalf("lost Git coverage: %+v", m)
+				}
+				for name := range m.Files {
+					if name == filepath.Base(manifest)+domsigning.SigExtension+domsigning.PartnerSigExtension {
+						t.Fatalf("sidecar baselined: %s", name)
+					}
+				}
+				// Same-named files at other depths remain part of the workspace.
+				writeTestFile(t, dir, "nested/"+filepath.Base(partner), "content")
+				if out, err := run("check", "--verify"); !errors.Is(err, ErrIntegrityViolation) || !strings.Contains(out, "nested/") {
+					t.Fatalf("nested sidecar name omitted: %v\n%s", err, out)
+				}
+				must("update", "--sign")
+				must("check", "--verify")
+				writeTestFile(t, dir, ".git/config", "[alias]\n")
+				if out, err := run("check", "--verify"); !errors.Is(err, ErrIntegrityViolation) || !strings.Contains(out, ".git/config") {
+					t.Fatalf("Git config change omitted: %v\n%s", err, out)
+				}
+				must("update", "--sign")
+				must("check", "--verify")
+				if paired {
+					good, err := os.ReadFile(filepath.Clean(partner))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(partner); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := run("check", "--verify"); err == nil || errors.Is(err, ErrIntegrityViolation) {
+						t.Fatalf("missing partner did not fail authentication: %v", err)
+					}
+					if err := os.WriteFile(partner, []byte("malformed"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := run("check", "--verify"); err == nil {
+						t.Fatal("malformed partner accepted")
+					}
+					if location != "outside" {
+						if out, err := run("check"); !errors.Is(err, ErrIntegrityViolation) || !strings.Contains(out, filepath.Base(partner)) {
+							t.Fatalf("malformed sidecar omitted: %v\n%s", err, out)
+						}
+					}
+					if err := os.WriteFile(partner, good, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					classical := manifest + domsigning.SigExtension
+					if err := os.Remove(classical); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := run("check", "--verify"); err == nil {
+						t.Fatal("partner alone accepted")
+					}
+					must("update", "--sign")
+					must("check", "--verify")
+				} else if _, err := os.Lstat(partner); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("legacy signing retained partner: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestIntegrity_PartnerSidecarBoundaries(t *testing.T) {
+	ks := domsigning.NewKeystore(t.TempDir())
+	if _, err := ks.GenerateAgent("tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.AddPartner("tester"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, integrity.DefaultManifestFile)
+	writeTestFile(t, dir, integrity.DefaultManifestFile, "content")
+	if _, err := ks.SignFile("tester", manifest, ""); err != nil {
+		t.Fatal(err)
+	}
+	partner := manifest + domsigning.SigExtension + domsigning.PartnerSigExtension
+	good, err := os.ReadFile(filepath.Clean(partner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"valid", good, true},
+		{"empty", nil, false},
+		{"malformed", []byte("not a signature"), false},
+		{"foreign algorithm", []byte("x:" + strings.Repeat("0", 64) + ":" + base64.StdEncoding.EncodeToString([]byte("unmonitored content")) + "\n"), false},
+		{"leading padding", append([]byte("\v"), good...), false},
+		{"trailing padding", append(slices.Clone(good), '\f'), false},
+		{"oversize", append(bytes.Repeat([]byte(" "), pqsig.MaxFileBytes), good...), false},
+		{"duplicate", append(slices.Clone(good), good...), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(partner, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			files, err := manifestFiles(manifest, dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Contains(files, filepath.Base(partner)); got != tc.want {
+				t.Fatalf("omitted=%v, want %v: %v", got, tc.want, files)
+			}
+		})
+	}
+	target := filepath.Join(dir, "real.mldsa")
+	if err := os.WriteFile(target, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(partner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, partner); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	files, err := manifestFiles(manifest, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(files, filepath.Base(partner)) {
+		t.Fatal("linked partner omitted")
 	}
 }

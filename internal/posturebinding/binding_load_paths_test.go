@@ -20,7 +20,7 @@ func TestLoadRuntime_RejectsRelativeProofPath(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			t.Setenv(RuntimeProofEnv, path)
 
-			result, err := loadRuntime(nil)
+			result, err := loadRuntime(nil, "")
 			if err == nil {
 				t.Fatalf("loadRuntime with %s=%q returned no error; a relative proof path must be refused", RuntimeProofEnv, path)
 			}
@@ -46,7 +46,7 @@ func TestLoadRuntime_RejectsRelativeProofPath(t *testing.T) {
 func TestLoadRuntime_TrimsProofPathBeforeDeciding(t *testing.T) {
 	t.Run("padded relative path is still refused", func(t *testing.T) {
 		t.Setenv(RuntimeProofEnv, "  proof.json  ")
-		result, err := loadRuntime(nil)
+		result, err := loadRuntime(nil, "")
 		if err == nil {
 			t.Fatal("a whitespace-padded relative path was accepted")
 		}
@@ -57,7 +57,7 @@ func TestLoadRuntime_TrimsProofPathBeforeDeciding(t *testing.T) {
 
 	t.Run("blank value falls back to the default path", func(t *testing.T) {
 		t.Setenv(RuntimeProofEnv, "   ")
-		result, err := loadRuntime(nil)
+		result, err := loadRuntime(nil, "")
 		if result.Path != DefaultContainRunProofPath {
 			t.Errorf("path = %q, want the default %q", result.Path, DefaultContainRunProofPath)
 		}
@@ -82,7 +82,7 @@ func TestLoadFile_EmptyPathIsAbsentWithoutError(t *testing.T) {
 	t.Parallel()
 
 	for _, path := range []string{"", "   ", "\t"} {
-		result, err := loadFile(path, nil)
+		result, err := loadFile(path, nil, "")
 		if err != nil {
 			t.Errorf("loadFile(%q) = error %v, want nil", path, err)
 		}
@@ -101,7 +101,7 @@ func TestLoadFile_MissingPathIsAbsentWithoutError(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "nested", "absent-proof.json")
-	result, err := loadFile(path, nil)
+	result, err := loadFile(path, nil, "")
 	if err != nil {
 		t.Fatalf("loadFile on a missing path = error %v, want nil", err)
 	}

@@ -16,7 +16,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -82,6 +84,7 @@ func keyExportPublicCmd() *cobra.Command {
 
 func resetMintCmd() *cobra.Command {
 	var keyPath string
+	var mldsaKeyPath string
 	var kind string
 	var target string
 	var instanceID string
@@ -100,6 +103,9 @@ func resetMintCmd() *cobra.Command {
 			if ttl <= 0 {
 				return errors.New("--ttl must be positive")
 			}
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
 			cleanOut := filepath.Clean(outPath)
 			if !force {
 				if _, err := os.Lstat(cleanOut); err == nil {
@@ -112,12 +118,19 @@ func resetMintCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var mldsaKey *pqsig.PrivateKey
+			if mldsaKeyPath != "" {
+				mldsaKey, err = pqsig.LoadKeyFile(mldsaKeyPath, domsigning.PurposeMCPResetAuthority.String())
+				if err != nil {
+					return fmt.Errorf("load --mldsa-key: %w", err)
+				}
+			}
 			nonce, err := mcp.NewResetNonce()
 			if err != nil {
 				return fmt.Errorf("generate reset delegation nonce: %w", err)
 			}
 			now := time.Now().UTC()
-			d, err := mcp.MintResetDelegation(privateKey, mcp.ResetDelegationRequest{Issuer: key.KeyID, Kind: mcp.ResetKind(kind), Target: target, InstanceID: instanceID, Epoch: epoch, IssuedAt: now, ExpiresAt: now.Add(ttl), Nonce: nonce})
+			d, err := mcp.MintResetDelegation(privateKey, mcp.ResetDelegationRequest{Issuer: key.KeyID, Kind: mcp.ResetKind(kind), Target: target, InstanceID: instanceID, Epoch: epoch, IssuedAt: now, ExpiresAt: now.Add(ttl), Nonce: nonce, MLDSAKey: mldsaKey})
 			if err != nil {
 				return err
 			}
@@ -133,6 +146,7 @@ func resetMintCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&keyPath, "key", "", "absolute private mcp-reset-authority key file")
+	cmd.Flags().StringVar(&mldsaKeyPath, "mldsa-key", "", "ML-DSA-87 mcp-reset-authority key file; adds a second signature (the proxy must support it)")
 	cmd.Flags().StringVar(&kind, "kind", "", "reset kind: drift or adaptive")
 	cmd.Flags().StringVar(&target, "target", "", "live MCP reset target identity")
 	cmd.Flags().StringVar(&instanceID, "instance", "", "live proxy instance ID, from the proxy's startup log line 'MCP reset authority'")
@@ -151,11 +165,15 @@ func resetMintCmd() *cobra.Command {
 func resetInspectCmd() *cobra.Command {
 	var path string
 	var publicKeyPath string
+	var mldsaPublicKeyPath string
 	cmd := &cobra.Command{
 		Use:   "inspect",
 		Short: "Inspect and verify a signed MCP reset delegation",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
 			publicKey, err := readResetAuthorityPublicKey(publicKeyPath)
 			if err != nil {
 				return err
@@ -171,12 +189,24 @@ func resetInspectCmd() *cobra.Command {
 			if err := mcp.VerifyResetDelegationSignature(publicKey, d); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "MCP reset delegation verified\n  issuer:   %s\n  target:   %s\n  instance: %s\n  kind:     %s\n  epoch:    %d\n  expires:  %s\n  nonce:    %s\n", d.Issuer, d.Target, d.InstanceID, d.Kind, d.Epoch, time.Unix(d.ExpiresUnix, 0).UTC().Format(time.RFC3339), d.Nonce)
+			var checkedLine string
+			if mldsaPublicKeyPath != "" {
+				mldsaKey, err := pqsig.LoadPublicKeyFile(mldsaPublicKeyPath)
+				if err != nil {
+					return fmt.Errorf("load --mldsa-public-key-file: %w", err)
+				}
+				if err := mcp.VerifyResetDelegationMLDSA(mldsaKey, d); err != nil {
+					return err
+				}
+				checkedLine = "  checked:  Ed25519 and ML-DSA-87\n"
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "MCP reset delegation verified\n  issuer:   %s\n  target:   %s\n  instance: %s\n  kind:     %s\n  epoch:    %d\n  expires:  %s\n  nonce:    %s\n%s", d.Issuer, d.Target, d.InstanceID, d.Kind, d.Epoch, time.Unix(d.ExpiresUnix, 0).UTC().Format(time.RFC3339), d.Nonce, checkedLine)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&path, "file", "", "reset delegation file")
 	cmd.Flags().StringVar(&publicKeyPath, "public-key-file", "", "exported mcp-reset-authority public-key file")
+	cmd.Flags().StringVar(&mldsaPublicKeyPath, "mldsa-public-key-file", "", "ML-DSA-87 public key file; also requires and checks that signature")
 	_ = cmd.MarkFlagRequired("file")
 	_ = cmd.MarkFlagRequired("public-key-file")
 	return cmd

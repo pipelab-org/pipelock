@@ -1665,7 +1665,7 @@ func TestAssessFinalize_AttestationSignatureFailureClearsSignedClaim(t *testing.
 		Agent:       agentName,
 		KeystoreDir: keystoreDir,
 	})
-	if err == nil || !strings.Contains(err.Error(), "saving attestation signature") {
+	if err == nil || !strings.Contains(err.Error(), "signing attestation: saving signature") {
 		t.Fatalf("runAssessFinalize error = %v, want attestation signature-save failure", err)
 	}
 
@@ -1680,6 +1680,48 @@ func TestAssessFinalize_AttestationSignatureFailureClearsSignedClaim(t *testing.
 	}
 	if _, statErr := os.Stat(filepath.Join(runDir, "manifest.json.sig")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Error("manifest signature exists after attestation signing failed")
+	}
+}
+
+func TestAssessFinalize_ManifestSignatureFailurePurgesMLDSASignatures(t *testing.T) {
+	runDir := setupCompletedRun(t)
+	keystoreDir, agentName := generateTestKeys(t)
+	if _, err := signing.NewKeystore(keystoreDir).AddPartner(agentName); err != nil {
+		t.Fatalf("AddPartner: %v", err)
+	}
+	// Block manifest.json.sig so attestation signing succeeds (writing both
+	// attestation.json.sig and attestation.json.sig.mldsa) and manifest signing
+	// fails after writing manifest.json.sig.mldsa.
+	sigDir := filepath.Join(runDir, "manifest.json.sig")
+	if err := os.Mkdir(sigDir, 0o750); err != nil {
+		t.Fatalf("creating manifest signature-path directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sigDir, "block-rename"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("making manifest signature-path directory non-empty: %v", err)
+	}
+
+	err := runAssessFinalize(runDir, assessFinalizeOpts{
+		HasAssess:   true,
+		Attestation: true,
+		Agent:       agentName,
+		KeystoreDir: keystoreDir,
+	})
+	if err == nil || !strings.Contains(err.Error(), "signing manifest: saving signature") {
+		t.Fatalf("runAssessFinalize error = %v, want manifest signature-save failure", err)
+	}
+
+	manifest := readTestManifest(t, runDir)
+	attMLDSA := "attestation.json" + signing.SigExtension + signing.PartnerSigExtension
+	if _, ok := manifest.Artifacts[attMLDSA]; ok {
+		t.Errorf("rolled-back manifest retained %s in artifacts", attMLDSA)
+	}
+	for _, stale := range []string{
+		attMLDSA,
+		"manifest.json" + signing.SigExtension + signing.PartnerSigExtension,
+	} {
+		if _, statErr := os.Stat(filepath.Join(runDir, stale)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("rollback left stale %s on disk: %v", stale, statErr)
+		}
 	}
 }
 
@@ -1798,7 +1840,8 @@ func TestAssessFinalize_RecordsSignerIdentity(t *testing.T) {
 	if manifest.SignerAgent != assessDefaultSigningAgent {
 		t.Errorf("SignerAgent = %q, want %q", manifest.SignerAgent, assessDefaultSigningAgent)
 	}
-	pub, err := signing.NewKeystore(keystoreDir).ResolvePublicKey(assessDefaultSigningAgent)
+	key, err := signing.NewKeystore(keystoreDir).ResolveVerifyKey(assessDefaultSigningAgent)
+	pub := key.Ed25519
 	if err != nil {
 		t.Fatalf("resolving generated public key: %v", err)
 	}

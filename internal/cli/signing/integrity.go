@@ -19,6 +19,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/integrity"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -484,9 +485,9 @@ func resolveManifestPath(explicit, dir string) string {
 }
 
 // manifestFiles returns the exact workspace paths a walk leaves out: the
-// manifest, and its signature. Treating either as a name or glob would also
+// manifest, and its signatures. Treating them as a name or glob would also
 // leave out unrelated files. A file at the signature's path that is not a
-// signature is not left out, unless signing is about to replace it.
+// signature is not left out, unless signing is about to replace or remove it.
 func manifestFiles(manifestPath, dir string, willSign bool) ([]string, error) {
 	// Either directory may be reached through a link. Resolve only the
 	// parent of the manifest, since init hasn't created the file yet.
@@ -507,6 +508,10 @@ func manifestFiles(manifestPath, dir string, willSign bool) ([]string, error) {
 	if willSign || isSignatureFile(manifestPath+domsigning.SigExtension) {
 		files = append(files, rel+domsigning.SigExtension)
 	}
+	partnerPath := manifestPath + domsigning.SigExtension + domsigning.PartnerSigExtension
+	if willSign || isPartnerSignatureFile(partnerPath) {
+		files = append(files, rel+domsigning.SigExtension+domsigning.PartnerSigExtension)
+	}
 	return files, nil
 }
 
@@ -517,6 +522,15 @@ func isSignatureFile(path string) bool {
 	}
 	_, err = domsigning.DecodeSignature(data)
 	return err == nil
+}
+
+func isPartnerSignatureFile(path string) bool {
+	data, err := securefile.Read(path, securefile.Options{MaxBytes: int64(pqsig.SignatureLineSize + 1), RejectSymlink: true})
+	if err != nil {
+		return false
+	}
+	line := strings.TrimSuffix(string(data), "\n")
+	return len(line) == pqsig.SignatureLineSize && pqsig.ValidateLine(line) == nil
 }
 
 func pluralFile(n int) string {
@@ -539,19 +553,8 @@ func signManifestFile(mPath, agentName, keystoreDir string, out io.Writer) error
 	}
 	ks := domsigning.NewKeystore(dir)
 
-	privKey, err := ks.LoadPrivateKey(agent)
-	if err != nil {
-		return fmt.Errorf("loading key for agent %q: %w", agent, err)
-	}
-
-	sig, err := domsigning.SignFile(mPath, privKey)
-	if err != nil {
-		return fmt.Errorf("signing manifest: %w", err)
-	}
-
-	sigPath := mPath + domsigning.SigExtension
-	if err := domsigning.SaveSignature(sig, sigPath); err != nil {
-		return fmt.Errorf("saving manifest signature: %w", err)
+	if _, err := ks.SignFile(agent, mPath, ""); err != nil {
+		return fmt.Errorf("signing manifest as agent %q: %w", agent, err)
 	}
 
 	_, _ = fmt.Fprintf(out, "Manifest signed by agent %q\n", agent)
@@ -571,12 +574,12 @@ func verifyManifestFile(mPath, agentName, keystoreDir string, out io.Writer) (*i
 	}
 	ks := domsigning.NewKeystore(dir)
 
-	pubKey, err := ks.ResolvePublicKey(agent)
+	key, err := ks.ResolveVerifyKey(agent)
 	if err != nil {
 		return nil, fmt.Errorf("loading key for agent %q: %w", agent, err)
 	}
 
-	m, err := integrity.LoadVerified(mPath, pubKey)
+	m, err := integrity.LoadVerified(mPath, key)
 	if err != nil {
 		return nil, fmt.Errorf("manifest signature verification failed: %w", err)
 	}

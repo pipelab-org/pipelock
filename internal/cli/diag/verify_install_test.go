@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	mcpintegrity "github.com/luckyPipewrench/pipelock/internal/mcp/integrity"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -1106,7 +1109,7 @@ func TestVerifyInstallCmd_BadSignKey(t *testing.T) {
 
 func TestWriteVerifyReportFile_BadPath(t *testing.T) {
 	report := VerifyReport{Version: "test"}
-	err := writeVerifyReportFile(report, "/nonexistent/dir/report.json")
+	err := writeVerifyReportFile(report, "/nonexistent/dir/report.json", nil)
 	if err == nil {
 		t.Fatal("expected error for bad path")
 	}
@@ -1353,5 +1356,232 @@ func TestCheckScanningPolicyExplainsActionOnly(t *testing.T) {
 		if got.Status != verifyStatusFail || strings.Contains(got.Detail, "disabled in config") == actionOnly {
 			t.Fatalf("action only %v: %+v", actionOnly, got)
 		}
+	}
+}
+
+func TestMLDSASavedInstallReport(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "report.key")
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	report := VerifyReport{Version: "test"}
+	if err := signVerifyReport(&report, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "report.json")
+	if err := writeVerifyReportFile(report, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	classical, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pin, key := testsignedexport.Key(t, signedexport.Install)
+	paired := filepath.Join(dir, "paired-report.json")
+	if err := writeVerifyReportFile(report, paired, key); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := os.ReadFile(filepath.Clean(paired))
+	if err != nil || !bytes.Equal(classical, signed) {
+		t.Fatalf("installation report bytes changed: %v", err)
+	}
+	if _, err := signedexport.Install.Verify(paired, signed, pin); err != nil {
+		t.Fatal(err)
+	}
+	for _, jsonMode := range []bool{true, false} {
+		name := "text"
+		if jsonMode {
+			name = "json"
+		}
+		t.Run(name, func(t *testing.T) {
+			testsignedexport.Check(t, signedexport.Install, path, func(pin string) (string, error) {
+				cmd := VerifyInstallCmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				args := []string{"report", path, "--key", fmt.Sprintf("%x", pub)}
+				if jsonMode {
+					args = append(args, "--json")
+				}
+				if pin != "" {
+					args = append(args, "--"+signedexport.PinFlag, pin)
+				}
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if pin == "" {
+					if strings.Contains(out.String(), "signatures_checked") || strings.Contains(out.String(), "Signatures checked") {
+						t.Errorf("unpinned %s output reported companion verification:\n%s", name, out.String())
+					}
+					if jsonMode && !strings.Contains(out.String(), `"verified":true`) {
+						t.Errorf("unpinned json output missing verified:true:\n%s", out.String())
+					}
+					if !jsonMode && !strings.Contains(out.String(), "Installation report signature verified") {
+						t.Errorf("unpinned text output missing verification confirmation:\n%s", out.String())
+					}
+					return out.String() + "Ed25519 only", err
+				}
+				return out.String(), err
+			})
+		})
+	}
+}
+
+func TestInstallReportRejectsPrimarySignatureFailures(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "report.key")
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	report := VerifyReport{Version: "test"}
+	if err := signVerifyReport(&report, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "report.json")
+	if err := writeVerifyReportFile(report, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(path) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(file string, key ed25519.PublicKey) (string, error) {
+		cmd := verifyInstallReportCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{file, "--key", fmt.Sprintf("%x", key)})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := verify(path, pub); err != nil || !strings.Contains(out, "Installation report signature verified") {
+		t.Fatalf("control: %v\n%s", err, out)
+	}
+	changed := report
+	changed.Version = "changed"
+	changedPath := filepath.Join(dir, "changed.json")
+	if err := writeVerifyReportFile(changed, changedPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing-sig.json")
+	unsigned := report
+	unsigned.Signature = ""
+	if err := writeVerifyReportFile(unsigned, missing, nil); err != nil {
+		t.Fatal(err)
+	}
+	malformed := filepath.Join(dir, "malformed-sig.json")
+	bad := report
+	bad.Signature = "!!!!"
+	if err := writeVerifyReportFile(bad, malformed, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		file string
+		key  ed25519.PublicKey
+	}{
+		{name: "wrong key", file: path, key: other},
+		{name: "changed field", file: changedPath, key: pub},
+		{name: "missing signature", file: missing, key: pub},
+		{name: "malformed signature", file: malformed, key: pub},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := verify(tc.file, tc.key)
+			if err == nil || strings.Contains(out, "Installation report signature verified") || strings.Contains(out, `"verified":true`) {
+				t.Fatalf("accepted bad report: %v\n%s", err, out)
+			}
+		})
+	}
+	cmd := verifyInstallReportCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{path, "--key", fmt.Sprintf("%x", pub), "--" + signedexport.PinFlag + "="})
+	if err := cmd.Execute(); err == nil || strings.Contains(out.String(), "verified") {
+		t.Fatalf("empty pin: %v\n%s", err, out.String())
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) { // #nosec G304 -- test-owned file
+		t.Fatal("reader changed the report")
+	}
+}
+
+func TestVerifyInstallWriterRefusalsLeaveKeys(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "sign.key")
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pub
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(keyPath) // #nosec G304 -- test-owned file
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "report.json")
+	for _, tc := range []struct {
+		name string
+		args []string
+		out  string
+	}{
+		{name: "empty key", args: []string{"--sign", keyPath, "--output", out, "--" + signedexport.KeyFlag + "="}, out: out},
+		{name: "output aliases key", args: []string{"--sign", keyPath, "--output", keyPath, "--" + signedexport.KeyFlag, filepath.Join(dir, "companion.key")}, out: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := VerifyInstallCmd()
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("writer accepted the refusal case")
+			}
+			got, err := os.ReadFile(keyPath) // #nosec G304 -- test-owned file
+			if err != nil || !bytes.Equal(got, before) {
+				t.Fatal("writer changed the signing key")
+			}
+			if tc.out != "" {
+				if _, err := os.Lstat(tc.out); !os.IsNotExist(err) {
+					t.Fatalf("writer created %s: %v", tc.out, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMLDSAInstallUnreadableKey(t *testing.T) {
+	cmd := VerifyInstallCmd()
+	missing := filepath.Join(t.TempDir(), "missing.key")
+	cmd.SetArgs([]string{"--sign", missing, "--output", filepath.Join(t.TempDir(), "report.json"), "--" + signedexport.KeyFlag, missing})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "read ML-DSA-87 key") {
+		t.Fatalf("missing key: %v", err)
+	}
+}
+
+// Without an ML-DSA key the report is written in place, so a path that can't be
+// renamed over, such as /dev/stdout, still works.
+func TestVerifyReportWithoutMLDSAKeyIsWrittenInPlace(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := writeVerifyReportFile(VerifyReport{}, link, nil); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Clean(target)); err != nil || len(data) == 0 {
+		t.Fatalf("the report didn't reach the linked file: %d bytes, %v", len(data), err)
 	}
 }

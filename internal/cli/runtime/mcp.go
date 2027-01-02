@@ -49,6 +49,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/posturebinding"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
@@ -916,6 +917,7 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 	var serverName string
 	var adaptiveResetFile string
 	var adaptiveResetAuthorityPublicKeyFile string
+	var adaptiveResetMLDSAPublicKeyFile string
 	var adaptiveResetTarget string
 	var sandboxEnabled bool
 	var childProxy bool
@@ -1092,8 +1094,11 @@ Key-free evidence capture:
 			if sandboxIntent && hasUpstream {
 				return errors.New("--sandbox cannot be used with --upstream (cannot sandbox a remote server)")
 			}
-			if adaptiveResetFile == "" && (adaptiveResetAuthorityPublicKeyFile != "" || adaptiveResetTarget != "") {
-				return errors.New("--adaptive-reset-authority-public-key-file and --adaptive-reset-target require --adaptive-reset-file")
+			if err := cliutil.RefuseEmptyMLDSAFlags(cmd); err != nil {
+				return err
+			}
+			if adaptiveResetFile == "" && (adaptiveResetAuthorityPublicKeyFile != "" || adaptiveResetMLDSAPublicKeyFile != "" || adaptiveResetTarget != "") {
+				return errors.New("--adaptive-reset-authority-public-key-file, --adaptive-reset-authority-mldsa-public-key-file and --adaptive-reset-target require --adaptive-reset-file")
 			}
 			if !hasListen && (listenerAuthTokenFile != "" || len(listenerAllowedOrigins) > 0 || listenerAllowUnauthenticated) {
 				return errors.New("MCP listener authentication flags require --listen")
@@ -1368,6 +1373,7 @@ Key-free evidence capture:
 				if cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKeyFile != "" &&
 					len(cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKey) != 0 && resetTarget != "" {
 					toolCfg.ListenerDriftResetAuthorityPublicKey = append([]byte(nil), cfg.MCPToolScanning.ListenerDriftResetAuthorityPublicKey...)
+					toolCfg.ListenerDriftResetAuthorityMLDSAKey = cfg.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey
 					toolCfg.ListenerDriftResetTarget = resetTarget
 				}
 				// Wire session binding into tool scanning when enabled.
@@ -1390,6 +1396,13 @@ Key-free evidence capture:
 				adaptiveResetAuthority, err = mcp.NewResetAuthority(publicKey, adaptiveResetTarget)
 				if err != nil {
 					return fmt.Errorf("create adaptive reset authority: %w", err)
+				}
+				if adaptiveResetMLDSAPublicKeyFile != "" {
+					mldsaKey, err := pqsig.LoadPublicKeyFile(adaptiveResetMLDSAPublicKeyFile)
+					if err != nil {
+						return fmt.Errorf("load adaptive reset authority ML-DSA public key: %w", err)
+					}
+					adaptiveResetAuthority.RequireMLDSA(mldsaKey)
 				}
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reset authority target=%q instance=%q epoch=0\n", adaptiveResetAuthority.Target(), adaptiveResetAuthority.InstanceID())
 			}
@@ -1605,6 +1618,7 @@ Key-free evidence capture:
 					ReceiptSigningEnabled:      cfg.FlightRecorder.SigningKeyPath != "",
 					RequireContainmentEvidence: cfg.FlightRecorder.RequireContainmentEvidence,
 					PinnedPostureSignerKey:     cfg.FlightRecorder.PostureSignerPublicKey,
+					PinnedPostureMLDSAKey:      cfg.FlightRecorder.PostureSignerMLDSAKey,
 					Stderr:                     cmd.ErrOrStderr(),
 				})
 				if bindErr != nil {
@@ -2577,6 +2591,7 @@ Key-free evidence capture:
 	cmd.Flags().StringVar(&serverName, "server-name", "", "operator label for an unregistered MCP server; enables per-server response suppression via target 'mcp://<name>/response' (tools/list tool-definition findings are not suppressed by it; control them with mcp_tool_scanning). A server registered in mcp_identities supplies its own verified name; an explicit name equal to a registered identity must match the registration this launch's upstream resolves to")
 	cmd.Flags().StringVar(&adaptiveResetFile, "adaptive-reset-file", "", "signed adaptive reset delegation control file")
 	cmd.Flags().StringVar(&adaptiveResetAuthorityPublicKeyFile, "adaptive-reset-authority-public-key-file", "", "exported mcp-reset-authority public key for --adaptive-reset-file")
+	cmd.Flags().StringVar(&adaptiveResetMLDSAPublicKeyFile, "adaptive-reset-authority-mldsa-public-key-file", "", "ML-DSA-87 public key file; when set, --adaptive-reset-file delegations need both signatures")
 	cmd.Flags().StringVar(&adaptiveResetTarget, "adaptive-reset-target", "", "stable target identity for --adaptive-reset-file delegations")
 	cmd.Flags().StringVar(&captureOutput, "capture-output", "", "directory for key-free evidence capture (evidence-*.jsonl); mirrors 'pipelock run --capture-output'")
 	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "escrow public key (64-hex X25519 or mlkem1024p384:HEX) to encrypt captured payload sidecars; requires --capture-output")

@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/emitformat"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 )
 
@@ -783,6 +784,11 @@ type MCPToolScanning struct {
 	// ListenerDriftResetAuthorityPublicKey is the immutable parsed key pinned
 	// during validation. Runtime builders must not reopen the path above.
 	ListenerDriftResetAuthorityPublicKey ed25519.PublicKey `yaml:"-" json:"-"`
+	// ListenerDriftResetAuthorityMLDSAPublicKeyFile holds an ML-DSA-87 public key
+	// in hex. When set, a delegation needs both signatures.
+	ListenerDriftResetAuthorityMLDSAPublicKeyFile string `yaml:"listener_drift_reset_authority_mldsa_public_key_file,omitempty" json:"-"`
+	// ListenerDriftResetAuthorityMLDSAKey is parsed from it during validation.
+	ListenerDriftResetAuthorityMLDSAKey *pqsig.PublicKey `yaml:"-" json:"-"`
 	// ListenerDriftResetTarget is the stable listener identity a delegation
 	// must bind before it may re-baseline this upstream inventory.
 	ListenerDriftResetTarget string `yaml:"listener_drift_reset_target" json:"-"`
@@ -2025,6 +2031,9 @@ type FlightRecorder struct {
 	Completeness                FlightRecorderCompleteness   `yaml:"completeness" json:"-"`                    // restart-only evidence completeness knobs
 	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health,omitempty" json:"-"`       // process-local evidence health monitoring
 	Anchor                      FlightRecorderAnchor         `yaml:"anchor,omitempty" json:"-"`                // optional runtime receipt-chain anchoring
+	// PostureSignerMLDSAKey is an optional ML-DSA-87 public key in hex. When set,
+	// required containment evidence needs both signatures.
+	PostureSignerMLDSAKey string `yaml:"posture_signer_mldsa_public_key,omitempty" json:"-"`
 }
 
 // EffectiveReceiptFormat returns the configured format with the legacy default.
@@ -2401,13 +2410,16 @@ type MCPBinaryIntegrity struct {
 
 // MCPToolProvenance configures cryptographic provenance verification for MCP tools.
 type MCPToolProvenance struct {
-	Enabled         bool     `yaml:"enabled"`
-	Action          string   `yaml:"action"`           // "block" or "warn" for missing provenance (default "warn")
-	Mode            string   `yaml:"mode"`             // "pipelock", "sigstore", "any" (default "pipelock")
-	TrustedKeys     []string `yaml:"trusted_keys"`     // Ed25519 public keys (pipelock mode)
-	TrustedIssuers  []string `yaml:"trusted_issuers"`  // OIDC issuers (sigstore mode)
-	TrustedSubjects []string `yaml:"trusted_subjects"` // OIDC subjects (sigstore mode)
-	OfflineOnly     bool     `yaml:"offline_only"`     // never call Sigstore APIs (default true)
+	Enabled     bool     `yaml:"enabled"`
+	Action      string   `yaml:"action"`       // "block" or "warn" for missing provenance (default "warn")
+	Mode        string   `yaml:"mode"`         // "pipelock", "sigstore", "any" (default "pipelock")
+	TrustedKeys []string `yaml:"trusted_keys"` // Ed25519 public keys (pipelock mode)
+	// TrustedMLDSAKeys are ML-DSA-87 public keys in hex. When any is set, a
+	// pipelock-mode attestation also needs a signature from one of them.
+	TrustedMLDSAKeys []string `yaml:"trusted_mldsa_keys,omitempty" json:",omitempty"`
+	TrustedIssuers   []string `yaml:"trusted_issuers"`  // OIDC issuers (sigstore mode)
+	TrustedSubjects  []string `yaml:"trusted_subjects"` // OIDC subjects (sigstore mode)
+	OfflineOnly      bool     `yaml:"offline_only"`     // never call Sigstore APIs (default true)
 }
 
 // BehavioralBaseline configures the profile-then-lock behavioral analysis system.

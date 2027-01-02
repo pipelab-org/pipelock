@@ -462,6 +462,7 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 		ReceiptSigningEnabled:      cfg.FlightRecorder.SigningKeyPath != "",
 		RequireContainmentEvidence: cfg.FlightRecorder.RequireContainmentEvidence,
 		PinnedPostureSignerKey:     cfg.FlightRecorder.PostureSignerPublicKey,
+		PinnedPostureMLDSAKey:      cfg.FlightRecorder.PostureSignerMLDSAKey,
 		Stderr:                     stderr,
 	})
 	if err != nil {

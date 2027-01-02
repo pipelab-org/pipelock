@@ -19,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+	"github.com/luckyPipewrench/pipelock/internal/testsignedexport"
+
 	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
@@ -2117,5 +2120,56 @@ func assertExitCode(t *testing.T, err error, wantCode int) {
 	var ee *cliutil.ExitError
 	if !errors.As(err, &ee) {
 		t.Errorf("error is not *cliutil.ExitError: %T", err)
+	}
+}
+
+func TestMLDSAPostureAndWorkspace(t *testing.T) {
+	fix := newTestVerifyFixture(t, perfectEvidence())
+	for _, tc := range []struct {
+		kind       signedexport.Kind
+		path, flag string
+		args       []string
+	}{
+		{kind: signedexport.Posture, path: fix.ProofPath, flag: signedexport.PinFlag},
+		{kind: signedexport.Workspace, flag: "workspace-" + signedexport.PinFlag},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			// The workspace statement binds to the exact capsule bytes.
+			if tc.kind == signedexport.Workspace {
+				fix = newTestVerifyFixture(t, perfectEvidence())
+				tc.path = writeWorkspaceStatementForVerify(t, fix, completeWorkspaceStatement(t))
+				tc.args = []string{"--workspace-statement", tc.path}
+			}
+			testsignedexport.Check(t, tc.kind, tc.path, func(pin string) (string, error) {
+				args := []string{"--proof", fix.ProofPath, "--key", fix.PubKeyPath, "--policy", testVerifyPolicyNone, "--json"}
+				args = append(args, tc.args...)
+				if pin != "" {
+					args = append(args, "--"+tc.flag, pin)
+				}
+				cmd := postureVerifyCmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if pin == "" {
+					if strings.Contains(out.String(), "signatures_checked") {
+						t.Errorf("unpinned JSON output included signatures_checked:\n%s", out.String())
+					}
+					textCmd := postureVerifyCmd()
+					var textOut bytes.Buffer
+					textCmd.SetOut(&textOut)
+					textArgs := append([]string{"--proof", fix.ProofPath, "--key", fix.PubKeyPath, "--policy", testVerifyPolicyNone}, tc.args...)
+					textCmd.SetArgs(textArgs)
+					if textErr := textCmd.Execute(); textErr != nil {
+						t.Errorf("unpinned text verify failed: %v", textErr)
+					}
+					if strings.Contains(textOut.String(), "signatures checked") {
+						t.Errorf("unpinned text output included signatures checked:\n%s", textOut.String())
+					}
+					return out.String() + "Ed25519 only", err
+				}
+				return out.String(), err
+			})
+		})
 	}
 }

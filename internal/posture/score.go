@@ -64,20 +64,21 @@ const warnWordingChecksNotRecorded = "wording_checks_not_recorded"
 
 // VerifyResult is the full verification outcome.
 type VerifyResult struct {
-	Verified        bool          `json:"verified"`
-	Passed          bool          `json:"passed"`
-	Score           int           `json:"score"`
-	FactorScores    FactorScores  `json:"factor_scores"`
-	HardFailures    []HardFailure `json:"hard_failures,omitempty"`
-	Warnings        []string      `json:"warnings,omitempty"`
-	Error           string        `json:"error,omitempty"`
-	Policy          string        `json:"policy"`
-	PolicyVersion   string        `json:"policy_version"`
-	ScoringVersion  string        `json:"scoring_version"`
-	GeneratedAt     time.Time     `json:"generated_at"`
-	ExpiresAt       time.Time     `json:"expires_at"`
-	LastReceiptAt   *time.Time    `json:"last_receipt_at,omitempty"`
-	ConfigHashMatch *bool         `json:"config_hash_match,omitempty"`
+	SignaturesChecked string        `json:"signatures_checked,omitempty"`
+	Verified          bool          `json:"verified"`
+	Passed            bool          `json:"passed"`
+	Score             int           `json:"score"`
+	FactorScores      FactorScores  `json:"factor_scores"`
+	HardFailures      []HardFailure `json:"hard_failures,omitempty"`
+	Warnings          []string      `json:"warnings,omitempty"`
+	Error             string        `json:"error,omitempty"`
+	Policy            string        `json:"policy"`
+	PolicyVersion     string        `json:"policy_version"`
+	ScoringVersion    string        `json:"scoring_version"`
+	GeneratedAt       time.Time     `json:"generated_at"`
+	ExpiresAt         time.Time     `json:"expires_at"`
+	LastReceiptAt     *time.Time    `json:"last_receipt_at,omitempty"`
+	ConfigHashMatch   *bool         `json:"config_hash_match,omitempty"`
 }
 
 // FactorScores contains the breakdown of each scoring factor.

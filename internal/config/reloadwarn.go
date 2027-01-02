@@ -280,6 +280,22 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 		})
 	}
 
+	if old.MCPToolProvenance.Enabled && len(old.MCPToolProvenance.TrustedMLDSAKeys) > 0 &&
+		old.MCPToolProvenance.Mode != ProvenanceModeSigstore &&
+		updated.MCPToolProvenance.Enabled && updated.MCPToolProvenance.Mode != ProvenanceModeSigstore &&
+		len(updated.MCPToolProvenance.TrustedKeys) > 0 && len(updated.MCPToolProvenance.TrustedMLDSAKeys) == 0 {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "mcp_tool_provenance.trusted_mldsa_keys",
+			Message: "MCP tool attestations no longer need an ML-DSA signature",
+		})
+	}
+	if old.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey != nil && updated.MCPToolScanning.ListenerDriftResetFile != "" && updated.MCPToolScanning.ListenerDriftResetAuthorityMLDSAKey == nil {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "mcp_tool_scanning.listener_drift_reset_authority_mldsa_public_key_file",
+			Message: "MCP drift resets no longer need an ML-DSA signature",
+		})
+	}
+
 	// Forward proxy disabled
 	if old.ForwardProxy.Enabled && !updated.ForwardProxy.Enabled {
 		warnings = append(warnings, ReloadWarning{

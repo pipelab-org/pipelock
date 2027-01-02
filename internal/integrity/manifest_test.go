@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -25,19 +26,19 @@ func TestLoadVerifiedSignatureBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "manifest.json")
-	if _, err := LoadVerified(path, pub); err == nil || !strings.Contains(err.Error(), "reading manifest") {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil || !strings.Contains(err.Error(), "reading manifest") {
 		t.Fatalf("missing manifest: %v", err)
 	}
 	if err := os.WriteFile(path, []byte(`{"version":1,"files":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadVerified(path, pub); err == nil {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil {
 		t.Fatal("missing signature accepted")
 	}
 	if err := signing.SaveSignature(ed25519.Sign(priv, []byte("other")), path+signing.SigExtension); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadVerified(path, pub); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+	if _, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("wrong signature: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
@@ -47,7 +48,7 @@ func TestLoadVerifiedSignatureBoundaries(t *testing.T) {
 	if err := signing.SaveSignature(ed25519.Sign(priv, data), path+signing.SigExtension); err != nil {
 		t.Fatal(err)
 	}
-	if manifest, err := LoadVerified(path, pub); err != nil || manifest.Version != 1 {
+	if manifest, err := LoadVerified(path, signing.VerifyKey{Ed25519: pub}); err != nil || manifest.Version != 1 {
 		t.Fatalf("valid signature: %+v, %v", manifest, err)
 	}
 }
@@ -531,5 +532,50 @@ func TestParseManifestRejectsSymlinkEntriesAtVersion1(t *testing.T) {
 	data = []byte(`{"version":4,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","files":{},"excludes":null}`)
 	if _, err := parseManifest(data); err == nil {
 		t.Fatal("expected unknown version to be rejected")
+	}
+}
+
+func TestLoadVerifiedPairedSignatureBounds(t *testing.T) {
+	ks := signing.NewKeystore(t.TempDir())
+	if _, err := ks.GenerateAgent("tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.AddPartner("tester"); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ks.ResolveVerifyKey("tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), DefaultManifestFile)
+	if err := (&Manifest{Version: ManifestVersion, Files: map[string]FileEntry{}}).Save(path); err != nil {
+		t.Fatal(err)
+	}
+	sign := func() {
+		t.Helper()
+		if _, err := ks.SignFile("tester", path, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sign()
+	if _, err := LoadVerified(path, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, suffix string
+		limit        int
+	}{
+		{"classical", signing.SigExtension, signing.MaxSignatureFileBytes},
+		{"partner", signing.SigExtension + signing.PartnerSigExtension, pqsig.MaxFileBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sign()
+			if err := os.WriteFile(path+tc.suffix, []byte(strings.Repeat(" ", tc.limit+1)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadVerified(path, key); err == nil || !strings.Contains(err.Error(), "exceeds") {
+				t.Fatalf("oversize signature: %v", err)
+			}
+		})
 	}
 }

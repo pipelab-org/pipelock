@@ -21,15 +21,18 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
 	resetDelegationSchemaVersion = 1
 	resetDelegationPrefix        = "pipelock-mcp-reset-delegation-v1\n"
-	resetDelegationMaxBytes      = 16 * 1024
-	resetDelegationMaxTTL        = 15 * time.Minute
-	resetDelegationClockSkew     = time.Minute
+	// resetMLDSADomain separates this ML-DSA signature from every other use.
+	resetMLDSADomain         = pqsig.Domain("pipelock MCP reset delegation v1")
+	resetDelegationMaxBytes  = 16 * 1024
+	resetDelegationMaxTTL    = 15 * time.Minute
+	resetDelegationClockSkew = time.Minute
 	// maxResetConsumedNonces bounds one authority's replay ledger. When every
 	// entry is live, accepting another protection-lowering reset would require
 	// forgetting replay state, so the authority denies the reset instead.
@@ -67,6 +70,10 @@ type ResetDelegation struct {
 	Issuer            string    `json:"issuer"`
 	IssuerFingerprint string    `json:"issuer_fingerprint"`
 	Signature         string    `json:"signature"`
+	// SignatureMLDSA is one pqsig line over the same bytes as Signature. A proxy
+	// that predates it refuses the whole delegation, so it is written only when
+	// the operator signs with an ML-DSA key.
+	SignatureMLDSA string `json:"signature_ml_dsa,omitempty"`
 }
 
 type resetPayload struct {
@@ -93,6 +100,8 @@ const (
 	ResetAuthorityMalformed     ResetAuthorityResult = "malformed"
 	ResetAuthorityUnsigned      ResetAuthorityResult = "unsigned"
 	ResetAuthorityWrongKey      ResetAuthorityResult = "wrong_key"
+	ResetAuthorityMissingMLDSA  ResetAuthorityResult = "missing_ml_dsa_signature"
+	ResetAuthorityWrongMLDSA    ResetAuthorityResult = "wrong_ml_dsa_signature"
 	ResetAuthorityWrongPurpose  ResetAuthorityResult = "wrong_purpose"
 	ResetAuthorityExpired       ResetAuthorityResult = "expired"
 	ResetAuthorityNotYetValid   ResetAuthorityResult = "not_yet_valid"
@@ -166,6 +175,7 @@ func (e resetAtomicEpoch) AdvanceEpoch(expected uint64) bool {
 // authority after restart without a same-UID durable replay ledger.
 type ResetAuthority struct {
 	publicKey  ed25519.PublicKey
+	mldsaKey   *pqsig.PublicKey
 	target     string
 	instanceID string
 	now        func() time.Time
@@ -204,6 +214,13 @@ func newResetAuthority(publicKey ed25519.PublicKey, target, instanceID string, n
 	}, nil
 }
 
+// RequireMLDSA makes every delegation also need an ML-DSA signature from key. A
+// nil key requires none. Call it before the authority is shared.
+func (a *ResetAuthority) RequireMLDSA(key *pqsig.PublicKey) *ResetAuthority {
+	a.mldsaKey = key
+	return a
+}
+
 func (a *ResetAuthority) Target() string {
 	if a == nil {
 		return ""
@@ -231,6 +248,8 @@ type ResetDelegationRequest struct {
 	IssuedAt   time.Time
 	ExpiresAt  time.Time
 	Nonce      string
+	// MLDSAKey adds a second signature when set.
+	MLDSAKey *pqsig.PrivateKey
 }
 
 // MintResetDelegation signs a short-lived canonical delegation. The caller
@@ -280,6 +299,11 @@ func MintResetDelegation(privateKey ed25519.PrivateKey, req ResetDelegationReque
 		return ResetDelegation{}, err
 	}
 	d.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, input))
+	if req.MLDSAKey != nil {
+		if d.SignatureMLDSA, err = resetMLDSADomain.Sign(req.MLDSAKey, input); err != nil {
+			return ResetDelegation{}, fmt.Errorf("sign reset delegation: %w", err)
+		}
+	}
 	return d, nil
 }
 
@@ -389,6 +413,14 @@ func (a *ResetAuthority) verifyAt(d ResetDelegation, kind ResetKind, epoch uint6
 	if err := VerifyResetDelegationSignature(a.publicKey, d); err != nil {
 		return ResetAuthorityWrongKey
 	}
+	if a.mldsaKey != nil {
+		if d.SignatureMLDSA == "" {
+			return ResetAuthorityMissingMLDSA
+		}
+		if err := VerifyResetDelegationMLDSA(a.mldsaKey, d); err != nil {
+			return ResetAuthorityWrongMLDSA
+		}
+	}
 	issued, expires := time.Unix(d.IssuedUnix, 0).UTC(), time.Unix(d.ExpiresUnix, 0).UTC()
 	if issued.After(now.Add(resetDelegationClockSkew)) {
 		return ResetAuthorityNotYetValid
@@ -459,6 +491,18 @@ func VerifyResetDelegationSignature(publicKey ed25519.PublicKey, d ResetDelegati
 	}
 	if err := signing.VerifyFingerprint(publicKey, d.IssuerFingerprint); err != nil {
 		return fmt.Errorf("reset delegation issuer fingerprint: %w", err)
+	}
+	return nil
+}
+
+// VerifyResetDelegationMLDSA checks the second signature against a pinned key.
+func VerifyResetDelegationMLDSA(key *pqsig.PublicKey, d ResetDelegation) error {
+	input, err := d.signingInput()
+	if err != nil {
+		return err
+	}
+	if _, err := resetMLDSADomain.Verify([]*pqsig.PublicKey{key}, input, []byte(d.SignatureMLDSA), nil); err != nil {
+		return fmt.Errorf("reset delegation: %w", err)
 	}
 	return nil
 }

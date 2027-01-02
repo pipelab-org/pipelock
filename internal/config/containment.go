@@ -36,10 +36,12 @@ func ValidateContainmentMetricsListen(listen string, proxyPort int) error {
 // lifecycle. It is kept separate from ordinary proxy configuration because
 // the containment runtime owns the kernel boundary around the agent.
 type ContainmentConfig struct {
-	MetricsExposure   *ContainmentMetricsExposure   `yaml:"metrics_exposure"`
-	LoopbackServices  []ContainmentLoopbackService  `yaml:"loopback_services"`
-	PublishedServices []ContainmentPublishedService `yaml:"published_services"`
-	Display           ContainmentDisplay            `yaml:"display"`
+	PostureMLDSAKeyFile   string                        `yaml:"posture_mldsa_key_file,omitempty"`
+	WorkspaceMLDSAKeyFile string                        `yaml:"workspace_mldsa_key_file,omitempty"`
+	MetricsExposure       *ContainmentMetricsExposure   `yaml:"metrics_exposure"`
+	LoopbackServices      []ContainmentLoopbackService  `yaml:"loopback_services"`
+	PublishedServices     []ContainmentPublishedService `yaml:"published_services"`
+	Display               ContainmentDisplay            `yaml:"display"`
 	// Filesystem is the host mount profile applied to contained agent
 	// launches. Omitted, null, and blank mode mean off: the launch keeps
 	// today's PrivateTmp behavior and does not claim a filesystem boundary.

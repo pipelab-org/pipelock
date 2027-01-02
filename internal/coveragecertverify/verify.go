@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/coveragecert"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/endproof"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -28,6 +30,7 @@ func (noTrustedSignerSetSuppliedError) Error() string {
 
 // Options configures one offline certificate verification run.
 type Options struct {
+	MLDSAPin       string
 	CertFile       string
 	TrustedSigners []string
 	AllowUnpinned  bool
@@ -65,6 +68,10 @@ func Run(opts Options) error {
 		out = io.Discard
 	}
 
+	mldsaID, err := signedexport.CoverageCert.Verify(opts.CertFile, data, opts.MLDSAPin)
+	if err != nil {
+		return err
+	}
 	result, err := coveragecert.Verify(cert, trustedKeySet)
 	for _, line := range result.Lines {
 		_, _ = fmt.Fprintln(out, line)
@@ -93,6 +100,9 @@ func Run(opts Options) error {
 		_, _ = fmt.Fprintln(out, "STRUCTURAL ONLY — signer NOT trusted")
 	}
 
+	if mldsaID != "" {
+		_, _ = fmt.Fprintf(out, "Signatures checked: %s\n", signedexport.Checked(mldsaID))
+	}
 	chainReport := certificateEndProof(result.Body)
 	_, _ = fmt.Fprintln(out, chainReport.Status)
 	if chainReport.Integrity == "invalid" {

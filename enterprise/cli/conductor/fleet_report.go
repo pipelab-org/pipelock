@@ -18,11 +18,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/fleetreport"
-	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	clisigning "github.com/luckyPipewrench/pipelock/internal/cli/signing"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
@@ -31,6 +33,7 @@ import (
 )
 
 type fleetReportOptions struct {
+	mldsaKeyFile     string
 	reportVersion    int
 	storageDir       string
 	orgID            string
@@ -91,6 +94,7 @@ included batches.`,
 	cmd.Flags().StringVar(&opts.fleetID, "fleet-id", "", "fleet id to report (required)")
 	cmd.Flags().StringVar(&opts.from, "from", "", "inclusive received-at window start, RFC3339 whole seconds (required)")
 	cmd.Flags().StringVar(&opts.to, "to", "", "exclusive received-at window end, RFC3339 whole seconds (required)")
+	cmd.Flags().StringVar(&opts.mldsaKeyFile, signedexport.KeyFlag, "", "ML-DSA-87 private key file (requires a file for --out)")
 	cmd.Flags().StringVar(&opts.signingKey, "signing-key", "", "fleet-report-signing private key file (required)")
 	cmd.Flags().StringVar(&opts.signingKeyID, "signing-key-id", "", "override fleet report signing key id")
 	cmd.Flags().StringVar(&opts.out, "out", "", "output DSSE envelope path (required); use \"-\" to write the envelope to stdout for piping out of a distroless pod")
@@ -104,6 +108,16 @@ included batches.`,
 }
 
 func runFleetReport(cmd *cobra.Command, opts fleetReportOptions) error {
+	if cmd.Flags().Changed(signedexport.KeyFlag) && opts.mldsaKeyFile == "" {
+		return fmt.Errorf("--%s requires a key file", signedexport.KeyFlag)
+	}
+	if opts.mldsaKeyFile != "" && (opts.out == "" || opts.out == stdoutSentinel) {
+		return fmt.Errorf("--%s requires a file path for --out", signedexport.KeyFlag)
+	}
+	companionKey, err := signedexport.FleetReport.LoadSigner(opts.mldsaKeyFile)
+	if err != nil {
+		return err
+	}
 	if err := validateFleetReportOptions(opts); err != nil {
 		return err
 	}
@@ -112,10 +126,11 @@ func runFleetReport(cmd *cobra.Command, opts fleetReportOptions) error {
 		if err := cliutil.RefuseOutputAliases(
 			map[string]string{
 				"the signing key":       opts.signingKey,
+				signedexport.KeyFlag:    opts.mldsaKeyFile,
 				"--license-crl-file":    crlFile,
 				"the fleet audit store": filepath.Join(opts.storageDir, "audit.db"),
 			},
-			map[string]string{"--out": opts.out},
+			signedexport.OutputPaths(opts.out, companionKey != nil),
 		); err != nil {
 			return err
 		}
@@ -178,7 +193,7 @@ func runFleetReport(cmd *cobra.Command, opts fleetReportOptions) error {
 		printHistorySummary(summary, result.Statement.Predicate.History)
 		return nil
 	}
-	if err := writeFleetReportEnvelope(opts.out, result.Envelope); err != nil {
+	if err := writeFleetReportEnvelope(opts.out, result.Envelope, companionKey); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "fleet receipt report written: %s\n", opts.out)
@@ -295,12 +310,12 @@ func marshalFleetReportEnvelope(envelope any) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func writeFleetReportEnvelope(path string, envelope any) error {
+func writeFleetReportEnvelope(path string, envelope any, key *pqsig.PrivateKey) error {
 	data, err := marshalFleetReportEnvelope(envelope)
 	if err != nil {
 		return err
 	}
-	if err := atomicfile.Write(filepath.Clean(path), data, 0o600); err != nil {
+	if err := signedexport.FleetReport.Write(filepath.Clean(path), data, key); err != nil {
 		return fmt.Errorf("write --out: %w", err)
 	}
 	return nil

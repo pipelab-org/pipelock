@@ -18,6 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/signedexport"
+
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -295,6 +298,11 @@ func WriteProofJSON(outputDir string, capsule *Capsule) (string, error) {
 // bytes published to disk. Callers binding other signed evidence to the
 // capsule must use these bytes rather than reopen the output path.
 func WriteProofJSONWithBytes(outputDir string, capsule *Capsule) (string, []byte, error) {
+	return WriteProofJSONWithCompanion(outputDir, capsule, nil)
+}
+
+// WriteProofJSONWithCompanion writes the capsule and, when keyed, its detached signature.
+func WriteProofJSONWithCompanion(outputDir string, capsule *Capsule, key *pqsig.PrivateKey) (string, []byte, error) {
 	if capsule == nil {
 		return "", nil, fmt.Errorf("capsule is required")
 	}
@@ -311,7 +319,7 @@ func WriteProofJSONWithBytes(outputDir string, capsule *Capsule) (string, []byte
 	data = append(data, '\n')
 
 	path := filepath.Join(cleanDir, ProofFilename)
-	if err := atomicfile.Write(path, data, 0o600); err != nil {
+	if err := signedexport.Posture.Write(path, data, key); err != nil {
 		return "", nil, fmt.Errorf("write %s: %w", ProofFilename, err)
 	}
 	return path, data, nil

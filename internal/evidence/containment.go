@@ -38,12 +38,14 @@ const (
 )
 
 type ContainmentAssessment struct {
-	Grade      ContainmentGrade
-	Mode       string
-	CapsuleID  string
-	Window     string
-	Reasons    []string
-	AllowClaim bool
+	PostureSignatureValid    bool
+	PostureSignaturesChecked string
+	Grade                    ContainmentGrade
+	Mode                     string
+	CapsuleID                string
+	Window                   string
+	Reasons                  []string
+	AllowClaim               bool
 }
 
 type ContainmentAssessmentOptions struct {
@@ -82,6 +84,7 @@ func AssessContainment(opts ContainmentAssessmentOptions) ContainmentAssessment 
 		out.Reasons = append(out.Reasons, "posture verification failed: "+err.Error())
 		return out
 	}
+	out.PostureSignatureValid = true
 	if opts.Capsule.GeneratedAt.IsZero() || opts.Capsule.ExpiresAt.IsZero() || !opts.Capsule.GeneratedAt.Before(opts.Capsule.ExpiresAt) {
 		out.Reasons = append(out.Reasons, "posture capsule window is invalid")
 		return out

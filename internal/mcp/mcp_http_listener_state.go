@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -717,7 +718,15 @@ func resetAuthorityConfigEnabled(cfg *tools.ToolScanConfig) bool {
 func resetAuthorityMatchesToolConfig(authority *ResetAuthority, resetFile string, cfg *tools.ToolScanConfig) bool {
 	return resetAuthorityConfigEnabled(cfg) && cfg.ListenerDriftResetFile == resetFile &&
 		authority != nil && authority.target == cfg.ListenerDriftResetTarget &&
-		bytes.Equal(authority.publicKey, cfg.ListenerDriftResetAuthorityPublicKey)
+		bytes.Equal(authority.publicKey, cfg.ListenerDriftResetAuthorityPublicKey) &&
+		resetMLDSAKeyID(authority.mldsaKey) == resetMLDSAKeyID(cfg.ListenerDriftResetAuthorityMLDSAKey)
+}
+
+func resetMLDSAKeyID(key *pqsig.PublicKey) string {
+	if key == nil {
+		return ""
+	}
+	return pqsig.KeyID(key)
 }
 
 func (s *mcpListenerClientStates) advanceUpstreamDriftResetEpoch(authority *ResetAuthority, resetFile string, cfgFn func() *tools.ToolScanConfig, expected uint64) bool {
@@ -770,7 +779,7 @@ func (s *mcpListenerClientStates) authorityForToolDriftResetLocked(cfg *tools.To
 	if len(cfg.ListenerDriftResetAuthorityPublicKey) == 0 || cfg.ListenerDriftResetTarget == "" {
 		return nil, fmt.Errorf("configure listener_drift_reset_authority_public_key_file and listener_drift_reset_target")
 	}
-	configKey := fmt.Sprintf("%x:%s", cfg.ListenerDriftResetAuthorityPublicKey, cfg.ListenerDriftResetTarget)
+	configKey := fmt.Sprintf("%x:%s:%s", cfg.ListenerDriftResetAuthorityPublicKey, resetMLDSAKeyID(cfg.ListenerDriftResetAuthorityMLDSAKey), cfg.ListenerDriftResetTarget)
 	if s.resetAuthority != nil && s.resetAuthorityConfig == configKey {
 		return s.resetAuthority, nil
 	}
@@ -778,7 +787,7 @@ func (s *mcpListenerClientStates) authorityForToolDriftResetLocked(cfg *tools.To
 	if err != nil {
 		return nil, err
 	}
-	s.resetAuthority = authority
+	s.resetAuthority = authority.RequireMLDSA(cfg.ListenerDriftResetAuthorityMLDSAKey)
 	s.resetAuthorityConfig = configKey
 	return authority, nil
 }

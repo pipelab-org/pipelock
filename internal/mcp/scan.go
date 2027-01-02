@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -1829,6 +1830,11 @@ func mapProvenanceConfig(cfg *config.MCPToolProvenance) (provenance.VerifyConfig
 			vcfg.TrustedKeys[hexKey] = ed25519.PublicKey(raw)
 		}
 	}
+	keys, err := pqsig.ParseKeys(cfg.TrustedMLDSAKeys)
+	if err != nil {
+		return provenance.VerifyConfig{}, fmt.Errorf("trusted ML-DSA keys: %w", err)
+	}
+	vcfg.MLDSAKeys = keys
 
 	return vcfg, nil
 }

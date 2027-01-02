@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -341,5 +343,39 @@ func TestInstallWritePathsPrivateMaterialDanglingSymlink(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Every setting that names a private key file must be hidden from the agent. A
+// new one that isn't in configuredSecrets fails here.
+func TestEveryPrivateKeyPathSettingIsHidden(t *testing.T) {
+	private := regexp.MustCompile(`(^|_)(key_path|key_file|ca_key|keyring|keyring_path)$`)
+	checked := 0
+	var walk func(cfg *config.Config, v reflect.Value, field string)
+	walk = func(cfg *config.Config, v reflect.Value, field string) {
+		for i := range v.NumField() {
+			name, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("yaml"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			full := strings.TrimPrefix(field+"."+name, ".")
+			switch f := v.Field(i); {
+			case f.Kind() == reflect.Struct:
+				walk(cfg, f, full)
+			case f.Kind() == reflect.String && private.MatchString(name) && !strings.Contains(name, "public"):
+				checked++
+				const path = "/srv/private/key"
+				f.SetString(path)
+				if !slices.ContainsFunc(configuredSecrets(cfg, "/etc/pipelock"), func(s configuredSecret) bool { return s.path == path }) {
+					t.Errorf("%s names a private key but isn't hidden from the agent", full)
+				}
+				f.SetString("")
+			}
+		}
+	}
+	cfg := &config.Config{}
+	walk(cfg, reflect.ValueOf(cfg).Elem(), "")
+	if checked < 6 {
+		t.Fatalf("found only %d private key settings; the search is broken", checked)
 	}
 }
