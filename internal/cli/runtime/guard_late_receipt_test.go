@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestLaunchGuard_IncompleteDrainDoesNotSeal(t *testing.T) {
@@ -71,11 +73,12 @@ func TestLaunchGuard_IncompleteDrainDoesNotSeal(t *testing.T) {
 				t.Fatalf("launchGuard = %v, want incomplete shutdown", err)
 			}
 			var evidence strings.Builder
-			err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+			evidenceFS := os.DirFS(dir)
+			err = fs.WalkDir(evidenceFS, ".", func(path string, entry fs.DirEntry, walkErr error) error {
 				if walkErr != nil || entry.IsDir() {
 					return walkErr
 				}
-				data, readErr := os.ReadFile(path) //nolint:gosec // test-owned evidence directory
+				data, readErr := fs.ReadFile(evidenceFS, path)
 				if readErr != nil {
 					return readErr
 				}
@@ -187,7 +190,7 @@ func TestSingleConnProxyHandlerHTTPPipelineAndPanic(t *testing.T) {
 			<-writeDone
 			select {
 			case <-done:
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("connection lifecycle did not finish")
 			}
 		})

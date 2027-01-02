@@ -309,7 +309,7 @@ func TestLaunchStandalone_ReportsIncompleteProxyDrain(t *testing.T) {
 	}
 	release := make(chan struct{})
 	defer close(release)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(15*time.Second))
 	defer cancel()
 	err := LaunchStandalone(StandaloneLaunchConfig{
 		Ctx: ctx, Workspace: t.TempDir(),
