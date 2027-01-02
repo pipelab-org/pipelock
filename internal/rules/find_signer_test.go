@@ -32,7 +32,7 @@ func TestFindSigner_InvalidTrustedKeyHex(t *testing.T) {
 		{Name: "bad-hex", PublicKey: "not-valid-hex!!"},
 	}
 
-	_, err = findSigner(data, sig, DefaultTrustPolicy(trustedKeys))
+	_, err = findSigner(data, sig, nil, DefaultTrustPolicy(trustedKeys))
 	if err == nil {
 		t.Fatal("expected error for malformed trusted key, got nil")
 	}
@@ -62,7 +62,7 @@ func TestFindSigner_CorrectLengthButNotHex(t *testing.T) {
 		{Name: "base64-not-hex", PublicKey: strings.Repeat("z", 64)},
 	}
 
-	_, err = findSigner(data, sig, DefaultTrustPolicy(trustedKeys))
+	_, err = findSigner(data, sig, nil, DefaultTrustPolicy(trustedKeys))
 	if err == nil {
 		t.Fatal("expected error for non-hex trusted key, got nil")
 	}
@@ -90,7 +90,7 @@ func TestFindSigner_WrongKeySize(t *testing.T) {
 		{Name: "short-key", PublicKey: hex.EncodeToString(shortKey)},
 	}
 
-	_, err = findSigner(data, sig, DefaultTrustPolicy(trustedKeys))
+	_, err = findSigner(data, sig, nil, DefaultTrustPolicy(trustedKeys))
 	if err == nil {
 		t.Fatal("expected error for malformed trusted key, got nil")
 	}
@@ -116,7 +116,7 @@ func TestFindSigner_MalformedTrustedKeyBeforeValidSignerFailsClosed(t *testing.T
 		{Name: "good-root", PublicKey: hex.EncodeToString(pub)},
 	}
 
-	_, err = findSigner(data, sig, DefaultTrustPolicy(trustedKeys))
+	_, err = findSigner(data, sig, nil, DefaultTrustPolicy(trustedKeys))
 	if err == nil {
 		t.Fatal("expected malformed trusted key to fail closed before signature acceptance")
 	}
@@ -133,7 +133,7 @@ func TestFindSigner_NoKeysAtAll(t *testing.T) {
 	data := []byte("test-data")
 	sig := make([]byte, ed25519.SignatureSize)
 
-	_, err := findSigner(data, sig, DefaultTrustPolicy(nil))
+	_, err := findSigner(data, sig, nil, DefaultTrustPolicy(nil))
 	if err == nil {
 		t.Fatal("expected error for no keys at all, got nil")
 	}

@@ -78,7 +78,7 @@ func TestVerifyAuthenticatedArtifact_VerifiesBeforeReleaseAndStripsCallerHeaders
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(sig)), Request: got}, nil
 	})
-	artifact, err := verifyAuthenticatedArtifact(context.Background(), req, resp, rt, verificationTimeout, []config.AuthenticatedArtifactEntry{{Host: "rules.example", Path: "/rules/pipelock-community/bundle.yaml", BundleName: "pipelock-community"}})
+	artifact, err := verifyAuthenticatedArtifact(context.Background(), req, resp, rt, verificationTimeout, authenticatedArtifactPolicy{entries: []config.AuthenticatedArtifactEntry{{Host: "rules.example", Path: "/rules/pipelock-community/bundle.yaml", BundleName: "pipelock-community"}}})
 	if err != nil {
 		t.Fatalf("verifyAuthenticatedArtifact() error: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestVerifyAuthenticatedArtifact_HonorsEarlierCancellation(t *testing.T) {
 	cancel()
 	req := &http.Request{Method: http.MethodGet, URL: u}
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(artifactBundle("test"))), Request: req}
-	artifact, err := verifyAuthenticatedArtifact(ctx, req, resp, nil, 30*time.Second, []config.AuthenticatedArtifactEntry{{Host: u.Host, Path: u.Path, BundleName: "pipelock-community"}})
+	artifact, err := verifyAuthenticatedArtifact(ctx, req, resp, nil, 30*time.Second, authenticatedArtifactPolicy{entries: []config.AuthenticatedArtifactEntry{{Host: u.Host, Path: u.Path, BundleName: "pipelock-community"}}})
 	if !errors.Is(err, context.Canceled) || artifact != nil {
 		t.Fatalf("artifact=%v err=%v, want context cancellation", artifact, err)
 	}
@@ -140,7 +140,7 @@ func TestVerifyAuthenticatedArtifact_FailsClosedForTamperAndRedirect(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			artifact, err := verifyAuthenticatedArtifact(context.Background(), req, tc.resp, artifactRoundTripper(func(got *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader([]byte("bad"))), Request: got}, nil
-			}), 30*time.Second, entries)
+			}), 30*time.Second, authenticatedArtifactPolicy{entries: entries})
 			if err == nil || artifact != nil {
 				t.Fatalf("artifact=%v err=%v, want fail closed", artifact, err)
 			}
@@ -268,7 +268,7 @@ func TestVerifyAuthenticatedArtifact_FailsClosedForVerifierErrors(t *testing.T) 
 			if tc.rt == nil && !tc.noSigFetch {
 				t.Fatal("test setup omitted a signature transport")
 			}
-			artifact, err := verifyAuthenticatedArtifact(t.Context(), req, tc.resp, tc.rt, 30*time.Second, entries)
+			artifact, err := verifyAuthenticatedArtifact(t.Context(), req, tc.resp, tc.rt, 30*time.Second, authenticatedArtifactPolicy{entries: entries})
 			if err == nil || artifact != nil {
 				t.Fatalf("artifact=%v err=%v, want fail closed", artifact, err)
 			}

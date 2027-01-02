@@ -638,7 +638,7 @@ func TestFindSigner_TrustedKeyPath(t *testing.T) {
 		{Name: "test-third-party", PublicKey: hex.EncodeToString(thirdPub)},
 	}
 
-	result, err := findSigner(data, sig, DefaultTrustPolicy(trustedKeys))
+	result, err := findSigner(data, sig, nil, DefaultTrustPolicy(trustedKeys))
 	if err != nil {
 		t.Fatalf("findSigner() error: %v", err)
 	}

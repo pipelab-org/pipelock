@@ -2885,7 +2885,7 @@ func newInterceptHandler(
 		// bytes reach the client; it is not a route-level response exemption.
 		interceptAuthenticatedArtifact := false
 		signatureTransport := ic.Proxy.authenticatedArtifactTransport(upstream, ic.Config, allowReceipt)
-		if artifact, artifactErr := verifyAuthenticatedArtifact(r.Context(), r, resp, signatureTransport, time.Duration(ic.Config.FetchProxy.TimeoutSeconds)*time.Second, ic.Config.ResponseScanning.AuthenticatedArtifacts); artifactErr != nil {
+		if artifact, artifactErr := verifyAuthenticatedArtifact(r.Context(), r, resp, signatureTransport, time.Duration(ic.Config.FetchProxy.TimeoutSeconds)*time.Second, authenticatedArtifactPolicyFor(ic.Config)); artifactErr != nil {
 			ic.Logger.LogBlocked(actx, "authenticated_artifact", artifactErr.Error())
 			ic.Metrics.RecordTLSResponseBlocked("authenticated_artifact")
 			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: "authenticated_artifact", Pattern: artifactErr.Error(), Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))

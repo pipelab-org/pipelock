@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	domrules "github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -66,9 +67,10 @@ func (t artifactReceiptTransport) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 // verifyAuthenticatedArtifact releases only exact operator-configured rule
-// artifacts which the proxy itself has verified against the embedded keyring.
-func verifyAuthenticatedArtifact(ctx context.Context, req *http.Request, resp *http.Response, rt http.RoundTripper, verificationTimeout time.Duration, entries []config.AuthenticatedArtifactEntry) (*authenticatedArtifactResponse, error) {
-	entry, ok := matchingAuthenticatedArtifact(req, entries)
+// artifacts which the proxy itself has verified against the embedded keyring
+// and any operator ML-DSA pin on that official signer.
+func verifyAuthenticatedArtifact(ctx context.Context, req *http.Request, resp *http.Response, rt http.RoundTripper, verificationTimeout time.Duration, policy authenticatedArtifactPolicy) (*authenticatedArtifactResponse, error) {
+	entry, ok := matchingAuthenticatedArtifact(req, policy.entries)
 	if !ok {
 		return nil, nil
 	}
@@ -90,33 +92,17 @@ func verifyAuthenticatedArtifact(ctx context.Context, req *http.Request, resp *h
 	if len(body) > domrules.MaxBundleFileSize {
 		return nil, fmt.Errorf("authenticated artifact refused: bundle exceeds %d bytes", domrules.MaxBundleFileSize)
 	}
-	sigURL := *req.URL
-	sigURL.Path += signing.SigExtension
-	sigURL.RawPath = ""
-	sigReq := req.Clone(verifyCtx)
-	sigReq.URL, sigReq.RequestURI, sigReq.Body, sigReq.GetBody = &sigURL, "", nil, nil
-	sigReq.Host = ""
-	sigReq.Header = make(http.Header)
-	sigResp, err := rt.RoundTrip(sigReq)
+	sigData, err := fetchAuthenticatedArtifactSidecar(verifyCtx, req, rt, signing.SigExtension, 4096)
 	if err != nil {
-		return nil, fmt.Errorf("authenticated artifact signature fetch: %w", err)
-	}
-	defer func() { _ = sigResp.Body.Close() }()
-	if sigResp.Request == nil || sigResp.Request.URL == nil || sigResp.Request.URL.String() != sigURL.String() || sigResp.StatusCode < http.StatusOK || sigResp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("authenticated artifact refused: signature redirect or status")
-	}
-	sigData, err := readAuthenticatedArtifactBody(verifyCtx, sigResp.Body, 4097)
-	if err != nil {
-		return nil, fmt.Errorf("authenticated artifact signature read: %w", err)
-	}
-	if len(sigData) > 4096 {
-		return nil, fmt.Errorf("authenticated artifact refused: signature exceeds 4096 bytes")
+		return nil, err
 	}
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigData)))
 	if err != nil {
 		return nil, fmt.Errorf("authenticated artifact signature decode: %w", err)
 	}
-	result, err := domrules.VerifyBundleSignatureBytes(body, sig, domrules.TrustPolicy{TrustEmbeddedKeys: true})
+	result, err := domrules.VerifyBundleSignatureBytes(body, sig, func() ([]byte, error) {
+		return fetchAuthenticatedArtifactSidecar(verifyCtx, req, rt, domrules.MLDSASignatureSuffix, pqsig.MaxFileBytes)
+	}, domrules.DefaultTrustPolicy(policy.trustedKeys))
 	if err != nil {
 		return nil, fmt.Errorf("authenticated artifact signature verification: %w", err)
 	}
@@ -135,6 +121,52 @@ func verifyAuthenticatedArtifact(ctx context.Context, req *http.Request, resp *h
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return &authenticatedArtifactResponse{body: body}, nil
+}
+
+type authenticatedArtifactPolicy struct {
+	entries     []config.AuthenticatedArtifactEntry
+	trustedKeys []config.TrustedKey
+}
+
+// authenticatedArtifactPolicyFor disables artifact exemptions when the operator
+// has removed the embedded rules keyring. Normal response scanning still runs.
+// Configured trusted_keys are forwarded so an operator ML-DSA pin on an
+// embedded official signer applies here too; third-party signers are still
+// refused because verifyAuthenticatedArtifact requires TrustTierOfficial.
+func authenticatedArtifactPolicyFor(cfg *config.Config) authenticatedArtifactPolicy {
+	if !cfg.Rules.TrustEmbeddedKeys {
+		return authenticatedArtifactPolicy{}
+	}
+	return authenticatedArtifactPolicy{
+		entries:     cfg.ResponseScanning.AuthenticatedArtifacts,
+		trustedKeys: cfg.Rules.TrustedKeys,
+	}
+}
+
+func fetchAuthenticatedArtifactSidecar(ctx context.Context, req *http.Request, rt http.RoundTripper, suffix string, limit int64) ([]byte, error) {
+	sigURL := *req.URL
+	sigURL.RawPath = sigURL.EscapedPath() + suffix
+	sigURL.Path += suffix
+	sigReq := req.Clone(ctx)
+	sigReq.URL, sigReq.RequestURI, sigReq.Body, sigReq.GetBody = &sigURL, "", nil, nil
+	sigReq.Host = ""
+	sigReq.Header = make(http.Header)
+	sigResp, err := rt.RoundTrip(sigReq)
+	if err != nil {
+		return nil, fmt.Errorf("authenticated artifact signature fetch: %w", err)
+	}
+	defer func() { _ = sigResp.Body.Close() }()
+	if sigResp.Request == nil || sigResp.Request.URL == nil || sigResp.Request.URL.String() != sigURL.String() || sigResp.StatusCode < http.StatusOK || sigResp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("authenticated artifact refused: signature redirect or status %d", sigResp.StatusCode)
+	}
+	data, err := readAuthenticatedArtifactBody(ctx, sigResp.Body, limit+1)
+	if err != nil {
+		return nil, fmt.Errorf("authenticated artifact signature read: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("authenticated artifact refused: signature exceeds %d bytes", limit)
+	}
+	return data, nil
 }
 
 func readAuthenticatedArtifactBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {

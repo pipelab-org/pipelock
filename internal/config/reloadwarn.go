@@ -74,6 +74,7 @@ func EscrowKeyReloadMessage(prior, next string) string {
 // potential security downgrades. Warnings don't block the reload.
 func ValidateReload(old, updated *Config) []ReloadWarning {
 	var warnings []ReloadWarning
+	warnings = appendRulesTrustReloadWarnings(warnings, old.Rules, updated.Rules)
 	if old.EgressProxy != updated.EgressProxy {
 		warnings = append(warnings, advisoryReloadWarning("egress_proxy", "egress_proxy changes require restart"))
 	}
@@ -1185,6 +1186,48 @@ func queryEntropyParamIdentity(entry QueryEntropyParamExclusion) string {
 		scheme = QueryEntropyParamDefaultScheme
 	}
 	return fmt.Sprintf("%s://%s%s?%s", scheme, entry.Host, entry.Path, entry.Param)
+}
+
+func appendRulesTrustReloadWarnings(warnings []ReloadWarning, old, updated Rules) []ReloadWarning {
+	if old.TrustEmbeddedKeys && !updated.TrustEmbeddedKeys {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "rules.trust_embedded_keys",
+			Message: "the embedded bundle keyring was disabled; official bundles and authenticated artifact exemptions may stop loading",
+		})
+	}
+	return append(warnings, RulesTrustPinRemovalWarnings(old, updated, nil)...)
+}
+
+// RulesTrustPinRemovalWarnings reports ML-DSA pin removals for signers that
+// remain trusted after reload. Removing a third-party key entirely revokes it
+// rather than downgrading it to Ed25519-only. When updated.TrustEmbeddedKeys is
+// true, isEmbeddedKey identifies keys that remain trusted via the embedded
+// keyring after their trusted_keys entry is removed; nil fails closed.
+func RulesTrustPinRemovalWarnings(old, updated Rules, isEmbeddedKey func(pubKeyHex string) bool) []ReloadWarning {
+	next := make(map[string]string, len(updated.TrustedKeys))
+	for _, key := range updated.TrustedKeys {
+		next[key.PublicKey] = key.MLDSAPublicKey
+	}
+	var warnings []ReloadWarning
+	seen := make(map[string]struct{}, len(old.TrustedKeys))
+	for _, key := range old.TrustedKeys {
+		if key.MLDSAPublicKey == "" {
+			continue
+		}
+		if _, dup := seen[key.PublicKey]; dup {
+			continue
+		}
+		seen[key.PublicKey] = struct{}{}
+		nextPin, kept := next[key.PublicKey]
+		stillTrusted := kept || (updated.TrustEmbeddedKeys && (isEmbeddedKey == nil || isEmbeddedKey(key.PublicKey)))
+		if stillTrusted && nextPin == "" {
+			warnings = append(warnings, ReloadWarning{
+				Field:   "rules.trusted_keys",
+				Message: fmt.Sprintf("the required ML-DSA pin for rules signer %q was removed", key.Name),
+			})
+		}
+	}
+	return warnings
 }
 
 func appendActionDowngradeWarnings(warnings *[]ReloadWarning, old, updated *Config) {

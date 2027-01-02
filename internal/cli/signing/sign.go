@@ -16,6 +16,7 @@ import (
 func SignCmd() *cobra.Command {
 	var keystoreDir string
 	var agent string
+	var rulesMLDSAKey string
 
 	cmd := &cobra.Command{
 		Use:   "sign <file>",
@@ -23,6 +24,7 @@ func SignCmd() *cobra.Command {
 		Long: `Creates a detached Ed25519 signature (<file>.sig) using the specified
 agent's private key. If the agent also has an ML-DSA-87 key, from "pipelock
 keygen --mldsa", it writes a second signature to <file>.sig.mldsa.
+Use --rules-mldsa-key as well when the file is a rule bundle.
 
 Agent resolution order: --agent flag, PIPELOCK_AGENT env var.
 
@@ -45,7 +47,20 @@ Examples:
 			}
 			ks := domsigning.NewKeystore(dir)
 
-			algorithms, err := ks.SignFile(agentName, path, "")
+			key, err := ks.LoadSigningKey(agentName)
+			if err != nil {
+				return err
+			}
+
+			if cmd.Flags().Changed("rules-mldsa-key") {
+				companion, err := signRulesBundle(path, cliutil.OperatorPath(rulesMLDSAKey), key)
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintf(out, "Signed %s (agent: %s)\nSignature: %s\nML-DSA signature: %s\n", path, agentName, path+domsigning.SigExtension, companion)
+				return nil
+			}
+			algorithms, err := key.SignFile(path, "")
 			if err != nil {
 				return fmt.Errorf("signing as agent %q: %w", agentName, err)
 			}
@@ -58,6 +73,7 @@ Examples:
 
 	cmd.Flags().StringVar(&keystoreDir, "keystore", "", "keystore directory (default ~/.pipelock)")
 	cmd.Flags().StringVar(&agent, "agent", "", "agent name (or set PIPELOCK_AGENT)")
+	cmd.Flags().StringVar(&rulesMLDSAKey, "rules-mldsa-key", "", "ML-DSA seed file for rule-bundle signing")
 	return cmd
 }
 

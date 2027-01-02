@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domrules "github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -369,5 +370,147 @@ func TestForwardHTTPAdaptiveCleanRecordsOnlyScannedResponses(t *testing.T) {
 				t.Fatalf("assessment=%v: score before=%v after=%v", tc.assessed, before, got)
 			}
 		})
+	}
+}
+
+func TestAuthenticatedArtifact_MLDSAPinAndTrustEmbeddedKeys(t *testing.T) {
+	priv := installArtifactOfficialKey(t)
+	officialPubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	thirdPub, thirdPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdPubHex := hex.EncodeToString(thirdPub)
+
+	keyPath := filepath.Join(t.TempDir(), "rules.mldsa.key")
+	mldsaPin, err := pqsig.GenerateKeyFile(keyPath, "rules-official-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaKey, err := pqsig.LoadKeyFile(keyPath, "rules-official-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPath := filepath.Join(t.TempDir(), "other.mldsa.key")
+	if _, err := pqsig.GenerateKeyFile(otherPath, "rules-official-signing"); err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := pqsig.LoadKeyFile(otherPath, "rules-official-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := artifactBundle(testInjectionPayload)
+	officialSig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body)))
+	thirdSig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(thirdPriv, body)))
+	validLine, err := domrules.BundleSignatureDomain.Sign(mldsaKey, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongLine, err := domrules.BundleSignatureDomain.Sign(otherKey, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name              string
+		trustEmbeddedKeys bool
+		trustedKeys       []config.TrustedKey
+		sig               []byte
+		companion         []byte
+		companionStatus   int
+		wantStatus        int
+		wantReason        blockreason.Reason
+	}{
+		{
+			name:              "operator pin on official signer refuses missing companion",
+			trustEmbeddedKeys: true,
+			trustedKeys:       []config.TrustedKey{{Name: "official-pin", PublicKey: officialPubHex, MLDSAPublicKey: mldsaPin}},
+			sig:               officialSig,
+			companionStatus:   http.StatusNotFound,
+			wantStatus:        http.StatusForbidden,
+			wantReason:        blockreason.EnvelopeVerifyFailed,
+		},
+		{
+			name:              "operator pin on official signer refuses wrong companion",
+			trustEmbeddedKeys: true,
+			trustedKeys:       []config.TrustedKey{{Name: "official-pin", PublicKey: officialPubHex, MLDSAPublicKey: mldsaPin}},
+			sig:               officialSig,
+			companion:         []byte(wrongLine + "\n"),
+			companionStatus:   http.StatusOK,
+			wantStatus:        http.StatusForbidden,
+			wantReason:        blockreason.EnvelopeVerifyFailed,
+		},
+		{
+			name:              "operator pin on official signer releases valid dual-signed bundle",
+			trustEmbeddedKeys: true,
+			trustedKeys:       []config.TrustedKey{{Name: "official-pin", PublicKey: officialPubHex, MLDSAPublicKey: mldsaPin}},
+			sig:               officialSig,
+			companion:         []byte(validLine + "\n"),
+			companionStatus:   http.StatusOK,
+			wantStatus:        http.StatusOK,
+		},
+		{
+			name:              "third-party trusted key stays refused even when dual-signed",
+			trustEmbeddedKeys: true,
+			trustedKeys:       []config.TrustedKey{{Name: "vendor", PublicKey: thirdPubHex, MLDSAPublicKey: mldsaPin}},
+			sig:               thirdSig,
+			companion:         []byte(validLine + "\n"),
+			companionStatus:   http.StatusOK,
+			wantStatus:        http.StatusForbidden,
+			wantReason:        blockreason.EnvelopeVerifyFailed,
+		},
+		{
+			name:              "trust_embedded_keys false falls back to normal response scanning",
+			trustEmbeddedKeys: false,
+			trustedKeys:       []config.TrustedKey{{Name: "official-pin", PublicKey: officialPubHex, MLDSAPublicKey: mldsaPin}},
+			sig:               officialSig,
+			companion:         []byte(validLine + "\n"),
+			companionStatus:   http.StatusOK,
+			wantStatus:        http.StatusForbidden,
+			wantReason:        blockreason.PromptInjection,
+		},
+	} {
+		for _, surface := range []string{"forward", "intercept"} {
+			t.Run(surface+"/"+tc.name, func(t *testing.T) {
+				cfg := artifactConfig()
+				cfg.Rules.TrustEmbeddedKeys = tc.trustEmbeddedKeys
+				cfg.Rules.TrustedKeys = tc.trustedKeys
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					switch {
+					case strings.HasSuffix(req.URL.Path, domrules.MLDSASignatureSuffix):
+						return artifactResponse(req, tc.companionStatus, tc.companion), nil
+					case strings.HasSuffix(req.URL.Path, ".sig"):
+						return artifactResponse(req, http.StatusOK, tc.sig), nil
+					default:
+						return artifactResponse(req, http.StatusOK, body), nil
+					}
+				})
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://rules.example"+artifactIntegrationPath, nil)
+				w := httptest.NewRecorder()
+				if surface == "forward" {
+					p := newArtifactIntegrationProxy(t, cfg, audit.NewNop(), rt)
+					p.handleForwardHTTP(w, req)
+				} else {
+					sc := scanner.MustNew(cfg)
+					t.Cleanup(sc.Close)
+					h := newInterceptHandler(&InterceptContext{
+						TargetHost: "rules.example", TargetPort: "443", Config: cfg, Scanner: sc,
+						Logger: audit.NewNop(), Metrics: metrics.New(), ClientIP: testLoopbackIP,
+						RequestID: "artifact-mldsa-intercept", Agent: "test-agent",
+					}, rt)
+					h.ServeHTTP(w, req)
+				}
+				if w.Code != tc.wantStatus {
+					t.Fatalf("status=%d want=%d body=%q", w.Code, tc.wantStatus, w.Body.String())
+				}
+				if tc.wantReason != "" && w.Header().Get(blockreason.HeaderReason) != string(tc.wantReason) {
+					t.Fatalf("reason=%q want=%q", w.Header().Get(blockreason.HeaderReason), tc.wantReason)
+				}
+				if tc.wantStatus == http.StatusOK && !bytes.Equal(w.Body.Bytes(), body) {
+					t.Fatalf("released body mismatch")
+				}
+			})
+		}
 	}
 }

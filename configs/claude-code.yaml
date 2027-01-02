@@ -673,6 +673,7 @@ seed_phrase_detection:
 # rules:
 #   min_confidence: medium
 #   include_experimental: false
+# Set mldsa_public_key on a rules.trusted_keys entry to require both signatures.
 
 # Process sandbox — OS-level containment for MCP subprocess mode (v2.0)
 # sandbox:

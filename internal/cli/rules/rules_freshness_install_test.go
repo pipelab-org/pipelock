@@ -128,7 +128,7 @@ func TestStageRemoteBundleWithFreshnessRejectsVersionRollbackBeforeStaging(t *te
 	}
 
 	bundle, lock := remoteFreshnessCandidate(name, 2, 4)
-	err := stageRemoteBundleWithFreshness(rulesDir, bundle, []byte("older candidate bytes"), []byte("signature"), lock, false)
+	err := stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: []byte("older candidate bytes"), Ed25519Signature: []byte("signature")}, lock, false)
 	if err == nil || !strings.Contains(err.Error(), "version rollback") {
 		t.Fatalf("stageRemoteBundleWithFreshness error = %v, want version rollback", err)
 	}
@@ -155,7 +155,7 @@ func TestStageRemoteBundleWithFreshnessRejectsFormatRollbackBeforeStaging(t *tes
 	}
 
 	bundle, lock := remoteFreshnessCandidate(name, 1, 0)
-	err := stageRemoteBundleWithFreshness(rulesDir, bundle, []byte("v1 candidate bytes"), []byte("signature"), lock, false)
+	err := stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: []byte("v1 candidate bytes"), Ed25519Signature: []byte("signature")}, lock, false)
 	if err == nil || !strings.Contains(err.Error(), "format rollback") {
 		t.Fatalf("stageRemoteBundleWithFreshness error = %v, want format rollback", err)
 	}
@@ -168,7 +168,7 @@ func TestStageRemoteBundleWithFreshnessFirstInstallIsTrustOnFirstUse(t *testing.
 	bundle, lock := remoteFreshnessCandidate(name, 2, 4)
 	data := []byte("first accepted candidate")
 
-	if err := stageRemoteBundleWithFreshness(rulesDir, bundle, data, []byte("signature"), lock, true); err != nil {
+	if err := stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data, Ed25519Signature: []byte("signature")}, lock, true); err != nil {
 		t.Fatalf("stageRemoteBundleWithFreshness: %v", err)
 	}
 	assertInstalledBundleBytes(t, rulesDir, name, data)
@@ -190,10 +190,10 @@ func TestStageRemoteBundleWithFreshnessRejectsExistingInstallAndV2Metadata(t *te
 		bundle, lock := remoteFreshnessCandidate("community-rules", 1, 0)
 		bundle.Version = lock.InstalledVersion
 		data := []byte(v1NamedInstallBundleYAML(bundle.Name, bundle.Version))
-		if err := stageRemoteBundleWithFreshness(rulesDir, bundle, data, nil, lock, true); err != nil {
+		if err := stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data}, lock, true); err != nil {
 			t.Fatalf("first stage: %v", err)
 		}
-		err := stageRemoteBundleWithFreshness(rulesDir, bundle, data, nil, lock, true)
+		err := stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data}, lock, true)
 		if err == nil || !strings.Contains(err.Error(), "already installed") {
 			t.Fatalf("second stage error = %v, want already installed", err)
 		}
@@ -223,7 +223,7 @@ func TestStageRemoteBundleWithFreshnessRejectsExistingInstallAndV2Metadata(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			bundle, lock := remoteFreshnessCandidate("community-rules", 2, 1)
 			tc.mutate(bundle)
-			err := stageRemoteBundleWithFreshness(t.TempDir(), bundle, []byte("candidate"), []byte("signature"), lock, false)
+			err := stageRemoteBundleWithFreshness(t.TempDir(), bundle, domrules.BundleFiles{Manifest: []byte("candidate"), Ed25519Signature: []byte("signature")}, lock, false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("stage error = %v, want %q", err, tc.want)
 			}
@@ -241,7 +241,7 @@ func TestStageRemoteBundleWithFreshnessRejectsCrossTierReplacement(t *testing.T)
 	}
 	_, communityLock := remoteFreshnessCandidate(testBundleName, 2, 10)
 	communityLock.InstalledVersion = community.Version
-	if err := stageRemoteBundleWithFreshness(rulesDir, community, communityData, []byte("signature"), communityLock, false); err != nil {
+	if err := stageRemoteBundleWithFreshness(rulesDir, community, domrules.BundleFiles{Manifest: communityData, Ed25519Signature: []byte("signature")}, communityLock, false); err != nil {
 		t.Fatalf("stage community bundle: %v", err)
 	}
 
@@ -252,7 +252,7 @@ func TestStageRemoteBundleWithFreshnessRejectsCrossTierReplacement(t *testing.T)
 	}
 	_, standardLock := remoteFreshnessCandidate(testBundleName, 2, 1)
 	standardLock.InstalledVersion = standard.Version
-	err = stageRemoteBundleWithFreshness(rulesDir, standard, standardData, []byte("signature"), standardLock, false)
+	err = stageRemoteBundleWithFreshness(rulesDir, standard, domrules.BundleFiles{Manifest: standardData, Ed25519Signature: []byte("signature")}, standardLock, false)
 	if err == nil || !strings.Contains(err.Error(), "tier change") {
 		t.Fatalf("cross-tier stage error = %v, want tier change rejection", err)
 	}
@@ -305,7 +305,9 @@ func TestStageBundleTransactionWithRedoRestoresPriorBundleAndClearsRedoOnCommitF
 	rulesDir := t.TempDir()
 	const name = "redo-rollback-test"
 	prior := []byte(v1NamedInstallBundleYAML(name, "2026.01.0"))
-	if err := stageBundle(rulesDir, name, prior, nil, &domrules.LockFile{InstalledVersion: "2026.01.0", BundleSHA256: sha256Hex(prior), Unsigned: true}); err != nil {
+	priorCompanion := []byte("prior companion")
+	priorFiles := domrules.BundleFiles{Manifest: prior, MLDSASignature: priorCompanion}
+	if err := stageBundleTransactionWithRedo(rulesDir, name, priorFiles, &domrules.LockFile{InstalledVersion: "2026.01.0", BundleSHA256: sha256Hex(prior), MLDSASignerID: "prior-signer"}, nil, nil); err != nil {
 		t.Fatalf("stage prior bundle: %v", err)
 	}
 	candidateData := []byte(v2NamedInstallBundleYAML(name, "2026.02.0", domrules.TierCommunity, 5, "test-signer"))
@@ -315,17 +317,22 @@ func TestStageBundleTransactionWithRedoRestoresPriorBundleAndClearsRedoOnCommitF
 	}
 	lock := &domrules.LockFile{InstalledVersion: candidate.Version, BundleSHA256: sha256Hex(candidateData), SignerFingerprint: "test-signer"}
 	next := &domrules.FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}, FormatFloor: map[string]int{name: 2}}
-	redo, err := domrules.NewBundleTransactionRedo(name, candidateData, nil, candidate, lock, next)
+	files := domrules.BundleFiles{Manifest: candidateData, MLDSASignature: []byte("candidate companion")}
+	redo, err := domrules.NewBundleTransactionRedo(name, files, candidate, lock, next)
 	if err != nil {
 		t.Fatalf("prepare redo: %v", err)
 	}
-	err = stageBundleTransactionWithRedo(rulesDir, name, candidateData, nil, lock, redo, func() error {
+	err = stageBundleTransactionWithRedo(rulesDir, name, files, lock, redo, func() error {
 		return errors.New("forced freshness commit failure")
 	})
 	if err == nil || !strings.Contains(err.Error(), "forced freshness commit failure") {
 		t.Fatalf("stageBundleTransactionWithRedo error = %v", err)
 	}
 	assertInstalledBundleBytes(t, rulesDir, name, prior)
+	companion, readErr := domrules.ReadMLDSASignature(filepath.Join(rulesDir, name, domrules.MLDSASignatureFilename))
+	if readErr != nil || string(companion) != string(priorCompanion) {
+		t.Fatalf("prior companion was not restored: %s, %v", companion, readErr)
+	}
 	if _, err := os.Stat(filepath.Join(rulesDir, ".pipelock-state", "rules-transactions")); err == nil {
 		entries, readErr := os.ReadDir(filepath.Join(rulesDir, ".pipelock-state", "rules-transactions"))
 		if readErr != nil || len(entries) != 0 {
@@ -348,7 +355,7 @@ func TestFreshnessStagesRejectInterruptedTransactionAndInvalidRedoPreparation(t 
 		{
 			name: "remote",
 			stage: func(dir string, bundle *domrules.Bundle, data []byte, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(dir, bundle, data, nil, lock, false)
+				return stageRemoteBundleWithFreshness(dir, bundle, domrules.BundleFiles{Manifest: data}, lock, false)
 			},
 		},
 	} {
@@ -395,14 +402,14 @@ func TestStageBundleTransactionWithRedoSurfacesRedoWriteFailure(t *testing.T) {
 		t.Fatalf("parse candidate: %v", err)
 	}
 	lock := &domrules.LockFile{InstalledVersion: bundle.Version, BundleSHA256: sha256Hex(data), Unsigned: true}
-	redo, err := domrules.NewBundleTransactionRedo(name, data, nil, bundle, lock, &domrules.FreshnessState{})
+	redo, err := domrules.NewBundleTransactionRedo(name, domrules.BundleFiles{Manifest: data}, bundle, lock, &domrules.FreshnessState{})
 	if err != nil {
 		t.Fatalf("prepare redo: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(rulesDir, ".pipelock-state"), []byte("not a directory"), 0o600); err != nil {
 		t.Fatalf("block transaction directory: %v", err)
 	}
-	err = stageBundleTransactionWithRedo(rulesDir, name, data, nil, lock, redo, nil)
+	err = stageBundleTransactionWithRedo(rulesDir, name, domrules.BundleFiles{Manifest: data}, lock, redo, nil)
 	if err == nil || !strings.Contains(err.Error(), "writing bundle transaction redo") {
 		t.Fatalf("stageBundleTransactionWithRedo error = %v, want redo write failure", err)
 	}
@@ -469,7 +476,7 @@ func TestStageBundleTransactionWithRedoSurfacesRollbackAndRedoCleanupFailures(t 
 				t.Fatal(err)
 			}
 			lock := &domrules.LockFile{InstalledVersion: bundle.Version, BundleSHA256: sha256Hex(data), Unsigned: true}
-			redo, err := domrules.NewBundleTransactionRedo(name, data, nil, bundle, lock, &domrules.FreshnessState{})
+			redo, err := domrules.NewBundleTransactionRedo(name, domrules.BundleFiles{Manifest: data}, bundle, lock, &domrules.FreshnessState{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -477,7 +484,7 @@ func TestStageBundleTransactionWithRedoSurfacesRollbackAndRedoCleanupFailures(t 
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = stageBundleTransactionWithRedo(rulesDir, name, data, nil, lock, redo, func() error {
+			err = stageBundleTransactionWithRedo(rulesDir, name, domrules.BundleFiles{Manifest: data}, lock, redo, func() error {
 				return tc.commit(t, record, filepath.Join(rulesDir, name))
 			})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -678,7 +685,7 @@ func TestFreshnessStagingRejectsCorruptInstalledIdentity(t *testing.T) {
 		{
 			name: "remote",
 			stage: func(dir string, bundle *domrules.Bundle, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(dir, bundle, []byte("candidate"), nil, lock, false)
+				return stageRemoteBundleWithFreshness(dir, bundle, domrules.BundleFiles{Manifest: []byte("candidate")}, lock, false)
 			},
 		},
 	} {
@@ -708,7 +715,7 @@ func TestStageBundleFreshnessRejectsCorruptPersistedState(t *testing.T) {
 		{
 			name: "remote",
 			stage: func(rulesDir string, bundle *domrules.Bundle, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(rulesDir, bundle, []byte("candidate"), nil, lock, false)
+				return stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: []byte("candidate")}, lock, false)
 			},
 		},
 	} {
@@ -762,7 +769,7 @@ func TestFreshnessStagingRejectsInstalledV2DowngradeWithoutState(t *testing.T) {
 		{
 			name: "remote",
 			stage: func(rulesDir string, bundle *domrules.Bundle, data []byte, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(rulesDir, bundle, data, nil, lock, false)
+				return stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data}, lock, false)
 			},
 		},
 	} {
@@ -797,7 +804,7 @@ func TestFreshnessStagingRejectsOlderV1InstalledVersion(t *testing.T) {
 		{
 			name: "remote",
 			stage: func(rulesDir string, bundle *domrules.Bundle, data []byte, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(rulesDir, bundle, data, nil, lock, true)
+				return stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data}, lock, true)
 			},
 		},
 	} {
@@ -841,7 +848,7 @@ func TestFreshnessStagingAllowsEqualAndNewerV2Candidates(t *testing.T) {
 		{
 			name: "remote",
 			stage: func(rulesDir string, bundle *domrules.Bundle, data []byte, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(rulesDir, bundle, data, nil, lock, true)
+				return stageRemoteBundleWithFreshness(rulesDir, bundle, domrules.BundleFiles{Manifest: data}, lock, true)
 			},
 		},
 	} {
@@ -900,7 +907,7 @@ func TestFreshnessStagingRejectsPersistedFormatFloorWithoutInstalledBundle(t *te
 		{
 			name: "remote",
 			stage: func(dir string, bundle *domrules.Bundle, lock *domrules.LockFile) error {
-				return stageRemoteBundleWithFreshness(dir, bundle, []byte("candidate"), nil, lock, false)
+				return stageRemoteBundleWithFreshness(dir, bundle, domrules.BundleFiles{Manifest: []byte("candidate")}, lock, false)
 			},
 		},
 	} {

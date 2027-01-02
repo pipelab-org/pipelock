@@ -4,6 +4,7 @@
 package rules
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domrules "github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -514,13 +516,56 @@ func fetchRemoteBundleWithClient(ctx context.Context, bundleURL string, client *
 		return nil, nil, fmt.Errorf("fetching bundle: %w", err)
 	}
 
-	sigURL := bundleURL + signing.SigExtension
+	sigURL, err := bundleSidecarURL(bundleURL, signing.SigExtension)
+	if err != nil {
+		return nil, nil, err
+	}
 	sigData, err := httpGetWithClient(ctx, sigURL, client)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetching signature: %w", err)
 	}
 
 	return bundleData, sigData, nil
+}
+
+// bundleSidecarURL appends to the path while preserving its escapes and query.
+func bundleSidecarURL(source, suffix string) (string, error) {
+	u, err := url.Parse(source)
+	if err != nil {
+		return "", fmt.Errorf("parse bundle URL: %w", err)
+	}
+	u.RawPath = u.EscapedPath() + suffix
+	u.Path += suffix
+	return u.String(), nil
+}
+
+// fetchVerifiedRemoteBundle uses the same origin and redirect policy for
+// the manifest and both signatures, then returns exactly the verified files.
+func fetchVerifiedRemoteBundle(ctx context.Context, source string, official bool, policy domrules.TrustPolicy) (domrules.BundleFiles, *domrules.VerifyResult, error) {
+	client := httpsOnlyClient
+	if official {
+		if !isOfficialRegistryURL(source) {
+			return domrules.BundleFiles{}, nil, fmt.Errorf("%w: expected %s, got %s", errOfficialRegistryOrigin, officialRegistryURL, source)
+		}
+		client = officialRegistryClient
+	}
+	manifest, signature, err := fetchRemoteBundleWithClient(ctx, source, client)
+	if err != nil {
+		return domrules.BundleFiles{}, nil, err
+	}
+	files := domrules.BundleFiles{Manifest: manifest, Ed25519Signature: signature}
+	result, err := verifyRemoteSignature(manifest, signature, func() ([]byte, error) {
+		u, err := bundleSidecarURL(source, domrules.MLDSASignatureSuffix)
+		if err != nil {
+			return nil, err
+		}
+		files.MLDSASignature, err = httpGetWithLimit(ctx, u, client, pqsig.MaxFileBytes)
+		return files.MLDSASignature, err
+	}, policy)
+	if err != nil {
+		return domrules.BundleFiles{}, nil, fmt.Errorf("signature verification: %w", err)
+	}
+	return files, result, nil
 }
 
 // maxBundleRedirects bounds a redirect chain. Setting CheckRedirect at all
@@ -576,6 +621,10 @@ func httpGet(ctx context.Context, url string) ([]byte, error) {
 }
 
 func httpGetWithClient(ctx context.Context, url string, client *http.Client) ([]byte, error) {
+	return httpGetWithLimit(ctx, url, client, domrules.MaxBundleFileSize)
+}
+
+func httpGetWithLimit(ctx context.Context, url string, client *http.Client, maxBytes int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, httpFetchTimeout)
 	defer cancel()
 
@@ -595,14 +644,14 @@ func httpGetWithClient(ctx context.Context, url string, client *http.Client) ([]
 	}
 
 	// Enforce size limit.
-	limited := io.LimitReader(resp.Body, int64(domrules.MaxBundleFileSize)+1)
+	limited := io.LimitReader(resp.Body, int64(maxBytes)+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}
 
-	if len(data) > domrules.MaxBundleFileSize {
-		return nil, fmt.Errorf("response exceeds maximum bundle size (%d bytes)", domrules.MaxBundleFileSize)
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("response exceeds maximum bundle size (%d bytes)", maxBytes)
 	}
 
 	return data, nil
@@ -741,7 +790,7 @@ func decodeSignatureBytes(data []byte) ([]byte, error) {
 
 // verifyRemoteSignature verifies bundleData against sigData using the configured
 // rules signing trust policy. Returns the verification result.
-func verifyRemoteSignature(bundleData, sigData []byte, policy domrules.TrustPolicy) (*domrules.VerifyResult, error) {
+func verifyRemoteSignature(bundleData, sigData []byte, readCompanion func() ([]byte, error), policy domrules.TrustPolicy) (*domrules.VerifyResult, error) {
 	// decodeSignatureBytes already labels both of its failures ("decoding signature:"
 	// for a base64 error, "invalid signature length:" for a size mismatch). Re-wrapping
 	// here produced "decoding signature: decoding signature: illegal base64 data" and
@@ -751,7 +800,7 @@ func verifyRemoteSignature(bundleData, sigData []byte, policy domrules.TrustPoli
 		return nil, err
 	}
 
-	return domrules.VerifyBundleSignatureBytes(bundleData, sig, policy)
+	return domrules.VerifyBundleSignatureBytes(bundleData, sig, readCompanion, policy)
 }
 
 // sha256Hex returns the lowercase hex SHA-256 digest of data.
@@ -1038,11 +1087,11 @@ func stageLocalBundleWithFormatFloor(rulesDir string, bundle *domrules.Bundle, d
 		}
 		previous := cloneFreshnessState(state)
 		domrules.RecordFormat(state, bundle.Name, bundle.FormatVersion)
-		redo, err := domrules.NewBundleTransactionRedo(bundle.Name, data, nil, bundle, lf, state)
+		redo, err := domrules.NewBundleTransactionRedo(bundle.Name, domrules.BundleFiles{Manifest: data}, bundle, lf, state)
 		if err != nil {
 			return fmt.Errorf("prepare rules transaction: %w", err)
 		}
-		return stageBundleTransactionWithRedo(rulesDir, bundle.Name, data, nil, lf, redo, func() error {
+		return stageBundleTransactionWithRedo(rulesDir, bundle.Name, domrules.BundleFiles{Manifest: data}, lf, redo, func() error {
 			return commitFreshnessState(rulesDir, state, previous)
 		})
 	})
@@ -1088,22 +1137,12 @@ func installRemote(opts installRemoteOptions) error {
 		return err
 	}
 
-	var bundleData, sigData []byte
-	if opts.official {
-		bundleData, sigData, err = fetchOfficialRegistryBundle(ctx, opts.bundleURL)
-	} else {
-		bundleData, sigData, err = fetchRemoteBundle(ctx, opts.bundleURL)
-	}
+	files, result, err := fetchVerifiedRemoteBundle(ctx, opts.bundleURL, opts.official, policy)
 	if err != nil {
 		return err
 	}
 
-	result, err := verifyRemoteSignature(bundleData, sigData, policy)
-	if err != nil {
-		return fmt.Errorf("signature verification: %w", err)
-	}
-
-	bundle, err := domrules.ParseBundle(bundleData)
+	bundle, err := domrules.ParseBundle(files.Manifest)
 	if err != nil {
 		return fmt.Errorf("parsing bundle: %w", err)
 	}
@@ -1125,7 +1164,7 @@ func installRemote(opts installRemoteOptions) error {
 		return err
 	}
 
-	digest := sha256Hex(bundleData)
+	digest := sha256Hex(files.Manifest)
 	// Build lock file and stage everything atomically.
 	now := timeNowUTC()
 	lf := &domrules.LockFile{
@@ -1135,8 +1174,9 @@ func installRemote(opts installRemoteOptions) error {
 		LastCheck:         now,
 		BundleSHA256:      digest,
 		SignerFingerprint: result.SignerFingerprint,
+		MLDSASignerID:     result.MLDSASignerID,
 	}
-	if err := stageRemoteBundleWithFreshness(opts.rulesDir, bundle, bundleData, sigData, lf, true); err != nil {
+	if err := stageRemoteBundleWithFreshness(opts.rulesDir, bundle, files, lf, true); err != nil {
 		return err
 	}
 
@@ -1149,7 +1189,7 @@ func installRemote(opts installRemoteOptions) error {
 // replacing installed bytes. Advancing first is deliberately fail-closed: if
 // staging then fails or the process stops, retrying the same candidate repairs
 // the install, while the older installed bundle cannot erase the new floor.
-func stageRemoteBundleWithFreshness(rulesDir string, bundle *domrules.Bundle, bundleData, sigData []byte, lf *domrules.LockFile, checkInstalled bool) error {
+func stageRemoteBundleWithFreshness(rulesDir string, bundle *domrules.Bundle, files domrules.BundleFiles, lf *domrules.LockFile, checkInstalled bool) error {
 	return domrules.WithFreshnessLock(rulesDir, func() error {
 		if err := domrules.RecoverBundleTransactionsLocked(rulesDir); err != nil {
 			return fmt.Errorf("recovering rules transactions: %w", err)
@@ -1184,11 +1224,11 @@ func stageRemoteBundleWithFreshness(rulesDir string, bundle *domrules.Bundle, bu
 			domrules.RecordVersion(state, bundle.Tier, bundle.Name, bundle.MonotonicVersion)
 		}
 		domrules.RecordFormat(state, bundle.Name, bundle.FormatVersion)
-		redo, err := domrules.NewBundleTransactionRedo(bundle.Name, bundleData, sigData, bundle, lf, state)
+		redo, err := domrules.NewBundleTransactionRedo(bundle.Name, files, bundle, lf, state)
 		if err != nil {
 			return fmt.Errorf("prepare rules transaction: %w", err)
 		}
-		return stageBundleTransactionWithRedo(rulesDir, bundle.Name, bundleData, sigData, lf, redo, func() error {
+		return stageBundleTransactionWithRedo(rulesDir, bundle.Name, files, lf, redo, func() error {
 			return commitFreshnessState(rulesDir, state, previous)
 		})
 	})
@@ -1286,10 +1326,10 @@ func stageBundle(rulesDir, bundleName string, bundleData, sigData []byte, lf *do
 }
 
 func stageBundleTransaction(rulesDir, bundleName string, bundleData, sigData []byte, lf *domrules.LockFile, commit func() error) error {
-	return stageBundleTransactionWithRedo(rulesDir, bundleName, bundleData, sigData, lf, nil, commit)
+	return stageBundleTransactionWithRedo(rulesDir, bundleName, domrules.BundleFiles{Manifest: bundleData, Ed25519Signature: sigData}, lf, nil, commit)
 }
 
-func stageBundleTransactionWithRedo(rulesDir, bundleName string, bundleData, sigData []byte, lf *domrules.LockFile, redo *domrules.BundleTransactionRedo, commit func() error) error {
+func stageBundleTransactionWithRedo(rulesDir, bundleName string, files domrules.BundleFiles, lf *domrules.LockFile, redo *domrules.BundleTransactionRedo, commit func() error) error {
 	destDir := filepath.Join(rulesDir, bundleName)
 	if err := recoverBundleTransaction(destDir); err != nil {
 		return err
@@ -1314,15 +1354,22 @@ func stageBundleTransactionWithRedo(rulesDir, bundleName string, bundleData, sig
 
 	// Write bundle.yaml.
 	bundlePath := filepath.Join(tmpDir, "bundle.yaml")
-	if err := os.WriteFile(bundlePath, bundleData, 0o600); err != nil {
+	if err := os.WriteFile(bundlePath, files.Manifest, 0o600); err != nil {
 		return fmt.Errorf("writing staged bundle: %w", err)
 	}
 
 	// Write signature if present.
-	if sigData != nil {
+	if files.Ed25519Signature != nil {
 		sigPath := filepath.Join(tmpDir, "bundle.yaml.sig")
-		if err := os.WriteFile(sigPath, sigData, 0o600); err != nil {
+		if err := os.WriteFile(sigPath, files.Ed25519Signature, 0o600); err != nil {
 			return fmt.Errorf("writing staged signature: %w", err)
+		}
+	}
+
+	if files.MLDSASignature != nil {
+		sigPath := filepath.Join(tmpDir, domrules.MLDSASignatureFilename)
+		if err := os.WriteFile(sigPath, files.MLDSASignature, 0o600); err != nil {
+			return fmt.Errorf("writing staged %s: %w", domrules.MLDSASignatureFilename, err)
 		}
 	}
 
@@ -1574,14 +1621,9 @@ func updateBundle(opts updateBundleOpts) error {
 
 	// Fetch latest from source.
 	ctx := context.Background()
-	bundleData, sigData, err := fetchBundleForRecordedSource(ctx, lf.Source)
+	files, result, err := fetchVerifiedRemoteBundle(ctx, lf.Source, isOfficialRegistryURL(lf.Source), opts.Policy)
 	if err != nil {
 		return fmt.Errorf("fetching update for %s: %w", opts.Name, err)
-	}
-
-	result, err := verifyRemoteSignature(bundleData, sigData, opts.Policy)
-	if err != nil {
-		return fmt.Errorf("signature verification for %s: %w", opts.Name, err)
 	}
 
 	// Check signer pinning.
@@ -1591,7 +1633,7 @@ func updateBundle(opts updateBundleOpts) error {
 		}
 	}
 
-	bundle, err := domrules.ParseBundle(bundleData)
+	bundle, err := domrules.ParseBundle(files.Manifest)
 	if err != nil {
 		return fmt.Errorf("parsing updated bundle %s: %w", opts.Name, err)
 	}
@@ -1623,7 +1665,7 @@ func updateBundle(opts updateBundleOpts) error {
 		return fmt.Errorf("parsing installed version: %w", err)
 	}
 
-	newDigest := sha256Hex(bundleData)
+	newDigest := sha256Hex(files.Manifest)
 	now := timeNowUTC()
 
 	cmp := newVer.Compare(oldVer)
@@ -1631,7 +1673,7 @@ func updateBundle(opts updateBundleOpts) error {
 	case cmp < 0:
 		return fmt.Errorf("update %s: new version %s is older than installed %s", opts.Name, bundle.Version, lf.InstalledVersion)
 
-	case cmp == 0 && newDigest == lf.BundleSHA256:
+	case cmp == 0 && newDigest == lf.BundleSHA256 && installedCompanionMatches(bundleDir, lf, files, result):
 		// Same version, same digest: just update last_check.
 		lf.LastCheck = now
 		if err := domrules.WriteLockFile(lockPath, lf); err != nil {
@@ -1652,13 +1694,26 @@ func updateBundle(opts updateBundleOpts) error {
 		LastCheck:         now,
 		BundleSHA256:      newDigest,
 		SignerFingerprint: result.SignerFingerprint,
+		MLDSASignerID:     result.MLDSASignerID,
 	}
-	if err := stageRemoteBundleWithFreshness(opts.RulesDir, bundle, bundleData, sigData, newLF, false); err != nil {
+	if err := stageRemoteBundleWithFreshness(opts.RulesDir, bundle, files, newLF, false); err != nil {
 		return err
 	}
 
 	_, _ = fmt.Fprintf(opts.Out, "Updated %s: v%s -> v%s\n", opts.Name, lf.InstalledVersion, bundle.Version)
 	return nil
+}
+
+// A new or repaired companion needs the same atomic swap as a new manifest.
+func installedCompanionMatches(dir string, lock *domrules.LockFile, files domrules.BundleFiles, result *domrules.VerifyResult) bool {
+	if files.MLDSASignature == nil {
+		return true
+	}
+	if lock.MLDSASignerID != result.MLDSASignerID {
+		return false
+	}
+	installed, err := domrules.ReadMLDSASignature(filepath.Join(dir, domrules.MLDSASignatureFilename))
+	return err == nil && bytes.Equal(installed, files.MLDSASignature)
 }
 
 func rulesResetFreshnessCmd() *cobra.Command {
