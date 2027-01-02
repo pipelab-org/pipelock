@@ -268,9 +268,7 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 		}
 		return nil, fmt.Errorf("settle pending receipt holds before admitting traffic: %w", repairErr)
 	}
-	if w.witness != nil {
-		w.witnessPrefix()
-	}
+	w.witnessHead(evidencewitness.Prefix)
 	go w.runFlusher()
 	if opts.Heartbeat > 0 {
 		w.startHeartbeats(opts.Heartbeat, opts.OnHeartbeatError)

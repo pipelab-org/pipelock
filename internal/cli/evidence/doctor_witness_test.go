@@ -24,9 +24,9 @@ func TestDoctorWitnessMode(t *testing.T) {
 		cmd := doctorCmd()
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		cmd.SetArgs([]string{"--receipt-key", "not-hex", t.TempDir()})
+		cmd.SetArgs([]string{"--receipt-key", "not-hex", "--witness-key", filepath.Join(t.TempDir(), "unused.pub"), t.TempDir()})
 		err := cmd.Execute()
-		if err == nil || strings.Contains(err.Error(), "unknown flag") {
+		if err == nil || !strings.Contains(err.Error(), "decode public key") {
 			t.Fatalf("expected invalid receipt-key decode error, got %v", err)
 		}
 	})

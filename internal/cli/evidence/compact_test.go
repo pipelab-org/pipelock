@@ -2275,10 +2275,11 @@ func TestRunCompactFailsWhenWitnessCopyFails(t *testing.T) {
 	}
 	opts := newCompactFixture(t)
 	witnessPath := filepath.Join(opts.receiptDir, evidencewitness.Filename(evidencewitness.Legacy, opts.sessionID))
-	if err := os.Mkdir(witnessPath, 0o750); err != nil {
+	if err := os.WriteFile(witnessPath, bytes.Repeat([]byte("x"), evidencewitness.MaxPacketBytes+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := runCompact(compactCmd(), opts); err == nil {
-		t.Fatal("expected runCompact to fail when witness sidecar cannot be copied")
+	err := runCompact(compactCmd(), opts)
+	if err == nil || !strings.Contains(err.Error(), "receipt witness for compaction") {
+		t.Fatalf("runCompact err = %v, want receipt witness for compaction error", err)
 	}
 }

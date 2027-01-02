@@ -67,3 +67,50 @@ func TestStreamWriterRetriesRecoveryAfterWriteErrorWitnessesAllStreams(t *testin
 		}
 	}
 }
+
+func TestStreamWriterRecoveryWitnessesConfirmedSequenceBeforeClose(t *testing.T) {
+	dir := t.TempDir()
+	seed := filepath.Join(t.TempDir(), "witness.seed")
+	if _, err := pqsig.GenerateKeyFile(seed, evidencewitness.KeyPurpose); err != nil {
+		t.Fatal(err)
+	}
+	witnessKey, err := pqsig.LoadKeyFile(seed, evidencewitness.KeyPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := writerTestOptions(dir)
+	opts.Heartbeat = 0
+	opts.WitnessKeyPath = seed
+	w, err := openStreamWriter(t.Context(), opts, localWriterStorage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := writerTestHold("pending")
+	policy := CapturePolicy(Digest([]byte("request config")))
+	if err := errors.Join(w.WriteAction(t.Context(), hold, policy), abandonWriterReplay(w)); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := openStreamWriter(t.Context(), opts, localWriterStorage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = abandonWriterReplay(recovered) })
+	// Drain the witness worker without calling recovered.Close so we observe
+	// what startup recovery itself witnessed.
+	recovered.witness.Close()
+
+	sidecar := filepath.Join(opts.Dir, evidencewitness.Filename(evidencewitness.V3, recovered.active.id))
+	// #nosec G304 -- witness sidecar in test temp dir.
+	data, err := os.ReadFile(sidecar)
+	if err != nil {
+		t.Fatalf("missing witness sidecar for recovered stream %s: %v", recovered.active.id, err)
+	}
+	head, err := evidencewitness.Verify(data, []*pqsig.PublicKey{witnessKey.PublicKey()})
+	if err != nil {
+		t.Fatalf("invalid witness sidecar: %v", err)
+	}
+	if head.Sequence < 1 {
+		t.Fatalf("startup recovery witnessed seq %d, want >= 1 covering replayed resolution", head.Sequence)
+	}
+}

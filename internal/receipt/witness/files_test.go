@@ -97,7 +97,7 @@ func TestVerifyV3FilesEdgeCases(t *testing.T) {
 	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode == 0 {
 		t.Fatalf("closed wrong receipt key = %+v, want failure", got)
 	}
-	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{otherPub}, prefixBytes); got.ExitCode == 0 {
+	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{pubKey}, prefixBytes); got.ExitCode == 0 {
 		t.Fatalf("head wrong receipt key = %+v, want failure", got)
 	}
 }
