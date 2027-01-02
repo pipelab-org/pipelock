@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Saving files inside `pipelock sandbox` and `pipelock guard`
+### Saving files and starting programs inside `pipelock sandbox` and `pipelock guard`
 
-Programs started by either command can now flush saved files to disk. SQLite, package managers and some coding agents failed with `disk I/O error` or `Operation not permitted`. Node programs also start under `guard` on systems where `/etc/ssl/openssl.cnf` exists. The file and network restrictions are unchanged.
+Programs started by either command can now flush saved files to disk and start other programs from Python. SQLite, package managers and some coding agents failed with `disk I/O error` or `Operation not permitted`. Node programs also start under `guard` on systems where `/etc/ssl/openssl.cnf` exists. The file and network restrictions are unchanged.
 
 Both commands now wait up to five seconds for open connections to finish before closing the signed record. Previously a connection still being approved when the program exited could be recorded after the session closed, and the next `guard` start then refused that record with `record observed after session_close`. A record already damaged this way is still refused. Keep it as evidence and point `flight_recorder.dir` at a new folder.
 

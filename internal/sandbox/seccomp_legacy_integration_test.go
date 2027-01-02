@@ -91,14 +91,14 @@ func TestIntegration_SandboxCLI_LegacyFileSyscalls(t *testing.T) {
 // databases do. The last step tries to open a file outside every granted path,
 // so the test shows the filter change left the Landlock policy alone.
 const durableSaveProbe = `
-import os, sqlite3, sys
+import os, sqlite3, subprocess, sys
 ws, outside = sys.argv[1], sys.argv[2]
 os.chdir(ws)
 def t(name, fn):
     try:
         fn()
         print("ok", name)
-    except (OSError, sqlite3.Error) as e:
+    except (OSError, sqlite3.Error, subprocess.SubprocessError) as e:
         print("FAIL", name, e)
 f = open("a", "w")
 f.write("x")
@@ -115,6 +115,7 @@ def save():
     if sqlite3.connect("app.db").execute("select body from notes").fetchall() != [("kept",)]:
         raise OSError("row missing")
 t("sqlite", save)
+t("subprocess", lambda: subprocess.run(["/bin/true"], check=True))
 try:
     open(os.path.join(outside, "secret")).read()
     print("outside read")
@@ -144,7 +145,7 @@ func TestIntegration_SandboxCLI_DurableSaves(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s probe failed: %v\nstdout: %s\nstderr: %s", launcher, err, stdout, stderr)
 			}
-			for _, op := range []string{"fsync", "fdatasync", "fsync-dir", "sqlite"} {
+			for _, op := range []string{"fsync", "fdatasync", "fsync-dir", "sqlite", "subprocess"} {
 				if !strings.Contains(stdout, "ok "+op+"\n") {
 					t.Errorf("%s did not succeed under %s\nstdout: %s", op, launcher, stdout)
 				}
