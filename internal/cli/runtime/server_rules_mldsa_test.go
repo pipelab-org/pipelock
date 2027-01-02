@@ -139,7 +139,7 @@ func TestServerReloadRulesRevokePinnedThirdPartyKey(t *testing.T) {
 
 	bothYAML := "mode: strict\napi_allowlist: [api.vendor.example]\nrules:\n  trust_embedded_keys: true\n  trusted_keys:\n    - name: official-pin\n      public_key: " + hex.EncodeToString(officialPub) + "\n      mldsa_public_key: " + pin + "\n    - name: compromised-vendor\n      public_key: " + hex.EncodeToString(thirdPub) + "\n      mldsa_public_key: " + pin + "\n"
 	cfgPath := writeServerTestConfig(t, bothYAML)
-	server, _ := newTestServer(t, func(opts *ServerOpts) { opts.ConfigFile = cfgPath })
+	server, logs := newTestServer(t, func(opts *ServerOpts) { opts.ConfigFile = cfgPath })
 
 	// Revoking a compromised third-party key (absent from embedded keyring) must succeed on strict reload.
 	revokedThirdParty, err := config.LoadBytes([]byte("mode: strict\napi_allowlist: [api.vendor.example]\nrules:\n  trust_embedded_keys: true\n  trusted_keys:\n    - name: official-pin\n      public_key: " + hex.EncodeToString(officialPub) + "\n      mldsa_public_key: " + pin + "\n"))
@@ -165,6 +165,20 @@ func TestServerReloadRulesRevokePinnedThirdPartyKey(t *testing.T) {
 		t.Fatalf("strict reload dropping embedded-key pin via entry deletion: %v", err)
 	}
 
+	// If a reload that also disables trust_embedded_keys is rejected (e.g.
+	// mode downgrade), the informational disabled notice must not be emitted.
+	rejectedDisable, err := config.LoadBytes([]byte("mode: balanced\napi_allowlist: [api.vendor.example]\nrules:\n  trust_embedded_keys: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.lastReloadAt = time.Time{}
+	if err := server.Reload(rejectedDisable); err == nil {
+		t.Fatal("expected strict->balanced reload to be rejected")
+	}
+	if logs.contains("rules.trust_embedded_keys disabled") {
+		t.Fatalf("rejected reload prematurely emitted disabled notice: %s", logs)
+	}
+
 	// Disabling trust_embedded_keys narrows trust; with no official bundles
 	// installed, strict reload must allow it rather than rejecting as a downgrade.
 	disabledEmbedded, err := config.LoadBytes([]byte("mode: strict\napi_allowlist: [api.vendor.example]\nrules:\n  trust_embedded_keys: false\n"))
@@ -177,5 +191,8 @@ func TestServerReloadRulesRevokePinnedThirdPartyKey(t *testing.T) {
 	}
 	if server.proxy.CurrentConfig().Rules.TrustEmbeddedKeys {
 		t.Fatal("expected trust_embedded_keys to be false after reload")
+	}
+	if !logs.contains("rules.trust_embedded_keys disabled") {
+		t.Fatalf("accepted reload did not emit disabled notice: %s", logs)
 	}
 }
