@@ -53,3 +53,31 @@ func TestExecutionCAFilesKeepsOnlyRegularFileTargets(t *testing.T) {
 		t.Fatalf("ExecutionCAFiles() = %v, want %v", got, want)
 	}
 }
+
+// An optional runtime file the caller can't read is left out. Declaring it
+// would fail the access probe and stop every Guard launch on that host.
+func TestExecutionReadFilesSkipsUnreadableOptionalFiles(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file modes don't deny this user")
+	}
+	root := t.TempDir()
+	readable := filepath.Join(root, "openssl.cnf")
+	unreadable := filepath.Join(root, "private.cnf")
+	for path, mode := range map[string]os.FileMode{readable: 0o600, unreadable: 0} {
+		if err := os.WriteFile(path, []byte("fixture"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link.cnf")
+	if err := os.Symlink("openssl.cnf", link); err != nil {
+		t.Fatal(err)
+	}
+	originalCA, originalOptional := executionCAPaths, executionOptionalPaths
+	executionCAPaths = nil
+	executionOptionalPaths = []string{readable, unreadable, link, filepath.Join(root, "missing.cnf")}
+	t.Cleanup(func() { executionCAPaths, executionOptionalPaths = originalCA, originalOptional })
+
+	if got, want := ExecutionReadFiles(), []string{readable, link}; !slices.Equal(got, want) {
+		t.Fatalf("ExecutionReadFiles() = %v, want %v", got, want)
+	}
+}

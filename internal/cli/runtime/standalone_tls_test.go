@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -156,11 +157,11 @@ func assertStandaloneTLSStartup(t *testing.T, err error, launched bool, wantErr 
 	}
 }
 
-func assertStandaloneInterceptedConnect(t *testing.T, handler func(net.Conn), roots *x509.CertPool) {
+func assertStandaloneInterceptedConnect(t *testing.T, handler func(context.Context, net.Conn), roots *x509.CertPool) {
 	t.Helper()
 	server, client := net.Pipe()
 	defer func() { _ = client.Close() }()
-	go handler(server)
+	go handler(t.Context(), server)
 	if err := client.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
 		t.Fatal(err)
 	}

@@ -25,7 +25,7 @@ func TestSingleConnListener_AcceptOnce(t *testing.T) {
 	defer func() { _ = server.Close() }()
 	defer func() { _ = client.Close() }()
 
-	l := &singleConnListener{conn: server}
+	l := newSingleConnListener(server)
 
 	// First Accept should return the connection.
 	conn, err := l.Accept()
@@ -36,10 +36,18 @@ func TestSingleConnListener_AcceptOnce(t *testing.T) {
 		t.Error("first Accept returned wrong connection")
 	}
 
-	// Second Accept should return ErrClosed.
-	_, err = l.Accept()
+	// Second Accept should block until Close is called, then return ErrClosed.
+	secondErr := make(chan error, 1)
+	go func() {
+		_, acceptErr := l.Accept()
+		secondErr <- acceptErr
+	}()
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	err = <-secondErr
 	if err == nil {
-		t.Fatal("expected error on second Accept")
+		t.Fatal("expected error on second Accept after Close")
 	}
 	if !errors.Is(err, net.ErrClosed) {
 		t.Errorf("expected net.ErrClosed, got: %v", err)
@@ -53,10 +61,12 @@ func TestSingleConnListener_Close(t *testing.T) {
 	defer func() { _ = server.Close() }()
 	defer func() { _ = client.Close() }()
 
-	l := &singleConnListener{conn: server}
-	// Close should succeed (it's a no-op).
+	l := newSingleConnListener(server)
 	if err := l.Close(); err != nil {
-		t.Errorf("Close returned error: %v", err)
+		t.Errorf("first Close returned error: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Errorf("second Close returned error: %v", err)
 	}
 }
 
@@ -67,7 +77,7 @@ func TestSingleConnListener_Addr(t *testing.T) {
 	defer func() { _ = server.Close() }()
 	defer func() { _ = client.Close() }()
 
-	l := &singleConnListener{conn: server}
+	l := newSingleConnListener(server)
 	addr := l.Addr()
 	if addr == nil {
 		t.Error("Addr() returned nil")

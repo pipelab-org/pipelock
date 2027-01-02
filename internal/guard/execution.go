@@ -66,8 +66,8 @@ func PrepareExecution(cfg *config.Config, profileName, workspace, tempDir, execu
 	}) {
 		add(path, AccessReadFile, true)
 	}
-	for _, path := range ExecutionCAFiles() {
-		// CA links may leave the runtime directories. Their physical targets
+	for _, path := range ExecutionReadFiles() {
+		// These links may leave the runtime directories. Their physical targets
 		// still have to pass the compiled floor before being pinned.
 		add(path, AccessReadFile, false)
 	}
@@ -103,6 +103,32 @@ var runtimeDevices = []string{"/dev/null", "/dev/zero", "/dev/urandom"}
 // each returned path is still resolved and validated as a file by its layer.
 func ExecutionCAFiles() []string {
 	return regularExecutionFiles(executionCAPaths)
+}
+
+// ExecutionReadFiles returns every exact file both layers admit beyond the
+// runtime directories: the CA bundles, plus optional runtime configuration the
+// caller can already read. Node and other OpenSSL users exit at startup when
+// openssl.cnf exists but can't be read.
+//
+// An unreadable optional file is left out. Granting it couldn't help, and the
+// access probe after enforcement would refuse every launch on that host.
+func ExecutionReadFiles() []string {
+	return append(ExecutionCAFiles(), readableExecutionFiles(executionOptionalPaths)...)
+}
+
+var executionOptionalPaths = []string{"/etc/ssl/openssl.cnf"}
+
+func readableExecutionFiles(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, path := range regularExecutionFiles(paths) {
+		f, err := os.Open(filepath.Clean(path))
+		if err != nil {
+			continue
+		}
+		_ = f.Close()
+		out = append(out, path)
+	}
+	return out
 }
 
 func regularExecutionFiles(paths []string) []string {

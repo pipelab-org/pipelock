@@ -24,13 +24,14 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/luckyPipewrench/pipelock/internal/guard"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 )
 
 // standaloneProxyConnectionConfig controls how one accepted bridge connection
 // is dispatched. Unscanned forwarding is an internal debug-only opt-in whose
 // zero value is fail closed.
 type standaloneProxyConnectionConfig struct {
-	ProxyHandler                func(net.Conn)
+	ProxyHandler                func(context.Context, net.Conn)
 	AllowUnscannedDirectForward bool
 }
 
@@ -123,7 +124,7 @@ func LaunchStandalone(cfg StandaloneLaunchConfig) (returnErr error) {
 		// Guard domain admits. Otherwise the final helper correctly detects an
 		// ancestor policy narrowing and refuses developer tools outside /usr or
 		// the workspace. Grant the file only, never its bin directory.
-		policy = guardRuntimeFilePolicy(policy, guardExecutable, guard.ExecutionCAFiles())
+		policy = guardRuntimeFilePolicy(policy, guardExecutable, guard.ExecutionReadFiles())
 	}
 	policy, coverageEnv := prepareSubprocessCoverage(policy, nil)
 	policy, err = ResolvePolicyPaths(policy)
@@ -183,7 +184,11 @@ func LaunchStandalone(cfg StandaloneLaunchConfig) (returnErr error) {
 	proxyServer := startStandaloneProxyServer(unixLn, standaloneProxyConnectionConfig{
 		ProxyHandler: cfg.ProxyHandler,
 	})
-	defer proxyServer.stop()
+	defer func() {
+		if drainErr := proxyServer.stopError(); drainErr != nil {
+			returnErr = errors.Join(returnErr, drainErr)
+		}
+	}()
 
 	// Fork child in sandbox with standalone init mode.
 	cmd := exec.CommandContext(ctx, selfExe) //nolint:gosec // G204: re-exec of self
@@ -362,9 +367,9 @@ func standaloneChildCleanup(pid int, strict bool, stopProxy, reapOrphans func())
 // guardRuntimeFilePolicy admits exact runtime files in the outer domain too.
 // ResolvePolicyPaths below follows CA symlinks without granting their parent
 // directories; the final Guard preparation checks the physical target floor.
-func guardRuntimeFilePolicy(policy Policy, executable string, caFiles []string) Policy {
+func guardRuntimeFilePolicy(policy Policy, executable string, readFiles []string) Policy {
 	policy.AllowReadFiles = append(policy.AllowReadFiles, executable)
-	policy.AllowReadFiles = append(policy.AllowReadFiles, caFiles...)
+	policy.AllowReadFiles = append(policy.AllowReadFiles, readFiles...)
 	return policy
 }
 
@@ -566,9 +571,12 @@ func checkSocketPathLength(path string) error {
 }
 
 type standaloneProxyServer struct {
-	ln   net.Listener
-	cfg  standaloneProxyConnectionConfig
-	once sync.Once
+	ln       net.Listener
+	cfg      standaloneProxyConnectionConfig
+	once     sync.Once
+	drainErr error // written by once, retained for every shutdown caller
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu       sync.Mutex
 	stopping bool
@@ -579,10 +587,13 @@ type standaloneProxyServer struct {
 const standaloneProxyDrainTimeout = 5 * time.Second
 
 func startStandaloneProxyServer(ln net.Listener, cfg standaloneProxyConnectionConfig) *standaloneProxyServer {
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &standaloneProxyServer{
-		ln:    ln,
-		cfg:   cfg,
-		conns: make(map[net.Conn]struct{}),
+		ln:     ln,
+		cfg:    cfg,
+		ctx:    ctx,
+		cancel: cancel,
+		conns:  make(map[net.Conn]struct{}),
 	}
 	s.wg.Add(1)
 	go s.acceptLoop()
@@ -618,7 +629,7 @@ func (s *standaloneProxyServer) trackConn(conn net.Conn) bool {
 func (s *standaloneProxyServer) handleConn(conn net.Conn) {
 	defer s.wg.Done()
 	defer s.untrackConn(conn)
-	handleStandaloneProxyConnection(conn, s.cfg)
+	handleStandaloneProxyConnection(s.ctx, conn, s.cfg)
 }
 
 func (s *standaloneProxyServer) untrackConn(conn net.Conn) {
@@ -628,7 +639,12 @@ func (s *standaloneProxyServer) untrackConn(conn net.Conn) {
 }
 
 func (s *standaloneProxyServer) stop() {
+	_ = s.stopError()
+}
+
+func (s *standaloneProxyServer) stopError() error {
 	_ = s.stopWithin(standaloneProxyDrainTimeout)
+	return s.drainErr
 }
 
 // stopWithin performs shutdown once and reports whether that first shutdown
@@ -639,6 +655,9 @@ func (s *standaloneProxyServer) stopWithin(timeout time.Duration) bool {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.stopping = true
+		// Closing the bridge side alone can't wake a handler that is waiting
+		// for a silent upstream, so tell handlers to release that side too.
+		s.cancel()
 		_ = s.ln.Close()
 		for conn := range s.conns {
 			_ = conn.Close()
@@ -661,6 +680,7 @@ func (s *standaloneProxyServer) stopWithin(timeout time.Duration) bool {
 		case <-done:
 			stopped = true
 		case <-timer.C:
+			s.drainErr = httpstream.ErrShutdownIncomplete
 		}
 	})
 	return stopped
@@ -669,9 +689,9 @@ func (s *standaloneProxyServer) stopWithin(timeout time.Duration) bool {
 // handleStandaloneProxyConnection dispatches a bridge connection to the
 // scanning handler. A missing handler fails closed unless an internal caller
 // explicitly opts into the unscanned debug-only forwarding path.
-func handleStandaloneProxyConnection(conn net.Conn, cfg standaloneProxyConnectionConfig) {
+func handleStandaloneProxyConnection(ctx context.Context, conn net.Conn, cfg standaloneProxyConnectionConfig) {
 	if cfg.ProxyHandler != nil {
-		cfg.ProxyHandler(conn)
+		cfg.ProxyHandler(ctx, conn)
 		return
 	}
 	handleDirectForward(conn, cfg.AllowUnscannedDirectForward)
