@@ -204,7 +204,12 @@ run_preflight() {
     return 0
   fi
 
-  if [ "$(git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+  local is_shallow
+  if ! is_shallow="$(git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null)"; then
+    echo "  [FAIL] floating tag workflow gate: cannot determine whether repository is shallow" >&2
+    return 1
+  fi
+  if [ "$is_shallow" != "false" ]; then
     echo "  [FAIL] floating tag workflow gate: repository is a shallow clone; run 'git fetch --unshallow' before running release preflight" >&2
     return 1
   fi

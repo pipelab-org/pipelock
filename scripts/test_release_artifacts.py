@@ -1607,6 +1607,8 @@ esac
             follow_tags=False,
             race_update=False,
             race_during_newest=False,
+            tamper_tag_lightweight=False,
+            tamper_tag_target=False,
             expected_oid_arg=None,
         ):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1726,7 +1728,7 @@ esac
                 (work / "bin/gh").write_text("\n".join(gh_lines) + "\n", encoding="utf-8")
                 (work / "bin/gh").chmod(0o755)
 
-                reject_push = bool(reject or already_current or branch_collision or local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or expected_oid_arg)
+                reject_push = bool(reject or already_current or branch_collision or local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or tamper_tag_lightweight or tamper_tag_target or expected_oid_arg)
                 (work / "bin/git").write_text(
                     "#!/usr/bin/env python3\n"
                     "import os, subprocess, sys\n"
@@ -1736,6 +1738,10 @@ esac
                     f"reject_push = {reject_push!r}\n"
                     f"race_update = {race_update!r}\n"
                     f"competing_oid = {competing_oid!r}\n"
+                    f"tamper_lightweight = {tamper_tag_lightweight!r}\n"
+                    f"tamper_target = {tamper_tag_target!r}\n"
+                    f"old_commit = {old_commit!r}\n"
+                    f"new_commit = {new_commit!r}\n"
                     "args = sys.argv[1:]\n"
                     "i = 0\n"
                     "sub = ''\n"
@@ -1746,6 +1752,15 @@ esac
                     "    if a.startswith('-'):\n"
                     "        i += 1; continue\n"
                     "    sub = a; break\n"
+                    "if sub == 'tag' and (tamper_lightweight or tamper_target):\n"
+                    "    rc = subprocess.run([real_git, *args]).returncode\n"
+                    "    if rc != 0:\n"
+                    "        sys.exit(rc)\n"
+                    "    if tamper_lightweight:\n"
+                    "        subprocess.run([real_git, 'update-ref', 'refs/tags/v3', new_commit], check=True)\n"
+                    "    elif tamper_target:\n"
+                    "        subprocess.run([real_git, '-c', 'user.name=t', '-c', 'user.email=t@e', 'tag', '-fa', 'v3', old_commit, '-m', 'tampered'], check=True)\n"
+                    "    sys.exit(0)\n"
                     "if sub == 'push':\n"
                     "    if reject_push:\n"
                     "        with open(push_log, 'ab') as fh:\n"
@@ -1783,8 +1798,12 @@ esac
                     ).strip(), old_oid)
                 if already_current:
                     self.assertFalse((work / "push.args").exists(), "idempotent rerun must not invoke git push")
-                if local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or expected_oid_arg:
+                if local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or tamper_tag_lightweight or tamper_tag_target or expected_oid_arg:
                     self.assertFalse((work / "push.args").exists(), "guard failure must not invoke git push")
+                if tamper_tag_lightweight:
+                    self.assertIn("must be an annotated tag", res.stderr, res.stdout + res.stderr)
+                if tamper_tag_target:
+                    self.assertIn("changed before push", res.stderr, res.stdout + res.stderr)
                 if split_local_remotes:
                     # R2-1: second bare repository must stay completely untouched.
                     other_refs = subprocess.check_output(["git", "-C", str(other_bare), "for-each-ref"], text=True).strip()
@@ -1900,6 +1919,13 @@ esac
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="git://github.com/o/r.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # Verified OID pre-push guards refuse if local v3 is rewritten to lightweight or wrong commit before push.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, tamper_tag_lightweight=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, tamper_tag_target=True)
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         # Real replacement against bare origin succeeds atomically when lease matches.
@@ -2114,6 +2140,32 @@ esac
             )
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("--unshallow", res.stderr)
+
+            # 14. Failed --is-shallow-repository probe fails closed instead of defaulting to false.
+            probe_bin = Path(tmp) / "probe-bin"
+            probe_bin.mkdir()
+            real_git = shutil.which("git")
+            (probe_bin / "git").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$*" == *"--is-shallow-repository"* ]]; then exit 2; fi\n'
+                f'exec "{real_git}" "$@"\n',
+                encoding="utf-8",
+            )
+            (probe_bin / "git").chmod(0o755)
+            git_run(repo_dir, "checkout", "-q", "private-clean")
+            env_probe = dict(
+                os.environ,
+                PATH=f"{probe_bin}:{os.environ['PATH']}",
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_SYSTEM=os.devnull,
+            )
+            env_probe.pop("PIPELOCK_RELEASE_BASE_REF", None)
+            res = subprocess.run(
+                ["bash", str(repo_dir / "scripts/release-floating-tag.sh"), "--preflight", "v3.11.0"],
+                cwd=repo_dir, env=env_probe, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("cannot determine whether repository is shallow", res.stderr)
 
     @unittest.skipIf(os.name == "nt", "release-floating-tag.sh requires bash")
     def test_floating_tag_post_publish_check_contract(self) -> None:
