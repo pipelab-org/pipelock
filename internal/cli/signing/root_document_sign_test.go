@@ -6,6 +6,7 @@ package signing
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -236,24 +237,29 @@ func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			name    string
-			out     string
-			wantErr string
-			args    []string
+			name         string
+			out          string
+			wantErr      string
+			wantNotExist bool
+			args         []string
 		}{
-			{"missing body", filepath.Join(dir, "o1.json"), "no such file", []string{"recovery", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--signing-key", root.path}},
-			{"bad json", filepath.Join(dir, "o2.json"), "strict decode", []string{"recovery", "sign", "--body", badJSON, "--out", filepath.Join(dir, "o2.json"), "--signing-key", root.path}},
-			{"invalid body", filepath.Join(dir, "o3.json"), "schema", []string{"recovery", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o3.json"), "--signing-key", root.path}},
-			{"wrong signing key purpose", filepath.Join(dir, "o4.json"), "purpose", []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o4.json"), "--signing-key", wrong.path}},
-			{"wrong partner key purpose", filepath.Join(dir, "o5.json"), "key was made for", []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o5.json"), "--signing-key", root.path, "--mldsa-signing-key", wrong.partnerPath}},
-			{"existing output refused", "", "exist", []string{"recovery", "sign", "--body", goodBody, "--out", existingOut, "--signing-key", root.path, "--mldsa-signing-key", root.partnerPath}},
+			{"missing body", filepath.Join(dir, "o1.json"), "", true, []string{"recovery", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--signing-key", root.path}},
+			{"bad json", filepath.Join(dir, "o2.json"), "strict decode", false, []string{"recovery", "sign", "--body", badJSON, "--out", filepath.Join(dir, "o2.json"), "--signing-key", root.path}},
+			{"invalid body", filepath.Join(dir, "o3.json"), "schema", false, []string{"recovery", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o3.json"), "--signing-key", root.path}},
+			{"wrong signing key purpose", filepath.Join(dir, "o4.json"), "purpose", false, []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o4.json"), "--signing-key", wrong.path}},
+			{"wrong partner key purpose", filepath.Join(dir, "o5.json"), "key was made for", false, []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o5.json"), "--signing-key", root.path, "--mldsa-signing-key", wrong.partnerPath}},
+			{"existing output refused", "", "exist", false, []string{"recovery", "sign", "--body", goodBody, "--out", existingOut, "--signing-key", root.path, "--mldsa-signing-key", root.partnerPath}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				err := runSigningCommandErr(tc.args...)
 				if err == nil {
 					t.Fatalf("expected error for %s", tc.name)
 				}
-				if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
+				if tc.wantNotExist {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("%s: err = %v, want os.ErrNotExist", tc.name, err)
+					}
+				} else if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
 					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
 				}
 				if tc.out != "" {
@@ -327,29 +333,34 @@ func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			name    string
-			out     string
-			wantErr string
-			args    []string
+			name         string
+			out          string
+			wantErr      string
+			wantNotExist bool
+			args         []string
 		}{
-			{"missing body", filepath.Join(dir, "o1.json"), "no such file", []string{"transition", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
-			{"invalid body", filepath.Join(dir, "o2.json"), "schema", []string{"transition", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o2.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
-			{"bad old signing key", filepath.Join(dir, "o3.json"), "purpose", []string{"transition", "sign", "--body", wrongOldPurposeBody, "--out", filepath.Join(dir, "o3.json"), "--old-signing-key", wrongPurpose.path, "--new-signing-key", newRoot.path}},
-			{"bad new signing key", filepath.Join(dir, "o4.json"), "purpose", []string{"transition", "sign", "--body", wrongNewPurposeBody, "--out", filepath.Join(dir, "o4.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", wrongPurpose.path}},
-			{"old fingerprint mismatch", filepath.Join(dir, "o5.json"), "old_fingerprint", []string{"transition", "sign", "--body", badOldFP, "--out", filepath.Join(dir, "o5.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
-			{"new fingerprint mismatch", filepath.Join(dir, "o6.json"), "new_fingerprint", []string{"transition", "sign", "--body", badNewFP, "--out", filepath.Join(dir, "o6.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
-			{"bad old partner key", filepath.Join(dir, "o7.json"), "key was made for", []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o7.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", wrongPurpose.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
-			{"bad new partner key", filepath.Join(dir, "o8.json"), "key was made for", []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o8.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--new-mldsa-signing-key", wrongPurpose.partnerPath}},
-			{"declared new_mldsa without partner key", filepath.Join(dir, "o9.json"), "new-mldsa-signing-key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o9.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath}},
-			{"declared new_mldsa key mismatch", filepath.Join(dir, "o10.json"), "new_mldsa_public_key_hex", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o10.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", otherRoot.partnerPath}},
-			{"existing output refused", "", "exist", []string{"transition", "sign", "--body", goodBody, "--out", existingOut, "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
+			{"missing body", filepath.Join(dir, "o1.json"), "", true, []string{"transition", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"invalid body", filepath.Join(dir, "o2.json"), "schema", false, []string{"transition", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o2.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"bad old signing key", filepath.Join(dir, "o3.json"), "purpose", false, []string{"transition", "sign", "--body", wrongOldPurposeBody, "--out", filepath.Join(dir, "o3.json"), "--old-signing-key", wrongPurpose.path, "--new-signing-key", newRoot.path}},
+			{"bad new signing key", filepath.Join(dir, "o4.json"), "purpose", false, []string{"transition", "sign", "--body", wrongNewPurposeBody, "--out", filepath.Join(dir, "o4.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", wrongPurpose.path}},
+			{"old fingerprint mismatch", filepath.Join(dir, "o5.json"), "old_fingerprint", false, []string{"transition", "sign", "--body", badOldFP, "--out", filepath.Join(dir, "o5.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"new fingerprint mismatch", filepath.Join(dir, "o6.json"), "new_fingerprint", false, []string{"transition", "sign", "--body", badNewFP, "--out", filepath.Join(dir, "o6.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"bad old partner key", filepath.Join(dir, "o7.json"), "key was made for", false, []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o7.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", wrongPurpose.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
+			{"bad new partner key", filepath.Join(dir, "o8.json"), "key was made for", false, []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o8.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--new-mldsa-signing-key", wrongPurpose.partnerPath}},
+			{"declared new_mldsa without partner key", filepath.Join(dir, "o9.json"), "new-mldsa-signing-key", false, []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o9.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath}},
+			{"declared new_mldsa key mismatch", filepath.Join(dir, "o10.json"), "new_mldsa_public_key_hex", false, []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o10.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", otherRoot.partnerPath}},
+			{"existing output refused", "", "exist", false, []string{"transition", "sign", "--body", goodBody, "--out", existingOut, "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				err := runSigningCommandErr(tc.args...)
 				if err == nil {
 					t.Fatalf("expected error for %s", tc.name)
 				}
-				if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
+				if tc.wantNotExist {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("%s: err = %v, want os.ErrNotExist", tc.name, err)
+					}
+				} else if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
 					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
 				}
 				if tc.out != "" {
