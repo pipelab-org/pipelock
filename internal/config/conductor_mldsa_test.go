@@ -4,6 +4,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,9 +36,17 @@ func TestValidateConductor_MLDSAFields(t *testing.T) {
 	})
 
 	t.Run("world-writable parent for audit_mldsa_signing_key_path rejected", func(t *testing.T) {
+		openDir := filepath.Join(t.TempDir(), "world-writable")
+		if err := os.MkdirAll(openDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G302 -- intentional world-writable directory for negative parent-permission test.
+		if err := os.Chmod(openDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
 		cfg := Defaults()
 		cfg.Conductor = validConductorConfig(t)
-		cfg.Conductor.AuditMLDSASigningKeyPath = filepath.Join(t.TempDir(), "audit.mldsa.seed")
+		cfg.Conductor.AuditMLDSASigningKeyPath = filepath.Join(openDir, "audit.mldsa.seed")
 		configureConductorRecorder(t, cfg)
 		err := cfg.Validate()
 		if err == nil || !strings.Contains(err.Error(), "conductor.audit_mldsa_signing_key_path") {

@@ -70,7 +70,7 @@ func TestConductorMLDSARosterTrustFloorRejectsUnsafeState(t *testing.T) {
 	t.Run("classical alias in the same roster", func(t *testing.T) {
 		roster := contract.KeyRoster{Keys: []contract.KeyInfo{
 			{KeyID: "root", Status: contract.KeyStatusRoot, KeyPurpose: "roster-root", PublicKeyHex: "root", MLDSAPublicKeyHex: "root-partner"},
-			{KeyID: "classical", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "shared"},
+			{KeyID: "classical", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "SHARED"},
 			{KeyID: "dual", Status: contract.KeyStatusActive, KeyPurpose: "policy-bundle-signing", PublicKeyHex: "shared", MLDSAPublicKeyHex: "partner"},
 		}}
 		if err := RememberRosterPartners(t.TempDir(), true, roster); err == nil || !strings.Contains(err.Error(), "aliases a dual-signed key") {
