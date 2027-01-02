@@ -92,12 +92,23 @@ func TestVerifyV3FilesEdgeCases(t *testing.T) {
 	if got := VerifyV3Files(t.Context(), paths, receipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode != 0 || got.Witness != "verified" {
 		t.Fatalf("closed valid pin = %+v, want verified", got)
 	}
-	// Head packet wrong pin + mismatched receipt key.
+	// Head packet valid control + wrong pin + mismatched receipt key (g05-writer-rollover matches prefix.json).
+	g05Paths, g05Receipt := fixture(t, "g05-writer-rollover")
+	g05Pin, err := loadPublicKey(filepath.Join("..", "..", "..", "sdk", "conformance", "testdata", "witness-v2", "first.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := VerifyV3Files(t.Context(), g05Paths, g05Receipt, []*pqsig.PublicKey{g05Pin}, prefixBytes); got.ExitCode != 0 || got.Witness != "verified" {
+		t.Fatalf("head valid control = %+v, want verified", got)
+	}
+	if got := VerifyV3Files(t.Context(), g05Paths, g05Receipt, []*pqsig.PublicKey{otherPub}, prefixBytes); got.ExitCode != invalid {
+		t.Fatalf("head wrong witness pin = %+v, want invalid", got)
+	}
 	wrongReceipt := make(ed25519.PublicKey, ed25519.PublicKeySize)
 	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode == 0 {
 		t.Fatalf("closed wrong receipt key = %+v, want failure", got)
 	}
-	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{pubKey}, prefixBytes); got.ExitCode == 0 {
+	if got := VerifyV3Files(t.Context(), g05Paths, wrongReceipt, []*pqsig.PublicKey{g05Pin}, prefixBytes); got.ExitCode == 0 {
 		t.Fatalf("head wrong receipt key = %+v, want failure", got)
 	}
 }

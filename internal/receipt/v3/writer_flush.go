@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 )
 
 const defaultIdleFlushDelay = 5 * time.Millisecond
@@ -260,6 +262,7 @@ func (w *StreamWriter) releaseReady() {
 func (w *StreamWriter) failGeneration(err error, syncError bool) {
 	w.lastWriteErr = err
 	w.durability.FsyncErrorsGated++
+	w.witnessHead(evidencewitness.Prefix)
 	w.retire(endedWriteError)
 	delayed := false
 	for _, ticket := range w.pending {
