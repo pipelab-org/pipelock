@@ -5069,6 +5069,7 @@ func (c *Config) validateRules() error {
 		}
 		return fmt.Errorf("rules: disabled[%d] %q must contain ':' (namespaced) or be a glob pattern with * or ?", i, d)
 	}
+	pinsByKey := make(map[string]string, len(c.Rules.TrustedKeys))
 	for i, k := range c.Rules.TrustedKeys {
 		if k.Name == "" {
 			return fmt.Errorf("rules: trusted_keys[%d] name must be non-empty", i)
@@ -5086,6 +5087,18 @@ func (c *Config) validateRules() error {
 		if len(decoded) != 32 {
 			return fmt.Errorf("rules: trusted_keys[%d] %q public_key must decode to 32 bytes", i, k.Name)
 		}
+		var canonicalPin string
+		if k.MLDSAPublicKey != "" {
+			parsed, err := pqsig.ParsePublicKey(k.MLDSAPublicKey)
+			if err != nil {
+				return fmt.Errorf("rules: trusted_keys[%d] %q mldsa_public_key: %w", i, k.Name, err)
+			}
+			canonicalPin = pqsig.EncodePublicKey(parsed)
+		}
+		if pin, exists := pinsByKey[k.PublicKey]; exists && pin != canonicalPin {
+			return fmt.Errorf("rules: trusted_keys[%d] %q has a conflicting mldsa_public_key pin", i, k.Name)
+		}
+		pinsByKey[k.PublicKey] = canonicalPin
 	}
 	return nil
 }

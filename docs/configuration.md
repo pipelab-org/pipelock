@@ -4170,6 +4170,7 @@ rules:
   trusted_keys:                   # additional signing keys (beyond embedded keyring)
     - name: "vendor-security"
       public_key: "64-char-hex-encoded-ed25519-public-key"
+      # mldsa_public_key: "<hex-encoded-ml-dsa-87-public-key>"
 ```
 
 | Field | Default | Description |
@@ -4180,7 +4181,9 @@ rules:
 | `allow_degraded` | `false` | Explicit emergency override that lets strict mode start or reload with degraded rule-bundle integrity/coverage after emitting warnings and audit events |
 | `allow_unversioned_bundle_load` | `true` | Warn and load a bundle with `min_pipelock` when the running build cannot prove its released version. Set `false` to refuse that bundle until the binary reports a released version. |
 | `trust_embedded_keys` | `true` | Trust the compiled official rules keyring. Set to `false` for private-root-only deployments that trust only `trusted_keys`; unsigned local bundles are rejected in this mode. |
-| `trusted_keys` | `[]` | Additional Ed25519 public keys to trust for signature verification |
+| `trusted_keys` | `[]` | Additional Ed25519 public keys to trust for signature verification. Set `mldsa_public_key` on an entry to also require its ML-DSA-87 signature. |
+
+A pinned ML-DSA key requires a valid `bundle.yaml.sig.mldsa` alongside the Ed25519 signature. Because `pipelock rules update` only fetches the companion when the configuration it reads requires one, run `pipelock rules update --config <staged config with the pin>` first and apply that configuration to the running service only after the update succeeds. If the service uses a custom `rules.rules_dir`, pass that same directory with `--rules-dir` when updating. Pipelock reports removal of an existing ML-DSA pin as a security downgrade on reload. See the [rule bundle trust model](rules.md#trust-model).
 
 **One-shot consumers:** Claude Code, Cursor and Hermes hooks and `pipelock mcp scan` apply the same startup rule: strict mode denies the hook action, or makes `mcp scan` exit with status 1 and the error on stderr before it reads any input, when an installed bundle fails integrity checks unless `rules.allow_degraded: true` is set. Other modes and optional-store availability failures keep scanning with the available policy and warn on stderr. Hook denials use each host's normal hook response format.
 

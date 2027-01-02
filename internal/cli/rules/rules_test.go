@@ -1633,7 +1633,7 @@ func TestVerifyRemoteSignature_TrustedKey(t *testing.T) {
 		{Name: "test-signer", PublicKey: hex.EncodeToString(pub)},
 	}
 
-	result, err := verifyRemoteSignature(bundleData, []byte(sigEncoded), domrules.DefaultTrustPolicy(trustedKeys))
+	result, err := verifyRemoteSignature(bundleData, []byte(sigEncoded), nil, domrules.DefaultTrustPolicy(trustedKeys))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1658,7 +1658,7 @@ func TestVerifyRemoteSignature_NoMatchingSigner(t *testing.T) {
 	// Empty embedded keyring, no trusted keys.
 	setRulesKeyringHexForTest(t, "")
 
-	_, err = verifyRemoteSignature(bundleData, []byte(sigEncoded), domrules.DefaultTrustPolicy(nil))
+	_, err = verifyRemoteSignature(bundleData, []byte(sigEncoded), nil, domrules.DefaultTrustPolicy(nil))
 	if err == nil {
 		t.Fatal("expected error for no matching signer")
 	}
@@ -1685,7 +1685,7 @@ func TestVerifyRemoteSignature_TrustedKeyBadHex(t *testing.T) {
 		{Name: "wrong-size", PublicKey: "aabbccdd"},
 	}
 
-	_, err = verifyRemoteSignature(bundleData, []byte(sigEncoded), domrules.DefaultTrustPolicy(trustedKeys))
+	_, err = verifyRemoteSignature(bundleData, []byte(sigEncoded), nil, domrules.DefaultTrustPolicy(trustedKeys))
 	if err == nil {
 		t.Fatal("expected error for no matching signer")
 	}

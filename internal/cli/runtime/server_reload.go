@@ -731,6 +731,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			warnings = filterAllowedRuleBundleCoverageWarnings(oldCfg, newCfg, warnings)
 		}
 		warnings = filterInertWordingWarning(oldCfg, newCfg, s.runningBundleToolRules(oldCfg), warnings)
+		warnings = filterRevokedRulesSignerPinWarnings(oldCfg, newCfg, warnings)
 		for _, w := range warnings {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
 		}
@@ -980,6 +981,9 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	if publishedServicesChanged {
 		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: containment.published_services changed — this reload updates policy only; "+
 			"run `pipelock contain reload-nft-rules` as root to open or close the published endpoints")
+	}
+	if oldCfg != nil && oldCfg.Rules.TrustEmbeddedKeys && !newCfg.Rules.TrustEmbeddedKeys {
+		_, _ = fmt.Fprintln(s.opts.Stderr, "INFO: config reload: rules.trust_embedded_keys disabled; embedded bundle keyring is no longer trusted and authenticated artifact exemptions are inactive")
 	}
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())

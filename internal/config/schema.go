@@ -243,9 +243,10 @@ type Rules struct {
 // When Tier is set, this key is bound to that tier - bundles signed by this
 // key must declare the matching tier, preventing key-swap attacks.
 type TrustedKey struct {
-	Name      string `yaml:"name"`
-	PublicKey string `yaml:"public_key"` // 64 lowercase hex chars
-	Tier      string `yaml:"tier,omitempty"`
+	Name           string `yaml:"name"`
+	PublicKey      string `yaml:"public_key"` // 64 lowercase hex chars
+	Tier           string `yaml:"tier,omitempty"`
+	MLDSAPublicKey string `yaml:"mldsa_public_key,omitempty" json:",omitempty"`
 }
 
 // WatchPath is a single file_sentry watch entry. YAML accepts either a bare

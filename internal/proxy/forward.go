@@ -3424,7 +3424,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// matching to be skipped; all other response controls remain below.
 	fwdAuthenticatedArtifact := false
 	signatureTransport := p.authenticatedArtifactTransport(p.client.Transport, cfg, forwardAllowReceipt)
-	if artifact, artifactErr := verifyAuthenticatedArtifact(outReq.Context(), outReq, resp, signatureTransport, time.Duration(cfg.FetchProxy.TimeoutSeconds)*time.Second, cfg.ResponseScanning.AuthenticatedArtifacts); artifactErr != nil {
+	if artifact, artifactErr := verifyAuthenticatedArtifact(outReq.Context(), outReq, resp, signatureTransport, time.Duration(cfg.FetchProxy.TimeoutSeconds)*time.Second, authenticatedArtifactPolicyFor(cfg)); artifactErr != nil {
 		if blockedErr, ok := blockedRequestErrorFrom(artifactErr); ok && blockedErr.layer == "kill_switch" {
 			p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 			p.metrics.RecordBlocked(r.URL.Hostname(), blockedErr.layer, time.Since(start), agentLabel)

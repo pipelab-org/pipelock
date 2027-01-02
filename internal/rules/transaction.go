@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,7 @@ type BundleTransactionRedo struct {
 type bundleCandidate struct {
 	SHA256           string    `json:"sha256"`
 	SignatureSHA256  string    `json:"signature_sha256,omitempty"`
+	MLDSASHA256      string    `json:"mldsa_sha256,omitempty"`
 	SignaturePresent bool      `json:"signature_present"`
 	Name             string    `json:"name"`
 	Version          string    `json:"version"`
@@ -52,27 +54,39 @@ type bundleCandidate struct {
 type bundleArtifact struct {
 	BundleSHA256 string `json:"bundle_sha256"`
 	LockSHA256   string `json:"lock_sha256"`
+	MLDSASHA256  string `json:"mldsa_sha256,omitempty"`
+}
+
+// BundleFiles holds the exact validated bytes staged by a rules transaction.
+type BundleFiles struct {
+	Manifest         []byte
+	Ed25519Signature []byte
+	MLDSASignature   []byte
 }
 
 // NewBundleTransactionRedo describes the already-validated candidate and the
 // freshness state that must be durable before it can remain active.
-func NewBundleTransactionRedo(bundleName string, bundleData, sigData []byte, bundle *Bundle, lock *LockFile, next *FreshnessState) (*BundleTransactionRedo, error) {
+func NewBundleTransactionRedo(bundleName string, files BundleFiles, bundle *Bundle, lock *LockFile, next *FreshnessState) (*BundleTransactionRedo, error) {
 	if bundle == nil || lock == nil || next == nil {
 		return nil, fmt.Errorf("bundle transaction requires bundle, lock, and freshness state")
 	}
 	if bundleName == "" || bundle.Name != bundleName {
 		return nil, fmt.Errorf("bundle transaction name mismatch")
 	}
-	digest := sha256Hex(bundleData)
+	digest := sha256Hex(files.Manifest)
 	signatureDigest := ""
-	if sigData != nil {
-		signatureDigest = sha256Hex(sigData)
+	if files.Ed25519Signature != nil {
+		signatureDigest = sha256Hex(files.Ed25519Signature)
+	}
+	mldsaDigest := ""
+	if files.MLDSASignature != nil {
+		mldsaDigest = sha256Hex(files.MLDSASignature)
 	}
 	return &BundleTransactionRedo{
 		Version:    bundleTransactionVersion,
 		BundleName: bundleName,
 		Candidate: bundleCandidate{
-			SHA256: digest, SignatureSHA256: signatureDigest, SignaturePresent: sigData != nil, Name: bundle.Name, Version: bundle.Version,
+			SHA256: digest, SignatureSHA256: signatureDigest, SignaturePresent: files.Ed25519Signature != nil, MLDSASHA256: mldsaDigest, Name: bundle.Name, Version: bundle.Version,
 			FormatVersion: bundle.FormatVersion, Tier: bundle.Tier, MonotonicVersion: bundle.MonotonicVersion,
 			Lock: cloneLockFile(lock),
 		},
@@ -257,6 +271,13 @@ func validateActiveCandidate(dest string, redo *BundleTransactionRedo) error {
 	} else if !os.IsNotExist(sigErr) {
 		return fmt.Errorf("read candidate signature: %w", sigErr)
 	}
+	mldsaDigest, err := bundleMLDSADigest(dest)
+	if err != nil {
+		return err
+	}
+	if mldsaDigest != redo.Candidate.MLDSASHA256 {
+		return fmt.Errorf("candidate %s missing, unexpected or digest mismatch", MLDSASignatureFilename)
+	}
 	bundle, err := ParseBundle(data)
 	if err != nil {
 		return fmt.Errorf("parse candidate bundle: %w", err)
@@ -319,11 +340,45 @@ func bundleArtifactFingerprint(dir string) (*bundleArtifact, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read bundle lock: %w", err)
 	}
-	return &bundleArtifact{BundleSHA256: sha256Hex(bundleData), LockSHA256: sha256Hex(lockData)}, nil
+	mldsaDigest, err := bundlePriorMLDSADigest(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &bundleArtifact{BundleSHA256: sha256Hex(bundleData), LockSHA256: sha256Hex(lockData), MLDSASHA256: mldsaDigest}, nil
+}
+
+// bundlePriorMLDSADigest hashes an already-installed companion without enforcing
+// the candidate size limit so updates can replace a corrupted oversized file
+// while preserving exact rollback identity.
+func bundlePriorMLDSADigest(dir string) (string, error) {
+	f, err := securefile.OpenRegularNonblocking(filepath.Join(dir, MLDSASignatureFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", MLDSASignatureFilename, err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("read %s: %w", MLDSASignatureFilename, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func bundleMLDSADigest(dir string) (string, error) {
+	data, err := ReadMLDSASignature(filepath.Join(dir, MLDSASignatureFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", MLDSASignatureFilename, err)
+	}
+	return sha256Hex(data), nil
 }
 
 func artifactsEqual(a, b *bundleArtifact) bool {
-	return a != nil && b != nil && a.BundleSHA256 == b.BundleSHA256 && a.LockSHA256 == b.LockSHA256
+	return a != nil && b != nil && *a == *b
 }
 
 func cloneFreshnessStateForTransaction(state *FreshnessState) *FreshnessState {

@@ -41,7 +41,7 @@ response_scanning:
 
 `bundle_name` must equal the `name` field inside that bundle; the proxy refuses the artifact if they disagree, so the entry cannot be pointed at a different bundle later served from the same path.
 
-This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the `.sig` sidecar itself with a fresh request, verifies the signature against its embedded official keyring, and releases the body only if the signer is in the official tier and the bundle's name matches. Request-side DLP still applies. An artifact that is unsigned, signed by a third party or answered with a redirect is refused. The entry doesn't cover any other host, path, method or port, or a URL with a query string or userinfo. Those requests aren't refused by this check; they get the usual response scanning. Only wording matching on the verified artifact is skipped.
+This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the signature files itself with fresh requests, and verifies the Ed25519 signature and any required ML-DSA companion against its embedded official keyring. It releases the body only if the signer is in the official tier and the bundle's name matches. Request-side DLP still applies. An artifact that is unsigned, signed by a third party or answered with a redirect is refused. The entry doesn't cover any other host, path, method or port, or a URL with a query string or userinfo. Those requests aren't refused by this check; they get the usual response scanning. Only wording matching on the verified artifact is skipped. Setting `rules.trust_embedded_keys: false` sends these responses through normal scanning.
 
 No entry ships enabled in any preset. A standing exception to wording checks is the operator's decision to make, and an operator who never installs a rules bundle should not be carrying one.
 
@@ -67,7 +67,7 @@ pipelock rules remove pipelock-community
 pipelock rules status
 ```
 
-Reports the overall health of the rules stack: the core tier built into the binary (and whether its response rules are off), the standard-tier source and pattern counts, every installed bundle's tier/version/rule counts/signed status, and any errors or warnings from the last load. Returns non-zero when any bundle has an error (e.g., unknown `required_features`, signature failure) even if some bundles loaded successfully — in that case the proxy still starts, but the status command surfaces what's degraded.
+Reports the overall health of the rules stack: the core tier built into the binary (and whether its response rules are off), the standard-tier source and pattern counts, every installed bundle's tier/version/rule counts/signed status, and any errors or warnings from the last load. Returns non-zero when any bundle has an error, including an unknown required feature or a signature failure. See [Degraded Bundle State](#degraded-bundle-state) for startup behavior.
 
 Add `--json` for machine-readable output suitable for piping into dashboards or CI checks. `built_in_wording_active` says whether the config asks for the built-in wording rules. `core.response` counts the core response rules in the binary either way:
 
@@ -167,13 +167,13 @@ On hot reload, a clean deletion of a previously live bundle is treated as a cove
 
 ## Trust Model
 
-Bundles are Ed25519-signed YAML files. Pipelock verifies signatures against a keyring before loading rules.
+Bundles are Ed25519-signed YAML files. Pipelock checks the signature against a trusted key before loading rules. A trusted signer with an ML-DSA pin must also provide a valid ML-DSA-87 signature over the same bytes.
 
 ### Official bundles
 
 Official bundles (like `pipelock-community`) are signed with the production key compiled into the source and also embedded in release binaries at build time. No additional configuration is needed.
 
-A valid signature establishes that the bundle bytes were signed by a trusted key; it doesn't establish that they're the newest published bytes. The first successful install is trust on first use for freshness. For `format_version: 2`, the first accepted monotonic version establishes a local rollback floor for that tier and bundle name. When staging an installation or changed update, Pipelock rejects a monotonic version below the saved floor and checks expiry. Runtime loading applies those checks too. A same-version, same-digest update reports "already up to date" without rechecking freshness, so update success isn't a runtime health check. Pipelock also records the highest accepted format by bundle name and checks it during staging and loading, preventing a return to v1 after v2 has been accepted.
+A valid signature establishes that the bundle bytes were signed by a trusted key; it doesn't establish that they're the newest published bytes. The first successful install is trust on first use for freshness. For `format_version: 2`, the first accepted monotonic version establishes a local rollback floor for that tier and bundle name. When staging an installation or changed update, Pipelock rejects a monotonic version below the saved floor and checks expiry. Runtime loading applies those checks too. A same-version, same-digest update reports "already up to date" without rechecking freshness when the installed companion needs no change. Run `pipelock rules verify` to check installed signatures. Pipelock also records the highest accepted format by bundle name and checks it during staging and loading, preventing a return to v1 after v2 has been accepted.
 
 Version 1 bundles don't receive the v2 monotonic-version or expiry checks. Install and update still reject a CalVer older than the currently installed version. That comparison doesn't preserve the highest version after the installed bundle is removed. Removing a bundle leaves saved v2 freshness history intact.
 
@@ -184,6 +184,14 @@ Private-root-only operators can set `rules.trust_embedded_keys: false` to remove
 ### Third-party bundles
 
 Organizations can create and sign their own bundles. Add their public key to `trusted_keys` in your config. Pipelock verifies third-party signatures the same way it verifies official ones.
+
+### ML-DSA rollout
+
+Official ML-DSA enforcement starts with a Pipelock release that embeds official ML-DSA public keys. Before shipping that release, issue the keys, re-sign the official bundles, and publish their companion files. A build with an empty official ML-DSA keyring still uses Ed25519 for official bundles.
+
+After upgrading to a build with official pins, run `pipelock rules update` to fetch and install the companions. An update can add or repair a companion even if the bundle version and manifest are identical. A missing or invalid required companion is treated as an integrity failure. Strict mode refuses startup unless you explicitly allow degraded protection. Other modes report degraded protection and load the remaining bundles.
+
+For a third-party signer, set `rules.trusted_keys[].mldsa_public_key` to the signer's raw ML-DSA-87 public key in hex once its companion is available. Pipelock then requires both signatures from the pinned keys. A pin on a key the build already trusts applies too. Removing the pin on reload is reported as a security downgrade.
 
 ### Unsigned bundles
 
@@ -218,10 +226,14 @@ The published bundles and the reader in this repository share one format contrac
 
 On this side, the bundle fields are read in `internal/rules` (the `Bundle` type in `internal/rules/bundle.go`, loaded by `internal/rules/loader.go`). A change to which fields the loader accepts, or to a format version's meaning, needs a matching update to that contract. Check it before changing either side.
 
+Publish the original `bundle.yaml.sig` (base64 Ed25519) beside `bundle.yaml`. Put ML-DSA signatures in the additional `bundle.yaml.sig.mldsa` file at the same origin and path prefix. Each line is `ml-dsa-87:<sha256-of-raw-public-key>:<base64-signature>`. The ML-DSA context is `pipelock rules bundle v1`, and both algorithms sign the exact `bundle.yaml` bytes. The companion accepts up to four signatures within 32 KiB so publishers can include signatures from old and new keys during rotation.
+
+Installers and readers that predate ML-DSA continue to use the YAML and Ed25519 signature. The optional `mldsa_signer_id` in `bundle.lock` records the verified companion signer for provenance. Published keys and locally configured pins govern verification. Older readers ignore the new lock field. Finish or recover any in-progress bundle update with the same Pipelock version before downgrading the binary.
+
 ## Verifying Signatures
 
 ```bash
-# Re-verify all installed bundles against the embedded keyring
+# Re-verify all installed bundles against the configured trust policy
 pipelock rules verify
 ```
 
@@ -324,6 +336,15 @@ rules:
     - name: "my-org"
       public_key: "d1517306bb5a0e596b5f5de996cec329e3980cc0f3dbc6a252c661d1c49f023a"
 ```
+
+To publish an ML-DSA companion, generate a separate seed file and give the printed public hex to your users. Keep the seed file private.
+
+```bash
+pipelock signing key generate-mldsa --purpose rules-official-signing --out rules.mldsa.key
+pipelock sign bundle.yaml --agent my-org --rules-mldsa-key rules.mldsa.key
+```
+
+Distribute `bundle.yaml.sig.mldsa` alongside the original two files. For key rotation, sign the same manifest once per ML-DSA key. The signing command appends each key's signature or replaces that key's previous signature. When the manifest changes, start a fresh companion and sign with each key needed for the new manifest.
 
 ## Hosting
 

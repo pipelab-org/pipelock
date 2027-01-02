@@ -24,6 +24,7 @@ type LockFile struct {
 	LastCheck         string `yaml:"last_check"`
 	BundleSHA256      string `yaml:"bundle_sha256"`
 	SignerFingerprint string `yaml:"signer_fingerprint"`
+	MLDSASignerID     string `yaml:"mldsa_signer_id,omitempty" json:",omitempty"`
 	Unsigned          bool   `yaml:"unsigned"`
 }
 

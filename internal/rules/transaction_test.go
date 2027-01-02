@@ -4,6 +4,7 @@
 package rules
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 func TestRecoverBundleTransactionsCandidateActiveMergesFreshnessIdempotently(t *testing.T) {
@@ -23,7 +26,7 @@ func TestRecoverBundleTransactionsCandidateActiveMergesFreshnessIdempotently(t *
 	candidate := transactionBundle("2026.02.0")
 	candidateData, candidateLock := transactionBundleBytes(t, candidate)
 	next := &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}, FormatFloor: map[string]int{name: 2}}
-	redo, err := NewBundleTransactionRedo(name, candidateData, nil, candidate, candidateLock, next)
+	redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, next)
 	if err != nil {
 		t.Fatalf("NewBundleTransactionRedo: %v", err)
 	}
@@ -79,7 +82,7 @@ func TestRecoverBundleTransactionsLaterFailurePreservesEarlierRecoveryForRetry(t
 		candidate := transactionBundle("2026.02.0")
 		candidate.Name = name
 		data, lock := transactionBundleBytes(t, candidate)
-		redo, err := NewBundleTransactionRedo(name, data, nil, candidate, lock, &FreshnessState{
+		redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: data}, candidate, lock, &FreshnessState{
 			HighestSeen: map[string]uint64{"community:" + name: 5},
 			FormatFloor: map[string]int{name: 2},
 		})
@@ -185,7 +188,7 @@ func TestRecoverBundleTransactionsRestoresOrClearsPreCandidatePhases(t *testing.
 			priorData, _ := writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 			candidate := transactionBundle("2026.02.0")
 			candidateData, candidateLock := transactionBundleBytes(t, candidate)
-			redo, err := NewBundleTransactionRedo(name, candidateData, nil, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}, FormatFloor: map[string]int{name: 2}})
+			redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}, FormatFloor: map[string]int{name: 2}})
 			if err != nil {
 				t.Fatalf("NewBundleTransactionRedo: %v", err)
 			}
@@ -250,7 +253,7 @@ func TestRecoverBundleTransactionsFailsClosedOnCandidateMismatch(t *testing.T) {
 			writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 			candidate := transactionBundle("2026.02.0")
 			candidateData, candidateLock := transactionBundleBytes(t, candidate)
-			redo, err := NewBundleTransactionRedo(name, candidateData, nil, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}})
+			redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}})
 			if err != nil {
 				t.Fatalf("NewBundleTransactionRedo: %v", err)
 			}
@@ -284,7 +287,7 @@ func TestLoadBundlesRecoversActiveTransactionBeforeReadingFreshness(t *testing.T
 	writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 	candidate := transactionBundle("2026.02.0")
 	candidateData, candidateLock := transactionBundleBytes(t, candidate)
-	redo, err := NewBundleTransactionRedo(name, candidateData, nil, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}})
+	redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, &FreshnessState{HighestSeen: map[string]uint64{"community:" + name: 5}})
 	if err != nil {
 		t.Fatalf("NewBundleTransactionRedo: %v", err)
 	}
@@ -315,13 +318,13 @@ func TestBundleTransactionRedoRejectsInvalidInputsAndArtifacts(t *testing.T) {
 	}
 	bundle := transactionBundle("2026.02.0")
 	data, lock := transactionBundleBytes(t, bundle)
-	if _, err := NewBundleTransactionRedo(bundle.Name, data, nil, nil, lock, &FreshnessState{}); err == nil {
+	if _, err := NewBundleTransactionRedo(bundle.Name, BundleFiles{Manifest: data}, nil, lock, &FreshnessState{}); err == nil {
 		t.Fatal("nil bundle accepted")
 	}
-	if _, err := NewBundleTransactionRedo("other", data, nil, bundle, lock, &FreshnessState{}); err == nil {
+	if _, err := NewBundleTransactionRedo("other", BundleFiles{Manifest: data}, bundle, lock, &FreshnessState{}); err == nil {
 		t.Fatal("mismatched name accepted")
 	}
-	redo, err := NewBundleTransactionRedo(bundle.Name, data, []byte("signature"), bundle, lock, &FreshnessState{})
+	redo, err := NewBundleTransactionRedo(bundle.Name, BundleFiles{Manifest: data, Ed25519Signature: []byte("signature")}, bundle, lock, &FreshnessState{})
 	if err != nil {
 		t.Fatalf("NewBundleTransactionRedo: %v", err)
 	}
@@ -365,7 +368,7 @@ func TestWriteBundleTransactionRedoRejectsOversizedState(t *testing.T) {
 	for i := 0; i < 30000; i++ {
 		next.HighestSeen[fmt.Sprintf("community:bundle-%06d-long-identity", i)] = uint64(i)
 	}
-	redo, err := NewBundleTransactionRedo(bundle.Name, data, nil, bundle, lock, next)
+	redo, err := NewBundleTransactionRedo(bundle.Name, BundleFiles{Manifest: data}, bundle, lock, next)
 	if err != nil {
 		t.Fatalf("NewBundleTransactionRedo: %v", err)
 	}
@@ -377,7 +380,7 @@ func TestWriteBundleTransactionRedoRejectsOversizedState(t *testing.T) {
 func TestWriteBundleTransactionRedoSurfacesStorageAndDestinationFailures(t *testing.T) {
 	bundle := transactionBundle("2026.02.0")
 	data, lock := transactionBundleBytes(t, bundle)
-	redo, err := NewBundleTransactionRedo(bundle.Name, data, nil, bundle, lock, &FreshnessState{})
+	redo, err := NewBundleTransactionRedo(bundle.Name, BundleFiles{Manifest: data}, bundle, lock, &FreshnessState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +441,7 @@ func TestRecoverBundleTransactionsPreservesTamperedBackupAndFreshnessFailure(t *
 		writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 		candidate := transactionBundle("2026.02.0")
 		data, lock := transactionBundleBytes(t, candidate)
-		redo, err := NewBundleTransactionRedo(name, data, nil, candidate, lock, &FreshnessState{})
+		redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: data}, candidate, lock, &FreshnessState{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -470,7 +473,7 @@ func TestRecoverBundleTransactionsPreservesTamperedBackupAndFreshnessFailure(t *
 		writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 		candidate := transactionBundle("2026.02.0")
 		data, lock := transactionBundleBytes(t, candidate)
-		redo, err := NewBundleTransactionRedo(name, data, nil, candidate, lock, &FreshnessState{})
+		redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: data}, candidate, lock, &FreshnessState{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -501,7 +504,7 @@ func TestRecoverBundleTransactionsRejectsActiveCandidateWithUnreadableBackupArti
 	writeTransactionTestBundle(t, filepath.Join(rulesDir, name), transactionBundle("2026.01.0"))
 	candidate := transactionBundle("2026.02.0")
 	data, lock := transactionBundleBytes(t, candidate)
-	redo, err := NewBundleTransactionRedo(name, data, nil, candidate, lock, &FreshnessState{})
+	redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: data}, candidate, lock, &FreshnessState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +611,7 @@ func TestValidateActiveCandidateRejectsSignatureAndMetadataMismatches(t *testing
 	bundle := transactionBundle("2026.02.0")
 	data, lock := transactionBundleBytes(t, bundle)
 	writeTransactionTestBundle(t, filepath.Join(rulesDir, name), bundle)
-	redo, err := NewBundleTransactionRedo(name, data, []byte("signature"), bundle, lock, &FreshnessState{})
+	redo, err := NewBundleTransactionRedo(name, BundleFiles{Manifest: data, Ed25519Signature: []byte("signature")}, bundle, lock, &FreshnessState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -680,5 +683,38 @@ func assertTransactionBundleBytes(t *testing.T, dir string, want []byte) {
 	}
 	if string(got) != string(want) {
 		t.Fatalf("bundle bytes = %q, want %q", got, want)
+	}
+}
+
+func TestWriteBundleTransactionRedoAllowsOversizedPriorMLDSACompanion(t *testing.T) {
+	rulesDir := t.TempDir()
+	prior := transactionBundle("2026.01.0")
+	bundleDir := filepath.Join(rulesDir, prior.Name)
+	writeTransactionTestBundle(t, bundleDir, prior)
+
+	oversized := bytes.Repeat([]byte("x"), pqsig.MaxFileBytes+1024)
+	if err := os.WriteFile(filepath.Join(bundleDir, MLDSASignatureFilename), oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := transactionBundle("2026.02.0")
+	candidateData, candidateLock := transactionBundleBytes(t, candidate)
+	redo, err := NewBundleTransactionRedo(candidate.Name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, &FreshnessState{})
+	if err != nil {
+		t.Fatalf("NewBundleTransactionRedo: %v", err)
+	}
+	record, err := WriteBundleTransactionRedo(rulesDir, redo)
+	if err != nil {
+		t.Fatalf("WriteBundleTransactionRedo rejected oversized prior companion: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(record))
+	if err != nil {
+		t.Fatalf("read redo record: %v", err)
+	}
+	if !strings.Contains(string(raw), sha256Hex(oversized)) {
+		t.Fatalf("redo record missing oversized prior ML-DSA digest: %s", raw)
+	}
+	if _, err := bundleMLDSADigest(bundleDir); err == nil {
+		t.Fatal("expected candidate bundleMLDSADigest to still reject oversized companion")
 	}
 }

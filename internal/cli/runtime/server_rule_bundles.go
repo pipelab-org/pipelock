@@ -161,6 +161,28 @@ func filterInertWordingWarning(oldCfg, newCfg *config.Config, oldToolPoison []*t
 	return slices.DeleteFunc(slices.Clone(warnings), func(w config.ReloadWarning) bool { return w.Field == "prompt_injection_detection" })
 }
 
+// filterRevokedRulesSignerPinWarnings refines rules.trusted_keys pin-removal
+// warnings using the runtime's embedded keyring so revoking a compromised
+// third-party signer succeeds on strict reload while dropping a pin on any
+// still-trusted explicit or embedded signer remains blocked.
+func filterRevokedRulesSignerPinWarnings(oldCfg, newCfg *config.Config, warnings []config.ReloadWarning) []config.ReloadWarning {
+	if !newCfg.Rules.TrustEmbeddedKeys {
+		return warnings
+	}
+	exact := config.RulesTrustPinRemovalWarnings(oldCfg.Rules, newCfg.Rules, func(pubKeyHex string) bool {
+		for _, k := range rules.EmbeddedKeyring() {
+			if rules.KeyFingerprint(k) == pubKeyHex {
+				return true
+			}
+		}
+		return false
+	})
+	out := slices.DeleteFunc(slices.Clone(warnings), func(w config.ReloadWarning) bool {
+		return w.Field == "rules.trusted_keys"
+	})
+	return append(out, exact...)
+}
+
 // runningBundleToolRules returns the bundle tool rules in use. Only the MCP
 // listener scans tool definitions here, and only while tool scanning is on.
 func (s *Server) runningBundleToolRules(cfg *config.Config) []*tools.ExtraPoisonPattern {
