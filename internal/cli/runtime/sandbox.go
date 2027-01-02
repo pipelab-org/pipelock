@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -279,17 +280,8 @@ Examples:
 			// ProxyHandler: each connection from the sandboxed agent goes
 			// through pipelock's full scanner pipeline via an HTTP server
 			// that handles both CONNECT tunnels and plain HTTP forwarding.
-			//
-			// We use http.Server.Serve with a single-connection listener.
-			// After the request is served (including CONNECT hijack/tunnel),
-			// Serve returns because the next Accept returns ErrClosed.
 			proxyHandler := func(conn net.Conn) {
-				srv := &http.Server{
-					Handler:           handler,
-					ReadHeaderTimeout: 30 * time.Second, // prevent slowloris
-					IdleTimeout:       30 * time.Second, // don't hold idle connections
-				}
-				_ = srv.Serve(&singleConnListener{conn: conn})
+				serveSingleProxyConn(conn, handler)
 			}
 
 			launchCfg.ProxyHandler = proxyHandler
@@ -324,22 +316,71 @@ func sandboxAuditFile(cfg *config.Config) string {
 }
 
 // singleConnListener wraps a net.Conn as a net.Listener that returns
-// exactly one connection then ErrClosed on subsequent calls.
+// that connection once and then blocks until Close is called.
+// Blocking after the first Accept keeps http.Server.Serve alive while
+// the connection goroutine runs, rather than returning immediately.
 type singleConnListener struct {
-	conn net.Conn
-	done bool
+	ch        chan net.Conn
+	addr      net.Addr
+	closeOnce sync.Once
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	ln := &singleConnListener{
+		ch:   make(chan net.Conn, 1),
+		addr: conn.LocalAddr(),
+	}
+	ln.ch <- conn
+	return ln
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
-	if l.done {
+	conn, ok := <-l.ch
+	if !ok {
 		return nil, net.ErrClosed
 	}
-	l.done = true
-	return l.conn, nil
+	return conn, nil
 }
 
-func (l *singleConnListener) Close() error   { return nil }
-func (l *singleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+func (l *singleConnListener) Close() error {
+	l.closeOnce.Do(func() { close(l.ch) })
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
+
+// serveSingleProxyConn serves one accepted bridge connection through an
+// http.Server and waits until both the connection lifecycle and any active
+// HTTP/CONNECT handler (including hijacked tunnels) have returned.
+func serveSingleProxyConn(conn net.Conn, handler http.Handler) {
+	ln := newSingleConnListener(conn)
+	var activeHandlers sync.WaitGroup
+	var connDoneOnce sync.Once
+	connDone := make(chan struct{})
+	finishConn := func() {
+		connDoneOnce.Do(func() {
+			_ = ln.Close()
+			close(connDone)
+		})
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			activeHandlers.Add(1)
+			defer activeHandlers.Done()
+			handler.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 30 * time.Second, // prevent slowloris
+		IdleTimeout:       30 * time.Second, // don't hold idle connections
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				finishConn()
+			}
+		},
+	}
+	_ = srv.Serve(ln)
+	<-connDone
+	activeHandlers.Wait()
+}
 
 const stateUnavailable = "unavailable"
 

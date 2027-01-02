@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -224,12 +223,7 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 			_ = conn.Close()
 			return
 		}
-		srv := &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 30 * time.Second,
-			IdleTimeout:       30 * time.Second,
-		}
-		_ = srv.Serve(&singleConnListener{conn: conn})
+		serveSingleProxyConn(conn, handler)
 	}
 
 	policy, err := guardSandboxPolicy(runtimeCfg, opts.Profile, workspace)
