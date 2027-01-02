@@ -673,6 +673,10 @@ class ReleaseSurfaceRegistryTests(unittest.TestCase):
                     1,
                 ),
             ),
+            (
+                "stale-pipelock-version-after-backslash-comment",
+                original + "\nadded:\n  # comment ending in a backslash\\\n  pipelock-version: 3.5.0\n",
+            ),
         )
         for case, snippet in stale_cases:
             with self.subTest(case=case):

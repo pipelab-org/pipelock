@@ -22,7 +22,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    sys.exit("PyYAML is required; install .github/requirements-scripts-test.txt with pip --require-hashes")
 
 
 RELEASE_TAG_RE = re.compile(
@@ -235,15 +238,14 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
         pv_refs, pv_yaml_error = _extract_pipelock_version_refs(text, path.suffix)
         if pv_yaml_error is not None:
             issues.append(f"{relative}:1: {pv_yaml_error}")
-        pv_by_line: dict[int, list[str]] = {}
-        for pv_line, pv_value in pv_refs:
-            pv_by_line.setdefault(pv_line, []).append(pv_value)
+
+        reference_groups: list[tuple[int, list[tuple[str, str, bool | None]]]] = [
+            (pv_line, [("reusable workflow pipelock-version", pv_value, False)])
+            for pv_line, pv_value in pv_refs
+        ]
 
         for number, line in logical_lines:
-            references: list[tuple[str, str, bool | None]] = [
-                ("reusable workflow pipelock-version", pv_value, False)
-                for pv_value in pv_by_line.pop(number, ())
-            ]
+            references: list[tuple[str, str, bool | None]] = []
             for command in re.finditer(r"\bgh\s+release\s+download\s+([^;|&\n]+)", line):
                 try:
                     arguments = shlex.split(command.group(1), comments=True)
@@ -276,6 +278,10 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
                 for match in HEALTH_VERSION.finditer(line):
                     references.append(("health response version", match.group("version"), None))
 
+            if references:
+                reference_groups.append((number, references))
+
+        for number, references in reference_groups:
             for surface, reference, prefixed in references:
                 reference = reference.strip("\"'`").removesuffix(".")
                 if surface == "GitHub Action tag" and re.fullmatch(r"[0-9a-fA-F]{40}", reference):
