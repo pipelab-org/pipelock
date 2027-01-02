@@ -279,7 +279,7 @@ func writeManifest(layout Layout, opts Options, identity controlplane.FollowerId
 		RootMLDSAPublicKey:  material.rootMLDSAPin,
 		AuditMLDSAPublicKey: pqsig.EncodePublicKey(material.auditPartner.PublicKey()),
 	}
-	// Keep the classical manifest readable by earlier bootstrap binaries.
+	// Omit tls_key_type for the default ECDSA P-256 profile.
 	if opts.TLSKeyType != certgen.ECDSAP256 {
 		m.TLSKeyType = opts.TLSKeyType
 	}

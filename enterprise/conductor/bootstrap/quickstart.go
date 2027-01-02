@@ -149,6 +149,13 @@ func writeQuickstart(out io.Writer, r *Result) {
 	w("    --admin-token-file %s \\\n", shellQuote(r.Layout.AdminTokenPath))
 	w("    --tls-cert %s --tls-key %s \\\n", shellQuote(r.Layout.FollowerClientCertPath), shellQuote(r.Layout.FollowerClientKeyPath))
 	w("    --server-ca %s\n", shellQuote(r.Layout.CACertPath))
+	if r.rootMLDSAPin != "" {
+		w("\nPolicy and rollback ML-DSA partner keys (pass with --mldsa-signing-key when\n")
+		w("publishing or rolling back policy bundles):\n")
+		w("  policy bundle:   %s (partner: %s)\n", r.Layout.PolicySigningKeyPath, partnerPath(r.Layout.PolicySigningKeyPath))
+		w("  rollback 1:      %s (partner: %s=%s)\n", r.Layout.RollbackKeyPath, rollbackKeyID, partnerPath(r.Layout.RollbackKeyPath))
+		w("  rollback 2:      %s (partner: %s=%s)\n", r.Layout.RollbackSecondKeyPath, rollbackSecondKeyID, partnerPath(r.Layout.RollbackSecondKeyPath))
+	}
 
 	w("\n── What this proves (and what it does not) ─────────────────────────\n")
 	w("Bootstrap makes a verifying fleet DEPLOYABLE: real PKI, real mTLS, real\n")
