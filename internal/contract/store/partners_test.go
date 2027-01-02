@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"filippo.io/mldsa"
@@ -291,4 +292,30 @@ func readPartnerTestJournal(t *testing.T, st Store) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+func TestValidateLegacyManifestPinAndMigrationErrors(t *testing.T) {
+	if err := ValidateLegacyManifestPin("", ""); err != nil {
+		t.Fatalf("empty pin = %v, want nil", err)
+	}
+	validHash := "sha256:" + strings.Repeat("a", 64)
+	if err := ValidateLegacyManifestPin(validHash, ""); !errors.Is(err, ErrContractHistory) {
+		t.Fatalf("pin without root partner = %v, want ErrContractHistory", err)
+	}
+	if err := ValidateLegacyManifestPin("not-a-hash", "deadbeef"); err == nil {
+		t.Fatal("invalid hash format accepted")
+	}
+	if err := ValidateLegacyManifestPin(validHash, "deadbeef"); err != nil {
+		t.Fatalf("valid pin = %v, want nil", err)
+	}
+	s := New(t.TempDir())
+	if _, err := s.withLegacyHistory(Options{LegacyManifestHash: validHash}); !errors.Is(err, ErrContractHistory) {
+		t.Fatalf("missing pinned legacy history = %v, want ErrContractHistory", err)
+	}
+	if _, err := s.recoverLegacyCurrent([]byte("{"), Options{LegacyManifestHash: validHash}, false); !errors.Is(err, ErrDecode) {
+		t.Fatalf("malformed json in recoverLegacyCurrent = %v, want ErrDecode", err)
+	}
+	if _, err := s.recoverLegacyCurrent([]byte(`{"body":{"generation":1}}`), Options{LegacyManifestHash: validHash}, false); !errors.Is(err, ErrSignature) {
+		t.Fatalf("mismatched hash in recoverLegacyCurrent = %v, want ErrSignature", err)
+	}
 }

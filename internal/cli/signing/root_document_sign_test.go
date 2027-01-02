@@ -173,3 +173,167 @@ func TestMLDSARootCeremonyCLI(t *testing.T) {
 		}
 	})
 }
+
+func runSigningCommandErr(args ...string) error {
+	cmd := SigningSubtreeCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(args)
+	return cmd.Execute()
+}
+
+func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
+	t.Run("recovery accepts exact 1h and future lifetimes", func(t *testing.T) {
+		root := generateCeremonyKey(t, domsigning.PurposeRecoveryRoot)
+		now := time.Now().UTC()
+		for _, tc := range []struct {
+			name   string
+			issued time.Time
+			exp    time.Time
+		}{
+			{name: "exact one hour", issued: now, exp: now.Add(time.Hour)},
+			{name: "future interval", issued: now.Add(24 * time.Hour), exp: now.Add(24*time.Hour + 30*time.Minute)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				body, out := filepath.Join(dir, "body.json"), filepath.Join(dir, "recovery.json")
+				writeCeremonyBody(t, body, domsigning.RecoveryAuthorizationBody{
+					SchemaVersion: 1, TargetRosterHash: testSubtreeRecoveryTargetHash,
+					IssuedAt: tc.issued.Format(time.RFC3339), ExpiresAt: tc.exp.Format(time.RFC3339),
+					Reason: "restore roster", OperatorIdentity: "ops@example.com",
+				})
+				runSigningCommand(t, "recovery", "sign", "--body", body, "--out", out, "--signing-key", root.path, "--mldsa-signing-key", root.partnerPath)
+				if _, err := os.Stat(out); err != nil {
+					t.Fatalf("expected signed output file for %s: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("recovery sign error paths", func(t *testing.T) {
+		root := generateCeremonyKey(t, domsigning.PurposeRecoveryRoot)
+		wrong := generateCeremonyKey(t, domsigning.PurposeRosterRoot)
+		now := time.Now().UTC()
+		validBody := domsigning.RecoveryAuthorizationBody{
+			SchemaVersion: 1, TargetRosterHash: testSubtreeRecoveryTargetHash,
+			IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(15 * time.Minute).Format(time.RFC3339),
+			Reason: "restore roster", OperatorIdentity: "ops@example.com",
+		}
+		dir := t.TempDir()
+		goodBody := filepath.Join(dir, "good.json")
+		writeCeremonyBody(t, goodBody, validBody)
+		badJSON := filepath.Join(dir, "bad.json")
+		if err := os.WriteFile(badJSON, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		invalidBody := filepath.Join(dir, "invalid.json")
+		writeCeremonyBody(t, invalidBody, domsigning.RecoveryAuthorizationBody{SchemaVersion: 99})
+		existingOut := filepath.Join(dir, "exists.json")
+		if err := os.WriteFile(existingOut, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"missing body", []string{"recovery", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--signing-key", root.path}},
+			{"bad json", []string{"recovery", "sign", "--body", badJSON, "--out", filepath.Join(dir, "o2.json"), "--signing-key", root.path}},
+			{"invalid body", []string{"recovery", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o3.json"), "--signing-key", root.path}},
+			{"wrong signing key purpose", []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o4.json"), "--signing-key", wrong.path}},
+			{"wrong partner key purpose", []string{"recovery", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o5.json"), "--signing-key", root.path, "--mldsa-signing-key", wrong.partnerPath}},
+			{"existing output refused", []string{"recovery", "sign", "--body", goodBody, "--out", existingOut, "--signing-key", root.path, "--mldsa-signing-key", root.partnerPath}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := runSigningCommandErr(tc.args...); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("transition sign error paths", func(t *testing.T) {
+		oldRoot := generateCeremonyKey(t, domsigning.PurposeRosterRoot)
+		newRoot := generateCeremonyKey(t, domsigning.PurposeRosterRoot)
+		otherRoot := generateCeremonyKey(t, domsigning.PurposeRosterRoot)
+		wrongPurpose := generateCeremonyKey(t, domsigning.PurposeRecoveryRoot)
+		dir := t.TempDir()
+		goodBody := filepath.Join(dir, "good.json")
+		writeCeremonyBody(t, goodBody, domsigning.RootTransitionBody{
+			SchemaVersion: 1, RootKind: domsigning.RootKindRoster,
+			OldFingerprint: oldRoot.fingerprint, NewFingerprint: newRoot.fingerprint,
+			NewMLDSAPublicKeyHex: newRoot.partnerPin,
+			EffectiveAt:          time.Now().UTC().Format(time.RFC3339), Reason: "rotate",
+		})
+		invalidBody := filepath.Join(dir, "invalid.json")
+		writeCeremonyBody(t, invalidBody, domsigning.RootTransitionBody{SchemaVersion: 99})
+		badOldFP := filepath.Join(dir, "bad-old-fp.json")
+		writeCeremonyBody(t, badOldFP, domsigning.RootTransitionBody{
+			SchemaVersion: 1, RootKind: domsigning.RootKindRoster,
+			OldFingerprint: otherRoot.fingerprint, NewFingerprint: newRoot.fingerprint,
+			EffectiveAt: time.Now().UTC().Format(time.RFC3339), Reason: "rotate",
+		})
+		badNewFP := filepath.Join(dir, "bad-new-fp.json")
+		writeCeremonyBody(t, badNewFP, domsigning.RootTransitionBody{
+			SchemaVersion: 1, RootKind: domsigning.RootKindRoster,
+			OldFingerprint: oldRoot.fingerprint, NewFingerprint: otherRoot.fingerprint,
+			EffectiveAt: time.Now().UTC().Format(time.RFC3339), Reason: "rotate",
+		})
+		existingOut := filepath.Join(dir, "exists.json")
+		if err := os.WriteFile(existingOut, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"missing body", []string{"transition", "sign", "--body", filepath.Join(dir, "nope.json"), "--out", filepath.Join(dir, "o1.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"invalid body", []string{"transition", "sign", "--body", invalidBody, "--out", filepath.Join(dir, "o2.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"bad old signing key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o3.json"), "--old-signing-key", wrongPurpose.path, "--new-signing-key", newRoot.path}},
+			{"bad new signing key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o4.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", wrongPurpose.path}},
+			{"old fingerprint mismatch", []string{"transition", "sign", "--body", badOldFP, "--out", filepath.Join(dir, "o5.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"new fingerprint mismatch", []string{"transition", "sign", "--body", badNewFP, "--out", filepath.Join(dir, "o6.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
+			{"bad old partner key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o7.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", wrongPurpose.partnerPath}},
+			{"bad new partner key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o8.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--new-mldsa-signing-key", wrongPurpose.partnerPath}},
+			{"declared new_mldsa without partner key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o9.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath}},
+			{"declared new_mldsa key mismatch", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o10.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", otherRoot.partnerPath}},
+			{"existing output refused", []string{"transition", "sign", "--body", goodBody, "--out", existingOut, "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := runSigningCommandErr(tc.args...); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("roster build ML-DSA error paths", func(t *testing.T) {
+		root := generateCeremonyKey(t, domsigning.PurposeRosterRoot)
+		act := generateCeremonyKey(t, domsigning.PurposeContractActivationSigning)
+		dir := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{
+				"mldsa without root partner key",
+				[]string{"roster", "build", "--root", root.path, "--include", "id=act-1,key=" + act.path + ",purpose=contract-activation-signing,role=alice,mldsa=" + act.partnerPin, "--out", filepath.Join(dir, "r1.json")},
+			},
+			{
+				"malformed mldsa hex",
+				[]string{"roster", "build", "--root", root.path, "--mldsa-root-key", root.partnerPath, "--include", "id=act-1,key=" + act.path + ",purpose=contract-activation-signing,role=alice,mldsa=not-hex", "--out", filepath.Join(dir, "r2.json")},
+			},
+			{
+				"empty mldsa value",
+				[]string{"roster", "build", "--root", root.path, "--mldsa-root-key", root.partnerPath, "--include", "id=act-1,key=" + act.path + ",purpose=contract-activation-signing,role=alice,mldsa=", "--out", filepath.Join(dir, "r3.json")},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := runSigningCommandErr(tc.args...); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+}
