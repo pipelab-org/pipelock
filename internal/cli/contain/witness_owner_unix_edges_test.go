@@ -42,7 +42,7 @@ func TestCheckRetainedWitnessKeyOwnerEdgeCases(t *testing.T) {
 	if err := checkRetainedWitnessKeyOwner(&installEnv{
 		proxyUserName: "pipelock-proxy",
 		lookupUser:    func(string) (*user.User, error) { return &user.User{Uid: "not-a-uid"}, nil },
-		lstat:         func(string) (os.FileInfo, error) { return info, nil },
+		lstat:         func(string) (os.FileInfo, error) { return fakeOwnedFileInfo{FileInfo: info, uid: 9999}, nil },
 	}, filePath); err != nil {
 		t.Fatalf("invalid uid should return nil, got %v", err)
 	}
