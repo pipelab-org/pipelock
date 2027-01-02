@@ -1704,10 +1704,20 @@ esac
                     gh_lines.append(
                         f'if [[ "$*" == *"releases?per_page=100"* ]]; then "{real_git}" -C "{origin}" update-ref refs/tags/v3 "{competing_oid}"; fi'
                     )
+                if draft_target:
+                    # Match real GitHub: /releases/tags/{tag} returns 404 for drafts,
+                    # while /releases?per_page=100 includes the draft release.
+                    by_tag_handler = f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{{\\"message\\":\\"Not Found\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;'
+                    if isinstance(listing, str):
+                        listed = json.loads(listing)
+                        listed.append(json.loads(rel_payload))
+                        case = self._stub_releases(work, json.dumps(listed))
+                else:
+                    by_tag_handler = f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/release-by-tag.json\' ;;'
                 gh_lines.extend([
                     'case "$*" in',
                     f"  {case}",
-                    f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/release-by-tag.json\' ;;',
+                    by_tag_handler,
                     f'  "api -i repos/o/r/git/ref/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-ref.json\' ;;',
                     f'  "api -i repos/o/r/git/tags/{tag_obj_sha}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-obj.json\' ;;',
                     '  *) exit 3 ;;',
@@ -1797,6 +1807,12 @@ esac
                     self.assertEqual(subprocess.check_output(
                         ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
                     ).strip(), competing_oid)
+                if bad_remote_url and "secret" in bad_remote_url:
+                    self.assertNotIn("ghp_secret123456", res.stdout + res.stderr)
+                    self.assertIn("://***@", res.stderr)
+                if bad_push_url and "secret" in bad_push_url:
+                    self.assertNotIn("ghp_secret123456", res.stdout + res.stderr)
+                    self.assertIn("://***@", res.stderr)
                 v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
                 return res.returncode, v3_commit, old_commit, new_commit
 
@@ -1858,6 +1874,13 @@ esac
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="git@github.com:other/repo.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # Embedded URL credentials must be redacted from remote mismatch errors.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="https://x-access-token:ghp_secret123456@github.com/other/repo.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="https://x-access-token:ghp_secret123456@evil.example/o/r.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         # Real replacement against bare origin succeeds atomically when lease matches.
@@ -2003,6 +2026,57 @@ esac
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("does not resolve to a commit", res.stderr)
 
+            # 12. Older-line patch backport with off-main workflow edit passes with warning
+            # ONLY when public GitHub Releases prove a newer stable release exists in v3.
+            shutil.copy2(ROOT / "scripts/release-is-newest.sh", repo_dir / "scripts/release-is-newest.sh")
+            (repo_dir / "bin").mkdir()
+            releases_json = repo_dir / "releases.json"
+            gh_rc_file = repo_dir / "gh_rc"
+            (repo_dir / "bin/gh").write_text(
+                "#!/bin/bash\n"
+                f'rc="$(cat "{gh_rc_file}")"\n'
+                'if [ "$rc" != "0" ]; then echo "HTTP 500" >&2; exit "$rc"; fi\n'
+                f'cat "{releases_json}"\n',
+                encoding="utf-8",
+            )
+            (repo_dir / "bin/gh").chmod(0o755)
+            git_run(repo_dir, "checkout", "-q", "private-wf")
+
+            def preflight_with_api(tag: str, releases: list[dict], gh_rc: int = 0) -> subprocess.CompletedProcess:
+                releases_json.write_text(json.dumps(releases), encoding="utf-8")
+                gh_rc_file.write_text(str(gh_rc), encoding="utf-8")
+                env = dict(
+                    os.environ,
+                    PATH=f"{repo_dir / 'bin'}:{os.environ['PATH']}",
+                    GIT_CONFIG_GLOBAL=os.devnull,
+                    GIT_CONFIG_SYSTEM=os.devnull,
+                )
+                env.pop("PIPELOCK_RELEASE_BASE_REF", None)
+                return subprocess.run(
+                    ["bash", str(repo_dir / "scripts/release-floating-tag.sh"), "--preflight", "--repo", "o/r", tag],
+                    cwd=repo_dir, env=env, capture_output=True, text=True, check=False,
+                )
+
+            # Public v3.10.0 exists -> off-main v3.9.2 maintenance backport warns and passes.
+            res = preflight_with_api("v3.9.2", [
+                {"tag_name": "v3.10.0", "draft": False, "prerelease": False},
+            ])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("will not move v3", res.stderr)
+
+            # Only draft v3.12.0 is newer -> off-main v3.11.0 STILL fails closed.
+            res = preflight_with_api("v3.11.0", [
+                {"tag_name": "v3.10.0", "draft": False, "prerelease": False},
+                {"tag_name": "v3.12.0", "draft": True, "prerelease": False},
+            ])
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("workflows permission", res.stderr)
+
+            # Unreadable releases API -> off-main v3.9.2 fails closed conservatively.
+            res = preflight_with_api("v3.9.2", [], gh_rc=1)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("workflows permission", res.stderr)
+
     @unittest.skipIf(os.name == "nt", "release-floating-tag.sh requires bash")
     def test_floating_tag_post_publish_check_contract(self) -> None:
         """Post-publish --check verifies exact assets, HTTP status codes, and remote dereferenced commit parity."""
@@ -2063,7 +2137,7 @@ esac
                 "if endpoint.startswith('repos/o/r/releases/tags/'):\n"
                 "    t = endpoint.rsplit('/', 1)[-1]\n"
                 "    for r in state['releases']:\n"
-                "        if r['tag_name'] == t:\n"
+                "        if r['tag_name'] == t and not r.get('draft'):\n"
                 "            emit(r); sys.exit(0)\n"
                 "    if include_headers:\n"
                 "        sys.stdout.write('HTTP/2.0 404 Not Found\\r\\n\\r\\n{\"message\":\"Not Found\",\"status\":\"404\"}\\n')\n"
@@ -2169,7 +2243,8 @@ esac
             self.assertIn("release_artifacts: MISSING", res.stdout)
             self.assertIn("MISSING", summary_missing.read_text(encoding="utf-8"))
 
-            # 6. F5 / R2-3: Draft release reports UNPUBLISHED and writes summary even when version-tag ref returns 404.
+            # 6. F5 / R2-3: Draft release (404 on /releases/tags/{tag}, present in paginated /releases)
+            # reports UNPUBLISHED and writes summary even when version-tag ref returns 404.
             for with_ref in (True, False):
                 set_state(draft=True, include_v310_ref=with_ref)
                 summary_draft = work / f"summary-draft-{int(with_ref)}.md"
@@ -2177,6 +2252,13 @@ esac
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                 self.assertIn("release_artifacts: UNPUBLISHED", res.stdout)
                 self.assertIn("UNPUBLISHED", summary_draft.read_text(encoding="utf-8"))
+
+            # 6b. 404 on /releases/tags/{tag} + API failure on fallback /releases fails closed as API error (not MISSING).
+            set_state(include_v310_release=False, errors={"repos/o/r/releases?per_page=100": {"stderr": "gh: Server Error (HTTP 500)\n"}})
+            res = run_script("--check", "v3.10.0")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertNotIn("MISSING", res.stdout)
+            self.assertIn("could not list GitHub Releases", res.stderr)
 
             # 7. F7: HTTP 500 containing "Not Found" fails as an API error (never misclassified as MISSING).
             for endpoint, err_spec in (
@@ -2334,6 +2416,7 @@ esac
         self.assertIn("refs/heads/main:refs/remotes/origin/main", fetch_step["run"])
         gate_step = next(s for s in preflight_steps if s.get("name") == "Release-readiness gate")
         self.assertEqual((gate_step.get("env") or {}).get("PIPELOCK_RELEASE_BASE_REF"), "refs/remotes/origin/main")
+        self.assertEqual((gate_step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
         self.assertEqual(parsed["jobs"]["release-preflight"]["permissions"], {"contents": "read"})
         for consumer_write in (
             "Publish Homebrew formula",

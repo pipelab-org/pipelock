@@ -6,7 +6,7 @@
 # reconciliation for stable GitHub Action major aliases (for example v3 -> v3.10.0).
 #
 # Usage:
-#   scripts/release-floating-tag.sh --preflight TAG [--base-ref REF]
+#   scripts/release-floating-tag.sh --preflight TAG [--base-ref REF] [--repo OWNER/REPO]
 #   scripts/release-floating-tag.sh --check TAG [--repo OWNER/REPO]
 #       [--summary-file PATH] [--homebrew-outcome STATE] [--floating-outcome STATE]
 #   scripts/release-floating-tag.sh --apply TAG [--repo OWNER/REPO]
@@ -71,7 +71,7 @@ register_temp_ref() {
 usage() {
   cat >&2 <<'EOF'
 usage:
-  release-floating-tag.sh --preflight TAG [--base-ref REF]
+  release-floating-tag.sh --preflight TAG [--base-ref REF] [--repo OWNER/REPO]
   release-floating-tag.sh --check TAG [--repo OWNER/REPO] [--summary-file PATH] [--homebrew-outcome STATE] [--floating-outcome STATE]
   release-floating-tag.sh --apply TAG [--repo OWNER/REPO] [--remote NAME] [--expected-oid OID]
 EOF
@@ -310,6 +310,17 @@ PY
   short_base="$(printf '%s' "$merge_base" | cut -c1-10)"
 
   if [ -n "$off_main_csv" ]; then
+    # An older-line patch release (for example v3.9.2 after v3.10.0 is public)
+    # never moves v<major> in release-publish. Skip only when public GitHub
+    # Releases prove a newer stable release exists in this major line; stay
+    # fail-closed offline or when the release listing is unreadable.
+    if [ -n "$repo" ] && printf '%s\n' "$repo" | grep -qE "$REPO_RE" && command -v gh >/dev/null 2>&1; then
+      local newest_public=""
+      if newest_public="$(GITHUB_REPOSITORY="$repo" "$SCRIPT_DIR/release-is-newest.sh" "$tag" --same-major 2>/dev/null)" && [ "$newest_public" = "false" ]; then
+        echo "  [warn] floating tag workflow gate: off-main commits (${short_base}..HEAD) touch .github/workflows/* (${off_main_csv}), but a newer public stable release already exists in v${major}; ${tag} will not move v${major}" >&2
+        return 0
+      fi
+    fi
     echo "  [FAIL] floating tag workflow gate: off-main commits (${short_base}..HEAD) touch .github/workflows/* (${off_main_csv}); GitHub rejects GITHUB_TOKEN moving floating tag v${major} without workflows permission. Land non-secret workflow and Action-pin updates on main before freezing the release base." >&2
     return 1
   fi
@@ -413,6 +424,24 @@ ALIAS_REF_OID=""
 ALIAS_REF_TYPE=""
 ALIAS_COMMIT=""
 
+parse_release_payload() {
+  local payload="$1"
+  local parsed
+  parsed="$(jq -r --arg t "$tag" '
+    if (.tag_name // "") != $t then error("release tag_name mismatch")
+    elif (.id | type) != "number" then error("missing release id")
+    elif (.draft | type) != "boolean" or (.prerelease | type) != "boolean" then error("missing draft/prerelease flags")
+    elif (.assets | type) != "array" then error("missing assets array")
+    else
+      ((any(.assets[]; (.name // "") == "release.json")) and
+       (any(.assets[]; (.name // "") == "release.json.sig"))) as $has_manifest |
+      "\(.id)\t\(.draft)\t\(.prerelease)\t\(.assets | length)\t\($has_manifest)"
+    end
+  ' <<<"$payload")" || die "malformed GitHub Release payload for ${tag}"
+  IFS=$'\t' read -r RELEASE_ID RELEASE_DRAFT RELEASE_PRERELEASE RELEASE_ASSET_COUNT RELEASE_HAS_SIGNED_MANIFEST <<<"$parsed"
+  RELEASE_FOUND="true"
+}
+
 resolve_release_state() {
   RELEASE_FOUND=""
   RELEASE_ID=""
@@ -429,7 +458,31 @@ resolve_release_state() {
   fi
 
   if [ "$GH_API_STATUS" = "404" ]; then
-    RELEASE_FOUND="false"
+    # GitHub's GET /releases/tags/{tag} endpoint returns published releases only
+    # and returns 404 for drafts. Check the paginated releases listing (which
+    # includes drafts when the token has push access) before reporting MISSING.
+    local list_json list_err match_json
+    list_err="$(mktemp)"
+    register_temp_file "$list_err"
+    if ! list_json="$(gh api --paginate "repos/${repo}/releases?per_page=100" 2>"$list_err")"; then
+      local err_msg
+      err_msg="$(cat "$list_err")"
+      rm -f "$list_err"
+      die "could not list GitHub Releases for ${tag} in ${repo}: ${err_msg}"
+    fi
+    rm -f "$list_err"
+    match_json="$(jq -cs --arg t "$tag" '
+      if all(.[]; type == "array") and length > 0 then
+        ([add[] | select((.tag_name // "") == $t)] | .[0] // null)
+      else
+        error("not a release listing")
+      end
+    ' <<<"$list_json")" || die "malformed GitHub Releases listing for ${repo}"
+    if [ "$match_json" = "null" ]; then
+      RELEASE_FOUND="false"
+      return 0
+    fi
+    parse_release_payload "$match_json"
     return 0
   fi
 
@@ -437,20 +490,7 @@ resolve_release_state() {
     die "could not read GitHub Release for ${tag} in ${repo} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
   fi
 
-  local parsed
-  parsed="$(jq -r --arg t "$tag" '
-    if (.tag_name // "") != $t then error("release tag_name mismatch")
-    elif (.id | type) != "number" then error("missing release id")
-    elif (.draft | type) != "boolean" or (.prerelease | type) != "boolean" then error("missing draft/prerelease flags")
-    elif (.assets | type) != "array" then error("missing assets array")
-    else
-      ((any(.assets[]; (.name // "") == "release.json")) and
-       (any(.assets[]; (.name // "") == "release.json.sig"))) as $has_manifest |
-      "\(.id)\t\(.draft)\t\(.prerelease)\t\(.assets | length)\t\($has_manifest)"
-    end
-  ' <<<"$GH_API_BODY")" || die "malformed GitHub Release payload for ${tag}"
-  IFS=$'\t' read -r RELEASE_ID RELEASE_DRAFT RELEASE_PRERELEASE RELEASE_ASSET_COUNT RELEASE_HAS_SIGNED_MANIFEST <<<"$parsed"
-  RELEASE_FOUND="true"
+  parse_release_payload "$GH_API_BODY"
 }
 
 resolve_tag_commit_api() {
@@ -564,6 +604,12 @@ repo, remote, fetch_urls, push_urls, raw_fetch_urls, raw_push_urls = sys.argv[1:
 expected = repo.lower()
 
 
+def redact_url(url: str) -> str:
+    if "://" in url:
+        return re.sub(r"://[^/]*@", "://***@", url)
+    return re.sub(r"^[^@:/]+:[^@]*@", "***@", url)
+
+
 def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
     urls = [line.strip() for line in raw.splitlines() if line.strip()]
     if require_single and len(urls) != 1:
@@ -572,12 +618,13 @@ def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
         )
         sys.exit(1)
     for url in urls:
+        shown = redact_url(url)
         m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
         if not m:
             m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
         if not m:
             sys.stderr.write(
-                f"release-floating-tag: remote '{remote}' {label} URL '{url}' is not a bound GitHub URL for --repo '{repo}'\n"
+                f"release-floating-tag: remote '{remote}' {label} URL '{shown}' is not a bound GitHub URL for --repo '{repo}'\n"
             )
             sys.exit(1)
         host = m.group(1).lower()
@@ -586,7 +633,7 @@ def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
             path = path[:-4]
         if host != "github.com" or path.lower() != expected:
             sys.stderr.write(
-                f"release-floating-tag: remote '{remote}' {label} URL '{url}' does not match --repo '{repo}'\n"
+                f"release-floating-tag: remote '{remote}' {label} URL '{shown}' does not match --repo '{repo}'\n"
             )
             sys.exit(1)
 
@@ -697,9 +744,9 @@ run_check() {
   resolve_release_state
 
   if [ "$RELEASE_FOUND" != "true" ]; then
-    echo "release_artifacts: MISSING (${tag}, no public GitHub Release found in ${repo})"
-    echo "::error::GitHub Release ${tag} was not found in ${repo} (HTTP 404)" >&2
-    write_summary "MISSING (no GitHub Release found for \`${tag}\`)" "BLOCKED (release is missing)" "Publish \`${tag}\` through the Release workflow before reconciling floating pointers."
+    echo "release_artifacts: MISSING (${tag}, no published GitHub Release found in ${repo}; release is absent or still a draft)"
+    echo "::error::GitHub Release ${tag} was not found in ${repo} (missing or still a draft)" >&2
+    write_summary "MISSING (no published GitHub Release found for \`${tag}\`; missing or still a draft)" "BLOCKED (release is missing or draft)" "Publish \`${tag}\` through the Release workflow before reconciling floating pointers."
     return 1
   fi
 
@@ -770,7 +817,7 @@ run_apply() {
 
   resolve_release_state
   [ "$RELEASE_FOUND" = "true" ] || \
-    die "refusing to move v${major}: GitHub Release ${tag} was not found in ${repo}"
+    die "refusing to move v${major}: GitHub Release ${tag} was not found or is still a draft in ${repo}"
   [ "$RELEASE_DRAFT" = "false" ] && [ "$RELEASE_PRERELEASE" = "false" ] || \
     die "refusing to move v${major}: GitHub Release ${tag} is not a public stable release (draft=${RELEASE_DRAFT}, prerelease=${RELEASE_PRERELEASE})"
   [ "$RELEASE_ASSET_COUNT" -gt 0 ] && [ "$RELEASE_HAS_SIGNED_MANIFEST" = "true" ] || \

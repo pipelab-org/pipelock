@@ -83,6 +83,7 @@ jobs:
         # it has to receive that secret. Without this mapping the check reads an empty value
         # and fails every release, which is how it behaved when it was introduced.
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           PIPELOCK_RELEASE_BASE_REF: refs/remotes/origin/main
         run: scripts/check-release-ready.sh "$GITHUB_REF_NAME"
