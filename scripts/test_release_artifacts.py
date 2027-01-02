@@ -1294,7 +1294,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         push_lines = [line for line in helper_lines if line.startswith("git ") and " push " in line]
         self.assertEqual(
             push_lines,
-            ['git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${initial_alias_oid}"'],
+            ['git -c push.followTags=false push --no-follow-tags "$remote" "${floating_oid}:${floating_ref}" --force-with-lease="${floating_ref}:${initial_alias_oid}"'],
         )
 
         digest_vars = {
@@ -1770,8 +1770,12 @@ esac
                     run_cmd = f'scripts/release-floating-tag.sh --apply --repo "$GITHUB_REPOSITORY" --expected-oid "{expected_oid_arg}" "$TAG_NAME"'
                 res = subprocess.run(["bash", "-c", run_cmd], cwd=work, env=env, capture_output=True, text=True)
                 if reject:
+                    created_oid = subprocess.check_output(
+                        ["git", "-C", str(work), "rev-parse", "refs/tags/v3"], text=True,
+                    ).strip()
                     self.assertEqual((work / "push.args").read_bytes().split(b"\0"), [
-                        b"-c", b"push.followTags=false", b"push", b"--no-follow-tags", b"origin", b"refs/tags/v3",
+                        b"-c", b"push.followTags=false", b"push", b"--no-follow-tags", b"origin",
+                        f"{created_oid}:refs/tags/v3".encode(),
                         f"--force-with-lease=refs/tags/v3:{old_oid}".encode(), b"",
                     ])
                     self.assertEqual(subprocess.check_output(
@@ -1886,6 +1890,16 @@ esac
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="SCP_MARKER_USER@github.com:other/repo.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # Cleartext http:// and git:// remotes must be rejected on both fetch and push.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="http://github.com/o/r.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="http://x-access-token:ghp_secret123456@github.com/o/r.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="git://github.com/o/r.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
         # Real replacement against bare origin succeeds atomically when lease matches.
@@ -2081,6 +2095,25 @@ esac
             res = preflight_with_api("v3.9.2", [], gh_rc=1)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("workflows permission", res.stderr)
+
+            # 13. Shallow clone fails closed before scanning off-main commits.
+            shallow_dir = Path(tmp) / "shallow-repo"
+            git_run(repo_dir, "checkout", "-q", "private-merge-clean")
+            subprocess.run(
+                ["git", "clone", "--quiet", "--depth=1", f"file://{repo_dir}", str(shallow_dir)],
+                check=True,
+                env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull),
+                capture_output=True,
+            )
+            git_run(shallow_dir, "fetch", "--quiet", "--depth=1", "origin", "main:refs/remotes/origin/main")
+            env_shallow = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+            env_shallow.pop("PIPELOCK_RELEASE_BASE_REF", None)
+            res = subprocess.run(
+                ["bash", str(shallow_dir / "scripts/release-floating-tag.sh"), "--preflight", "v3.11.0"],
+                cwd=shallow_dir, env=env_shallow, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("--unshallow", res.stderr)
 
     @unittest.skipIf(os.name == "nt", "release-floating-tag.sh requires bash")
     def test_floating_tag_post_publish_check_contract(self) -> None:

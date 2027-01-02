@@ -204,6 +204,11 @@ run_preflight() {
     return 0
   fi
 
+  if [ "$(git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+    echo "  [FAIL] floating tag workflow gate: repository is a shallow clone; run 'git fetch --unshallow' before running release preflight" >&2
+    return 1
+  fi
+
   local merge_base
   if ! merge_base="$(git -C "$REPO_ROOT" merge-base "$resolved_base" HEAD 2>/dev/null)" || [ -z "$merge_base" ]; then
     echo "  [FAIL] floating tag workflow gate: HEAD has no common ancestor with ${resolved_base}; cannot verify off-main .github/workflows/* safety for v${major}" >&2
@@ -612,7 +617,7 @@ def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
         )
         sys.exit(1)
     for url in urls:
-        m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
+        m = re.match(r"^(?:https|ssh)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
         if not m:
             m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
         if not m:
@@ -858,8 +863,14 @@ run_apply() {
     git tag -fa "v${major}" "$TARGET_COMMIT" -m "Update v${major} to ${tag}"
   fi
   # Disable tag following explicitly so a caller's push.followTags=true cannot
-  # publish unrelated local annotated tags alongside refs/tags/v<major>.
-  git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${initial_alias_oid}"
+  # publish unrelated local annotated tags alongside refs/tags/v<major>, and push
+  # the verified annotated tag object OID instead of the mutable local ref name.
+  local floating_oid
+  floating_oid="$(git rev-parse --verify "$floating_ref")" || die "cannot read ${floating_ref} after tagging"
+  [ "$(git cat-file -t "$floating_oid")" = "tag" ] || die "${floating_ref} must be an annotated tag"
+  [ "$(git rev-parse --verify "${floating_oid}^{commit}")" = "$TARGET_COMMIT" ] || \
+    die "${floating_ref} changed before push (expected ${TARGET_COMMIT})"
+  git -c push.followTags=false push --no-follow-tags "$remote" "${floating_oid}:${floating_ref}" --force-with-lease="${floating_ref}:${initial_alias_oid}"
   echo "Moved floating tag v${major} to ${tag} (${TARGET_COMMIT})"
 }
 
