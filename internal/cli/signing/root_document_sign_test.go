@@ -140,4 +140,36 @@ func TestMLDSARootCeremonyCLI(t *testing.T) {
 			"--pinned-fingerprint", root.fingerprint, "--expected-target-roster-hash", testSubtreeRecoveryTargetHash,
 			"--mldsa-root-public-key", root.partnerPin)
 	})
+	t.Run("recovery rejects impossible lifetimes", func(t *testing.T) {
+		root := generateCeremonyKey(t, domsigning.PurposeRecoveryRoot)
+		now := time.Now().UTC()
+		for _, tc := range []struct {
+			name    string
+			expires time.Time
+		}{
+			{name: "equal", expires: now},
+			{name: "before", expires: now.Add(-time.Minute)},
+			{name: "exceeds max", expires: now.Add(time.Hour + time.Second)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				body, out := filepath.Join(dir, "body.json"), filepath.Join(dir, "recovery.json")
+				writeCeremonyBody(t, body, domsigning.RecoveryAuthorizationBody{
+					SchemaVersion: 1, TargetRosterHash: testSubtreeRecoveryTargetHash,
+					IssuedAt: now.Format(time.RFC3339), ExpiresAt: tc.expires.Format(time.RFC3339),
+					Reason: "restore roster", OperatorIdentity: "ops@example.com",
+				})
+				cmd := SigningSubtreeCmd()
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs([]string{"recovery", "sign", "--body", body, "--out", out, "--signing-key", root.path, "--mldsa-signing-key", root.partnerPath})
+				if err := cmd.Execute(); err == nil {
+					t.Fatalf("recovery sign accepted %s lifetime", tc.name)
+				}
+				if _, err := os.Stat(out); !os.IsNotExist(err) {
+					t.Fatalf("recovery sign wrote output after refusing %s lifetime: %v", tc.name, err)
+				}
+			})
+		}
+	})
 }

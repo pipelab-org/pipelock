@@ -30,6 +30,8 @@ pipelock signing roster verify \
   --root-fingerprint sha256:CURRENTROOTFINGERPRINT
 ```
 
+For an existing dual roster, also pass `--mldsa-root-public-key HEX` (matching `learn_lock.pinned_root_mldsa_public_key`) to `roster show` and `roster verify`.
+
 If verification fails, stop. The remediation path for a broken roster is not rotation; it is recovery, which uses `pipelock signing recovery verify` and is documented separately.
 
 ## Generate the new key
