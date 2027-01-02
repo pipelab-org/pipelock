@@ -319,3 +319,39 @@ func TestValidateLegacyManifestPinAndMigrationErrors(t *testing.T) {
 		t.Fatalf("mismatched hash in recoverLegacyCurrent = %v, want ErrSignature", err)
 	}
 }
+
+func TestValidateMigrationStartupBranches(t *testing.T) {
+	empty := New(t.TempDir())
+	validHash := "sha256:" + strings.Repeat("b", 64)
+	if _, err := empty.validateMigrationStartup(State{}, Options{LegacyManifestHash: validHash}); err == nil {
+		t.Fatal("validateMigrationStartup accepted missing history")
+	}
+
+	st := New(t.TempDir())
+	hash := putTestContract(t, st)
+	operator := newTestSigner(t, "act-alice", "alice")
+	opts := testOptions(testRoster(operator), "", 0, 1)
+	gen1 := signedManifest(t, hash, 1, "sha256:genesis", testEnv(), operator)
+	gen1Hash, err := st.WriteActive(mustJSON(t, gen1), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Reload(opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.LegacyManifestHash = gen1Hash
+
+	matched, err := st.validateMigrationStartup(State{ManifestHash: gen1Hash, Envelope: gen1}, opts)
+	if err != nil || matched.AcceptedPath == "" {
+		t.Fatalf("matching active manifest = (%+v, %v), want AcceptedPath set", matched, err)
+	}
+	if _, err := st.validateMigrationStartup(State{ManifestHash: validHash, Envelope: gen1}, opts); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("superseded active manifest = %v, want ErrGeneration", err)
+	}
+	badPrior := gen1
+	badPrior.Body.Generation = 2
+	badPrior.Body.PriorManifestHash = validHash
+	if _, err := st.validateMigrationStartup(State{ManifestHash: validHash, Envelope: badPrior}, opts); !errors.Is(err, ErrPriorManifest) {
+		t.Fatalf("wrong prior manifest = %v, want ErrPriorManifest", err)
+	}
+}

@@ -260,6 +260,12 @@ func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
 					if _, statErr := os.Stat(tc.out); !os.IsNotExist(statErr) {
 						t.Fatalf("%s: unexpected output file: %v", tc.name, statErr)
 					}
+				} else {
+					// #nosec G304 -- reading temp test output created by this test.
+					got, readErr := os.ReadFile(existingOut)
+					if readErr != nil || string(got) != "keep" {
+						t.Fatalf("%s: existing output altered: %q (%v)", tc.name, string(got), readErr)
+					}
 				}
 			})
 		}
@@ -332,7 +338,7 @@ func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
 			{"bad new signing key", filepath.Join(dir, "o4.json"), "purpose", []string{"transition", "sign", "--body", wrongNewPurposeBody, "--out", filepath.Join(dir, "o4.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", wrongPurpose.path}},
 			{"old fingerprint mismatch", filepath.Join(dir, "o5.json"), "old_fingerprint", []string{"transition", "sign", "--body", badOldFP, "--out", filepath.Join(dir, "o5.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
 			{"new fingerprint mismatch", filepath.Join(dir, "o6.json"), "new_fingerprint", []string{"transition", "sign", "--body", badNewFP, "--out", filepath.Join(dir, "o6.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path}},
-			{"bad old partner key", filepath.Join(dir, "o7.json"), "key was made for", []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o7.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", wrongPurpose.partnerPath}},
+			{"bad old partner key", filepath.Join(dir, "o7.json"), "key was made for", []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o7.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", wrongPurpose.partnerPath, "--new-mldsa-signing-key", newRoot.partnerPath}},
 			{"bad new partner key", filepath.Join(dir, "o8.json"), "key was made for", []string{"transition", "sign", "--body", classicalBody, "--out", filepath.Join(dir, "o8.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--new-mldsa-signing-key", wrongPurpose.partnerPath}},
 			{"declared new_mldsa without partner key", filepath.Join(dir, "o9.json"), "new-mldsa-signing-key", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o9.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath}},
 			{"declared new_mldsa key mismatch", filepath.Join(dir, "o10.json"), "new_mldsa_public_key_hex", []string{"transition", "sign", "--body", goodBody, "--out", filepath.Join(dir, "o10.json"), "--old-signing-key", oldRoot.path, "--new-signing-key", newRoot.path, "--old-mldsa-signing-key", oldRoot.partnerPath, "--new-mldsa-signing-key", otherRoot.partnerPath}},
@@ -349,6 +355,12 @@ func TestMLDSARootCeremonyCLIErrorAndControlPaths(t *testing.T) {
 				if tc.out != "" {
 					if _, statErr := os.Stat(tc.out); !os.IsNotExist(statErr) {
 						t.Fatalf("%s: unexpected output file: %v", tc.name, statErr)
+					}
+				} else {
+					// #nosec G304 -- reading temp test output created by this test.
+					got, readErr := os.ReadFile(existingOut)
+					if readErr != nil || string(got) != "keep" {
+						t.Fatalf("%s: existing output altered: %q (%v)", tc.name, string(got), readErr)
 					}
 				}
 			})

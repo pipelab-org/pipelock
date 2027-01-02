@@ -102,7 +102,7 @@ pipelock signing roster build \
   --out /etc/pipelock/roster-YYYYMM-postsunset.json
 ```
 
-For a signer with an ML-DSA partner, add `mldsa=HEX` to its `--include`, and pass `--mldsa-root-key` when the root has one. When replacing a dual roster (rollout, sunset, or compromise response), restart the proxy so revocations take effect; do not rely on config or manifest reloads, and note that the root-rotation restart step below does not replace this requirement. Omitting `mldsa=HEX` when replacing a signer reverts that entry to classical-only and permits classical approvals for it. Manifests already carrying that signer's ML-DSA proof will no longer verify under the updated roster, so keep the partner until a replacement manifest is promoted.
+For a signer with an ML-DSA partner, add `mldsa=HEX` to its `--include`, and pass `--mldsa-root-key` when the root has one. When replacing a dual roster (rollout, sunset, or compromise response), restart the proxy so revocations take effect; do not rely on config or manifest reloads, and note that the root-rotation restart step below does not replace this requirement. Do not remove `mldsa=HEX` from a signer whose ML-DSA proof is on any accepted manifest. The store re-checks accepted history, so promoting a replacement manifest does not fix it.
 
 Verify and distribute. The old key remains in the roster for transparency and so that historical verifications by parties who already have the old public key on file continue to resolve. Live signing operations under the old key now fail.
 
