@@ -1,7 +1,8 @@
 //go:build enterprise
 
-// Copyright 2026 Josh Waldrep
-// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Elastic-2.0
+// Licensed under the Elastic License 2.0. See enterprise/LICENSE.
 
 package runtime
 
@@ -147,11 +148,16 @@ func TestBuildConductorTrustResolverMLDSAAndTrustFloor(t *testing.T) {
 		t.Fatal("expected trust floor to refuse classical-only downgrade roster")
 	}
 
-	// Verify conductorRuntimeChanged detects ML-DSA pin/signing path removal.
+	// Verify conductorRuntimeChanged detects ML-DSA pin and signing path removal.
 	oldCfg := config.Defaults()
 	oldCfg.Conductor.TrustRosterRootMLDSAPublicKey = rootMLDSAPin
 	newCfg := config.Defaults()
 	if !conductorRuntimeChanged(oldCfg, newCfg) {
 		t.Fatal("expected conductorRuntimeChanged to detect TrustRosterRootMLDSAPublicKey removal")
+	}
+	oldAuditCfg := config.Defaults()
+	oldAuditCfg.Conductor.AuditMLDSASigningKeyPath = signerMLDSAPath
+	if !conductorRuntimeChanged(oldAuditCfg, newCfg) {
+		t.Fatal("expected conductorRuntimeChanged to detect AuditMLDSASigningKeyPath removal")
 	}
 }

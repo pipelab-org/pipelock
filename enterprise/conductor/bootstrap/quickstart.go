@@ -152,9 +152,9 @@ func writeQuickstart(out io.Writer, r *Result) {
 	if r.rootMLDSAPin != "" {
 		w("\nPolicy and rollback ML-DSA partner keys (pass with --mldsa-signing-key when\n")
 		w("publishing or rolling back policy bundles):\n")
-		w("  policy bundle:   %s (partner: %s)\n", r.Layout.PolicySigningKeyPath, partnerPath(r.Layout.PolicySigningKeyPath))
-		w("  rollback 1:      %s (partner: %s=%s)\n", r.Layout.RollbackKeyPath, rollbackKeyID, partnerPath(r.Layout.RollbackKeyPath))
-		w("  rollback 2:      %s (partner: %s=%s)\n", r.Layout.RollbackSecondKeyPath, rollbackSecondKeyID, partnerPath(r.Layout.RollbackSecondKeyPath))
+		w("  policy bundle:   %s (partner: %s)\n", shellQuote(r.Layout.PolicySigningKeyPath), shellQuote(partnerPath(r.Layout.PolicySigningKeyPath)))
+		w("  rollback 1:      %s (partner: %s)\n", shellQuote(r.Layout.RollbackKeyPath), shellQuote(rollbackKeyID+"="+partnerPath(r.Layout.RollbackKeyPath)))
+		w("  rollback 2:      %s (partner: %s)\n", shellQuote(r.Layout.RollbackSecondKeyPath), shellQuote(rollbackSecondKeyID+"="+partnerPath(r.Layout.RollbackSecondKeyPath)))
 	}
 
 	w("\n── What this proves (and what it does not) ─────────────────────────\n")
