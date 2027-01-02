@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestWriterWitnessClosedStreams(t *testing.T) {
@@ -110,5 +112,55 @@ func TestWriterWitnessRecoveredUnsealedStream(t *testing.T) {
 	}, map[string]evidencewitness.Head{stream: head})
 	if why, ok := checked[stream]; err != nil || !ok || why != "" {
 		t.Fatalf("recover witness verifier: %+v, %v, %v", result, checked, err)
+	}
+}
+
+func TestWriterWitnessRolloverSubmitsOpeningPrefix(t *testing.T) {
+	opts := writerTestOptions(t.TempDir())
+	opts.WitnessKeyPath = filepath.Join(t.TempDir(), "seed")
+	public, err := pqsig.GenerateKeyFile(opts.WitnessKeyPath, evidencewitness.KeyPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins, err := pqsig.ParseKeys([]string{public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := requireWriter(t, opts, localWriterStorage())
+	t.Cleanup(func() { _ = w.Close(t.Context(), nil) })
+
+	if err := w.Rollover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	successor := w.active.id
+	if successor == "" {
+		t.Fatal("expected active successor stream after rollover")
+	}
+
+	// Verify the successor stream's opening prefix witness is written before
+	// any heartbeat, additional record, or writer close.
+	path := filepath.Join(opts.Dir, evidencewitness.Filename(evidencewitness.V3, successor))
+	deadline := time.After(testwait.Deadline(5 * time.Second))
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var raw []byte
+	for {
+		// #nosec G304 -- automatic witness packet in the test temporary directory.
+		raw, err = os.ReadFile(path)
+		if err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("successor stream %s opening prefix witness not written before close: %v", successor, err)
+		case <-ticker.C:
+		}
+	}
+	head, err := evidencewitness.Verify(raw, pins)
+	if err != nil {
+		t.Fatalf("verify successor opening prefix witness: %v", err)
+	}
+	if head.Sequence != 0 || head.State != evidencewitness.Prefix {
+		t.Fatalf("successor opening witness = %+v, want sequence 0 prefix", head)
 	}
 }

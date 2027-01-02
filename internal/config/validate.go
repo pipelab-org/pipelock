@@ -5688,13 +5688,15 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 			reason = "requires a nonblank seed file path"
 		case !fr.Enabled || fr.Dir == "":
 			reason = "requires an enabled recorder with a directory"
-		case fr.ReceiptFormat != ReceiptFormatV3 && (!fr.SignCheckpoints || fr.SigningKeyPath == ""):
-			reason = "unsigned checkpoints prevent operational-log witnesses and, for legacy receipts, receipt witnesses"
+		case fr.ReceiptFormat == ReceiptFormatLegacy && (!fr.SignCheckpoints || fr.SigningKeyPath == ""):
+			reason = "unsigned checkpoints prevent legacy receipt and operational-log witnesses"
 		}
 		if reason != "" {
 			*warnings = append(*warnings, Warning{Field: "flight_recorder.witness_key_path", Message: "Automatic receipt witness unavailable: " + reason})
+		} else if fr.ReceiptFormat == "" && (!fr.SignCheckpoints || fr.SigningKeyPath == "") {
+			*warnings = append(*warnings, Warning{Field: "flight_recorder.witness_key_path", Message: "Automatic witness caveat: unsigned checkpoints prevent operational-log witnesses and, when legacy receipts are active, receipt witnesses"})
 		}
-		if reason == "" && !fr.SignCheckpoints {
+		if reason == "" && !fr.SignCheckpoints && fr.ReceiptFormat == ReceiptFormatV3 {
 			// v3 receipts get a witness either way, but the operational log beside
 			// them only gets one from a signed checkpoint.
 			*warnings = append(*warnings, Warning{Field: "flight_recorder.sign_checkpoints", Message: "The operational log gets no witness while sign_checkpoints is false, so evidence witness verify --directory will fail"})

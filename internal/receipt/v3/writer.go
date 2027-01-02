@@ -479,6 +479,7 @@ func (w *StreamWriter) publishOpen(ctx context.Context) error {
 	tip := Position{Record: record}
 	w.active = writerStream{id: stream, confirmed: tip, appended: tip, file: file, bytes: len(line)}
 	w.previous = nil
+	w.witnessPrefix()
 	return nil
 }
 

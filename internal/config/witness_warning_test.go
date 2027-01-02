@@ -16,7 +16,8 @@ func TestWitnessKeyWarnings(t *testing.T) {
 		{name: "v3 with signed checkpoints", format: ReceiptFormatV3, sign: true},
 		{name: "v3 without signed checkpoints", format: ReceiptFormatV3, field: "flight_recorder.sign_checkpoints", want: "operational log gets no witness"},
 		{name: "legacy with signed checkpoints", format: ReceiptFormatLegacy, sign: true},
-		{name: "legacy without signed checkpoints", format: ReceiptFormatLegacy, field: "flight_recorder.witness_key_path", want: "unsigned checkpoints prevent operational-log witnesses and, for legacy receipts, receipt witnesses"},
+		{name: "legacy without signed checkpoints", format: ReceiptFormatLegacy, field: "flight_recorder.witness_key_path", want: "Automatic receipt witness unavailable: unsigned checkpoints prevent legacy receipt and operational-log witnesses"},
+		{name: "omitted format without signed checkpoints", format: "", field: "flight_recorder.witness_key_path", want: "Automatic witness caveat: unsigned checkpoints prevent operational-log witnesses and, when legacy receipts are active, receipt witnesses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Defaults()
