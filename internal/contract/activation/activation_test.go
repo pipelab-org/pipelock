@@ -93,8 +93,42 @@ func TestProductionPolicyRequiresThreeActivationAuthorities(t *testing.T) {
 	}
 }
 
+func TestValidateRosterPartnerAliases(t *testing.T) {
+	alice := rosterKey(newSigner(t, "act-alice"), "alice", signing.PurposeContractActivationSigning)
+	alice.MLDSAPublicKeyHex = "fixture-partner"
+	alias := alice
+	alias.KeyID = "act-alias"
+	alias.Principal = "other-operator"
+	alias.MLDSAPublicKeyHex = ""
+	roster := loadedRoster(alice, alias)
+	if err := validateRosterPartnerAliases(roster.Body); err == nil {
+		t.Fatal("unpaired alias bypasses the pinned approval policy")
+	}
+	roster.Body.Keys[1].Status = contract.KeyStatusRevoked
+	if err := validateRosterPartnerAliases(roster.Body); err != nil {
+		t.Fatalf("revoked alias prevented checking the roster: %v", err)
+	}
+}
+
+func TestDistinctAuthoritiesTransitiveOrderIndependent(t *testing.T) {
+	a := contract.KeyInfo{KeyID: "k1", Principal: "alice", PublicKeyHex: "aaaa", MLDSAPublicKeyHex: "1111"}
+	b := contract.KeyInfo{KeyID: "k2", Principal: "bob", PublicKeyHex: "bbbb", MLDSAPublicKeyHex: "1111"}
+	c := contract.KeyInfo{KeyID: "k3", Principal: "carol", PublicKeyHex: "BBBB", MLDSAPublicKeyHex: "3333"}
+	d := contract.KeyInfo{KeyID: "k4", Principal: "dave", PublicKeyHex: "dddd", MLDSAPublicKeyHex: "4444"}
+	for _, order := range [][]contract.KeyInfo{
+		{a, b, c, d},
+		{c, a, b, d},
+		{d, c, b, a},
+		{a, c, d, b},
+	} {
+		if got := DistinctAuthorities(order); got != 2 {
+			t.Fatalf("DistinctAuthorities(%v) = %d, want 2", order, got)
+		}
+	}
+}
+
 func TestValidateManifestDualControlRejectsSingleSignerInProduction(t *testing.T) {
-	if err := ValidateManifestDualControl(nil, nil, fixedNow, Policy{}); !errors.Is(err, ErrRosterRequired) {
+	if err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{}, nil, fixedNow, Policy{}); !errors.Is(err, ErrRosterRequired) {
 		t.Fatalf("nil roster err = %v, want ErrRosterRequired", err)
 	}
 
@@ -107,7 +141,7 @@ func TestValidateManifestDualControlRejectsSingleSignerInProduction(t *testing.T
 		rosterKey(carol, "carol", signing.PurposeContractActivationSigning),
 	)
 	one := []contract.ManifestSignature{manifestSig("act-alice", "alice")}
-	err := ValidateManifestDualControl(one, roster, fixedNow, Policy{Production: true})
+	err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{Signatures: one}, roster, fixedNow, Policy{Production: true})
 	if !errors.Is(err, ErrDualControl) {
 		t.Fatalf("ValidateManifestDualControl single err = %v, want ErrDualControl", err)
 	}
@@ -116,7 +150,7 @@ func TestValidateManifestDualControlRejectsSingleSignerInProduction(t *testing.T
 		manifestSig("act-alice", "alice"),
 		manifestSig("act-bob", "bob"),
 	}
-	if err := ValidateManifestDualControl(two, roster, fixedNow, Policy{Production: true}); err != nil {
+	if err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{Signatures: two}, roster, fixedNow, Policy{Production: true}); err != nil {
 		t.Fatalf("ValidateManifestDualControl two signers: %v", err)
 	}
 }
@@ -124,7 +158,7 @@ func TestValidateManifestDualControlRejectsSingleSignerInProduction(t *testing.T
 func TestValidateManifestDualControlReturnsProductionPoolError(t *testing.T) {
 	alice := newSigner(t, "act-alice")
 	roster := loadedRoster(rosterKey(alice, "alice", signing.PurposeContractActivationSigning))
-	err := ValidateManifestDualControl([]contract.ManifestSignature{manifestSig("act-alice", "alice")}, roster, fixedNow, Policy{Production: true})
+	err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{Signatures: []contract.ManifestSignature{manifestSig("act-alice", "alice")}}, roster, fixedNow, Policy{Production: true})
 	if !errors.Is(err, ErrProductionAuthorityPool) {
 		t.Fatalf("ValidateManifestDualControl err = %v, want ErrProductionAuthorityPool", err)
 	}
@@ -143,7 +177,7 @@ func TestValidateManifestDualControlDedupesPrincipals(t *testing.T) {
 		manifestSig("act-alice-a", "alice"),
 		manifestSig("act-alice-b", "alice"),
 	}
-	err := ValidateManifestDualControl(sigs, roster, fixedNow, Policy{RequiredSignatures: 2})
+	err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{Signatures: sigs}, roster, fixedNow, Policy{RequiredSignatures: 2})
 	if !errors.Is(err, ErrDualControl) {
 		t.Fatalf("ValidateManifestDualControl duplicate principal err = %v, want ErrDualControl", err)
 	}
@@ -167,7 +201,7 @@ func TestValidateManifestDualControlSkipsInvalidClaims(t *testing.T) {
 		{KeyID: "act-bob", Principal: "bob", KeyPurpose: signing.PurposeReceiptSigning.String()},
 		manifestSig("act-bob", "bob"),
 	}
-	err := ValidateManifestDualControl(sigs, roster, fixedNow, Policy{RequiredSignatures: 2})
+	err := ValidateManifestDualControl(contract.ActiveManifestEnvelope{Signatures: sigs}, roster, fixedNow, Policy{RequiredSignatures: 2})
 	if err != nil {
 		t.Fatalf("ValidateManifestDualControl with invalid claims plus two valid signers: %v", err)
 	}

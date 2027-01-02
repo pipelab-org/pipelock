@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -195,6 +196,9 @@ func verifyTombstoneSignature(env contract.TombstoneEnvelope, opts Options) erro
 	}
 	if !contract.VerifyEd25519PureEdDSA(pub, preimage, sigBytes) {
 		return fmt.Errorf("%w: key_id=%q", ErrTombstoneSignature, env.Body.SignerKeyID)
+	}
+	if err := activation.VerifyPartner(activation.DomainTombstone, key, preimage, env.MLDSASignature); err != nil {
+		return fmt.Errorf("%w: %w", ErrTombstoneSignature, err)
 	}
 	return nil
 }

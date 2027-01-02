@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -40,10 +41,12 @@ type includeSpec struct {
 	Purpose string
 	Status  string
 	Role    string
+	MLDSA   string
 }
 
 func rosterBuildCmd() *cobra.Command {
 	var rootPath string
+	var rootPartnerPath string
 	var includes []string
 	var dataClass string
 	var schemaVersion int
@@ -68,6 +71,7 @@ repeatable and accepts comma-separated key=value pairs:
   purpose=<purpose>    required, one of the recognised wire purposes
   status=<status>      optional, default active. One of: active, revoked
   role=<text>          optional, operator-facing principal label
+  mldsa=<hex>          optional, ML-DSA partner public key. Requires --mldsa-root-key.
 
 The roster's root entry is auto-included from --root; do not pass an
 --include for the root.
@@ -93,7 +97,7 @@ Examples:
 			// root private key and the command still prints a success summary,
 			// including the fingerprint of the key it just destroyed.
 			if err := cliutil.RefuseOutputAliases(
-				map[string]string{"the roster root key": rootPath},
+				map[string]string{"the roster root key": rootPath, "the ML-DSA roster root key": rootPartnerPath},
 				map[string]string{"--out": cleanOut},
 			); err != nil {
 				return err
@@ -123,6 +127,17 @@ Examples:
 				return fmt.Errorf("load root key: %w", err)
 			}
 
+			defer clear(rootPriv)
+			var rootPartner *pqsig.PrivateKey
+			var rootPartnerHex string
+			if rootPartnerPath != "" {
+				rootPartner, err = pqsig.LoadKeyFile(rootPartnerPath, string(domsigning.PurposeRosterRoot))
+				if err != nil {
+					return fmt.Errorf("--mldsa-root-key: %w", err)
+				}
+				rootPartnerHex = pqsig.EncodePublicKey(rootPartner.PublicKey())
+			}
+
 			specs, err := parseIncludeSpecs(includes)
 			if err != nil {
 				return err
@@ -134,13 +149,14 @@ Examples:
 
 			keys := make([]contract.KeyInfo, 0, len(specs)+1)
 			keys = append(keys, contract.KeyInfo{
-				KeyID:        rootFile.KeyID,
-				KeyPurpose:   string(domsigning.PurposeRosterRoot),
-				PublicKeyHex: hex.EncodeToString(rootPub),
-				ValidFrom:    now,
-				ValidUntil:   nil,
-				Status:       contract.KeyStatusRoot,
-				Principal:    "root",
+				KeyID:             rootFile.KeyID,
+				KeyPurpose:        string(domsigning.PurposeRosterRoot),
+				PublicKeyHex:      hex.EncodeToString(rootPub),
+				MLDSAPublicKeyHex: rootPartnerHex,
+				ValidFrom:         now,
+				ValidUntil:        nil,
+				Status:            contract.KeyStatusRoot,
+				Principal:         "root",
 			})
 
 			for _, spec := range specs {
@@ -178,14 +194,26 @@ Examples:
 					return fmt.Errorf("--include id=%q: unknown status %q (allowed: active, revoked)", spec.ID, status)
 				}
 
+				if spec.MLDSA != "" {
+					if rootPartner == nil {
+						return fmt.Errorf("--include id=%q: ML-DSA partner requires --mldsa-root-key", spec.ID)
+					}
+					partner, err := pqsig.ParsePublicKey(spec.MLDSA)
+					if err != nil {
+						return fmt.Errorf("--include id=%q ML-DSA partner: %w", spec.ID, err)
+					}
+					spec.MLDSA = pqsig.EncodePublicKey(partner)
+				}
+
 				keys = append(keys, contract.KeyInfo{
-					KeyID:        spec.ID,
-					KeyPurpose:   spec.Purpose,
-					PublicKeyHex: hex.EncodeToString(pubBytes),
-					ValidFrom:    now,
-					ValidUntil:   nil,
-					Status:       status,
-					Principal:    spec.Role,
+					KeyID:             spec.ID,
+					KeyPurpose:        spec.Purpose,
+					PublicKeyHex:      hex.EncodeToString(pubBytes),
+					MLDSAPublicKeyHex: spec.MLDSA,
+					ValidFrom:         now,
+					ValidUntil:        nil,
+					Status:            status,
+					Principal:         spec.Role,
 				})
 			}
 
@@ -198,6 +226,9 @@ Examples:
 			if err := body.Validate(); err != nil {
 				return fmt.Errorf("roster body validation: %w", err)
 			}
+			if err := domsigning.ValidateRosterPartnerAliases(body); err != nil {
+				return fmt.Errorf("roster body validation: %w", err)
+			}
 
 			preimage, err := body.SignablePreimage()
 			if err != nil {
@@ -207,6 +238,13 @@ Examples:
 			envelope := contract.RosterEnvelope{
 				Body:      body,
 				Signature: "ed25519:" + hex.EncodeToString(sig),
+			}
+
+			if rootPartner != nil {
+				envelope.MLDSASignature, err = domsigning.DomainKeyRoster.Sign(rootPartner, preimage)
+				if err != nil {
+					return err
+				}
 			}
 
 			data, err := json.MarshalIndent(envelope, "", "  ")
@@ -227,6 +265,9 @@ Examples:
 			_, _ = fmt.Fprintf(out, "  keys:                %d\n", len(keys))
 			_, _ = fmt.Fprintf(out, "  root_signed_by:      %s\n", rootFile.KeyID)
 			_, _ = fmt.Fprintf(out, "  root_fingerprint:    %s\n", fp)
+			if rootPartnerHex != "" {
+				_, _ = fmt.Fprintf(out, "  mldsa_root_public_key: %s\n", rootPartnerHex)
+			}
 			_, _ = fmt.Fprintf(out, "  data_class_root:     %s\n", dataClass)
 			_, _ = fmt.Fprintf(out, "  out:                 %s\n", cleanOut)
 			return nil
@@ -234,7 +275,8 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&rootPath, "root", "", "path to root key JSON file (output of 'pipelock signing key generate --purpose roster-root')")
-	cmd.Flags().StringArrayVar(&includes, "include", nil, "include entry as id=ID,key=PATH,purpose=PURPOSE[,status=STATUS][,role=ROLE]; repeatable")
+	cmd.Flags().StringVar(&rootPartnerPath, "mldsa-root-key", "", "path to a roster-root ML-DSA partner key file")
+	cmd.Flags().StringArrayVar(&includes, "include", nil, "include entry as id=ID,key=PATH,purpose=PURPOSE[,status=STATUS][,role=ROLE][,mldsa=HEX]; repeatable")
 	cmd.Flags().StringVar(&dataClass, "data-class", rosterDefaultDataClass, "data_class_root for the roster body (public, internal, or sensitive)")
 	cmd.Flags().IntVar(&schemaVersion, "schema-version", rosterBuildSchemaVersion, "key_roster schema_version")
 	cmd.Flags().StringVar(&outPath, "out", "", "absolute output path for the signed roster JSON")
@@ -297,8 +339,13 @@ func parseIncludeSpec(entry string) (includeSpec, error) {
 			spec.Status = v
 		case "role":
 			spec.Role = v
+		case "mldsa":
+			if v == "" {
+				return includeSpec{}, errors.New("mldsa= requires a public key in hex")
+			}
+			spec.MLDSA = v
 		default:
-			return includeSpec{}, fmt.Errorf("unknown key %q (allowed: id, key, purpose, status, role)", k)
+			return includeSpec{}, fmt.Errorf("unknown key %q (allowed: id, key, purpose, status, role, mldsa)", k)
 		}
 	}
 	if spec.ID == "" {

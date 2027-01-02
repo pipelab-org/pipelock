@@ -225,3 +225,41 @@ func TestProxyContractWatcher_FailedStartIsRetried(t *testing.T) {
 	}
 	t.Cleanup(p.stopContractWatcher)
 }
+
+// When a retained loader's watcher exits while the loader itself stays active
+// across a reload, syncing the watcher must re-arm it so future promotions apply.
+func TestProxyContractWatcher_RearmsRetainedLoaderAfterExit(t *testing.T) {
+	h := newContractWatchHarness(t)
+	p := newTestProxyWithConfig(t, h.cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p.startContractWatcher(ctx)
+	t.Cleanup(p.stopContractWatcher)
+
+	loader := p.currentContractLoader()
+	if loader == nil || !loader.Watching() {
+		t.Fatal("expected active contract watcher on initial loader")
+	}
+
+	// Simulate the watcher goroutine exiting while the proxy still holds the
+	// same loader instance.
+	p.contractWatch.mu.Lock()
+	stop := p.contractWatch.stop
+	p.contractWatch.mu.Unlock()
+	if stop == nil {
+		t.Fatal("expected non-nil watcher stop func")
+	}
+	stop()
+	testwait.For(t, contractWatchTimeout, func() bool { return !loader.Watching() }, "stopped watcher to clear watching state")
+
+	p.syncContractWatcher()
+	if !loader.Watching() {
+		t.Fatal("retained loader watcher was not re-armed by syncContractWatcher")
+	}
+	if got := p.contractWatch.started.Load(); got != 2 {
+		t.Fatalf("watchers started = %d, want 2 after re-arm", got)
+	}
+
+	h.promote(t, 2, loader.Current().ManifestHash())
+	waitContractGeneration(t, p, 2)
+}

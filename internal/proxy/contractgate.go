@@ -144,9 +144,11 @@ func buildContractLoader(cfg *config.Config) (*contractruntime.Loader, error) {
 		return nil, nil
 	}
 	loader, err := contractruntime.NewLoader(contractruntime.LoaderOptions{
-		StoreDir:              cfg.LearnLock.StoreDir,
-		RosterPath:            cfg.LearnLock.RosterPath,
-		PinnedRootFingerprint: cfg.LearnLock.PinnedRootFingerprint,
+		StoreDir:                 cfg.LearnLock.StoreDir,
+		RosterPath:               cfg.LearnLock.RosterPath,
+		PinnedRootFingerprint:    cfg.LearnLock.PinnedRootFingerprint,
+		PinnedRootMLDSAPublicKey: cfg.LearnLock.PinnedRootMLDSAPublicKey,
+		LegacyManifestHash:       cfg.LearnLock.LegacyManifestHash,
 		Environment: contract.Environment{
 			ID:           cfg.LearnLock.Environment.ID,
 			Tenant:       cfg.LearnLock.Environment.Tenant,
@@ -193,7 +195,7 @@ func (p *Proxy) syncContractWatcher() {
 		return
 	}
 	loader := p.currentContractLoader()
-	if loader == st.loader {
+	if loader == st.loader && (loader == nil || loader.Watching()) {
 		return
 	}
 	if st.stop != nil {

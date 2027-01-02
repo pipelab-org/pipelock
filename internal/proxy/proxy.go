@@ -2837,6 +2837,17 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 		return false
 	}
 
+	// A running dual-roster loader keeps its startup trust and generation.
+	// Reopening the roster on an unrelated reload could restore older signed
+	// roster entries that did not yet require partner proofs.
+	dualLock := oldCfg.LearnLock.Enabled && oldCfg.LearnLock.PinnedRootMLDSAPublicKey != ""
+	nextDualLock := cfg.LearnLock.Enabled && cfg.LearnLock.PinnedRootMLDSAPublicKey != ""
+	if (dualLock || nextDualLock) && oldCfg.LearnLock != cfg.LearnLock {
+		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("learn_lock ML-DSA trust changes require restart, keeping old config"))
+		sc.Close()
+		return false
+	}
+
 	// Build new edition BEFORE swapping config/scanner.
 	// If this fails, keep all existing state unchanged (fail-safe).
 	oldSnap := p.editionPtr.Load()
@@ -2904,7 +2915,11 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 			p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("close unpublished native AEL emitter: %w", err))
 		}
 	}()
-	contractLoader, contractErr := buildContractLoader(cfg)
+	contractLoader := p.currentContractLoader()
+	var contractErr error
+	if !dualLock || contractLoader == nil {
+		contractLoader, contractErr = buildContractLoader(cfg)
+	}
 	if contractErr != nil {
 		p.logger.LogError(audit.NewMethodLogContext("RELOAD"),
 			fmt.Errorf("contract loader reload failed, keeping old config: %w", contractErr))

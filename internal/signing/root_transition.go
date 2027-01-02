@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // rootTransitionSchemaVersion is the expected schema version for root
@@ -72,20 +73,31 @@ var (
 
 // RootTransitionBody is the typed signable body of a root rotation document.
 type RootTransitionBody struct {
-	SchemaVersion  int      `json:"schema_version"`
-	RootKind       RootKind `json:"root_kind"`
-	OldFingerprint string   `json:"old_fingerprint"`
-	NewFingerprint string   `json:"new_fingerprint"`
-	EffectiveAt    string   `json:"effective_at"`
-	Reason         string   `json:"reason"`
+	SchemaVersion        int      `json:"schema_version"`
+	RootKind             RootKind `json:"root_kind"`
+	OldFingerprint       string   `json:"old_fingerprint"`
+	NewFingerprint       string   `json:"new_fingerprint"`
+	NewMLDSAPublicKeyHex string   `json:"new_mldsa_public_key_hex,omitempty"`
+	EffectiveAt          string   `json:"effective_at"`
+	Reason               string   `json:"reason"`
 }
 
 // RootTransitionEnvelope is the on-disk wire format with TWO detached
 // signatures: one from the OLD root, one from the NEW root.
 type RootTransitionEnvelope struct {
-	Body         RootTransitionBody `json:"body"`
-	OldSignature string             `json:"old_signature"`
-	NewSignature string             `json:"new_signature"`
+	Body              RootTransitionBody `json:"body"`
+	OldSignature      string             `json:"old_signature"`
+	NewSignature      string             `json:"new_signature"`
+	OldMLDSASignature string             `json:"old_mldsa_signature,omitempty"`
+	NewMLDSASignature string             `json:"new_mldsa_signature,omitempty"`
+}
+
+// RootTransitionPins independently identifies the currently trusted root and
+// the replacement ML-DSA key. The old key also signs the replacement key.
+type RootTransitionPins struct {
+	OldFingerprint string
+	OldMLDSAPin    string
+	NewMLDSAPin    string
 }
 
 // LoadedRootTransition is a verified root transition bound to both the old
@@ -144,6 +156,9 @@ func (b RootTransitionBody) Validate() error {
 	if b.Reason == "" {
 		return ErrRootTransitionReasonRequired
 	}
+	if _, err := pqsig.ParseOptionalPublicKey(b.NewMLDSAPublicKeyHex); err != nil {
+		return fmt.Errorf("%w: new_mldsa_public_key_hex: %w", ErrRootTransitionInvalid, err)
+	}
 	return nil
 }
 
@@ -169,6 +184,12 @@ func LoadRootTransition(
 	oldPubKey, newPubKey []byte,
 	pinnedOldFingerprint string,
 ) (*LoadedRootTransition, error) {
+	return LoadRootTransitionWithPins(path, oldPubKey, newPubKey, RootTransitionPins{OldFingerprint: pinnedOldFingerprint})
+}
+
+// LoadRootTransitionWithPins checks both roots and prevents moving from a
+// pinned partner to a classical-only successor.
+func LoadRootTransitionWithPins(path string, oldPubKey, newPubKey []byte, pins RootTransitionPins) (*LoadedRootTransition, error) {
 	// Step 1: Read file from disk.
 	cleanPath := filepath.Clean(path)
 	raw, err := os.ReadFile(cleanPath)
@@ -218,9 +239,9 @@ func LoadRootTransition(
 	}
 
 	// Step 7: If an operator pin is supplied, verify body.old_fingerprint matches it.
-	if pinnedOldFingerprint != "" && envelope.Body.OldFingerprint != pinnedOldFingerprint {
+	if pins.OldFingerprint != "" && envelope.Body.OldFingerprint != pins.OldFingerprint {
 		return nil, fmt.Errorf("%w: body=%s, pinned=%s",
-			ErrRootTransitionPinMismatch, envelope.Body.OldFingerprint, pinnedOldFingerprint)
+			ErrRootTransitionPinMismatch, envelope.Body.OldFingerprint, pins.OldFingerprint)
 	}
 
 	// Step 8: Validate old_signature format.
@@ -249,6 +270,35 @@ func LoadRootTransition(
 	// Step 12: Verify new signature.
 	if !contract.VerifyEd25519PureEdDSA(newPubKey, preimage, newSigBytes) {
 		return nil, fmt.Errorf("%w", ErrRootTransitionNewSignatureInvalid)
+	}
+
+	oldPartner, err := pqsig.ParseOptionalPublicKey(pins.OldMLDSAPin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: old ML-DSA pin: %w", ErrRootTransitionPinMismatch, err)
+	}
+	newPartner, err := pqsig.ParseOptionalPublicKey(pins.NewMLDSAPin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: new ML-DSA pin: %w", ErrRootTransitionPinMismatch, err)
+	}
+	if oldPartner != nil && (pins.OldFingerprint == "" || newPartner == nil) {
+		return nil, fmt.Errorf("%w: a pinned old ML-DSA key requires the old Ed25519 and new ML-DSA pins", ErrRootTransitionPinMismatch)
+	}
+	if oldPartner != nil && pqsig.KeyID(oldPartner) == pqsig.KeyID(newPartner) {
+		return nil, fmt.Errorf("%w: old and new ML-DSA root keys must differ", ErrRootTransitionIdentityRotation)
+	}
+	bodyNewPartner, err := pqsig.ParseOptionalPublicKey(envelope.Body.NewMLDSAPublicKeyHex)
+	if err != nil {
+		return nil, fmt.Errorf("%w: replacement ML-DSA key: %w", ErrRootTransitionNewFingerprintMismatch, err)
+	}
+	if (newPartner == nil && bodyNewPartner != nil) ||
+		(newPartner != nil && (bodyNewPartner == nil || !bodyNewPartner.Equal(newPartner))) {
+		return nil, fmt.Errorf("%w: replacement ML-DSA key does not match the pin", ErrRootTransitionNewFingerprintMismatch)
+	}
+	if err := verifyRootPartner(DomainRootTransition, oldPartner, preimage, envelope.OldMLDSASignature); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRootTransitionOldSignatureInvalid, err)
+	}
+	if err := verifyRootPartner(DomainRootTransition, newPartner, preimage, envelope.NewMLDSASignature); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRootTransitionNewSignatureInvalid, err)
 	}
 
 	return &LoadedRootTransition{

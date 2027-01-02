@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
+	contractstore "github.com/luckyPipewrench/pipelock/internal/contract/store"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -1174,5 +1176,52 @@ func TestMCPContractLoaderFromConfigWatchAppliesPromotion(t *testing.T) {
 	}, "corrupt manifest to be reported")
 	if loader.Current() != applied {
 		t.Fatal("corrupt manifest changed the enforced contract")
+	}
+}
+
+func TestMCPContractLoaderMLDSACutover(t *testing.T) {
+	cfg, classical := mcpLiveLockConfigWithFixture(t)
+	opts := contractruntimetest.ActiveStoreOptions{
+		Agent: mcpLiveLockAgent, Rules: []contract.Rule{mcpToolRule("allow-tool", nil)},
+		Generation: 1, PriorHash: "sha256:genesis", Environment: contractruntimetest.Env(),
+	}
+	contractruntimetest.WriteSignedActiveStore(t, classical, cfg.LearnLock.StoreDir, opts)
+	old, err := NewContractLoaderFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dual := classical.WithMLDSA(t)
+	cfg.LearnLock.RosterPath = dual.RosterPath()
+	cfg.LearnLock.PinnedRootMLDSAPublicKey = dual.MLDSARootPin()
+	if _, err := NewContractLoaderFromConfig(cfg); !errors.Is(err, contractstore.ErrSignature) {
+		t.Fatalf("MCP startup silently accepted unpinned classical history: %v", err)
+	}
+	cfg.LearnLock.LegacyManifestHash = old.Current().ManifestHash()
+	loader, err := NewContractLoaderFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Generation = 2
+	opts.PriorHash = cfg.LearnLock.LegacyManifestHash
+	opts.OmitMLDSAProof = true
+	contractruntimetest.WriteSignedActiveStore(t, dual, cfg.LearnLock.StoreDir, opts)
+	if err := loader.Reload(); !errors.Is(err, contractstore.ErrSignature) || loader.Current().Generation() != 1 {
+		t.Fatalf("MCP accepted a new approval without a partner proof: %v", err)
+	}
+	opts.OmitMLDSAProof = false
+	contractruntimetest.WriteSignedActiveStore(t, dual, cfg.LearnLock.StoreDir, opts)
+	if err := loader.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewContractLoaderFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := ParseMCPFrame([]byte(mcpToolCall(mcpAllowedTool, "")))
+	gate, err := evaluateMCPToolGate(frame, config.ActionAllow, false, MCPProxyOpts{
+		ContractLoader: restarted, ContractAgent: mcpLiveLockAgent, ContractServer: mcpLiveLockServer,
+	})
+	if err != nil || gate.Verdict != config.ActionAllow || gate.ContractGeneration != 2 {
+		t.Fatalf("MCP gate did not enforce the dual-signed generation after restart: %+v, %v", gate, err)
 	}
 }

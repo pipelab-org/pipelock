@@ -4858,3 +4858,70 @@ func wordingServerOpts(t *testing.T) func(*ServerOpts) {
 	path := writeServerTestConfig(t, "api_allowlist: [api.vendor.example]\nprompt_injection_detection:\n  enabled: true\n")
 	return func(o *ServerOpts) { o.ConfigFile = path }
 }
+
+func TestServer_Reload_PreservesLearnLockMLDSARootPin(t *testing.T) {
+	for _, initiallyDual := range []bool{false, true} {
+		name := "add pin"
+		if initiallyDual {
+			name = "remove pin"
+		}
+		t.Run(name, func(t *testing.T) {
+			classical := contractruntimetest.NewFixture(t)
+			dual := classical.WithMLDSA(t)
+			start, attempted := classical, dual
+			if initiallyDual {
+				start, attempted = dual, classical
+			}
+			storeDir := t.TempDir()
+			env := contractruntimetest.Env()
+			contractruntimetest.WriteSignedActiveStore(t, start, storeDir, contractruntimetest.ActiveStoreOptions{
+				Generation: 1, PriorHash: "sha256:genesis", Environment: env,
+				Rules: []contract.Rule{contractruntimetest.HTTPEnforceRule("allow-api", "api.vendor.example", "/v1/chat", http.MethodPost)},
+			})
+			path := writeServerTestConfig(t, strings.Join([]string{
+				"mode: balanced",
+				"learn_lock:",
+				"  enabled: true",
+				"  mode: live",
+				"  store_dir: " + strconv.Quote(storeDir),
+				"  roster_path: " + strconv.Quote(start.RosterPath()),
+				"  pinned_root_fingerprint: " + strconv.Quote(start.RootFingerprint()),
+				"  pinned_root_mldsa_public_key: " + strconv.Quote(start.MLDSARootPin()),
+				"  environment: {id: prod, tenant: '', deployment_id: ''}",
+				"",
+			}, "\n"))
+			s, logs := newTestServer(t, func(opts *ServerOpts) { opts.ConfigFile = path })
+			cfg := s.proxy.CurrentConfig().Clone()
+			original := cfg.LearnLock
+			cfg.LearnLock.RosterPath = attempted.RosterPath()
+			cfg.LearnLock.PinnedRootMLDSAPublicKey = attempted.MLDSARootPin()
+			s.lastReloadAt = time.Time{}
+			if err := s.Reload(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.proxy.CurrentConfig().LearnLock; got != original {
+				t.Fatal("reload changed the running contract trust")
+			}
+			if !strings.Contains(logs.String(), "learn_lock ML-DSA roster root pin change ignored") {
+				t.Fatal("reload did not warn about the ignored pin change")
+			}
+			if initiallyDual {
+				oldRoster, err := os.ReadFile(classical.RosterPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dual.RosterPath(), oldRoster, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				unrelated := s.proxy.CurrentConfig().Clone()
+				unrelated.Logging.IncludeAllowed = !unrelated.Logging.IncludeAllowed
+				s.lastReloadAt = time.Time{}
+				if err := s.Reload(unrelated); err != nil {
+					t.Fatalf("unrelated reload reopened the running dual roster: %v", err)
+				}
+			}
+			assertLearnLockVerdict(t, s, "https://api.vendor.example/v1/chat", config.ActionAllow)
+			assertLearnLockVerdict(t, s, "https://other.vendor.example/v1/chat", config.ActionBlock)
+		})
+	}
+}

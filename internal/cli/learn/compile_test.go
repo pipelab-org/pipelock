@@ -809,3 +809,16 @@ func compileJSONLines(t *testing.T, entries ...recorder.Entry) string {
 	}
 	return buf.String()
 }
+
+func TestOutputsNeverReplaceAnMLDSAKey(t *testing.T) {
+	dir := t.TempDir()
+	ks := signing.NewKeystore(dir)
+	if _, err := ks.GenerateAgentWithPartner("operator"); err != nil {
+		t.Fatal(err)
+	}
+	err := refuseOutputsOverKeystoreKeys(dir, map[string]string{"the signing key": "operator"},
+		map[string]string{"--out": ks.PartnerPrivateKeyPath("operator")})
+	if err == nil || !strings.Contains(err.Error(), "ML-DSA") {
+		t.Fatalf("error = %v, want a refusal naming the ML-DSA key", err)
+	}
+}

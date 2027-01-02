@@ -1201,6 +1201,17 @@ func (c *Config) validateLearnLock() error {
 	if err := validateLockRootFingerprint(l.PinnedRootFingerprint); err != nil {
 		return err
 	}
+	if _, err := pqsig.ParseOptionalPublicKey(l.PinnedRootMLDSAPublicKey); err != nil {
+		return fmt.Errorf("learn_lock.pinned_root_mldsa_public_key: %w", err)
+	}
+	if l.LegacyManifestHash != "" {
+		if l.PinnedRootMLDSAPublicKey == "" {
+			return fmt.Errorf("learn_lock.legacy_manifest_hash requires pinned_root_mldsa_public_key")
+		}
+		if err := validateLockRootFingerprint(l.LegacyManifestHash); err != nil {
+			return fmt.Errorf("learn_lock.legacy_manifest_hash must be sha256:<64 lowercase hex>")
+		}
+	}
 	if l.MinimumSignatures < 0 {
 		return fmt.Errorf("learn_lock.minimum_signatures must be >= 0, got %d", l.MinimumSignatures)
 	}

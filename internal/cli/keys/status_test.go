@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -433,4 +434,26 @@ func TestNoPrivateMaterialInJSON(t *testing.T) {
 		t.Errorf("expected public fingerprint %q in output", wantFP)
 	}
 	_ = pub
+}
+
+func TestStatusLearnLockDualRoster(t *testing.T) {
+	fixture := contractruntimetest.NewFixture(t).WithMLDSA(t)
+	cfg := config.Defaults()
+	cfg.LearnLock = config.LearnLock{
+		Enabled: true, RosterPath: fixture.RosterPath(), PinnedRootFingerprint: fixture.RootFingerprint(),
+	}
+	purpose := domsigning.PurposeContractActivationSigning
+	if check := resolvePurpose(cfg, purpose); check.Status != statusFail {
+		t.Fatalf("keys status without an independent ML-DSA root pin = %+v", check)
+	}
+	if check := resolvePurpose(cfg, domsigning.PurposeRosterRoot); check.Status != statusFail || check.Path != fixture.RosterPath() {
+		t.Fatalf("keys status roster root without an independent ML-DSA root pin = %+v", check)
+	}
+	cfg.LearnLock.PinnedRootMLDSAPublicKey = fixture.MLDSARootPin()
+	if check := resolvePurpose(cfg, purpose); check.Status != statusInfo || !strings.Contains(check.Note, "verified against both roots") {
+		t.Fatalf("keys status with both root pins = %+v", check)
+	}
+	if check := resolvePurpose(cfg, domsigning.PurposeRosterRoot); check.Status != statusOK || !strings.Contains(check.Note, "verified against both roots") {
+		t.Fatalf("keys status roster root with both pins = %+v", check)
+	}
 }

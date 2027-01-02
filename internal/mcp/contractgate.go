@@ -53,9 +53,11 @@ func NewContractLoaderFromConfig(cfg *config.Config) (*contractruntime.Loader, e
 		return nil, nil
 	}
 	loader, err := contractruntime.NewLoader(contractruntime.LoaderOptions{
-		StoreDir:              cfg.LearnLock.StoreDir,
-		RosterPath:            cfg.LearnLock.RosterPath,
-		PinnedRootFingerprint: cfg.LearnLock.PinnedRootFingerprint,
+		StoreDir:                 cfg.LearnLock.StoreDir,
+		RosterPath:               cfg.LearnLock.RosterPath,
+		PinnedRootFingerprint:    cfg.LearnLock.PinnedRootFingerprint,
+		PinnedRootMLDSAPublicKey: cfg.LearnLock.PinnedRootMLDSAPublicKey,
+		LegacyManifestHash:       cfg.LearnLock.LegacyManifestHash,
 		Environment: contract.Environment{
 			ID:           cfg.LearnLock.Environment.ID,
 			Tenant:       cfg.LearnLock.Environment.Tenant,

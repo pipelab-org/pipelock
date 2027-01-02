@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/contract/activation"
 	"github.com/luckyPipewrench/pipelock/internal/digestorigin"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -86,6 +87,9 @@ type Options struct {
 	PreviousGeneration uint64
 	MinSignatures      int
 	ReadOnly           bool
+	// LegacyManifestHash is an operator-pinned cutover point in accepted history.
+	LegacyManifestHash string
+	legacyHistory      map[string]struct{}
 	Now                func() time.Time
 }
 
@@ -123,11 +127,29 @@ func (s Store) Reload(opts Options) (State, error) {
 		raw, err := readFile(s.activePath())
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if opts.LegacyManifestHash != "" {
+					return fmt.Errorf("%w: active manifest missing during migration from %s", ErrContractHistory, opts.LegacyManifestHash)
+				}
 				return fmt.Errorf("%w: %w", ErrNoActiveManifest, err)
 			}
 			return fmt.Errorf("%w: read active manifest: %w", ErrDecode, err)
 		}
 		accepted, err := s.ValidateEnvelope(raw, opts)
+		if opts.LegacyManifestHash != "" && opts.PreviousGeneration == 0 && opts.PreviousHash == "" {
+			switch {
+			case canRecoverLegacy(opts, err):
+				state, err = s.recoverLegacyCurrent(raw, opts, true)
+				if err == nil {
+					return nil // Already accepted. Preserve the immutable envelope and journal.
+				}
+			case err == nil:
+				accepted, err = s.validateMigrationStartup(accepted, opts)
+				if err == nil && accepted.ManifestHash == opts.LegacyManifestHash {
+					state = accepted
+					return nil
+				}
+			}
+		}
 		if err != nil {
 			if !opts.ReadOnly {
 				// Audit write failures do not hide the validation failure.
@@ -181,10 +203,10 @@ func (s Store) Reload(opts Options) (State, error) {
 // ValidateEnvelope runs strict decode, signature checks, CAS checks, and
 // contract-history resolution without mutating store files.
 func (s Store) ValidateEnvelope(raw []byte, opts Options) (State, error) {
-	return s.validateEnvelope(raw, opts, true)
+	return s.validateEnvelope(raw, opts, true, false)
 }
 
-func (s Store) validateEnvelope(raw []byte, opts Options, checkTombstones bool) (State, error) {
+func (s Store) validateEnvelope(raw []byte, opts Options, checkTombstones, allowMissingPartner bool) (State, error) {
 	var env contract.ActiveManifestEnvelope
 	if err := contract.DecodeStrictJSON(raw, &env); err != nil {
 		return State{}, fmt.Errorf("%w: active manifest: %w", ErrDecode, err)
@@ -205,7 +227,7 @@ func (s Store) validateEnvelope(raw []byte, opts Options, checkTombstones bool) 
 	if opts.PreviousHash != "" && env.Body.PriorManifestHash != opts.PreviousHash {
 		return State{}, fmt.Errorf("%w: got %q, want %q", ErrPriorManifest, env.Body.PriorManifestHash, opts.PreviousHash)
 	}
-	if err := verifyManifestSignatures(env, opts); err != nil {
+	if err := verifyManifestSignatures(env, opts, allowMissingPartner); err != nil {
 		return State{}, err
 	}
 	contracts, err := s.loadContracts(env.Body.Selectors, opts)
@@ -246,6 +268,10 @@ func (s Store) tombstoneAdoptionCheck(selectors []contract.ManifestSelector, opt
 }
 
 func (s Store) accepted(hash string, opts Options, checkTombstones bool) (State, error) {
+	opts, err := s.withLegacyHistory(opts)
+	if err != nil {
+		return State{}, err
+	}
 	accepted, err := s.loadAcceptedManifestByHash(hash, opts)
 	if err != nil {
 		return State{}, err
@@ -364,6 +390,10 @@ func (s Store) LatestAccepted(opts Options) (State, error) {
 }
 
 func (s Store) latestAccepted(opts Options, checkTombstones bool) (State, error) {
+	opts, err := s.withLegacyHistory(opts)
+	if err != nil {
+		return State{}, err
+	}
 	entries, err := readDir(s.manifestDir())
 	if err != nil {
 		return State{}, fmt.Errorf("read accepted manifests: %w", err)
@@ -448,7 +478,8 @@ func (s Store) loadAcceptedManifestFile(path, filename string, opts Options) (ac
 	if err := verifyEnvironment(env.Body.Environment, opts.Environment); err != nil {
 		return acceptedManifest{}, err
 	}
-	if err := verifyManifestSignatures(env, opts); err != nil {
+	_, allowMissingPartner := opts.legacyHistory[hash]
+	if err := verifyManifestSignatures(env, opts, allowMissingPartner); err != nil {
 		return acceptedManifest{}, err
 	}
 	acceptedPath, err := s.manifestPath(hash)
@@ -570,6 +601,9 @@ func (s Store) currentActiveLocked(opts Options) (State, error) {
 	raw, err := readFile(s.activePath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if opts.LegacyManifestHash != "" {
+				return State{}, fmt.Errorf("%w: active manifest missing during migration from %s", ErrContractHistory, opts.LegacyManifestHash)
+			}
 			return State{}, fmt.Errorf("%w: %w", ErrNoActiveManifest, err)
 		}
 		return State{}, fmt.Errorf("%w: read active manifest: %w", ErrDecode, err)
@@ -577,10 +611,10 @@ func (s Store) currentActiveLocked(opts Options) (State, error) {
 	currentOpts := opts
 	currentOpts.PreviousHash = ""
 	currentOpts.PreviousGeneration = 0
-	return s.validateEnvelope(raw, currentOpts, false)
+	return s.validateCurrentEnvelope(raw, currentOpts, false)
 }
 
-func verifyManifestSignatures(env contract.ActiveManifestEnvelope, opts Options) error {
+func verifyManifestSignatures(env contract.ActiveManifestEnvelope, opts Options, allowMissingPartner bool) error {
 	if opts.Roster == nil {
 		return fmt.Errorf("%w: roster is required", ErrSignature)
 	}
@@ -593,9 +627,8 @@ func verifyManifestSignatures(env contract.ActiveManifestEnvelope, opts Options)
 		return fmt.Errorf("manifest preimage: %w", err)
 	}
 	nowTime := now(opts)
-	seenPrincipals := map[string]struct{}{}
 	seenKeys := map[string]struct{}{}
-	valid := 0
+	var authorities []contract.KeyInfo
 	for _, sig := range env.Signatures {
 		if sig.KeyPurpose != signing.PurposeContractActivationSigning.String() {
 			return fmt.Errorf("%w: key_id=%q purpose=%q", ErrSignature, sig.KeyID, sig.KeyPurpose)
@@ -627,18 +660,18 @@ func verifyManifestSignatures(env contract.ActiveManifestEnvelope, opts Options)
 		if !contract.VerifyEd25519PureEdDSA(pub, preimage, sigBytes) {
 			return fmt.Errorf("%w: key_id=%q", ErrSignature, sig.KeyID)
 		}
-		if _, dup := seenKeys[sig.KeyID]; dup {
-			continue
+		if !allowMissingPartner || sig.MLDSASignature != "" {
+			if err := activation.VerifyPartner(activation.DomainActiveManifest, key, preimage, sig.MLDSASignature); err != nil {
+				return fmt.Errorf("%w: %w", ErrSignature, err)
+			}
 		}
-		principal := key.Principal
-		if _, dup := seenPrincipals[principal]; dup {
-			continue
+		if _, dup := seenKeys[sig.KeyID]; dup && key.MLDSAPublicKeyHex != "" {
+			return fmt.Errorf("%w: duplicate activation signer %q", ErrSignature, sig.KeyID)
 		}
 		seenKeys[sig.KeyID] = struct{}{}
-		seenPrincipals[principal] = struct{}{}
-		valid++
+		authorities = append(authorities, key)
 	}
-	if valid < required {
+	if valid := activation.DistinctAuthorities(authorities); valid < required {
 		return fmt.Errorf("%w: got %d valid distinct signatures, want %d", ErrDualControl, valid, required)
 	}
 	return nil
