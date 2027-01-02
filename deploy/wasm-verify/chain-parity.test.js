@@ -942,6 +942,38 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
     t.diagnostic(`${projections} projections, ${claims} legacy claims, ${ordered} order checks, ${equal}/${projections} full documents equal to Go`);
   });
 
+  test("receipt witness browser export matches the shared vectors", async () => {
+    for (const profile of ["witness-v1", "witness-v2"]) {
+      const dir = path.join(testdata, profile);
+      const request = JSON.parse(readFileSync(path.join(dir, "request.json"), "utf8"));
+      const vectors = JSON.parse(readFileSync(path.join(dir, "expect.json"), "utf8"));
+      for (const vector of vectors) {
+        const entries = vector.inputs.map((name) => [
+          path.basename(name),
+          readFileSync(path.join(dir, name)),
+        ]);
+        const pins = (vector.witness_keys ?? request.witness_keys).map((name) =>
+          readFileSync(path.join(dir, name), "utf8"),
+        );
+        const id = nextID++;
+        const reply = new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+        });
+        worker.postMessage({
+          id,
+          operation: "witness",
+          entries,
+          receiptKey: request.receipt_key,
+          packet: readFileSync(path.join(dir, vector.witness)),
+          pins,
+        });
+        const result = JSON.parse(await reply);
+        assert.equal(result.exit_code, vector.exit_code, JSON.stringify({ profile, vector, result }));
+        assert.equal(result.witness === "verified", vector.exit_code === 0);
+      }
+    }
+  });
+
   test("receipt v3 browser bounds return the registry unsupported result", async () => {
     const maxFiles = 4096;
     const maxBytes = 32 << 20;
@@ -1047,6 +1079,16 @@ async function runWasmWorker() {
   });
   parentPort.on("message", (message) => {
     try {
+      if (message.operation === "witness") {
+        const result = globalThis.pipelockVerifyReceiptWitness(
+          Object.fromEntries(message.entries),
+          message.receiptKey,
+          message.packet,
+          message.pins,
+        );
+        parentPort.postMessage({ id: message.id, result });
+        return;
+      }
       if (message.operation === "v3") {
         const files = Object.fromEntries(message.entries);
         const result = message.output === "claims"

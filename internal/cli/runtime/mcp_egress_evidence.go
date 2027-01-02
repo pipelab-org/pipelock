@@ -188,6 +188,8 @@ func newMCPEgressEvidenceManagerWithRecDir(cfg *config.Config, recPrivKey ed2551
 		fileMode:              cfg.FlightRecorder.FileMode,
 		redact:                cfg.FlightRecorder.Redact,
 		signCheckpoints:       cfg.FlightRecorder.SignCheckpoints,
+		witnessKeyPath:        cfg.FlightRecorder.WitnessKeyPath,
+		checkpointInterval:    cfg.FlightRecorder.CheckpointInterval,
 		maxEntries:            cfg.FlightRecorder.MaxEntriesPerFile,
 		maxDecisions:          egressMaxDecisions,
 		evidenceHealthEnabled: cfg.FlightRecorder.EvidenceHealthEnabled(),
@@ -248,13 +250,16 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		return nil, fmt.Errorf("egress evidence registry: %w", err)
 	}
 	recCfg := recorder.Config{
-		Enabled:           true,
-		Dir:               m.recDir,
-		Redact:            m.redact,
-		SignCheckpoints:   m.signCheckpoints,
-		MaxEntriesPerFile: m.maxEntries,
-		FileMode:          m.fileMode,
-		AppendLockWait:    egressLockWait(cfg.FlightRecorder.RequireReceipts),
+		Enabled:            true,
+		Dir:                m.recDir,
+		Redact:             m.redact,
+		SignCheckpoints:    m.signCheckpoints,
+		CheckpointInterval: m.checkpointInterval,
+		WitnessKeyPath:     m.witnessKeyPath,
+		OnWitnessError:     m.reportWitnessError,
+		MaxEntriesPerFile:  m.maxEntries,
+		FileMode:           m.fileMode,
+		AppendLockWait:     egressLockWait(cfg.FlightRecorder.RequireReceipts),
 	}
 	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
 	if err != nil {

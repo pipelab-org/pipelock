@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
@@ -503,6 +504,9 @@ func (s *ReceiptShardSet) writeTransition(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("publish receipt group transition: %w", err)
 	}
+	if previous.incomplete {
+		s.recorder.SubmitGroupWitness(previous.open.GroupID, hash, evidencewitness.Unsealed)
+	}
 	previous.ceremony = nil
 	return hash, nil
 }
@@ -592,7 +596,11 @@ func (s *ReceiptShardSet) PublishClose() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return PublishReceiptGroupArtifact(s.recorder.Dir(), name, closed)
+	hash, err := PublishReceiptGroupArtifact(s.recorder.Dir(), name, closed)
+	if err == nil {
+		s.recorder.SubmitGroupWitness(s.open.GroupID, hash, evidencewitness.Closed)
+	}
+	return hash, err
 }
 
 // ShardCount returns the immutable number of writers in this group.

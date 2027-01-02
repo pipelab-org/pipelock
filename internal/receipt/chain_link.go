@@ -332,14 +332,15 @@ func syncDir(dir string) error {
 
 // linkRequest carries what publishPredecessorLink needs about the successor.
 type linkRequest struct {
-	dir        string
-	base       string
-	self       string
-	privKey    ed25519.PrivateKey
-	now        time.Time
-	notice     io.Writer
-	signerKeys []string
-	onRecovery func(*RecoverySeal)
+	dir                  string
+	base                 string
+	self                 string
+	privKey              ed25519.PrivateKey
+	now                  time.Time
+	notice               io.Writer
+	signerKeys           []string
+	onRecovery           func(*RecoverySeal)
+	onRecoveryCheckpoint func(recorder.Entry)
 }
 
 type predecessorCandidate struct {

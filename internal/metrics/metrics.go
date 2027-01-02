@@ -180,6 +180,7 @@ type Metrics struct {
 	evidenceLastAnchorTimestamp prometheus.Gauge
 	evidenceAnchoredFinalSeq    prometheus.Gauge
 	evidenceFsyncErrors         *prometheus.CounterVec
+	evidenceWitnessFailures     *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
 	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart

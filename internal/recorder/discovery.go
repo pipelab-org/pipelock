@@ -43,11 +43,17 @@ type EvidenceLocation struct {
 // The mode is a struct so that no constant or literal outside this package can
 // stand in for it: a numeric type would let DiscoverEvidenceLocations(dir, 1)
 // opt in without naming MixedReceiptProfiles.
-type EvidenceReadMode struct{ mixed bool }
+type EvidenceReadMode struct{ mixed, witnesses bool }
 
 // MixedReceiptProfiles is reserved for callers that independently handle
 // receipt profiles in the same directory. It never relaxes a legacy decoder.
 var MixedReceiptProfiles = EvidenceReadMode{mixed: true}
+
+// DiscoverWitnessLocations finds directories containing receipt chains or
+// automatic witness sidecars, using the same secure traversal as other readers.
+func DiscoverWitnessLocations(root string) ([]EvidenceLocation, error) {
+	return DiscoverEvidenceLocations(root, EvidenceReadMode{mixed: true, witnesses: true})
+}
 
 func (mode EvidenceReadMode) allowsMixedReceiptProfiles() bool {
 	return mode.mixed
@@ -56,7 +62,7 @@ func (mode EvidenceReadMode) allowsMixedReceiptProfiles() bool {
 func evidenceReadMode(modes []EvidenceReadMode) EvidenceReadMode {
 	for _, mode := range modes {
 		if mode.mixed {
-			return MixedReceiptProfiles
+			return mode
 		}
 	}
 	return EvidenceReadMode{}
@@ -467,7 +473,10 @@ func inspectEvidenceDirectory(rootFS fs.FS, dir, absoluteDir string, mode Eviden
 			}
 			continue
 		}
-		if _, _, ok := ParseEvidenceFilename(name); ok || isEvidenceRawSidecar(name) {
+		_, _, shard := ParseEvidenceFilename(name)
+		witnessEvidence := mode.witnesses && (evidencename.ClaimsReceiptName(name) ||
+			evidencename.IsReceiptHeadWitness(name) || evidencename.IsReceiptGroupArtifact(name))
+		if shard || isEvidenceRawSidecar(name) || witnessEvidence {
 			hasEvidence = true
 		}
 	}

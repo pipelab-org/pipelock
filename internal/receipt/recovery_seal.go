@@ -201,6 +201,7 @@ type recoveryObservationOptions struct {
 	trusted        []string
 	signaturesOnly bool
 	groupBinding   *ReceiptGroupBinding
+	onCheckpoint   func(recorder.Entry)
 }
 
 func observeRecoveryWithOptions(dir, predecessor, observerKey string, opts recoveryObservationOptions) (RecoverySeal, error) {
@@ -220,6 +221,9 @@ func observeRecoveryWithOptions(dir, predecessor, observerKey string, opts recov
 	s := RecoverySeal{PredecessorSession: predecessor, LastGoodHash: GenesisHash, PredecessorTailHash: GenesisHash, PredecessorSignerKey: observerKey}
 	complete := func(e recorder.Entry) error {
 		s.LastGoodSeq, s.LastGoodHash = e.Sequence, e.Hash
+		if opts.onCheckpoint != nil && e.Type == "checkpoint" {
+			opts.onCheckpoint(e)
+		}
 		if e.Type != recorderEntryType {
 			return nil
 		}
@@ -577,7 +581,12 @@ func checkRecoveryClaims(dir, base string, claims []chainLinkRecord, data map[st
 
 func publishRecoverySeal(req linkRequest, predecessor string) (*RecoverySeal, error) {
 	key := hex.EncodeToString(req.privKey.Public().(ed25519.PublicKey))
-	s, err := observeRecoveryWithOptions(req.dir, predecessor, key, recoveryObservationOptions{trusted: req.signerKeys, signaturesOnly: req.signerKeys == nil})
+	opts := recoveryObservationOptions{trusted: req.signerKeys, signaturesOnly: req.signerKeys == nil}
+	var checkpoint recorder.Entry
+	if req.onRecoveryCheckpoint != nil {
+		opts.onCheckpoint = func(entry recorder.Entry) { checkpoint = entry }
+	}
+	s, err := observeRecoveryWithOptions(req.dir, predecessor, key, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +626,11 @@ func publishRecoverySeal(req linkRequest, predecessor string) (*RecoverySeal, er
 	if err := verifyRecoveryPrefixWithOptions(req.self, entries, req.signerKeys, req.signerKeys == nil); err != nil {
 		return nil, err
 	}
-	return publishRecoverySealObserved(req, predecessor, s)
+	seal, err := publishRecoverySealObserved(req, predecessor, s)
+	if err == nil && req.onRecoveryCheckpoint != nil && checkpoint.Hash != "" {
+		req.onRecoveryCheckpoint(checkpoint)
+	}
+	return seal, err
 }
 
 func publishRecoverySealObserved(req linkRequest, predecessor string, s RecoverySeal) (*RecoverySeal, error) {

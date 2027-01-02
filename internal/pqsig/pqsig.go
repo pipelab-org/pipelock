@@ -313,8 +313,10 @@ func ValidateFile(file []byte) error {
 
 // ValidateLine checks the syntax of one ML-DSA signature line without verifying
 // it. It is for readers that inspect an envelope without trusting its claims.
+// The line must already be canonical: parseFile trims Unicode spaces, vertical
+// tabs and form feeds, and an envelope that relied on that would accept padding.
 func ValidateLine(line string) error {
-	if !strings.HasPrefix(line, Algorithm+":") || strings.ContainsAny(line, " \t\r\n") {
+	if strings.TrimSpace(line) != line || strings.ContainsAny(line, " \t\r\n\v\f") || !strings.HasPrefix(line, Algorithm+":") {
 		return fmt.Errorf("%w: malformed ML-DSA signature line", ErrSignature)
 	}
 	_, err := parseFile([]byte(line))

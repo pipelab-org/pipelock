@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/directorysync"
 	"github.com/luckyPipewrench/pipelock/internal/escrow"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -82,6 +83,8 @@ type Config struct {
 	RetentionDays      int
 	Redact             bool
 	SignCheckpoints    bool
+	WitnessKeyPath     string
+	OnWitnessError     func(error)
 	MaxEntriesPerFile  int
 	FileMode           os.FileMode
 	RawEscrow          bool
@@ -185,6 +188,8 @@ type Recorder struct {
 	escrowPub       *escrow.PublicKey
 	observer        EntryObserver
 	metrics         MetricsSink
+	witness         *evidencewitness.Worker
+	witnessSigner   string
 
 	mu      sync.Mutex
 	groupMu sync.Mutex
@@ -429,6 +434,10 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 		}
 	}
 
+	if cfg.SignCheckpoints && cfg.WitnessKeyPath != "" {
+		r.witnessSigner = evidencewitness.Digest(privKey.Public().(ed25519.PublicKey))
+		r.witness = evidencewitness.Start(cfg.Dir, cfg.WitnessKeyPath, cfg.OnWitnessError)
+	}
 	return r, nil
 }
 
@@ -1321,6 +1330,8 @@ func (r *Recorder) Close() error {
 			r.groupClosing = true
 			r.groupMu.Unlock()
 			r.groupWrites.Wait()
+			// Drain group statements before releasing the writer ceremony.
+			r.witness.Close()
 			r.groupMu.Lock()
 			defer r.groupMu.Unlock()
 			r.closeErr = r.closeGroup()
@@ -1340,9 +1351,20 @@ func (r *Recorder) Close() error {
 	return r.closeErr
 }
 
+// SubmitGroupWitness queues a statement after the receipt group writer has
+// durably published the signed close or recovery transition.
+func (r *Recorder) SubmitGroupWitness(groupID, manifestSHA, state string) {
+	if r == nil || r.witness == nil {
+		return
+	}
+	r.witness.Submit(evidencewitness.Head{
+		Format: evidencewitness.Group, Chain: groupID, Record: "sha256:" + manifestSHA,
+		Signer: r.witnessSigner, State: state,
+	})
+}
+
 func (r *Recorder) close() (retErr error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	r.closed = true
 	defer func() {
@@ -1351,6 +1373,14 @@ func (r *Recorder) close() (retErr error) {
 		if r.durableCond != nil {
 			r.durableCond.Broadcast()
 		}
+		// A new owner may publish later checkpoints under this session name.
+		// Drain before releasing its presence lock, outside the recorder mutex.
+		if r.witness != nil {
+			r.mu.Unlock()
+			r.witness.Close()
+			r.mu.Lock()
+		}
+		defer r.mu.Unlock()
 		if r.runPresence != nil {
 			retErr = errors.Join(retErr, unlockEvidenceFile(r.runPresence), r.runPresence.Close())
 			r.runPresence = nil
@@ -1433,7 +1463,32 @@ func (r *Recorder) checkpointLocked() error {
 	r.sinceCheckpoint = 0
 	r.span.observedBytes = 0
 	r.firstSeqInSpan = r.seq
+	if r.activeGroupState == nil {
+		r.submitWitnessCheckpoint(e)
+	}
 	return nil
+}
+
+// WitnessRecoveredCheckpoint accepts a checkpoint from the verified complete
+// prefix of a published recovery seal. The torn bytes are outside the head.
+func (r *Recorder) WitnessRecoveredCheckpoint(e Entry) {
+	if r.witness == nil || e.Type != checkpointType || EntryVersionHasNamespace(e.Version) {
+		return
+	}
+	if VerifyCheckpoints([]Entry{e}, r.privKey.Public().(ed25519.PublicKey)) == nil {
+		r.submitWitnessCheckpoint(e)
+	}
+}
+
+func (r *Recorder) submitWitnessCheckpoint(e Entry) {
+	if r.witness == nil {
+		return
+	}
+	r.witness.Submit(evidencewitness.Head{
+		Format: evidencewitness.Legacy, Chain: e.SessionID,
+		Sequence: e.Sequence, Record: "sha256:" + e.Hash, Signer: r.witnessSigner,
+		State: evidencewitness.Prefix,
+	})
 }
 
 func (r *Recorder) checkpointEntry(detail CheckpointDetail, prev string, at time.Time) Entry {
@@ -1747,6 +1802,12 @@ func (r *Recorder) resumeSessionLocked(sessionID string) error {
 	r.sessionID = sessionID
 	r.seq = resumedSeq
 	r.prevHash = resumedPrevHash
+	// Position zero covers a session with no entries left. A witness never
+	// covers less than that, so an existing one shows that history was lost.
+	r.witness.Observe(evidencewitness.Head{
+		Format: evidencewitness.Legacy, Chain: wantSession, Sequence: max(resumedSeq, 1) - 1,
+		Record: "sha256:" + resumedPrevHash, Signer: r.witnessSigner, State: evidencewitness.Prefix,
+	})
 	r.sinceCheckpoint = 0
 	r.span.storage.trim(0)
 	r.span = checkpointSpan{}

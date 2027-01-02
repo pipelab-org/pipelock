@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -858,6 +858,14 @@ def verify_paths(
     Input and usage errors raise OSError or ValueError. Evidence failures are
     represented by findings and a verification exit code in the documents.
     """
+    return _verify_paths(paths, options)
+
+
+def _verify_paths(
+    paths: Iterable[str | Path],
+    options: Options | None,
+    inspect: Callable[[Verification], None] | None = None,
+) -> tuple[Document, Document]:
     options = options or Options()
     inputs = [Path(path) for path in paths]
     options.validate(inputs)
@@ -900,5 +908,7 @@ def verify_paths(
             )
         if not files and not v.result["findings"]:
             v.add("NO_EVIDENCE")
-    _finish(v.result, options)
+        _finish(v.result, options)
+        if inspect is not None:
+            inspect(v)
     return v.result, projection(v.result)

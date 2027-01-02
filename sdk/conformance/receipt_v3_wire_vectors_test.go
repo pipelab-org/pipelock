@@ -28,6 +28,9 @@ func v3LayoutRecipes(t *testing.T) []v3Recipe {
 	head := s.records[0]
 	first := s.file(0, 1).name
 	recipes := []v3Recipe{{group: 1, name: "valid-line", verdict: "VALID", files: []v3File{valid}}}
+	// One more byte still encodes to 88 characters, but even an ignored entry must decode to 64 bytes.
+	oversized := v3WithExtraSignature(t, head, ed25519.SignatureSize+1)
+	recipes = append(recipes, v3Invalid(1, "oversized-extra-signature", "LINE_LAYOUT", v3File{first, slices.Concat(oversized, s.records[1].line)}))
 	change := []struct{ name, from, to string }{
 		{"outer-whitespace", "{\"payloadType\":", "{ \"payloadType\":"},
 		{"extra-outer-member", "],\"payload\":", "],\"label\":1,\"payload\":"},
@@ -222,6 +225,12 @@ func v3PayloadRecipes(t *testing.T) []v3Recipe {
 	return recipes
 }
 
+func v3WithExtraSignature(t *testing.T, record v3Signed, size int) []byte {
+	t.Helper()
+	entry := fmt.Sprintf("{\"keyid\":\"sha256:%064x\",\"sig\":\"%s\"},", 0, base64.StdEncoding.EncodeToString(make([]byte, size)))
+	return v3LineTransform(t, record, "\"signatures\":[", "\"signatures\":["+entry)
+}
+
 func v3SignatureRecipes(t *testing.T) []v3Recipe {
 	t.Helper()
 	var recipes []v3Recipe
@@ -257,8 +266,7 @@ func v3SignatureRecipes(t *testing.T) []v3Recipe {
 	recipes = append(recipes, v3Invalid(2, "signer-missing", "SIGNER_MISSING", v3File{file.name, slices.Concat(missing.line, s.records[1].line)}))
 	bad := v3SignWith(first.payload, v3.Digest(v3Public(s.key)), wrong)
 	recipes = append(recipes, v3Invalid(2, "signer-wrong-key", "SIGNATURE_EQUATION", v3File{file.name, slices.Concat(bad.line, s.records[1].line)}))
-	entry := fmt.Sprintf("{\"keyid\":\"sha256:%064x\",\"sig\":\"%s\"},", 0, base64.StdEncoding.EncodeToString(make([]byte, 64)))
-	extra := v3LineTransform(t, first, "\"signatures\":[", "\"signatures\":["+entry)
+	extra := v3WithExtraSignature(t, first, ed25519.SignatureSize)
 	// The all-zero compressed point is a small-order public key in the
 	// Ed25519 conformance inputs. An ordinary signature cannot validate it.
 	small := make([]byte, 32)

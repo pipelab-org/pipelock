@@ -163,3 +163,17 @@ full `verify_result` dictionary and the projection dictionary. `canonical_v3`
 encodes either document to canonical bytes. Verification and trust failures
 appear in `exit_code` and `findings`. Invalid options or unreadable inputs
 raise an exception.
+
+### Detached receipt witnesses
+
+```bash
+python -m pipelock_aarp_verify v3 --key "$PUBLIC_KEY_HEX" \
+  --witness witness.json --witness-key witness.pub receipt.receipt-v3.jsonl
+```
+
+Use independently obtained pins. Repeat `--witness-key` for rotation. Library
+callers can use `pipelock_aarp_verify.v3.verify_witness(paths, receipt_key, witness, witness_keys)`.
+A result with `witness: verified` and exit 0 covers the exact closed v3 files
+for version 1 or one v3 stream position for version 2. Keep files in signing
+order for version 1. Use the native verifier for legacy chains, group
+witnesses, and whole-directory checks. Those requests exit 3 in this reader.

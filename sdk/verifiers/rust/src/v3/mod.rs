@@ -9,6 +9,7 @@ mod history;
 mod result;
 mod store;
 mod wire;
+mod witness;
 
 use std::{
     borrow::Cow,
@@ -32,6 +33,7 @@ use wire::{
     check_signature, embedded_key, parse_line, read_line, validated_key, Record, FILE_SUFFIX,
     PROFILE_PREFIX,
 };
+pub use witness::{verify_witness, WitnessReport};
 
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 const OPEN: &str = "stream_open";
@@ -390,6 +392,14 @@ struct Verifier<'a> {
 /// effect on the result. Files with a v3 or later claim stay on the v3 path
 /// even when they are malformed.
 pub fn verify_paths(paths: &[PathBuf], options: &Options) -> Result<VerificationResult> {
+    verify_paths_with_position(paths, options, None).map(|(result, _)| result)
+}
+
+fn verify_paths_with_position(
+    paths: &[PathBuf],
+    options: &Options,
+    position: Option<&witness::WitnessHead>,
+) -> Result<(VerificationResult, bool)> {
     options.validate(paths)?;
     let found = discover(paths, options)?;
     let mut keys = BTreeMap::new();
@@ -454,7 +464,11 @@ pub fn verify_paths(paths: &[PathBuf], options: &Options) -> Result<Verification
             verifier.doc.add_code("NO_EVIDENCE", "");
         }
     }
-    Ok(verifier.doc.finish(options, verifier.used))
+    let matched = match position {
+        Some(head) => head.matches(&verifier)?,
+        None => false,
+    };
+    Ok((verifier.doc.finish(options, verifier.used), matched))
 }
 
 #[derive(Default)]
@@ -612,6 +626,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
 fn run_cli(args: &[String]) -> Result<i32> {
     let (mut options, mut paths, mut projection) = (Options::default(), Vec::new(), false);
     let (mut claims, mut flags) = (false, 0usize);
+    let (mut witness, mut witness_keys) = (None, Vec::new());
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -656,6 +671,8 @@ fn run_cli(args: &[String]) -> Result<i32> {
                 return Ok(0);
             }
             "--claims" if inline.is_none() => claims = true,
+            "--witness" => witness = Some(PathBuf::from(value()?)),
+            "--witness-key" => witness_keys.push(PathBuf::from(value()?)),
             "--allow-unpinned" if inline.is_none() => options.allow_unpinned = true,
             "--allow-prefix" if inline.is_none() => options.allow_prefix = true,
             "--accept-discontinuity" => options.accept_discontinuities.push(value()?.into()),
@@ -682,6 +699,30 @@ fn run_cli(args: &[String]) -> Result<i32> {
             }
             _ => return Err(input_error(format!("unknown v3 option {flag}"))),
         }
+    }
+    if witness.is_some() || !witness_keys.is_empty() {
+        if options.keys.len() != 1
+            || claims
+            || projection
+            || options.explicit_v3
+            || options.allow_prefix
+            || options.allow_unpinned
+            || !options.expect_heads.is_empty()
+            || !options.expect_sequences.is_empty()
+            || !options.expect_lineage.is_empty()
+            || !options.accept_discontinuities.is_empty()
+            || !options.allow_partial_histories.is_empty()
+        {
+            return Err(input_error(
+                "witness verification requires exactly one receipt pin and its own verification options",
+            ));
+        }
+        let result = verify_witness(&paths, &options.keys[0], witness.as_deref(), &witness_keys);
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| input_error(e.to_string()))?
+        );
+        return Ok(result.exit_code);
     }
     if claims {
         if flags != 1 || paths.len() != 1 {

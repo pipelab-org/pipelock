@@ -304,7 +304,7 @@ func discover(paths []string, opts Options, skip string) (files []inputFile, leg
 					seenSessionDir[sess] = dir
 				}
 				paths = append(paths, path)
-			} else {
+			} else if !evidencename.IsReceiptHeadWitness(entry.Name()) {
 				ignored++
 			}
 		}

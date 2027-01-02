@@ -32,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/coveragecertverify"
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	witnesscmd "github.com/luckyPipewrench/pipelock/internal/receipt/witness/command"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/signingflag"
@@ -43,7 +44,7 @@ func Cmd() *cobra.Command {
 		Use:   "evidence",
 		Short: "Offline evidence viewer for a single agent (Free)",
 	}
-	cmd.AddCommand(viewCmd(), decryptEscrowCmd())
+	cmd.AddCommand(viewCmd(), witnesscmd.Group(), decryptEscrowCmd())
 	cmd.AddCommand(serveCmd())
 	cmd.AddCommand(egressCmd())
 	cmd.AddCommand(expireCmd())

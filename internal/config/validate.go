@@ -5680,6 +5680,26 @@ func validateReceiptV3ToolAction(path, action string) error {
 
 func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 	c.FlightRecorder.PostureSignerPublicKey = nil
+	fr := c.FlightRecorder
+	if fr.WitnessKeyPath != "" {
+		var reason string
+		switch {
+		case strings.TrimSpace(fr.WitnessKeyPath) == "":
+			reason = "requires a nonblank seed file path"
+		case !fr.Enabled || fr.Dir == "":
+			reason = "requires an enabled recorder with a directory"
+		case fr.ReceiptFormat != ReceiptFormatV3 && (!fr.SignCheckpoints || fr.SigningKeyPath == ""):
+			reason = "legacy witnesses require signed checkpoints"
+		}
+		if reason != "" {
+			*warnings = append(*warnings, Warning{Field: "flight_recorder.witness_key_path", Message: "Automatic receipt witness unavailable: " + reason})
+		}
+		if reason == "" && !fr.SignCheckpoints {
+			// v3 receipts get a witness either way, but the operational log beside
+			// them only gets one from a signed checkpoint.
+			*warnings = append(*warnings, Warning{Field: "flight_recorder.sign_checkpoints", Message: "The operational log gets no witness while sign_checkpoints is false, so evidence witness verify --directory will fail"})
+		}
+	}
 	if len(c.FlightRecorder.ReceiptGroupPriorSignerKeys) > 32 {
 		return errors.New("flight_recorder.receipt_group_prior_signer_keys supports at most 32 keys")
 	}

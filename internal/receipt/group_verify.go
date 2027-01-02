@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
@@ -29,13 +30,15 @@ const (
 // ReceiptGroupResult reports whether a whole named group, rather than one
 // surviving shard, is complete. An unpinned signer cannot earn GROUP_VALID.
 type ReceiptGroupResult struct {
-	GroupID          string              `json:"group_id"`
-	BaseSession      string              `json:"base_session,omitempty"`
-	Verdict          ReceiptGroupVerdict `json:"verdict"`
-	OpenManifestSHA  string              `json:"open_manifest_sha256,omitempty"`
-	CloseManifestSHA string              `json:"close_manifest_sha256,omitempty"`
-	ShardCount       int                 `json:"shard_count"`
-	Error            string              `json:"error,omitempty"`
+	GroupID          string               `json:"group_id"`
+	BaseSession      string               `json:"base_session,omitempty"`
+	Verdict          ReceiptGroupVerdict  `json:"verdict"`
+	OpenManifestSHA  string               `json:"open_manifest_sha256,omitempty"`
+	CloseManifestSHA string               `json:"close_manifest_sha256,omitempty"`
+	ShardCount       int                  `json:"shard_count"`
+	Error            string               `json:"error,omitempty"`
+	WitnessHead      evidencewitness.Head `json:"-"`
+	WitnessMembers   []string             `json:"-"`
 	// cause is the error behind Error. Startup refusal wraps it so a
 	// sentinel survives the public string.
 	cause error
@@ -190,7 +193,9 @@ type groupVerifyScope struct {
 	ceremony *startupGroupVerification
 	excluded map[string]bool
 	// canceled, when set, stops the work between shards without a verdict.
-	canceled func() error
+	canceled  func() error
+	witness   bool
+	recovered *evidencewitness.Head
 }
 
 func (scope groupVerifyScope) stop(result *ReceiptGroupResult) bool {
@@ -258,6 +263,7 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 		after, checkErr := fingerprintGroupDirectory(dir)
 		endRoot, endAEL, identityErr := receiptGroupDirectoryIdentity(dir)
 		if checkErr != nil || after != before || identityErr != nil || !os.SameFile(rootInfo, endRoot) || !os.SameFile(aelInfo, endAEL) {
+			result.WitnessHead = evidencewitness.Head{}
 			result.Verdict = GroupIncomplete
 			result.readIncomplete = true
 			result.cause = nil
@@ -283,9 +289,18 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 	openSum := sha256.Sum256(openBytes)
 	result.OpenManifestSHA = hex.EncodeToString(openSum[:])
 	result.ShardCount = len(open.Shards)
+	if scope.witness {
+		for _, shard := range open.Shards {
+			result.WitnessMembers = append(result.WitnessMembers, shard.SessionID)
+		}
+	}
 	closeName, _ := ReceiptGroupFileName(groupID, "close")
 	closeBytes, err := scope.read(dir, closeName)
 	if errors.Is(err, os.ErrNotExist) {
+		var recovered evidencewitness.Head
+		if scope.witness {
+			scope.recovered = &recovered
+		}
 		// An incomplete predecessor remains incomplete, but any successor
 		// transition already on disk must still validate its frozen heads and
 		// recovery seals. Otherwise a forged or deleted seal could hide behind
@@ -293,6 +308,17 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 		if err := verifyGroupSessionInventoryScoped(dir, open, scope.excluded); err != nil {
 			result.setReadError(err)
 			return result
+		}
+		// A recovered incomplete group can earn witness coverage from its
+		// successor's transition, so verify its own signed predecessor binding
+		// and incoming transition before accepting a recovered witness head.
+		if scope.witness && open.PreviousGroupID != "" {
+			incoming := scope
+			incoming.recovered = nil
+			if err := verifyReceiptGroupTransitionScoped(dir, open, result.OpenManifestSHA, trusted, incoming); err != nil {
+				result.setReadError(err)
+				return result
+			}
 		}
 		if err := verifyGroupTransitionInventoryLinksScoped(dir, result.OpenManifestSHA, "", trusted, true, scope); err != nil {
 			result.setReadError(err)
@@ -316,6 +342,7 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 		}
 		result.Verdict = GroupIncomplete
 		result.Error = "receipt group has no signed close manifest"
+		result.WitnessHead = recovered
 		return result
 	}
 	if err != nil {
@@ -414,6 +441,13 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 		result.Error = "predecessor group is GROUP_INCOMPLETE: no signed close manifest"
 	}
 	result.Verdict = GroupValid
+	if scope.witness {
+		signer, _ := hex.DecodeString(closed.SignerKey) // Validated by UnmarshalReceiptGroupClose.
+		result.WitnessHead = evidencewitness.Head{
+			Format: evidencewitness.Group, Chain: groupID, Record: evidencewitness.Digest(closeBytes),
+			Signer: evidencewitness.Digest(signer), State: evidencewitness.Closed,
+		}
+	}
 	return result
 }
 
@@ -442,6 +476,18 @@ func VerifyReceiptGroups(dir string, trusted []string, visit func(ReceiptGroupRe
 // VerifyLegacyReceiptGroups omits files already claimed by another evidence
 // profile before dispatching legacy group decoders.
 func VerifyLegacyReceiptGroups(dir string, trusted []string, excluded map[string]bool, visit func(ReceiptGroupResult) error) (summary ReceiptGroupInventoryResult, retErr error) {
+	return verifyLegacyReceiptGroups(dir, trusted, groupVerifyScope{excluded: excluded}, visit)
+}
+
+// VerifyReceiptGroupWitnesses inventories groups and supplies their verified
+// membership and witness heads. A recovered predecessor remains GROUP_INCOMPLETE.
+func VerifyReceiptGroupWitnesses(ctx context.Context, dir string, trusted []string, excluded map[string]bool, visit func(ReceiptGroupResult) error) error {
+	_, err := verifyLegacyReceiptGroups(dir, trusted, groupVerifyScope{excluded: excluded, canceled: ctx.Err, witness: true}, visit)
+	return err
+}
+
+func verifyLegacyReceiptGroups(dir string, trusted []string, scope groupVerifyScope, visit func(ReceiptGroupResult) error) (summary ReceiptGroupInventoryResult, retErr error) {
+	excluded := scope.excluded
 	hasGroupEvidence, err := receiptGroupEvidencePresent(dir, 0, excluded)
 	if err != nil {
 		return summary, err
@@ -540,12 +586,13 @@ func VerifyLegacyReceiptGroups(dir string, trusted []string, excluded map[string
 		index = failedGroupAELBatchIndex{err: indexErr}
 	}
 	defer func() { retErr = errors.Join(retErr, index.Close()) }()
+	scope.index = index
 	err = walkLegacyInventoryNames(dir, excluded, func(name string) error {
 		if !strings.HasPrefix(name, "receipt-group-") || !strings.HasSuffix(name, "-open.json") {
 			return nil
 		}
 		id := name[len("receipt-group-") : len("receipt-group-")+32]
-		result := verifyReceiptGroupScoped(dir, id, trusted, groupVerifyScope{index: index, excluded: excluded})
+		result := verifyReceiptGroupScoped(dir, id, trusted, scope)
 		if visit != nil {
 			if visitErr := visit(result); visitErr != nil {
 				return visitErr
@@ -657,6 +704,11 @@ func verifyReceiptGroupTransitionScoped(dir string, successor ReceiptGroupOpen, 
 		return err
 	}
 	for i, claim := range transition.Predecessors {
+		if scope.canceled != nil {
+			if err := scope.canceled(); err != nil {
+				return err
+			}
+		}
 		if oldCloseHash != "" {
 			signed := predecessorClose.Shards[i]
 			if claim.ShardIndex != signed.ShardIndex || claim.SessionID != signed.SessionID || claim.FinalChainSeq != signed.FinalChainSeq || claim.FinalChainHash != signed.FinalChainHash {
@@ -705,6 +757,13 @@ func verifyReceiptGroupTransitionScoped(dir string, successor ReceiptGroupOpen, 
 	}
 	if _, err := os.Lstat(filepath.Join(filepath.Clean(dir), transitionName)); err != nil {
 		return errors.New("receipt group transition changed during verification")
+	}
+	if scope.recovered != nil && oldCloseHash == "" {
+		signer, _ := hex.DecodeString(transition.SignerKey) // Validated by UnmarshalReceiptGroupTransition.
+		*scope.recovered = evidencewitness.Head{
+			Format: evidencewitness.Group, Chain: predecessor.GroupID, Record: evidencewitness.Digest(transitionBytes),
+			Signer: evidencewitness.Digest(signer), State: evidencewitness.Unsealed,
+		}
 	}
 	return nil
 }

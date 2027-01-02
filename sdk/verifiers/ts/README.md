@@ -21,6 +21,8 @@ npx pipelock-verifier-ts receipt receipt.json --key <hex>
 The Audit Packet v0 schema is bundled in the package, so verification works
 fully offline with no network access.
 
+The SDK requires Node 20.19 or later.
+
 ### Build from source
 
 ```bash
@@ -111,6 +113,20 @@ const { result, projection } = await verifyV3Paths(["evidence-dir"], {
 console.log(result.verdict);
 console.log(canonicalV3(projection));
 ```
+
+### Detached receipt witnesses
+
+```bash
+pipelock-verifier-ts v3 --key "$PUBLIC_KEY_HEX" \
+  --witness witness.json --witness-key witness.pub receipt.receipt-v3.jsonl
+```
+
+Use independently obtained pins. Repeat `--witness-key` for rotation. Library
+callers can use `verifyV3Witness(paths, receiptKey, witnessPath, witnessKeyPaths)`.
+A result with `witness: verified` and exit 0 covers the exact closed v3 files
+for version 1 or one v3 stream position for version 2. Keep files in signing
+order for version 1. Use the native verifier for legacy chains, group
+witnesses, and whole-directory checks. Those requests exit 3 in this reader.
 
 ## Development
 

@@ -14,8 +14,9 @@ func TestReceiptCommandTreeOracle(t *testing.T) {
 	testreceipt.RunReceiptCommandOracle(t, newRootCmd(), func(args []string, out io.Writer) int {
 		return execute(args, out, out)
 	}, receiptCommandProbes(), map[string]string{
-		"aarp":       "the path is an AARP attestation envelope or AARP chain",
-		"provenance": "the path is an experimental provenance fixture document",
+		"aarp":           "the path is an AARP attestation envelope or AARP chain",
+		"witness verify": "requires a detached witness as exercised by TestDetachedWitnessCLI",
+		"provenance":     "the path is an experimental provenance fixture document",
 	})
 }
 

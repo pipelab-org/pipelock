@@ -138,6 +138,31 @@ def run_lane(lane, command, vectors):
     return bool(failures)
 
 
+def run_witness_lane(lane, command, witness_root=None):
+    root = witness_root if witness_root is not None else CORPUS.parent
+    passed = failures = 0
+    for profile in ("witness-v1", "witness-v2"):
+        directory = root / profile
+        request = json.loads((directory / "request.json").read_bytes())
+        for vector in json.loads((directory / "expect.json").read_bytes()):
+            packet = vector["witness"]
+            flags = ["--key", request["receipt_key"], "--witness", str(directory / packet)]
+            for name in vector.get("witness_keys", request["witness_keys"]):
+                flags.extend(("--witness-key", str(directory / name)))
+            paths = [str(directory / name) for name in vector["inputs"]]
+            expected = vector["exit_code"]
+            try:
+                report = json.loads(verify(command, [*flags, "--", *paths], expected))
+                if report["exit_code"] != expected or (report["witness"] == "verified") != (expected == 0):
+                    raise ValueError(f"unexpected witness report: {report}")
+                passed += 1
+            except (KeyError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+                print(f"{lane} {profile}/{packet}: {err}", file=sys.stderr)
+                failures += 1
+    print(f"{lane} witness: {'FAIL' if failures else 'PASS'} {passed}/{passed + failures} vectors", flush=True)
+    return bool(failures)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, default=CORPUS)
@@ -153,7 +178,10 @@ def main():
             print(f"{lane}: SKIPPED (lane command unset)", flush=True)
             failed |= require_all
             continue
-        failed |= run_lane(lane, shlex.split(setting), vectors)
+        command = shlex.split(setting)
+        failed |= run_lane(lane, command, vectors)
+        if lane in ("TS_V3", "RUST_V3", "PY_V3") and args.corpus == CORPUS:
+            failed |= run_witness_lane(lane, command)
     return int(failed)
 
 

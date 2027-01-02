@@ -200,6 +200,7 @@ func (w *StreamWriter) flushActive() error {
 
 func (w *StreamWriter) confirmThrough(tip Position) {
 	w.active.confirmed = tip
+	w.witnessPrefix()
 	for len(w.pending) != 0 && w.pending[0].stream == w.active.id && w.pending[0].tip.Seq <= tip.Seq {
 		ticket := w.pending[0]
 		w.pending[0] = nil

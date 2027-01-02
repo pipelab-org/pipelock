@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from receipt_v3_gate import LANES, request_flags
+from receipt_v3_gate import LANES, request_flags, run_witness_lane
 
 GATE = Path(__file__).with_name("receipt-v3-gate.sh").resolve()
 FAKE = """\
@@ -105,6 +105,34 @@ class ReceiptV3GateTest(unittest.TestCase):
         proc = self.run_gate("valid", all_required=True)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("WASM_V3: SKIPPED", proc.stdout)
+
+    def test_witness_lane_rejects_mismatched_status(self):
+        witness_root = self.root / "witnesses"
+        for profile in ("witness-v1", "witness-v2"):
+            folder = witness_root / profile
+            folder.mkdir(parents=True)
+            (folder / "a.jsonl").write_text("", encoding="utf-8")
+            (folder / "k.pub").write_text("", encoding="utf-8")
+            (folder / "w.json").write_text("{}", encoding="utf-8")
+            (folder / "request.json").write_text(
+                json.dumps({"receipt_key": "0" * 64, "witness_keys": ["k.pub"]}),
+                encoding="utf-8",
+            )
+            (folder / "expect.json").write_text(
+                json.dumps([{"witness": "w.json", "inputs": ["a.jsonl"], "exit_code": 0}]),
+                encoding="utf-8",
+            )
+        fake = self.root / "fake_witness.py"
+        fake.write_text(
+            "import json, sys\n"
+            "mode = sys.argv[1]\n"
+            "status = 'failed' if mode == 'bad_status' else 'verified'\n"
+            "print(json.dumps({'exit_code': 0, 'witness': status}))\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(run_witness_lane("TS_V3", [sys.executable, str(fake), "ok"], witness_root))
+        self.assertTrue(run_witness_lane("TS_V3", [sys.executable, str(fake), "bad_status"], witness_root))
 
     def test_request_options(self):
         self.assertEqual(

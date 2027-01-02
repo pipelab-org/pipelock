@@ -22,6 +22,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -50,6 +51,8 @@ type StreamWriterOptions struct {
 	Posture         *Posture
 	RecorderSession string
 	Heartbeat       time.Duration
+	WitnessKeyPath  string
+	OnWitnessError  func(error)
 	// OnHeartbeatError runs outside the heartbeat loop and may call Close.
 	// A callback already in progress coalesces further heartbeat failures.
 	OnHeartbeatError func(error)
@@ -83,20 +86,23 @@ type writerStream struct {
 // StreamWriter owns the evidence directory for its lifetime. It serializes
 // appends, confirms captured prefixes, and never reuses a failed stream.
 type StreamWriter struct {
-	dir           string
-	key           ed25519.PrivateKey
-	lock          *recorder.EvidenceCeremonyLock
-	storage       writerStorage
-	gate          chan struct{}
-	scanSlots     chan struct{}
-	detector      receiptcontent.Detector
-	cleanCache    *receiptcontent.CachedDetector
-	open          StreamOpen
-	signer        string
-	now           func() time.Time
-	random        io.Reader
-	fileBytes     int
-	stopHeartbeat func()
+	dir                   string
+	key                   ed25519.PrivateKey
+	lock                  *recorder.EvidenceCeremonyLock
+	storage               writerStorage
+	gate                  chan struct{}
+	scanSlots             chan struct{}
+	detector              receiptcontent.Detector
+	cleanCache            *receiptcontent.CachedDetector
+	open                  StreamOpen
+	signer                string
+	now                   func() time.Time
+	random                io.Reader
+	fileBytes             int
+	stopHeartbeat         func()
+	witness               *evidencewitness.Worker
+	witnessPreviousSigner string
+	witnessNext           time.Time
 
 	idleFlushDelay     time.Duration
 	onDelayedSyncError func(error)
@@ -235,6 +241,7 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 		}
 		return nil, fmt.Errorf("mark epoch directory switched to v3: %w", markErr)
 	}
+	predecessor := w.previous
 	if err := w.publishOpen(ctx); err != nil {
 		// A link followed by a failed directory flush can leave the name
 		// visible. publishOpen marks this uncertain outcome as fatal.
@@ -251,6 +258,13 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 			repairErr = errors.Join(repairErr, w.active.file.Close())
 		}
 		return nil, fmt.Errorf("settle pending receipt holds before admitting traffic: %w", repairErr)
+	}
+	w.witness = evidencewitness.Start(w.dir, opts.WitnessKeyPath, opts.OnWitnessError)
+	if w.witness != nil {
+		if prev := predecessor; prev != nil {
+			w.submitWitnessHead(prev.Stream, Position{Seq: prev.Seq, Record: prev.Record}, w.witnessPreviousSigner, prev.Ended)
+		}
+		w.witnessPrefix()
 	}
 	go w.runFlusher()
 	if opts.Heartbeat > 0 {
@@ -339,6 +353,7 @@ func (w *StreamWriter) prepareStart(ctx context.Context, keys []ed25519.PublicKe
 	if head.End == endedClosed {
 		ended = endedClosed
 	}
+	w.witnessPreviousSigner = head.Signer
 	w.open.Lineage = history.Lineage
 	w.previous = &Previous{Stream: head.Stream, Record: head.Tip.Record, Seq: head.Tip.Seq, Ended: ended}
 	return nil
@@ -687,6 +702,7 @@ func (w *StreamWriter) rollover(ctx context.Context, held *bool) error {
 	if err := w.writeClose(ctx, closeRollover, nil, held); err != nil {
 		return err
 	}
+	w.witnessHead(evidencewitness.Closed)
 	w.retire(endedClosed)
 	return w.ensureStream(ctx)
 }
@@ -766,6 +782,9 @@ func (w *StreamWriter) finishClose(ctx context.Context, operational *Recorder, s
 			w.gate <- struct{}{}
 			held = true
 		}
+		if w.closeErr == nil {
+			w.witnessHead(evidencewitness.Closed)
+		}
 		if w.closeErr != nil && w.fatal == nil && len(w.pending) != 0 {
 			w.closeErr = errors.Join(w.closeErr, w.drainForEnd(context.Background(), true, &held))
 		}
@@ -778,5 +797,38 @@ func (w *StreamWriter) finishClose(ctx context.Context, operational *Recorder, s
 	close(w.flushStop)
 	w.release()
 	<-w.flushDone
+	w.witness.Close()
 	w.closeErr = errors.Join(w.closeErr, w.lock.Close())
+}
+
+// witnessPrefix runs with the writer gate held (or before starting the flusher).
+// Only confirmed positions reach it. Publication runs outside the gate.
+func (w *StreamWriter) witnessPrefix() {
+	if w.witness == nil {
+		return
+	}
+	now := time.Now()
+	if now.Before(w.witnessNext) {
+		return
+	}
+	w.witnessNext = now.Add(time.Minute)
+	w.witnessHead(evidencewitness.Prefix)
+}
+
+func (w *StreamWriter) witnessHead(state string) {
+	if w.witness == nil {
+		return
+	}
+	w.submitWitnessHead(w.active.id, w.active.confirmed, w.signer, state)
+}
+
+func (w *StreamWriter) submitWitnessHead(stream string, tip Position, signer, state string) {
+	seq := tip.Seq
+	if w.witness == nil || seq < 0 {
+		return
+	}
+	w.witness.Submit(evidencewitness.Head{
+		Format: evidencewitness.V3, Chain: stream, Sequence: uint64(seq),
+		Record: tip.Record, Signer: signer, State: state,
+	})
 }

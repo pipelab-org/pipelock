@@ -425,3 +425,34 @@ func TestValidateReload_RequireReceiptsDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateReload_WitnessKeyChanges(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, old, next string
+		want, downgrade bool
+	}{
+		{name: "unchanged", old: "witness.key", next: "witness.key"},
+		{name: "enabled", next: "witness.key", want: true},
+		{name: "replaced", old: "witness.key", next: "next.key", want: true},
+		{name: "removed", old: "witness.key", want: true, downgrade: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, next := Defaults(), Defaults()
+			old.FlightRecorder.WitnessKeyPath, next.FlightRecorder.WitnessKeyPath = tc.old, tc.next
+			found := false
+			for _, warning := range ValidateReload(old, next) {
+				if warning.Field != "flight_recorder.witness_key_path" {
+					continue
+				}
+				found = true
+				if tc.downgrade != strings.Contains(warning.Message, "removed") {
+					t.Fatalf("unexpected warning: %+v", warning)
+				}
+			}
+			if found != tc.want {
+				t.Fatalf("witness key warning = %v, want %v", found, tc.want)
+			}
+		})
+	}
+}

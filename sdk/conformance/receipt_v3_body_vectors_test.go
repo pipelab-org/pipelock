@@ -151,6 +151,14 @@ func v3BodyRecipes(t *testing.T) []v3Recipe {
 	s = v3New(t)
 	s.add(t, "heartbeat", v3Heartbeat(), func(m v3Common) { m["crit"] = []string{"future"} })
 	recipes = append(recipes, v3Recipe{group: 6, name: "unknown-critical-feature", code: "UNKNOWN_CRIT", verdict: "UNSUPPORTED", files: []v3File{s.finish(t)}})
+	// The signer covers the unknown requirement. An extra entry cannot satisfy it.
+	s = v3New(t)
+	s.add(t, "heartbeat", v3Heartbeat(), func(m v3Common) { m["crit"] = []string{"future_witness"} })
+	s.records[1].line = v3WithExtraSignature(t, s.records[1], ed25519.SignatureSize)
+	recipes = append(recipes, v3Recipe{
+		group: 6, name: "unknown-critical-witness-extra-signature", code: "UNKNOWN_CRIT", verdict: "UNSUPPORTED",
+		files: []v3File{s.finish(t)},
+	})
 	s = v3New(t)
 	badCriticalAction := v3DefaultAction()
 	badCriticalAction["action_id"] = 1

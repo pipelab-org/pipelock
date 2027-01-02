@@ -27,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -172,7 +173,8 @@ creates a certificate authority beside the config. pipelock exec offers it to th
 program it starts, and a program that ignores that setting may fail to open HTTPS
 sites. The system trust store is not changed.
 
-Init signs its records with a key beside the config. Outside the default
+Init signs its records with an Ed25519 key beside the config, and adds a
+second signature to its receipt history with an ML-DSA-87 key. Outside the default
 config folder, it refuses a key it has no record of creating or accepting,
 because a project folder can arrive with one. Pass --reuse-signing-key if
 that key is yours. Later runs reuse it when that record was saved. A valid
@@ -325,6 +327,10 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	recorderDir, signingKeyPath := flightRecorderInitPaths(configPath)
 	cfg.FlightRecorder.Dir = recorderDir
 	cfg.FlightRecorder.SigningKeyPath = signingKeyPath
+	witnessKeyPath := witnessInitKeyPath(signingKeyPath)
+	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.SignCheckpoints {
+		cfg.FlightRecorder.WitnessKeyPath = witnessKeyPath
+	}
 	applyInitAuditLog(cfg)
 	if opts.inspectHTTPS {
 		cfg.TLSInterception.Enabled = true
@@ -365,9 +371,24 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			result.Setup.Source = "retained"
 			result.Setup.Preset = "" // The requested preset was not applied.
 		} else {
+			// Refuse a key somebody else planted before writing anything.
+			var witnessKey *pqsig.PrivateKey
+			if cfg.FlightRecorder.WitnessKeyPath != "" {
+				witnessKey, err = existingInitWitnessKey(witnessKeyPath, opts.reuseKey)
+				if err != nil {
+					return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning receipt witness: %w", err))
+				}
+			}
 			unrecorded, err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir, opts.reuseKey, cmd.ErrOrStderr())
 			if err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
+			}
+			if cfg.FlightRecorder.WitnessKeyPath != "" {
+				witnessUnrecorded, err := ensureInitWitnessKey(witnessKeyPath, witnessKey, opts.reuseKey, cmd.ErrOrStderr())
+				if err != nil {
+					return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning receipt witness: %w", err))
+				}
+				unrecorded = unrecorded || witnessUnrecorded
 			}
 			result.Setup.signingKeyUnrecorded = unrecorded
 			if opts.inspectHTTPS {
@@ -890,7 +911,7 @@ func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, std
 			return false, fmt.Errorf("reading existing signing key %s: %w", keyPath, err)
 		}
 	} else if key, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
-		if checkErr := checkInitSigningKeyOrigin(keyPath, key, reuse); checkErr != nil {
+		if checkErr := checkInitSigningKeyOrigin(keyPath, rawPublicKey(key), reuse); checkErr != nil {
 			return false, checkErr
 		}
 		priv = key
@@ -913,7 +934,7 @@ func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, std
 	}
 	unrecorded := false
 	if generated || reuse {
-		if err := rememberInitSigningKey(priv); err != nil && !initKeyInUserConfig(keyPath) {
+		if err := rememberInitSigningKey(rawPublicKey(priv)); err != nil && !initKeyInUserConfig(keyPath) {
 			unrecorded = true
 			_, _ = fmt.Fprintf(stderr, "pipelock: warning: could not record the signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
 		}

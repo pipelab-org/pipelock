@@ -173,7 +173,15 @@ func TestInitDefaultLocationReusesUnrecordedKey(t *testing.T) {
 	if !bytes.Equal(readFileT(t, keyPath), existing) {
 		t.Fatal("init replaced the existing key")
 	}
-	if _, err := os.Stat(filepath.Join(userConfig, defaultConfigSubdir, initSigningKeysDir)); !errors.Is(err, os.ErrNotExist) {
+	key, err := signing.LoadPrivateKeyFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := initSigningKeyRecord(rawPublicKey(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("implicit default-location reuse should leave no provenance record: %v", err)
 	}
 }
