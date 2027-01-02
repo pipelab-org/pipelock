@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -339,11 +340,30 @@ func bundleArtifactFingerprint(dir string) (*bundleArtifact, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read bundle lock: %w", err)
 	}
-	mldsaDigest, err := bundleMLDSADigest(dir)
+	mldsaDigest, err := bundlePriorMLDSADigest(dir)
 	if err != nil {
 		return nil, err
 	}
 	return &bundleArtifact{BundleSHA256: sha256Hex(bundleData), LockSHA256: sha256Hex(lockData), MLDSASHA256: mldsaDigest}, nil
+}
+
+// bundlePriorMLDSADigest hashes an already-installed companion without enforcing
+// the candidate size limit so updates can replace a corrupted oversized file
+// while preserving exact rollback identity.
+func bundlePriorMLDSADigest(dir string) (string, error) {
+	f, err := securefile.OpenRegularNonblocking(filepath.Join(dir, MLDSASignatureFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", MLDSASignatureFilename, err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("read %s: %w", MLDSASignatureFilename, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func bundleMLDSADigest(dir string) (string, error) {

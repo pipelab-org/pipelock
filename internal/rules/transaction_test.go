@@ -4,6 +4,7 @@
 package rules
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 func TestRecoverBundleTransactionsCandidateActiveMergesFreshnessIdempotently(t *testing.T) {
@@ -680,5 +683,38 @@ func assertTransactionBundleBytes(t *testing.T, dir string, want []byte) {
 	}
 	if string(got) != string(want) {
 		t.Fatalf("bundle bytes = %q, want %q", got, want)
+	}
+}
+
+func TestWriteBundleTransactionRedoAllowsOversizedPriorMLDSACompanion(t *testing.T) {
+	rulesDir := t.TempDir()
+	prior := transactionBundle("2026.01.0")
+	bundleDir := filepath.Join(rulesDir, prior.Name)
+	writeTransactionTestBundle(t, bundleDir, prior)
+
+	oversized := bytes.Repeat([]byte("x"), pqsig.MaxFileBytes+1024)
+	if err := os.WriteFile(filepath.Join(bundleDir, MLDSASignatureFilename), oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := transactionBundle("2026.02.0")
+	candidateData, candidateLock := transactionBundleBytes(t, candidate)
+	redo, err := NewBundleTransactionRedo(candidate.Name, BundleFiles{Manifest: candidateData}, candidate, candidateLock, &FreshnessState{})
+	if err != nil {
+		t.Fatalf("NewBundleTransactionRedo: %v", err)
+	}
+	record, err := WriteBundleTransactionRedo(rulesDir, redo)
+	if err != nil {
+		t.Fatalf("WriteBundleTransactionRedo rejected oversized prior companion: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(record))
+	if err != nil {
+		t.Fatalf("read redo record: %v", err)
+	}
+	if !strings.Contains(string(raw), sha256Hex(oversized)) {
+		t.Fatalf("redo record missing oversized prior ML-DSA digest: %s", raw)
+	}
+	if _, err := bundleMLDSADigest(bundleDir); err == nil {
+		t.Fatal("expected candidate bundleMLDSADigest to still reject oversized companion")
 	}
 }

@@ -114,3 +114,122 @@ func TestSignRulesWithAnAgentThatHasItsOwnMLDSAKey(t *testing.T) {
 		t.Fatal("empty Ed25519 key accepted by signRulesBundle")
 	}
 }
+
+func TestSignRulesMLDSAErrorPaths(t *testing.T) {
+	const agent = "publisher"
+	validBundle := []byte("format_version: 1\nname: test-rules\nversion: 2026.01.0\nauthor: test\ndescription: test\nrules: []\n")
+
+	setup := func(t *testing.T) (ksDir, keyPath, bundlePath string) {
+		t.Helper()
+		ksDir = t.TempDir()
+		if _, err := domsigning.NewKeystore(ksDir).GenerateAgent(agent); err != nil {
+			t.Fatal(err)
+		}
+		keyPath = filepath.Join(t.TempDir(), "rules-mldsa.key")
+		if _, err := pqsig.GenerateKeyFile(keyPath, domsigning.PurposeRulesOfficialSigning.String()); err != nil {
+			t.Fatal(err)
+		}
+		bundlePath = filepath.Join(t.TempDir(), "bundle.yaml")
+		return ksDir, keyPath, bundlePath
+	}
+
+	runSign := func(ksDir, keyPath, bundlePath string) (string, error) {
+		var out bytes.Buffer
+		cmd := SignCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{bundlePath, "--keystore", ksDir, "--agent", agent, "--rules-mldsa-key", keyPath})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	t.Run("invalid manifest data", func(t *testing.T) {
+		ksDir, keyPath, bundlePath := setup(t)
+		if err := os.WriteFile(bundlePath, []byte("not: [valid: yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runSign(ksDir, keyPath, bundlePath)
+		if err == nil || !strings.Contains(err.Error(), "parse rule bundle") {
+			t.Fatalf("got err=%v, want parse rule bundle error", err)
+		}
+		if out != "" {
+			t.Fatalf("unexpected success output %q", out)
+		}
+		for _, p := range []string{bundlePath + rules.MLDSASignatureSuffix, bundlePath + domsigning.SigExtension} {
+			if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+				t.Fatalf("expected %s not to exist, stat err=%v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("malformed existing companion", func(t *testing.T) {
+		ksDir, keyPath, bundlePath := setup(t)
+		if err := os.WriteFile(bundlePath, validBundle, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		compPath := bundlePath + rules.MLDSASignatureSuffix
+		bad := []byte("not-a-valid-packet\n")
+		if err := os.WriteFile(compPath, bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runSign(ksDir, keyPath, bundlePath)
+		if err == nil || !strings.Contains(err.Error(), "assemble companion signature") {
+			t.Fatalf("got err=%v, want assemble companion signature error", err)
+		}
+		if out != "" {
+			t.Fatalf("unexpected success output %q", out)
+		}
+		got, readErr := rules.ReadMLDSASignature(compPath)
+		if readErr != nil || !bytes.Equal(got, bad) {
+			t.Fatalf("companion changed after error: got=%q err=%v", got, readErr)
+		}
+		if _, statErr := os.Stat(bundlePath + domsigning.SigExtension); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no .sig file, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("companion path is directory", func(t *testing.T) {
+		ksDir, keyPath, bundlePath := setup(t)
+		if err := os.WriteFile(bundlePath, validBundle, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		compPath := bundlePath + rules.MLDSASignatureSuffix
+		if err := os.Mkdir(compPath, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runSign(ksDir, keyPath, bundlePath)
+		if err == nil || !strings.Contains(err.Error(), "read companion signature") {
+			t.Fatalf("got err=%v, want read companion signature error", err)
+		}
+		if out != "" {
+			t.Fatalf("unexpected success output %q", out)
+		}
+		if _, statErr := os.Stat(bundlePath + domsigning.SigExtension); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no .sig file, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("ed25519 output write failure leaves companion written", func(t *testing.T) {
+		ksDir, keyPath, bundlePath := setup(t)
+		if err := os.WriteFile(bundlePath, validBundle, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-create .sig path as a directory so SaveSignature fails after companion write.
+		sigPath := bundlePath + domsigning.SigExtension
+		if err := os.Mkdir(sigPath, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runSign(ksDir, keyPath, bundlePath)
+		if err == nil || !strings.Contains(err.Error(), "write Ed25519 signature") {
+			t.Fatalf("got err=%v, want write Ed25519 signature error", err)
+		}
+		if out != "" {
+			t.Fatalf("unexpected success output %q", out)
+		}
+		compData, readErr := rules.ReadMLDSASignature(bundlePath + rules.MLDSASignatureSuffix)
+		if readErr != nil || len(bytes.TrimSpace(compData)) == 0 {
+			t.Fatalf("expected companion to remain written after Ed25519 write failure: len=%d err=%v", len(compData), readErr)
+		}
+	})
+}
