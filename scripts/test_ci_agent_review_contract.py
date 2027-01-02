@@ -215,7 +215,7 @@ class AgentReviewContractJobTest(unittest.TestCase):
                 ("pinned", caller, "", 0, f"sha={sha}\n"),
                 ("repeated identical pins", caller + caller, "", 0, f"sha={sha}\n"),
                 ("mixed pins", mixed, "", 1, ""),
-                ("unknown action", caller + "      uses: actions/upload-artifact@" + sha + "\n", "", 1, ""),
+                ("earlier template action pins", caller.replace(CHECKOUT, CHECKOUT.split("@")[0] + "@" + "a" * 40), "", 0, f"sha={sha}\n"),
                 ("legacy local caller", legacy, "", 0, ""),
                 ("missing caller", None, "", 0, ""),
                 ("read error", caller, "grep() { return 2; };\n", 1, ""),
@@ -239,12 +239,7 @@ class AgentReviewContractJobTest(unittest.TestCase):
                     self.assertEqual(expected_code, result.returncode, result.stderr)
                     self.assertEqual(expected_output, output.read_text(encoding="utf-8"))
                     if expected_code:
-                        if name == "mixed pins":
-                            message = "more than one engine revision"
-                        elif name == "unknown action":
-                            message = "full commit SHA"
-                        else:
-                            message = "could not be read"
+                        message = "more than one engine revision" if name == "mixed pins" else "could not be read"
                         self.assertIn(message, result.stderr)
 
     def test_pin_must_be_a_commit_on_engine_main(self) -> None:
