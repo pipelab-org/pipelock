@@ -168,6 +168,23 @@ func TestIntegration_GuardCLI_ReadsOpenSSLConfig(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 not available")
 	}
+	// The control must be readable outside Guard. Otherwise a missing file
+	// would look like a refusal.
+	control := ""
+	for _, candidate := range []string{"/etc/fstab", "/etc/login.defs", "/etc/shells"} {
+		resolved, resolveErr := filepath.EvalSymlinks(candidate)
+		if resolveErr != nil || resolved != candidate {
+			continue
+		}
+		if f, openErr := os.Open(filepath.Clean(candidate)); openErr == nil {
+			_ = f.Close()
+			control = candidate
+			break
+		}
+	}
+	if control == "" {
+		t.Skip("no readable control file under /etc")
+	}
 	binary := buildTestBinary(t)
 	workspace := t.TempDir()
 	probe := `
@@ -180,14 +197,14 @@ for path in sys.argv[1:]:
         print("refused", path, e.errno)
 `
 	stdout, stderr, err := runSandboxBinary(t, binary,
-		"guard", "--workspace", workspace, "--", python, "-c", probe, opensslConfig, "/etc/fstab")
+		"guard", "--workspace", workspace, "--", python, "-c", probe, opensslConfig, control)
 	if err != nil {
 		t.Fatalf("guard probe failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
 	}
 	if !strings.Contains(stdout, "read "+opensslConfig+"\n") {
 		t.Errorf("Guard should grant %s\nstdout: %s", opensslConfig, stdout)
 	}
-	if strings.Contains(stdout, "read /etc/fstab\n") {
-		t.Errorf("Guard must not grant other files under /etc\nstdout: %s", stdout)
+	if !strings.Contains(stdout, "refused "+control+" 13\n") {
+		t.Errorf("Guard should refuse %s with EACCES\nstdout: %s", control, stdout)
 	}
 }
