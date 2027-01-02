@@ -6,7 +6,6 @@ package witness
 import (
 	"bytes"
 	"crypto/ed25519"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -90,5 +89,4 @@ func TestVerifyV3FilesEdgeCases(t *testing.T) {
 	if got := VerifyV3Files(t.Context(), paths, receipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode != 0 || got.Witness != "verified" {
 		t.Fatalf("closed valid pin = %+v, want verified", got)
 	}
-	_ = os.Remove(closedPacketPath)
 }

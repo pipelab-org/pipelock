@@ -79,7 +79,7 @@ test("witness-v2: uint64 sequence above MAX_SAFE_INTEGER parses like Go/Rust/Pyt
 });
 
 test("directory discovery ignores receipt-head-witness sidecars", async () => {
-  const { verifyV3Directory } = await import("../src/v3/index.js");
+  const { verifyV3Paths } = await import("../src/v3/verify.js");
   const fixtureDir = new URL(
     "../../../../conformance/testdata/v3/g01-explicit-v3/",
     import.meta.url,
@@ -87,21 +87,28 @@ test("directory discovery ignores receipt-head-witness sidecars", async () => {
   const req = JSON.parse(readFileSync(fileURLToPath(new URL("request.json", fixtureDir)), "utf8"));
   const scratch = mkdtempSync(join(tmpdir(), "pipelock-ts-sidecar-"));
   try {
-    for (const rel of req.inputs) {
-      const src = fileURLToPath(new URL(rel, fixtureDir));
-      const name = src.split(/[\\/]/).pop()!;
-      writeFileSync(join(scratch, name), readFileSync(src));
-    }
     const hex64 = "0123456789abcdef".repeat(4);
     for (const kind of ["legacy", "v3", "group"]) {
       writeFileSync(join(scratch, `receipt-witness-${kind}-${hex64}.json`), "{}");
     }
-    const res = await verifyV3Directory(scratch, { keys: [req.keys[0]] });
+    const { result: res } = await verifyV3Paths([scratch], {
+      directory: true,
+      keys: [req.keys[0]],
+    });
     assert.equal(res.ignored_files, 0, JSON.stringify(res));
 
-    writeFileSync(join(scratch, `receipt-witness-other-${hex64}.json`), "{}");
-    const resAfter = await verifyV3Directory(scratch, { keys: [req.keys[0]] });
-    assert.equal(resAfter.ignored_files, 1, JSON.stringify(resAfter));
+    for (const nearMiss of [
+      `receipt-witness-other-${hex64}.json`,
+      "receipt-witness-v3-short.json",
+      `receipt-witness-v3-${hex64}.txt`,
+    ]) {
+      writeFileSync(join(scratch, nearMiss), "{}");
+    }
+    const { result: resAfter } = await verifyV3Paths([scratch], {
+      directory: true,
+      keys: [req.keys[0]],
+    });
+    assert.equal(resAfter.ignored_files, 3, JSON.stringify(resAfter));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

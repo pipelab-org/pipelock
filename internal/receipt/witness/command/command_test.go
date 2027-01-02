@@ -88,22 +88,28 @@ func TestWitnessCommandSignVerifyAndErrors(t *testing.T) {
 
 	// Configuration / flag error paths.
 	for _, tc := range []struct {
-		name string
-		args []string
+		name    string
+		args    []string
+		wantOut string
 	}{
-		{"missing args", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--witness", packetPath}},
-		{"uppercase key rejected", append([]string{"verify", "--key", strings.ToUpper(req.ReceiptKey), "--witness-key", pinPath, "--witness", packetPath}, inputs...)},
-		{"invalid hex key", append([]string{"verify", "--key", "not-hex", "--witness-key", pinPath, "--witness", packetPath}, inputs...)},
-		{"missing required flag", []string{"verify", inputs[0]}},
-		{"unknown flag", []string{"verify", "--no-such-flag"}},
-		{"directory with witness rejected", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--directory", "--witness", packetPath, emptyDir}},
-		{"directory with bad prior key", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--directory", "--prior-key", "bad", emptyDir}},
-		{"detached without witness flag", append([]string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath}, inputs...)},
-		{"detached with prior key rejected", append([]string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--witness", packetPath, "--prior-key", hex.EncodeToString(make([]byte, 32))}, inputs...)},
+		{"missing args", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--witness", packetPath}, "expected at least one receipt file"},
+		{"uppercase key rejected", append([]string{"verify", "--key", strings.ToUpper(req.ReceiptKey), "--witness-key", pinPath, "--witness", packetPath}, inputs...), "lowercase hexadecimal"},
+		{"invalid hex key", append([]string{"verify", "--key", "not-hex", "--witness-key", pinPath, "--witness", packetPath}, inputs...), "lowercase hexadecimal"},
+		{"missing required flag", []string{"verify", inputs[0]}, "required flag"},
+		{"unknown flag", []string{"verify", "--no-such-flag"}, "unknown flag"},
+		{"directory with witness rejected", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--directory", "--witness", packetPath, emptyDir}, "--directory requires one directory path and no --witness"},
+		{"directory with bad prior key", []string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--directory", "--prior-key", "bad", emptyDir}, "decode"},
+		{"detached without witness flag", append([]string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath}, inputs...), "pass --witness"},
+		{"detached with prior key rejected", append([]string{"verify", "--key", req.ReceiptKey, "--witness-key", pinPath, "--witness", packetPath, "--prior-key", hex.EncodeToString(make([]byte, 32))}, inputs...), "pass --witness"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := execCmd(tc.args...); err == nil {
+			gotOut, err := execCmd(tc.args...)
+			if err == nil {
 				t.Fatalf("expected error for %s", tc.name)
+			}
+			combined := gotOut + " " + err.Error()
+			if !strings.Contains(strings.ToLower(combined), strings.ToLower(tc.wantOut)) {
+				t.Fatalf("%s: output/err %q missing %q", tc.name, combined, tc.wantOut)
 			}
 		})
 	}
