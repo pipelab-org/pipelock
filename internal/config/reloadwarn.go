@@ -1189,12 +1189,6 @@ func queryEntropyParamIdentity(entry QueryEntropyParamExclusion) string {
 }
 
 func appendRulesTrustReloadWarnings(warnings []ReloadWarning, old, updated Rules) []ReloadWarning {
-	if old.TrustEmbeddedKeys && !updated.TrustEmbeddedKeys {
-		warnings = append(warnings, ReloadWarning{
-			Field:   "rules.trust_embedded_keys",
-			Message: "the embedded bundle keyring was disabled; official bundles and authenticated artifact exemptions may stop loading",
-		})
-	}
 	return append(warnings, RulesTrustPinRemovalWarnings(old, updated, nil)...)
 }
 

@@ -735,6 +735,9 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		for _, w := range warnings {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
 		}
+		if oldCfg.Rules.TrustEmbeddedKeys && !newCfg.Rules.TrustEmbeddedKeys {
+			_, _ = fmt.Fprintln(s.opts.Stderr, "INFO: config reload: rules.trust_embedded_keys disabled; embedded bundle keyring is no longer trusted and authenticated artifact exemptions are inactive")
+		}
 		// Block downgrades from strict mode and from explicit "required"
 		// security contracts. A required evidence/signature mode should not
 		// keep forwarding under a warning-only weakening reload.

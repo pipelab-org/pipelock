@@ -164,4 +164,18 @@ func TestServerReloadRulesRevokePinnedThirdPartyKey(t *testing.T) {
 	if err := server.Reload(droppedOfficialPin); err == nil || !strings.Contains(err.Error(), "security downgrade") {
 		t.Fatalf("strict reload dropping embedded-key pin via entry deletion: %v", err)
 	}
+
+	// Disabling trust_embedded_keys narrows trust; with no official bundles
+	// installed, strict reload must allow it rather than rejecting as a downgrade.
+	disabledEmbedded, err := config.LoadBytes([]byte("mode: strict\napi_allowlist: [api.vendor.example]\nrules:\n  trust_embedded_keys: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.lastReloadAt = time.Time{}
+	if err := server.Reload(disabledEmbedded); err != nil {
+		t.Fatalf("strict reload disabling trust_embedded_keys with no official bundles failed: %v", err)
+	}
+	if server.proxy.CurrentConfig().Rules.TrustEmbeddedKeys {
+		t.Fatal("expected trust_embedded_keys to be false after reload")
+	}
 }

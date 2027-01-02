@@ -53,8 +53,8 @@ func TestRulesMLDSAConfigAndReload(t *testing.T) {
 	}
 	disabled := pinned.Clone()
 	disabled.Rules.TrustEmbeddedKeys = false
-	if !hasReloadWarning(ValidateReload(pinned, disabled), "rules.trust_embedded_keys") {
-		t.Fatal("expected warning when embedded trust is disabled")
+	if hasReloadWarning(ValidateReload(pinned, disabled), "rules.trust_embedded_keys") {
+		t.Fatal("disabling embedded trust narrows trust and must not emit a downgrade warning")
 	}
 
 	samePinDifferentCase := base + "      mldsa_public_key: " + strings.ToUpper(pin) + "\n    - name: duplicate\n      public_key: " + strings.Repeat("ab", 32) + "\n      mldsa_public_key: " + pin + "\n"

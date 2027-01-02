@@ -528,15 +528,26 @@ func fetchRemoteBundleWithClient(ctx context.Context, bundleURL string, client *
 	return bundleData, sigData, nil
 }
 
-// bundleSidecarURL appends to the path while preserving its escapes and query.
+// bundleSidecarURL appends suffix to the manifest path while preserving escapes
+// and query tokens, or to the query string when the query itself names the
+// manifest file (for example https://host/download?file=bundle.yaml).
 func bundleSidecarURL(source, suffix string) (string, error) {
 	u, err := url.Parse(source)
 	if err != nil {
 		return "", fmt.Errorf("parse bundle URL: %w", err)
 	}
+	if u.RawQuery != "" && !hasBundleManifestSuffix(u.Path) && hasBundleManifestSuffix(u.RawQuery) {
+		u.RawQuery += suffix
+		return u.String(), nil
+	}
 	u.RawPath = u.EscapedPath() + suffix
 	u.Path += suffix
 	return u.String(), nil
+}
+
+func hasBundleManifestSuffix(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml")
 }
 
 // fetchVerifiedRemoteBundle uses the same origin and redirect policy for

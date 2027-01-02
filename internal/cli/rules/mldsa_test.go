@@ -161,3 +161,47 @@ func TestRulesMLDSARemoteInstallAndRepair(t *testing.T) {
 		t.Fatalf("installed bundle should remain intact after failed update: %v, %s", err, out)
 	}
 }
+
+func TestBundleSidecarURLQueryAddressed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		suffix string
+		want   string
+	}{
+		{
+			name:   "plain path",
+			source: "https://rules.vendor.example/bundles/bundle.yaml",
+			suffix: ".sig",
+			want:   "https://rules.vendor.example/bundles/bundle.yaml.sig",
+		},
+		{
+			name:   "path with query parameter",
+			source: "https://rules.vendor.example/bundles/bundle.yaml?version=2026",
+			suffix: domrules.MLDSASignatureSuffix,
+			want:   "https://rules.vendor.example/bundles/bundle.yaml.sig.mldsa?version=2026",
+		},
+		{
+			name:   "query-addressed manifest ed25519 sig",
+			source: "https://rules.vendor.example/download?file=bundle.yaml",
+			suffix: ".sig",
+			want:   "https://rules.vendor.example/download?file=bundle.yaml.sig",
+		},
+		{
+			name:   "query-addressed manifest mldsa companion",
+			source: "https://rules.vendor.example/download?file=bundle.yaml",
+			suffix: domrules.MLDSASignatureSuffix,
+			want:   "https://rules.vendor.example/download?file=bundle.yaml.sig.mldsa",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := bundleSidecarURL(tc.source, tc.suffix)
+			if err != nil {
+				t.Fatalf("bundleSidecarURL(%q, %q): %v", tc.source, tc.suffix, err)
+			}
+			if got != tc.want {
+				t.Fatalf("bundleSidecarURL(%q, %q) = %q, want %q", tc.source, tc.suffix, got, tc.want)
+			}
+		})
+	}
+}
